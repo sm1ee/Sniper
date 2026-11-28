@@ -3031,16 +3031,30 @@ struct TargetSessionArgs {
 }
 
 #[derive(Args, Debug, Default)]
-#[command(group(
-    ArgGroup::new("scope_source")
-        .args(["patterns", "file", "stdin", "clear"])
-        .multiple(false)
-        .required(true)
-))]
+#[command(
+    group(
+        ArgGroup::new("scope_source")
+            .args(["patterns", "file", "stdin", "clear"])
+            .multiple(false)
+            .required(false)
+    ),
+    group(
+        ArgGroup::new("exclude_source")
+            .args(["excludes", "clear_excludes"])
+            .multiple(false)
+            .required(false)
+    ),
+    group(
+        ArgGroup::new("scope_action")
+            .args(["patterns", "file", "stdin", "clear", "excludes", "clear_excludes"])
+            .multiple(true)
+            .required(true)
+    )
+)]
 struct TargetSetScopeArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Clear all scope patterns.
+    /// Clear all include scope patterns.
     #[arg(long)]
     clear: bool,
     #[arg(long = "pattern", action = ArgAction::Append)]
@@ -3049,6 +3063,12 @@ struct TargetSetScopeArgs {
     file: Option<PathBuf>,
     #[arg(long)]
     stdin: bool,
+    /// Excluded host/URL patterns (repeatable).
+    #[arg(long = "exclude", action = ArgAction::Append)]
+    excludes: Vec<String>,
+    /// Clear all excluded scope patterns.
+    #[arg(long)]
+    clear_excludes: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -4347,6 +4367,7 @@ async fn runtime_write_session_ids(
 #[derive(Serialize)]
 struct ScopeOutput {
     scope_patterns: Vec<String>,
+    excluded_scope_patterns: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -4364,6 +4385,8 @@ struct RuntimeUpdatePayload {
     intercept_enabled: Option<bool>,
     websocket_capture_enabled: Option<bool>,
     scope_patterns: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    excluded_scope_patterns: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -8495,6 +8518,9 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "pattern",
             "file",
             "stdin",
+            "excludes",
+            "exclude",
+            "clear_excludes",
         ],
         "replay.list" => &["session_id"],
         "replay.close" | "replay.duplicate" => &["tab_id", "session_id"],
@@ -9208,22 +9234,31 @@ fn command_api_preview(command: &Command) -> Result<Value> {
             // The run replaces the whole list; null here read as "keep the
             // current scope". A file or stdin is named, not read: a dry run
             // stays offline and must not consume stdin.
-            TargetCommand::SetScope(args) => api_preview(
-                "POST",
-                "/api/runtime",
-                Some(json!({
-                    "session_id": args.session_id,
-                    "scope_patterns": if args.clear {
-                        json!([])
-                    } else if let Some(file) = &args.file {
-                        json!({ "replaced_by_lines_of": file })
-                    } else if args.stdin {
-                        json!({ "replaced_by_lines_of": "stdin" })
-                    } else {
-                        json!(args.patterns)
-                    },
-                })),
-            ),
+            TargetCommand::SetScope(args) => {
+                let mut body = serde_json::Map::new();
+                body.insert("session_id".to_string(), json!(args.session_id));
+                if args.clear {
+                    body.insert("scope_patterns".to_string(), json!([]));
+                } else if let Some(file) = &args.file {
+                    body.insert(
+                        "scope_patterns".to_string(),
+                        json!({ "replaced_by_lines_of": file }),
+                    );
+                } else if args.stdin {
+                    body.insert(
+                        "scope_patterns".to_string(),
+                        json!({ "replaced_by_lines_of": "stdin" }),
+                    );
+                } else if !args.patterns.is_empty() {
+                    body.insert("scope_patterns".to_string(), json!(args.patterns));
+                }
+                if args.clear_excludes {
+                    body.insert("excluded_scope_patterns".to_string(), json!([]));
+                } else if !args.excludes.is_empty() {
+                    body.insert("excluded_scope_patterns".to_string(), json!(args.excludes));
+                }
+                api_preview("POST", "/api/runtime", Some(Value::Object(body)))
+            }
         },
         Command::Replay { command } => replay_api_preview(command),
         Command::Fuzzer { command } => fuzzer_api_preview(command),
@@ -10763,7 +10798,11 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let patterns = call_string_list(operation, input, "patterns", "pattern")?;
             let file = call_optional_path(operation, input, "file")?;
             let stdin = call_bool(operation, input, "stdin")?;
-            validate_call_exactly_one(
+            let excludes = call_string_list(operation, input, "excludes", "exclude")?;
+            let clear_excludes = call_bool(operation, input, "clear_excludes")?;
+            let has_scope_source = clear || !patterns.is_empty() || file.is_some() || stdin;
+            let has_exclude_source = clear_excludes || !excludes.is_empty();
+            validate_call_at_most_one(
                 operation,
                 "scope_source",
                 &[
@@ -10773,6 +10812,28 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     ("stdin", stdin),
                 ],
             )?;
+            validate_call_at_most_one(
+                operation,
+                "exclude_source",
+                &[
+                    ("clear_excludes", clear_excludes),
+                    ("excludes", !excludes.is_empty()),
+                ],
+            )?;
+            if !has_scope_source && !has_exclude_source {
+                validate_call_exactly_one(
+                    operation,
+                    "scope_source",
+                    &[
+                        ("clear", false),
+                        ("patterns", false),
+                        ("file", false),
+                        ("stdin", false),
+                        ("clear_excludes", false),
+                        ("excludes", false),
+                    ],
+                )?;
+            }
             Command::Scope {
                 command: TargetCommand::SetScope(TargetSetScopeArgs {
                     session_id: call_optional(operation, input, "session_id")?,
@@ -10780,6 +10841,8 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     patterns,
                     file,
                     stdin,
+                    excludes,
+                    clear_excludes,
                 }),
             }
         }
@@ -14870,15 +14933,27 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             let runtime: RuntimeSettingsSnapshot = api.get_json(&path).await?;
             print_json(&ScopeOutput {
                 scope_patterns: runtime.scope_patterns,
+                excluded_scope_patterns: runtime.excluded_scope_patterns,
             })
         }
         TargetCommand::SetScope(args) => {
             let (session_id, expected_active_session_id) =
                 runtime_write_session_ids(&api, args.session_id).await?;
-            let scope_patterns = if args.clear {
-                Vec::new()
+            let has_scope_source =
+                args.clear || !args.patterns.is_empty() || args.file.is_some() || args.stdin;
+            let scope_patterns = if !has_scope_source {
+                None
+            } else if args.clear {
+                Some(Vec::new())
             } else {
-                read_lines_input(args.patterns, args.file, args.stdin)?
+                Some(read_lines_input(args.patterns, args.file, args.stdin)?)
+            };
+            let excluded_scope_patterns = if args.clear_excludes {
+                Some(Vec::new())
+            } else if !args.excludes.is_empty() {
+                Some(args.excludes)
+            } else {
+                None
             };
             let runtime: RuntimeSettingsSnapshot = api
                 .post_json(
@@ -14888,13 +14963,15 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
                         expected_active_session_id,
                         intercept_enabled: None,
                         websocket_capture_enabled: None,
-                        scope_patterns: Some(scope_patterns),
+                        scope_patterns,
+                        excluded_scope_patterns,
                     },
                 )
                 .await?;
             print_json_with_session(
                 &ScopeOutput {
                     scope_patterns: runtime.scope_patterns,
+                    excluded_scope_patterns: runtime.excluded_scope_patterns,
                 },
                 session_id,
             )
@@ -15970,6 +16047,7 @@ async fn handle_intercept(api: ApiClient, command: InterceptCommand) -> Result<(
                         intercept_enabled: Some(true),
                         websocket_capture_enabled: None,
                         scope_patterns: None,
+                        excluded_scope_patterns: None,
                     },
                 )
                 .await?;
@@ -15987,6 +16065,7 @@ async fn handle_intercept(api: ApiClient, command: InterceptCommand) -> Result<(
                         intercept_enabled: Some(false),
                         websocket_capture_enabled: None,
                         scope_patterns: None,
+                        excluded_scope_patterns: None,
                     },
                 )
                 .await?;
@@ -22298,6 +22377,7 @@ mod tests {
             intercept_enabled: Some(true),
             websocket_capture_enabled: None,
             scope_patterns: None,
+            excluded_scope_patterns: None,
         };
 
         let value = serde_json::to_value(payload).unwrap();
@@ -28452,5 +28532,45 @@ mod tests {
             assert!(payload.hint.unwrap().contains("original operation_id"));
             assert_eq!(payload.details["outcome"], outcome);
         }
+    }
+
+    #[test]
+    fn scope_set_supports_exclude_patterns_and_clear_excludes() {
+        let cmd = command_from_operation_input(
+            "scope.set",
+            &json!({"patterns": ["*.example.com"], "excludes": ["static.example.com"]}),
+        )
+        .unwrap();
+        let preview = super::command_api_preview(&cmd).unwrap();
+        assert_eq!(preview["body"]["scope_patterns"], json!(["*.example.com"]));
+        assert_eq!(
+            preview["body"]["excluded_scope_patterns"],
+            json!(["static.example.com"])
+        );
+
+        let exclude_only =
+            command_from_operation_input("scope.set", &json!({"exclude": "cdn.example.com"}))
+                .unwrap();
+        let exclude_preview = super::command_api_preview(&exclude_only).unwrap();
+        assert!(exclude_preview["body"].get("scope_patterns").is_none());
+        assert_eq!(
+            exclude_preview["body"]["excluded_scope_patterns"],
+            json!(["cdn.example.com"])
+        );
+
+        let clear_excludes =
+            command_from_operation_input("scope.set", &json!({"clear_excludes": true})).unwrap();
+        let clear_preview = super::command_api_preview(&clear_excludes).unwrap();
+        assert_eq!(clear_preview["body"]["excluded_scope_patterns"], json!([]));
+
+        let conflict = command_from_operation_input(
+            "scope.set",
+            &json!({"exclude": "cdn.example.com", "clear_excludes": true}),
+        )
+        .expect_err("conflicting exclude_source must fail");
+        assert_eq!(
+            cli_error_payload("scope.set", &conflict).code,
+            "INVALID_INPUT"
+        );
     }
 }
