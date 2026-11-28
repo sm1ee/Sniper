@@ -2307,6 +2307,7 @@ function bindEvents() {
 
   if (els.interceptSearchInput) {
     els.interceptSearchInput.addEventListener("input", updateInterceptSearch);
+    bindSearchInputMatchNav(els.interceptSearchInput, () => getCMView(activeInterceptCMKey()), () => null);
   }
   if (els.interceptSearchMeta) {
     // Same match-cycling as initCMSearchNavigation, but the target pane depends
@@ -3430,6 +3431,16 @@ function bindEvents() {
       return resBtn?.classList.contains("active") ? els.websocketResponseView : els.websocketRequestView;
     });
     initCMSearchNavigation(els.wsHandshakeSearchMeta, "wsHandshake");
+    if (typeof bindSearchInputMatchNav === "function") {
+      bindSearchInputMatchNav(
+        els.wsHandshakeSearchInput,
+        () => getCMView("wsHandshake"),
+        () => {
+          const resBtn = document.getElementById("wsHandshakeResBtn");
+          return resBtn?.classList.contains("active") ? els.websocketResponseView : els.websocketRequestView;
+        },
+      );
+    }
   }
   bindMessagePaneActivation();
   bindPaneResizer(els.requestResponseResizer, "request-response");
@@ -10370,13 +10381,15 @@ function clearToolsInputs() {
 }
 
 async function pasteIntoDecoder() {
+  const input = document.getElementById("input-value");
+  if (!input) {
+    return;
+  }
   try {
-    const text = await navigator.clipboard.readText();
-    const input = document.getElementById("input-value");
-    if (!input) {
-      return;
+    if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+      throw new Error("Clipboard API unavailable");
     }
-
+    const text = await navigator.clipboard.readText();
     input.value = text;
     input.focus();
     if (typeof window.resizeTextarea === "function") {
@@ -10389,7 +10402,10 @@ async function pasteIntoDecoder() {
     }
   } catch (error) {
     console.error(error);
-    console.warn("Clipboard paste failed. Paste directly into the input field.");
+    input.focus();
+    if (typeof showToast === "function") {
+      showToast("Clipboard paste unavailable here — press ⌘V / Ctrl+V in the input field.", "warning");
+    }
   }
 }
 
@@ -10815,6 +10831,7 @@ function renderSessionSidebar() {
   const focused = document.activeElement;
   const focusedId = focused?.classList?.contains("session-sidebar-row") ? focused.dataset.id : null;
   const focusedGroup = focused?.classList?.contains("session-sidebar-group-toggle") ? focused.dataset.group : null;
+  const focusedSection = focused?.classList?.contains("session-sidebar-group-toggle") ? focused.dataset.section : null;
   const selection = focused?.classList?.contains("session-sidebar-rename")
     ? [focused.selectionStart, focused.selectionEnd] : null;
   // The field being replaced is no longer the editor: its blur must not save.
@@ -10826,10 +10843,13 @@ function renderSessionSidebar() {
     Array.from(list.querySelectorAll(".session-sidebar-row"))
       .find((row) => row.dataset.id === focusedId)?.focus({ preventScroll: true });
   }
-  // A group folded from the keyboard keeps the focus on its name.
+  // A group or section folded from the keyboard keeps the focus on its name.
   if (focusedGroup) {
     Array.from(list.querySelectorAll(".session-sidebar-group-toggle"))
       .find((toggle) => toggle.dataset.group === focusedGroup)?.focus({ preventScroll: true });
+  } else if (focusedSection) {
+    Array.from(list.querySelectorAll(".session-sidebar-group-toggle"))
+      .find((toggle) => toggle.dataset.section === focusedSection)?.focus({ preventScroll: true });
   }
   // After the row: a rename just started takes the focus from it.
   if (editing) wireSessionRenameInput(selection, list);
@@ -13408,6 +13428,8 @@ function findingsArrowNav(direction) {
 async function loadOastCallbacks() {
   const sessionId = currentSessionId();
   const workspaceGeneration = typeof workspaceStateGeneration !== "undefined" ? workspaceStateGeneration : null;
+  const generation = (state._oastLoadGeneration || 0) + 1;
+  state._oastLoadGeneration = generation;
   const [cbRes, statusRes] = await Promise.all([
     fetch(sessionQueryPath("/api/oast/callbacks", sessionId)),
     fetch(sessionQueryPath("/api/oast/status", sessionId)),
@@ -13415,6 +13437,7 @@ async function loadOastCallbacks() {
   await requireOkResponse(cbRes, "Failed to load OAST callbacks.");
   const callbacks = jsonArray(await cbRes.json());
   if (sessionId !== currentSessionId()
+    || state._oastLoadGeneration !== generation
     || (workspaceGeneration !== null && workspaceGeneration !== workspaceStateGeneration)) {
     return;
   }
@@ -13430,6 +13453,7 @@ async function loadOastCallbacks() {
     await requireOkResponse(statusRes, "Failed to load OAST status.");
     const status = await statusRes.json() || {};
     if (sessionId !== currentSessionId()
+      || state._oastLoadGeneration !== generation
       || (workspaceGeneration !== null && workspaceGeneration !== workspaceStateGeneration)) {
       return;
     }
@@ -13499,6 +13523,8 @@ function renderOastDetailLoading() {
 }
 
 function resetOastUiState() {
+  state._oastLoadGeneration = (state._oastLoadGeneration || 0) + 1;
+  state._oastDetailGeneration = (state._oastDetailGeneration || 0) + 1;
   state.oastCallbacks = [];
   state.selectedOastId = null;
   state.oastTokenClearPending = false;
@@ -13520,8 +13546,12 @@ function handleOastActionError(error) {
 
 async function loadOastDetail(id) {
   const sessionId = currentSessionId();
+  const generation = (state._oastDetailGeneration || 0) + 1;
+  state._oastDetailGeneration = generation;
   const response = await fetch(sessionQueryPath(`/api/oast/callbacks/${id}`, sessionId));
-  if (sessionId !== currentSessionId() || state.selectedOastId !== id) {
+  if (sessionId !== currentSessionId()
+    || state.selectedOastId !== id
+    || state._oastDetailGeneration !== generation) {
     return;
   }
   if (!response.ok) {
@@ -13531,7 +13561,9 @@ async function loadOastDetail(id) {
     return;
   }
   const cb = await response.json();
-  if (sessionId !== currentSessionId() || state.selectedOastId !== id) {
+  if (sessionId !== currentSessionId()
+    || state.selectedOastId !== id
+    || state._oastDetailGeneration !== generation) {
     return;
   }
   if (els.oastDetailTitle) els.oastDetailTitle.textContent = `${cb.protocol} from ${cb.remote_addr}`;
@@ -13579,6 +13611,8 @@ async function clearOastCallbacks() {
   if (sessionId !== currentSessionId()) {
     return;
   }
+  state._oastLoadGeneration = (state._oastLoadGeneration || 0) + 1;
+  state._oastDetailGeneration = (state._oastDetailGeneration || 0) + 1;
   state.oastCallbacks = [];
   state.selectedOastId = null;
   renderOastCallbacks();
@@ -13763,6 +13797,8 @@ function bindFindingsEvents() {
     });
   }
   initSearchHitNavigation(els.findingsReqSearchMeta, () => els.findingsReqView);
+  bindSearchInputMatchNav(els.findingsReqSearchInput, () => getCMView("findingsReq"), () => els.findingsReqView);
+  bindSearchInputMatchNav(els.findingsResSearchInput, () => getCMView("findingsRes"), () => els.findingsResView);
   initSearchHitNavigation(els.findingsResSearchMeta, () => els.findingsResView);
   initCMSearchNavigation(els.findingsReqSearchMeta, "findingsReq");
   initCMSearchNavigation(els.findingsResSearchMeta, "findingsRes");
@@ -14262,10 +14298,14 @@ function renderHistoryVirtual() {
       rows.push(`<tr class="history-row ${selected}${tagClass}" data-id="${item.id}">${cells}</tr>`);
     }
 
-    els.historyTableBody.innerHTML =
+    const historyMarkup =
       (topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="${colCount}" style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
       rows.join("") +
       (bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="${colCount}" style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : "");
+    if (els.historyTableBody._rows !== historyMarkup) {
+      els.historyTableBody.innerHTML = historyMarkup;
+      els.historyTableBody._rows = historyMarkup;
+    }
     if (state._historyNoteEditWindow) releaseDetachedHistoryNoteEdits();
 
     if (attempt === 0 && getHistoryRowHeight() !== rowHeight) continue;
@@ -16113,10 +16153,14 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
           `;
     })
     .join("");
-  els.websocketTableBody.innerHTML =
+  const wsSessionMarkup =
     (windowed.topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="7" style="height:${windowed.topPadding}px;padding:0;border:none"></td></tr>` : "") +
     rows +
     (windowed.bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="7" style="height:${windowed.bottomPadding}px;padding:0;border:none"></td></tr>` : "");
+  if (els.websocketTableBody._rows !== wsSessionMarkup) {
+    els.websocketTableBody.innerHTML = wsSessionMarkup;
+    els.websocketTableBody._rows = wsSessionMarkup;
+  }
 
   const measuredRow = els.websocketTableBody.querySelector(".history-row");
   const measured = measuredRow?.getBoundingClientRect().height || 0;
@@ -19309,10 +19353,14 @@ function renderFuzzerResultsVirtual() {
     `);
   }
 
-  els.fuzzerResultsBody.innerHTML =
+  const fuzzerMarkup =
     (topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="6" style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
     rows.join("") +
     (bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="6" style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : "");
+  if (els.fuzzerResultsBody._rows !== fuzzerMarkup) {
+    els.fuzzerResultsBody.innerHTML = fuzzerMarkup;
+    els.fuzzerResultsBody._rows = fuzzerMarkup;
+  }
 
   const measuredRow = els.fuzzerResultsBody.querySelector(".fuzzer-result-row");
   const measured = measuredRow?.getBoundingClientRect().height || 0;
@@ -30364,12 +30412,12 @@ function resolveActiveSearchInput(target) {
     if (els.replayResponseView?.contains(node) || document.getElementById("replayResponseCM")?.contains(node)) {
       if (isVisibleInput(els.replayResponseSearchInput)) return els.replayResponseSearchInput;
     }
-    const findingsReqPane = document.getElementById("findingsReqSearchInput")?.closest(".message-pane, .inspector-pane, .findings-detail-pane");
+    const findingsReqPane = document.getElementById("findingsReqSearchInput")?.closest(".findings-pane, .message-pane, .inspector-pane, .findings-detail-pane");
     if (findingsReqPane?.contains(node)) {
       const input = document.getElementById("findingsReqSearchInput");
       if (isVisibleInput(input)) return input;
     }
-    const findingsResPane = document.getElementById("findingsResSearchInput")?.closest(".message-pane, .inspector-pane, .findings-detail-pane");
+    const findingsResPane = document.getElementById("findingsResSearchInput")?.closest(".findings-pane, .message-pane, .inspector-pane, .findings-detail-pane");
     if (findingsResPane?.contains(node)) {
       const input = document.getElementById("findingsResSearchInput");
       if (isVisibleInput(input)) return input;
@@ -35727,12 +35775,17 @@ function setReplayHeader(name, value, tabId = state.activeReplayTabId) {
 
   // ArrowUp/Down/Home/End: line navigation
   document.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented) return;
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown" && event.key !== "Home" && event.key !== "End") return;
     let view = document.activeElement;
     if (view && !isReadonlyView(view)) {
       view = view.closest?.(".code-view, .simple-code-view");
     }
     if (!view || !isReadonlyView(view)) return;
+    // Allow line navigation inside an open modal (e.g. Compare diff) while
+    // blocking keys from leaking into background panes behind a modal.
+    const activeModal = typeof getActiveModalAction === "function" ? getActiveModalAction() : null;
+    if (activeModal && (!activeModal.modal || typeof activeModal.modal.contains !== "function" || !activeModal.modal.contains(view))) return;
     const lines = getCodeLines(view);
     if (!lines.length) return;
     event.preventDefault();
@@ -35814,8 +35867,8 @@ const sniperCMTheme = CM.EditorView.theme({
     marginLeft: "-2px",
   },
   ".cm-activeLine": {
-    backgroundColor: "rgba(255, 255, 255, 0.07)",
-    outline: "1px solid rgba(255, 255, 255, 0.12)",
+    backgroundColor: "var(--accent-soft, rgba(255, 255, 255, 0.07))",
+    outline: "1px solid var(--line, rgba(255, 255, 255, 0.12))",
     outlineOffset: "-1px",
     borderRadius: "2px",
   },
@@ -35824,7 +35877,7 @@ const sniperCMTheme = CM.EditorView.theme({
     outline: "none",
   },
   ".cm-selectionBackground, ::selection": {
-    backgroundColor: "rgba(255,255,255,0.12) !important",
+    backgroundColor: "var(--selection, rgba(150, 157, 167, 0.22)) !important",
   },
   ".cm-cursor": {
     borderLeftColor: "var(--accent, #e0a050)",
@@ -35843,7 +35896,7 @@ const sniperCMTheme = CM.EditorView.theme({
     padding: "0",
   },
   "&.cm-focused .cm-selectionBackground": {
-    backgroundColor: "rgba(255,255,255,0.15) !important",
+    backgroundColor: "var(--selection, rgba(150, 157, 167, 0.28)) !important",
   },
   "&.cm-focused": {
     outline: "none",
@@ -35886,12 +35939,12 @@ const sniperCMTheme = CM.EditorView.theme({
   ".tok-diff-removed": { color: "var(--danger, #e05252)", background: "rgba(200, 80, 80, 0.12)", textDecoration: "line-through" },
   ".tok-diff-header":  { color: "var(--point, #7d91ab)", fontWeight: "600" },
   /* ── Payload placeholder ── */
-  ".tok-payload":      { color: "#f8d06b", background: "rgba(248, 208, 107, 0.18)", borderRadius: "3px", padding: "0 2px", fontWeight: "600" },
+  ".tok-payload":      { color: "var(--warning, #e0a050)", background: "rgba(201, 169, 110, 0.2)", borderRadius: "3px", padding: "0 2px", fontWeight: "600" },
   ".tok-byte-a7":      { color: "var(--token-plain-color, #cdd2da)", opacity: "0.55" },
   /* ── Search highlight ── */
   ".tok-search-hit":   { background: "rgba(132, 151, 173, 0.42)", borderRadius: "4px", padding: "0 1px", boxShadow: "inset 0 0 0 1px rgba(170, 190, 214, 0.72)" },
   ".tok-search-active": { background: "rgba(201, 169, 110, 0.62)", borderRadius: "4px", padding: "0 1px", boxShadow: "inset 0 0 0 1px rgba(232, 201, 141, 0.9)" },
-  ".tok-finding-evidence-hit": { color: "#f3e7cc", background: "rgba(201, 169, 110, 0.24)", borderRadius: "3px", padding: "0 2px", fontWeight: "700", boxShadow: "0 0 0 1px rgba(201, 169, 110, 0.44), 0 0 0 1px rgba(0, 0, 0, 0.18)" },
+  ".tok-finding-evidence-hit": { color: "var(--text, #f3e7cc)", background: "rgba(201, 169, 110, 0.24)", borderRadius: "3px", padding: "0 2px", fontWeight: "700", boxShadow: "0 0 0 1px rgba(201, 169, 110, 0.44), 0 0 0 1px rgba(0, 0, 0, 0.18)" },
 }, { dark: true });
 
 // ─── HTTP decoration plugin ─────────────────────────────────────────────────
@@ -36603,7 +36656,7 @@ function createBaseExtensions(options = {}) {
         const sel = view.state.selection.main;
         if (sel.from !== sel.to) return false; // has selection → let native copy handle it
         const line = view.state.doc.lineAt(sel.head);
-        navigator.clipboard.writeText(line.text).catch(() => {});
+        copyTextToClipboard(line.text).catch(() => {});
         return true;
       },
     }]));

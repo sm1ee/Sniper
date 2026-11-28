@@ -181,12 +181,12 @@
             <button class="sub-tab" data-proxy-tab="oast">OAST <span class="findings-badge hidden" id="oastBadge"></span></button>
             <button class="sub-tab" data-proxy-tab="proxy-settings">Settings</button>
             <div class="color-tag-filter" id="colorTagFilter">
-              <button class="color-dot-btn" data-color="red" title="Red"><span class="color-dot color-dot-red"></span></button>
-              <button class="color-dot-btn" data-color="orange" title="Orange"><span class="color-dot color-dot-orange"></span></button>
-              <button class="color-dot-btn" data-color="yellow" title="Yellow"><span class="color-dot color-dot-yellow"></span></button>
-              <button class="color-dot-btn" data-color="green" title="Green"><span class="color-dot color-dot-green"></span></button>
-              <button class="color-dot-btn" data-color="blue" title="Blue"><span class="color-dot color-dot-blue"></span></button>
-              <button class="color-dot-btn" data-color="purple" title="Purple"><span class="color-dot color-dot-purple"></span></button>
+              <button class="color-dot-btn" data-color="red" type="button" title="Red" aria-label="Filter red"><span class="color-dot color-dot-red"></span></button>
+              <button class="color-dot-btn" data-color="orange" type="button" title="Orange" aria-label="Filter orange"><span class="color-dot color-dot-orange"></span></button>
+              <button class="color-dot-btn" data-color="yellow" type="button" title="Yellow" aria-label="Filter yellow"><span class="color-dot color-dot-yellow"></span></button>
+              <button class="color-dot-btn" data-color="green" type="button" title="Green" aria-label="Filter green"><span class="color-dot color-dot-green"></span></button>
+              <button class="color-dot-btn" data-color="blue" type="button" title="Blue" aria-label="Filter blue"><span class="color-dot color-dot-blue"></span></button>
+              <button class="color-dot-btn" data-color="purple" type="button" title="Purple" aria-label="Filter purple"><span class="color-dot color-dot-purple"></span></button>
             </div>
           </nav>
 
@@ -575,7 +575,7 @@
                       <button class="ws-tab active" id="wsHandshakeReqBtn" type="button">Request</button>
                       <button class="ws-tab" id="wsHandshakeResBtn" type="button">Response</button>
                     </div>
-                    <button class="ws-swap-btn" id="wsSwapPanes" type="button" title="Swap panels">⇄</button>
+                    <button class="ws-swap-btn" id="wsSwapPanes" type="button" title="Swap panels" aria-label="Swap WebSocket panels">⇄</button>
                   </header>
                   <div class="editor-shell" style="flex:1;min-height:0">
                     <div id="websocketHandshakeCM" class="cm-container" data-editor-label="Captured WebSocket handshake"></div>
@@ -801,7 +801,7 @@
                     <button class="secondary-action findings-jump-btn" id="findingsDetailSendReplay" type="button" title="Send to Replay (⌘ + R)">Replay</button>
                     <button class="secondary-action findings-jump-btn" id="findingsDetailSendFuzzer" type="button" title="Send to Fuzzer">Fuzzer</button>
                     <button class="secondary-action findings-jump-btn" id="findingsDetailJump" type="button">Jump</button>
-                    <button class="utility-button" id="findingsDetailClose" type="button">&times;</button>
+                    <button class="utility-button" id="findingsDetailClose" type="button" aria-label="Close finding detail">&times;</button>
                   </div>
                 </div>
                 <div class="findings-detail-desc" id="findingsDetailDesc"></div>
@@ -837,10 +837,10 @@
 
           <!-- Passive Scan Settings Modal -->
           <div class="modal-backdrop hidden" id="scannerSettingsBackdrop">
-            <div class="modal-card scanner-settings-modal">
+            <div class="modal-card scanner-settings-modal" role="dialog" aria-modal="true" aria-labelledby="scannerSettingsTitle">
               <header class="modal-header">
-                <h3>Detection Rules</h3>
-                <button class="utility-button" id="scannerSettingsClose" type="button">&times;</button>
+                <h3 id="scannerSettingsTitle">Detection Rules</h3>
+                <button class="utility-button" id="scannerSettingsClose" type="button" aria-label="Close detection rules">&times;</button>
               </header>
               <div class="scanner-settings-body">
                 <!-- Built-in rules -->
@@ -2383,7 +2383,7 @@
     </div>
 
     <div class="modal-backdrop hidden" id="compareModal">
-      <div class="modal-card modal-card-wide">
+      <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="compareTitle">
         <header class="modal-header">
           <h2 id="compareTitle">Compare</h2>
           <div class="compare-tabs">
@@ -2473,13 +2473,13 @@
       <div class="context-menu-section">
         <span class="context-menu-label">Color tag</span>
         <div class="context-menu-colors">
-          <button class="color-dot color-dot-red" data-color="red" type="button" title="Red"></button>
-          <button class="color-dot color-dot-orange" data-color="orange" type="button" title="Orange"></button>
-          <button class="color-dot color-dot-yellow" data-color="yellow" type="button" title="Yellow"></button>
-          <button class="color-dot color-dot-green" data-color="green" type="button" title="Green"></button>
-          <button class="color-dot color-dot-blue" data-color="blue" type="button" title="Blue"></button>
-          <button class="color-dot color-dot-purple" data-color="purple" type="button" title="Purple"></button>
-          <button class="color-dot color-dot-none" data-color="" type="button" title="Clear"></button>
+          <button class="color-dot color-dot-red" data-color="red" type="button" title="Red" aria-label="Tag red"></button>
+          <button class="color-dot color-dot-orange" data-color="orange" type="button" title="Orange" aria-label="Tag orange"></button>
+          <button class="color-dot color-dot-yellow" data-color="yellow" type="button" title="Yellow" aria-label="Tag yellow"></button>
+          <button class="color-dot color-dot-green" data-color="green" type="button" title="Green" aria-label="Tag green"></button>
+          <button class="color-dot color-dot-blue" data-color="blue" type="button" title="Blue" aria-label="Tag blue"></button>
+          <button class="color-dot color-dot-purple" data-color="purple" type="button" title="Purple" aria-label="Tag purple"></button>
+          <button class="color-dot color-dot-none" data-color="" type="button" title="Clear" aria-label="Clear color tag"></button>
         </div>
       </div>
       <div class="context-menu-divider hidden" id="contextMenuNotesDivider"></div>

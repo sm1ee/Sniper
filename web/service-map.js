@@ -4190,6 +4190,8 @@
       return Array.isArray(loaded) ? advisoryListMarkup(loaded) : `<p class="service-map-muted">Advisories unavailable.</p>`;
     }
     async function loadAdvisories(entry) {
+      const sessionId = getSessionId();
+      const generation = state.snapshot?.snapshot.generation;
       const key = advisoryKey(entry);
       if (state.advisories.has(key)) return;
       if (state.advisories.size > 200) state.advisories.clear();
@@ -4200,6 +4202,9 @@
         if (response.ok) rows = normalizeAdvisories(await response.json());
       } catch {
         // Shown as unavailable below.
+      }
+      if (destroyed || sessionId !== getSessionId() || generation !== state.snapshot?.snapshot.generation) {
+        return;
       }
       state.advisories.set(key, rows ?? "unavailable");
       renderDetail();
