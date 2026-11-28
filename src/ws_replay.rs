@@ -736,7 +736,7 @@ impl WsReplayStore {
                 writer_abort.abort();
             }
             if let Some(abort) = abort {
-                abort_connection_after_close(abort, graceful_close);
+                abort_connection_after_close(conn.clone(), abort, graceful_close);
             }
         }
         Ok(())
@@ -905,7 +905,7 @@ async fn disconnect_connection_handle(conn: WsReplayConnectionHandle) {
     };
     let writer_abort = (!graceful_close).then(|| c.writer_abort.take()).flatten();
     if let Some(abort) = c.task_abort.take() {
-        abort_connection_after_close(abort, graceful_close);
+        abort_connection_after_close(conn.clone(), abort, graceful_close);
     }
     if let Some(writer_abort) = writer_abort {
         writer_abort.abort();
@@ -919,7 +919,11 @@ impl Default for WsReplayStore {
     }
 }
 
-fn abort_connection_after_close(abort: AbortHandle, graceful_close: bool) {
+fn abort_connection_after_close(
+    conn: WsReplayConnectionHandle,
+    abort: AbortHandle,
+    graceful_close: bool,
+) {
     if !graceful_close {
         abort.abort();
         return;
@@ -927,6 +931,12 @@ fn abort_connection_after_close(abort: AbortHandle, graceful_close: bool) {
     tokio::spawn(async move {
         tokio::time::sleep(WS_REPLAY_CLOSE_GRACE).await;
         abort.abort();
+        // If the peer stalled while flushing the close frame, tear down the
+        // writer task too so `is_terminal()` flips true and the slot can reap.
+        let writer_abort = conn.write().await.writer_abort.take();
+        if let Some(writer_abort) = writer_abort {
+            writer_abort.abort();
+        }
     });
 }
 
@@ -1832,5 +1842,44 @@ mod tests {
                 recorded_index: None
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn graceful_disconnect_aborts_stalled_writer_after_grace_period() {
+        let store = WsReplayStore::new();
+        let id = Uuid::new_v4();
+        let (tx, _rx) = test_channel();
+        let (reader_abort, reader_reg) = AbortHandle::new_pair();
+        let (writer_abort, writer_reg) = AbortHandle::new_pair();
+        let reader_task = tokio::spawn(Abortable::new(std::future::pending::<()>(), reader_reg));
+        let writer_task = tokio::spawn(Abortable::new(std::future::pending::<()>(), writer_reg));
+        let mut conn = test_connection(WsReplayStatus::Connected, Some(tx));
+        conn.task_abort = Some(reader_abort);
+        conn.writer_abort = Some(writer_abort);
+        let handle = Arc::new(RwLock::new(conn));
+        store.connections.write().await.insert(id, handle.clone());
+
+        store.disconnect(id).await.unwrap();
+        assert!(
+            handle.read().await.writer_abort.is_some(),
+            "graceful close should initially leave writer alive to flush the Close frame"
+        );
+
+        let reader_res =
+            tokio::time::timeout(WS_REPLAY_CLOSE_GRACE + Duration::from_secs(1), reader_task)
+                .await
+                .expect("reader aborted after grace")
+                .expect("reader task join");
+        let writer_res =
+            tokio::time::timeout(WS_REPLAY_CLOSE_GRACE + Duration::from_secs(1), writer_task)
+                .await
+                .expect("stalled writer aborted after grace")
+                .expect("writer task join");
+        assert!(reader_res.is_err(), "reader future should be aborted");
+        assert!(
+            writer_res.is_err(),
+            "stalled writer future should be aborted"
+        );
+        assert!(handle.read().await.is_terminal());
     }
 }

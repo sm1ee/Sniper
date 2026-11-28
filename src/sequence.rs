@@ -371,35 +371,106 @@ fn sanitize_sequence_step_result(mut result: StepResult) -> Option<StepResult> {
     Some(result)
 }
 
+fn substitute_variables_bounded(
+    text: &str,
+    variables: &HashMap<String, String>,
+    remaining: &mut usize,
+) -> Result<String> {
+    let mut output = String::with_capacity(text.len().min(*remaining));
+    let mut last_end = 0usize;
+    for captures in SEQUENCE_VARIABLE_REGEX.captures_iter(text) {
+        let whole = captures.get(0).expect("full regex match");
+        let literal = &text[last_end..whole.start()];
+        if literal.len() > *remaining {
+            anyhow::bail!(
+                "expanded request exceeds the {MAX_SEQUENCE_EXPANDED_REQUEST_BYTES} byte limit"
+            );
+        }
+        *remaining -= literal.len();
+        output.push_str(literal);
+
+        let replacement = variables
+            .get(&captures[1])
+            .map(String::as_str)
+            .unwrap_or(whole.as_str());
+        if replacement.len() > *remaining {
+            anyhow::bail!(
+                "expanded request exceeds the {MAX_SEQUENCE_EXPANDED_REQUEST_BYTES} byte limit"
+            );
+        }
+        *remaining -= replacement.len();
+        output.push_str(replacement);
+        last_end = whole.end();
+    }
+    let tail = &text[last_end..];
+    if tail.len() > *remaining {
+        anyhow::bail!(
+            "expanded request exceeds the {MAX_SEQUENCE_EXPANDED_REQUEST_BYTES} byte limit"
+        );
+    }
+    *remaining -= tail.len();
+    output.push_str(tail);
+    Ok(output)
+}
+
+#[cfg(test)]
 fn substitute_variables(text: &str, variables: &HashMap<String, String>) -> String {
-    SEQUENCE_VARIABLE_REGEX
-        .replace_all(text, |captures: &regex::Captures<'_>| {
-            variables
-                .get(&captures[1])
-                .cloned()
-                .unwrap_or_else(|| captures[0].to_string())
-        })
-        .into_owned()
+    let mut remaining = MAX_SEQUENCE_EXPANDED_REQUEST_BYTES;
+    substitute_variables_bounded(text, variables, &mut remaining)
+        .expect("test substitution within budget")
 }
 
 fn apply_variables_to_request(
     request: &EditableRequest,
     variables: &HashMap<String, String>,
-) -> EditableRequest {
+) -> Result<EditableRequest> {
+    // Bound expansion while building strings so repeated large placeholders
+    // cannot OOM before `validate_sequence_expanded_request_budget` runs.
+    // Base64 bodies expand ~4/3 on the wire text before decoding, so scale the
+    // text cap generously for base64 while still keeping a hard memory ceiling.
+    let mut remaining = match request.body_encoding {
+        crate::model::BodyEncoding::Base64 => MAX_SEQUENCE_EXPANDED_REQUEST_BYTES
+            .saturating_mul(4)
+            .saturating_div(3)
+            .saturating_add(1024),
+        crate::model::BodyEncoding::Utf8 => MAX_SEQUENCE_EXPANDED_REQUEST_BYTES,
+    };
+    let fixed = request
+        .scheme
+        .len()
+        .saturating_add(request.method.len())
+        .saturating_add(
+            request
+                .headers
+                .iter()
+                .map(|header| header.name.len())
+                .sum::<usize>(),
+        );
+    if fixed > remaining {
+        anyhow::bail!(
+            "expanded request exceeds the {MAX_SEQUENCE_EXPANDED_REQUEST_BYTES} byte limit"
+        );
+    }
+    remaining -= fixed;
+
+    let host = substitute_variables_bounded(&request.host, variables, &mut remaining)?;
+    let path = substitute_variables_bounded(&request.path, variables, &mut remaining)?;
+    let mut headers = Vec::with_capacity(request.headers.len());
+    for h in &request.headers {
+        headers.push(crate::model::HeaderRecord {
+            name: h.name.clone(),
+            value: substitute_variables_bounded(&h.value, variables, &mut remaining)?,
+        });
+    }
+    let body = substitute_variables_bounded(&request.body, variables, &mut remaining)?;
+
     let mut applied = EditableRequest {
         scheme: request.scheme.clone(),
-        host: substitute_variables(&request.host, variables),
+        host,
         method: request.method.clone(),
-        path: substitute_variables(&request.path, variables),
-        headers: request
-            .headers
-            .iter()
-            .map(|h| crate::model::HeaderRecord {
-                name: h.name.clone(),
-                value: substitute_variables(&h.value, variables),
-            })
-            .collect(),
-        body: substitute_variables(&request.body, variables),
+        path,
+        headers,
+        body,
         body_encoding: request.body_encoding.clone(),
         preview_truncated: request.preview_truncated,
     };
@@ -412,7 +483,7 @@ fn apply_variables_to_request(
         applied.host = host;
     }
     applied.normalize_content_length();
-    applied
+    Ok(applied)
 }
 
 fn expanded_sequence_request_bytes(request: &EditableRequest) -> Result<usize> {
@@ -564,7 +635,23 @@ pub async fn run_sequence(
         .await;
 
     for step in &definition.steps {
-        let request = apply_variables_to_request(&step.request, &variables);
+        let request = match apply_variables_to_request(&step.request, &variables) {
+            Ok(request) => request,
+            Err(error) => {
+                let message = format!("Sequence step {} {error}", step.label);
+                step_results.push(StepResult {
+                    step_id: step.id,
+                    label: step.label.clone(),
+                    transaction_id: None,
+                    status: None,
+                    duration_ms: None,
+                    extracted: HashMap::new(),
+                    error: Some(message),
+                });
+                failed = true;
+                break;
+            }
+        };
         if let Err(error) = crate::api::validate_runnable_editable_request(&request) {
             let message = format!(
                 "Sequence step {} produced an invalid request after variable substitution: {error}",
@@ -986,11 +1073,33 @@ mod tests {
             "x".repeat((MAX_SEQUENCE_EXPANDED_REQUEST_BYTES / 2) + 1),
         )]);
 
-        let applied = apply_variables_to_request(&request, &variables);
-        let error = validate_sequence_expanded_request_budget("send", &applied).unwrap_err();
+        let error = apply_variables_to_request(&request, &variables)
+            .and_then(|applied| validate_sequence_expanded_request_budget("send", &applied))
+            .unwrap_err();
 
         assert!(error.to_string().contains("expanded request"));
         assert!(error.to_string().contains("byte limit"));
+    }
+
+    #[test]
+    fn sequence_variable_substitution_enforces_budget_before_allocating_repeated_values() {
+        let request = EditableRequest {
+            scheme: "https".to_string(),
+            host: "example.com".to_string(),
+            method: "POST".to_string(),
+            path: "/".to_string(),
+            headers: vec![],
+            body: "{{big}}".repeat(10),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        };
+        let variables = HashMap::from([(
+            "big".to_string(),
+            "a".repeat(MAX_SEQUENCE_EXPANDED_REQUEST_BYTES / 2),
+        )]);
+        let error = apply_variables_to_request(&request, &variables)
+            .expect_err("bounded substitution must fail as soon as budget is exceeded");
+        assert!(error.to_string().contains("expanded request"));
     }
 
     #[test]
@@ -1024,7 +1133,7 @@ mod tests {
         };
         let variables = HashMap::from([("host".to_string(), "new.example".to_string())]);
 
-        let applied = apply_variables_to_request(&request, &variables);
+        let applied = apply_variables_to_request(&request, &variables).unwrap();
 
         assert_eq!(applied.host, "new.example");
         assert_eq!(
@@ -1062,7 +1171,7 @@ mod tests {
         };
         let variables = HashMap::from([("token".to_string(), "abcd".to_string())]);
 
-        let applied = apply_variables_to_request(&request, &variables);
+        let applied = apply_variables_to_request(&request, &variables).unwrap();
 
         assert_eq!(applied.body, "q=abcd");
         assert_eq!(

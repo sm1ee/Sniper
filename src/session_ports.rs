@@ -100,6 +100,10 @@ struct OwnAddrs {
     session_ports: Vec<SocketAddr>,
     /// Session ports that are being opened; see `OwnListeners::announce`.
     opening: Vec<SocketAddr>,
+    /// Active TCP/UDP capture relay listeners; refused to remote clients and
+    /// treated as own listeners so a remote proxy client cannot pivot through
+    /// loopback into a local-only or allowlisted relay.
+    capture_listeners: Vec<SocketAddr>,
     held: Vec<u16>,
 }
 
@@ -116,6 +120,26 @@ impl Drop for Announced {
         let mut own = self.own.write();
         if let Some(index) = own.opening.iter().position(|addr| *addr == self.addr) {
             own.opening.swap_remove(index);
+        }
+    }
+}
+
+/// Keeps a TCP/UDP capture listener address registered in `OwnListeners` until
+/// the listener task exits and drops the guard.
+pub(crate) struct GuardedCaptureListener {
+    own: OwnListeners,
+    addr: SocketAddr,
+}
+
+impl Drop for GuardedCaptureListener {
+    fn drop(&mut self) {
+        let mut own = self.own.write();
+        if let Some(index) = own
+            .capture_listeners
+            .iter()
+            .position(|addr| *addr == self.addr)
+        {
+            own.capture_listeners.swap_remove(index);
         }
     }
 }
@@ -158,6 +182,14 @@ impl OwnListeners {
         }
     }
 
+    pub(crate) fn guard_capture_listener(&self, addr: SocketAddr) -> GuardedCaptureListener {
+        self.write().capture_listeners.push(addr);
+        GuardedCaptureListener {
+            own: self.clone(),
+            addr,
+        }
+    }
+
     /// The proxy listeners a request can lead back into: the main one and
     /// every session port that is open or being opened. The main listener's
     /// address is left out while that listener is down, because another
@@ -167,23 +199,37 @@ impl OwnListeners {
         Self::with_ports(own.main.filter(|_| !own.main_down), &own)
     }
 
-    /// Every listener a request can lead back into: the UI and `proxies`.
+    /// Every listener a request can lead back into: the UI, `proxies`, and
+    /// active TCP/UDP capture listeners.
     pub fn all(&self) -> Vec<SocketAddr> {
-        let ui = self.read().ui;
-        ui.into_iter().chain(self.proxies()).collect()
+        let own = self.read();
+        let mut all: Vec<SocketAddr> = own.ui.into_iter().collect();
+        for addr in Self::with_ports(own.main.filter(|_| !own.main_down), &own)
+            .into_iter()
+            .chain(own.capture_listeners.iter().copied())
+        {
+            if !all.contains(&addr) {
+                all.push(addr);
+            }
+        }
+        all
     }
 
-    /// What a client on another machine is refused: the UI and every proxy
-    /// address, the main listener's also while that listener is down. The
-    /// connections it accepted live on after it stops accepting. A client
-    /// that keeps one could open a tunnel to the address then, send nothing
-    /// until the listener is back, and arrive on it as a local client.
+    /// What a client on another machine is refused: the UI, every proxy
+    /// address (the main listener's also while that listener is down), and
+    /// every active capture relay listener.
     pub fn refused_to_remote(&self) -> Vec<SocketAddr> {
         let own = self.read();
-        own.ui
+        let mut refused: Vec<SocketAddr> = own.ui.into_iter().collect();
+        for addr in Self::with_ports(own.main, &own)
             .into_iter()
-            .chain(Self::with_ports(own.main, &own))
-            .collect()
+            .chain(own.capture_listeners.iter().copied())
+        {
+            if !refused.contains(&addr) {
+                refused.push(addr);
+            }
+        }
+        refused
     }
 
     fn with_ports(main: Option<SocketAddr>, own: &OwnAddrs) -> Vec<SocketAddr> {
@@ -2414,5 +2460,24 @@ mod tests {
 
         let reopened = bind_exclusive(addr).await.unwrap();
         assert_eq!(reopened.local_addr().unwrap(), addr);
+    }
+
+    #[test]
+    fn capture_listener_guard_announces_and_cleans_up_own_listeners() {
+        let own = OwnListeners::default();
+        own.set_ui("127.0.0.1:8899".parse().unwrap());
+        own.set_main("127.0.0.1:8080".parse().unwrap());
+        let capture: SocketAddr = "127.0.0.1:9444".parse().unwrap();
+        assert!(!own.all().contains(&capture));
+        assert!(!own.refused_to_remote().contains(&capture));
+
+        let guard = own.guard_capture_listener(capture);
+        assert!(own.all().contains(&capture));
+        assert!(own.refused_to_remote().contains(&capture));
+        assert!(!own.proxies().contains(&capture));
+
+        drop(guard);
+        assert!(!own.all().contains(&capture));
+        assert!(!own.refused_to_remote().contains(&capture));
     }
 }

@@ -1291,10 +1291,13 @@ fn handle_new_window_request(url: &str, ui_origin: &str) -> bool {
 }
 
 fn is_blocked_desktop_navigation_scheme(url: &str) -> bool {
+    // Fail closed before calling OS `webbrowser::open`: only explicit http(s)
+    // URLs with a host may leave the WebView; custom OS protocol handlers and
+    // unparseable paths (such as UNC paths) are rejected.
     let Ok(parsed) = Url::parse(url) else {
-        return false;
+        return true;
     };
-    matches!(parsed.scheme(), "data" | "javascript" | "file")
+    !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host()
 }
 
 /// Where a download from the page (Render's Download) is saved. WebKit
@@ -2027,5 +2030,32 @@ mod tests {
             "http://127.0.0.1:3000/popup",
             "http://127.0.0.1:3000",
         ));
+    }
+
+    #[test]
+    fn desktop_navigation_scheme_allowlist_is_fail_closed() {
+        assert!(!is_blocked_desktop_navigation_scheme(
+            "https://example.com/a"
+        ));
+        assert!(!is_blocked_desktop_navigation_scheme("http://example.com"));
+        for blocked in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<h1>x</h1>",
+            "smb://example.com/share",
+            "ssh://example.com",
+            "tel:+15550100",
+            "ws://example.com/socket",
+            "custom-app://open",
+            "about:blank",
+            "http://",
+            "https://",
+            "not a url",
+        ] {
+            assert!(
+                is_blocked_desktop_navigation_scheme(blocked),
+                "{blocked} must be blocked"
+            );
+        }
     }
 }

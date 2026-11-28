@@ -488,12 +488,10 @@ enum TransactionJournalCommand {
         ack: Option<oneshot::Sender<io::Result<()>>>,
     },
     Rotate {
-        ack: mpsc::Sender<io::Result<()>>,
+        ack: oneshot::Sender<io::Result<()>>,
     },
     #[cfg(test)]
-    StopForTest {
-        ack: mpsc::Sender<()>,
-    },
+    StopForTest { ack: mpsc::Sender<()> },
 }
 
 /// A private publication fence, unrelated to persisted rows or evidence tokens.
@@ -3614,7 +3612,7 @@ impl TransactionStore {
         let inner = self.inner.read().await;
         inner.require_resolved_bodies()?;
         let journal_rotation_confirmed = match &self.journal_tx {
-            Some(tx) => match rotate_transaction_journal(tx) {
+            Some(tx) => match rotate_transaction_journal(tx).await {
                 Ok(()) => self.storage_dir.is_some(),
                 Err(JournalRotationError::SendDisconnected) => {
                     if let Some(storage_dir) = &self.storage_dir {
@@ -4588,13 +4586,13 @@ enum JournalRotationError {
     Writer(io::Error),
 }
 
-fn rotate_transaction_journal(
+async fn rotate_transaction_journal(
     tx: &mpsc::Sender<TransactionJournalCommand>,
 ) -> Result<(), JournalRotationError> {
-    let (ack, rx) = mpsc::channel();
+    let (ack, rx) = oneshot::channel();
     tx.send(TransactionJournalCommand::Rotate { ack })
         .map_err(|_| JournalRotationError::SendDisconnected)?;
-    rx.recv()
+    rx.await
         .map_err(|_| JournalRotationError::AckLost)?
         .map_err(JournalRotationError::Writer)
 }

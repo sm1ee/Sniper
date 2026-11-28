@@ -2261,6 +2261,23 @@ impl TcpCapture {
                 anyhow::bail!("TCP history requires recovery before capture can start");
             }
         }
+        // Announce the planned address before binding so a remote proxy client
+        // cannot race into the new listener's backlog via loopback.
+        let planned_addr = std::net::SocketAddr::from((
+            if settings.remote {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                Ipv4Addr::LOCALHOST
+            },
+            settings.local_port,
+        ));
+        let pre_bind_guard = (settings.local_port != 0)
+            .then(|| {
+                self.runtime
+                    .get()
+                    .map(|runtime| runtime.own_listeners().guard_capture_listener(planned_addr))
+            })
+            .flatten();
         let bound = if settings.protocol == Protocol::Udp {
             if settings.remote {
                 bind_udp_every_interface(settings.local_port)
@@ -2282,11 +2299,23 @@ impl TcpCapture {
                 anyhow::anyhow!("Could not bind local port {}. Check the port and local permissions.", settings.local_port)
             }
         })?;
+        let actual_addr = match &listener {
+            Bound::Tcp(tcp) => tcp.local_addr().ok(),
+            Bound::Udp(udp) => udp.local_addr().ok(),
+        };
+        let listener_guard = match actual_addr {
+            Some(addr) if pre_bind_guard.is_none() || addr != planned_addr => self
+                .runtime
+                .get()
+                .map(|runtime| runtime.own_listeners().guard_capture_listener(addr)),
+            _ => None,
+        };
         let (stop, receiver) = watch::channel(false);
         let capture = self.clone();
         let refused = Arc::new(AtomicU64::new(0));
         let counted = refused.clone();
         let task = tokio::spawn(async move {
+            let _guards = (pre_bind_guard, listener_guard);
             match listener {
                 Bound::Tcp(listener) => capture.serve(listener, settings, counted, receiver).await,
                 Bound::Udp(socket) => capture.serve_udp(socket, settings, counted, receiver).await,
@@ -2365,7 +2394,17 @@ impl TcpCapture {
         // Clone one payload at a time rather than doubling a full history's
         // memory while retrying a storage outage.
         for id in ids {
-            let mut record = self.history.lock().unwrap().records[&id].clone();
+            let Some(mut record) = self
+                .history
+                .lock()
+                .unwrap()
+                .records
+                .get(&id)
+                .filter(|record| !record.durable)
+                .cloned()
+            else {
+                continue;
+            };
             record.durable = true;
             if self.persist(&record).await {
                 if let Some(saved) = self.history.lock().unwrap().records.get_mut(&record.id) {
@@ -3425,6 +3464,28 @@ async fn open_upstream(
     guarded: &[std::net::SocketAddr],
 ) -> Result<(TcpStream, bool), TcpFailure> {
     if let Some(proxy) = proxy.filter(|proxy| routes_through(proxy, &settings.target_host)) {
+        // Check local resolution when available so hostnames resolving to
+        // Sniper's own listeners or this relay cannot bypass guards via a local
+        // upstream proxy. Keep proxy-only internal hostnames working if local
+        // DNS does not resolve them.
+        if let Ok(resolved) = connection_stage(
+            tokio::net::lookup_host((settings.target_host.as_str(), settings.target_port)),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        {
+            let addresses: Vec<_> = resolved.collect();
+            if addresses
+                .iter()
+                .any(|address| targets_self_listener(*address, settings))
+            {
+                return Err(TcpFailure::SelfTarget);
+            }
+            if reaches_guarded(&addresses, guarded) {
+                return Err(TcpFailure::GuardedTarget);
+            }
+        }
         // The proxy's own errors can name hosts; only the code is kept.
         return proxy
             .connect(&settings.target_host, settings.target_port)

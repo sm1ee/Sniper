@@ -856,17 +856,37 @@ impl AppState {
         if !self.sessions.contains_session(id) {
             anyhow::bail!("session {id} was not found");
         }
-        let mut read_only_contexts = self.read_only_session_contexts.lock().await;
-        if let Some(session) = read_only_contexts.get(&id) {
-            if self.sessions.contains_session(id) {
-                return Ok(session.clone());
+        {
+            let mut read_only_contexts = self.read_only_session_contexts.lock().await;
+            if let Some(session) = read_only_contexts.get(&id) {
+                if self.sessions.contains_session(id) {
+                    return Ok(session.clone());
+                }
+                read_only_contexts.remove(&id);
             }
-            read_only_contexts.remove(&id);
         }
         if !self.sessions.contains_session(id) {
             anyhow::bail!("session {id} was not found");
         }
-        let session = self.sessions.load_context_read_only(id)?;
+        let sessions = self.sessions.clone();
+        let session = tokio::task::spawn_blocking(move || sessions.load_context_read_only(id))
+            .await
+            .context("session read-only loader panicked")??;
+        {
+            let contexts = self.session_contexts.lock().await;
+            if let Some(writable) = contexts.get(&id) {
+                if self.sessions.contains_session(id) {
+                    return Ok(writable.clone());
+                }
+            }
+        }
+        let mut read_only_contexts = self.read_only_session_contexts.lock().await;
+        if !self.sessions.contains_session(id) {
+            anyhow::bail!("session {id} was not found");
+        }
+        if let Some(existing) = read_only_contexts.get(&id) {
+            return Ok(existing.clone());
+        }
         self.bind_upstream_peer_durability(&session);
         read_only_contexts.insert(id, session.clone());
         Ok(session)
@@ -895,19 +915,32 @@ impl AppState {
         id: uuid::Uuid,
     ) -> Result<Arc<SessionContext>> {
         self.read_only_session_contexts.lock().await.remove(&id);
-        let mut contexts = self.session_contexts.lock().await;
-        if let Some(session) = contexts.get(&id) {
-            if self.sessions.contains_session(id) {
-                return Ok(session.clone());
+        {
+            let mut contexts = self.session_contexts.lock().await;
+            if let Some(session) = contexts.get(&id) {
+                if self.sessions.contains_session(id) {
+                    return Ok(session.clone());
+                }
+                contexts.remove(&id);
             }
-            contexts.remove(&id);
         }
+        if !self.sessions.contains_session(id) {
+            self.remove_session_operation_lock(id).await;
+            anyhow::bail!("session {id} was not found");
+        }
+        let sessions = self.sessions.clone();
+        let session = tokio::task::spawn_blocking(move || sessions.load_context(id))
+            .await
+            .context("session context loader panicked")??;
+        let mut contexts = self.session_contexts.lock().await;
         if !self.sessions.contains_session(id) {
             drop(contexts);
             self.remove_session_operation_lock(id).await;
             anyhow::bail!("session {id} was not found");
         }
-        let session = self.sessions.load_context(id)?;
+        if let Some(existing) = contexts.get(&id) {
+            return Ok(existing.clone());
+        }
         self.bind_upstream_peer_durability(&session);
         contexts.insert(id, session.clone());
         self.start_history_retention_worker(&session);
@@ -1701,7 +1734,7 @@ impl AppState {
                         // inside one registers its own work and would still be holding
                         // the session here — so close them rather than making the user
                         // confirm on every single switch. The client reconnects.
-                        if crate::proxy::session_has_active_proxy_work(session_id) {
+                        if crate::proxy::session_only_has_idle_tunnels(session_id) {
                             let closed = crate::proxy::abort_session_idle_tunnels(session_id);
                             if closed > 0 {
                                 tracing::info!(
@@ -1743,28 +1776,33 @@ impl AppState {
                     .await
                     .remove(&current_id);
                 self.read_only_session_contexts.lock().await.remove(&id);
-                {
-                    let mut contexts = self.session_contexts.lock().await;
-                    if let Some(session) = contexts.get(&id) {
-                        session.clone()
-                    } else {
-                        // Work in a session runs in its context, which is
-                        // cached from then on. Should it ever not be, loading
-                        // one here would put a second writable context on the
-                        // session's directory.
-                        if crate::proxy::session_has_active_proxy_work(id) {
-                            anyhow::bail!(
-                                "cannot record into a session that has work in flight and no loaded context ({})",
-                                crate::proxy::describe_session_proxy_work(id)
-                            );
-                        }
-                        let session = self.sessions.load_context(id)?;
-                        // Bound here and not only once the switch is
-                        // committed: it stays cached when that fails.
-                        self.bind_upstream_peer_durability(&session);
-                        contexts.insert(id, session.clone());
-                        session
+                let cached = {
+                    let contexts = self.session_contexts.lock().await;
+                    contexts.get(&id).cloned()
+                };
+                if let Some(session) = cached {
+                    session
+                } else {
+                    // Work in a session runs in its context, which is
+                    // cached from then on. Should it ever not be, loading
+                    // one here would put a second writable context on the
+                    // session's directory.
+                    if crate::proxy::session_has_active_proxy_work(id) {
+                        anyhow::bail!(
+                            "cannot record into a session that has work in flight and no loaded context ({})",
+                            crate::proxy::describe_session_proxy_work(id)
+                        );
                     }
+                    let sessions = self.sessions.clone();
+                    let session = tokio::task::spawn_blocking(move || sessions.load_context(id))
+                        .await
+                        .context("session context loader panicked")??;
+                    // Bound here and not only once the switch is
+                    // committed: it stays cached when that fails.
+                    self.bind_upstream_peer_durability(&session);
+                    let mut contexts = self.session_contexts.lock().await;
+                    contexts.insert(id, session.clone());
+                    session
                 }
             } else {
                 current.clone()
@@ -2353,8 +2391,12 @@ impl AppState {
     }
 
     pub async fn set_active_ui_addr(&self, addr: SocketAddr) {
-        *self.active_ui_addr.write().await = addr;
-        self.own_listeners.set_ui(addr);
+        self.set_active_ui_addrs(addr, addr).await;
+    }
+
+    pub async fn set_active_ui_addrs(&self, bound: SocketAddr, advertised: SocketAddr) {
+        *self.active_ui_addr.write().await = advertised;
+        self.own_listeners.set_ui(bound);
     }
 
     pub async fn set_proxy_task(&self, handle: JoinHandle<()>) {

@@ -138,6 +138,17 @@ impl UpstreamProxy {
         }
     }
 
+    /// Verifies an enabled upstream proxy is still well-formed and does not loop
+    /// back into one of Sniper's own listeners (including session ports opened
+    /// after a pooled HTTP client was first built).
+    pub(crate) fn check_ready(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.validate()?;
+        self.refuse_own_listener()
+    }
+
     pub fn apply(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
         let builder = builder.no_proxy();
         if !self.enabled {

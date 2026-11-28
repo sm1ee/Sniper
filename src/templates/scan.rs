@@ -272,6 +272,9 @@ struct RunningScan {
 pub struct TemplateScanStore {
     snapshot: Mutex<TemplateScanSnapshot>,
     running: Mutex<Option<RunningScan>>,
+    /// Serializes `stop()` calls so shutdown or session deletion waits until an
+    /// in-progress stop has actually joined the worker task.
+    stop_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     stores_started: AtomicUsize,
     /// Held while the auto scan starts its next origin, so two starts do not
@@ -291,6 +294,7 @@ impl TemplateScanStore {
         Self {
             snapshot: Mutex::new(snapshot),
             running: Mutex::new(None),
+            stop_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             stores_started: AtomicUsize::new(0),
             pump: tokio::sync::Mutex::new(()),
@@ -345,6 +349,7 @@ impl TemplateScanStore {
     /// flight are dropped at once; a match being stored is finished, unless
     /// it takes longer than the grace period. True when a job was running.
     pub async fn stop(&self, id: Option<Uuid>) -> bool {
+        let _stop_guard = self.stop_lock.lock().await;
         let running = {
             let mut guard = self.running.lock().unwrap();
             if id.is_some_and(|id| guard.as_ref().is_none_or(|job| job.id != id)) {
@@ -352,20 +357,42 @@ impl TemplateScanStore {
             }
             guard.take()
         };
-        let Some(mut running) = running else {
+        let Some(running) = running else {
             return false;
         };
-        let _ = running.cancel.send(true);
-        if tokio::time::timeout(STOP_GRACE, &mut running.task)
+        struct RestoreScanOnCancel<'a> {
+            slot: &'a Mutex<Option<RunningScan>>,
+            running: Option<RunningScan>,
+        }
+        impl Drop for RestoreScanOnCancel<'_> {
+            fn drop(&mut self) {
+                if let Some(running) = self.running.take() {
+                    running.task.abort();
+                    let mut guard = self.slot.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(running);
+                    }
+                }
+            }
+        }
+        let running_id = running.id;
+        let mut guard = RestoreScanOnCancel {
+            slot: &self.running,
+            running: Some(running),
+        };
+        let active = guard.running.as_mut().expect("running scan set");
+        let _ = active.cancel.send(true);
+        if tokio::time::timeout(STOP_GRACE, &mut active.task)
             .await
             .is_err()
         {
-            running.task.abort();
-            let _ = (&mut running.task).await;
+            active.task.abort();
+            let _ = (&mut active.task).await;
         }
+        guard.running.take();
         // No worker writes after this returns; one that was aborted could not
         // mark its job.
-        self.update(running.id, |job| {
+        self.update(running_id, |job| {
             if job.status == "running" {
                 job.status = "cancelled".into();
                 job.finished_at = Some(Utc::now());
@@ -1001,36 +1028,30 @@ pub fn pump(
         let _pumping = session.template_scans.pump.lock().await;
         loop {
             let metas = state.templates.auto_selection();
+            // Resolve runnable templates BEFORE popping queued origins so
+            // origins are not permanently marked scanned while OAST or risk
+            // filters leave zero templates runnable.
+            let (metas, excluded) = apply_risks(metas, &HashSet::new());
+            let (oast, metas, oast_unavailable) = with_oast(&session, metas).await;
+            if metas.is_empty() {
+                return;
+            }
             let (origin, hosts, rate, concurrency) = {
                 let mut snapshot = session.template_scans.snapshot.lock().unwrap();
-                if metas.is_empty()
-                    || !snapshot.auto.enabled
-                    || snapshot.jobs.iter().any(|job| job.status == "running")
+                if !snapshot.auto.enabled || snapshot.jobs.iter().any(|job| job.status == "running")
                 {
                     return;
                 }
                 let Some(origin) = snapshot.auto.queued.pop_front() else {
                     return;
                 };
-                let auto = &mut snapshot.auto;
-                if !auto.scanned.contains(&origin) {
-                    auto.scanned.push_back(origin.clone());
-                    if auto.scanned.len() > MAX_AUTO_SCANNED {
-                        auto.scanned.pop_front();
-                    }
-                }
+                let auto = &snapshot.auto;
                 (origin, auto.hosts.clone(), auto.rate, auto.concurrency)
             };
-            session.schedule_state_persist();
             let Ok(target) = parse_target(&origin) else {
+                session.schedule_state_persist();
                 continue;
             };
-            // It sends what a scan sends by default: a risky template stays out.
-            let (metas, excluded) = apply_risks(metas, &HashSet::new());
-            let (oast, metas, oast_unavailable) = with_oast(&session, metas).await;
-            if metas.is_empty() {
-                continue;
-            }
             let mut warnings = Vec::new();
             if !excluded.is_empty() {
                 let risks: Vec<String> = excluded
@@ -1060,7 +1081,19 @@ pub fn pump(
                 warnings,
             };
             match launch(&state, &session, plan).await {
-                Ok(_) => return,
+                Ok(_) => {
+                    let mut snapshot = session.template_scans.snapshot.lock().unwrap();
+                    let auto = &mut snapshot.auto;
+                    if !auto.scanned.contains(&origin) {
+                        auto.scanned.push_back(origin);
+                        if auto.scanned.len() > MAX_AUTO_SCANNED {
+                            auto.scanned.pop_front();
+                        }
+                    }
+                    drop(snapshot);
+                    session.schedule_state_persist();
+                    return;
+                }
                 // A scan the operator started got in first; the host waits
                 // for it to end, as one it takes over from does.
                 Err(_) if session.template_scans.is_running() => {
@@ -1068,6 +1101,7 @@ pub fn pump(
                     return;
                 }
                 Err((_, Json(error))) => {
+                    session.schedule_state_persist();
                     session
                         .event_log
                         .push(
@@ -1741,8 +1775,14 @@ impl Run {
                             continue;
                         }
                         let values = run.values();
-                        let waiting =
-                            (!oast_ids.is_empty()).then(|| (hops[0].clone(), values.clone()));
+                        // Judge late OAST callbacks against the final redirect
+                        // hop, matching `judge()`'s order.
+                        let waiting = (!oast_ids.is_empty()).then(|| {
+                            (
+                                hops.last().cloned().expect("non-empty hops"),
+                                values.clone(),
+                            )
+                        });
                         let judged = self
                             .judge(
                                 template,
@@ -1956,14 +1996,18 @@ impl Run {
             name: "Host".into(),
             value: authority.to_string(),
         }];
+        let downgraded_scheme =
+            target.scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("https");
         for (name, value) in template_headers {
-            // Go keeps credentials to the host they were meant for, and a body
-            // a redirect dropped takes its description along.
+            // Go keeps credentials to the host and transport security they were
+            // meant for, and a body a redirect dropped takes its description along.
             let credential =
                 name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie");
             let describes_body = name.eq_ignore_ascii_case("content-type")
                 || name.eq_ignore_ascii_case("content-length");
-            if (credential && host != target.host) || (describes_body && body_dropped) {
+            if (credential && (host != target.host || downgraded_scheme))
+                || (describes_body && body_dropped)
+            {
                 continue;
             }
             headers.push(HeaderRecord {
@@ -1986,11 +2030,14 @@ impl Run {
                 });
             }
         }
-        let cookies: Vec<String> = jar
-            .iter()
-            .filter(|(owner, _, _)| *owner == host)
-            .map(|(_, name, value)| format!("{name}={value}"))
-            .collect();
+        let cookies: Vec<String> = if downgraded_scheme {
+            Vec::new()
+        } else {
+            jar.iter()
+                .filter(|(owner, _, _)| *owner == host)
+                .map(|(_, name, value)| format!("{name}={value}"))
+                .collect()
+        };
         if !cookies.is_empty() {
             headers.push(HeaderRecord {
                 name: "Cookie".into(),
@@ -2052,6 +2099,12 @@ impl Run {
             Some(port) => format!("{name}:{port}"),
             None => name.to_string(),
         };
+        // Never follow an HTTPS -> HTTP downgrade redirect, which would leak
+        // requests or credentials in cleartext to an unrequested transport.
+        if is_scheme_downgrade(scheme, next.scheme()) {
+            not_followed();
+            return None;
+        }
         // `host-redirects` stays on the host the chain started on, as Nuclei's
         // does; that is the template's choice, not a Scope stop.
         if follow == Follow::SameHost && !next_authority.eq_ignore_ascii_case(&target.authority) {
@@ -2353,6 +2406,10 @@ impl Run {
         }
         self.session.schedule_state_persist();
     }
+}
+
+fn is_scheme_downgrade(from: &str, to: &str) -> bool {
+    from.eq_ignore_ascii_case("https") && !to.eq_ignore_ascii_case("https")
 }
 
 #[cfg(test)]
@@ -4258,5 +4315,14 @@ mod tests {
             left_out_unread(2),
             "2 templates could not be read from the library and were not sent."
         );
+    }
+
+    #[test]
+    fn scheme_downgrade_check_rejects_https_to_http_transitions() {
+        assert!(is_scheme_downgrade("https", "http"));
+        assert!(is_scheme_downgrade("HTTPS", "http"));
+        assert!(!is_scheme_downgrade("https", "https"));
+        assert!(!is_scheme_downgrade("http", "https"));
+        assert!(!is_scheme_downgrade("http", "http"));
     }
 }

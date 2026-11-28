@@ -390,6 +390,10 @@ pub struct FuzzerStore {
     max_entries: usize,
     attacks: RwLock<VecDeque<FuzzerAttackRecord>>,
     running: StdMutex<Option<RunningSlot>>,
+    /// Serializes `stop()` calls so a concurrent shutdown or session deletion
+    /// waits until the running worker has actually joined instead of seeing an
+    /// already-emptied `running` slot.
+    stop_lock: tokio::sync::Mutex<()>,
 }
 
 impl FuzzerStore {
@@ -404,6 +408,7 @@ impl FuzzerStore {
             max_entries,
             attacks: RwLock::new(attacks),
             running: StdMutex::new(None),
+            stop_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -503,7 +508,7 @@ impl FuzzerStore {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.lock().unwrap().is_some()
+        self.running.lock().unwrap().is_some() || self.stop_lock.try_lock().is_err()
     }
 
     fn clear_running(&self, id: Uuid) {
@@ -519,6 +524,7 @@ impl FuzzerStore {
     /// Not under the session's mutation guard: storing an exchange persists
     /// the session, which takes it.
     pub async fn stop(&self, id: Option<Uuid>) -> bool {
+        let _stop_guard = self.stop_lock.lock().await;
         let slot = {
             let mut guard = self.running.lock().unwrap();
             if id.is_some_and(|id| guard.as_ref().is_none_or(|slot| slot.id() != id)) {
@@ -529,7 +535,7 @@ impl FuzzerStore {
         let Some(slot) = slot else {
             return false;
         };
-        let Some(mut running) = (match slot {
+        let running = match slot {
             RunningSlot::Starting(starting_id) => {
                 self.update(starting_id, |record| {
                     if record.running {
@@ -539,20 +545,40 @@ impl FuzzerStore {
                 .await;
                 return true;
             }
-            RunningSlot::Active(running) => Some(running),
-        }) else {
-            return false;
+            RunningSlot::Active(running) => running,
         };
-        let _ = running.cancel.send(true);
-        if tokio::time::timeout(STOP_GRACE, &mut running.task)
+        struct RestoreRunningOnCancel<'a> {
+            slot: &'a StdMutex<Option<RunningSlot>>,
+            running: Option<RunningAttack>,
+        }
+        impl Drop for RestoreRunningOnCancel<'_> {
+            fn drop(&mut self) {
+                if let Some(running) = self.running.take() {
+                    running.task.abort();
+                    let mut guard = self.slot.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(RunningSlot::Active(running));
+                    }
+                }
+            }
+        }
+        let running_id = running.id;
+        let mut guard = RestoreRunningOnCancel {
+            slot: &self.running,
+            running: Some(running),
+        };
+        let active = guard.running.as_mut().expect("running slot set");
+        let _ = active.cancel.send(true);
+        if tokio::time::timeout(STOP_GRACE, &mut active.task)
             .await
             .is_err()
         {
-            running.task.abort();
-            let _ = (&mut running.task).await;
+            active.task.abort();
+            let _ = (&mut active.task).await;
         }
+        guard.running.take();
         // An aborted worker could not end its record.
-        self.update(running.id, |record| {
+        self.update(running_id, |record| {
             if record.running {
                 end_record(record, true);
             }

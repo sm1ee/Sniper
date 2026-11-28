@@ -133,9 +133,12 @@ impl UiAccessControl {
         if addr.ip().is_loopback() {
             return Self::default();
         }
-        let mut same_host_ips: HashSet<IpAddr> = proxy::local_interface_ips().into_iter().collect();
+        let mut same_host_ips: HashSet<IpAddr> = proxy::local_interface_ips()
+            .into_iter()
+            .map(|ip| ip.to_canonical())
+            .collect();
         if !addr.ip().is_unspecified() {
-            same_host_ips.insert(addr.ip());
+            same_host_ips.insert(addr.ip().to_canonical());
         }
         Self {
             remote: Some(Arc::new(RemoteUiAuth::new())),
@@ -149,7 +152,8 @@ impl UiAccessControl {
     }
 
     fn peer_is_same_host(&self, peer: SocketAddr) -> bool {
-        peer.ip().is_loopback() || self.same_host_ips.contains(&peer.ip())
+        let ip = peer.ip().to_canonical();
+        ip.is_loopback() || self.same_host_ips.contains(&ip)
     }
 }
 
@@ -238,7 +242,9 @@ pub async fn serve_api(listener: tokio::net::TcpListener, state: Arc<AppState>) 
     // as 127.0.0.1, and reading exposure from that reports "local" for the one bind
     // that is reachable from the network.
     state.set_remote_ui_exposed_from_bound_addr(ui_addr);
-    state.set_active_ui_addr(advertised_ui_addr).await;
+    // Keep OwnListeners on the actual bound address (e.g. 0.0.0.0:port) so
+    // non-loopback self-target checks still match every local interface IP.
+    state.set_active_ui_addrs(ui_addr, advertised_ui_addr).await;
     if let Err(error) = persist_bound_runtime_state(&state, advertised_ui_addr).await {
         tracing::warn!(?error, "failed to persist runtime-state.json");
     }
@@ -4673,23 +4679,23 @@ async fn get_render_resource(
         }
         _ => return (StatusCode::BAD_REQUEST, "Not an http(s) URL").into_response(),
     };
-    let own_listeners = state.own_listeners().all();
-    let targets_sniper = url.as_str().parse::<http::Uri>().is_ok_and(|uri| {
-        own_listeners
-            .iter()
-            .any(|addr| crate::proxy::request_targets_own_listener(&uri, *addr))
-    });
-    if targets_sniper {
+    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let authority = match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_string(),
+        _ => return (StatusCode::BAD_REQUEST, "Not an http(s) URL").into_response(),
+    };
+    if crate::proxy::targets_own_listener(&state, &session, url.scheme(), &authority).await {
         return (
             StatusCode::BAD_REQUEST,
             "Render does not fetch from Sniper itself",
         )
             .into_response();
     }
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let own_listeners = state.own_listeners().all();
     match crate::proxy::fetch_render_resource(&session, url.as_str(), own_listeners).await {
         Ok(resource) => {
             let mut response = resource.body.into_response();
@@ -9067,6 +9073,10 @@ async fn ws_replay_connect(
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
     let upstream_insecure = session.runtime.upstream_insecure().await;
+    let upstream_proxy = session.runtime.upstream_proxy().await;
+    // Release the per-session write lock before the outbound handshake so a
+    // slow or unreachable upstream cannot stall unrelated session writes.
+    drop(_operation_guard);
 
     match state
         .ws_replay
@@ -9076,7 +9086,7 @@ async fn ws_replay_connect(
             &url,
             extra_headers,
             upstream_insecure,
-            session.runtime.upstream_proxy().await,
+            upstream_proxy,
         )
         .await
     {
@@ -29391,5 +29401,16 @@ mod tcp_intercept_api_tests {
         ] {
             assert_eq!(tcp_intercept_error(error).0.as_u16(), expected);
         }
+    }
+
+    #[test]
+    fn peer_is_same_host_accepts_ipv4_mapped_ipv6_loopback() {
+        let access = UiAccessControl::for_listener("[::]:8899".parse().unwrap());
+        assert!(access.remote.is_some());
+        assert!(access.peer_is_same_host("[::ffff:127.0.0.1]:54321".parse().unwrap()));
+        assert!(access.peer_is_same_host("127.0.0.1:54321".parse().unwrap()));
+        assert!(access.peer_is_same_host("[::1]:54321".parse().unwrap()));
+        assert!(!access.peer_is_same_host("198.51.100.7:54321".parse().unwrap()));
+        assert!(!access.peer_is_same_host("[::ffff:198.51.100.7]:54321".parse().unwrap()));
     }
 }

@@ -794,13 +794,71 @@ pub async fn try_send_replay_request_for_session(
     Ok(record)
 }
 
+const MAX_CACHED_PROXY_CLIENTS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProxyClientCacheKey {
+    upstream_insecure: bool,
+    proxy_enabled: bool,
+    proxy_url: String,
+    proxy_username: String,
+    proxy_password: String,
+    bypass_hosts: Vec<String>,
+}
+
+impl ProxyClientCacheKey {
+    fn from_config(upstream_insecure: bool, proxy: &crate::upstream_proxy::UpstreamProxy) -> Self {
+        if !proxy.enabled {
+            return Self {
+                upstream_insecure,
+                proxy_enabled: false,
+                proxy_url: String::new(),
+                proxy_username: String::new(),
+                proxy_password: String::new(),
+                bypass_hosts: Vec::new(),
+            };
+        }
+        Self {
+            upstream_insecure,
+            proxy_enabled: true,
+            proxy_url: proxy.url.clone(),
+            proxy_username: proxy.username.clone(),
+            proxy_password: proxy.password.clone(),
+            bypass_hosts: proxy.bypass_hosts.clone(),
+        }
+    }
+}
+
+static PROXY_CLIENT_CACHE: LazyLock<Mutex<HashMap<ProxyClientCacheKey, ProxyClient>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn build_client(
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
 ) -> Result<ProxyClient> {
-    client_builder(upstream_insecure, proxy)?
+    // Re-check dynamic own-listener rules before serving a cached pool so a
+    // session port opened after the client was cached is still refused.
+    proxy.check_ready()?;
+    let key = ProxyClientCacheKey::from_config(upstream_insecure, proxy);
+    if let Some(client) = PROXY_CLIENT_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(client);
+    }
+    let client = client_builder(upstream_insecure, proxy)?
         .build()
-        .context("failed to build upstream HTTP client")
+        .context("failed to build upstream HTTP client")?;
+    let mut cache = PROXY_CLIENT_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= MAX_CACHED_PROXY_CLIENTS {
+        cache.clear();
+    }
+    cache.insert(key, client.clone());
+    Ok(client)
 }
 
 fn client_builder(
@@ -968,33 +1026,62 @@ pub(crate) async fn fetch_render_resource(
     own_listeners: Vec<SocketAddr>,
 ) -> Result<RenderResource> {
     let proxy = session.runtime.upstream_proxy().await;
-    // A redirect must not lead back into Sniper's own listeners either.
-    let redirects = Policy::custom(move |attempt| {
-        let loops_back = attempt.url().as_str().parse::<Uri>().is_ok_and(|uri| {
-            own_listeners
-                .iter()
-                .any(|addr| request_targets_own_listener(&uri, *addr))
-        });
-        if loops_back || attempt.previous().len() >= 5 {
-            attempt.stop()
-        } else {
-            attempt.follow()
-        }
-    });
     let client = proxy
         .apply(Client::builder())?
         .use_rustls_tls()
         .danger_accept_invalid_certs(session.runtime.upstream_insecure().await)
-        .redirect(redirects)
+        .redirect(Policy::none())
         .connect_timeout(REPLAY_CONNECT_TIMEOUT)
         .timeout(RENDER_RESOURCE_TIMEOUT)
         .build()
         .context("failed to build render resource client")?;
-    let response = client
-        .get(url)
+    let mut current_url = url::Url::parse(url).context("invalid render resource URL")?;
+    let mut response = client
+        .get(current_url.as_str())
         .send()
         .await
         .map_err(|error| anyhow!(describe_upstream_error(&error)))?;
+    // Follow up to 5 redirects manually so every redirect hop is checked
+    // against both lexical and DNS-resolved Sniper listener addresses.
+    for _ in 0..5 {
+        if !response.status().is_redirection() {
+            break;
+        }
+        let Some(location) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+        else {
+            break;
+        };
+        let Ok(next_url) = current_url.join(location) else {
+            break;
+        };
+        if !matches!(next_url.scheme(), "http" | "https") {
+            break;
+        }
+        let Ok(next_uri) = next_url.as_str().parse::<Uri>() else {
+            break;
+        };
+        let mut loops_back = false;
+        for listener in &own_listeners {
+            if request_targets_own_listener(&next_uri, *listener)
+                || name_resolves_to_own_listener(session, &next_uri, *listener).await
+            {
+                loops_back = true;
+                break;
+            }
+        }
+        if loops_back {
+            break;
+        }
+        current_url = next_url;
+        response = client
+            .get(current_url.as_str())
+            .send()
+            .await
+            .map_err(|error| anyhow!(describe_upstream_error(&error)))?;
+    }
     if !response.status().is_success() {
         bail!("upstream answered {}", response.status());
     }
@@ -1592,7 +1679,7 @@ async fn handle_connect(
         let state = state.clone();
         let session = session.clone();
         let target = target.clone();
-        spawn_tracked_proxy_task(session.id(), PROXY_WORK_TUNNEL, async move {
+        spawn_tracked_proxy_task(session.id(), PROXY_WORK_PASSTHROUGH_TUNNEL, async move {
             if let Err(error) = serve_passthrough_tunnel(
                 upgrade,
                 upstream,
@@ -3075,14 +3162,18 @@ async fn sniff_tunnel(
     {
         upstream = dial_tunnel_target(session, authority).await.ok();
         if let Some((server, _)) = &upstream {
-            // No limit: with both ends silent the tunnel is not TLS yet. A
-            // mail server may hold its greeting for six seconds on purpose,
-            // and giving up at five took the tunnel for TLS and closed the
-            // target under it. A client that goes away ends the wait.
-            let server_first = tokio::select! {
-                _ = socket.readable() => false,
-                spoke = speaks(server) => spoke,
-            };
+            // A mail server may hold its greeting for several seconds before
+            // speaking, so allow well past that, but still bound the wait so a
+            // silent client and silent peer cannot pin descriptors forever.
+            const TUNNEL_SILENT_TIMEOUT: Duration = Duration::from_secs(30);
+            let server_first = tokio::time::timeout(TUNNEL_SILENT_TIMEOUT, async {
+                tokio::select! {
+                    _ = socket.readable() => false,
+                    spoke = speaks(server) => spoke,
+                }
+            })
+            .await
+            .unwrap_or(true);
             if server_first {
                 return (Box::new(socket), TunnelStart::Other, upstream);
             }
@@ -3200,6 +3291,10 @@ async fn serve_connect_tunnel(
             )
             .await;
             let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
+            // Raw CONNECT relays carry live traffic rather than an idle browser
+            // keep-alive socket, so mark them as non-idle work for switches.
+            let _relay_owner =
+                remember_active_proxy_session_owner(session.id(), PROXY_WORK_PASSTHROUGH_TUNNEL);
             // The TCP record holds how the relay went.
             let _ = session
                 .tcp_capture
@@ -3681,6 +3776,9 @@ async fn handle_tunnel_request(
     connect_authority: String,
     scheme: &'static str,
 ) -> Result<Response<Body>, Infallible> {
+    // Register in-flight requests inside a CONNECT tunnel so a non-forced
+    // session switch does not mistake the tunnel for an idle keep-alive socket.
+    let _owner = remember_active_proxy_session_owner(session.id(), PROXY_WORK_HTTP_REQUEST);
     Ok(handle_forwardable_request(
         request,
         state,
@@ -6697,6 +6795,8 @@ pub(crate) const PROXY_WORK_REPLAY: &str = "replay";
 /// An HTTPS CONNECT tunnel. A browser holds these open for minutes at a time, so
 /// they never drain on their own — stoppable only by a forced switch.
 pub(crate) const PROXY_WORK_TUNNEL: &str = "HTTPS tunnel";
+/// A TLS passthrough or raw CONNECT TCP relay carrying live traffic.
+pub(crate) const PROXY_WORK_PASSTHROUGH_TUNNEL: &str = "passthrough tunnel";
 /// A live WebSocket relay. Open for as long as the page keeps the socket.
 pub(crate) const PROXY_WORK_WEBSOCKET: &str = "WebSocket relay";
 const PERSIST_DEBOUNCE: Duration = Duration::from_secs(2);
@@ -7283,6 +7383,27 @@ pub fn abort_session_tracked_tasks(session_id: Uuid) -> usize {
 /// inside a tunnel registers its own work (`PROXY_WORK_STREAMED_RESPONSE`) and so
 /// still blocks a switch on its own account — an idle tunnel carries nothing, and
 /// the client simply reconnects.
+pub fn session_only_has_idle_tunnels(session_id: Uuid) -> bool {
+    let owners = ACTIVE_PROXY_SESSION_OWNERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(reasons) = owners.get(&session_id) else {
+        return false;
+    };
+    let mut has_tunnel = false;
+    for (reason, count) in reasons {
+        if *count == 0 {
+            continue;
+        }
+        if *reason == PROXY_WORK_TUNNEL {
+            has_tunnel = true;
+        } else {
+            return false;
+        }
+    }
+    has_tunnel
+}
+
 pub fn abort_session_idle_tunnels(session_id: Uuid) -> usize {
     abort_session_tasks_where(session_id, |reason| reason == PROXY_WORK_TUNNEL)
 }
@@ -7691,7 +7812,9 @@ pub(crate) async fn end_session_port_work(
     // streamed response of the session came through this port.
     abort_session_port_connections(session_id);
     abort_session_tasks_where(session_id, |reason| {
-        reason == PROXY_WORK_TUNNEL || reason == PROXY_WORK_HTTP_REQUEST
+        reason == PROXY_WORK_TUNNEL
+            || reason == PROXY_WORK_PASSTHROUGH_TUNNEL
+            || reason == PROXY_WORK_HTTP_REQUEST
     });
     signal_streamed_response_pumps(session_id);
     let relays = close_session_websocket_relays(
