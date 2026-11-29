@@ -306,12 +306,26 @@ impl TemplateScanStore {
     }
 
     pub fn is_running(&self) -> bool {
-        self.snapshot
+        if self
+            .snapshot
             .lock()
             .unwrap()
             .jobs
             .iter()
             .any(|job| job.status == "running")
+        {
+            return true;
+        }
+        if self
+            .running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|scan| !scan.task.is_finished())
+        {
+            return true;
+        }
+        self.stop_lock.try_lock().is_err()
     }
 
     /// The running auto scan job and the origin it sends to, if one runs.
@@ -953,12 +967,17 @@ async fn launch(
         sent: AtomicUsize::new(0),
         limit_reached: AtomicBool::new(false),
     });
-    let task = tokio::spawn(run.execute(cancelled));
-    *session.template_scans.running.lock().unwrap() = Some(RunningScan {
-        id: job.id,
-        cancel,
-        task,
-    });
+    // Hold the running-slot lock across spawn+store so a fast-finishing scan
+    // cannot clear the slot before we store its handle.
+    {
+        let mut running = session.template_scans.running.lock().unwrap();
+        let task = tokio::spawn(run.execute(cancelled));
+        *running = Some(RunningScan {
+            id: job.id,
+            cancel,
+            task,
+        });
+    }
     Ok(job)
 }
 
@@ -2047,10 +2066,23 @@ impl Run {
                 .collect()
         };
         if !cookies.is_empty() {
-            headers.push(HeaderRecord {
-                name: "Cookie".into(),
-                value: cookies.join("; "),
-            });
+            let jar_cookie = cookies.join("; ");
+            if let Some(existing) = headers
+                .iter_mut()
+                .find(|header| header.name.eq_ignore_ascii_case("cookie"))
+            {
+                let trimmed = existing.value.trim();
+                if trimmed.is_empty() {
+                    existing.value = jar_cookie;
+                } else {
+                    existing.value = format!("{trimmed}; {jar_cookie}");
+                }
+            } else {
+                headers.push(HeaderRecord {
+                    name: "Cookie".into(),
+                    value: jar_cookie,
+                });
+            }
         }
         EditableRequest {
             scheme: scheme.to_string(),

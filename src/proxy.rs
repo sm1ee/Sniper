@@ -748,6 +748,7 @@ pub async fn try_send_replay_request_for_session(
         request_color,
         None,
         Some(REPLAY_TIMEOUTS),
+        None,
     )
     .await;
 
@@ -951,6 +952,7 @@ pub(crate) async fn send_template_scan_request(
         None,
         SocketPeerCapture::Disabled,
         request_color,
+        None,
         None,
         None,
     )
@@ -3836,6 +3838,11 @@ async fn forward_http_request(
     // What the client actually sent wins: match/replace only ever saw the edited
     // request, so its capture is not the true original once intercept changed it.
     let original_request_capture = intercept_original.or(match_replace_original);
+    // When neither Intercept nor Request Match & Replace mutated the request,
+    // forward the original raw `HeaderMap` bytes so non-UTF-8 `obs-text` header
+    // values pass through intact instead of undergoing lossy UTF-8 round-tripping.
+    let raw_request_headers = (!intercept_edited && original_request_capture.is_none())
+        .then(|| normalize_h2_cookie_headers_if_needed(parts.headers, Some(request_http_version)));
 
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
@@ -3867,6 +3874,7 @@ async fn forward_http_request(
             SocketPeerCapture::ForwardedHttp(upstream_proxy.route_snapshot()),
             request_color,
             response_rules,
+            raw_request_headers,
         )
         .await;
     }
@@ -3889,6 +3897,7 @@ async fn forward_http_request(
         request_color,
         Some(response_rules),
         None,
+        raw_request_headers,
     )
     .await;
     let mut record = exchange.record.clone();
@@ -3918,26 +3927,35 @@ async fn forward_http_request(
                     response: edited,
                     edited: was_edited,
                 }) => {
-                    let headers = header_map_from_records(&edited.headers);
-                    let body = Bytes::from(edited.body_bytes());
-                    let status = StatusCode::from_u16(edited.status)
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    // Keep what the server actually sent before overwriting it, so
-                    // the history view has an original to show against the edit.
-                    // Only when the editor reports a change: forwarding untouched
-                    // still round-trips the response through the editor's text, and
-                    // marking that as modified is what put a false mark on records
-                    // nobody edited.
-                    if was_edited && record.original_response.is_none() {
-                        record.original_response = record.response.clone();
+                    if !was_edited {
+                        // Operator forwarded untouched (or Forward All / queue
+                        // eviction): preserve the original raw headers and
+                        // compressed body verbatim, just like PassThrough.
+                        rebuild_response(
+                            response.headers,
+                            response.status,
+                            response.body,
+                            &response_method,
+                        )
+                    } else {
+                        let headers = verbatim_header_map_from_records(&edited.headers);
+                        let body = Bytes::from(edited.body_bytes());
+                        let status = StatusCode::from_u16(edited.status)
+                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                        // Keep what the server actually sent before overwriting
+                        // it, so the history view has an original to show against
+                        // the edit.
+                        if record.original_response.is_none() {
+                            record.original_response = record.response.clone();
+                        }
+                        record.status = Some(status.as_u16());
+                        record.response = Some(MessageRecord::from_headers_and_body(
+                            &headers,
+                            body.as_ref(),
+                            state.config.body_preview_bytes,
+                        ));
+                        rebuild_response(headers, status, body, &response_method)
                     }
-                    record.status = Some(status.as_u16());
-                    record.response = Some(MessageRecord::from_headers_and_body(
-                        &headers,
-                        body.as_ref(),
-                        state.config.body_preview_bytes,
-                    ));
-                    rebuild_response(headers, status, body, &response_method)
                 }
                 Ok(ResponseInterceptResolution::Drop) => {
                     let message = "Response dropped in intercept.";
@@ -4044,6 +4062,7 @@ async fn forward_websocket_request(
             request_color,
             None,
             None,
+            None,
         )
         .await;
         let record = exchange.record.clone();
@@ -4132,6 +4151,7 @@ async fn forward_websocket_request(
             None,
             SocketPeerCapture::Disabled,
             request_color,
+            None,
             None,
             None,
         )
@@ -4921,8 +4941,10 @@ async fn execute_streaming_http_exchange(
     peer_capture: SocketPeerCapture,
     request_color: Option<String>,
     response_rules: Vec<MatchReplaceRule>,
+    raw_request_headers: Option<HeaderMap>,
 ) -> Response<Body> {
-    let request_headers = header_map_from_records(&request.headers);
+    let request_headers =
+        raw_request_headers.unwrap_or_else(|| header_map_from_records(&request.headers));
     let request_body = request.body_bytes();
     let request_capture = MessageRecord::from_headers_and_body(
         &request_headers,
@@ -5526,6 +5548,7 @@ async fn execute_http_exchange(
     request_color: Option<String>,
     response_rules: Option<Vec<MatchReplaceRule>>,
     retry_timeouts: Option<RequestTimeouts>,
+    raw_request_headers: Option<HeaderMap>,
 ) -> ExecutedExchange {
     let rules = match response_rules {
         Some(rules) => rules,
@@ -5547,6 +5570,7 @@ async fn execute_http_exchange(
         peer_capture,
         rules,
         retry_timeouts,
+        raw_request_headers,
     )
     .await;
     exchange.record.color_tag = exchange.record.color_tag.or(request_color);
@@ -5569,8 +5593,18 @@ async fn execute_http_exchange_with_rules(
     peer_capture: SocketPeerCapture,
     response_rules: Vec<MatchReplaceRule>,
     retry_timeouts: Option<RequestTimeouts>,
+    raw_request_headers: Option<HeaderMap>,
 ) -> ExecutedExchange {
-    let request_headers = header_map_from_records(&request.headers);
+    let is_proxied = matches!(peer_capture, SocketPeerCapture::ForwardedHttp(_));
+    let request_headers = raw_request_headers.unwrap_or_else(|| {
+        if is_proxied {
+            header_map_from_records(&request.headers)
+        } else {
+            // Originated requests (Replay, Fuzzer, Sequence, Template Scan)
+            // preserve intentionally repeated or empty `Cookie:` headers.
+            verbatim_header_map_from_records(&request.headers)
+        }
+    });
     let request_body = request.body_bytes();
     let request_capture = MessageRecord::from_headers_and_body(
         &request_headers,
@@ -5697,7 +5731,14 @@ async fn execute_http_exchange_with_rules(
     let host_override =
         replay_host_override(&request_headers, outbound_uri_authority, &request.host);
     let mut outbound_headers = request_headers.clone();
-    strip_hop_by_hop_headers(&mut outbound_headers);
+    // Strip hop-by-hop headers when forwarding proxied client traffic or when
+    // HTTP/2 is explicitly requested (RFC 9113 §8.2.2 forbids connection-specific
+    // headers). Originated HTTP/1.x requests (Replay/Fuzzer/Sequence/Templates)
+    // keep user-crafted `Connection`, `Upgrade`, `TE`, `Trailer`, `Keep-Alive`,
+    // `Connection`-nominated headers, and non-`chunked` `Transfer-Encoding`.
+    if is_proxied || requested_http_version == Some(Version::HTTP_2) {
+        strip_hop_by_hop_headers(&mut outbound_headers);
+    }
     let preserve_zero_content_length = request_body.is_empty()
         && request_headers
             .get_all(CONTENT_LENGTH)
@@ -6303,6 +6344,51 @@ fn header_map_from_records(headers: &[HeaderRecord]) -> HeaderMap {
         }
     }
     map
+}
+
+/// Rebuilds a `HeaderMap` without merging or trimming `Cookie:` headers.
+/// Used for originated requests (Replay/Fuzzer/Sequence/Templates) and edited
+/// response intercepts so deliberately repeated or empty headers are preserved.
+fn verbatim_header_map_from_records(headers: &[HeaderRecord]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for header in headers {
+        let Ok(name) = HeaderName::from_bytes(header.name.as_bytes()) else {
+            continue;
+        };
+        if let Ok(value) = HeaderValue::from_str(&header.value) {
+            map.append(name, value);
+        }
+    }
+    map
+}
+
+/// Consolidates split HTTP/2 `cookie` header fields per RFC 9113 §8.2.3 when
+/// forwarding a raw proxied `HeaderMap` to an upstream without touching any
+/// other header's raw bytes (preserving non-UTF-8 `obs-text` values).
+fn normalize_h2_cookie_headers_if_needed(
+    mut headers: HeaderMap,
+    version: Option<Version>,
+) -> HeaderMap {
+    if version != Some(Version::HTTP_2) || headers.get_all(COOKIE).iter().count() <= 1 {
+        return headers;
+    }
+    let mut joined = Vec::new();
+    for value in headers.get_all(COOKIE) {
+        let trimmed = value.as_bytes().trim_ascii();
+        if !trimmed.is_empty() {
+            if !joined.is_empty() {
+                joined.extend_from_slice(b"; ");
+            }
+            joined.extend_from_slice(trimmed);
+        }
+    }
+    headers.remove(COOKIE);
+    if !joined.is_empty() {
+        if let Ok(value) = HeaderValue::from_bytes(&joined) {
+            headers.insert(COOKIE, value);
+        }
+    }
+    headers
 }
 
 fn build_uri_from_request(
@@ -12265,6 +12351,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
 
@@ -12576,6 +12663,39 @@ mod tests {
         let map = header_map_from_records(&records);
         assert_eq!(map.get_all(COOKIE).iter().count(), 1);
         assert_eq!(map.get(COOKIE).unwrap(), "a=1; b=2; c=3");
+    }
+
+    #[test]
+    fn verbatim_header_map_preserves_duplicate_and_empty_cookies() {
+        let records = vec![
+            record("Cookie", "role=user"),
+            record("Cookie", ""),
+            record("Cookie", "role=admin"),
+        ];
+        let map = verbatim_header_map_from_records(&records);
+        let cookies: Vec<&str> = map
+            .get_all(COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, vec!["role=user", "", "role=admin"]);
+    }
+
+    #[test]
+    fn normalize_h2_cookies_preserves_raw_non_utf8_other_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(COOKIE, HeaderValue::from_static("a=1"));
+        headers.append(COOKIE, HeaderValue::from_static("b=2"));
+        let raw_latin1 = HeaderValue::from_bytes(b"caf\xe9").unwrap();
+        headers.insert("x-raw", raw_latin1.clone());
+
+        let normalized = normalize_h2_cookie_headers_if_needed(headers, Some(Version::HTTP_2));
+        assert_eq!(normalized.get_all(COOKIE).iter().count(), 1);
+        assert_eq!(normalized.get(COOKIE).unwrap(), "a=1; b=2");
+        assert_eq!(
+            normalized.get("x-raw").unwrap().as_bytes(),
+            raw_latin1.as_bytes()
+        );
     }
 
     #[test]

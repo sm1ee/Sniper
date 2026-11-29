@@ -774,14 +774,23 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     if !config.enabled {
         return Vec::new();
     }
-    // What Sniper answered itself is read for its request alone.
-    let answered_here;
+    // What Sniper answered itself is read for its request alone. For proxied
+    // responses modified locally via Match & Replace or Intercept, scan the
+    // upstream's original response (matching `templates::engine::ResponseView`)
+    // so local mutations do not generate false-positive server findings.
+    let normalized_record;
     let record = if response_is_snipers_own(record) {
-        answered_here = TransactionRecord {
+        normalized_record = TransactionRecord {
             response: None,
             ..record.clone()
         };
-        &answered_here
+        &normalized_record
+    } else if let Some(original_response) = record.original_response.as_ref() {
+        normalized_record = TransactionRecord {
+            response: Some(original_response.clone()),
+            ..record.clone()
+        };
+        &normalized_record
     } else {
         record
     };
@@ -12372,5 +12381,38 @@ mod tests {
         assert!(findings_for_rule(&html_crossdomain, "misconfig")
             .iter()
             .all(|f| f.title != "Permissive Flash cross-domain policy"));
+    }
+
+    #[test]
+    fn passive_scanner_evaluates_original_response_when_locally_modified() {
+        let mut record = make_record(
+            vec![],
+            vec![("content-type", "text/html; charset=utf-8")],
+            "<html><body>modified</body></html>",
+            200,
+        );
+        let original = make_record(
+            vec![],
+            vec![
+                ("content-type", "text/html; charset=utf-8"),
+                ("content-security-policy", "default-src 'self'"),
+                ("x-frame-options", "DENY"),
+                ("x-content-type-options", "nosniff"),
+                (
+                    "strict-transport-security",
+                    "max-age=31536000; includeSubDomains",
+                ),
+            ],
+            "<html><body>original</body></html>",
+            200,
+        );
+        record.original_response = original.response;
+
+        let header_findings = findings_for_rule(&record, "header");
+        assert!(
+            header_findings.is_empty(),
+            "local Match/Replace or Intercept edits stripping security headers must not trigger server findings: {:?}",
+            header_findings
+        );
     }
 }

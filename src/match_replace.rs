@@ -606,6 +606,9 @@ pub(crate) fn apply_response_rules_with_bodyless(
             annotations: RuleAnnotations::default(),
         };
     }
+    // Keep the original raw `HeaderMap` so non-matching or annotation-only
+    // response rules never corrupt raw non-UTF-8 (`obs-text`) header bytes.
+    let original_headers = headers.clone();
     let mut headers = header_records(headers);
     let mut body = body;
     let needs_response_body = rules.iter().any(|rule| {
@@ -718,12 +721,23 @@ pub(crate) fn apply_response_rules_with_bodyless(
 
     // Preserve representation Content-Length on bodyless responses (HEAD, 304)
     // when only headers changed.
+    let mut normalized_headers = false;
     if body_changed || (headers_changed && !known_bodyless) {
         normalize_content_length_records(&mut headers, body.len());
+        normalized_headers = true;
     }
 
+    let final_headers = if !headers_changed
+        && !normalized_headers
+        && !(body_changed && decoded_body_for_rules.is_some())
+    {
+        original_headers
+    } else {
+        header_map(headers)
+    };
+
     AppliedResponse {
-        headers: header_map(headers),
+        headers: final_headers,
         body,
         traffic_changed: !notes.is_empty(),
         notes,
@@ -1853,5 +1867,41 @@ mod tests {
             raw_latin1.as_bytes()
         );
         assert!(!applied.traffic_changed);
+    }
+
+    #[test]
+    fn annotation_only_response_rule_preserves_raw_non_utf8_header_bytes() {
+        let mut headers = HeaderMap::new();
+        let raw_latin1 =
+            http::HeaderValue::from_bytes(b"attachment; filename=\"caf\xe9.txt\"").unwrap();
+        headers.insert("content-disposition", raw_latin1.clone());
+
+        let rules = vec![MatchReplaceRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            description: "annotate only".to_string(),
+            scope: MatchReplaceScope::Response,
+            target: MatchReplaceTarget::Body,
+            search: "ok".to_string(),
+            replace: String::new(),
+            regex: false,
+            case_sensitive: false,
+            annotation_only_enabled: Some(true),
+            annotation_note: Some("matched".to_string()),
+            annotation_color: Some("blue".to_string()),
+        }];
+
+        let applied =
+            apply_response_rules_with_bodyless(headers, Bytes::from_static(b"ok"), rules, false);
+        assert_eq!(
+            applied
+                .headers
+                .get("content-disposition")
+                .unwrap()
+                .as_bytes(),
+            raw_latin1.as_bytes()
+        );
+        assert!(!applied.traffic_changed);
+        assert_eq!(applied.annotations.color.as_deref(), Some("blue"));
     }
 }
