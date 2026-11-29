@@ -3526,16 +3526,38 @@ impl TransactionStore {
                 }
                 let record = {
                     let inner = inner.blocking_read();
-                    let current = inner.entries.get(candidate.index).filter(|record| {
-                        record.id == candidate.id
-                            && inner.body_generations.get(candidate.index)
-                                == Some(&candidate.body_generation)
-                            && !inner
-                                .unresolved_body_generations
-                                .contains(&candidate.body_generation)
-                    });
-                    match current.and_then(|record| {
-                        if inner.by_id.get(&candidate.id) == Some(&candidate.index) {
+                    let matches_candidate = |index: usize| {
+                        inner.entries.get(index).is_some_and(|record| {
+                            record.id == candidate.id
+                                && inner.body_generations.get(index)
+                                    == Some(&candidate.body_generation)
+                                && !inner
+                                    .unresolved_body_generations
+                                    .contains(&candidate.body_generation)
+                        })
+                    };
+                    // Retention trims or deletes shift entry indices downward;
+                    // check the recorded index first (preserving older duplicate
+                    // UUIDs), then fall back to `by_id` or a backward scan.
+                    let resolved_index = if matches_candidate(candidate.index) {
+                        Some(candidate.index)
+                    } else if let Some(&idx) = inner.by_id.get(&candidate.id) {
+                        if matches_candidate(idx) {
+                            Some(idx)
+                        } else {
+                            (0..candidate.index.min(inner.entries.len()))
+                                .rev()
+                                .find(|&i| matches_candidate(i))
+                        }
+                    } else {
+                        (0..candidate.index.min(inner.entries.len()))
+                            .rev()
+                            .find(|&i| matches_candidate(i))
+                    };
+                    let current = resolved_index
+                        .and_then(|idx| inner.entries.get(idx).map(|record| (idx, record)));
+                    match current.and_then(|(idx, record)| {
+                        if inner.by_id.get(&candidate.id) == Some(&idx) {
                             rehydrate_checked(record, &inner, storage_dir.as_deref()).ok()
                         } else {
                             // An older duplicate owns its resident body, never

@@ -1072,7 +1072,7 @@ impl AppState {
             .collect();
         for session in writable.into_iter().chain(read_only) {
             if self.sessions.contains_session(session.id()) {
-                loaded.insert(session.id(), session);
+                loaded.entry(session.id()).or_insert(session);
             }
         }
         loaded
@@ -1124,9 +1124,28 @@ impl AppState {
     /// sessions it had.
     pub async fn rename_session_group(&self, from: String, to: Option<String>) -> Result<usize> {
         let sessions = self.sessions.clone();
-        tokio::task::spawn_blocking(move || sessions.rename_session_group(&from, to.as_deref()))
-            .await
-            .context("session group writer panicked")?
+        let from_match = from.clone();
+        let to_update = to.clone();
+        let updated = tokio::task::spawn_blocking(move || {
+            sessions.rename_session_group(&from, to.as_deref())
+        })
+        .await
+        .context("session group writer panicked")??;
+        let normalized_to = to_update
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let from_trimmed = from_match.trim();
+        let active = self.session().await;
+        active.rename_group_metadata(from_trimmed, normalized_to.clone());
+        for cache in [&self.session_contexts, &self.read_only_session_contexts] {
+            let contexts: Vec<_> = cache.lock().await.values().cloned().collect();
+            for context in contexts {
+                context.rename_group_metadata(from_trimmed, normalized_to.clone());
+            }
+        }
+        Ok(updated)
     }
 
     /// Puts the session in a group, or takes it out, and returns the group it
@@ -1141,6 +1160,15 @@ impl AppState {
             tokio::task::spawn_blocking(move || sessions.set_session_group(id, group.as_deref()))
                 .await
                 .context("session group writer panicked")??;
+        let active = self.session().await;
+        if active.id() == id {
+            active.apply_group_metadata(metadata.group.clone());
+        }
+        for cache in [&self.session_contexts, &self.read_only_session_contexts] {
+            if let Some(context) = cache.lock().await.get(&id).cloned() {
+                context.apply_group_metadata(metadata.group.clone());
+            }
+        }
         Ok(metadata.group)
     }
 
@@ -1422,6 +1450,20 @@ impl AppState {
         }
         self.start_saved_tcp_listeners().await;
         let _activation_guard = self.session_activation_lock.lock().await;
+        // If shutdown failed in `stop_background_jobs()` before proxy listeners
+        // were suspended, open session ports still hold their proxy sockets
+        // while their TCP/UDP capture listeners were stopped; restart them too.
+        for session in self.session_ports.open_sessions() {
+            let id = session.id();
+            if !self.sessions.contains_session(id)
+                || self.sessions.active_session_id() == id
+                || !self.is_current_session_context(&session).await
+            {
+                continue;
+            }
+            self.arm_tcp_capture(&session).await;
+            session.tcp_capture.start_saved().await;
+        }
         for (session, addr) in self.session_ports.take_suspended() {
             let id = session.id();
             // Deleted, reloaded or made the default while its port was

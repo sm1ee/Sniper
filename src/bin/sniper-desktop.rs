@@ -654,7 +654,9 @@ fn run_desktop() -> Result<()> {
                 let session_persisted = if shutdown_done.load(Ordering::Acquire) {
                     true
                 } else {
-                    match persist_desktop_session_state(&runtime, close_state.as_ref()) {
+                    // Forced teardown cannot cancel shutdown, so call the inner
+                    // helper directly and avoid restarting listeners on error.
+                    match persist_desktop_session_state_inner(&runtime, close_state.as_ref()) {
                         Ok(()) => true,
                         Err(error) => {
                             error!(
@@ -958,6 +960,7 @@ fn install_platform_app_menu(proxy: EventLoopProxy<DesktopUserEvent>) {
             )
             .autorelease();
         app_menu.addItem_(about_item);
+        let menu_target = app_menu_target(proxy);
         let check_for_updates_item = NSMenuItem::alloc(nil)
             .initWithTitle_action_keyEquivalent_(
                 NSString::alloc(nil).init_str("Check for Updates…"),
@@ -965,19 +968,22 @@ fn install_platform_app_menu(proxy: EventLoopProxy<DesktopUserEvent>) {
                 NSString::alloc(nil).init_str(""),
             )
             .autorelease();
-        check_for_updates_item.setTarget_(app_menu_target(proxy));
+        check_for_updates_item.setTarget_(menu_target);
         app_menu.addItem_(check_for_updates_item);
         app_menu.addItem_(NSMenuItem::separatorItem(nil));
         let quit_prefix = NSString::alloc(nil).init_str("Quit ");
         let quit_title = quit_prefix.stringByAppendingString_(process_name);
         let quit_key = NSString::alloc(nil).init_str("q");
+        // Route Cmd+Q / Quit through our own action rather than `terminate:` so
+        // shutdown flushes pending webview edits and honors close-blocking.
         let quit_item = NSMenuItem::alloc(nil)
             .initWithTitle_action_keyEquivalent_(
                 quit_title,
-                cocoa::base::selector("terminate:"),
+                cocoa::base::selector("quitSniper:"),
                 quit_key,
             )
             .autorelease();
+        quit_item.setTarget_(menu_target);
         app_menu.addItem_(quit_item);
         app_menu_item.setSubmenu_(app_menu);
 
@@ -1079,6 +1085,11 @@ fn app_menu_target(proxy: EventLoopProxy<DesktopUserEvent>) -> cocoa::base::id {
             let _ = proxy.send_event(DesktopUserEvent::CheckForUpdates);
         }
     }
+    extern "C" fn quit_sniper(_: &Object, _: Sel, _: id) {
+        if let Some(proxy) = PROXY.get().and_then(|proxy| proxy.lock().ok()) {
+            let _ = proxy.send_event(DesktopUserEvent::ShutdownSignal);
+        }
+    }
 
     let _ = PROXY.set(Mutex::new(proxy));
     // objc's class!, sel! and msg_send! macros test a `cargo-clippy` cfg this
@@ -1088,12 +1099,16 @@ fn app_menu_target(proxy: EventLoopProxy<DesktopUserEvent>) -> cocoa::base::id {
     // is declared once per process.
     let mut decl =
         ClassDecl::new("SniperAppMenuTarget", superclass).expect("app menu target declared once");
-    // SAFETY: the function takes the receiver, the selector and the sending menu
-    // item and returns nothing, which is the signature `checkForUpdates:` has.
+    // SAFETY: the functions take the receiver, the selector and the sending
+    // menu item and return nothing, matching both action selectors.
     unsafe {
         decl.add_method(
             selector("checkForUpdates:"),
             check_for_updates as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(
+            selector("quitSniper:"),
+            quit_sniper as extern "C" fn(&Object, Sel, id),
         );
     }
     let class = decl.register();

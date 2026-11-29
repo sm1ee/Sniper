@@ -465,11 +465,15 @@ impl SessionPorts {
     /// Stops the port from accepting and forgets it. The listener is closed
     /// when this returns, so the number can be bound again.
     pub(crate) async fn unregister(&self, session: Uuid) -> Option<SocketAddr> {
-        let port = {
+        let (port, _closing_guard) = {
             let mut inner = self.inner();
             let port = inner.open.remove(&session)?;
+            // Keep the address guarded until the accept task unwinds and drops
+            // its TcpListener, preventing a remote client from pivoting into a
+            // closing session port during the teardown window.
+            let closing_guard = self.own.announce(port.addr);
             self.own.write().session_ports = open_addrs(&inner);
-            port
+            (port, closing_guard)
         };
         port.accept.abort();
         let _ = port.accept.await;
@@ -480,17 +484,30 @@ impl SessionPorts {
     /// shutdown that may yet be cancelled. Their connections are left for the
     /// shutdown to drain.
     pub(crate) async fn suspend_all(&self) {
-        let ports: Vec<OpenPort> = {
+        let (ports, _closing_guards): (Vec<OpenPort>, Vec<Announced>) = {
             let mut inner = self.inner();
-            let ports = inner.open.drain().map(|(_, port)| port).collect();
+            let ports: Vec<OpenPort> = inner.open.drain().map(|(_, port)| port).collect();
+            let closing_guards = ports
+                .iter()
+                .map(|port| self.own.announce(port.addr))
+                .collect();
             self.own.write().session_ports.clear();
-            ports
+            (ports, closing_guards)
         };
         for port in ports {
             port.accept.abort();
             let _ = port.accept.await;
             self.inner().suspended.push((port.session, port.addr));
         }
+    }
+
+    /// The sessions whose ports are currently open.
+    pub(crate) fn open_sessions(&self) -> Vec<Arc<SessionContext>> {
+        self.inner()
+            .open
+            .values()
+            .map(|port| port.session.clone())
+            .collect()
     }
 
     /// The sessions whose ports a shutdown stopped.

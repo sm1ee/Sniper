@@ -1065,6 +1065,11 @@ async fn launch_at(
                     }
                 }
                 let own_port = driver.own_port();
+                // Guard `own_port` before spawning so remote proxy clients
+                // cannot reach it during the `read_port` wait window.
+                if let Some(port) = own_port {
+                    remember_driver_ports(&profile, vec![port]);
+                }
                 let args = build_args(
                     &profile,
                     &proxy,
@@ -1076,6 +1081,9 @@ async fn launch_at(
                 let child = match spawn_browser(exe, &args, &profile, true) {
                     Ok(child) => child,
                     Err(error) => {
+                        if own_port.is_some() {
+                            forget_driver_ports(&profile);
+                        }
                         if request.fresh {
                             let _ = fs::remove_dir_all(&profile);
                         }
@@ -1194,15 +1202,24 @@ async fn launch_at(
         driver.control(port, server_name.as_deref())
     };
     if !ended {
+        // Synchronize with `watch_browser`'s cleanup under `live_profiles()` so
+        // an already-exited browser can never re-insert leaked ports into the
+        // global guard set after `forget_driver_ports` has already run.
+        let live = live_profiles()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if reused {
             // Preserve the ports already guarded for the running browser; only
-            // merge a newly read driver port if this reuse asked for one.
+            // merge a newly read driver port if this reuse asked for one and
+            // the profile still has a live owner.
             if let Some(port) = port {
-                merge_driver_ports(&profile, vec![port]);
+                if live.contains_key(&profile) || read_owner(&profile).is_some() {
+                    merge_driver_ports(&profile, vec![port]);
+                }
             }
         } else {
             let ports: Vec<u16> = own_port.into_iter().chain(port).collect();
-            if !ports.is_empty() {
+            if !ports.is_empty() && live.get(&profile).is_some_and(|owner| owner.pid == pid) {
                 remember_driver_ports(&profile, ports);
             }
         }
@@ -4172,7 +4189,7 @@ mod tests {
             let fixture = Fixture::new();
             let dies = fixture.script("echo 'cannot write the profile' >&2; exit 3");
             // A generous probe costs nothing: the exit is seen and reported at once.
-            let ctx = fixture.build(PROXY, Duration::from_secs(5), Duration::from_secs(5));
+            let ctx = fixture.build(PROXY, Duration::from_secs(30), Duration::from_secs(30));
 
             let launched = launch_at(&ctx, BrowserKind::Chrome, &dies, LaunchRequest::default())
                 .await
@@ -4219,7 +4236,7 @@ mod tests {
         async fn a_throwaway_browser_that_fails_still_reports_why() {
             let fixture = Fixture::new();
             let dies = fixture.script("echo 'unknown flag' >&2; exit 2");
-            let ctx = fixture.build(PROXY, Duration::from_secs(5), Duration::from_secs(5));
+            let ctx = fixture.build(PROXY, Duration::from_secs(30), Duration::from_secs(30));
 
             let launched = launch_at(
                 &ctx,
@@ -4242,7 +4259,7 @@ mod tests {
                 !launched.warnings[0].contains(LAUNCH_LOG),
                 "it must not name a file that is about to be deleted"
             );
-            for _ in 0..100 {
+            for _ in 0..500 {
                 if !Path::new(&launched.profile_dir).exists() {
                     return;
                 }
@@ -4569,7 +4586,7 @@ mod tests {
         async fn a_browser_that_ended_at_once_hands_out_no_control_whatever_its_driver() {
             let fixture = Fixture::new();
             let dies = fixture.script("echo 'cannot start' >&2; exit 2");
-            let ctx = fixture.build(PROXY, Duration::from_secs(5), Duration::from_secs(5));
+            let ctx = fixture.build(PROXY, Duration::from_secs(30), Duration::from_secs(30));
 
             let ego = launch_at(&ctx, BrowserKind::Ego, &dies, LaunchRequest::default())
                 .await

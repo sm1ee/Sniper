@@ -1032,6 +1032,24 @@ impl SessionContext {
         metadata.updated_at = metadata.updated_at.max(renamed.updated_at);
     }
 
+    pub(crate) fn apply_group_metadata(&self, group: Option<String>) {
+        let mut metadata = self
+            .metadata
+            .write()
+            .expect("session metadata lock poisoned");
+        metadata.group = group;
+    }
+
+    pub(crate) fn rename_group_metadata(&self, from: &str, to: Option<String>) {
+        let mut metadata = self
+            .metadata
+            .write()
+            .expect("session metadata lock poisoned");
+        if metadata.group.as_deref() == Some(from) {
+            metadata.group = to;
+        }
+    }
+
     /// Sample once before the first ordinary send, and carry the result through
     /// fallback and completion. No lock escapes this helper. An already eligible
     /// exchange may finish recording its observation after the user saves Off.
@@ -1053,16 +1071,24 @@ impl SessionContext {
     ) -> std::result::Result<(), crate::upstream_peer_settings::SettingsWriteError> {
         use crate::upstream_peer_settings::SettingsWriteError;
         self.upstream_peer_settings.mark_uncertain(true);
-        let _persist_guard = self.persist_lock.lock().await;
+        let persist_guard = self.persist_lock.clone().lock_owned().await;
         let mut state = self
             .build_state_snapshot(self.workspace.snapshot().await)
             .await;
         state.runtime.upstream_peer_capture_enabled = enabled && revision.is_some();
         state.runtime.upstream_peer_capture_revision = revision;
-        let path = state_path(&self.storage_dir);
+        let storage_dir = self.storage_dir.clone();
+        let path = state_path(&storage_dir);
         #[cfg(test)]
         let fault = self.upstream_peer_write_fault.lock().unwrap().take();
         let result = tokio::task::spawn_blocking(move || {
+            let _persist_guard = persist_guard;
+            if let Err(error) = ensure_existing_private_session_dir(&storage_dir) {
+                return Err(JsonWriteFailure {
+                    error,
+                    committed: false,
+                });
+            }
             #[cfg(test)]
             match fault {
                 Some(crate::upstream_peer_settings::SettingsWriteFault::BeforeReplacement) => {
@@ -1137,16 +1163,24 @@ impl SessionContext {
         revision: u64,
     ) -> std::result::Result<(), crate::history_retention::PolicyWriteError> {
         use crate::history_retention::PolicyWriteError;
-        let _persist_guard = self.persist_lock.lock().await;
+        let persist_guard = self.persist_lock.clone().lock_owned().await;
         let mut state = self
             .build_state_snapshot(self.workspace.snapshot().await)
             .await;
         state.runtime.http_history_retention = policy.clone();
         state.runtime.http_history_retention_revision = Some(revision);
-        let path = state_path(&self.storage_dir);
+        let storage_dir = self.storage_dir.clone();
+        let path = state_path(&storage_dir);
         #[cfg(test)]
         let fault = self.history_retention_write_fault.lock().unwrap().take();
         let result = tokio::task::spawn_blocking(move || {
+            let _persist_guard = persist_guard;
+            if let Err(error) = ensure_existing_private_session_dir(&storage_dir) {
+                return Err(JsonWriteFailure {
+                    error,
+                    committed: false,
+                });
+            }
             #[cfg(test)]
             match fault {
                 Some(WorkspaceWriteFault::BeforeReplacement) => {
@@ -1661,6 +1695,8 @@ impl SessionContext {
             .write()
             .expect("session metadata lock poisoned");
         metadata.name.clone_from(&current.name);
+        metadata.created_by.clone_from(&current.created_by);
+        metadata.group.clone_from(&current.group);
         metadata.created_at = current.created_at;
         metadata.last_opened_at = current.last_opened_at;
         metadata.updated_at = metadata.updated_at.max(current.updated_at);
@@ -1795,6 +1831,8 @@ impl SessionContext {
             // fields may have advanced during a concurrent rename/activation.
             let mut current = live_metadata.write().expect("session metadata lock poisoned");
             metadata.name.clone_from(&current.name);
+            metadata.created_by.clone_from(&current.created_by);
+            metadata.group.clone_from(&current.group);
             metadata.created_at = current.created_at;
             metadata.last_opened_at = current.last_opened_at;
             metadata.updated_at = metadata.updated_at.max(current.updated_at);

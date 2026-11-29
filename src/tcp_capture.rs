@@ -2164,7 +2164,12 @@ impl TcpCapture {
         if input.enabled {
             if let Err(error) = self.start_listener(id, settings.clone()).await {
                 if was_running {
-                    let _ = self.start_listener(id, old.settings).await;
+                    if let Err(rollback_error) = self.start_listener(id, old.settings).await {
+                        self.errors
+                            .lock()
+                            .unwrap()
+                            .insert(id, rollback_error.to_string());
+                    }
                 }
                 return Err(error);
             }
@@ -2804,17 +2809,20 @@ impl TcpCapture {
                 record.via_proxy = via_proxy;
                 record.status = "open".into();
                 let (close, closed) = watch::channel(false);
+                let (done_tx, done_rx) = watch::channel(false);
                 runtime.connections.insert(record.id, close);
                 history.records.insert(record.id, record.clone());
-                Some((record, closed))
+                // Register `tunnel_done` before releasing `intercept`/`history`
+                // locks so a concurrent `TcpCapture::stop()` cannot miss this
+                // admitted task and return before its terminal persistence ends.
+                self.tunnel_done.lock().unwrap().insert(record.id, done_rx);
+                Some((record, closed, done_tx))
             }
         };
-        let Some((record, closed)) = admitted else {
+        let Some((record, closed, done_tx)) = admitted else {
             return tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
         };
         let id = record.id;
-        let (done_tx, done_rx) = watch::channel(false);
-        self.tunnel_done.lock().unwrap().insert(id, done_rx);
         let finished = TunnelFinishGuard(self.clone(), id, done_tx);
         let relay = tokio::spawn(
             self.clone()
@@ -2918,7 +2926,7 @@ impl TcpCapture {
         let mut record = self.new_record(id, "replay".into(), &settings);
         record.source = TcpSource::Replay;
         record.replayed_from = request.from;
-        let closed = {
+        let (closed, done_tx) = {
             let mut runtime = self.intercept.lock().unwrap();
             let mut history = self.history.lock().unwrap();
             if history.load_error || history.persistence_error {
@@ -2932,12 +2940,15 @@ impl TcpCapture {
                 ));
             }
             let (close, closed) = watch::channel(false);
+            let (done_tx, done_rx) = watch::channel(false);
             runtime.connections.insert(id, close);
             history.records.insert(id, record.clone());
-            closed
+            // Register `tunnel_done` before releasing `intercept`/`history`
+            // locks so a concurrent `TcpCapture::stop()` always awaits this
+            // replay task's completion and terminal persistence.
+            self.tunnel_done.lock().unwrap().insert(id, done_rx);
+            (closed, done_tx)
         };
-        let (done_tx, done_rx) = watch::channel(false);
-        self.tunnel_done.lock().unwrap().insert(id, done_rx);
         let finished = TunnelFinishGuard(self.clone(), id, done_tx);
         let capture = self.clone();
         let wait = Duration::from_millis(request.wait_ms);
