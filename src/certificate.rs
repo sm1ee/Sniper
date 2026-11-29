@@ -37,7 +37,8 @@ const MAX_HOST_TLS_CACHE_ENTRIES: usize = 1024;
 pub struct CertificateAuthority {
     root_cert_pem: String,
     root_cert_der: Vec<u8>,
-    root_key_pem: String,
+    issuer_certificate: Certificate,
+    issuer_key: KeyPair,
     export: CertificateExport,
     special_host_tls: Mutex<CachedTlsConfig>,
     host_tls_cache: Mutex<HashMap<String, CachedTlsConfig>>,
@@ -140,10 +141,10 @@ impl CertificateAuthority {
             return Ok(config);
         }
 
-        let config = build_host_tls_config(
+        let config = build_signed_host_tls_config(
             SPECIAL_HOST,
-            &self.root_cert_pem,
-            &self.root_key_pem,
+            &self.issuer_certificate,
+            &self.issuer_key,
             &self.root_cert_der,
             self.export.expires_at,
         )?;
@@ -172,10 +173,10 @@ impl CertificateAuthority {
             return Ok(config);
         }
 
-        let config = build_host_tls_config(
+        let config = build_signed_host_tls_config(
             &normalized_host,
-            &self.root_cert_pem,
-            &self.root_key_pem,
+            &self.issuer_certificate,
+            &self.issuer_key,
             &self.root_cert_der,
             self.export.expires_at,
         )?;
@@ -490,7 +491,8 @@ impl CertificateAuthority {
         Ok(Self {
             root_cert_pem: material.root_cert_pem,
             root_cert_der: material.root_cert_der,
-            root_key_pem: material.root_key_pem,
+            issuer_certificate,
+            issuer_key: ca_key_pair,
             export: CertificateExport {
                 common_name: material.metadata.common_name,
                 created_at: material.metadata.created_at,
@@ -563,7 +565,14 @@ fn leaf_params(
     expires_at: DateTime<Utc>,
 ) -> Result<CertificateParams> {
     let mut params = CertificateParams::new(vec![name.to_string()])?;
-    params.not_before = rcgen::date_time_ymd(now.year(), now.month() as u8, now.day() as u8);
+    // Backdate not_before by 2 days so devices/VMs with mild clock skew near
+    // UTC midnight do not reject freshly minted leaf certs as not yet valid.
+    let valid_from = now.checked_sub_days(Days::new(2)).unwrap_or(now);
+    params.not_before = rcgen::date_time_ymd(
+        valid_from.year(),
+        valid_from.month() as u8,
+        valid_from.day() as u8,
+    );
     params.not_after = rcgen::date_time_ymd(
         expires_at.year(),
         expires_at.month() as u8,
@@ -571,7 +580,11 @@ fn leaf_params(
     );
     let mut distinguished_name = DistinguishedName::new();
     distinguished_name.push(DnType::OrganizationName, "Sniper");
-    distinguished_name.push(DnType::CommonName, name);
+    // RFC 5280 caps ub-common-name at 64 octets; strict TLS stacks reject
+    // longer CNs while SAN already carries the full DNS/IP identity.
+    if name.len() <= 64 {
+        distinguished_name.push(DnType::CommonName, name);
+    }
     params.distinguished_name = distinguished_name;
     params.key_usages = vec![
         KeyUsagePurpose::DigitalSignature,
@@ -617,29 +630,6 @@ fn build_special_host_tls_config(
         config: Arc::new(server_config),
         expires_at: leaf_expires_at,
     })
-}
-
-fn build_host_tls_config(
-    host: &str,
-    root_cert_pem: &str,
-    root_key_pem: &str,
-    root_cert_der: &[u8],
-    root_expires_at: DateTime<Utc>,
-) -> Result<CachedTlsConfig> {
-    let ca_params = CertificateParams::from_ca_cert_pem(root_cert_pem)
-        .context("failed to load root CA certificate parameters")?;
-    let ca_key_pair = KeyPair::from_pem(root_key_pem).context("failed to load root CA key pair")?;
-    let issuer_certificate = ca_params
-        .self_signed(&ca_key_pair)
-        .context("failed to rebuild issuer certificate for signing")?;
-
-    build_signed_host_tls_config(
-        host,
-        &issuer_certificate,
-        &ca_key_pair,
-        root_cert_der,
-        root_expires_at,
-    )
 }
 
 fn build_signed_host_tls_config(
@@ -1097,5 +1087,42 @@ mod tests {
         assert_eq!(normalize_certificate_host("[::1]"), "::1");
         assert_eq!(normalize_certificate_host("[2001:db8::1]"), "2001:db8::1");
         assert_eq!(normalize_certificate_host("ExAmPle.COM"), "example.com");
+    }
+
+    #[test]
+    fn long_hostnames_omit_common_name_and_preserve_san_with_backdated_not_before() {
+        let data_dir = temp_data_dir();
+        let ca = CertificateAuthority::load_or_create(&data_dir).expect("ca should load");
+        let long_host = format!("{}.{}.example.com", "a".repeat(32), "b".repeat(32));
+        assert!(long_host.len() > 64);
+
+        let now = Utc::now();
+        let params = leaf_params(&long_host, now, now + chrono::Duration::days(1))
+            .expect("long hostname leaf params should succeed");
+        assert!(
+            params
+                .distinguished_name
+                .get(&rcgen::DnType::CommonName)
+                .is_none(),
+            "CN should be omitted when host exceeds RFC 5280 64-char limit"
+        );
+        let leaf = params
+            .signed_by(
+                &KeyPair::generate().unwrap(),
+                &ca.issuer_certificate,
+                &ca.issuer_key,
+            )
+            .expect("leaf cert should sign cleanly");
+        let (_, parsed) = x509_parser::parse_x509_certificate(leaf.der()).unwrap();
+        assert_eq!(parsed.subject().iter_common_name().count(), 0);
+        let not_before = parsed.validity().not_before.timestamp();
+        assert!(
+            not_before <= (now - chrono::Duration::days(1)).timestamp(),
+            "leaf not_before should be backdated for clock-skew tolerance"
+        );
+        // Full host TLS config issuance should also succeed via cached issuer.
+        assert!(ca.server_config_for_host(&long_host).is_ok());
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

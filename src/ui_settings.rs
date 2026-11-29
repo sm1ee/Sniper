@@ -624,6 +624,7 @@ impl AppUiSettingsSnapshot {
 pub struct AppUiSettingsStore {
     path: PathBuf,
     inner: RwLock<AppUiSettingsSnapshot>,
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppUiSettingsStore {
@@ -632,6 +633,7 @@ impl AppUiSettingsStore {
         Ok(Self {
             path: ui_settings_path(data_dir),
             inner: RwLock::new(snapshot),
+            write_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -643,22 +645,30 @@ impl AppUiSettingsStore {
         &self,
         snapshot: AppUiSettingsSnapshot,
     ) -> Result<AppUiSettingsSnapshot> {
+        let _write_guard = self.write_lock.lock().await;
         let next = snapshot.sanitized();
-        let mut current = self.inner.write().await;
-        let same_client = !next.client_id.is_empty() && next.client_id == current.client_id;
-        if same_client {
-            if next.client_version <= current.client_version {
+        let next = {
+            let current = self.inner.read().await;
+            let same_client = !next.client_id.is_empty() && next.client_id == current.client_id;
+            if same_client {
+                if next.client_version <= current.client_version {
+                    return Ok(current.clone());
+                }
+            } else if next.server_revision < current.server_revision {
                 return Ok(current.clone());
             }
-        } else if next.server_revision < current.server_revision {
-            return Ok(current.clone());
-        }
-        let mut next = next;
-        // Whatever the client sent for a server-owned setting is ignored.
-        next.browser = current.browser.clone();
-        next.server_revision = current.server_revision.saturating_add(1).max(1);
-        persist_ui_settings(&self.path, &next)?;
-        *current = next.clone();
+            let mut next = next;
+            // Whatever the client sent for a server-owned setting is ignored.
+            next.browser = current.browser.clone();
+            next.server_revision = current.server_revision.saturating_add(1).max(1);
+            next
+        };
+        let path = self.path.clone();
+        let persisted = next.clone();
+        tokio::task::spawn_blocking(move || persist_ui_settings(&path, &persisted))
+            .await
+            .context("UI settings writer task failed")??;
+        *self.inner.write().await = next.clone();
         Ok(next)
     }
 
@@ -671,12 +681,16 @@ impl AppUiSettingsStore {
     /// bumping it would make a UI that loaded a moment ago look stale: its next save,
     /// a column width or a filter, would be refused and replaced by the server copy.
     pub async fn set_browser_preferred(&self, preferred: Option<String>) -> Result<Option<String>> {
+        let _write_guard = self.write_lock.lock().await;
         let preferred = BrowserSettingsSnapshot { preferred }.sanitized().preferred;
-        let mut current = self.inner.write().await;
-        let mut next = current.clone();
+        let mut next = self.inner.read().await.clone();
         next.browser.preferred = preferred.clone();
-        persist_ui_settings(&self.path, &next)?;
-        *current = next;
+        let path = self.path.clone();
+        let persisted = next.clone();
+        tokio::task::spawn_blocking(move || persist_ui_settings(&path, &persisted))
+            .await
+            .context("UI settings writer task failed")??;
+        *self.inner.write().await = next;
         Ok(preferred)
     }
 }

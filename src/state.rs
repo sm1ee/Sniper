@@ -2607,7 +2607,6 @@ impl AppState {
         self: &Arc<Self>,
         tx: tokio::sync::mpsc::Sender<UpdateProgress>,
     ) -> Result<()> {
-        use std::process::Command;
         use tokio::io::AsyncWriteExt;
 
         let mut update_guard = self.begin_self_update()?;
@@ -2695,10 +2694,11 @@ impl AppState {
             .await
             .ok();
 
-        let mount_output = Command::new(HDIUTIL_PATH)
+        let mount_output = tokio::process::Command::new(HDIUTIL_PATH)
             .args(["attach", "-nobrowse", "-plist"])
             .arg(&dmg_path)
             .output()
+            .await
             .context("failed to mount DMG")?;
 
         if !mount_output.status.success() {
@@ -2712,6 +2712,7 @@ impl AppState {
             Ok(attach_info) => attach_info,
             Err(error) => {
                 cleanup_update_artifacts(&[], &tmp_dir).await;
+                artifact_guard.disarm();
                 return Err(error);
             }
         };
@@ -2722,46 +2723,48 @@ impl AppState {
             Ok((_mount_point, app_path)) => app_path,
             Err(error) => {
                 cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
+                artifact_guard.disarm();
                 return Err(error);
             }
         };
         if !new_app_path.exists() {
             cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
+            artifact_guard.disarm();
             anyhow::bail!("downloaded app bundle disappeared from mounted DMG");
         }
 
         tx.send(UpdateProgress::step("Verifying signature..."))
             .await
             .ok();
-        if let Err(error) = verify_app_signature(&new_app_path, "downloaded app") {
+        let verify_downloaded = {
+            let new_app_path = new_app_path.clone();
+            let tag_name = release.tag_name.clone();
+            let asset_name = dmg_asset.name.clone();
+            let app_bundle = app_bundle.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                verify_app_signature(&new_app_path, "downloaded app")?;
+                if allow_adhoc_update {
+                    tracing::warn!(
+                        "skipping Gatekeeper assessment for downloaded app (ad-hoc self-update)"
+                    );
+                } else {
+                    assess_app_gatekeeper(&new_app_path, "downloaded app")?;
+                }
+                verify_app_identity(&new_app_path, &tag_name, "downloaded app")?;
+                verify_app_executable_arch_for_release_asset(
+                    &new_app_path,
+                    &asset_name,
+                    "downloaded app",
+                )?;
+                verify_app_signing_team_matches(&new_app_path, &app_bundle)?;
+                Ok(())
+            })
+            .await
+            .context("downloaded app verification task failed")?
+        };
+        if let Err(error) = verify_downloaded {
             cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
-            return Err(error);
-        }
-        if allow_adhoc_update {
-            tracing::warn!(
-                "skipping Gatekeeper assessment for downloaded app (ad-hoc self-update)"
-            );
-        } else {
-            if let Err(error) = assess_app_gatekeeper(&new_app_path, "downloaded app") {
-                cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
-                return Err(error);
-            }
-        }
-        if let Err(error) = verify_app_identity(&new_app_path, &release.tag_name, "downloaded app")
-        {
-            cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
-            return Err(error);
-        }
-        if let Err(error) = verify_app_executable_arch_for_release_asset(
-            &new_app_path,
-            &dmg_asset.name,
-            "downloaded app",
-        ) {
-            cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
-            return Err(error);
-        }
-        if let Err(error) = verify_app_signing_team_matches(&new_app_path, &app_bundle) {
-            cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
+            artifact_guard.disarm();
             return Err(error);
         }
 
@@ -2769,14 +2772,16 @@ impl AppState {
         if let Some(parent) = staged_app.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let stage_output = Command::new(DITTO_PATH)
+        let stage_output = tokio::process::Command::new(DITTO_PATH)
             .arg(&new_app_path)
             .arg(&staged_app)
             .output()
+            .await
             .context("failed to stage new app bundle")?;
 
         if !stage_output.status.success() {
             cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
+            artifact_guard.disarm();
             anyhow::bail!(
                 "staging ditto failed: {}",
                 String::from_utf8_lossy(&stage_output.stderr)
@@ -2786,25 +2791,30 @@ impl AppState {
         tx.send(UpdateProgress::step("Verifying signature..."))
             .await
             .ok();
-        if let Err(error) = verify_app_signature(&staged_app, "staged app") {
-            cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
-            return Err(error);
-        }
-        if let Err(error) = verify_app_identity(&staged_app, &release.tag_name, "staged app") {
-            cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
-            return Err(error);
-        }
-        if let Err(error) =
-            verify_app_executable_arch_for_release_asset(&staged_app, &dmg_asset.name, "staged app")
-        {
-            cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
-            return Err(error);
-        }
-
-        let expected_team = match app_signing_team_identifier(&app_bundle, "current app") {
-            Ok(team) => team.unwrap_or_default(),
+        let verify_staged = {
+            let staged_app = staged_app.clone();
+            let tag_name = release.tag_name.clone();
+            let asset_name = dmg_asset.name.clone();
+            let app_bundle = app_bundle.clone();
+            tokio::task::spawn_blocking(move || -> Result<String> {
+                verify_app_signature(&staged_app, "staged app")?;
+                verify_app_identity(&staged_app, &tag_name, "staged app")?;
+                verify_app_executable_arch_for_release_asset(
+                    &staged_app,
+                    &asset_name,
+                    "staged app",
+                )?;
+                let team = app_signing_team_identifier(&app_bundle, "current app")?;
+                Ok(team.unwrap_or_default())
+            })
+            .await
+            .context("staged app verification task failed")?
+        };
+        let expected_team = match verify_staged {
+            Ok(team) => team,
             Err(error) => {
                 cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
+                artifact_guard.disarm();
                 return Err(error);
             }
         };
@@ -2813,6 +2823,7 @@ impl AppState {
             Ok(file) => file,
             Err(error) => {
                 cleanup_update_artifacts(&detach_targets, &tmp_dir).await;
+                artifact_guard.disarm();
                 return Err(error);
             }
         };
@@ -2829,6 +2840,7 @@ impl AppState {
         if let Err(error) = self.prepare_for_self_update_shutdown().await {
             self.resume_after_cancelled_shutdown().await;
             cleanup_update_artifacts(&[], &tmp_dir).await;
+            artifact_guard.disarm();
             return Err(error);
         }
 
@@ -2842,6 +2854,7 @@ impl AppState {
             installer_log,
         ) {
             cleanup_update_artifacts(&[], &tmp_dir).await;
+            artifact_guard.disarm();
             self.resume_after_cancelled_shutdown().await;
             return Err(error);
         }
@@ -3021,12 +3034,25 @@ impl Drop for UpdateArtifactGuard {
         if self.disarmed {
             return;
         }
-        for target in &self.detach_targets {
-            let _ = std::process::Command::new(HDIUTIL_PATH)
-                .args(["detach", "-quiet", target])
-                .status();
+        let detach_targets = std::mem::take(&mut self.detach_targets);
+        let tmp_dir = self.tmp_dir.clone();
+        let cleanup = move || {
+            for target in &detach_targets {
+                let _ = std::process::Command::new(HDIUTIL_PATH)
+                    .args(["detach", "-quiet", target])
+                    .status();
+            }
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        };
+        // Offload fallback cleanup when dropped on a Tokio worker so blocking
+        // hdiutil/fs calls never stall the async runtime.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = std::thread::Builder::new()
+                .name("sniper-update-cleanup".to_string())
+                .spawn(cleanup);
+        } else {
+            cleanup();
         }
-        let _ = std::fs::remove_dir_all(&self.tmp_dir);
     }
 }
 

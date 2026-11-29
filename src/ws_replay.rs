@@ -134,6 +134,7 @@ struct WsReplayConnection {
     sender: Option<WsSender>,
     task_abort: Option<AbortHandle>,
     writer_abort: Option<AbortHandle>,
+    close_sent: bool,
     error: Option<String>,
 }
 
@@ -253,6 +254,9 @@ impl WsReplayConnection {
         msg: &WsMessage,
         recorded_index: Option<usize>,
     ) -> (Option<usize>, bool) {
+        if matches!(msg, WsMessage::Close(_)) {
+            self.close_sent = true;
+        }
         if let Some(index) = recorded_index {
             return (Some(index), false);
         }
@@ -321,6 +325,7 @@ impl WsReplayStore {
             sender: None,
             task_abort: None,
             writer_abort: None,
+            close_sent: false,
             error: None,
         }));
         self.connections.write().await.insert(id, conn);
@@ -364,6 +369,7 @@ impl WsReplayStore {
             sender: None,
             task_abort: Some(task_abort),
             writer_abort: None,
+            close_sent: false,
             error: None,
         }));
         let previous = self
@@ -446,16 +452,24 @@ impl WsReplayStore {
                                         c.record_writer_outbound_frame(&msg, recorded_index)
                                     };
                                     if let Err(error) = write.send(msg).await {
-                                        let mut c = conn_for_writer.write().await;
-                                        c.rollback_writer_recorded_frame(
-                                            recorded_index,
-                                            recorded_by_writer,
-                                        );
-                                        c.status = WsReplayStatus::Error;
-                                        c.error = Some(format!(
-                                            "failed to send WebSocket frame: {error}"
-                                        ));
-                                        c.sender = None;
+                                        let task_abort = {
+                                            let mut c = conn_for_writer.write().await;
+                                            c.rollback_writer_recorded_frame(
+                                                recorded_index,
+                                                recorded_by_writer,
+                                            );
+                                            c.status = WsReplayStatus::Error;
+                                            c.error = Some(format!(
+                                                "failed to send WebSocket frame: {error}"
+                                            ));
+                                            c.sender = None;
+                                            c.task_abort.take()
+                                        };
+                                        // Abort the reader task so a silently dropped
+                                        // half-open socket does not leak the slot forever.
+                                        if let Some(abort) = task_abort {
+                                            abort.abort();
+                                        }
                                         break;
                                     }
                                 }
@@ -488,7 +502,13 @@ impl WsReplayStore {
                                         let mut c = conn.write().await;
                                         c.push_frame(WebSocketFrameDirection::ServerToClient, &msg);
                                         if is_close {
-                                            c.push_auto_reply_frame(&msg);
+                                            // Only record an automatic Close reply when the
+                                            // peer initiated closing; a peer echoing our own
+                                            // Close does not trigger a second C2S Close frame.
+                                            if !c.close_sent {
+                                                c.push_auto_reply_frame(&msg);
+                                                c.close_sent = true;
+                                            }
                                             c.sender = None;
                                         }
                                     }
@@ -716,7 +736,10 @@ impl WsReplayStore {
                         &WsMessage::Close(None),
                     );
                     match sender.try_send(WsReplayOutboundMessage::Close { recorded_index }) {
-                        Ok(()) => true,
+                        Ok(()) => {
+                            c.close_sent = true;
+                            true
+                        }
                         Err(_) => {
                             if let Some(index) = recorded_index {
                                 c.remove_frame(index);
@@ -895,11 +918,15 @@ async fn connection_is_current(
 async fn disconnect_connection_handle(conn: WsReplayConnectionHandle) {
     let mut c = conn.write().await;
     let graceful_close = if let Some(sender) = c.sender.take() {
-        sender
+        let queued = sender
             .try_send(WsReplayOutboundMessage::Close {
                 recorded_index: None,
             })
-            .is_ok()
+            .is_ok();
+        if queued {
+            c.close_sent = true;
+        }
+        queued
     } else {
         false
     };
@@ -961,6 +988,7 @@ mod tests {
             sender,
             task_abort: None,
             writer_abort: None,
+            close_sent: false,
             error: None,
         }
     }
@@ -1881,5 +1909,25 @@ mod tests {
             "stalled writer future should be aborted"
         );
         assert!(handle.read().await.is_terminal());
+    }
+
+    #[tokio::test]
+    async fn client_initiated_disconnect_marks_close_sent_to_suppress_duplicate_auto_reply() {
+        let store = WsReplayStore::new();
+        let id = Uuid::new_v4();
+        let (tx, mut rx) = test_channel();
+        let conn = test_connection(WsReplayStatus::Connected, Some(tx));
+        let handle = Arc::new(RwLock::new(conn));
+        store.connections.write().await.insert(id, handle.clone());
+
+        store.disconnect(id).await.unwrap();
+        let queued = rx
+            .try_recv()
+            .expect("disconnect should enqueue Close frame");
+        assert!(matches!(queued, WsReplayOutboundMessage::Close { .. }));
+        assert!(
+            handle.read().await.close_sent,
+            "disconnect should mark close_sent so peer Close echo does not append a duplicate C2S Close"
+        );
     }
 }

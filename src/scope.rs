@@ -230,7 +230,13 @@ pub fn normalize_host_for_matching(host: &str) -> String {
         value = rest.to_string();
     }
     let host = value.split(['/', '?', '#']).next().unwrap_or("").trim();
-    strip_dns_root_dot(host_without_port(host)).to_string()
+    let stripped = strip_dns_root_dot(host_without_port(host));
+    if !stripped.contains('*') {
+        if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+            return ip.to_string();
+        }
+    }
+    stripped.to_string()
 }
 
 fn strip_dns_root_dot(host: &str) -> &str {
@@ -488,5 +494,20 @@ mod tests {
     #[test]
     fn everything_is_in_scope_when_both_lists_are_empty() {
         assert!(is_host_in_scope("anything.example", &[], &[]));
+    }
+
+    #[test]
+    fn ipv6_literals_match_across_canonical_and_expanded_forms() {
+        assert!(host_matches_pattern(
+            "[2001:0db8:0000:0000::1]:8443",
+            "2001:db8::1"
+        ));
+        assert!(host_matches_pattern("2001:db8::1", "[2001:0DB8::1]"));
+        assert!(host_matches_pattern("0:0:0:0:0:0:0:1", "::1"));
+        assert!(host_matches_pattern("[::1]:8080", "0:0:0:0:0:0:0:1"));
+        assert!(host_matches_pattern("2001:db8::1", "2001:db8:*"));
+        let prepared = PreparedScope::new(&["[2001:0db8::1]".into()], &[]);
+        assert!(prepared.contains("2001:db8::1"));
+        assert!(!prepared.contains("2001:db8::2"));
     }
 }
