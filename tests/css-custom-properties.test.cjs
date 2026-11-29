@@ -20,7 +20,5 @@ test("the stylesheet reads no custom property that nothing defines", () => {
   }
   const read = [...css.matchAll(/var\(\s*(--[\w-]+)\s*\)/g)].map((match) => match[1]);
   const missing = [...new Set(read.filter((name) => !defined.has(name)))].sort();
-  // Older rules that still need a token that exists. Nothing may join them.
-  const known = ["--code-font", "--font-mono", "--muted", "--radius"];
-  assert.deepEqual(missing.filter((name) => !known.includes(name)), []);
+  assert.deepEqual(missing, []);
 });

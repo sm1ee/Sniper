@@ -229,7 +229,13 @@
   }
   const listenAddress = settings => (settings?.remote ? "*:" : "127.0.0.1:") + settings?.local_port;
   function createController({ document, sessionId, readPath, writePath, request, openSettings, confirm = (message, run) => run(),
-    download = url => { const link = document.createElement("a"); link.href = url; link.download = ""; link.click?.(); },
+    download = url => {
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "";
+      document.body?.appendChild?.(link);
+      try { link.click?.(); } finally { link.remove?.(); }
+    },
     copy = text => globalThis.navigator?.clipboard?.writeText(text), intercept = false, arrowStep = () => 0, formatTime = clock, formatSize = byteSize,
     // Whether traffic reaches the session on screen, and what to tell when a
     // listener change went through: it can have opened the session's port.
@@ -638,13 +644,18 @@
       handle.addEventListener("mousedown", event => {
         event.preventDefault();
         const startY = event.clientY, start = list.getBoundingClientRect().height, room = workbench.getBoundingClientRect().height - 180;
-        const onMove = move => workbench.style.setProperty("--tcp-list-height", Math.round(Math.max(120, Math.min(room, start + move.clientY - startY))) + "px");
+        const onMove = move => {
+          if (move.buttons === 0) { onUp(); return; }
+          workbench.style.setProperty("--tcp-list-height", Math.round(Math.max(120, Math.min(room, start + move.clientY - startY))) + "px");
+        };
         const onUp = () => {
           document.body.classList.remove("pane-resizing-y"); handle.classList.remove("active");
           document.removeEventListener("mousemove", onMove); document.removeEventListener("mouseup", onUp);
+          globalThis.window?.removeEventListener?.("blur", onUp);
         };
         document.body.classList.add("pane-resizing-y"); handle.classList.add("active");
         document.addEventListener("mousemove", onMove); document.addEventListener("mouseup", onUp);
+        globalThis.window?.addEventListener?.("blur", onUp);
       });
     }
     el("tcpListenerForm").addEventListener("submit", event => { event.preventDefault(); void saveListener(); });

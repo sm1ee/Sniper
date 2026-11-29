@@ -2386,8 +2386,8 @@ function bindEvents() {
         button.title = reason;
       }
       paneCtx.classList.remove("hidden");
-      paneCtx.style.left = `${Math.min(event.clientX, window.innerWidth - paneCtx.offsetWidth - 8)}px`;
-      paneCtx.style.top = `${Math.min(event.clientY, window.innerHeight - paneCtx.offsetHeight - 8)}px`;
+      paneCtx.style.left = `${Math.max(8, Math.min(event.clientX, window.innerWidth - paneCtx.offsetWidth - 8))}px`;
+      paneCtx.style.top = `${Math.max(8, Math.min(event.clientY, window.innerHeight - paneCtx.offsetHeight - 8))}px`;
     };
     [els.requestView, els.responseView, els.requestViewCM, els.responseViewCM].forEach((view) => {
       if (!view) return;
@@ -2397,8 +2397,8 @@ function bindEvents() {
         paneMenuOpen(e, createTransactionRecordMenuTarget(state.selectedId, currentSessionId()));
         paneCtx.classList.remove("hidden");
         const mw = paneCtx.offsetWidth, mh = paneCtx.offsetHeight;
-        paneCtx.style.left = `${Math.min(e.clientX, window.innerWidth - mw - 8)}px`;
-        paneCtx.style.top = `${Math.min(e.clientY, window.innerHeight - mh - 8)}px`;
+        paneCtx.style.left = `${Math.max(8, Math.min(e.clientX, window.innerWidth - mw - 8))}px`;
+        paneCtx.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - mh - 8))}px`;
       });
     });
     // The Findings detail shows a record's request and response too, and had
@@ -2449,12 +2449,17 @@ function bindEvents() {
         openFuzzerFromRecordLoader(() => loadMenuTargetRecord(target))
           .catch(handleSendActionError);
       } else if (action === "send-to-sequence") {
+        const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
+        if (!isCurrent()) return;
         loadMenuTargetRecord(target)
           .then((record) => {
+            if (!isCurrent()) return;
             if (!record) throw new Error("Selected transaction could not be loaded.");
-            return sendRecordToSequence(record);
+            return sendRecordToSequence(record, isCurrent);
           })
-          .catch(handleSendActionError);
+          .catch((error) => {
+            if (isCurrent()) handleSendActionError(error);
+          });
       } else if (action.startsWith("copy-response-") || action.startsWith("copy-as-")) {
         copyMenuTargetRecord(target, action);
       }
@@ -3066,18 +3071,30 @@ function bindEvents() {
       if (state.interceptQueueTab === "response" && state.selectedResponseInterceptRecord) {
         event.preventDefault();
         if (event.shiftKey) {
-          dropSelectedResponseIntercept().catch((error) => console.error(error));
+          dropSelectedResponseIntercept().catch((error) => {
+            console.error(error);
+            showToast(error?.message || "Failed to drop intercepted response.", "error");
+          });
         } else {
-          forwardSelectedResponseIntercept().catch((error) => console.error(error));
+          forwardSelectedResponseIntercept().catch((error) => {
+            console.error(error);
+            showToast(error?.message || "Failed to forward intercepted response.", "error");
+          });
         }
         return;
       }
       if (state.interceptQueueTab !== "response" && state.selectedInterceptRecord) {
         event.preventDefault();
         if (event.shiftKey) {
-          dropSelectedIntercept().catch((error) => console.error(error));
+          dropSelectedIntercept().catch((error) => {
+            console.error(error);
+            showToast(error?.message || "Failed to drop intercepted request.", "error");
+          });
         } else {
-          forwardSelectedIntercept().catch((error) => console.error(error));
+          forwardSelectedIntercept().catch((error) => {
+            console.error(error);
+            showToast(error?.message || "Failed to forward intercepted request.", "error");
+          });
         }
         return;
       }
@@ -18221,7 +18238,7 @@ function normalizeReplayHttpVersionMode(value) {
 
 function replayHttpVersionFromText(text) {
   const firstLine = (text || "").split(/\r?\n/)[0] || "";
-  const match = firstLine.match(/^[A-Z]+\s+\S+\s+(HTTP\/[0-9.]+)$/i);
+  const match = firstLine.match(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+\s+\S+\s+(HTTP\/[0-9.]+)$/i);
   return normalizeReplayHttpVersion(match ? match[1] : "");
 }
 
@@ -20853,14 +20870,22 @@ function openFuzzerFromRecord(record) {
 }
 
 async function sendToSequenceFromSelection() {
+  const sessionId = currentSessionId();
+  const generation = typeof workspaceStateGeneration !== "undefined" ? workspaceStateGeneration : null;
+  const isCurrent = () => sessionId === currentSessionId()
+    && (generation === null || generation === workspaceStateGeneration);
   const record = await loadSelectedTransactionRecord();
+  if (!isCurrent()) return;
   if (!record) {
     throw new Error("Selected transaction could not be loaded.");
   }
-  await sendRecordToSequence(record);
+  await sendRecordToSequence(record, isCurrent);
 }
 
-async function sendRecordToSequence(record) {
+async function sendRecordToSequence(record, isCurrent = null) {
+  if (isCurrent && !isCurrent()) {
+    return;
+  }
   if (record.kind === "tunnel") {
     throw new Error("Tunnel records cannot be sent to Sequence.");
   }
@@ -20868,6 +20893,9 @@ async function sendRecordToSequence(record) {
   const request = editableRequestFromRecord(record);
   if (!state.editingSequence) {
     if (!(await createNewSequence())) {
+      return;
+    }
+    if (isCurrent && !isCurrent()) {
       return;
     }
   }
@@ -23880,14 +23908,13 @@ async function followRedirect() {
     })
     .filter(Boolean);
 
-  // Merge with existing cookies
+  // Merge with existing cookies (preserving all Cookie headers on same-origin redirects)
   let existingCookies = [];
   const currentHeaders = normalizedHeaders(currentRequest.headers);
-  const cookieHeader = sameOriginRedirect
-    ? currentHeaders.find((h) => headerNameEquals(h, "cookie"))
-    : null;
-  if (cookieHeader) {
-    existingCookies = cookieHeader.value.split(";").map((c) => c.trim()).filter(Boolean);
+  if (sameOriginRedirect) {
+    existingCookies = currentHeaders
+      .filter((h) => headerNameEquals(h, "cookie"))
+      .flatMap((h) => h.value.split(";").map((c) => c.trim()).filter(Boolean));
   }
 
   // Override existing cookies with new ones (by name)
@@ -24233,18 +24260,32 @@ function canStoreReplayRequest(requestText, request, action = "apply this edit")
 }
 
 function replayRequestEditCandidate(tab, newText) {
-  // Preserve body bytes when only headers changed in a newline-normalizing editor.
+  // Preserve body bytes when only headers changed in a newline-normalizing editor,
+  // and only auto-update Content-Length when the body itself changed so manual
+  // Content-Length edits are never overwritten on every keystroke.
+  const before = splitRawHttpMessage(tab.requestText);
+  const after = splitRawHttpMessage(newText);
+  let bodyChanged = false;
   if (tab.baseRequest?.body_encoding !== "base64") {
-    const before = splitRawHttpMessage(tab.requestText);
-    const after = splitRawHttpMessage(newText);
     if (before.body.replace(/\r\n?/g, "\n") === after.body.replace(/\r\n?/g, "\n")) {
       const boundary = /\r?\n\r?\n/.exec(newText);
       if (boundary) newText = newText.slice(0, boundary.index + boundary[0].length) + before.body;
+    } else {
+      bodyChanged = true;
     }
+  } else {
+    bodyChanged = before.body !== after.body;
   }
   let request = null;
   try {
-    request = parseEditableRawRequest(newText, tab.baseRequest || createDefaultEditableRequest());
+    const autoContentLength = bodyChanged
+      && Boolean(document.getElementById("proxySettingAutoContentLength")?.checked);
+    request = parseEditableRawRequest(
+      newText,
+      tab.baseRequest || createDefaultEditableRequest(),
+      false,
+      { autoContentLength },
+    );
   } catch (_error) {
     // Partially typed requests remain valid drafts; their saved base is unchanged.
   }
@@ -28772,7 +28813,7 @@ function buildEditableRawRequest(request, binarySafe = false, { bytes = false } 
   return body.length > 0 ? `${rawHead}\n\n${body}` : rawHead;
 }
 
-function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = false } = {}) {
+function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = false, autoContentLength = undefined } = {}) {
   const { head, body: shownBody } = splitRawHttpMessage(text);
   let body = shownBody;
   const lines = head.split("\n").filter((line) => line.length > 0);
@@ -28859,7 +28900,10 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
   let contentLengthChanged = false;
 
   // Auto-update Content-Length if enabled
-  if (document.getElementById("proxySettingAutoContentLength")?.checked) {
+  const shouldAutoContentLength = autoContentLength !== undefined
+    ? Boolean(autoContentLength)
+    : Boolean(document.getElementById("proxySettingAutoContentLength")?.checked);
+  if (shouldAutoContentLength) {
     for (const header of headers) {
       if (headerNameEquals(header, "content-length")) {
         const nextValue = String(bodyLength);
@@ -28895,8 +28939,19 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     preview_truncated: previewTruncated,
   };
   if (contentLengthChanged) {
+    // Update only Content-Length value(s) in the raw head slice so duplicate
+    // headers, header casing/order, CRLF endings, blank separators, and
+    // absolute-form targets stay verbatim.
+    const rawText = String(text ?? "");
+    const sepMatch = /\r?\n\r?\n/.exec(rawText);
+    const rawHeadSlice = sepMatch ? rawText.slice(0, sepMatch.index) : rawText;
+    const rawRest = sepMatch ? rawText.slice(sepMatch.index) : "";
+    const surgicalRawText = rawHeadSlice.replace(
+      /^([ \t]*content-length[ \t]*:[ \t]*)[^\r\n]*/gmi,
+      `$1${bodyLength}`,
+    ) + rawRest;
     Object.defineProperty(request, "_normalizedRawText", {
-      value: buildEditableRawRequest(request),
+      value: surgicalRawText,
       enumerable: false,
     });
   }
@@ -33051,6 +33106,7 @@ function bindWsReplayEvents() {
     let startW = 0;
     let nextW = 0;
     const onMove = (e) => {
+      if (e.buttons === 0) { onUp(); return; }
       const delta = e.clientX - startX;
       const panel = els.wsReplayPanel;
       const total = panel.getBoundingClientRect().width - 10;
@@ -33061,6 +33117,7 @@ function bindWsReplayEvents() {
       document.body.classList.remove("pane-resizing-x");
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
       if (nextW > 0) {
         applyWsReplayLeftWidth(nextW);
         scheduleUiSettingsSave();
@@ -33075,6 +33132,7 @@ function bindWsReplayEvents() {
       document.body.classList.add("pane-resizing-x");
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
+      window.addEventListener("blur", onUp);
     });
     els.wsReplayPaneResizer.addEventListener("dblclick", () => {
       resetWsReplayLeftWidth();
@@ -33088,6 +33146,7 @@ function bindWsReplayEvents() {
     let startH = 0;
     let nextH = 0;
     const onMove = (e) => {
+      if (e.buttons === 0) { onUp(); return; }
       const delta = startY - e.clientY;
       const right = els.wsReplayPanel.querySelector(".ws-replay-right");
       const total = right ? right.getBoundingClientRect().height : 600;
@@ -33098,6 +33157,7 @@ function bindWsReplayEvents() {
       document.body.classList.remove("pane-resizing-y");
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
       if (nextH > 0) {
         applyWsReplayFrameDetailHeight(nextH);
         scheduleUiSettingsSave();
@@ -33112,6 +33172,7 @@ function bindWsReplayEvents() {
       document.body.classList.add("pane-resizing-y");
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
+      window.addEventListener("blur", onUp);
     });
     els.wsReplayFrameResizer.addEventListener("dblclick", () => {
       resetWsReplayFrameDetailHeight();
@@ -34122,6 +34183,19 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && els.interceptContextMenu && !els.interceptContextMenu.classList.contains("hidden")) {
     closeInterceptContextMenu();
   }
+  if (event.key === "Escape") {
+    const paneCtx = document.getElementById?.("paneContextMenu");
+    if (paneCtx && !paneCtx.classList.contains("hidden")) {
+      paneCtx.classList.add("hidden");
+    }
+    const replayCtx = document.getElementById?.("replayContextMenu");
+    if (replayCtx && !replayCtx.classList.contains("hidden")) {
+      closeReplayContextMenu();
+    }
+    if (typeof sessionContextMenuEl !== "undefined" && sessionContextMenuEl) {
+      closeSessionContextMenu();
+    }
+  }
 });
 
 els.contextMenu.querySelectorAll(".color-dot").forEach((dot) => {
@@ -34176,12 +34250,17 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       openFuzzerFromRecordLoader(loadTargetRecord)
         .catch(handleSendActionError);
     } else if (action === "send-to-sequence") {
+      const isSequenceOwnerCurrent = createRecordClipboardOwner(targetSessionId, target?.clipboardSessionGeneration);
+      if (!isSequenceOwnerCurrent()) return;
       loadTargetRecord()
         .then((record) => {
+          if (!isSequenceOwnerCurrent()) return;
           if (!record) throw new Error("Selected transaction could not be loaded.");
-          return sendRecordToSequence(record);
+          return sendRecordToSequence(record, isSequenceOwnerCurrent);
         })
-        .catch(handleSendActionError);
+        .catch((error) => {
+          if (isSequenceOwnerCurrent()) handleSendActionError(error);
+        });
     } else if (action === "copy-url") {
       copyMenuTargetUrl(target);
     } else if (action?.startsWith("copy-as-")) {
@@ -34210,8 +34289,8 @@ function openWsFrameContextMenu(x, y) {
   const menuHeight = menu.offsetHeight;
   const maxX = window.innerWidth - menuWidth - 8;
   const maxY = window.innerHeight - menuHeight - 8;
-  menu.style.left = `${Math.min(x, maxX)}px`;
-  menu.style.top = `${Math.min(y, maxY)}px`;
+  menu.style.left = `${Math.max(8, Math.min(x, maxX))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, maxY))}px`;
 }
 
 function closeWsFrameContextMenu() {
@@ -35602,7 +35681,9 @@ function initReplayContextMenu() {
 
       if (action === "toggle-body") {
         const text = tab.requestText || "";
-        const nextText = text.includes("\n\n") ? text.split("\n\n")[0] : text + "\n\n";
+        const sep = /\r?\n\r?\n/.exec(text);
+        const eol = text.includes("\r\n") ? "\r\n" : "\n";
+        const nextText = sep ? text.slice(0, sep.index) : `${text}${eol}${eol}`;
         if (!acceptReplayRequestEdit(nextText, tab)) return;
         tab.requestText = nextText;
         clearReplayResponseForDraftChange(tab);
@@ -35641,11 +35722,11 @@ function setReplayHeader(name, value, tabId = state.activeReplayTabId) {
   if (!tab) return;
 
   const text = tab.requestText || "";
-  const normalized = text.replace(/\r\n/g, "\n");
-  const bodyIdx = normalized.indexOf("\n\n");
-  const head = bodyIdx === -1 ? normalized : normalized.slice(0, bodyIdx);
-  const body = bodyIdx === -1 ? "" : normalized.slice(bodyIdx);
-  const lines = head.split("\n");
+  const sep = /\r?\n\r?\n/.exec(text);
+  const head = sep ? text.slice(0, sep.index) : text;
+  const rest = sep ? text.slice(sep.index) : "";
+  const eol = head.includes("\r\n") ? "\r\n" : "\n";
+  const lines = head.split(/\r?\n/);
 
   // Check if header already exists (case-insensitive)
   const lowerName = name.toLowerCase();
@@ -35657,7 +35738,7 @@ function setReplayHeader(name, value, tabId = state.activeReplayTabId) {
     lines.push(`${name}: ${value}`);
   }
 
-  const nextText = lines.join("\n") + body;
+  const nextText = lines.join(eol) + rest;
   if (!acceptReplayRequestEdit(nextText, tab)) return;
   tab.requestText = nextText;
   clearReplayResponseForDraftChange(tab);
@@ -35887,7 +35968,7 @@ const sniperCMTheme = CM.EditorView.theme({
     fontFamily: "var(--mono)",
   },
   ".cm-specialChar": {
-    color: "#d19a66",
+    color: "var(--warning, #d19a66)",
     backgroundColor: "rgba(209,154,102,0.15)",
     borderRadius: "2px",
     padding: "0 1px",
@@ -35914,21 +35995,21 @@ const sniperCMTheme = CM.EditorView.theme({
   ".tok-status-error": { color: "var(--danger, #f87171)", fontWeight: "700" },
   ".tok-plain":        { color: "var(--token-plain-color, #cdd2da)" },
   ".tok-punct":        { color: "var(--token-plain-color, #cdd2da)" },
-  ".tok-cookie-name":  { color: "#e06c88" },
+  ".tok-cookie-name":  { color: "var(--danger, #e06c88)" },
   ".tok-cookie-val":   { color: "var(--text-soft, #aab0bc)" },
-  ".tok-cookie-sep":   { color: "#6cb6d9" },
-  ".tok-cookie-flag":  { color: "#7cb8a0" },
+  ".tok-cookie-sep":   { color: "var(--info, #6cb6d9)" },
+  ".tok-cookie-flag":  { color: "var(--success, #7cb8a0)" },
   ".tok-json-key":     { color: "var(--token-info-color, #c9a96e)" },
   ".tok-json-str":     { color: "var(--token-string-color, #e8e8e8)" },
   ".tok-json-num":     { color: "var(--warning, #e0a050)" },
-  ".tok-json-bool":    { color: "#b89f7c" },
+  ".tok-json-bool":    { color: "var(--token-info-color, #b89f7c)" },
   ".tok-query-key":    { color: "var(--token-info-color, #c9a96e)" },
   ".tok-query-val":    { color: "var(--token-query-value-color, #e8e8e8)" },
   ".tok-markup-tag":   { color: "var(--token-info-color, #c9a96e)" },
   ".tok-markup-attr":  { color: "var(--token-info-color, #c9a96e)" },
   ".tok-markup-str":   { color: "var(--token-string-color, #e8e8e8)" },
-  ".tok-markup-meta":  { color: "#b89f7c" },
-  ".tok-meta":         { color: "#b89f7c" },
+  ".tok-markup-meta":  { color: "var(--token-info-color, #b89f7c)" },
+  ".tok-meta":         { color: "var(--token-info-color, #b89f7c)" },
   ".tok-kw":           { color: "var(--token-info-color, #c9a96e)" },
   /* ── Hex view tokens ── */
   ".tok-hex-offset":   { color: "var(--token-info-color, #c9a96e)", display: "inline-block", width: "70px", paddingRight: "12px", overflow: "hidden", verticalAlign: "top", whiteSpace: "pre", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px" },

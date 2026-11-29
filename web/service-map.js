@@ -2944,6 +2944,7 @@
       cancelEvidence();
       closeApiDocs();
       cancelParameters();
+      state.advisories.clear();
       flowAbort?.abort();
       Object.assign(state, { flowOrigin: null, flow: null, flowLoading: false, flowError: "" });
       Object.assign(state, { sessionId: getSessionId(), snapshot: null, snapshotTag: null, order: [], selectedOrigin: null, selectedClient: null, selectedSite: null,
@@ -4182,7 +4183,8 @@
     }
     // The map carries counts only; the advisories behind a badge are read
     // when the inspector shows the library, before any Rescan raises findings.
-    const advisoryKey = (entry) => JSON.stringify([state.snapshot?.snapshot.generation, entry.product_id, entry.version]);
+    const advisoryKey = (entry, sessionId = getSessionId()) =>
+      JSON.stringify([sessionId, state.snapshot?.snapshot.generation, entry.product_id, entry.version]);
     function advisoryListFor(entry) {
       const loaded = state.advisories.get(advisoryKey(entry));
       if (!loaded) Promise.resolve().then(() => loadAdvisories(entry));
@@ -4192,7 +4194,7 @@
     async function loadAdvisories(entry) {
       const sessionId = getSessionId();
       const generation = state.snapshot?.snapshot.generation;
-      const key = advisoryKey(entry);
+      const key = advisoryKey(entry, sessionId);
       if (state.advisories.has(key)) return;
       if (state.advisories.size > 200) state.advisories.clear();
       state.advisories.set(key, "loading");
@@ -4204,6 +4206,7 @@
         // Shown as unavailable below.
       }
       if (destroyed || sessionId !== getSessionId() || generation !== state.snapshot?.snapshot.generation) {
+        if (state.advisories.get(key) === "loading") state.advisories.delete(key);
         return;
       }
       state.advisories.set(key, rows ?? "unavailable");

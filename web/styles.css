@@ -826,19 +826,19 @@ code {
 }
 
 .proxy-status-indicator.online .proxy-status-dot {
-  background: #50c878;
+  background: var(--success);
 }
 
 .proxy-status-indicator.online {
-  color: #50c878;
+  color: var(--success);
 }
 
 .proxy-status-indicator.offline .proxy-status-dot {
-  background: #e05252;
+  background: var(--danger);
 }
 
 .proxy-status-indicator.offline {
-  color: #e05252;
+  color: var(--danger);
 }
 
 /* No traffic reaches the session on screen. Not a fault, so not red; it is
@@ -3286,7 +3286,7 @@ input.switch-input:focus-visible {
   border-radius: 3px;
   cursor: pointer;
   background: transparent;
-  color: var(--muted);
+  color: var(--text-soft);
   transition: color 0.15s, background 0.15s;
 }
 
@@ -3301,7 +3301,7 @@ input.switch-input:focus-visible {
 
 .mr-btn.active[data-mr="original"] {
   color: var(--text);
-  background: rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
 }
 
 .editor-shell {
@@ -4990,7 +4990,7 @@ body.pane-resizing-y {
   padding: 6px 10px;
   border-radius: 8px;
   font-size: var(--font-xs);
-  font-family: var(--code-font);
+  font-family: var(--mono);
   cursor: pointer;
   word-break: break-all;
   line-height: 1.4;
@@ -6333,7 +6333,7 @@ button.utility-button.replay-tab-add {
   min-height: unset !important;
   padding: 2px 8px !important;
   font-size: var(--font-xs) !important;
-  color: #f87171 !important;
+  color: var(--danger) !important;
   border-color: rgba(248, 113, 113, 0.3) !important;
 }
 
@@ -8241,14 +8241,14 @@ button.utility-button.replay-tab-add {
 }
 
 .oast-payload-input {
-  font-family: var(--font-mono);
+  font-family: var(--mono);
   font-size: var(--font-sm);
   color: var(--accent);
   background: var(--panel-elevated);
   min-height: var(--control-h);
   padding: 4px 10px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: 6px;
   flex: 1;
   min-width: 0;
   outline: none;
@@ -8296,7 +8296,7 @@ button.utility-button.replay-tab-add {
 /* Fuzzer payload placeholder highlight */
 .hl-payload-placeholder {
   background: rgba(255, 180, 50, 0.25);
-  color: #ffb432;
+  color: var(--warning);
   border-radius: 2px;
   padding: 0 1px;
   font-weight: 600;
@@ -8316,7 +8316,7 @@ button.utility-button.replay-tab-add {
 
 .toast {
   padding: 8px 16px;
-  border-radius: var(--radius);
+  border-radius: 6px;
   font-size: var(--font-sm);
   color: #fff;
   pointer-events: auto;
@@ -8694,11 +8694,11 @@ button.utility-button.replay-tab-add {
   color: var(--text-dim);
   pointer-events: none;
 }
-.ws-message-highlight .json-key { color: #e8bf6a; }
-.ws-message-highlight .json-string { color: #6a8759; }
-.ws-message-highlight .json-number { color: #6897bb; }
-.ws-message-highlight .json-bool { color: #cc7832; }
-.ws-message-highlight .json-null { color: #cc7832; }
+.ws-message-highlight .json-key { color: var(--token-info-color); }
+.ws-message-highlight .json-string { color: var(--token-string-color); }
+.ws-message-highlight .json-number { color: var(--info); }
+.ws-message-highlight .json-bool { color: var(--warning); }
+.ws-message-highlight .json-null { color: var(--warning); }
 .ws-message-highlight .json-punct { color: var(--text-dim); }
 
 .ws-editor-actions {
@@ -8903,7 +8903,7 @@ button.utility-button.replay-tab-add {
   justify-content: space-between;
   gap: 8px;
   font-size: 10px;
-  color: var(--muted);
+  color: var(--text-soft);
   margin-bottom: 2px;
 }
 

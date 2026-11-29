@@ -21,6 +21,10 @@ function copyToClipboard(id) {
   var textarea = $("#"+id);
   var value = textarea.val();
 
+  if (typeof window !== "undefined" && typeof window.copyTextToClipboard === "function") {
+    return window.copyTextToClipboard(value);
+  }
+
   return new Promise(function (resolve, reject) {
     try {
       if (navigator.clipboard && window.isSecureContext) {

@@ -665,14 +665,21 @@
 
     function clearTimer() { if (timer !== null) unschedule(timer); timer = null; }
 
+    let statusRequest = 0;
+
     async function refreshStatus() {
+      const request = ++statusRequest;
       clearTimer();
       try {
-        status = await json(await fetcher("/api/templates/library"), "Could not read the template library");
+        const nextStatus = await json(await fetcher("/api/templates/library"), "Could not read the template library");
+        if (request !== statusRequest) return;
+        status = nextStatus;
       } catch (error) {
+        if (request !== statusRequest) return;
         notice(error.message, true);
       }
       renderStatus();
+      clearTimer();
       if (status && BUSY_STATES.has(status.state)) {
         if (visible) timer = schedule(refreshStatus, 1000);
         return;
