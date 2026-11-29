@@ -1124,6 +1124,15 @@ test("a row begins with what the session is doing: a job running, one that ended
   }
   // Which port is still said at the row's other end.
   assert.match(row("busy"), /<span class="session-sidebar-port"[^>]*>:18082<\/span><\/button>/);
+
+  // When HTTP capture is paused, a fed session shows the amber paused dot instead of green.
+  f.state.sessionActivity.set("main", activity({ active: true, capturePaused: true }));
+  f.state.sessionActivity.set("port", activity({ port: 18081, portOpen: true, capturePaused: true }));
+  assert.deepEqual(status("main"), [" paused", ' title="The proxy listener is pointed at this session, but HTTP capture is paused"']);
+  assert.deepEqual(status("port"), [" paused", ' title="This session\'s port is open, but HTTP capture is paused"']);
+  // Running/finished jobs still take priority over paused capture.
+  f.state.sessionActivity.set("busy", activity({ port: 18082, portOpen: true, running: ["fuzzer"], capturePaused: true }));
+  assert.deepEqual(status("busy"), [" running", ' title="Running: Fuzzer"']);
 });
 
 test("the mark is in the column of a group's caret, and the rows run the list's width", () => {
@@ -1135,6 +1144,7 @@ test("the mark is in the column of a group's caret, and the rows run the list's 
   // The green of the proxy indicator, which says the same of the session on screen.
   assert.match(rule(".session-sidebar-status.receiving::before"), /background: #50c878;/);
   assert.match(rule(".session-sidebar-status.finished::before"), /background: var\(--point\);/);
+  assert.match(rule(".session-sidebar-status.paused::before"), /background: var\(--toggle-warn\);/);
   // A dot is smaller than its place and in the middle of it: a quiet signal,
   // and the names stay where they are.
   assert.match(css, /^\.session-sidebar-status\.receiving::before,\n\.session-sidebar-status\.finished::before \{\s*width: 6px;\s*height: 6px;/m);

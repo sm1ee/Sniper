@@ -1613,6 +1613,14 @@ summary {
   content: "";
 }
 
+/* Traffic reaches it, but HTTP capture is paused: matches the Paused pill. */
+.session-sidebar-status.paused::before {
+  width: 6px;
+  height: 6px;
+  content: "";
+  background: var(--toggle-warn);
+}
+
 /* A job running: the ring the buttons turn while they wait. */
 .session-sidebar-status.running::before {
   width: 10px;

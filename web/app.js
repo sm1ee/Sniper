@@ -10907,6 +10907,13 @@ function sessionSidebarRow(session, active, editing) {
   const port = feed.kind !== "none" && feed.port ? `:${feed.port}` : "";
   const portTitle = feed.kind === "main" ? "The proxy listener records into this session"
     : "This session records from its own port";
+  const viewedId = typeof currentSessionId === "function" ? currentSessionId() : null;
+  const capturePaused = session.id === viewedId && typeof state.runtime?.http_capture_enabled === "boolean"
+    ? !state.runtime.http_capture_enabled
+    : activity?.capturePaused === true;
+  const pausedTitle = feed.kind === "main"
+    ? "The proxy listener is pointed at this session, but HTTP capture is paused"
+    : "This session's port is open, but HTTP capture is paused";
   // A browser Sniper opened is sending to the session. One a person pointed
   // at the proxy by hand is not known, so nothing is said of it.
   const browser = activity?.browser ? "A browser opened from Sniper sends its traffic here" : "";
@@ -10918,13 +10925,14 @@ function sessionSidebarRow(session, active, editing) {
   const relay = relays.find((listener) => listener.running) || relays[0];
   const relayLines = relays.map((listener) => `${listener.udp ? "UDP" : "TCP"} :${listener.port} → ${listener.target}${listener.running ? "" : ", not running"}`);
   const label = [session.name, session.created_by && `made by ${session.created_by}`, ...detail.spoken, port && `proxy ${port}`,
-    ...relayLines, browser && "browser open", heldLabel, running, finished].filter(Boolean).join(", ");
+    feed.kind !== "none" && capturePaused && "capture paused", ...relayLines, browser && "browser open", heldLabel, running, finished].filter(Boolean).join(", ");
   const pinned = (state.sessionPinned || []).includes(session.id);
   // One mark before the name says what the session is doing. What needs a
   // look comes first: a job running, then one that ended unseen, then traffic
-  // arriving. A session doing nothing keeps the place, so the names line up.
+  // arriving (amber when paused, green when capturing). A session doing
+  // nothing keeps the place, so the names line up.
   const [status, statusTitle] = running ? ["running", running] : finished ? ["finished", finished]
-    : feed.kind !== "none" ? ["receiving", portTitle] : ["", ""];
+    : feed.kind !== "none" ? (capturePaused ? ["paused", pausedTitle] : ["receiving", portTitle]) : ["", ""];
   return `<li draggable="true" data-drag-session="${escapeHtml(session.id)}"><button class="session-sidebar-row${active ? " active" : ""}" type="button" data-id="${escapeHtml(session.id)}"`
     + `${active ? ' aria-current="true"' : ""} tabindex="${active ? 0 : -1}" aria-label="${escapeHtml(label)}">`
     + `<span class="session-sidebar-status${status ? ` ${status}` : ""}"${status ? ` title="${escapeHtml(statusTitle)}"` : ""}></span>`
@@ -11403,6 +11411,7 @@ function applySessionActivity(entries) {
       portOpen: entry.proxy_port_open === true,
       // A browser Sniper opened sends to the session and still runs.
       browser: entry.browser === true,
+      capturePaused: entry.capture_paused === true,
       // The relay listeners the session has on: where each listens, where it
       // relays to, and whether it started.
       tcp: (Array.isArray(entry.tcp) ? entry.tcp : [])
@@ -27918,6 +27927,9 @@ function syncHttpCapturePill({ confirmed = false } = {}) {
     : capturing
       ? "Recording proxied traffic. Click to pause; traffic still passes through."
       : "Not recording. Traffic still passes through. Click to resume.";
+  const currentActivity = state.sessionActivity?.get?.(currentSessionId());
+  if (currentActivity && !unconfirmed) currentActivity.capturePaused = !capturing;
+  if (typeof renderSessionSidebar === "function") renderSessionSidebar();
 }
 
 function hydrateFilterForm({ preserveDraft = false } = {}) {

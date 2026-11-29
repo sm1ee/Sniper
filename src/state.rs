@@ -1036,6 +1036,10 @@ impl AppState {
                 }
                 _ => Vec::new(),
             };
+            let capture_paused = match loaded.get(&summary.id) {
+                Some(session) => !session.runtime.http_capture_enabled().await,
+                None => false,
+            };
             activity.push(crate::session::SessionActivity {
                 id: summary.id,
                 name: summary.name,
@@ -1046,6 +1050,7 @@ impl AppState {
                 proxy_port: port.proxy_port,
                 proxy_port_open: port.open,
                 tcp,
+                capture_paused,
             });
         }
         activity

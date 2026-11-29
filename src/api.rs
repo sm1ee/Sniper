@@ -29217,6 +29217,7 @@ mod tcp_intercept_api_tests {
         assert_eq!(listed[0]["id"], id.to_string());
         assert_eq!(listed[0]["running"], serde_json::json!([]));
         assert_eq!(listed[0]["held"], 0);
+        assert_eq!(listed[0]["capture_paused"], false);
         let _ = std::fs::remove_dir_all(path);
     }
 

@@ -163,6 +163,9 @@ pub struct SessionActivity {
     /// The session's TCP and UDP listeners that are on, in the order it
     /// keeps them. None of a session nothing reaches is listed: it runs none.
     pub tcp: Vec<SessionTcpListener>,
+    /// Whether HTTP capture is currently paused for this session.
+    #[serde(default)]
+    pub capture_paused: bool,
 }
 
 /// A relay listener of a session, for the session list.
