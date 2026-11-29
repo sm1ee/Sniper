@@ -1368,6 +1368,8 @@ var hasher = {
    * Symbol's numbers
    */
   ruler : function (value, type) {
+    // Rendering tens of thousands of per-character <span> nodes stalls WKWebView on large inputs.
+    if (!value || value.length > 2048) return "";
     var html = "";
     var length = value.length;
 
@@ -1414,8 +1416,8 @@ function calculateEntropy(password) {
   if (/[0-9]/.test(password)) charset += 10;
   if (/[^A-Za-z0-9]/.test(password)) charset += 32;
   
-  // Entropy in bits
-  const entropy = Math.log2(Math.pow(charset, password.length));
+  // Entropy in bits (avoid Math.pow overflow to Infinity on long passwords)
+  const entropy = charset > 0 && password.length > 0 ? password.length * Math.log2(charset) : 0;
   
   let strength = "Very weak";
   if (entropy >= 80) strength = "Very strong";

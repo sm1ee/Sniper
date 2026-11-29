@@ -6,7 +6,7 @@ const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
 function inScope(host, scope_patterns = [], excluded_scope_patterns = []) {
   const state = { runtime: { scope_patterns, excluded_scope_patterns } };
-  const context = loadFunctions(["isInScopeHost", "hostMatchesScopePattern", "normalizeHostForMatching", "hostWithoutPort"], { state });
+  const context = loadFunctions(["isInScopeHost", "hostMatchesScopePattern", "normalizeHostForMatching", "hostWithoutPort"], { state, URL });
   return context.isInScopeHost(host);
 }
 
@@ -19,6 +19,9 @@ test("globs, root dots and ports match as the server's matcher does", () => {
   assert.equal(inScope("notexample.com", ["*.example.com"]), false);
   assert.equal(inScope("EXAMPLE.com", ["example.com"]), true);
   assert.equal(inScope("ab", ["a*b*b"]), false, "literals cannot overlap");
+  assert.equal(inScope("[0:0:0:0:0:0:0:1]:8443", ["::1"]), true);
+  assert.equal(inScope("[2001:0db8::1]", ["2001:db8::1"]), true);
+  assert.equal(inScope("[::2]:8443", ["0:0:0:0:0:0:0:1"]), false);
 });
 
 test("excludes work with and without includes", () => {

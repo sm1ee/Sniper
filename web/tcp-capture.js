@@ -1135,6 +1135,7 @@
       connection = record;
       if (record) reconcileConnections([record]);
       if (changed) { connectionEpoch++; cancelActionFocus(); closeWait = null; autoSelect = true; version++; reading = null; fresh = false; items = []; selected = null; text("tcpInterceptNotice", ""); clearErrors(); }
+      if (changed && tab === "replay" && record && record.protocol !== "udp") onReplay();
       render(); renderHistory();
       if (changed) void refresh();
     }
@@ -1314,6 +1315,10 @@
     }
     el("tcpReplaySend").addEventListener("click", () => void send());
     el("tcpReplayAdd").addEventListener("click", () => { messages.push(""); dirty = true; render(); });
+    for (const id of ["tcpReplayHost", "tcpReplayPort"]) {
+      el(id).addEventListener("input", () => { dirty = true; });
+    }
+    el("tcpReplayTls").addEventListener("change", () => { dirty = true; });
     el("tcpReplayHexMode").addEventListener("click", () => setMode("hex"));
     el("tcpReplayTextMode").addEventListener("click", () => setMode("text"));
     el("tcpReplayMessages").addEventListener("click", event => {

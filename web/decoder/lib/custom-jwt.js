@@ -5,7 +5,7 @@ const INDEX = {
 };
 
 function base64UrlToBase64(value) {
-  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+  const normalized = String(value || "").replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
   return normalized + "=".repeat((4 - normalized.length % 4) % 4);
 }
 
@@ -36,7 +36,7 @@ function decodeUtf8Base64Url(value) {
 }
 
 function splitToken(token) {
-  const parts = token.split(".");
+  const parts = String(token || "").trim().split(".");
 
   return {
     header: parts[INDEX.HEADER] || "",

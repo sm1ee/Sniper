@@ -10401,6 +10401,7 @@ function clearToolsInputs() {
   if (input) input.value = "";
   if (password) password.value = "";
   if (url) url.value = "";
+  decoderInputKind = null;
 
   if (typeof window.resizeTextarea === "function" && input) {
     window.resizeTextarea(input);
@@ -10429,7 +10430,7 @@ async function pasteIntoDecoder() {
     }
 
     if (state.toolsReady && window.hasher) {
-      window.hasher.update();
+      if (!followDecoderInput(text)) window.hasher.update();
       syncDecoderToolMeta();
     }
   } catch (error) {
@@ -14272,7 +14273,7 @@ function renderHistory(options = {}) {
     // how to get traffic in, so the way to do that is offered here and not only in
     // the toolbar. Any other empty list is a filter problem and keeps its message.
     const nothingCaptured = isSessionEmpty(hiddenConnectCount, paging);
-    els.historyTableBody.innerHTML = `
+    const emptyMarkup = `
       <tr class="empty-row">
         <td colspan="${state.historyColumnOrder.length}">
           ${escapeHtml(nothingCaptured ? emptySessionMessage() : historyEmptyMessage(hiddenConnectCount, paging))}
@@ -14280,6 +14281,8 @@ function renderHistory(options = {}) {
         </td>
       </tr>
     `;
+    els.historyTableBody.innerHTML = emptyMarkup;
+    els.historyTableBody._rows = emptyMarkup;
     if (state._historyNoteEditWindow) releaseDetachedHistoryNoteEdits();
     mountBrowserLaunchers(els.historyTableBody);
     if (paging.hasMore && !paging.loading && !paging.fullyLoaded) {
@@ -14407,6 +14410,9 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
 }
 
 function updateHistorySelection(newId) {
+  // Mutating the .selected class in place diverges from the cached row markup;
+  // clear _rows so a later virtual render cannot skip repainting a changed selection.
+  els.historyTableBody._rows = null;
   const prev = els.historyTableBody.querySelector(".history-row.selected");
   if (prev) prev.classList.remove("selected");
   if (newId) {
@@ -16157,7 +16163,7 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
   updateWebsocketSortIndicators();
 
   if (!sortedEntries.length) {
-    els.websocketTableBody.innerHTML = `
+    const emptyMarkup = `
         <tr class="empty-row">
           <td colspan="7">${escapeHtml(
             state.websocketListError
@@ -16174,6 +16180,8 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
           )}</td>
         </tr>
       `;
+    els.websocketTableBody.innerHTML = emptyMarkup;
+    els.websocketTableBody._rows = emptyMarkup;
     return;
   }
 
@@ -19317,11 +19325,13 @@ function fuzzerResultsShell() {
 
 function renderEmptyFuzzerResults(message, results) {
   if (els.fuzzerResultsBody) {
-    els.fuzzerResultsBody.innerHTML = `
+    const emptyMarkup = `
       <tr class="empty-row">
         <td colspan="6">${escapeHtml(message || "No fuzzer results.")}</td>
       </tr>
     `;
+    els.fuzzerResultsBody.innerHTML = emptyMarkup;
+    els.fuzzerResultsBody._rows = emptyMarkup;
   }
   const shell = fuzzerResultsShell();
   if (shell) {
@@ -31218,7 +31228,18 @@ function normalizeHostForMatching(host) {
     value = value.slice(2);
   }
   const hostOnly = value.split(/[/?#]/, 1)[0].trim();
-  return hostWithoutPort(hostOnly).toLowerCase().replace(/\.$/, "");
+  const normalized = hostWithoutPort(hostOnly).toLowerCase().replace(/\.$/, "");
+  // Match src/scope.rs: canonicalize valid IPv6 literals (e.g. 0:0:0:0:0:0:0:1 -> ::1)
+  // while leaving glob patterns untouched.
+  if (normalized.includes(":") && !normalized.includes("*") && typeof URL === "function") {
+    try {
+      const canonical = new URL(`http://[${normalized}]/`).hostname;
+      if (canonical.startsWith("[") && canonical.endsWith("]")) {
+        return canonical.slice(1, -1);
+      }
+    } catch (_) {}
+  }
+  return normalized;
 }
 
 function hostWithoutPort(host) {
@@ -33237,17 +33258,81 @@ let compareReturnFocus = null;
 
 function computeUnifiedDiff(linesA, linesB, labelA, labelB) {
   const result = [`--- ${labelA}`, `+++ ${labelB}`];
-  const maxLen = Math.max(linesA.length, linesB.length);
-  for (let i = 0; i < maxLen; i++) {
-    const a = i < linesA.length ? linesA[i] : undefined;
-    const b = i < linesB.length ? linesB[i] : undefined;
-    if (a === b) {
-      result.push(`  ${a}`);
-    } else {
-      if (a !== undefined) result.push(`- ${a}`);
-      if (b !== undefined) result.push(`+ ${b}`);
+  const lenA = linesA.length;
+  const lenB = linesB.length;
+  let prefix = 0;
+  const minLen = Math.min(lenA, lenB);
+  while (prefix < minLen && linesA[prefix] === linesB[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix
+    && linesA[lenA - 1 - suffix] === linesB[lenB - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  for (let i = 0; i < prefix; i++) result.push(`  ${linesA[i]}`);
+
+  const midA = linesA.slice(prefix, lenA - suffix);
+  const midB = linesB.slice(prefix, lenB - suffix);
+  const m = midA.length;
+  const n = midB.length;
+
+  if (m === 0) {
+    for (let j = 0; j < n; j++) result.push(`+ ${midB[j]}`);
+  } else if (n === 0) {
+    for (let i = 0; i < m; i++) result.push(`- ${midA[i]}`);
+  } else if (m * n <= 1_000_000) {
+    // Bottom-up LCS table on the differing middle slice so insertions/deletions
+    // realign subsequent lines instead of cascading diffs to the end of the file.
+    const cols = n + 1;
+    const dp = new Uint32Array((m + 1) * cols);
+    for (let i = m - 1; i >= 0; i--) {
+      const row = i * cols;
+      const nextRow = (i + 1) * cols;
+      const lineA = midA[i];
+      for (let j = n - 1; j >= 0; j--) {
+        if (lineA === midB[j]) {
+          dp[row + j] = dp[nextRow + j + 1] + 1;
+        } else {
+          const down = dp[nextRow + j];
+          const right = dp[row + j + 1];
+          dp[row + j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        result.push(`  ${midA[i]}`);
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+        result.push(`- ${midA[i]}`);
+        i += 1;
+      } else {
+        result.push(`+ ${midB[j]}`);
+        j += 1;
+      }
+    }
+    while (i < m) result.push(`- ${midA[i++]}`);
+    while (j < n) result.push(`+ ${midB[j++]}`);
+  } else {
+    // Guard against quadratic memory/CPU on huge bodies.
+    const midMax = Math.max(m, n);
+    for (let i = 0; i < midMax; i++) {
+      const a = i < m ? midA[i] : undefined;
+      const b = i < n ? midB[i] : undefined;
+      if (a === b) {
+        result.push(`  ${a}`);
+      } else {
+        if (a !== undefined) result.push(`- ${a}`);
+        if (b !== undefined) result.push(`+ ${b}`);
+      }
     }
   }
+
+  for (let i = lenA - suffix; i < lenA; i++) result.push(`  ${linesA[i]}`);
   return result.join("\n");
 }
 
@@ -34629,7 +34714,25 @@ function getReplayExportTarget(tab) {
 }
 
 function shellQuote(value) {
-  return `'${String(value).replace(/'/g, "'\\''")}'`;
+  const text = String(value);
+  // ANSI-C quoting preserves carriage returns and control bytes when a cURL
+  // command is pasted into a terminal or clipboard that normalizes raw CRs.
+  if (/[\x00-\x08\x0b-\x1f\x7f]/.test(text)) {
+    let out = "$'";
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      const code = text.charCodeAt(i);
+      if (ch === "\\") out += "\\\\";
+      else if (ch === "'") out += "\\'";
+      else if (ch === "\r") out += "\\r";
+      else if (ch === "\n") out += "\\n";
+      else if (ch === "\t") out += "\\t";
+      else if (code < 0x20 || code === 0x7f) out += `\\x${code.toString(16).padStart(2, "0")}`;
+      else out += ch;
+    }
+    return `${out}'`;
+  }
+  return `'${text.replace(/'/g, "'\\''")}'`;
 }
 
 function parseRequestForExport(rawText, scheme, host, port) {
@@ -34705,7 +34808,9 @@ function requestToPython(parsed) {
     lines.push("");
   }
   if (hasBody) {
-    lines.push(`data = ${py(parsed.body)}`);
+    // Python requests encodes str bodies with latin-1, which fails on non-ASCII UTF-8 text.
+    const dataExpr = /[^\x00-\x7f]/.test(parsed.body) ? `${py(parsed.body)}.encode("utf-8")` : py(parsed.body);
+    lines.push(`data = ${dataExpr}`);
     lines.push("");
   }
   const args = [py(parsed.url)];
@@ -34807,7 +34912,7 @@ function requestToPowerShell(parsed) {
   if (!parsed || requestFormatExportBlockedReason(parsed, "powershell")) return "";
   const esc = (s) => s.replace(/'/g, "''");
   const parts = [`Invoke-WebRequest -Uri '${esc(parsed.url)}'`];
-  if (parsed.method !== "GET") parts.push(`-Method ${parsed.method}`);
+  if (parsed.method !== "GET") parts.push(`-Method '${esc(parsed.method)}'`);
   const headerObj = exportableHeaders(parsed.headers, parsed.url);
   if (headerObj.length) {
     const hLines = headerObj.map((h) => `'${esc(h.name)}'='${esc(h.value)}'`).join("; ");
@@ -35002,6 +35107,7 @@ function parseCurlCommand(text) {
   let getMode = false;
   let headMode = false;
   let pathAsIs = false;
+  let requestTarget = "";
   let httpVersion = "";
   let url = "";
   const headers = [];
@@ -35037,7 +35143,6 @@ function parseCurlCommand(text) {
     "--proxy",
     "--proxy-header",
     "--proxy-user",
-    "--request-target",
     "--resolve",
     "--socks5",
     "--socks5-hostname",
@@ -35067,7 +35172,6 @@ function parseCurlCommand(text) {
     if (!emptyField && !value) {
       return "cURL header suppression is not supported. Use Name; to import an empty header value.";
     }
-    if (headerNameEquals({ name }, "content-length")) return "";
     headers.push({ name, value });
     return "";
   };
@@ -35255,6 +35359,15 @@ function parseCurlCommand(text) {
     else if (tok === "--path-as-is") {
       pathAsIs = true;
     }
+    else if (tok === "--request-target") {
+      const value = requireOptionValue(tok);
+      if (value.error) return value;
+      requestTarget = value.value;
+    }
+    else if (tok.startsWith("--request-target=")) {
+      requestTarget = tok.slice("--request-target=".length);
+      if (!requestTarget) return { error: "cURL --request-target requires a value." };
+    }
     else if (tok === "--compressed" || tok === "-k" || tok === "--insecure" || tok === "-s" || tok === "--silent" || tok === "-v" || tok === "--verbose" || tok === "-L" || tok === "--location") { /* skip flags */ }
     else if (curlShortOptionsWithValue.has(tok) || curlOptionsWithValue.has(tok)) {
       const value = requireOptionValue(tok);
@@ -35313,7 +35426,7 @@ function parseCurlCommand(text) {
     }
     host = parsed.host;
     port = parsed.port || defaultHttpPortForScheme(scheme);
-    path = pathAsIs ? rawPathFromUrlString(url) : `${parsed.pathname || "/"}${parsed.search || ""}`;
+    path = requestTarget || (pathAsIs ? rawPathFromUrlString(url) : `${parsed.pathname || "/"}${parsed.search || ""}`);
   } catch (_) { return null; }
   // JSON defaults must wait until all explicit headers have been read, so
   // a later -H overrides them just as it does when it precedes --json.
@@ -35582,6 +35695,10 @@ function splitShellWords(input) {
       // Single-quoted and ANSI-C quoted text are handled above and stay literal.
       if (input[i + 1] === "\n") {
         i += 1;
+        continue;
+      }
+      if (input[i + 1] === "\r" && input[i + 2] === "\n") {
+        i += 2;
         continue;
       }
       token += input[++i];

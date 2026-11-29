@@ -405,6 +405,7 @@
     let status = null;
     let items = [];
     let total = 0;
+    let loadedFilterKey = "";
     let page = 0;
     let sort = { key: "", direction: "asc" };
     let selected = null;
@@ -534,9 +535,13 @@
 
     // Turning on all the list shows is offered once it shows less than all,
     // and says how many it shows: what is on elsewhere stays as it is.
+    function filterKey(filter) {
+      return JSON.stringify([String(filter.search || "").trim(), filter.severity || "", filter.support || "", !!filter.enabledOnly]);
+    }
     function renderBulk() {
       const listing = !!status?.library && view === "templates";
-      const bulk = listing && narrowed(filters());
+      const current = filters();
+      const bulk = listing && narrowed(current) && loadedFilterKey === filterKey(current);
       els.EnableShown.textContent = `Turn on all ${count(total)}`;
       els.DisableShown.textContent = `Turn off all ${count(total)}`;
       for (const button of [els.EnableShown, els.DisableShown]) {
@@ -692,15 +697,19 @@
       if (!status?.library) {
         items = [];
         total = 0;
+        loadedFilterKey = "";
         renderList();
         renderDetail();
         return;
       }
+      const current = filters();
+      const key = filterKey(current);
       try {
-        const result = await json(await fetcher(listQuery(filters(), page)), "Could not list templates");
+        const result = await json(await fetcher(listQuery(current, page)), "Could not list templates");
         if (request !== listRequest) return;
         items = Array.isArray(result.items) ? result.items : [];
         total = Number(result.total) || 0;
+        loadedFilterKey = key;
         renderList();
       } catch (error) {
         if (request === listRequest) notice(error.message, true);
@@ -1524,6 +1533,7 @@
           scansLoaded = false;
           renderScan();
           autoBusy = false;
+          autoDraft = false;
           autoQueuedSave = null;
           autoPendingEnabled = null;
         }
@@ -1544,7 +1554,10 @@
       setVisible,
       refresh: refreshStatus,
       // The app calls this when it has reread Scope.
-      scopeChanged: renderStatus,
+      scopeChanged() {
+        renderStatus();
+        renderAuto();
+      },
       // Another session's scans are not this one's.
       syncSession() { return refreshScans(); },
       dispose() {

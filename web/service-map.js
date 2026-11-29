@@ -2963,7 +2963,13 @@
       state.selectedSite = null;
       state.selectedClient = null;
       if (changedOrigin || state.endpointIndex !== endpointIndex) cancelEvidence();
-      if (changedOrigin) { state.detailPage = 0; state.detailPageAnchor = null; }
+      if (changedOrigin) {
+        state.detailPage = 0;
+        state.detailPageAnchor = null;
+        for (const [key, value] of state.advisories) {
+          if (value === "unavailable") state.advisories.delete(key);
+        }
+      }
       state.selectedOrigin = origin;
       state.selectionInitialized = true;
       state.endpointIndex = endpointIndex;
@@ -3161,6 +3167,7 @@
         cancelBodyReferences();
         cancelHtmlGenerators();
         cancelPeerMatches();
+        state.advisories.clear();
       }
       abort?.abort();
       abort = new AbortController();
@@ -4184,7 +4191,7 @@
     // The map carries counts only; the advisories behind a badge are read
     // when the inspector shows the library, before any Rescan raises findings.
     const advisoryKey = (entry, sessionId = getSessionId()) =>
-      JSON.stringify([sessionId, state.snapshot?.snapshot.generation, entry.product_id, entry.version]);
+      JSON.stringify([sessionId, state.snapshot?.snapshot.generation, entry.product_id, entry.version, entry.count, entry.kev_count, entry.highest_severity]);
     function advisoryListFor(entry) {
       const loaded = state.advisories.get(advisoryKey(entry));
       if (!loaded) Promise.resolve().then(() => loadAdvisories(entry));
@@ -4411,6 +4418,7 @@
       else if (data.servicePeerMatches) loadPeerMatches();
       else if (data.serviceShowPeerMatches) showPeerMatchesOnMap();
       else if (data.serviceRelationOrigin) {
+        if (!findOrigin(data.serviceRelationOrigin)) return;
         selectOrigin(data.serviceRelationOrigin);
         state.detailTab = "evidence";
         if (data.serviceRelationEvidence) loadEvidence(data.serviceRelationEvidence);
@@ -4740,6 +4748,7 @@
         closeApiDocs();
         cancelEvidence();
         cancelParameters();
+        state.advisories.clear();
         render();
         scheduleAutomaticRefresh();
       },
@@ -4774,6 +4783,7 @@
         closeApiDocs();
         cancelEvidence();
         cancelParameters();
+        state.advisories.clear();
         render();
         return refresh();
       },
