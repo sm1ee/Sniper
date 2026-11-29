@@ -9740,20 +9740,36 @@ fn oast_api_preview(command: &OastCommand) -> Value {
         OastCommand::Generate(args) => api_preview(
             "POST",
             session_query_path("/api/oast/generate", args.session_id),
-            Some(json!({})),
+            None,
         ),
         OastCommand::Clear(args) => api_preview(
             "POST",
             session_query_path("/api/oast/callbacks/clear", args.session_id),
             Some(json!({})),
         ),
-        OastCommand::Configure(_) => api_preview(
-            "POST",
-            "/api/runtime",
-            Some(
-                json!({ "note": "updates OAST runtime settings; token value is read from stdin when token_stdin=true" }),
-            ),
-        ),
+        OastCommand::Configure(args) => {
+            let has_updates = args.provider.is_some()
+                || args.url.is_some()
+                || args.token_stdin
+                || args.interval.is_some()
+                || args.enable
+                || args.disable;
+            if has_updates {
+                api_preview(
+                    "POST",
+                    "/api/runtime",
+                    Some(
+                        json!({ "note": "updates OAST runtime settings; token value is read from stdin when token_stdin=true" }),
+                    ),
+                )
+            } else {
+                api_preview(
+                    "GET",
+                    session_query_path("/api/runtime", args.session_id),
+                    None,
+                )
+            }
+        }
     }
 }
 
@@ -12234,6 +12250,43 @@ fn validate_command_preflight(command: &Command) -> Result<()> {
             _ => (),
         }
     }
+    if let Command::Templates { command: templates } = command {
+        match templates {
+            TemplatesCommand::Get(args) => {
+                if !valid_template_id(&args.id) {
+                    bail!("invalid template id {:?}", args.id);
+                }
+            }
+            TemplatesCommand::Passive {
+                command: TemplatesPassiveCommand::SetEnabled(args),
+            } => {
+                let _ = templates_passive_body(args)?;
+            }
+            TemplatesCommand::Scan {
+                command: TemplatesScanCommand::Preview(args),
+            } => {
+                let _ = templates_scan_body(args, args.session_id, true)?;
+            }
+            TemplatesCommand::Scan {
+                command: TemplatesScanCommand::Start(args),
+            } => {
+                let _ = templates_scan_body(args, args.session_id, false)?;
+            }
+            TemplatesCommand::Auto {
+                command: TemplatesAutoCommand::Set(args),
+            } => {
+                if args.clear_hosts && !args.hosts.is_empty() {
+                    bail!("--clear-hosts cannot be combined with --host");
+                }
+            }
+            TemplatesCommand::Auto {
+                command: TemplatesAutoCommand::SetTemplates(args),
+            } => {
+                let _ = templates_auto_templates_body(args)?;
+            }
+            _ => (),
+        }
+    }
     if let Some(args) = oast_configure_args(command) {
         if args.token.is_some() {
             bail!("--token is unsafe because it can be stored in shell history; pipe the token with --token-stdin");
@@ -12756,7 +12809,7 @@ async fn handle_browser(api: ApiClient, command: BrowserCommand) -> Result<()> {
 }
 
 async fn handle_proxy_chain(api: ApiClient, args: ProxyChainArgs) -> Result<()> {
-    let runtime: Value = if args.stdin {
+    let (runtime, resolved_session_id): (Value, Option<Uuid>) = if args.stdin {
         let raw = read_text_input(None, true)?;
         let (proxy, bypass_hosts) = parse_proxy_chain_input(&raw)?;
         proxy.validate()?;
@@ -12766,12 +12819,16 @@ async fn handle_proxy_chain(api: ApiClient, args: ProxyChainArgs) -> Result<()> 
         if let Some(bypass_hosts) = bypass_hosts {
             body["upstream_bypass_hosts"] = json!(bypass_hosts);
         }
-        api.post_json("/api/runtime", &body).await?
+        let runtime = api.post_json("/api/runtime", &body).await?;
+        (runtime, session_id)
     } else {
-        api.get_json(&session_query_path("/api/runtime", args.session_id))
-            .await?
+        let session_id = resolve_session_id_arg(&api, args.session_id).await?;
+        let runtime = api
+            .get_json(&session_query_path("/api/runtime", session_id))
+            .await?;
+        (runtime, session_id)
     };
-    print_json_with_session(&proxy_chain_output(&runtime), args.session_id)
+    print_json_with_session(&proxy_chain_output(&runtime), resolved_session_id)
 }
 
 /// The API keeps the bypass list beside the proxy (`upstream_bypass_hosts`) so that
