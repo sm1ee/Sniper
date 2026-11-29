@@ -1901,6 +1901,9 @@ fn templates_input_preview(command: &TemplatesCommand) -> Value {
         TemplatesCommand::Library {
             command: TemplatesLibraryCommand::AutoUpdate(args),
         } => json!({ "enabled": args.enabled }),
+        TemplatesCommand::Library {
+            command: TemplatesLibraryCommand::Download(args),
+        } => json!({ "main": args.main }),
         TemplatesCommand::Library { .. } => json!({}),
         TemplatesCommand::List(args) => {
             let mut input = templates_filter_json(&args.filter);
@@ -8763,6 +8766,21 @@ fn command_input_preview(command: &Command) -> Value {
                         "max_records": args.max_records,
                         "technology_catalog_version": args.technology_catalog_version,
                     });
+                    if !args.filter.mime_types.is_empty() {
+                        preview["mime_types"] = json!(args.filter.mime_types);
+                    }
+                    if !args.filter.status_classes.is_empty() {
+                        preview["status_classes"] = json!(args.filter.status_classes);
+                    }
+                    if !args.filter.hidden_extensions.is_empty() {
+                        preview["hidden_extensions"] = json!(args.filter.hidden_extensions);
+                    }
+                    if args.filter.hide_without_responses {
+                        preview["hide_without_responses"] = json!(true);
+                    }
+                    if args.filter.only_parameterized {
+                        preview["only_parameterized"] = json!(true);
+                    }
                     // A whole-history read has no row window to show.
                     if args.all_rows {
                         preview["all_rows"] = json!(true);
@@ -8786,6 +8804,8 @@ fn command_input_preview(command: &Command) -> Value {
                 "patterns": args.patterns,
                 "file": args.file,
                 "stdin": args.stdin,
+                "excludes": args.excludes,
+                "clear_excludes": args.clear_excludes,
             }),
         },
         Command::Replay { command } => replay_input_preview(command),
@@ -9446,11 +9466,22 @@ fn fuzzer_api_preview(command: &FuzzerCommand) -> Value {
             session_query_path(&format!("/api/fuzzer/attacks/{}", args.id), args.session_id),
             None,
         ),
-        FuzzerCommand::List(args) => api_preview(
-            "GET",
-            session_query_path("/api/fuzzer/attacks", args.session_id),
-            None,
-        ),
+        FuzzerCommand::List(args) => {
+            let mut params = Vec::new();
+            if let Some(session_id) = args.session_id {
+                params.push(("session_id".to_string(), session_id.to_string()));
+            }
+            if let Some(limit) = args.limit {
+                params.push(("limit".to_string(), limit.to_string()));
+            }
+            let query = encode_query(params);
+            let path = if query.is_empty() {
+                "/api/fuzzer/attacks".to_string()
+            } else {
+                format!("/api/fuzzer/attacks?{query}")
+            };
+            api_preview("GET", path, None)
+        }
     }
 }
 
@@ -9662,11 +9693,19 @@ fn sequence_api_preview(command: &SequenceCommand) -> Value {
             session_query_path(&format!("/api/sequences/{}", args.id), args.session_id),
             None,
         ),
-        SequenceCommand::Runs(args) => api_preview(
-            "GET",
-            session_query_path("/api/sequence-runs", args.session_id),
-            None,
-        ),
+        SequenceCommand::Runs(args) => {
+            let mut params = Vec::new();
+            if let Some(limit) = args.limit {
+                params.push(("limit".to_string(), limit.to_string()));
+            }
+            let query = encode_query(params);
+            let base_path = if query.is_empty() {
+                "/api/sequence-runs".to_string()
+            } else {
+                format!("/api/sequence-runs?{query}")
+            };
+            api_preview("GET", session_query_path(&base_path, args.session_id), None)
+        }
     }
 }
 
@@ -9677,11 +9716,22 @@ fn oast_api_preview(command: &OastCommand) -> Value {
             session_query_path("/api/oast/status", args.session_id),
             None,
         ),
-        OastCommand::List(args) => api_preview(
-            "GET",
-            session_query_path("/api/oast/callbacks", args.session_id),
-            None,
-        ),
+        OastCommand::List(args) => {
+            let mut params = Vec::new();
+            if let Some(session_id) = args.session_id {
+                params.push(("session_id".to_string(), session_id.to_string()));
+            }
+            if let Some(limit) = args.limit {
+                params.push(("limit".to_string(), limit.to_string()));
+            }
+            let query = encode_query(params);
+            let path = if query.is_empty() {
+                "/api/oast/callbacks".to_string()
+            } else {
+                format!("/api/oast/callbacks?{query}")
+            };
+            api_preview("GET", path, None)
+        }
         OastCommand::Get(args) => api_preview(
             "GET",
             session_query_path(&format!("/api/oast/callbacks/{}", args.id), args.session_id),
