@@ -1493,19 +1493,21 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
         let same_session_as_previous = !session_changed;
 
         if !config.enabled || config.server_url.is_empty() {
-            if same_session_as_previous && prev_provider.as_ref() == Some(&OastProvider::Interactsh)
+            // Clear and deregister any stored Interactsh registration on this
+            // session even when OAST was disabled while another session was
+            // active or before a restart.
+            let pending_deregistration =
+                pending_interactsh_deregistration(&session.oast, &prev_url).await;
+            if pending_deregistration.is_some()
+                || (same_session_as_previous
+                    && prev_provider.as_ref() == Some(&OastProvider::Interactsh))
             {
-                if let Some(store) = prev_store.as_deref() {
-                    let pending_deregistration =
-                        pending_interactsh_deregistration(store, &prev_url).await;
-                    let _mutation_guard = session.mutation_guard().await;
-                    store.clear_registration().await;
-                    if let Err(error) = state.persist_session_state_mutation_locked(&session).await
-                    {
-                        warn!(?error, session_id = %session.id(), "failed to persist OAST registration clear");
-                    }
-                    spawn_interactsh_deregistration(pending_deregistration, client.clone());
+                let _mutation_guard = session.mutation_guard().await;
+                session.oast.clear_registration().await;
+                if let Err(error) = state.persist_session_state_mutation_locked(&session).await {
+                    warn!(?error, session_id = %session.id(), "failed to persist OAST registration clear");
                 }
+                spawn_interactsh_deregistration(pending_deregistration, client.clone());
             }
             prev_session_id = None;
             prev_provider = None;
@@ -1750,6 +1752,10 @@ pub(crate) async fn poll_session_interactsh(
     if callbacks.is_empty() {
         return;
     }
+    let latest = session.oast.get_config().await;
+    if !oast_poll_target_still_current(&latest, &config) {
+        return;
+    }
     let _mutation_guard = session.mutation_guard().await;
     let mut inserted = false;
     for callback in callbacks {
@@ -1789,29 +1795,44 @@ async fn poll_interactsh_from_store(
     config: &OastConfig,
     client: &reqwest::Client,
 ) -> Vec<OastCallback> {
-    let reg = store.registration.read().await;
-    match &*reg {
-        RegistrationState::Interactsh {
-            correlation_id,
-            secret_key,
-            private_key,
-            ..
-        } => {
-            poll_interactsh(
-                &config.server_url,
+    // Snapshot matching registration state and release the read lock before the
+    // network request so concurrent config updates cannot block for 15s.
+    let snapshot = {
+        let reg = store.registration.read().await;
+        match &*reg {
+            RegistrationState::Interactsh {
+                server_url,
+                token,
                 correlation_id,
                 secret_key,
                 private_key,
-                &config.token,
-                client,
-            )
-            .await
+            } if server_url == &config.server_url && token == &config.token => Some((
+                correlation_id.clone(),
+                secret_key.clone(),
+                private_key.clone(),
+            )),
+            RegistrationState::Interactsh { .. } => {
+                debug!("Interactsh registration does not match current OAST server/token, skipping poll");
+                None
+            }
+            RegistrationState::None => {
+                debug!("Interactsh provider selected but not registered, skipping poll");
+                None
+            }
         }
-        RegistrationState::None => {
-            debug!("Interactsh provider selected but not registered, skipping poll");
-            vec![]
-        }
-    }
+    };
+    let Some((correlation_id, secret_key, private_key)) = snapshot else {
+        return vec![];
+    };
+    poll_interactsh(
+        &config.server_url,
+        &correlation_id,
+        &secret_key,
+        &private_key,
+        &config.token,
+        client,
+    )
+    .await
 }
 
 /// Deregister the current Interactsh session (if any) from the store.
@@ -2648,5 +2669,26 @@ mod tests {
         assert_eq!(cb256.correlation_id, "uid123");
 
         assert!(decrypt_interactsh_entry(&BASE64.encode(&blob256), &[0x55u8; 10]).is_none());
+    }
+
+    #[tokio::test]
+    async fn poll_interactsh_from_store_skips_mismatched_server_registration() {
+        let store = OastStore::new(16);
+        store
+            .pretend_interactsh("https://old.oast.example.test", "cid-old")
+            .await;
+        let new_config = OastConfig {
+            enabled: true,
+            server_url: "https://new.oast.example.test".to_string(),
+            token: "new-token".to_string(),
+            polling_interval_secs: 5,
+            provider: OastProvider::Interactsh,
+        };
+        let client = reqwest::Client::new();
+        let callbacks = poll_interactsh_from_store(&store, &new_config, &client).await;
+        assert!(
+            callbacks.is_empty(),
+            "must never poll a new server using an older server's Interactsh registration"
+        );
     }
 }

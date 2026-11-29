@@ -590,6 +590,22 @@ pub(crate) fn apply_response_rules_with_bodyless(
     rules: Vec<MatchReplaceRule>,
     known_bodyless: bool,
 ) -> AppliedResponse {
+    // Fast-path when no enabled response rules exist so raw non-UTF-8
+    // (`obs-text`) header bytes are never lossily round-tripped through UTF-8.
+    let has_active_response_rule = rules.iter().any(|rule| {
+        rule.is_enabled()
+            && matches!(rule.scope, MatchReplaceScope::Response)
+            && (rule.replacement_enabled() || (rule.has_annotation() && !rule.search.is_empty()))
+    });
+    if !has_active_response_rule {
+        return AppliedResponse {
+            headers,
+            body,
+            traffic_changed: false,
+            notes: Vec::new(),
+            annotations: RuleAnnotations::default(),
+        };
+    }
     let mut headers = header_records(headers);
     let mut body = body;
     let needs_response_body = rules.iter().any(|rule| {
@@ -1813,5 +1829,29 @@ mod tests {
         let applied = apply_response_rules_with_bodyless(headers, Bytes::new(), rules, true);
         assert_eq!(applied.headers.get("x-orig").unwrap(), "orig-two");
         assert_eq!(applied.headers.get("content-length").unwrap(), "12345");
+    }
+
+    #[test]
+    fn no_active_response_rules_preserves_raw_non_utf8_header_bytes() {
+        let mut headers = HeaderMap::new();
+        let raw_latin1 =
+            http::HeaderValue::from_bytes(b"attachment; filename=\"caf\xe9.txt\"").unwrap();
+        headers.insert("content-disposition", raw_latin1.clone());
+
+        let applied = apply_response_rules_with_bodyless(
+            headers,
+            Bytes::from_static(b"ok"),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            applied
+                .headers
+                .get("content-disposition")
+                .unwrap()
+                .as_bytes(),
+            raw_latin1.as_bytes()
+        );
+        assert!(!applied.traffic_changed);
     }
 }

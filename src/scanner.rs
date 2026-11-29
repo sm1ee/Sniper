@@ -429,9 +429,11 @@ impl ScannerStore {
     }
 
     pub async fn clear(&self) {
+        let mut entries = self.entries.write().await;
+        let mut seen = self.seen.write().await;
         self.clear_generation.fetch_add(1, Ordering::AcqRel);
-        self.entries.write().await.clear();
-        self.seen.write().await.clear();
+        entries.clear();
+        seen.clear();
     }
 
     pub async fn replace_all(&self, findings: Vec<ScannerFinding>) {

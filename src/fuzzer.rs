@@ -508,7 +508,10 @@ impl FuzzerStore {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.lock().unwrap().is_some() || self.stop_lock.try_lock().is_err()
+        let active = self.running.lock().unwrap().as_ref().is_some_and(
+            |slot| !matches!(slot, RunningSlot::Active(running) if running.task.is_finished()),
+        );
+        active || self.stop_lock.try_lock().is_err()
     }
 
     fn clear_running(&self, id: Uuid) {
@@ -704,12 +707,31 @@ pub async fn start_attack(
     let plan = plan_attack(&template, payloads, &options)
         .map_err(|error| FuzzerStartError::Invalid(error.to_string()))?;
     let attack_id = Uuid::new_v4();
-    {
+    let stale_finished_id = {
         let mut slot = session.fuzzer.running.lock().unwrap();
+        let stale = if matches!(
+            slot.as_ref(),
+            Some(RunningSlot::Active(running)) if running.task.is_finished()
+        ) {
+            slot.take().map(|finished| finished.id())
+        } else {
+            None
+        };
         if slot.is_some() {
             return Err(FuzzerStartError::Busy);
         }
         *slot = Some(RunningSlot::Starting(attack_id));
+        stale
+    };
+    if let Some(finished_id) = stale_finished_id {
+        session
+            .fuzzer
+            .update(finished_id, |record| {
+                if record.running {
+                    end_record(record, true);
+                }
+            })
+            .await;
     }
     let mut starting_guard = StartingSlotGuard {
         store: &session.fuzzer,
@@ -2948,5 +2970,26 @@ mod tests {
         assert_eq!(session.store.len().await, 1);
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn finished_aborted_task_in_running_slot_does_not_wedge_is_running() {
+        let store = FuzzerStore::new(8);
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let task = tokio::spawn(async {});
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !task.is_finished() && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(task.is_finished());
+        *store.running.lock().unwrap() = Some(RunningSlot::Active(RunningAttack {
+            id: Uuid::new_v4(),
+            cancel: cancel_tx,
+            task,
+        }));
+        assert!(
+            !store.is_running(),
+            "finished aborted handle must not permanently report running"
+        );
     }
 }

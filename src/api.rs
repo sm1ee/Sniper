@@ -2685,7 +2685,9 @@ pub(crate) fn validate_sequence_definition(
             )
         })?;
         if let Some(target) = &step.target {
-            let target_result = if has_request_parse_error {
+            let host_has_template =
+                step.request.host.contains("{{") && step.request.host.contains("}}");
+            let target_result = if has_request_parse_error || host_has_template {
                 validate_request_target_override(target)
             } else {
                 validate_request_target_override_for_request(&step.request, target)
@@ -9172,8 +9174,7 @@ fn validate_ws_replay_headers(
         .map(|(name, value)| {
             Ok((
                 name.as_str().to_string(),
-                value
-                    .to_str()
+                std::str::from_utf8(value.as_bytes())
                     .map_err(|_| format!("invalid WebSocket replay header value for {name}"))?
                     .to_string(),
             ))

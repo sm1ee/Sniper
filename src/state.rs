@@ -1947,6 +1947,13 @@ impl AppState {
             self.remove_session_operation_lock(id).await;
             anyhow::bail!("session {id} was not found");
         }
+        // Refuse deleting the active session before tearing down its background
+        // workers (Fuzzer, TCP/UDP capture listeners, Template Scan, Recon).
+        if self.sessions.active_session_id() == id
+            || self.active_session_for_read().await.id() == id
+        {
+            anyhow::bail!("cannot delete the active session");
+        }
         // Before anything is stopped: closing the port here would leave it
         // closed when a later check refuses the delete. A port opens under
         // this session's operation lock, so none opens from here on.

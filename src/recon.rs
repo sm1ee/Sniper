@@ -83,6 +83,9 @@ struct RunningJob {
 pub struct ReconStore {
     snapshot: Mutex<ReconSnapshot>,
     running: Mutex<Option<RunningJob>>,
+    /// Serializes `stop()` calls so shutdown or session deletion waits until an
+    /// in-progress stop has actually joined the worker task.
+    stop_lock: tokio::sync::Mutex<()>,
     endpoint_index: Mutex<HashMap<(String, String), usize>>,
 }
 
@@ -110,6 +113,7 @@ impl ReconStore {
         Self {
             snapshot: Mutex::new(snapshot),
             running: Mutex::new(None),
+            stop_lock: tokio::sync::Mutex::new(()),
             endpoint_index: Mutex::new(endpoint_index),
         }
     }
@@ -274,6 +278,7 @@ impl ReconStore {
     }
 
     pub async fn stop(&self, id: Option<Uuid>) -> bool {
+        let _stop_guard = self.stop_lock.lock().await;
         let running = {
             let mut guard = self.running.lock().unwrap();
             if id.is_some_and(|id| guard.as_ref().is_none_or(|job| job.id != id)) {
@@ -282,18 +287,41 @@ impl ReconStore {
             guard.take()
         };
         let Some(running) = running else { return false };
-        running.cancel.store(true, Ordering::Release);
-        running.task.abort();
+        struct RestoreReconOnCancel<'a> {
+            slot: &'a Mutex<Option<RunningJob>>,
+            running: Option<RunningJob>,
+        }
+        impl Drop for RestoreReconOnCancel<'_> {
+            fn drop(&mut self) {
+                if let Some(running) = self.running.take() {
+                    running.cancel.store(true, Ordering::Release);
+                    running.task.abort();
+                    let mut guard = self.slot.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(running);
+                    }
+                }
+            }
+        }
+        let running_id = running.id;
+        let mut guard = RestoreReconOnCancel {
+            slot: &self.running,
+            running: Some(running),
+        };
+        let active = guard.running.as_mut().expect("running recon set");
+        active.cancel.store(true, Ordering::Release);
+        active.task.abort();
         // Await abort before deletion/persistence: no old worker may write after
         // its session is removed, or race a new run's inventory.
-        let _ = running.task.await;
+        let _ = (&mut active.task).await;
+        guard.running.take();
         if let Some(job) = self
             .snapshot
             .lock()
             .unwrap()
             .jobs
             .iter_mut()
-            .find(|job| job.id == running.id)
+            .find(|job| job.id == running_id)
         {
             if job.status == "running" {
                 job.status = "cancelled".into();
@@ -660,6 +688,43 @@ async fn run(
     provider: reqwest::Client,
     cancel: Arc<AtomicBool>,
 ) {
+    struct FinishReconGuard {
+        session: Arc<SessionContext>,
+        id: Uuid,
+        finished: bool,
+    }
+    impl Drop for FinishReconGuard {
+        fn drop(&mut self) {
+            {
+                let mut running = self.session.recon.running.lock().unwrap();
+                if running.as_ref().is_some_and(|job| job.id == self.id) {
+                    *running = None;
+                }
+            }
+            if !self.finished {
+                if let Some(job) = self
+                    .session
+                    .recon
+                    .snapshot
+                    .lock()
+                    .unwrap()
+                    .jobs
+                    .iter_mut()
+                    .find(|job| job.id == self.id)
+                {
+                    if job.status == "running" {
+                        job.status = "failed".into();
+                        job.finished_at = Some(Utc::now());
+                    }
+                }
+            }
+        }
+    }
+    let mut finish_guard = FinishReconGuard {
+        session: session.clone(),
+        id,
+        finished: false,
+    };
     let mut failed = false;
     for source in &request.sources {
         if cancel.load(Ordering::Acquire) {
@@ -724,9 +789,12 @@ async fn run(
                 }
             }
         };
-        failed |= report.error.is_some();
+        let was_cancelled = cancel.load(Ordering::Acquire);
+        failed |= !was_cancelled && report.error.is_some();
         session.recon.update_source(id, source, |s| {
-            s.status = if report.error.is_some() {
+            s.status = if was_cancelled {
+                "cancelled"
+            } else if report.error.is_some() {
                 "failed"
             } else {
                 "completed"
@@ -749,6 +817,7 @@ async fn run(
         });
         session.schedule_state_persist();
     }
+    let was_cancelled = cancel.load(Ordering::Acquire);
     if let Some(job) = session
         .recon
         .snapshot
@@ -758,13 +827,23 @@ async fn run(
         .iter_mut()
         .find(|job| job.id == id)
     {
-        job.status = if failed { "failed" } else { "completed" }.into();
-        job.finished_at = Some(Utc::now());
-        if failed {
-            job.error =
-                Some("One or more sources failed; retained results may be incomplete.".into());
+        if was_cancelled {
+            job.status = "cancelled".into();
+            for source in &mut job.sources {
+                if source.status == "running" || source.status == "queued" {
+                    source.status = "cancelled".into();
+                }
+            }
+        } else {
+            job.status = if failed { "failed" } else { "completed" }.into();
+            if failed {
+                job.error =
+                    Some("One or more sources failed; retained results may be incomplete.".into());
+            }
         }
+        job.finished_at = Some(Utc::now());
     }
+    finish_guard.finished = true;
     session.schedule_state_persist();
 }
 
@@ -2643,10 +2722,13 @@ mod tests {
             }),
         );
         // Whether it was still running is a race; only finishing matters here.
-        let _ = tokio::time::timeout(Duration::from_secs(5), stopping)
+        let stop_result = tokio::time::timeout(Duration::from_secs(5), stopping)
             .await
-            .unwrap()
             .unwrap();
+        assert!(
+            stop_result.is_ok() || matches!(stop_result, Err((StatusCode::NOT_FOUND, _))),
+            "unexpected stop result: {stop_result:?}"
+        );
         tokio::time::timeout(Duration::from_secs(5), switching)
             .await
             .unwrap()
@@ -2654,5 +2736,43 @@ mod tests {
             .unwrap();
         assert!(state.session().await.recon.snapshot().endpoints.is_empty());
         state.stop_background_jobs().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_active_session_refuses_before_stopping_recon_job() {
+        let dir =
+            std::env::temp_dir().join(format!("sniper-recon-delete-active-{}", Uuid::new_v4()));
+        let config = crate::config::AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 32,
+            max_transaction_entries: 32,
+            body_preview_bytes: 4096,
+            data_dir: dir.clone(),
+        };
+        let state = Arc::new(AppState::new(config).unwrap());
+        let active = state.session().await;
+        active.recon.push_running_job_for_test();
+        let job_id = active.recon.snapshot().jobs[0].id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(std::future::pending::<()>());
+        *active.recon.running.lock().unwrap() = Some(RunningJob {
+            id: job_id,
+            cancel: cancel.clone(),
+            task,
+        });
+        let err = state
+            .delete_session(active.id())
+            .await
+            .expect_err("deleting the active session must fail");
+        assert!(err.to_string().contains("cannot delete the active session"));
+        assert!(
+            !cancel.load(Ordering::Acquire),
+            "refused active-session delete must not cancel its running recon job"
+        );
+        assert!(active.recon.is_running());
+        assert!(active.recon.stop(Some(job_id)).await);
+        state.stop_background_jobs().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

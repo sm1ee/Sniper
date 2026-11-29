@@ -719,13 +719,7 @@ pub async fn run_sequence(
                 let response_body = record
                     .response
                     .as_ref()
-                    .map(|r| {
-                        if r.body_encoding == crate::model::BodyEncoding::Utf8 {
-                            r.body_preview.clone()
-                        } else {
-                            String::new()
-                        }
-                    })
+                    .map(|r| String::from_utf8_lossy(&r.body_bytes()).into_owned())
                     .unwrap_or_default();
                 let response_headers = record
                     .response

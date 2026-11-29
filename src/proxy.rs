@@ -752,18 +752,6 @@ pub async fn try_send_replay_request_for_session(
     .await;
 
     let mut record = exchange.record.clone();
-    if requested_http_version == Some(Version::HTTP_2)
-        && record.response_http_version() != Some("HTTP/2")
-    {
-        let message = format!(
-            "requested HTTP/2 but upstream negotiated {}",
-            record.response_http_version().unwrap_or("unknown")
-        );
-        record.notes.push(message.clone());
-        store_record_and_scan_unconditionally(&state, &session, record.clone()).await;
-        return Err(ReplaySendError::with_record(message, record));
-    }
-
     if let Err(error) = &exchange.response {
         let message = if requested_http_version == Some(Version::HTTP_2)
             && !error.message.contains("HTTP/2")
@@ -775,6 +763,18 @@ pub async fn try_send_replay_request_for_session(
         if message != error.message {
             record.notes.push(message.clone());
         }
+        store_record_and_scan_unconditionally(&state, &session, record.clone()).await;
+        return Err(ReplaySendError::with_record(message, record));
+    }
+
+    if requested_http_version == Some(Version::HTTP_2)
+        && record.response_http_version() != Some("HTTP/2")
+    {
+        let message = format!(
+            "requested HTTP/2 but upstream negotiated {}",
+            record.response_http_version().unwrap_or("unknown")
+        );
+        record.notes.push(message.clone());
         store_record_and_scan_unconditionally(&state, &session, record.clone()).await;
         return Err(ReplaySendError::with_record(message, record));
     }
@@ -5008,8 +5008,16 @@ async fn execute_streaming_http_exchange(
         replay_host_override(&request_headers, outbound_uri_authority, &request.host);
     let mut outbound_headers = request_headers.clone();
     strip_hop_by_hop_headers(&mut outbound_headers);
+    let preserve_zero_content_length = request_body.is_empty()
+        && request_headers
+            .get_all(CONTENT_LENGTH)
+            .iter()
+            .any(|value| value.to_str().ok().map(str::trim) == Some("0"));
     outbound_headers.remove(HOST);
     outbound_headers.remove(CONTENT_LENGTH);
+    if preserve_zero_content_length {
+        outbound_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    }
 
     let build_outbound = |client: &ProxyClient| {
         let mut request_builder = client
@@ -5690,8 +5698,16 @@ async fn execute_http_exchange_with_rules(
         replay_host_override(&request_headers, outbound_uri_authority, &request.host);
     let mut outbound_headers = request_headers.clone();
     strip_hop_by_hop_headers(&mut outbound_headers);
+    let preserve_zero_content_length = request_body.is_empty()
+        && request_headers
+            .get_all(CONTENT_LENGTH)
+            .iter()
+            .any(|value| value.to_str().ok().map(str::trim) == Some("0"));
     outbound_headers.remove(HOST);
     outbound_headers.remove(CONTENT_LENGTH);
+    if preserve_zero_content_length {
+        outbound_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    }
 
     let host_matches_uri_authority = |host: &HeaderValue| -> bool {
         let Ok(raw_host) = host.to_str() else {
@@ -5734,12 +5750,15 @@ async fn execute_http_exchange_with_rules(
             request_builder = request_builder.version(version);
         }
         if let Some(host_override) = host_override.clone() {
-            // For HTTP/2, `:authority` already carries the normalized authority;
-            // sending a redundant `Host: example.com:443` disagrees with
-            // `:authority: example.com` and triggers 400/PROTOCOL_ERROR on strict
-            // HTTP/2 servers. Preserve `Host` only when deliberately distinct.
-            let omit_redundant_h2_host = requested_http_version == Some(Version::HTTP_2)
-                && host_matches_uri_authority(&host_override);
+            // For HTTP/2 (explicit or ALPN-negotiated over HTTPS), `:authority`
+            // already carries the normalized authority; sending a redundant
+            // `Host: example.com:443` disagrees with `:authority: example.com`
+            // and triggers 400/PROTOCOL_ERROR on strict HTTP/2 servers. When
+            // HTTP/1.1 is negotiated instead, hyper synthesizes `Host` from the
+            // URI. Preserve `Host` whenever it is deliberately distinct.
+            let may_use_h2 = requested_http_version == Some(Version::HTTP_2)
+                || (requested_http_version.is_none() && absolute_uri.scheme_str() == Some("https"));
+            let omit_redundant_h2_host = may_use_h2 && host_matches_uri_authority(&host_override);
             if !omit_redundant_h2_host {
                 request_builder = request_builder.header(HOST, host_override);
             }

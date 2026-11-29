@@ -1686,6 +1686,14 @@ impl Run {
                 ),
             )
             .await;
+        // Clear the finished handle so a subsequent stop on this completed job
+        // returns 404 instead of claiming it stopped an already-finished scan.
+        {
+            let mut running = self.session.template_scans.running.lock().unwrap();
+            if running.as_ref().is_some_and(|scan| scan.id == self.job) {
+                *running = None;
+            }
+        }
         // The auto scan goes on with its next host once a scan finishes.
         if !cancelled {
             tokio::spawn(pump(Arc::clone(&self.state), Arc::clone(&self.session)));
