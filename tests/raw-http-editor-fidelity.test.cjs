@@ -18,6 +18,7 @@ function createRawEditorHarness(autoContentLengthChecked = true) {
     "headerNameEquals",
     "headerValue",
     "normalizedHeaders",
+    "buildEditableRawRequest",
     "parseReplayHttpVersionToken",
     "editableRequestBodyLength",
     "validateRawHttpBodyFraming",
@@ -25,6 +26,13 @@ function createRawEditorHarness(autoContentLengthChecked = true) {
     "replayRequestEditCandidate",
     "replayHttpVersionFromText",
     "normalizeReplayHttpVersion",
+    "isHttpPseudoHeaderName",
+    "stripIpv6Brackets",
+    "joinAuthority",
+    "hostHeaderDiffersFromUrl",
+    "exportableHeaderCandidates",
+    "exportableHeadersForUrl",
+    "fetchExportBlockedReason",
   ], {
     document,
     TextEncoder,
@@ -85,4 +93,58 @@ test("replayHttpVersionFromText supports RFC 9110 extension methods like M-SEARC
   const ctx = createRawEditorHarness(true);
   assert.equal(ctx.replayHttpVersionFromText("M-SEARCH * HTTP/1.1\r\nHost: example.com"), "HTTP/1.1");
   assert.equal(ctx.replayHttpVersionFromText("VERSION-CONTROL /doc HTTP/2\nHost: example.com"), "HTTP/2");
+});
+
+test("buildEditableRawRequest preserves duplicate Cookie headers, casing, and order", () => {
+  const ctx = createRawEditorHarness(true);
+  const raw = ctx.buildEditableRawRequest({
+    method: "GET",
+    path: "/check",
+    http_version: "HTTP/1.1",
+    host: "example.com",
+    headers: [
+      { name: "Host", value: "example.com" },
+      { name: "Cookie", value: "role=user" },
+      { name: "X-Custom", value: "1" },
+      { name: "Cookie", value: "role=admin" },
+    ],
+    body: "",
+  });
+  assert.equal(
+    raw,
+    [
+      "GET /check HTTP/1.1",
+      "Host: example.com",
+      "Cookie: role=user",
+      "X-Custom: 1",
+      "Cookie: role=admin",
+    ].join("\n"),
+  );
+});
+
+test("exportableHeadersForUrl and fetchExportBlockedReason preserve duplicate Host headers", () => {
+  const ctx = createRawEditorHarness(true);
+  const headers = [
+    { name: "Host", value: "example.com" },
+    { name: "Host", value: "evil.example.com" },
+    { name: "Accept", value: "*/*" },
+  ];
+  const exported = ctx.exportableHeadersForUrl(headers, "https://example.com/path");
+  assert.deepEqual(
+    exported
+      .filter((h) => h.name.toLowerCase() === "host")
+      .map((h) => ({ name: h.name, value: h.value })),
+    [
+      { name: "Host", value: "example.com" },
+      { name: "Host", value: "evil.example.com" },
+    ],
+  );
+  const blocked = ctx.fetchExportBlockedReason({
+    method: "GET",
+    url: "https://example.com/path",
+    headers,
+    body: "",
+    bodyProvided: false,
+  });
+  assert.match(blocked, /custom Host/i);
 });

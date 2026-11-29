@@ -2860,10 +2860,18 @@ function bindEvents() {
       : (tab.requestText || "");
     const lines = text.split("\n");
     if (lines.length > 0) {
-      lines[0] = ver
-        ? lines[0].replace(/\s+HTTP\/[0-9.]+\s*$/i, ` ${ver}`)
-        : lines[0].replace(/\s+HTTP\/[0-9.]+\s*$/i, "");
-      if (ver && !lines[0].match(/HTTP\//i)) lines[0] += ` ${ver}`;
+      const cr = lines[0].endsWith("\r") ? "\r" : "";
+      let firstLine = cr ? lines[0].slice(0, -1) : lines[0];
+      if (ver) {
+        if (/\s+HTTP\/[0-9.]+$/i.test(firstLine)) {
+          firstLine = firstLine.replace(/\s+HTTP\/[0-9.]+$/i, ` ${ver}`);
+        } else {
+          firstLine += ` ${ver}`;
+        }
+      } else {
+        firstLine = firstLine.replace(/\s+HTTP\/[0-9.]+$/i, "");
+      }
+      lines[0] = firstLine + cr;
       const newText = lines.join("\n");
       if (!acceptReplayRequestEdit(newText, tab)) {
         tab.httpVersionMode = previousVersion;
@@ -23541,7 +23549,13 @@ async function sendReplay() {
     if (!canStoreReplayRequest(requestText, request, "send this request from Replay")) return;
     if (requestText !== replayReqText) {
       tab.requestText = requestText;
-      setReplayRequestEditorText(replayRequestEditorText(requestText), { preserveSelection: true });
+      tab.requestBytes = null;
+      tab.requestOriginalBytes = null;
+      if (state.replayMessageViews.request === "hex") {
+        renderReplayViewContent("request");
+      } else {
+        setReplayRequestEditorText(replayRequestEditorText(requestText), { preserveSelection: true });
+      }
       scheduleWorkspaceStateSave();
     }
     target = getRepeaterTargetConfig(tab, request);
@@ -23957,6 +23971,7 @@ async function followRedirect() {
     host: newAuthority,
     method: newMethod,
     path: newPath,
+    http_version: httpVersion || currentRequest.http_version,
     headers: newHeaders,
     body: newBody,
     body_encoding: newBodyEncoding,
@@ -28798,7 +28813,9 @@ function buildEditableRawRequest(request, binarySafe = false, { bytes = false } 
   }
   const httpVer = source.http_version || "HTTP/1.1";
   const head = `${source.method || "GET"} ${source.path || "/"} ${httpVer}`;
-  const headerBlock = mergeHeaders(headers).map((header) => `${header.name}: ${header.value}`).join("\n");
+  // Preserve header order, casing, and duplicate headers (including repeated
+  // Cookie headers) verbatim in editable drafts instead of collapsing them.
+  const headerBlock = headers.map((header) => `${header.name}: ${header.value}`).join("\n");
   let body = source.body || "";
   let base64 = source.body_encoding === "base64";
   if (binarySafe && source.body_encoding !== "base64" && headers.some(h =>
@@ -32072,6 +32089,7 @@ async function wsSend() {
 
   const body = els.wsMessageEditor.value;
   const lifecycleToken = tab.wsLifecycleToken;
+  const sendingSessionId = tab.wsSessionId || currentSessionId();
 
   tab.wsMessageType = normalizeWsMessageType(els.wsMessageType.value);
   const binary = tab.wsMessageType !== "text";
@@ -32080,12 +32098,13 @@ async function wsSend() {
 
   try {
     const expectedWorkspaceRevision = await flushWorkspaceStateForReplayAction();
+    if (!isWsReplayTabAlive(tab, lifecycleToken) || sendingSessionId !== currentSessionId()) return;
     const resp = await fetch("/api/replay/ws-send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        session_id: tab.wsSessionId || state.activeSession?.id || null,
-        expected_active_session_id: expectedActiveSessionIdForWrite(tab.wsSessionId || state.activeSession?.id || null),
+        session_id: sendingSessionId,
+        expected_active_session_id: expectedActiveSessionIdForWrite(sendingSessionId),
         expected_workspace_revision: expectedWorkspaceRevision,
         id: tab.id,
         body: sendBody,
@@ -32093,18 +32112,22 @@ async function wsSend() {
         kind: tab.wsMessageType,
       }),
     });
+    if (!isWsReplayTabAlive(tab, lifecycleToken) || sendingSessionId !== currentSessionId()) return;
     if (!resp.ok) {
       const workspaceConflict = await readWorkspaceRevisionConflictPayload(resp);
+      if (!isWsReplayTabAlive(tab, lifecycleToken) || sendingSessionId !== currentSessionId()) return;
       if (workspaceConflict) {
         handleReplayWorkspaceRevisionConflict(workspaceConflict);
         return;
       }
       const text = await resp.text().catch(() => "Send failed");
+      if (!isWsReplayTabAlive(tab, lifecycleToken) || sendingSessionId !== currentSessionId()) return;
       showToast(text, "error");
     } else {
       await refreshWsReplayFramesOnce(tab, { lifecycleToken });
     }
   } catch (e) {
+    if (!isWsReplayTabAlive(tab, lifecycleToken) || sendingSessionId !== currentSessionId()) return;
     showToast(`Send failed: ${e.message}`, "error");
   }
 }
@@ -32165,7 +32188,7 @@ async function cleanupWsReplayTab(tab, {
   if (!removeBackend) {
     await refreshWsReplayFramesUntilSettled(tab, { lifecycleToken, sessionId: targetSessionId });
   }
-  if (markDisconnected) {
+  if (markDisconnected && isWsReplayTabAlive(tab, lifecycleToken)) {
     tab.wsStatus = "disconnected";
     tab.wsError = null;
     scheduleWorkspaceStateSave();
@@ -34462,12 +34485,16 @@ function syncReplayRequestEditorForTab(tab) {
     refreshReplayTabLabel(tab.id);
     return;
   }
-  const cv = getCMView("replayReq");
-  if (cv) {
-    cv.setContent(replayRequestEditorText(tab.requestText));
-  } else if (els.replayRequestEditor) {
-    els.replayRequestEditor.value = tab.requestText;
-    renderReplayRequestHighlight(tab.requestText);
+  if (state.replayMessageViews.request === "hex") {
+    renderReplayViewContent("request");
+  } else {
+    const cv = getCMView("replayReq");
+    if (cv) {
+      cv.setContent(replayRequestEditorText(tab.requestText));
+    } else if (els.replayRequestEditor) {
+      els.replayRequestEditor.value = tab.requestText;
+      renderReplayRequestHighlight(tab.requestText);
+    }
   }
   updateReplaySearchPane("request", tab.requestText);
   syncReplayToolbar(tab);
@@ -34479,14 +34506,21 @@ function changeReplayMethod(newMethod, tabId = state.activeReplayTabId) {
   if (!tab || tab.type === "websocket") return;
 
   const isActiveTab = state.activeReplayTabId === tab.id;
-  const cv = isActiveTab ? getCMView("replayReq") : null;
-  const shown = cv
-    ? cv.getText()
-    : (isActiveTab && els.replayRequestEditor ? els.replayRequestEditor.value : tab.requestText) || "";
-  const text = replayEditorShowsDraft(shown, tab.requestText) ? tab.requestText || "" : replayDraftFromEditor(shown, tab);
+  const inHexView = isActiveTab && state.replayMessageViews.request === "hex";
+  const cv = isActiveTab && !inHexView ? getCMView("replayReq") : null;
+  const shown = inHexView
+    ? (tab.requestText || "")
+    : (cv
+      ? cv.getText()
+      : (isActiveTab && els.replayRequestEditor ? els.replayRequestEditor.value : tab.requestText) || "");
+  const text = inHexView || replayEditorShowsDraft(shown, tab.requestText)
+    ? tab.requestText || ""
+    : replayDraftFromEditor(shown, tab);
   const nextText = requestTextWithMethod(text, newMethod);
   if (!acceptReplayRequestEdit(nextText, tab)) return;
   tab.requestText = nextText;
+  tab.requestBytes = null;
+  tab.requestOriginalBytes = null;
   clearReplayResponseForDraftChange(tab);
   syncReplayRequestEditorForTab(tab);
   scheduleWorkspaceStateSave();
@@ -34671,8 +34705,9 @@ function exportableHeaders(headers, url = "") {
 
 function exportableHeadersForUrl(headers, url = "") {
   const normalized = exportableHeaderCandidates(headers);
-  const hostHeader = normalized.find((h) => headerNameEquals(h, "host"));
-  const preserveHost = hostHeader && hostHeaderDiffersFromUrl(hostHeader.value, url);
+  const hostHeaders = normalized.filter((h) => headerNameEquals(h, "host"));
+  const preserveHost = hostHeaders.length > 1
+    || (hostHeaders.length === 1 && hostHeaderDiffersFromUrl(hostHeaders[0].value, url));
   return normalized
     .filter((h) => {
       if (isHttpPseudoHeaderName(h.name)) return false;
@@ -34721,8 +34756,8 @@ function fetchExportBlockedReason(parsed) {
   if (hasBody && ["GET", "HEAD"].includes(parsed.method.toUpperCase())) {
     return "Fetch cannot send GET or HEAD requests with a body. Use cURL or Python export instead.";
   }
-  const hostHeader = normalizedHeaders(parsed.headers).find((h) => headerNameEquals(h, "host"));
-  if (hostHeader && hostHeaderDiffersFromUrl(hostHeader.value, parsed.url)) {
+  const hostHeaders = normalizedHeaders(parsed.headers).filter((h) => headerNameEquals(h, "host"));
+  if (hostHeaders.length > 1 || hostHeaders.some((h) => hostHeaderDiffersFromUrl(h.value, parsed.url))) {
     return "Fetch cannot preserve a custom Host header. Use cURL or Python export instead.";
   }
   return "";
@@ -35686,6 +35721,8 @@ function initReplayContextMenu() {
         const nextText = sep ? text.slice(0, sep.index) : `${text}${eol}${eol}`;
         if (!acceptReplayRequestEdit(nextText, tab)) return;
         tab.requestText = nextText;
+        tab.requestBytes = null;
+        tab.requestOriginalBytes = null;
         clearReplayResponseForDraftChange(tab);
         syncReplayRequestEditorForTab(tab);
         scheduleWorkspaceStateSave();
@@ -35741,6 +35778,8 @@ function setReplayHeader(name, value, tabId = state.activeReplayTabId) {
   const nextText = lines.join(eol) + rest;
   if (!acceptReplayRequestEdit(nextText, tab)) return;
   tab.requestText = nextText;
+  tab.requestBytes = null;
+  tab.requestOriginalBytes = null;
   clearReplayResponseForDraftChange(tab);
   syncReplayRequestEditorForTab(tab);
   scheduleWorkspaceStateSave();
