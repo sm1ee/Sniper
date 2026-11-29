@@ -16,7 +16,7 @@ impl Version {
     /// number does not.
     pub fn parse(text: &str) -> Option<Version> {
         let text = text.trim();
-        let text = text.strip_prefix('v').unwrap_or(text);
+        let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
         let end = text
             .find(|c: char| !c.is_ascii_digit() && c != '.')
             .unwrap_or(text.len());
@@ -54,10 +54,47 @@ pub fn below(version: &Version, bound: &Version) -> Option<bool> {
     }
     // The same numbers: a pre-release ranks below its release.
     Some(match (&version.pre, &bound.pre) {
-        (Some(pre), Some(limit)) => pre < limit,
+        (Some(pre), Some(limit)) => compare_prerelease(pre, limit).is_lt(),
         (Some(_), None) => true,
         (None, _) => false,
     })
+}
+
+/// SemVer 2.0.0 §11.4 pre-release comparison: dot-separated identifiers compare
+/// numerically when both are ASCII digits, numeric ranks below alphanumeric,
+/// and a shorter prefix ranks below a longer one.
+fn compare_prerelease(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut left_parts = left.split('.');
+    let mut right_parts = right.split('.');
+    loop {
+        match (left_parts.next(), right_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(a), Some(b)) => {
+                if a == b {
+                    continue;
+                }
+                let a_num = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
+                let b_num = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
+                let ord = match (a_num, b_num) {
+                    (true, true) => a
+                        .parse::<u128>()
+                        .ok()
+                        .zip(b.parse::<u128>().ok())
+                        .map(|(x, y)| x.cmp(&y))
+                        .unwrap_or_else(|| a.len().cmp(&b.len()).then_with(|| a.cmp(b))),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => a.cmp(b),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
 }
 
 pub fn at_or_above(version: &Version, bound: &Version) -> Option<bool> {
@@ -116,5 +153,9 @@ mod tests {
     fn a_pre_release_ranks_below_its_release() {
         assert_eq!(below(&v("3.5.0-beta"), &v("3.5.0")), Some(true));
         assert_eq!(at_or_above(&v("3.5.0"), &v("3.5.0-beta")), Some(true));
+        assert_eq!(below(&v("1.0.0-beta.2"), &v("1.0.0-beta.10")), Some(true));
+        assert_eq!(below(&v("1.0.0-beta.10"), &v("1.0.0-beta.2")), Some(false));
+        assert_eq!(below(&v("1.0.0-1"), &v("1.0.0-alpha")), Some(true));
+        assert_eq!(v("V1.2.3"), v("v1.2.3"));
     }
 }

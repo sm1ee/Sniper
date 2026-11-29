@@ -1217,13 +1217,20 @@ impl TcpCommand {
                     path("/api/tcp/listeners"),
                     Some(tcp_listener_add_body(args)),
                 ),
-                TcpListenersCommand::Set(args) => api_preview(
-                    "PUT",
-                    path(&format!("/api/tcp/listeners/{}", args.id)),
-                    Some(
-                        json!({"note": "the listener's current settings with these changes", "changes": tcp_listener_changes(args)}),
-                    ),
-                ),
+                TcpListenersCommand::Set(args) => {
+                    let mut preview = json!({
+                        "note": "the listener's current settings with these changes",
+                        "changes": tcp_listener_changes(args),
+                    });
+                    if let Some(enabled) = args.enabled {
+                        preview["enabled"] = json!(enabled);
+                    }
+                    api_preview(
+                        "PUT",
+                        path(&format!("/api/tcp/listeners/{}", args.id)),
+                        Some(preview),
+                    )
+                }
                 TcpListenersCommand::Remove(args) => api_preview(
                     "DELETE",
                     path(&format!("/api/tcp/listeners/{}", args.id)),
@@ -12484,6 +12491,12 @@ async fn handle_tcp(api: ApiClient, command: TcpCommand) -> Result<()> {
                     (&mut settings, tcp_listener_changes(&args))
                 {
                     settings.extend(changes);
+                    // Match UI `syncProtocol()`: UDP listeners do not support
+                    // TLS, so switching a TLS TCP listener to UDP clears TLS
+                    // unless the caller explicitly asked for a TLS mode.
+                    if args.protocol.as_deref() == Some("udp") && args.tls.is_none() {
+                        settings.insert("tls".into(), json!("off"));
+                    }
                 }
                 let body = json!({
                     "enabled": args.enabled.unwrap_or(listener["enabled"] == json!(true)),
@@ -13623,6 +13636,7 @@ fn service_map_safe_origin(origin: &str) -> bool {
 fn service_map_technology_response_valid(
     result: &ServiceMap,
     catalog_version: CatalogVersion,
+    all_rows: bool,
 ) -> bool {
     use sniper::service_map_technology::{
         MAX_OBSERVATIONS, MAX_OBSERVATIONS_PER_ORIGIN, MAX_OBSERVATIONS_PER_ROW,
@@ -13665,8 +13679,10 @@ fn service_map_technology_response_valid(
         let mut keys = std::collections::BTreeSet::new();
         for observation in observations {
             let mut rows = std::collections::HashSet::new();
-            if !observation.is_valid_for_catalog(catalog_version)
-                || observation.row_count > origin.request_count
+            if !observation.is_valid_for_catalog_with_cap(
+                catalog_version,
+                (!all_rows).then_some(sniper::service_map::MAX_RECORDS),
+            ) || observation.row_count > origin.request_count
                 || observation.first_seen < origin.first_seen
                 || observation.last_seen > origin.last_seen
                 || !keys.insert((
@@ -13820,7 +13836,7 @@ fn validate_service_map_response(
     )?;
     let snapshot = &result.snapshot;
     let valid = result.schema_version == 1
-        && service_map_technology_response_valid(result, catalog_version)
+        && service_map_technology_response_valid(result, catalog_version, args.all_rows)
         && result.session_id == session_id
         && result.in_scope_only == args.in_scope_only
         && result.origin_filter == args.origin

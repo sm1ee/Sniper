@@ -112,10 +112,60 @@ struct DiskRequest {
     body_preview: String,
     #[serde(default)]
     body_encoding: BodyEncoding,
+    #[serde(default)]
+    content_type: Option<String>,
+}
+
+/// Extracts a bounded UTF-8 view of a request body for parameter discovery.
+/// UTF-8 bodies are sliced directly; `multipart/form-data` bodies stored as
+/// Base64 (e.g. file uploads with binary parts) decode a bounded prefix lossily
+/// so multipart field names are still discovered.
+pub(crate) fn decode_parameter_body(
+    body_preview: &str,
+    body_encoding: &BodyEncoding,
+    content_type: Option<&str>,
+) -> Option<String> {
+    match body_encoding {
+        BodyEncoding::Utf8 => {
+            let mut end = body_preview.len().min(MAX_BODY_BYTES);
+            while !body_preview.is_char_boundary(end) {
+                end -= 1;
+            }
+            Some(body_preview[..end].to_string())
+        }
+        BodyEncoding::Base64 => {
+            let is_multipart = content_type.is_some_and(|ct| {
+                ct.trim()
+                    .to_ascii_lowercase()
+                    .starts_with("multipart/form-data")
+            });
+            if !is_multipart {
+                return None;
+            }
+            use base64::Engine;
+            // Decode a bounded base64 prefix (4 base64 chars -> 3 raw bytes).
+            let max_b64_chars = (MAX_BODY_BYTES / 3 + 1) * 4;
+            let cleaned: String = body_preview
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .take(max_b64_chars)
+                .map(char::from)
+                .collect();
+            let usable_len = (cleaned.len() / 4) * 4;
+            if usable_len == 0 {
+                return Some(String::new());
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&cleaned[..usable_len])
+                .ok()?;
+            let len = decoded.len().min(MAX_BODY_BYTES);
+            Some(String::from_utf8_lossy(&decoded[..len]).into_owned())
+        }
+    }
 }
 
 /// One retained row's request body, or None when it cannot be shown to be this
-/// record's UTF-8 body.
+/// record's readable body.
 pub(crate) fn read_request_body(
     file: &mut File,
     locator: BodyLocator,
@@ -130,8 +180,17 @@ pub(crate) fn read_request_body(
     file.read_exact(&mut bytes).ok()?;
     let row: DiskRequestRow = serde_json::from_slice(&bytes).ok()?;
     let request = row.request?;
-    (row.id == record_id && request.body_encoding == BodyEncoding::Utf8)
-        .then_some(request.body_preview)
+    if row.id != record_id {
+        return None;
+    }
+    Some(
+        decode_parameter_body(
+            &request.body_preview,
+            &request.body_encoding,
+            request.content_type.as_deref(),
+        )
+        .unwrap_or_default(),
+    )
 }
 
 /// One matching row: its query, and its body or where to read it.
@@ -717,5 +776,38 @@ mod tests {
         }
         assert!(body_parameters("multipart/form-data; boundary=outer", "").is_empty());
         assert!(body_parameters("application/json", "[]").is_empty());
+    }
+
+    #[test]
+    fn binary_base64_multipart_upload_still_extracts_field_names() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"--binbound\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n",
+        );
+        raw.extend_from_slice(&[0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0x01]);
+        raw.extend_from_slice(
+            b"\r\n--binbound\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nhello\r\n--binbound--\r\n",
+        );
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let decoded = decode_parameter_body(
+            &encoded,
+            &BodyEncoding::Base64,
+            Some("multipart/form-data; boundary=binbound"),
+        )
+        .expect("multipart base64 body should decode lossily");
+        let names: Vec<String> =
+            body_parameters("multipart/form-data; boundary=binbound", &decoded)
+                .into_iter()
+                .map(|p| p.name)
+                .collect();
+        assert_eq!(names, vec!["avatar", "caption"]);
+        // Non-multipart base64 bodies stay skipped.
+        assert!(decode_parameter_body(
+            &encoded,
+            &BodyEncoding::Base64,
+            Some("application/octet-stream")
+        )
+        .is_none());
     }
 }

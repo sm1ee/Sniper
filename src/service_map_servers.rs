@@ -1344,6 +1344,15 @@ pub(crate) fn detect_header(name: &str, value: &str) -> Vec<Detection> {
             }
             return found;
         }
+        if name == "set-cookie" {
+            // Almost every Set-Cookie carries unique session tokens/Expires;
+            // routing it through SEEN would thrash and wipe cached Server/Via
+            // detections every 4,096 cookies.
+            for detection in valued_header(&name, value) {
+                add(Some(detection));
+            }
+            return found;
+        }
         let mut hasher = DefaultHasher::new();
         (name.as_str(), value).hash(&mut hasher);
         let key = hasher.finish();

@@ -429,6 +429,17 @@ impl TechnologyAggregate {
     }
 
     pub fn is_valid_for_catalog(&self, catalog: CatalogVersion) -> bool {
+        self.is_valid_for_catalog_with_cap(catalog, Some(MAX_RECORDS))
+    }
+
+    /// Validates a technology observation against `catalog`. Callers reading
+    /// `--all-rows` pass `max_rows = None` because unbounded sessions can hold
+    /// more than `MAX_RECORDS` responses for a single origin.
+    pub fn is_valid_for_catalog_with_cap(
+        &self,
+        catalog: CatalogVersion,
+        max_rows: Option<usize>,
+    ) -> bool {
         catalog_entries(catalog).any(|entry| {
             entry.product_id == self.product_id
                 && entry.name == self.name
@@ -441,7 +452,8 @@ impl TechnologyAggregate {
                 self.reported_version.as_deref(),
                 self.version_status,
             )
-            && (1..=MAX_RECORDS).contains(&self.row_count)
+            && self.row_count >= 1
+            && max_rows.is_none_or(|cap| self.row_count <= cap)
             && self.first_seen <= self.last_seen
             && !self.evidence.is_empty()
             && self.evidence.len() <= MAX_EVIDENCE.min(self.row_count)

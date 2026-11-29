@@ -724,25 +724,21 @@ fn parameter_row(
         content_type: record.request.content_type.clone(),
         // Only a body's start is parsed (`ParameterTally::add_row`), so only
         // that much of an unsaved one is copied.
-        body: (locator.is_none() && record.request.body_encoding == BodyEncoding::Utf8).then(
-            || {
-                let body = &record.request.body_preview;
-                let mut end = body
-                    .len()
-                    .min(crate::service_map_parameters::MAX_BODY_BYTES);
-                while !body.is_char_boundary(end) {
-                    end -= 1;
-                }
-                body[..end].to_string()
-            },
-        ),
+        body: locator.is_none().then(|| {
+            crate::service_map_parameters::decode_parameter_body(
+                &record.request.body_preview,
+                &record.request.body_encoding,
+                record.request.content_type.as_deref(),
+            )
+            .unwrap_or_default()
+        }),
         locator,
     }
 }
 
 /// A parameter row's request body: held in memory, or read from its locator
-/// while `budget` lasts. None when the budget did not cover it; empty when it
-/// cannot be shown to be this row's UTF-8 body.
+/// while `budget` lasts. None when the budget or row size cap did not cover it;
+/// empty when it cannot be shown to be a readable body for this row.
 fn parameter_body(
     inner: &RwLock<StoreInner>,
     file: Option<&mut fs::File>,
@@ -752,7 +748,12 @@ fn parameter_body(
 ) -> Option<String> {
     match (row.body.take(), row.locator, file) {
         (Some(body), _, _) => Some(body),
-        (None, Some(locator), Some(_)) if locator.len as usize > *budget => None,
+        (None, Some(locator), Some(_))
+            if locator.len as usize > crate::service_map_parameters::MAX_ROW_BYTES
+                || locator.len as usize > *budget =>
+        {
+            None
+        }
         (None, Some(locator), Some(file)) => {
             *budget -= locator.len as usize;
             let current = validate_service_map_body_locator(
@@ -761,18 +762,9 @@ fn parameter_body(
                 file_generation,
                 locator,
             );
-            Some(
-                current
-                    .ok()
-                    .and_then(|_| {
-                        crate::service_map_parameters::read_request_body(
-                            file,
-                            locator,
-                            row.key.record_id,
-                        )
-                    })
-                    .unwrap_or_default(),
-            )
+            current.ok().and_then(|_| {
+                crate::service_map_parameters::read_request_body(file, locator, row.key.record_id)
+            })
         }
         _ => Some(String::new()),
     }

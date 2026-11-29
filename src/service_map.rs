@@ -913,9 +913,19 @@ pub(crate) fn project_record_for_catalog(
         auth: Vec::new(),
     };
     // A script, stylesheet or image URL can name its product without a body.
+    // Pass the raw path (without fragment, keeping `?ver=` query parameters)
+    // so WordPress core assets match consistently with `vulndata::findings`.
     if matches!(row.request_kind, "script" | "static") {
-        row.libraries =
-            crate::service_map_libraries::detect_url(&format!("{}{}", row.origin, row.path));
+        let raw_path = record.path.split('#').next().unwrap_or(row.path.as_str());
+        let mut end = raw_path.len().min(2048);
+        while !raw_path.is_char_boundary(end) {
+            end -= 1;
+        }
+        row.libraries = crate::service_map_libraries::detect_url(&format!(
+            "{}{}",
+            row.origin,
+            &raw_path[..end]
+        ));
     }
     if record
         .response
@@ -3371,7 +3381,9 @@ mod tests {
         expanded.host = "[0:0:0:0:0:0:0:1]:8443".into();
         let mut compressed = record("/compressed");
         compressed.host = "[::1]:8443".into();
-        let store = TransactionStore::from_records(vec![expanded, compressed]);
+        let mut other = record("/other");
+        other.host = "[::2]:8443".into();
+        let store = TransactionStore::from_records(vec![expanded, compressed, other]);
         let session = Uuid::new_v4();
         let include = vec!["0:0:0:0:0:0:0:1".into()];
         let filtered = build(
@@ -3383,10 +3395,10 @@ mod tests {
             &include,
             &[],
         );
+        // Scope canonicalizes valid IPv6 literals, so expanded and compressed forms of ::1 both match.
         assert_eq!(filtered.origins.len(), 1);
         assert_eq!(filtered.origins[0].origin, "https://[::1]:8443");
-        assert_eq!(filtered.origins[0].request_count, 1);
-        assert_eq!(filtered.origins[0].endpoints[0].path, "/expanded");
+        assert_eq!(filtered.origins[0].request_count, 2);
         assert_eq!(filtered.snapshot.excluded_rows, 1);
         let all = build(
             session,
@@ -3397,8 +3409,19 @@ mod tests {
             &include,
             &[],
         );
-        assert_eq!(all.origins[0].request_count, 2);
-        assert!(all.origins[0].in_scope);
+        let loopback = all
+            .origins
+            .iter()
+            .find(|origin| origin.origin == "https://[::1]:8443")
+            .unwrap();
+        assert_eq!(loopback.request_count, 2);
+        assert!(loopback.in_scope);
+        let other_origin = all
+            .origins
+            .iter()
+            .find(|origin| origin.origin == "https://[::2]:8443")
+            .unwrap();
+        assert!(!other_origin.in_scope);
         assert!(!serde_json::to_string(&all).unwrap().contains("scope_host"));
     }
 

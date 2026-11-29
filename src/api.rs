@@ -1594,10 +1594,17 @@ fn canonicalize_plain_chunked_transfer_encoding(
     bodyless: bool,
 ) -> std::result::Result<(), String> {
     let codings = editable_transfer_encoding_tokens(headers)?;
-    if codings.is_empty() {
+    if codings.is_empty()
+        || !codings
+            .iter()
+            .any(|coding| coding.eq_ignore_ascii_case("chunked"))
+    {
+        // Leave non-chunked Transfer-Encoding headers (e.g. `xchunked`,
+        // `identity`) untouched so testers can forward them verbatim, matching
+        // Replay's `validate_editable_body_framing`.
         return Ok(());
     }
-    if codings.len() != 1 || !codings[0].eq_ignore_ascii_case("chunked") {
+    if codings.len() != 1 {
         return Err(format!(
             "unsupported Transfer-Encoding chain for editable message: {}",
             codings.join(", ")
@@ -6351,16 +6358,13 @@ async fn get_target_service_map_packet_inner(
             reason,
         ))
     };
-    let session = state.active_session_for_read().await;
-    if session.id() != query.session_id {
+    let Some(session) = resolve_live_service_map_session(&state, query.session_id).await else {
         return missing("inactive_session");
-    }
+    };
     let Some(permit) = state.service_map_read().await else {
         return missing("read_busy");
     };
-    if !Arc::ptr_eq(&state.active_session_for_read().await, &session)
-        || !state.sessions.contains_session(session.id())
-    {
+    if !service_map_live_session_still_valid(&state, &session).await {
         return missing("session_source_changed");
     }
     let bytes = session
@@ -6372,9 +6376,7 @@ async fn get_target_service_map_packet_inner(
         let _ = paused.send(());
         let _ = resume.await;
     }
-    if !Arc::ptr_eq(&state.active_session_for_read().await, &session)
-        || !state.sessions.contains_session(session.id())
-    {
+    if !service_map_live_session_still_valid(&state, &session).await {
         return missing("session_source_changed");
     }
     if let Err(reason) = session
@@ -6384,9 +6386,7 @@ async fn get_target_service_map_packet_inner(
     {
         return missing(reason);
     }
-    if state.sessions.active_session_id() != session.id()
-        || !state.sessions.contains_session(session.id())
-    {
+    if !service_map_live_session_still_valid(&state, &session).await {
         return missing("session_source_changed");
     }
     response(bytes.bytes)
@@ -6402,15 +6402,14 @@ async fn get_target_service_map_body_references(
     }
     // Unlike metadata reads, this opt-in operation never opens an inactive
     // saved context: its legacy loader can hydrate unbounded retained bodies.
-    let session = state.active_session_for_read().await;
-    if session.id() != query.session_id {
+    let Some(session) = resolve_live_service_map_session(&state, query.session_id).await else {
         return Json(ServiceMapBodyReferences::missing(
             query.session_id,
             query.evidence_id,
             "inactive_session",
         ))
         .into_response();
-    }
+    };
     let result = session
         .store
         .service_map_body_references(session.id(), &query.evidence_id)
@@ -6457,8 +6456,7 @@ async fn get_target_service_map_parameters(
         )
             .into_response();
     }
-    let session = state.active_session_for_read().await;
-    if session.id() != query.session_id {
+    let Some(session) = resolve_live_service_map_session(&state, query.session_id).await else {
         return Json(EndpointParameters::unavailable(
             query.session_id,
             query.origin,
@@ -6467,7 +6465,7 @@ async fn get_target_service_map_parameters(
             "inactive_session",
         ))
         .into_response();
-    }
+    };
     Json(
         session
             .store
@@ -6484,8 +6482,8 @@ struct ServiceMapOpenApiQuery {
 }
 
 // One origin's API as an OpenAPI 3.1 document, built from its retained rows.
-// Its parameters come from retained request bodies, so like the parameters of
-// one endpoint it serves the active session only.
+// Its parameters come from retained request bodies, so it serves live
+// (active or open session-port) sessions only.
 async fn get_target_service_map_openapi(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ServiceMapOpenApiQuery>,
@@ -6498,14 +6496,13 @@ async fn get_target_service_map_openapi(
         )
             .into_response();
     }
-    let session = state.active_session_for_read().await;
-    if session.id() != query.session_id {
+    let Some(session) = resolve_live_service_map_session(&state, query.session_id).await else {
         return (
             StatusCode::CONFLICT,
             "Rows are read here only for the session the proxy listener records into",
         )
             .into_response();
-    }
+    };
     match session
         .store
         .service_map_openapi(session.id(), &query.origin)
@@ -6634,10 +6631,9 @@ async fn get_target_service_map_favicon(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ServiceMapBodyEvidenceQuery>,
 ) -> Response {
-    let session = state.active_session_for_read().await;
-    if session.id() != query.session_id {
+    let Some(session) = resolve_live_service_map_session(&state, query.session_id).await else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
     match session
         .store
         .service_map_favicon(session.id(), &query.evidence_id)
@@ -6689,15 +6685,14 @@ async fn get_target_service_map_html_generators_impl(
     }
     // Unlike metadata reads, this opt-in operation never opens an inactive
     // saved context: its legacy loader can hydrate unbounded retained bodies.
-    let session = state.active_session_for_read().await;
-    if session.id() != query.session_id {
+    let Some(session) = resolve_live_service_map_session(&state, query.session_id).await else {
         return Json(ServiceMapHtmlGenerators::missing(
             query.session_id,
             query.evidence_id,
             "inactive_session",
         ))
         .into_response();
-    }
+    };
     let result = session
         .store
         .service_map_html_generators(session.id(), &query.evidence_id)
@@ -6755,15 +6750,14 @@ async fn get_target_service_map_link_declarations_impl(
     }
     // This supplementary read never activates or loads a saved session, creates
     // a session worker, or persists anything, including for inactive requests.
-    let session = state.active_session_for_read().await;
-    if session.id() != query.session_id {
+    let Some(session) = resolve_live_service_map_session(&state, query.session_id).await else {
         return Json(ServiceMapLinkDeclarations::missing(
             query.session_id,
             query.evidence_id,
             "inactive_session",
         ))
         .into_response();
-    }
+    };
     let result = session
         .store
         .service_map_link_declarations(session.id(), &query.evidence_id)
@@ -6777,13 +6771,11 @@ async fn get_target_service_map_link_declarations_impl(
         .store
         .service_map_link_source_status(session.id(), &query.evidence_id)
         .await;
-    let active = state.active_session_for_read().await;
-    let reason =
-        if !Arc::ptr_eq(&active, &session) || !state.sessions.contains_session(session.id()) {
-            Some("session_source_changed")
-        } else {
-            row_status.err()
-        };
+    let reason = if !service_map_live_session_still_valid(&state, &session).await {
+        Some("session_source_changed")
+    } else {
+        row_status.err()
+    };
     if let Some(reason) = reason {
         return Json(ServiceMapLinkDeclarations::missing(
             query.session_id,
@@ -6849,11 +6841,11 @@ async fn get_target_service_map_socket_peer_matches_impl(
         ))
         .into_response()
     };
-    // Active-only: no saved-context load, activation, worker, or persistence.
-    let session = state.active_session_for_read().await;
-    if session.id() != query.session_id {
+    // Live sessions only (active or open session port): no saved-context load,
+    // activation, worker, or persistence.
+    let Some(session) = resolve_live_service_map_session(&state, query.session_id).await else {
         return missing("inactive_session");
-    }
+    };
     let (include, exclude) = session.runtime.scope_lists().await;
     let result = session
         .store
@@ -6877,14 +6869,43 @@ async fn get_target_service_map_socket_peer_matches_impl(
         .store
         .service_map_link_source_status(session.id(), &query.evidence_id)
         .await;
-    let active = state.active_session_for_read().await;
-    if !Arc::ptr_eq(&active, &session) || !state.sessions.contains_session(session.id()) {
+    if !service_map_live_session_still_valid(&state, &session).await {
         return missing("session_source_changed");
     }
     if let Err(reason) = row_status {
         return missing(reason);
     }
     Json(result).into_response()
+}
+
+/// Resolves a session that is already live in memory — either the active
+/// session or one currently fed by its own open session port — without ever
+/// loading an inactive saved session from disk.
+async fn resolve_live_service_map_session(
+    state: &AppState,
+    session_id: Uuid,
+) -> Option<Arc<crate::session::SessionContext>> {
+    let active = state.active_session_for_read().await;
+    if active.id() == session_id {
+        return Some(active);
+    }
+    state.session_port_context(session_id)
+}
+
+async fn service_map_live_session_still_valid(
+    state: &AppState,
+    session: &Arc<crate::session::SessionContext>,
+) -> bool {
+    if !state.sessions.contains_session(session.id()) {
+        return false;
+    }
+    let active = state.active_session_for_read().await;
+    if Arc::ptr_eq(&active, session) {
+        return state.sessions.active_session_id() == session.id();
+    }
+    state
+        .session_port_context(session.id())
+        .is_some_and(|port_session| Arc::ptr_eq(&port_session, session))
 }
 
 async fn service_map_body_source_changed(
@@ -6896,8 +6917,7 @@ async fn service_map_body_source_changed(
         .store
         .service_map_evidence(session.id(), evidence_id)
         .await;
-    let active = state.active_session_for_read().await;
-    if !Arc::ptr_eq(&active, session) || !state.sessions.contains_session(session.id()) {
+    if !service_map_live_session_still_valid(state, session).await {
         Some("session_source_changed".into())
     } else if !evidence.available {
         Some(evidence.reason.unwrap_or_else(|| "record_changed".into()))
@@ -7651,13 +7671,19 @@ async fn forward_intercept(
         Ok(session) => session,
         Err(response) => return response,
     };
-    if session.intercepts.get(id).await.is_none() {
+    let Some(intercept_record) = session.intercepts.get(id).await else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
     let payload_edited = payload.edited;
-    let request = match canonicalize_intercept_forward_request(payload.request) {
-        Ok(request) => request,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    let request = if payload_edited {
+        match canonicalize_intercept_forward_request(payload.request) {
+            Ok(request) => request,
+            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+        }
+    } else {
+        // Forwarding untouched preserves the original raw request on the proxy
+        // path; avoid rejecting non-editable headers/framing on unedited forwards.
+        intercept_record.request
     };
 
     let _operation_guard = match guard_session_write_operation(
@@ -8281,11 +8307,16 @@ async fn forward_response_intercept(
         return StatusCode::NOT_FOUND.into_response();
     };
     let payload_edited = payload.edited;
-    let response_payload =
+    let response_payload = if payload_edited {
         match canonicalize_intercept_forward_response(payload.response, &intercept_record.method) {
             Ok(response) => response,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-        };
+        }
+    } else {
+        // Forwarding untouched uses the original raw response bytes on the
+        // proxy path (PassThrough), so bypass editable canonicalization.
+        intercept_record.response
+    };
 
     let _operation_guard = match guard_session_write_operation(
         &state,
@@ -13409,6 +13440,34 @@ mod tests {
         let error = super::canonicalize_intercept_forward_request(request).unwrap_err();
 
         assert!(error.contains("unsupported Transfer-Encoding chain"));
+    }
+
+    #[test]
+    fn intercept_forward_preserves_non_chunked_transfer_encoding_verbatim() {
+        for value in ["xchunked", "identity"] {
+            let mut request = test_editable_request("/submit");
+            request.method = "POST".to_string();
+            request.headers.push(HeaderRecord {
+                name: "Transfer-Encoding".to_string(),
+                value: value.to_string(),
+            });
+            request.headers.push(HeaderRecord {
+                name: "Content-Length".to_string(),
+                value: "4".to_string(),
+            });
+            request.body = "test".to_string();
+
+            let forwarded = super::canonicalize_intercept_forward_request(request)
+                .expect("non-chunked Transfer-Encoding should pass through");
+            assert!(forwarded
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding") && h.value == value));
+            assert!(forwarded
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("content-length") && h.value == "4"));
+        }
     }
 
     #[test]

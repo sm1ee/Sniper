@@ -63,7 +63,11 @@ impl VulnIndex {
             .flat_map(|advisory| advisory.cves.iter().map(String::as_str))
             .collect();
         kev.retain(|cve| named.contains(cve.as_str()));
+        kev.shrink_to_fit();
         epss.retain(|cve, _| named.contains(cve.as_str()));
+        // EPSS parses 300k+ CVEs before filtering down to ~100 named advisories;
+        // release the oversized bucket table so ~17-34 MiB is not pinned forever.
+        epss.shrink_to_fit();
         let mut by_component: HashMap<String, Vec<Entry>> = HashMap::new();
         for advisory in retire {
             let from = match &advisory.at_or_above {
