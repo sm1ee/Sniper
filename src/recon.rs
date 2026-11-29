@@ -691,6 +691,7 @@ async fn run(
     struct FinishReconGuard {
         session: Arc<SessionContext>,
         id: Uuid,
+        cancel: Arc<AtomicBool>,
         finished: bool,
     }
     impl Drop for FinishReconGuard {
@@ -701,7 +702,10 @@ async fn run(
                     *running = None;
                 }
             }
-            if !self.finished {
+            // Leave cancelled aborts for `ReconStore::stop()` to mark
+            // `"cancelled"` along with their in-flight sources; only mark
+            // `"failed"` if the task unwound unexpectedly without cancel.
+            if !self.finished && !self.cancel.load(Ordering::Acquire) {
                 if let Some(job) = self
                     .session
                     .recon
@@ -723,6 +727,7 @@ async fn run(
     let mut finish_guard = FinishReconGuard {
         session: session.clone(),
         id,
+        cancel: cancel.clone(),
         finished: false,
     };
     let mut failed = false;
