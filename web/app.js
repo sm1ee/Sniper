@@ -3722,13 +3722,19 @@ async function performSelfUpdate() {
   button.innerHTML = UPDATE_RING_MARKUP;
   const arc = button.querySelector(".update-ring-arc");
 
+  // Backend progress steps use ASCII "..." while the UI normalizes to "…".
+  const normalizeStep = (step) => (typeof step === "string" ? step.trim().replace(/\.\.\.$/, "…") : "");
+
   // A percentage fills the ring; null spins it.
-  const show = (percent) => {
+  const show = (percent, label = "") => {
     const measured = percent != null;
     button.classList.toggle("is-busy", !measured);
     arc.style.strokeDasharray = measured ? `${percent} 100` : "";
-    button.title = measured ? `${percent}%` : "";
-    button.setAttribute("aria-label", measured ? `Updating, ${percent} percent` : "Updating");
+    button.title = measured ? `${percent}%` : (label || "");
+    button.setAttribute(
+      "aria-label",
+      measured ? `Updating, ${percent} percent` : (label ? `Updating, ${label}` : "Updating"),
+    );
   };
   let resetTimer = null;
   const reset = () => {
@@ -3763,10 +3769,11 @@ async function performSelfUpdate() {
       fail(reason);
       return false;
     }
+    const normalizedStep = normalizeStep(data.step);
     if (data.percent != null) {
       show(data.percent);
-    } else if (UPDATE_STEPS.has(data.step)) {
-      show(null);
+    } else if (UPDATE_STEPS.has(normalizedStep)) {
+      show(null, normalizedStep);
     }
     return true;
   };
@@ -3774,7 +3781,7 @@ async function performSelfUpdate() {
   let restarting = false;
   const markRestarting = () => {
     restarting = true;
-    show(null);
+    show(null, "Restarting…");
   };
   show(null);
 
@@ -3803,7 +3810,7 @@ async function performSelfUpdate() {
         if (!dataText) continue;
         try {
           const data = JSON.parse(dataText);
-          if (data.step === "Restarting…") restarting = true;
+          if (normalizeStep(data.step) === "Restarting…") restarting = true;
           if (!handleProgress(data)) return;
         } catch (_error) {
           // Ignore malformed progress frames.

@@ -300,6 +300,42 @@ test("normal progress and Restarting retain the pending-restart presentation", a
   assert.equal(f.timers.size, 0);
 });
 
+test("backend ASCII-ellipsis install, verify, and restart steps spin the ring after 100% download", async () => {
+  const f = fixture();
+  const attempt = await f.start();
+  assertUpdating(f);
+
+  attempt.stream.event({ step: "Downloading update...", percent: 100 });
+  await nextTurn();
+  assert.equal(f.button.classList.contains("is-busy"), false);
+  assert.equal(f.button.querySelector(".update-ring-arc").style.strokeDasharray, "100 100");
+  assert.equal(f.button.title, "100%");
+
+  attempt.stream.event({ step: "Installing update..." });
+  await nextTurn();
+  assert.equal(f.button.classList.contains("is-busy"), true);
+  assert.equal(f.button.querySelector(".update-ring-arc").style.strokeDasharray, "");
+  assert.equal(f.button.title, "Installing update…");
+
+  attempt.stream.event({ step: "Verifying signature..." });
+  await nextTurn();
+  assert.equal(f.button.classList.contains("is-busy"), true);
+  assert.equal(f.button.title, "Verifying signature…");
+
+  attempt.stream.event({ step: "Restarting..." });
+  await nextTurn();
+  assert.equal(f.button.classList.contains("is-busy"), true);
+  assert.equal(f.button.title, "Restarting…");
+
+  // Connection drop after ASCII "Restarting..." must keep spinning instead of failing.
+  attempt.stream.error();
+  await attempt.task;
+  assertUpdating(f);
+  assert.equal(f.button.classList.contains("is-busy"), true);
+  assert.equal(f.button.classList.contains("is-failed"), false);
+  assert.equal(f.timers.size, 0);
+});
+
 test("duplicate click while fetch is pending sends one synthetic POST", async () => {
   const f = fixture();
   const pending = f.context.performSelfUpdate();
