@@ -2147,7 +2147,7 @@ fn platform_interface_ips() -> Vec<IpAddr> {
     Vec::new()
 }
 
-fn host_belongs_to_this_machine(host: &str, bound_ip: IpAddr) -> bool {
+pub(crate) fn host_belongs_to_this_machine(host: &str, bound_ip: IpAddr) -> bool {
     // Read the host as the outbound client will. WHATWG's parser, which reqwest
     // uses, takes `127.1`, `0` and `0x7f.1` for IPv4 addresses and drops a
     // trailing dot; Rust's own parser takes none of them, so each reached this
@@ -2286,8 +2286,10 @@ pub(crate) fn request_targets_own_listener(uri: &Uri, proxy_addr: SocketAddr) ->
 
 /// A name the request would reach this listener by: `localtest.me` resolves to
 /// 127.0.0.1 for anyone, so any page browsed through Sniper could start the loop
-/// with one fetch. Only a name on the listener's port that goes out directly is
-/// looked up; through a chain, the chain resolves it.
+/// with one fetch. Only a name on the listener's port is looked up, and only
+/// where this machine makes the connection: directly, or through a chain that
+/// runs on this machine and so connects from it. A chain elsewhere resolves the
+/// name itself and comes here, if at all, as the other machine it is.
 // ponytail: checks the name once, so DNS that answers differently on the
 // connect (rebinding) still loops; a reqwest resolver that refuses the
 // listener's address would close that.
@@ -2306,7 +2308,7 @@ async fn name_resolves_to_own_listener(
         return false;
     };
     let chain = session.runtime.upstream_proxy().await;
-    if chain.enabled && !chain.bypasses(&name) {
+    if chain.enabled && !chain.bypasses(&name) && !chain.is_on_this_machine() {
         return false;
     }
     let lookup = tokio::net::lookup_host((name.as_str(), proxy_addr.port()));
@@ -11735,6 +11737,46 @@ mod tests {
             "https://example.com:8443/",
         ] {
             assert!(!refused(remote, open).await, "{open}");
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Through an upstream proxy the name is that proxy's to look up. One on
+    // this machine looks it up as this machine does and connects from this
+    // machine, so `localhost` on a relay's port is the relay, reached as a
+    // local client. One elsewhere reaches the relay only as the other machine
+    // it is, and its `localhost` is itself.
+    #[tokio::test]
+    async fn another_machine_is_refused_a_relay_s_port_through_a_proxy_on_this_machine() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-relay-guard-chain");
+        let session = state.session().await;
+        let _relay = state
+            .own_listeners()
+            .guard_capture_listener("0.0.0.0:443".parse().unwrap());
+        let remote: IpAddr = "192.0.2.10".parse().unwrap();
+        let uri: Uri = "https://localhost/".parse().unwrap();
+        for (upstream, refused) in [
+            ("http://127.0.0.1:9", true),
+            ("socks5h://localhost:9", true),
+            ("http://192.0.2.50:8080", false),
+        ] {
+            session
+                .runtime
+                .update(crate::runtime::RuntimeSettingsUpdate {
+                    upstream_proxy: Some(crate::upstream_proxy::UpstreamProxy {
+                        enabled: true,
+                        url: upstream.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                remote_client_reaches_relay(&state, &session, remote, &uri).await,
+                refused,
+                "{upstream}"
+            );
         }
         let _ = std::fs::remove_dir_all(data_dir);
     }
