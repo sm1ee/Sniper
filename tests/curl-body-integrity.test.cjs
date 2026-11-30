@@ -119,6 +119,71 @@ for (const [name, word, expected] of shellCases) {
   });
 }
 
+// What a shell that does not know $'...' makes of a command line: its
+// commands, each a list of words. dash, the /bin/sh of Debian and Ubuntu, is
+// such a shell: to it the `$` is a character of the word and the quote after
+// it opens plain '...', where a backslash escapes nothing.
+function posixCommands(input) {
+  const commands = [[]];
+  let word = null;
+  const endWord = () => {
+    if (word !== null) commands.at(-1).push(word);
+    word = null;
+  };
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "'") {
+      const close = input.indexOf("'", i + 1);
+      assert.notEqual(close, -1, "a quote is left open");
+      word = (word ?? "") + input.slice(i + 1, close);
+      i = close;
+    } else if (ch === "\\" && i + 1 < input.length) {
+      if (input[i + 1] === "\n") i += 1;
+      else word = (word ?? "") + input[++i];
+    } else if (ch === "#" && word === null) {
+      while (i + 1 < input.length && input[i + 1] !== "\n") i += 1;
+    } else if (";&|<>()\n".includes(ch)) {
+      endWord();
+      commands.push([]);
+    } else if (ch === " " || ch === "\t") {
+      endWord();
+    } else {
+      assert.ok(ch !== '"' && ch !== "`", "nothing of a value may be outside '...'");
+      word = (word ?? "") + ch;
+    }
+  }
+  endWord();
+  return commands.filter(words => words.length);
+}
+
+test("a body with a control byte and a quote stays one word in a shell without ANSI-C quoting", () => {
+  const body = "x\r'; id #";
+  const raw = `POST /upload HTTP/1.1\nHost: example.com\nContent-Type: text/plain\n\n${body}`;
+  const exported = c.requestToCurl(c.parseRequestForExport(raw, "https", "example.com", ""));
+  const words = Array.from(c.splitShellWords(exported));
+  assert.deepEqual(words, ["curl", "-X", "POST", "--http1.1", "-H", "Content-Type: text/plain", "--data-raw", body, "https://example.com/upload"]);
+  const commands = posixCommands(exported);
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].length, words.length);
+});
+
+test("no short value ends its own quoting, with or without ANSI-C quoting", () => {
+  const alphabet = ["'", "\\", "\r", "\x01", "\n", ";", "$", " ", "x"];
+  let values = [""];
+  for (let length = 0; length <= 4; length++) {
+    for (const value of values) {
+      const line = `curl --data-raw ${c.shellQuote(value)} 'https://example.com/'`;
+      assert.deepEqual(Array.from(c.splitShellWords(line)), ["curl", "--data-raw", value, "https://example.com/"], JSON.stringify(value));
+      const commands = posixCommands(line);
+      assert.equal(commands.length, 1, JSON.stringify(value));
+      assert.equal(commands[0].length, 4, JSON.stringify(value));
+      // Without a control byte the two kinds of shell read the same value.
+      if (!/[\r\x01]/.test(value)) assert.equal(commands[0][2], value);
+    }
+    values = values.flatMap(value => alphabet.map(ch => value + ch));
+  }
+});
+
 test("continuations join command, option and URL tokens without creating empty arguments", () => {
   const parsed = c.parseCurlCommand("cu\\\nrl \\\n--data-\\\nraw 'body' \\\n'https://example.com/path'");
   assert.ok(parsed && !parsed.error);

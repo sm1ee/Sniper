@@ -96,7 +96,7 @@ test("code exporters quote PowerShell methods, encode non-ASCII Python bodies, a
   assert.match(py, /data = "한글\\r\\nline2"\.encode\("utf-8"\)/);
 
   const quoted = c.shellQuote("a\r\nb'c\\d");
-  assert.equal(quoted, "$'a\\r\\nb\\'c\\\\d'");
+  assert.equal(quoted, "'a'$'\\x0d''\nb'\\''c\\d'");
   assert.deepEqual(Array.from(c.splitShellWords(quoted)), ["a\r\nb'c\\d"]);
 });
 

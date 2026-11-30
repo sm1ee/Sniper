@@ -34714,25 +34714,19 @@ function getReplayExportTarget(tab) {
 }
 
 function shellQuote(value) {
-  const text = String(value);
-  // ANSI-C quoting preserves carriage returns and control bytes when a cURL
-  // command is pasted into a terminal or clipboard that normalizes raw CRs.
-  if (/[\x00-\x08\x0b-\x1f\x7f]/.test(text)) {
-    let out = "$'";
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      const code = text.charCodeAt(i);
-      if (ch === "\\") out += "\\\\";
-      else if (ch === "'") out += "\\'";
-      else if (ch === "\r") out += "\\r";
-      else if (ch === "\n") out += "\\n";
-      else if (ch === "\t") out += "\\t";
-      else if (code < 0x20 || code === 0x7f) out += `\\x${code.toString(16).padStart(2, "0")}`;
-      else out += ch;
-    }
-    return `${out}'`;
-  }
-  return `'${text.replace(/'/g, "'\\''")}'`;
+  // ANSI-C quoting keeps carriage returns and control bytes when the command
+  // goes through a terminal or clipboard that normalizes raw CRs. Only those
+  // bytes are written in $'\xHH' pieces. A quote or a backslash of the value
+  // is always in a POSIX '...' piece: inside $'...' it would need `\'`, and a
+  // shell that does not know $'...' (dash) ends the quoting at that quote and
+  // runs what follows.
+  const quoted = String(value).replace(
+    /([\x00-\x08\x0b-\x1f\x7f]+)|[^\x00-\x08\x0b-\x1f\x7f]+/g,
+    (piece, control) => (control
+      ? `$'${Array.from(control, (ch) => `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`).join("")}'`
+      : `'${piece.replace(/'/g, "'\\''")}'`),
+  );
+  return quoted || "''";
 }
 
 function parseRequestForExport(rawText, scheme, host, port) {
