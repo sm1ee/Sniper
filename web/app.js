@@ -3676,6 +3676,12 @@ function reportDesktopDownload(result) {
   else showToast(`Could not save ${result.place}.`, "error", 6000);
 }
 window.__sniperDownloadFinished = reportDesktopDownload;
+// The desktop app stays open when it cannot save before it quits. With no
+// word from it, Cmd+Q looked ignored.
+function reportDesktopCloseBlocked(reason) {
+  showToast(`Did not quit. ${reason}`, "error", 8000);
+}
+window.__sniperCloseBlocked = reportDesktopCloseBlocked;
 
 // The steps the server reports that the button reacts to. It sends others meant
 // for logs, such as where the installer's log file is; those are ignored here, so an
