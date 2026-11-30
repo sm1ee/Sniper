@@ -1996,6 +1996,9 @@ pub struct SessionRegistry {
     activation_gate: std::sync::Mutex<Option<SessionActivationGate>>,
     #[cfg(test)]
     activation_panic: AtomicBool,
+    /// Holds the next context load, writable or read-only, where it starts.
+    #[cfg(test)]
+    context_load_gate: std::sync::Mutex<Option<SessionActivationGate>>,
 }
 
 impl SessionRegistry {
@@ -2179,6 +2182,8 @@ impl SessionRegistry {
             activation_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             activation_panic: AtomicBool::new(false),
+            #[cfg(test)]
+            context_load_gate: std::sync::Mutex::new(None),
         };
         let active_metadata = this.touch_active_session(registry.active_session_id)?;
         let active_context = this.load_context(active_metadata.id)?;
@@ -2695,6 +2700,8 @@ impl SessionRegistry {
     }
 
     pub fn load_context(&self, id: Uuid) -> Result<Arc<SessionContext>> {
+        #[cfg(test)]
+        self.wait_context_load_gate();
         let mut metadata = self
             .inner
             .read()
@@ -2805,6 +2812,8 @@ impl SessionRegistry {
     }
 
     pub fn load_context_read_only(&self, id: Uuid) -> Result<Arc<SessionContext>> {
+        #[cfg(test)]
+        self.wait_context_load_gate();
         let mut metadata = self
             .inner
             .read()
@@ -2901,6 +2910,26 @@ impl SessionRegistry {
     #[cfg(test)]
     pub(crate) fn panic_next_activation(&self) {
         self.activation_panic.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_context_load(&self) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, ready) = oneshot::channel();
+        let (resume, release) = mpsc::channel();
+        *self.context_load_gate.lock().unwrap() = Some(SessionActivationGate {
+            entered,
+            resume: release,
+        });
+        (ready, resume)
+    }
+
+    #[cfg(test)]
+    fn wait_context_load_gate(&self) {
+        let gate = self.context_load_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.resume.recv();
+        }
     }
 
     fn write_activated_registry(

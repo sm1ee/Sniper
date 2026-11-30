@@ -127,6 +127,9 @@ pub struct AppState {
     pub startup_settings_lock: Arc<AsyncMutex<()>>,
     /// Serializes session operations so inactive writes and deletion cannot race each other.
     session_operation_locks: Arc<AsyncMutex<HashMap<uuid::Uuid, Arc<AsyncMutex<()>>>>>,
+    /// One load of a session's files at a time, held by the load and not by
+    /// its caller; see `load_session_files`.
+    session_load_locks: Arc<std::sync::Mutex<HashMap<uuid::Uuid, Arc<AsyncMutex<()>>>>>,
     /// Serializes session activation so old/new session operation locks cannot deadlock.
     session_activation_lock: Arc<AsyncMutex<()>>,
     /// Canonical contexts for inactive sessions loaded through the API.
@@ -287,6 +290,7 @@ impl AppState {
             proxy_rebind_lock: Arc::new(AsyncMutex::new(())),
             startup_settings_lock: Arc::new(AsyncMutex::new(())),
             session_operation_locks: Arc::new(AsyncMutex::new(HashMap::new())),
+            session_load_locks: Arc::default(),
             session_activation_lock: Arc::new(AsyncMutex::new(())),
             session_contexts: Arc::new(AsyncMutex::new(HashMap::new())),
             read_only_session_contexts: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -809,6 +813,48 @@ impl AppState {
         self.session_operation_locks.lock().await.remove(&id);
     }
 
+    fn session_load_lock(&self, id: uuid::Uuid) -> Arc<AsyncMutex<()>> {
+        // ponytail: one small entry for each session ever loaded, kept until
+        // the process ends; sessions are few.
+        self.session_load_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(id)
+            .or_default()
+            .clone()
+    }
+
+    /// Loads a session's context from its files, one load of a session at a
+    /// time. The lock is the load's own, not its caller's: a caller that goes
+    /// away, as a client that disconnects does, leaves the load running on the
+    /// blocking pool, and the session's operation lock is released with the
+    /// caller. A writable load writes the session's files again, so a load
+    /// that started then read files that were being replaced. A read-only one
+    /// kept offsets the first load moved and showed empty bodies; a second
+    /// writable one could drop those bodies for good.
+    ///
+    /// The lock comes back with the context, for the caller to keep until the
+    /// context is cached.
+    async fn load_session_files(
+        &self,
+        id: uuid::Uuid,
+        read_only: bool,
+    ) -> Result<(Arc<SessionContext>, tokio::sync::OwnedMutexGuard<()>)> {
+        let loading = self.session_load_lock(id).lock_owned().await;
+        let sessions = self.sessions.clone();
+        let (session, loading) = tokio::task::spawn_blocking(move || {
+            let session = if read_only {
+                sessions.load_context_read_only(id)
+            } else {
+                sessions.load_context(id)
+            };
+            (session, loading)
+        })
+        .await
+        .context("session context loader panicked")?;
+        Ok((session?, loading))
+    }
+
     pub async fn session_context_for_id(&self, id: uuid::Uuid) -> Result<Arc<SessionContext>> {
         let active = self.session().await;
         if id == active.id() {
@@ -868,10 +914,7 @@ impl AppState {
         if !self.sessions.contains_session(id) {
             anyhow::bail!("session {id} was not found");
         }
-        let sessions = self.sessions.clone();
-        let session = tokio::task::spawn_blocking(move || sessions.load_context_read_only(id))
-            .await
-            .context("session read-only loader panicked")??;
+        let (session, _loading) = self.load_session_files(id, true).await?;
         {
             let contexts = self.session_contexts.lock().await;
             if let Some(writable) = contexts.get(&id) {
@@ -928,10 +971,7 @@ impl AppState {
             self.remove_session_operation_lock(id).await;
             anyhow::bail!("session {id} was not found");
         }
-        let sessions = self.sessions.clone();
-        let session = tokio::task::spawn_blocking(move || sessions.load_context(id))
-            .await
-            .context("session context loader panicked")??;
+        let (session, _loading) = self.load_session_files(id, false).await?;
         let mut contexts = self.session_contexts.lock().await;
         if !self.sessions.contains_session(id) {
             drop(contexts);
@@ -1840,10 +1880,7 @@ impl AppState {
                             crate::proxy::describe_session_proxy_work(id)
                         );
                     }
-                    let sessions = self.sessions.clone();
-                    let session = tokio::task::spawn_blocking(move || sessions.load_context(id))
-                        .await
-                        .context("session context loader panicked")??;
+                    let (session, _loading) = self.load_session_files(id, false).await?;
                     // Bound here and not only once the switch is
                     // committed: it stays cached when that fails.
                     self.bind_upstream_peer_durability(&session);
@@ -1994,6 +2031,9 @@ impl AppState {
             self.remove_session_operation_lock(id).await;
             anyhow::bail!("session {id} was not found");
         }
+        // A load its caller left can still be running: it makes the session's
+        // directory when that is not there, and would put a deleted one back.
+        drop(self.session_load_lock(id).lock_owned().await);
         // Refuse deleting the active session before tearing down its background
         // workers (Fuzzer, TCP/UDP capture listeners, Template Scan, Recon).
         if self.sessions.active_session_id() == id
@@ -5631,6 +5671,118 @@ mod tests {
             .unwrap();
         assert!(std::sync::Arc::ptr_eq(&writable, &read_after_write_load));
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A caller that goes away, as a client that disconnects does, leaves its
+    // load running on the blocking pool, and the session's operation lock is
+    // released with the caller. A writable load writes the session's files
+    // again. A load that started then read files that were being replaced: a
+    // read-only one kept offsets the first load moved and showed empty bodies,
+    // and a second writable one could drop those bodies for good.
+    #[tokio::test]
+    async fn a_load_its_caller_left_holds_back_the_next_load_of_that_session() {
+        for read_only in [false, true] {
+            let data_dir =
+                std::env::temp_dir().join(format!("sniper-left-load-{}", uuid::Uuid::new_v4()));
+            let state = AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 100,
+                max_transaction_entries: 100,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap();
+            let id = state.active_session_summary().await.id;
+            state
+                .create_session(Some("Second".to_string()))
+                .await
+                .unwrap();
+            state.session_contexts.lock().await.remove(&id);
+
+            let (entered, resume) = state.sessions.pause_next_context_load();
+            let left = tokio::spawn({
+                let state = state.clone();
+                async move { state.session_context_for_id(id).await }
+            });
+            entered.await.unwrap();
+            left.abort();
+            assert!(left.await.is_err_and(|error| error.is_cancelled()));
+
+            let (mut next_entered, next_resume) = state.sessions.pause_next_context_load();
+            let next = tokio::spawn({
+                let state = state.clone();
+                async move {
+                    if read_only {
+                        state.read_session_context_for_id(id).await
+                    } else {
+                        state.session_context_for_id(id).await
+                    }
+                }
+            });
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut next_entered)
+                    .await
+                    .is_err(),
+                "a load started while the one its caller left still ran (read_only: {read_only})"
+            );
+            resume.send(()).unwrap();
+            next_entered.await.unwrap();
+            next_resume.send(()).unwrap();
+            let loaded = next.await.unwrap().unwrap();
+            assert!(state.is_current_session_context(&loaded).await);
+            drop(loaded);
+            drop(state);
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // The load makes the session's directory if it is not there, so one that
+    // went on after the delete would put a deleted session's directory back.
+    #[tokio::test]
+    async fn a_delete_waits_for_a_load_its_caller_left() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-left-load-delete-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+        let id = state.active_session_summary().await.id;
+        state
+            .create_session(Some("Second".to_string()))
+            .await
+            .unwrap();
+        state.session_contexts.lock().await.remove(&id);
+
+        let (entered, resume) = state.sessions.pause_next_context_load();
+        let left = tokio::spawn({
+            let state = state.clone();
+            async move { state.session_context_for_id(id).await }
+        });
+        entered.await.unwrap();
+        left.abort();
+        assert!(left.await.is_err_and(|error| error.is_cancelled()));
+
+        let mut deletion = tokio::spawn({
+            let state = state.clone();
+            async move { state.delete_session(id).await }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut deletion)
+                .await
+                .is_err(),
+            "the session was deleted while a load of it still ran"
+        );
+        resume.send(()).unwrap();
+        deletion.await.unwrap().unwrap();
+        assert!(!state.sessions.contains_session(id));
+        drop(state);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
