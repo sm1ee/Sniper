@@ -120,7 +120,8 @@ const REMOTE_UI_TOKEN_FILE: &str = "remote-ui-token";
 #[derive(Clone, Default)]
 struct UiAccessControl {
     remote: Option<Arc<RemoteUiAuth>>,
-    same_host_ips: Arc<HashSet<IpAddr>>,
+    /// The address the UI listens on, when that is beyond loopback.
+    bound_ip: Option<IpAddr>,
 }
 
 struct RemoteUiAuth {
@@ -133,16 +134,9 @@ impl UiAccessControl {
         if addr.ip().is_loopback() {
             return Self::default();
         }
-        let mut same_host_ips: HashSet<IpAddr> = proxy::local_interface_ips()
-            .into_iter()
-            .map(|ip| ip.to_canonical())
-            .collect();
-        if !addr.ip().is_unspecified() {
-            same_host_ips.insert(addr.ip().to_canonical());
-        }
         Self {
             remote: Some(Arc::new(RemoteUiAuth::new())),
-            same_host_ips: Arc::new(same_host_ips),
+            bound_ip: Some(addr.ip().to_canonical()),
         }
     }
 
@@ -155,9 +149,23 @@ impl UiAccessControl {
         self.ip_is_this_machine(peer.ip())
     }
 
+    /// Whether `ip` is this machine's now. The interfaces are asked each time:
+    /// a machine that moves to another network leaves its address behind for
+    /// another machine to get. A link-local address is never taken, because it
+    /// says nothing without its interface and a peer's is not known here:
+    /// fe80::1 is the loopback interface's own on macOS and, as often, a
+    /// router's.
     fn ip_is_this_machine(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
-        ip.is_loopback() || self.same_host_ips.contains(&ip)
+        if ip.is_loopback() {
+            return true;
+        }
+        let link_local = matches!(ip, IpAddr::V6(ip) if ip.segments()[0] & 0xffc0 == 0xfe80);
+        !link_local
+            && !ip.is_unspecified()
+            && self
+                .bound_ip
+                .is_some_and(|bound| proxy::ip_belongs_to_this_machine(ip, bound))
     }
 
     /// Whether the request names this machine itself: `localhost` or one of
@@ -11959,6 +11967,40 @@ mod tests {
         assert!(access_control.peer_is_same_host("192.0.2.10:45678".parse().unwrap()));
         assert!(access_control.peer_is_same_host("127.0.0.1:45678".parse().unwrap()));
         assert!(!access_control.peer_is_same_host("192.0.2.11:45678".parse().unwrap()));
+    }
+
+    // The addresses were read once, when the UI started. A machine that moves
+    // to another network leaves its address behind for another machine to get,
+    // and that machine was then taken for this one, with no session.
+    #[test]
+    fn an_address_this_machine_had_is_not_taken_for_this_machine() {
+        let had: std::net::IpAddr = "192.0.2.20".parse().unwrap();
+        let has: std::net::IpAddr = "192.0.2.30".parse().unwrap();
+        let access_control = crate::proxy::with_interface_ips(vec![had], || {
+            super::UiAccessControl::for_listener("0.0.0.0:23001".parse().unwrap())
+        });
+        crate::proxy::with_interface_ips(vec![has], || {
+            assert!(!access_control.peer_is_same_host(std::net::SocketAddr::new(had, 45678)));
+            assert!(access_control.peer_is_same_host(std::net::SocketAddr::new(has, 45678)));
+        });
+    }
+
+    // A link-local address says nothing without its interface, and a peer's
+    // interface is not known here. fe80::1 is the loopback interface's own
+    // address on macOS and, as often, a router's.
+    #[test]
+    fn a_link_local_peer_is_not_taken_for_this_machine() {
+        let link_local: std::net::IpAddr = "fe80::1".parse().unwrap();
+        for listener in ["[::]:23001", "[fe80::1]:23001"] {
+            crate::proxy::with_interface_ips(vec![link_local], || {
+                let access_control =
+                    super::UiAccessControl::for_listener(listener.parse().unwrap());
+                assert!(
+                    !access_control.peer_is_same_host(std::net::SocketAddr::new(link_local, 45678)),
+                    "{listener}"
+                );
+            });
+        }
     }
 
     #[test]
@@ -29591,7 +29633,7 @@ mod tcp_intercept_api_tests {
         let (state, path) = state();
         let access = UiAccessControl {
             remote: Some(Arc::new(RemoteUiAuth::new())),
-            same_host_ips: Arc::new(HashSet::new()),
+            bound_ip: None,
         };
         let app = router_with_access_control(state.clone(), access);
         let id = Uuid::new_v4();

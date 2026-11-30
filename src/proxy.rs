@@ -2019,8 +2019,31 @@ async fn collect_body(mut body: Incoming) -> std::result::Result<Bytes, BodyColl
 /// Local IP addresses across every interface on this host. Shared by listeners
 /// that must distinguish same-machine traffic from connections made by another
 /// host.
-#[cfg(unix)]
 pub(crate) fn local_interface_ips() -> Vec<IpAddr> {
+    #[cfg(test)]
+    if let Some(ips) = TEST_INTERFACE_IPS.with(|ips| ips.borrow().clone()) {
+        return ips;
+    }
+    platform_interface_ips()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INTERFACE_IPS: std::cell::RefCell<Option<Vec<IpAddr>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `run` on this thread as on a machine whose interfaces have `ips`.
+#[cfg(test)]
+pub(crate) fn with_interface_ips<T>(ips: Vec<IpAddr>, run: impl FnOnce() -> T) -> T {
+    TEST_INTERFACE_IPS.with(|slot| *slot.borrow_mut() = Some(ips));
+    let result = run();
+    TEST_INTERFACE_IPS.with(|slot| *slot.borrow_mut() = None);
+    result
+}
+
+#[cfg(unix)]
+fn platform_interface_ips() -> Vec<IpAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     let mut addrs = Vec::new();
@@ -2059,7 +2082,7 @@ pub(crate) fn local_interface_ips() -> Vec<IpAddr> {
 }
 
 #[cfg(windows)]
-pub(crate) fn local_interface_ips() -> Vec<IpAddr> {
+fn platform_interface_ips() -> Vec<IpAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use windows_sys::Win32::{
         Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
