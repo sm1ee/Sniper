@@ -152,6 +152,9 @@ test("the activity read says where the listener records and which ports are open
       sessionListRefresh: null, loadSessions: () => new Promise(() => {}),
       renderSessionSidebar: () => drawn.push("sidebar"),
       renderSessionFeed: () => drawn.push("feed"),
+      // The Service Map keeps its inspections off once the server said that
+      // no traffic reaches the session, until it is told that a feed changed.
+      targetServiceMapController: { sessionFeedChanged: () => drawn.push("map") },
     },
   });
   // Another client moved the listener to `idle` and closed the agent's port.
@@ -165,7 +168,7 @@ test("the activity read says where the listener records and which ports are open
   assert.equal(f.context.sessionFeed("agent").kind, "none");
   assert.deepEqual(f.sessions.map(entry => entry.active), [false, false, true], "the rows follow without a list read");
   assert.equal(f.state.activeSession.id, "main", "the window keeps its session");
-  assert.deepEqual(drawn, ["feed", "sidebar"]);
+  assert.deepEqual(drawn, ["feed", "map", "sidebar"]);
   // The same answer again redraws nothing that says where traffic comes from.
   drawn.length = 0;
   f.context.applySessionActivity([

@@ -36,7 +36,7 @@
     record_changed: "The source row changed. Reload the map to select current evidence.",
     session_source_changed: "Session context changed; verify again.",
   });
-  const INACTIVE_SESSION_NOTICE = "This session must be active for supplementary inspection. Switch to it again, then verify the source.";
+  const INACTIVE_SESSION_NOTICE = "No traffic reaches this session, so supplementary inspection is off. Record the proxy here or open a port for it, then inspect again.";
   const BODY_REFERENCE_PARTIAL_REASONS = new Set(["capture_preview_truncated", "scan_prefix_truncated", "candidate_limit", "candidate_bytes", "origin_limit", "offset_limit"]);
   const BODY_REFERENCE_UNSUPPORTED_REASONS = new Set(["unsupported_metadata", "metadata_limit", "unsupported_content_type", "unsupported_body_encoding", "unsupported_content_encoding"]);
   const BODY_REFERENCE_UNAVAILABLE_REASONS = new Set(Object.keys(BODY_REFERENCE_REASONS).filter((reason) => !BODY_REFERENCE_PARTIAL_REASONS.has(reason) && !BODY_REFERENCE_UNSUPPORTED_REASONS.has(reason)));
@@ -4645,6 +4645,16 @@
     return {
       refresh, reset, selectOrigin, setProductFilter, setZoom, fitGraph, loadEvidence, loadPeerEvidence, loadPeerMatches, showPeerMatchesOnMap, loadBodyReferences, loadLinkDeclarations, loadHtmlGenerators, setRelationshipKind, showBodyReferencesOnMap, showLinkDeclarationsOnMap, clearBodyReferenceOverlay,
       displayChanged() { renderGraph(); },
+      // The server turns these inspections down for a session no traffic
+      // reaches, and they stay off from then on. Recording the proxy into the
+      // session or opening its port changes the answer without a reset: the
+      // window shows the same session.
+      sessionFeedChanged() {
+        if (state.inactiveSessionId === null) return;
+        state.inactiveSessionId = null;
+        if (state.bodyOverlayNotice === INACTIVE_SESSION_NOTICE) state.bodyOverlayNotice = "";
+        render();
+      },
       // The Service Map filter changes which rows count, as the scope filter
       // does, so it drops inspections the same way; the read re-ranks the cards.
       filterChanged() {

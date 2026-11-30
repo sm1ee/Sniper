@@ -168,7 +168,7 @@ async function blocked(f) {
   }
   for (const method of ['showBodyReferencesOnMap', 'showLinkDeclarationsOnMap', 'showPeerMatchesOnMap']) assert.equal(f.controller[method](), false, method);
   assert.equal(f.requests.length, count, 'blocked actions do not read');
-  assert.match(f.els.detail.innerHTML, /session must be active/);
+  assert.match(f.els.detail.innerHTML, /No traffic reaches this session/);
   for (const kind of ['html-generators', 'body-references', 'link-declarations', 'peer-matches']) assert.doesNotMatch(f.els.detail.innerHTML, new RegExp(`data-service-${kind}="inspect"`));
   if (f.els.detail.innerHTML.includes('data-service-packet-inspect')) assert.match(f.els.detail.innerHTML, /data-service-packet-inspect="true"[^>]*disabled/);
   assert.match(f.els.detail.innerHTML, /data-service-packet-peer="true"[^>]*disabled/);
@@ -253,7 +253,7 @@ for (const kind of ['html', 'link']) {
       assert.match(f.els.detail.innerHTML, /Capture info/);
       assert.ok(f.els.detail.innerHTML.includes(SUPPLEMENT_ERRORS[kind]));
       assert.ok(!f.els.detail.innerHTML.includes(reason));
-      assert.doesNotMatch(f.els.detail.innerHTML, /PRIVATE_CONTENT_SENTINEL|PRIVATE_TOKEN|Source unavailable|session must be active/);
+      assert.doesNotMatch(f.els.detail.innerHTML, /PRIVATE_CONTENT_SENTINEL|PRIVATE_TOKEN|Source unavailable|No traffic reaches this session/);
     });
   }
 }
@@ -295,7 +295,7 @@ for (const first of KINDS) for (const sibling of KINDS.filter(kind => kind !== f
     noSupplements(f); assert.equal(f.state.bodyReferenceOverlay, null);
     assert.equal(!!f.state.evidence, reason === 'inactive_session');
     clickDetailTab(f, 'evidence');
-    assert.match(f.els.detail.innerHTML, reason === 'inactive_session' ? /session must be active/ : /The source row changed/);
+    assert.match(f.els.detail.innerHTML, reason === 'inactive_session' ? /No traffic reaches this session/ : /The source row changed/);
     if (reason !== 'inactive_session') assert.doesNotMatch(f.els.detail.innerHTML, /Capture info/);
   });
 }
@@ -306,6 +306,18 @@ for (const kind of KINDS) test(`${kind} inactive_session preserves ordinary veri
   assert.match(f.els.detail.innerHTML, /Capture info/); await blocked(f);
   await f.verify(SECOND_TOKEN, OTHER); await blocked(f);
   await f.verify(); await blocked(f);
+});
+// The server reads for a session once the proxy records into it or its own
+// port opens. Neither resets the map, which shows the same session.
+for (const kind of KINDS) test(`${kind} inactive_session is released when the session's feed changes`, async () => {
+  const f = await verified(); await show(f); const row = f.state.evidence;
+  await inspect(f, kind, missing(kind, 'inactive_session')); await blocked(f);
+  for (const text of [f.els.status.textContent, f.els.overlayStatus.innerHTML]) assert.match(text, /No traffic reaches this session/);
+  f.controller.sessionFeedChanged();
+  assert.equal(f.state.inactiveSessionId, null); assert.equal(f.state.evidence, row, 'the verified source stays');
+  for (const text of [f.els.detail.innerHTML, f.els.status.textContent, f.els.overlayStatus.innerHTML]) assert.doesNotMatch(text, /No traffic reaches this session/);
+  assert.match(f.els.detail.innerHTML, /data-service-packet-peer="true">/, 'the button is on again');
+  await inspect(f, kind); await show(f, 'link');
 });
 for (const boundary of ['poll', 'force refresh', 'generation', 'query', 'products', 'scope filter', 'scope event', 'disconnect/reconnect', 'hide/show']) test(`inactive eligibility survives ${boundary}`, async () => {
   const f = await verified(); await inspect(f, 'html', missing('html', 'inactive_session'));
@@ -346,7 +358,7 @@ for (const ordinary of [true, false]) test(`inactive peer-bound ${ordinary ? 'or
   const task = f.controller.loadPeerEvidence(SECOND_TOKEN, groupOrigin); f.requests.at(-1).resolve(result(evidence(SECOND_TOKEN, groupOrigin))); assert.equal(await task, true);
   assert.ok(f.state.peerEvidenceBinding); await inspect(f, 'peer', missing('peer', 'inactive_session', SECOND_TOKEN));
   assert.equal(f.state.peerEvidenceBinding, null); assert.equal(f.state.bodyReferenceOverlay, null); assert.equal(!!f.state.evidence, ordinary); noSupplements(f);
-  if (ordinary) await blocked(f); else assert.match(f.els.status.textContent, /session must be active/);
+  if (ordinary) await blocked(f); else assert.match(f.els.status.textContent, /No traffic reaches this session/);
 });
 test('an exact row never inherits its origin products, whether its own were omitted or empty', async () => {
   for (const present of [false, true]) {
@@ -402,13 +414,13 @@ for (const kind of KINDS) for (const reason of [...AUTHORITATIVE, 'inactive_sess
   assert.doesNotMatch(f.els.detail.innerHTML, /Capture info/);
   assert.equal(f.state.bodyReferenceOverlay, null); noSupplements(f);
   if (reason === 'inactive_session') {
-    assert.equal(f.state.evidence, row); assert.match(f.els.status.textContent, /session must be active/);
+    assert.equal(f.state.evidence, row); assert.match(f.els.status.textContent, /No traffic reaches this session/);
   } else {
     assert.equal(f.state.evidence, null); assert.match(f.state.evidenceError, /Source unavailable/);
   }
   clickDetailTab(f, 'evidence');
   if (reason === 'inactive_session') {
-    assert.match(f.els.detail.innerHTML, /session must be active/); assert.match(f.els.detail.innerHTML, /Capture info/);
+    assert.match(f.els.detail.innerHTML, /No traffic reaches this session/); assert.match(f.els.detail.innerHTML, /Capture info/);
     await blocked(f);
   } else {
     const messages = { invalid_evidence_id: /Source verification unavailable for this evidence token; verify again\./,

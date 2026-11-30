@@ -11436,7 +11436,12 @@ function applySessionActivity(entries) {
     const activity = next.get(session.id);
     if (activity) session.active = activity.active;
   }
-  if (feeds(next) !== feedsBefore) renderSessionFeed();
+  if (feeds(next) !== feedsBefore) {
+    renderSessionFeed();
+    // The Service Map keeps its inspections off once the server said that no
+    // traffic reaches the session, and no reset follows a change of feed.
+    if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.sessionFeedChanged();
+  }
   // sniper-cli and agents create, rename and delete sessions too.
   const listed = new Map(state.sessions.map((session) => [session.id, session.name]));
   if (!sessionListRefresh
