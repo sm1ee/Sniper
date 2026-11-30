@@ -919,6 +919,15 @@ async fn launch(
         }
         snapshot.jobs.push(job.clone());
     }
+    // The job says "running" from here on, and the worker that would end it
+    // does not exist yet. `ended` ends it if this future is dropped first,
+    // as it is when the caller goes away at the await below.
+    let (cancel, cancelled) = watch::channel(false);
+    let ended = EndsJob {
+        session: Arc::clone(session),
+        job: job.id,
+        cancel: cancelled.clone(),
+    };
     session.schedule_state_persist();
     session
         .event_log
@@ -938,7 +947,6 @@ async fn launch(
             ),
         )
         .await;
-    let (cancel, cancelled) = watch::channel(false);
     let oast = oast
         .filter(|_| templates.iter().any(|template| template.oast))
         .map(|urls| OastWatch {
@@ -971,11 +979,6 @@ async fn launch(
     // cannot clear the slot before we store its handle.
     {
         let mut running = session.template_scans.running.lock().unwrap();
-        let ended = EndsJob {
-            session: Arc::clone(session),
-            job: job.id,
-            cancel: cancelled.clone(),
-        };
         let task = tokio::spawn(run.execute(cancelled, ended));
         *running = Some(RunningScan {
             id: job.id,
@@ -1339,9 +1342,10 @@ struct Run {
     skipped: Vec<AtomicBool>,
 }
 
-/// Ends a job with its worker, however the worker goes. One that a stop cuts
-/// off never reaches the end of `execute`, and the stop's caller may be gone
-/// by then: a job left "running" would refuse every later scan in its session.
+/// Ends a job with its worker, however the worker goes, and before there is a
+/// worker with the start that was to make one. A worker that a stop cuts off
+/// never reaches the end of `execute`, and the stop's caller may be gone by
+/// then: a job left "running" would refuse every later scan in its session.
 struct EndsJob {
     session: Arc<SessionContext>,
     job: Uuid,
@@ -4575,6 +4579,81 @@ mod tests {
     #[tokio::test]
     async fn an_oast_checkpoint_waits_for_its_exchange_to_be_stored() {
         checkpoint_while_match_storage_waits(true).await;
+    }
+
+    /// Polls `future` one await at a time and drops it at the first await
+    /// where `leave` says to, as a caller that goes away does. A task may
+    /// make only so many of tokio's operations in one turn; all but one are
+    /// spent here before each poll, so the future has to stop at every await
+    /// on tokio that it makes.
+    async fn left_at<F: Future>(future: F, mut leave: impl FnMut() -> bool) -> Option<F::Output> {
+        use std::task::Poll;
+        use tokio::task::coop;
+        let mut future = std::pin::pin!(future);
+        loop {
+            // A new turn of this task, with its whole allowance.
+            tokio::task::yield_now().await;
+            let step = std::future::poll_fn(|cx| {
+                for spent in 0.. {
+                    assert!(spent < 100_000, "this task has no allowance to spend");
+                    let Poll::Ready(unit) = coop::poll_proceed(cx) else {
+                        return Poll::Pending;
+                    };
+                    // The last unit is given back when `unit` drops unused.
+                    if !coop::has_budget_remaining() {
+                        break;
+                    }
+                    unit.made_progress();
+                }
+                Poll::Ready(future.as_mut().poll(cx))
+            })
+            .await;
+            match step {
+                Poll::Ready(output) => return Some(output),
+                Poll::Pending if leave() => return None,
+                Poll::Pending => {}
+            }
+        }
+    }
+
+    // The job is written as running a few steps before its worker starts,
+    // with an await in between. A caller that went away there left a running
+    // job that nothing would ever end.
+    #[tokio::test]
+    async fn a_start_whose_caller_goes_away_leaves_no_running_job() {
+        let (address, log, server) = site(1, false).await;
+        let state = scan_state("start-dropped", &[]).await;
+        let session = state.session().await;
+        let body = serde_json::json!({
+            "targets": [format!("http://{address}")],
+            "ids": ["example-config"], "acknowledged": true, "rate": 50,
+        });
+        let starting = start(
+            State(Arc::clone(&state)),
+            Json(request(session.id(), body.clone())),
+        );
+        // Where the job is written and its worker does not exist yet.
+        let unwatched = || {
+            let scans = &session.template_scans;
+            let running = |job: &ScanJob| job.status == "running";
+            scans.snapshot().jobs.iter().any(running) && scans.running.lock().unwrap().is_none()
+        };
+        assert!(
+            left_at(starting, unwatched).await.is_none(),
+            "the start was not left on its way"
+        );
+        let jobs = session.template_scans.snapshot().jobs;
+        assert_eq!(jobs[0].status, "interrupted", "{jobs:?}");
+        assert!(!session.template_scans.is_running());
+        assert!(log.lock().unwrap().is_empty());
+        // The session takes its next scan.
+        let again = start(State(Arc::clone(&state)), Json(request(session.id(), body)))
+            .await
+            .unwrap()
+            .0;
+        let again: Uuid = serde_json::from_value(again["id"].clone()).unwrap();
+        assert_eq!(finished(&state, again).await.status, "completed");
+        server.abort();
     }
 
     #[tokio::test]
