@@ -1382,6 +1382,29 @@ mod tests {
         ResponseView::from_message(status, None, &message, 120, url, MAX_PASSIVE_BODY_BYTES)
     }
 
+    // What indexing a library does with each template: read it, classify it,
+    // compile it. One that nests markers or chains operators past the bounds
+    // comes out refused; it used to take the process down.
+    #[test]
+    fn a_template_past_the_expression_bounds_is_refused_when_indexed() {
+        let hollow = format!("{}{}", "{{".repeat(20_000), "}}".repeat(20_000));
+        let chain = format!("1{} == 3", "+1".repeat(500_000));
+        for (word, expression) in [(hollow.as_str(), "true"), ("x", chain.as_str())] {
+            let parsed = parse(&format!(
+                "id: example-bounds\ninfo: {{}}\nhttp:\n  - method: GET\n    path: ['{{{{BaseURL}}}}']\n    matchers:\n      - type: word\n        words: ['{word}']\n      - type: dsl\n        dsl: ['{expression}']\n"
+            ))
+            .unwrap();
+            let classification = classify(&parsed);
+            assert!(compile_passive(&parsed, &classification).is_err());
+            assert!(crate::templates::active::compile_active(
+                &parsed,
+                &classification,
+                &HashMap::new()
+            )
+            .is_err());
+        }
+    }
+
     #[test]
     fn json_extractors_read_the_body_with_jq() {
         let template = compiled(

@@ -187,7 +187,13 @@ pub fn masked(text: &str) -> String {
     String::from_utf8(bytes).unwrap_or_default()
 }
 
-/// Byte ranges of the outermost complete markers, braces included.
+/// How deep markers nest. Whoever fills or checks a marker reads the markers
+/// inside it with one more call, so text of nothing but `{{` would take a
+/// call for every pair. Templates nest two deep, `{{md5({{num}})}}`.
+const MAX_MARKER_DEPTH: usize = 8;
+
+/// Byte ranges of the outermost complete markers, braces included. A `{{`
+/// nested deeper than `MAX_MARKER_DEPTH` is plain text, not a marker.
 fn marker_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
@@ -196,7 +202,7 @@ fn marker_spans(text: &str) -> Vec<(usize, usize)> {
     let mut index = 0;
     while index + 1 < bytes.len() {
         match &bytes[index..index + 2] {
-            b"{{" => {
+            b"{{" if depth < MAX_MARKER_DEPTH => {
                 if depth == 0 {
                     start = index;
                 }
@@ -532,6 +538,7 @@ impl Expr {
             position: 0,
             allow,
             depth: 0,
+            chained: 0,
         };
         let node = parser.ternary()?;
         // A token left over is usually an operator Sniper does not evaluate
@@ -577,15 +584,30 @@ fn collect_variables<'n>(node: &'n Node, found: &mut Vec<&'n str>) {
 }
 
 const MAX_DEPTH: usize = 64;
+/// The most binary operators one expression may hold. A chain such as
+/// `a || b || c` parses in a loop into a tree one level deeper for each
+/// operator, and evaluating, copying or dropping a tree takes a call a level.
+/// Templates chain a handful; this many levels stay far inside a 2 MiB stack.
+const MAX_CHAIN: usize = 256;
 
 struct Parser {
     tokens: Vec<Token>,
     position: usize,
     allow: Allow,
     depth: usize,
+    chained: usize,
 }
 
 impl Parser {
+    /// Counts one more binary operator against `MAX_CHAIN`.
+    fn chain(&mut self) -> Result<(), CompileError> {
+        self.chained += 1;
+        if self.chained > MAX_CHAIN {
+            return Err(CompileError::new("dsl:chain"));
+        }
+        Ok(())
+    }
+
     fn with_depth<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, CompileError>,
@@ -640,6 +662,7 @@ impl Parser {
     fn or(&mut self) -> Result<Node, CompileError> {
         let mut left = self.and()?;
         while self.eat("||") {
+            self.chain()?;
             let right = self.and()?;
             left = Node::Or(Box::new(left), Box::new(right));
         }
@@ -649,6 +672,7 @@ impl Parser {
     fn and(&mut self) -> Result<Node, CompileError> {
         let mut left = self.comparison()?;
         while self.eat("&&") {
+            self.chain()?;
             let right = self.comparison()?;
             left = Node::And(Box::new(left), Box::new(right));
         }
@@ -670,6 +694,7 @@ impl Parser {
                 ">" => Cmp::Gt,
                 ">=" => Cmp::Ge,
                 "=~" | "!~" => {
+                    self.chain()?;
                     self.position += 1;
                     // A pattern built at run time would compile on every
                     // response; Sniper only takes literal patterns.
@@ -686,6 +711,7 @@ impl Parser {
                 }
                 _ => return Ok(left),
             };
+            self.chain()?;
             self.position += 1;
             let right = self.additive()?;
             left = Node::Cmp(cmp, Box::new(left), Box::new(right));
@@ -702,6 +728,7 @@ impl Parser {
             } else {
                 return Ok(left);
             };
+            self.chain()?;
             let right = self.multiplicative()?;
             left = Node::Arith(arith, Box::new(left), Box::new(right));
         }
@@ -719,6 +746,7 @@ impl Parser {
             } else {
                 return Ok(left);
             };
+            self.chain()?;
             let right = self.power()?;
             left = Node::Arith(arith, Box::new(left), Box::new(right));
         }
@@ -2085,6 +2113,61 @@ mod tests {
             Expr::compile(&nested_not, Allow::default()).unwrap_err().0,
             "dsl:depth"
         );
+    }
+
+    // A chain parses in a loop into a tree as deep as it is long. Half a
+    // million operators fit a template, and dropping that tree alone took
+    // more stack than a thread has.
+    #[test]
+    fn a_chain_of_operators_past_the_bound_fails_instead_of_overflowing_the_stack() {
+        for (first, link) in [
+            ("1", "+1"),
+            ("1", "*1"),
+            ("1", "==1"),
+            ("true", "&&true"),
+            ("true", "||true"),
+            ("'a'", "=~'a'"),
+        ] {
+            let chain = format!("{first}{}", link.repeat(500_000));
+            assert_eq!(
+                Expr::compile(&chain, Allow::default()).unwrap_err().0,
+                "dsl:chain",
+                "{link}"
+            );
+        }
+        // The longest chain let through still evaluates, and the bound counts
+        // the operators of the whole expression.
+        let longest = format!("1{}", "+1".repeat(MAX_CHAIN));
+        assert_eq!(eval_text(&longest).unwrap(), (MAX_CHAIN + 1).to_string());
+        let half = format!("1{}", "+1".repeat(MAX_CHAIN / 2));
+        assert_eq!(
+            Expr::compile(&format!("({half}) == ({half})"), Allow::default())
+                .unwrap_err()
+                .0,
+            "dsl:chain"
+        );
+        // Arguments make a call wider, not deeper, and are not counted.
+        let wide = format!("len(concat({}))", vec!["'a'"; 5_000].join(","));
+        assert_eq!(eval_text(&wide).unwrap(), "5000");
+    }
+
+    // Whoever fills or checks a marker reads the markers inside it with one
+    // more call: text of nothing but `{{` took a call for every pair.
+    #[test]
+    fn markers_nested_past_the_bound_are_text_instead_of_overflowing_the_stack() {
+        let hollow = format!("{}{}", "{{".repeat(20_000), "}}".repeat(20_000));
+        assert_eq!(markers(&hollow).len(), 1);
+        assert!(Interp::compile(&hollow, Allow::default()).is_err());
+        // As deep as the bound, markers still fill from the inside out.
+        let nest = |depth: usize| {
+            (1..depth).fold("{{n}}".to_string(), |inner, _| {
+                format!("{{{{to_string({inner})}}}}")
+            })
+        };
+        let base = Map(vec![("n", Val::Str(Cow::Borrowed("7")))]);
+        let deepest = Interp::compile(&nest(MAX_MARKER_DEPTH), Allow::default()).unwrap();
+        assert_eq!(deepest.render(&base).unwrap(), "7");
+        assert!(Interp::compile(&nest(MAX_MARKER_DEPTH + 1), Allow::default()).is_err());
     }
 
     #[test]
