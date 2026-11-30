@@ -981,6 +981,7 @@ async fn launch_at(
     }
 
     let mut warnings = Vec::new();
+    let mut watched = true;
     // Decide and start under one lock, so two launches cannot both conclude the
     // profile is free.
     let started = {
@@ -1115,6 +1116,7 @@ async fn launch_at(
                     // record stays: it is checked against the running process, so it
                     // keeps protecting a live browser and is discarded once it is not.
                     live.remove(&profile);
+                    watched = false;
                     warnings.push(format!("could not watch the browser process: {error}"));
                 }
                 Started::New {
@@ -1219,7 +1221,13 @@ async fn launch_at(
             }
         } else {
             let ports: Vec<u16> = own_port.into_iter().chain(port).collect();
-            if !ports.is_empty() && live.get(&profile).is_some_and(|owner| owner.pid == pid) {
+            // A browser nothing watches has no cleanup to race with, and its
+            // entry is gone from `live` although it runs.
+            // ponytail: its ports then stay guarded until Sniper stops, as those
+            // `recover_driver_ports` finds do; nothing sees that browser quit.
+            if !ports.is_empty()
+                && (!watched || live.get(&profile).is_some_and(|owner| owner.pid == pid))
+            {
                 remember_driver_ports(&profile, ports);
             }
         }
@@ -1578,6 +1586,13 @@ mod disclaimed {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes the next `watch_browser` on this thread fail, as it does when no
+    /// thread can be started for the watcher.
+    static WATCHER_CANNOT_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Waits on the process so it is reaped, then forgets it: clears the registry and
 /// owner record under the same lock a launch takes, and deletes a throwaway profile.
 fn watch_browser(
@@ -1588,6 +1603,10 @@ fn watch_browser(
     fresh: bool,
     exited: mpsc::Sender<Exit>,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    if WATCHER_CANNOT_START.take() {
+        return Err(io::Error::other("no thread for the watcher"));
+    }
     let profile = profile.to_path_buf();
     let exe = exe.to_path_buf();
     let started = std::time::Instant::now();
@@ -4492,6 +4511,65 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             panic!("the port of a browser that exited is still listed");
+        }
+
+        // No thread could be started for the watcher, so the browser runs and
+        // nothing waits on it. It is driven through its ports all the same.
+        #[tokio::test]
+        async fn the_ports_of_a_browser_nothing_watches_are_guarded() {
+            let fixture = Fixture::new();
+            let guarded = |name: &str| {
+                driver_ports_by_profile()
+                    .lock()
+                    .unwrap()
+                    .get(&fixture.profile(name))
+                    .cloned()
+            };
+
+            // The daemon Aside calls is guarded before the browser starts.
+            let aside = fixture.open_browser("");
+            WATCHER_CANNOT_START.set(true);
+            let launched = launch_at(
+                &fixture.ctx(),
+                BrowserKind::Aside,
+                &aside,
+                LaunchRequest::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                launched
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("could not watch")),
+                "{:?}",
+                launched.warnings
+            );
+            assert_eq!(guarded("aside"), Some(vec![21420]));
+
+            // A DevTools port is known only once the browser has reported it.
+            let reports = fixture.open_browser(
+                "for a in \"$@\"; do case \"$a\" in --user-data-dir=*) d=\"${a#--user-data-dir=}\";; esac; done\n\
+                 printf '47321\\n/devtools/browser/x\\n' > \"$d/DevToolsActivePort\"",
+            );
+            WATCHER_CANNOT_START.set(true);
+            let launched = launch_at(
+                &fixture.ctx(),
+                BrowserKind::Chromium,
+                &reports,
+                LaunchRequest {
+                    agent: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(launched.control.is_some(), "{:?}", launched.warnings);
+            assert_eq!(guarded("chromium"), Some(vec![47321]));
+
+            // No watcher forgets them when these browsers end.
+            forget_driver_ports(&fixture.profile("aside"));
+            forget_driver_ports(&fixture.profile("chromium"));
         }
 
         // Neo writes the port down before its server starts, and the server can fail to
