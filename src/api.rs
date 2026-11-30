@@ -18899,6 +18899,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // A session fed by its own port is live without being the active one: the
+    // reads that load no saved session answer for it while the port is open,
+    // and not after.
+    #[tokio::test]
+    async fn service_map_packet_and_parameters_serve_a_session_while_its_port_is_open() {
+        use crate::service_map_packet::PacketVariant::Current;
+        let (state, dir) = test_state("sniper-map-port-session");
+        let agent = state
+            .create_inactive_session(Some("agent".into()))
+            .await
+            .unwrap()
+            .id;
+        state.open_session_port(agent).await.unwrap();
+        let session = state.session_port_context(agent).unwrap();
+        assert_ne!(state.active_session_for_read().await.id(), agent);
+        let mut record = test_replay_response_record("/items?page=2", 200);
+        record.host = "example.com".into();
+        session.store.insert(record).await;
+        let evidence_id = session.store.service_map_snapshot(agent, 1).await.rows[0]
+            .evidence_id
+            .clone();
+        let packet = || async {
+            let query = super::ServiceMapPacketQuery {
+                session_id: agent,
+                evidence_id: evidence_id.clone(),
+                variant: Current,
+            };
+            let response =
+                super::get_target_service_map_packet(State(state.clone()), Query(query)).await;
+            response_json::<serde_json::Value>(response).await
+        };
+        let parameters = || async {
+            let query = super::ServiceMapParametersQuery {
+                session_id: agent,
+                origin: "https://example.com".into(),
+                method: "GET".into(),
+                path: "/items".into(),
+            };
+            let response =
+                super::get_target_service_map_parameters(State(state.clone()), Query(query)).await;
+            response_json::<serde_json::Value>(response).await
+        };
+        assert_eq!(packet().await["available"], true);
+        let read = parameters().await;
+        assert_eq!(read["available"], true);
+        assert_eq!(read["rows"], 1);
+        assert_eq!(read["parameters"][0]["name"], "page");
+
+        state.close_session_port(agent).await.unwrap();
+        assert_eq!(packet().await["reason"], "inactive_session");
+        assert_eq!(
+            parameters().await["reasons"],
+            serde_json::json!(["inactive_session"])
+        );
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn service_map_packet_api_final_publication_rechecks_file_record_and_session_stamp() {
         use crate::service_map_packet::PacketVariant::Current;
