@@ -1560,13 +1560,18 @@ struct Judged {
     answer: Option<Arc<ResponseView>>,
 }
 
+/// A cookie a response set, for the run's later requests to its host.
+struct JarCookie {
+    host: String,
+    name: String,
+    value: String,
+    /// Set with `Secure`: sent over https only.
+    secure: bool,
+}
+
 /// The cookies a response set, by name, for the run's later requests to the
 /// same host.
-fn remember_cookies(
-    jar: &mut Vec<(String, String, String)>,
-    host: &str,
-    record: &TransactionRecord,
-) {
+fn remember_cookies(jar: &mut Vec<JarCookie>, host: &str, record: &TransactionRecord) {
     let Some(response) = record
         .original_response
         .as_ref()
@@ -1578,18 +1583,32 @@ fn remember_cookies(
         if !header.name.eq_ignore_ascii_case("set-cookie") {
             continue;
         }
-        let Some((name, value)) = header
-            .value
-            .split(';')
-            .next()
-            .and_then(|pair| pair.split_once('='))
-        else {
+        let mut parts = header.value.split(';');
+        let Some((name, value)) = parts.next().and_then(|pair| pair.split_once('=')) else {
             continue;
         };
+        let secure = parts.any(|attribute| attribute.trim().eq_ignore_ascii_case("secure"));
         let (name, value) = (name.trim().to_string(), value.trim().to_string());
-        jar.retain(|(h, n, _)| !(h == host && *n == name));
-        jar.push((host.to_string(), name, value));
+        jar.retain(|kept| !(kept.host == host && kept.name == name));
+        jar.push(JarCookie {
+            host: host.to_string(),
+            name,
+            value,
+            secure,
+        });
     }
+}
+
+/// The jar's cookies for a request to `host`. Each request of a run starts on
+/// the target's scheme again, so a cookie a redirect to https set `Secure`
+/// would go out in the clear with the next request to an http target; like
+/// Go's jar, this sends such a cookie over https only.
+fn jar_cookies(jar: &[JarCookie], host: &str, scheme: &str) -> Vec<String> {
+    let https = scheme.eq_ignore_ascii_case("https");
+    jar.iter()
+        .filter(|kept| kept.host == host && (https || !kept.secure))
+        .map(|kept| format!("{}={}", kept.name, kept.value))
+        .collect()
 }
 
 impl Run {
@@ -1906,7 +1925,7 @@ impl Run {
         block: &active::Block,
         target_index: usize,
         built: active::BuiltRequest,
-        jar: &mut Vec<(String, String, String)>,
+        jar: &mut Vec<JarCookie>,
         cancel: &mut watch::Receiver<bool>,
     ) -> Vec<Hop> {
         let target = &self.targets[target_index];
@@ -2061,25 +2080,21 @@ impl Run {
         body: &str,
         body_dropped: bool,
         template_headers: &[(String, String)],
-        jar: &[(String, String, String)],
+        jar: &[JarCookie],
     ) -> EditableRequest {
         let host = host_of(authority);
         let mut headers = vec![HeaderRecord {
             name: "Host".into(),
             value: authority.to_string(),
         }];
-        let downgraded_scheme =
-            target.scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("https");
         for (name, value) in template_headers {
-            // Go keeps credentials to the host and transport security they were
-            // meant for, and a body a redirect dropped takes its description along.
+            // Go keeps credentials to the host they were meant for, and a body
+            // a redirect dropped takes its description along.
             let credential =
                 name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie");
             let describes_body = name.eq_ignore_ascii_case("content-type")
                 || name.eq_ignore_ascii_case("content-length");
-            if (credential && (host != target.host || downgraded_scheme))
-                || (describes_body && body_dropped)
-            {
+            if (credential && host != target.host) || (describes_body && body_dropped) {
                 continue;
             }
             headers.push(HeaderRecord {
@@ -2102,14 +2117,7 @@ impl Run {
                 });
             }
         }
-        let cookies: Vec<String> = if downgraded_scheme {
-            Vec::new()
-        } else {
-            jar.iter()
-                .filter(|(owner, _, _)| *owner == host)
-                .map(|(_, name, value)| format!("{name}={value}"))
-                .collect()
-        };
+        let cookies = jar_cookies(jar, &host, scheme);
         if !cookies.is_empty() {
             let jar_cookie = cookies.join("; ");
             if let Some(existing) = headers
@@ -2554,6 +2562,9 @@ mod tests {
                             "moved",
                         )
                             .into_response(),
+                        "/secure" => {
+                            ([("set-cookie", "sid=abc; Path=/; Secure")], "set").into_response()
+                        }
                         "/home" if cookie.contains("sid=abc") => "Welcome back".into_response(),
                         "/home" => "Who are you".into_response(),
                         "/out" => (
@@ -2890,6 +2901,68 @@ mod tests {
         assert_eq!(post.method, "POST");
         assert_eq!(post.body.len(), "a=".len() + 27);
         assert!(seen.iter().all(|seen| seen.host == address.to_string()));
+    }
+
+    // Each request of a run starts on the target's scheme again. A cookie a
+    // server marks `Secure` must not ride along when that scheme is http.
+    #[tokio::test]
+    async fn a_cookie_set_secure_is_not_sent_over_http() {
+        const SECURE: &[(&str, &str)] = &[("secure-cookie", "id: example-secure-cookie\ninfo: {}\nhttp:\n  - raw:\n      - |\n        GET /secure HTTP/1.1\n        Host: {{Hostname}}\n      - |\n        GET /home HTTP/1.1\n        Host: {{Hostname}}\n    matchers:\n      - type: word\n        words: ['Welcome back']\n")];
+        let (address, _log, server) = site(1, false).await;
+        let state = scan_state_with("secure-cookie", &[], SECURE).await;
+        let session = state.session().await;
+        let started = start(
+            State(state.clone()),
+            Json(request(
+                session.id(),
+                serde_json::json!({
+                    "targets": [format!("http://{address}")],
+                    "ids": ["example-secure-cookie"],
+                    "acknowledged": true, "rate": 50,
+                }),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+        let job = finished(&state, id).await;
+        server.abort();
+        // `/home` welcomes whoever sends the cookie back.
+        assert_eq!((job.sent, job.matched), (2, 0), "{job:?}");
+    }
+
+    #[test]
+    fn the_jar_sends_a_secure_cookie_over_https_only() {
+        let message = |value: serde_json::Value| {
+            serde_json::from_value::<crate::model::MessageRecord>(value).unwrap()
+        };
+        let answer = message(serde_json::json!({"headers": [
+            {"name": "Set-Cookie", "value": "sid=abc; Path=/; secure; HttpOnly"},
+            {"name": "set-cookie", "value": "theme=dark; Path=/"},
+        ]}));
+        let record = TransactionRecord::http(
+            Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "example.com".into(),
+            "/".into(),
+            Some(200),
+            1,
+            message(serde_json::json!({})),
+            Some(answer),
+            Vec::new(),
+            None,
+            None,
+        );
+        let mut jar = Vec::new();
+        remember_cookies(&mut jar, "example.com", &record);
+        assert_eq!(
+            jar_cookies(&jar, "example.com", "https"),
+            ["sid=abc", "theme=dark"]
+        );
+        assert_eq!(jar_cookies(&jar, "example.com", "http"), ["theme=dark"]);
+        assert!(jar_cookies(&jar, "example.org", "https").is_empty());
     }
 
     const BLOCK_TEMPLATES: &[(&str, &str)] = &[
