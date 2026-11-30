@@ -1600,8 +1600,10 @@ fn canonicalize_plain_chunked_transfer_encoding(
             .any(|coding| coding.eq_ignore_ascii_case("chunked"))
     {
         // Leave non-chunked Transfer-Encoding headers (e.g. `xchunked`,
-        // `identity`) untouched so testers can forward them verbatim, matching
-        // Replay's `validate_editable_body_framing`.
+        // `identity`) in the message, as Replay's
+        // `validate_editable_body_framing` does. They are not forwarded: a
+        // proxied request goes out with its Content-Length, and the row says
+        // so (`note_transfer_encoding_as_sent`).
         return Ok(());
     }
     if codings.len() != 1 {
@@ -1661,8 +1663,11 @@ fn validate_editable_body_framing(
             "Transfer-Encoding: chunked is not supported for editable messages".to_string(),
         );
     }
-    // Any other coding is sent as written. A tester writes `xchunked` or
+    // Any other coding is let through: a tester writes `xchunked` or
     // `identity` on purpose, to see which of two servers reads it as chunked.
+    // It does not go out as written. The HTTP client frames such a body
+    // itself, so `xchunked` reaches the origin as `xchunked, chunked` over a
+    // chunked body, and the row says so (`note_transfer_encoding_as_sent`).
 
     let mut content_length: Option<usize> = None;
     for header in headers
@@ -3040,9 +3045,12 @@ struct InterceptForwardPayload {
     request: EditableRequest,
     /// Whether the operator changed the request in the editor. Reported by the
     /// client because only it knows what it displayed: rendering the held request
-    /// and parsing it back can differ on its own.
+    /// and parsing it back can differ on its own. A caller that does not say
+    /// sends the JSON it read with its change in it, and that is compared with
+    /// what is held: reading no word as "not edited" sent the held request as
+    /// it came and dropped the change.
     #[serde(default)]
-    edited: bool,
+    edited: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3051,7 +3059,7 @@ struct ResponseInterceptForwardPayload {
     session_id: Option<Uuid>,
     response: EditableResponse,
     #[serde(default)]
-    edited: bool,
+    edited: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -7674,7 +7682,9 @@ async fn forward_intercept(
     let Some(intercept_record) = session.intercepts.get(id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let payload_edited = payload.edited;
+    let payload_edited = payload
+        .edited
+        .unwrap_or_else(|| payload.request != intercept_record.request);
     let request = if payload_edited {
         match canonicalize_intercept_forward_request(payload.request) {
             Ok(request) => request,
@@ -8306,7 +8316,9 @@ async fn forward_response_intercept(
     let Some(intercept_record) = session.response_intercepts.get(id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let payload_edited = payload.edited;
+    let payload_edited = payload
+        .edited
+        .unwrap_or_else(|| payload.response != intercept_record.response);
     let response_payload = if payload_edited {
         match canonicalize_intercept_forward_response(payload.response, &intercept_record.method) {
             Ok(response) => response,
@@ -16496,7 +16508,7 @@ mod tests {
             Json(super::InterceptForwardPayload {
                 session_id: Some(original_id),
                 request: test_editable_request("/conflict"),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -16513,7 +16525,7 @@ mod tests {
             Json(super::InterceptForwardPayload {
                 session_id: Some(original_id),
                 request: test_editable_request("/forwarded"),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -16521,6 +16533,105 @@ mod tests {
         assert!(queue.list().await.is_empty());
         match task.await.unwrap() {
             InterceptResolution::Forward { request, .. } => assert_eq!(request.path, "/forwarded"),
+            other => panic!("expected forward resolution, got {other:?}"),
+        }
+    }
+
+    // A caller of the API that changed a held message and did not say
+    // `edited` had its change dropped: the message went out as it was held,
+    // and the answer was 204. A caller that does not say is asked nothing:
+    // what it sent is compared with what is held.
+    #[tokio::test]
+    async fn a_forward_that_does_not_say_edited_sends_what_it_carries() {
+        let state =
+            Arc::new(AppState::new(test_app_config("sniper-forward-without-edited")).unwrap());
+        let session = state.session().await;
+        let query = || {
+            Query(super::SessionWriteQuery {
+                session_id: None,
+                expected_active_session_id: None,
+            })
+        };
+
+        for (sent, was_edited) in [("/changed", true), ("/held", false)] {
+            let record = InterceptRecord {
+                id: Uuid::new_v4(),
+                started_at: Utc::now(),
+                peer_addr: "127.0.0.1:12345".to_string(),
+                request: test_editable_request("/held"),
+                is_websocket: false,
+            };
+            let id = record.id;
+            let queue = session.intercepts.clone();
+            let task = tokio::spawn({
+                let queue = queue.clone();
+                async move { queue.enqueue(record).await }
+            });
+            for _ in 0..200 {
+                if queue.list().await.len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let payload: super::InterceptForwardPayload = serde_json::from_value(
+                serde_json::json!({ "request": test_editable_request(sent) }),
+            )
+            .unwrap();
+            let response = super::forward_intercept(
+                State(state.clone()),
+                Path(id.to_string()),
+                query(),
+                Json(payload),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            match task.await.unwrap() {
+                InterceptResolution::Forward { request, edited } => {
+                    assert_eq!(request.path, sent);
+                    assert_eq!(edited, was_edited, "{sent}");
+                }
+                other => panic!("expected forward resolution, got {other:?}"),
+            }
+        }
+
+        let record = ResponseInterceptRecord {
+            id: Uuid::new_v4(),
+            started_at: Utc::now(),
+            scheme: "https".to_string(),
+            host: "example.test".to_string(),
+            method: "GET".to_string(),
+            path: "/held".to_string(),
+            status: 200,
+            response: test_editable_response(200),
+        };
+        let id = record.id;
+        let queue = session.response_intercepts.clone();
+        let task = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.enqueue(record).await }
+        });
+        for _ in 0..200 {
+            if queue.list().await.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let payload: super::ResponseInterceptForwardPayload =
+            serde_json::from_value(serde_json::json!({ "response": test_editable_response(403) }))
+                .unwrap();
+        let response = super::forward_response_intercept(
+            State(state.clone()),
+            Path(id.to_string()),
+            query(),
+            Json(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        match task.await.unwrap() {
+            ResponseInterceptResolution::Forward { response, edited } => {
+                assert_eq!(response.status, 403);
+                assert!(edited);
+            }
             other => panic!("expected forward resolution, got {other:?}"),
         }
     }
@@ -16571,7 +16682,7 @@ mod tests {
             Json(super::ResponseInterceptForwardPayload {
                 session_id: Some(original_id),
                 response: test_editable_response(409),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -16588,7 +16699,7 @@ mod tests {
             Json(super::ResponseInterceptForwardPayload {
                 session_id: Some(original_id),
                 response: test_editable_response(204),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -16654,7 +16765,7 @@ mod tests {
             Json(super::ResponseInterceptForwardPayload {
                 session_id: None,
                 response,
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -16724,7 +16835,7 @@ mod tests {
             Json(super::ResponseInterceptForwardPayload {
                 session_id: None,
                 response,
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -17044,7 +17155,7 @@ mod tests {
             Json(super::InterceptForwardPayload {
                 session_id: None,
                 request: test_editable_request("/stale"),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -17071,7 +17182,7 @@ mod tests {
             Json(super::ResponseInterceptForwardPayload {
                 session_id: None,
                 response: test_editable_response(200),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;

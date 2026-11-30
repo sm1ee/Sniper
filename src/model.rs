@@ -64,7 +64,7 @@ pub struct EditableRequest {
     pub preview_truncated: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditableResponse {
     pub status: u16,
     pub headers: Vec<HeaderRecord>,
