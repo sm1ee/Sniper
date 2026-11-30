@@ -4704,13 +4704,20 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
+    // A name that begins as a document's is one with a document's extension
+    // or with none: `upgrade.php.bak` is the backup of a script.
+    let document = matches!(
+        file.rsplit_once('.').map(|(_, extension)| extension),
+        None | Some("txt" | "html" | "htm")
+    );
     if essence.contains("markdown")
         || [".md", ".markdown", ".rst"]
             .iter()
             .any(|ext| file.ends_with(ext))
-        || ["readme", "changelog", "changes", "upgrade", "license"]
-            .iter()
-            .any(|name| file.starts_with(name))
+        || (document
+            && ["readme", "changelog", "changes", "upgrade", "license"]
+                .iter()
+                .any(|name| file.starts_with(name)))
     {
         return;
     }
@@ -12972,5 +12979,29 @@ mod tests {
             "Notes on reading a log. ".repeat(250)
         );
         assert!(!logged("/notes.txt", &notes));
+    }
+
+    // `upgrade.php.bak` is the backup of a script, not the document
+    // `UPGRADE.txt`: a name that only begins as a document's does was passed
+    // over with it.
+    #[test]
+    fn a_script_named_like_a_document_is_still_read() {
+        let source = |path: &str| {
+            scan_titles(path, "text/plain", "<?php\n$db_pass = 'x';\n", 200)
+                .iter()
+                .any(|title| title == "PHP source code in response")
+        };
+        for path in ["/install/upgrade.php.bak", "/license.php~", "/changes.inc"] {
+            assert!(source(path), "{path}");
+        }
+        for path in [
+            "/docs/UPGRADE.txt",
+            "/readme.html",
+            "/readme-ja.txt",
+            "/LICENSE-MIT",
+            "/CHANGELOG",
+        ] {
+            assert!(!source(path), "{path}");
+        }
     }
 }
