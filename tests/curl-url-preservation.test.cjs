@@ -86,6 +86,21 @@ for (const target of [
   });
 }
 
+// curl reads [] and {} in a URL as ranges and sets of URLs: `ids[0]=1` stops
+// with "bad range", `{x}` is sent as `x` and `{a,b}` as two requests.
+// https://curl.se/docs/manpage.html#-g
+for (const target of ['/s?ids[0]=1', '/s?ids[]=1', '/s?t={x}', '/s?t={a,b}', '/a[1-3]', '/s?a=]', '/s?a=}']) {
+  test(`cURL export turns URL globbing off: ${target}`, () => {
+    const command = exportTarget(target);
+    assert.ok(c.splitShellWords(command).includes('--globoff'));
+    assert.equal(c.parseCurlCommand(command).path, target);
+  });
+}
+
+test('cURL export leaves URL globbing on where it reads nothing', () => {
+  assert.ok(!c.splitShellWords(exportTarget('/ordinary?q=%5B1%5D&r=%7Bx%7D')).includes('--globoff'));
+});
+
 test('existing literal-dot query flag decisions preserve raw query text', () => {
   for (const target of [
     '/ordinary?next=/../next', "/ordinary?next=/../next&note=it's",

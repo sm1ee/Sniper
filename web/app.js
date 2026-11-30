@@ -34940,6 +34940,9 @@ function requestToCurl(parsed) {
   const versionFlag = curlHttpVersionFlag(parsed.httpVersion);
   if (versionFlag) parts.push(versionFlag);
   if (urlNeedsPathAsIs(parsed.url)) parts.push("--path-as-is");
+  // cURL reads [] and {} in a URL as ranges and sets of URLs: `a[0]=1` stops
+  // with "bad range", `{x}` is sent as `x` and `{a,b}` as two requests.
+  if (/[\[\]{}]/.test(parsed.url)) parts.push("--globoff");
   for (const h of exportableHeaders(parsed.headers, parsed.url)) {
     // cURL uses a semicolon for an empty field; a colon suppresses the field.
     parts.push(`-H ${shellQuote(h.value ? `${h.name}: ${h.value}` : `${h.name};`)}`);
