@@ -4676,6 +4676,17 @@ static COMMENT_SQL: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Whether what `COMMENT_SQL` matched is capital letters and spaces alone: a
+/// template's note to whoever edits it ("SELECT COUNTRY FROM LIST"), which
+/// may end a sentence. A query shows a `*`, a list of columns, or a name
+/// written as code is.
+fn comment_sql_is_a_note(matched: &str) -> bool {
+    matched
+        .trim_end_matches('.')
+        .bytes()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_whitespace())
+}
+
 /// How far into a comment code is looked for: a commented-out block of a
 /// script runs longer than the 500 characters the keyword rule reads.
 const COMMENT_CODE_BYTES: usize = 16 * 1024;
@@ -4832,7 +4843,10 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
         if sql.is_none() {
             sql = COMMENT_SQL
                 .find_iter(content)
-                .find(|m| is_the_servers(content_start + m.start(), m.as_str()))
+                .find(|m| {
+                    !comment_sql_is_a_note(m.as_str())
+                        && is_the_servers(content_start + m.start(), m.as_str())
+                })
                 .map(|m| (content_start + m.start(), m.len()));
         }
         if code.is_some() && sql.is_some() {
@@ -13171,5 +13185,33 @@ mod tests {
                 "Server-side code in HTML comment"
             ]
         );
+    }
+
+    // A template's comment tells its editor what to do, in capitals: "SELECT
+    // COUNTRY FROM LIST". Two capital words made a query of it.
+    #[test]
+    fn capitals_that_tell_a_reader_what_to_do_are_not_a_query() {
+        let query = |comment: &str| {
+            scan_titles("/", "text/html", comment, 200)
+                .iter()
+                .any(|title| title == "SQL query in HTML comment")
+        };
+        for comment in [
+            "<!-- SELECT COUNTRY FROM LIST -->",
+            "<!-- DELETE FROM CART BUTTON -->",
+            "<!-- SELECT OPTION FROM LIST. -->",
+        ] {
+            assert!(!query(comment), "{comment}");
+        }
+        // A query shows a `*`, a list, or a name written as code is.
+        for comment in [
+            "<!-- SELECT * FROM USERS -->",
+            "<!-- SELECT ID, NAME FROM USERS -->",
+            "<!-- SELECT NAME FROM HR.EMPLOYEES -->",
+            "<!-- SELECT id FROM users -->",
+            "<!-- DELETE FROM sessions WHERE id = 1 -->",
+        ] {
+            assert!(query(comment), "{comment}");
+        }
     }
 }
