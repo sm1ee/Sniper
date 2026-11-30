@@ -5509,17 +5509,33 @@ fn url_authority_carries_credentials(text: &str) -> bool {
                     || ch.is_whitespace()
             })
             .unwrap_or(rest.len());
-        let Some((userinfo, host)) = rest[..end].rsplit_once('@') else {
+        let authority = &rest[..end];
+        // A nested URL can keep its scheme and encode the rest:
+        // `https://host%252Fview%253Ft%253D12:30%2526mail%253Da@example.com`.
+        // Decoded, its authority ends at the first `/`, `?` or `#`. When that
+        // much is a host, with or without a port, the rest is its path and
+        // the text names no password. `admin:pa%2Fss@host` does name one:
+        // `pa` is no port.
+        let decoded = percent_decode(&percent_decode(authority));
+        if let Some(cut) = decoded.find(['/', '?', '#']) {
+            let port = decoded[..cut].split_once(':').map_or("", |(_, port)| port);
+            if port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+        }
+        let Some((userinfo, host)) = authority.rsplit_once('@') else {
             return false;
         };
         let Some((user, password)) = userinfo.split_once(':') else {
             return false;
         };
+        // A name on an internal network may carry an underscore (`db_server`).
         !user.is_empty()
             && !password.is_empty()
             && !host.is_empty()
             && host.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'-' | b'_' | b':' | b'[' | b']')
             })
     })
 }
@@ -12545,5 +12561,30 @@ mod tests {
             ),
             ["MySQL error disclosure in error response"]
         );
+    }
+
+    #[test]
+    fn credentials_in_a_url_know_an_underscore_host_and_an_encoded_path() {
+        let reported = |path: &str| -> bool {
+            let mut record = make_record(vec![], vec![], "", 200);
+            record.path = path.into();
+            findings_for_rule(&record, "auth")
+                .iter()
+                .any(|finding| finding.title == "Credentials in URL")
+        };
+        // A host on an internal network may carry an underscore.
+        assert!(reported("/proxy?u=http://admin:s3cret@db_server:8080/"));
+        assert!(!reported("/r?url=https://example.com/a:b@c_d"));
+        // A nested URL that kept its scheme and encoded the rest has a host,
+        // with or without a port, and then a path: it names no password.
+        for path in [
+            "/r?goto=https://news.example.com%252Fview%253Ft%253D12:30%2526mail%253Da@example.com",
+            "/r?goto=https://news.example.com%2Fview%3Ft%3D12:30%26mail%3Da@example.com",
+            "/r?goto=https://news.example.com:8443%252Fview%253Ft%253D12:30%2526mail%253Da@example.com",
+        ] {
+            assert!(!reported(path), "{path}");
+        }
+        // A password with an encoded slash in it is still a password.
+        assert!(reported("/proxy?u=http://admin:pa%2Fss@db.example.com/"));
     }
 }
