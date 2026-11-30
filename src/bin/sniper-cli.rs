@@ -2650,37 +2650,37 @@ fn parse_service_map_extension(value: &str) -> Result<String, String> {
 enum ServiceMapCommand {
     /// Read both selected retained messages for one exact row, without sending traffic.
     #[command(
-        after_help = "Requires the current active session UUID, an unchanged exact-row evidence token, and explicit current or original variant. Returns both retained messages in one read; originals are never synthesized. Inactive sessions remain unavailable. The whole serialized packet and disk row each have a 2 MiB limit. Headers and bodies may contain sensitive captured values. Stored previews are not wire transcripts. No target requests, retries, UUID fallback, decoding or activation."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open), an unchanged exact-row evidence token, and explicit current or original variant. Returns both retained messages in one read; originals are never synthesized. Inactive sessions remain unavailable. The whole serialized packet and disk row each have a 2 MiB limit. Headers and bodies may contain sensitive captured values. Stored previews are not wire transcripts. No target requests, retries, UUID fallback, decoding or activation."
     )]
     Packet(ServiceMapPacketArgs),
-    /// Explicitly inspect one retained response preview in the active session only.
+    /// Explicitly inspect one retained response preview in a session that receives traffic now.
     #[command(
-        after_help = "Requires the current active session UUID and an exact-row evidence token. An inactive session returns unavailable; this command never loads or activates it. Reads one retained UTF-8 HTML/JavaScript preview only, with no target requests, automatic reads, or batch reads. Literal HTTP(S) references do not establish calls or ownership; offsets address the retained preview, not wire bytes or a full body."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and an exact-row evidence token. An inactive session returns unavailable; this command never loads or activates it. Reads one retained UTF-8 HTML/JavaScript preview only, with no target requests, automatic reads, or batch reads. Literal HTTP(S) references do not establish calls or ownership; offsets address the retained preview, not wire bytes or a full body."
     )]
     BodyReferences(ServiceMapBodyReferencesArgs),
     /// Explicitly inspect literal generator declarations in one retained HTML preview.
     #[command(
-        after_help = "Requires the current active session UUID and exact-row evidence token. Reads one retained UTF-8 text/html preview only; no inactive-session loading, target requests, automatic reads, batch reads, retries, or fallback. Fixed generator catalog 1 recognizes WordPress and Drupal declarations in an explicit HTML head. Partial or unsupported inspection does not mean no generator was found. Reported products and numeric versions are literal declarations, not verified software installations. Spans address retained UTF-8 bytes; the parser stop is a raw byte cursor, not a slicing boundary."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and exact-row evidence token. Reads one retained UTF-8 text/html preview only; no inactive-session loading, target requests, automatic reads, batch reads, retries, or fallback. Fixed generator catalog 1 recognizes WordPress and Drupal declarations in an explicit HTML head. Partial or unsupported inspection does not mean no generator was found. Reported products and numeric versions are literal declarations, not verified software installations. Spans address retained UTF-8 bytes; the parser stop is a raw byte cursor, not a slicing boundary."
     )]
     HtmlGenerators(ServiceMapHtmlGeneratorsArgs),
     /// Explicitly inspect literal declarations in one retained response's Link headers.
     #[command(
-        after_help = "Requires the current active session UUID and exact-row evidence token. Reads bounded retained response headers for GET or HEAD status 200 only; no bodies, inactive-session loading, target requests, automatic/batch reads, retries, redirects, or fallback. Fixed relation catalog 1 recognizes service-doc, service-desc, describedby, and preconnect. Partial or unsupported inspection does not mean no declarations exist. Origins and retained-header UTF-8 spans describe literal declarations, not verified calls, ownership, or connections."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and exact-row evidence token. Reads bounded retained response headers for GET or HEAD status 200 only; no bodies, inactive-session loading, target requests, automatic/batch reads, retries, redirects, or fallback. Fixed relation catalog 1 recognizes service-doc, service-desc, describedby, and preconnect. Partial or unsupported inspection does not mean no declarations exist. Origins and retained-header UTF-8 spans describe literal declarations, not verified calls, ownership, or connections."
     )]
     LinkDeclarations(ServiceMapLinkDeclarationsArgs),
     /// Explicitly compare recorded direct socket peers for one exact retained source row.
     #[command(
-        after_help = "Requires the current active session UUID and unchanged exact-row evidence token. Compares only retained direct-route source, address family, IP and port observations in a bounded latest-row window. No arbitrary IP/host/URL input, target requests, discovery, capture changes, inactive loading, body/header reads, retries, redirects, or fallback. Counts are retained rows, including duplicate transaction UUIDs, and exclude the source. Inspect source.in_window, timestamps, reasons and omissions. Equal recorded peer values do not prove a shared physical endpoint, deployment, ownership, or origin IP."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and unchanged exact-row evidence token. Compares only retained direct-route source, address family, IP and port observations in a bounded latest-row window. No arbitrary IP/host/URL input, target requests, discovery, capture changes, inactive loading, body/header reads, retries, redirects, or fallback. Counts are retained rows, including duplicate transaction UUIDs, and exclude the source. Inspect source.in_window, timestamps, reasons and omissions. Equal recorded peer values do not prove a shared physical endpoint, deployment, ownership, or origin IP."
     )]
     SocketPeerMatches(ServiceMapSocketPeerMatchesArgs),
     /// List the parameters one endpoint was called with, read from its newest retained rows.
     #[command(
-        after_help = "Requires the current active session UUID. Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured, each cut to 80 characters. No target requests, inactive-session loading or automatic reads."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured, each cut to 80 characters. No target requests, inactive-session loading or automatic reads."
     )]
     Parameters(ServiceMapParametersArgs),
     /// Describe one origin's API as an OpenAPI 3.1 document, from its retained rows.
     #[command(
-        after_help = "Requires the current active session UUID. Reads every retained row of the origin: each method and path template (ID segments as {number}, {uuid}, {hex} or mixed {id}), query and form, top-level JSON or multipart body field names from each observed method/path variant's newest 20 rows, with native JSON types preserved and text types guessed from their values, response statuses with media types, and the credentials the rows showed as security schemes. No captured value is included. Operations that only answered with pages or static files, OPTIONS requests and methods OpenAPI cannot hold are left out; at most 500 operations are listed. No target requests, inactive-session loading or automatic reads."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads every retained row of the origin: each method and path template (ID segments as {number}, {uuid}, {hex} or mixed {id}), query and form, top-level JSON or multipart body field names from each observed method/path variant's newest 20 rows, with native JSON types preserved and text types guessed from their values, response statuses with media types, and the credentials the rows showed as security schemes. No captured value is included. Operations that only answered with pages or static files, OPTIONS requests and methods OpenAPI cannot hold are left out; at most 500 operations are listed. No target requests, inactive-session loading or automatic reads."
     )]
     Openapi(ServiceMapOpenApiArgs),
     /// Show one origin's requests and those of the origins it links to, in time order by page load.
@@ -2856,7 +2856,7 @@ fn summarize_unnamed(map: &ServiceMap, kind: Option<&str>, limit: usize) -> Unna
 
 #[derive(Args, Debug)]
 struct ServiceMapOpenApiArgs {
-    /// Explicit current active session UUID; an inactive session is refused.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused.
     #[arg(long)]
     session_id: Uuid,
     /// Exact canonical HTTP(S) origin to describe.
@@ -2882,7 +2882,7 @@ struct ServiceMapFlowArgs {
 
 #[derive(Args, Debug)]
 struct ServiceMapParametersArgs {
-    /// Explicit current active session UUID; inactive sessions remain unavailable.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
     /// Exact canonical HTTP(S) origin of the endpoint.
@@ -2912,7 +2912,7 @@ fn parse_service_map_parameters_path(value: &str) -> Result<String, String> {
 
 #[derive(Args, Debug)]
 struct ServiceMapSocketPeerMatchesArgs {
-    /// Explicit current active session UUID; inactive sessions remain unavailable.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
     /// Complete unchanged token from Service Map for exactly one retained source row.
@@ -2928,7 +2928,7 @@ struct ServiceMapSocketPeerMatchesArgs {
 
 #[derive(Args, Debug)]
 struct ServiceMapLinkDeclarationsArgs {
-    /// Explicit current active session UUID; inactive sessions remain unavailable.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
     /// Complete unchanged token from Service Map for exactly one retained row.
@@ -2938,7 +2938,7 @@ struct ServiceMapLinkDeclarationsArgs {
 
 #[derive(Args, Debug)]
 struct ServiceMapHtmlGeneratorsArgs {
-    /// Explicit current active session UUID; inactive sessions remain unavailable.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
     /// Complete unchanged token from Service Map for exactly one retained row.
@@ -2959,7 +2959,7 @@ struct ServiceMapPacketArgs {
 
 #[derive(Args, Debug)]
 struct ServiceMapBodyReferencesArgs {
-    /// Explicit current active session UUID; inactive sessions remain unavailable.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
     /// Complete unchanged token from Service Map for exactly one retained row.
@@ -7051,7 +7051,7 @@ fn service_map_input_schema(operation: &str) -> Option<Value> {
         "target.service_map.socket_peer_matches.get" => Some(json!({
             "type":"object", "additionalProperties":false, "required":["session_id","evidence_id"],
             "properties":{
-                "session_id":legacy_uuid_input_schema(false, "Explicit current active session UUID. This read never loads or activates an inactive session."),
+                "session_id":legacy_uuid_input_schema(false, "UUID of a session that receives traffic now: the active one, or one with its own port open. This read never loads or activates a session."),
                 "evidence_id":{"type":"string","minLength":1,"maxLength":200,"pattern":evidence_pattern,"description":"Complete unchanged exact source-row token from Service Map. Never an IP, hostname, URL or transaction UUID."},
                 "in_scope_only":{"type":"boolean","default":false,"description":"Filter with the existing shared scope matcher on captured host spelling. Omission selects false; null is invalid."},
                 "max_records":{"type":"integer","minimum":1,"maximum":50000,"default":10000,"description":"Latest retained rows considered, including the source when in-window. Counts of matches exclude the source. Omission selects 10000; null is invalid."}
@@ -7070,14 +7070,14 @@ fn service_map_input_schema(operation: &str) -> Option<Value> {
         | "target.service_map.link_declarations.get" => Some(json!({
             "type":"object", "additionalProperties":false, "required":["session_id","evidence_id"],
             "properties":{
-                "session_id":legacy_uuid_input_schema(false, "Explicit current active session UUID. Inactive sessions return unavailable; this read never loads or activates a session."),
+                "session_id":legacy_uuid_input_schema(false, "UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable; this read never loads or activates a session."),
                 "evidence_id":{"type":"string","minLength":1,"maxLength":200,"pattern":evidence_pattern,"description":"Complete unchanged v1 evidence token for one retained row. Explicit one-row retained inspection only; no batch reads or target requests."}
             }
         })),
         "target.service_map.parameters.get" => Some(json!({
             "type":"object", "additionalProperties":false, "required":["session_id","origin","method","path"],
             "properties":{
-                "session_id":legacy_uuid_input_schema(false, "Explicit current active session UUID. Inactive sessions return unavailable; this read never loads or activates a session."),
+                "session_id":legacy_uuid_input_schema(false, "UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable; this read never loads or activates a session."),
                 "origin":{"type":"string","description":"Exact canonical HTTP(S) origin of the endpoint, as a map card names it."},
                 "method":{"type":"string","minLength":1,"maxLength":64,"not":{"pattern":"[^A-Za-z0-9!#$%&'*+.^_`|~-]"},"description":"The endpoint's exact HTTP method token, preserving case and punctuation."},
                 "path":{"type":"string","pattern":"^/[^?#]{0,4095}$","description":"The endpoint's exact path, without query or fragment."}
@@ -7103,7 +7103,7 @@ fn service_map_input_schema(operation: &str) -> Option<Value> {
         "target.service_map.openapi.get" => Some(json!({
             "type":"object", "additionalProperties":false, "required":["session_id","origin"],
             "properties":{
-                "session_id":legacy_uuid_input_schema(false, "Explicit current active session UUID. An inactive session is refused; this read never loads or activates a session."),
+                "session_id":legacy_uuid_input_schema(false, "UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused; this read never loads or activates a session."),
                 "origin":{"type":"string","description":"Exact canonical HTTP(S) origin to describe, as a map card names it."}
             }
         })),
@@ -13601,7 +13601,7 @@ async fn service_map_get_with_catalog<T: DeserializeOwned>(
             if status == StatusCode::CONFLICT {
                 return Err(ServiceMapCliError {
                     code: "SESSION_INACTIVE",
-                    message: "OpenAPI reads the active session only; activate that session first",
+                    message: "OpenAPI reads a session that receives traffic now; open that session's port or activate it first",
                     status: Some(409),
                 }
                 .into());
