@@ -1085,37 +1085,43 @@ impl SessionContext {
         #[cfg(test)]
         let fault = self.upstream_peer_write_fault.lock().unwrap().take();
         let result = tokio::task::spawn_blocking(move || {
-            let _persist_guard = persist_guard;
-            if let Err(error) = ensure_existing_private_session_dir(&storage_dir) {
-                return Err(JsonWriteFailure {
-                    error,
-                    committed: false,
-                });
-            }
-            #[cfg(test)]
-            match fault {
-                Some(crate::upstream_peer_settings::SettingsWriteFault::BeforeReplacement) => {
+            let written = (move || {
+                if let Err(error) = ensure_existing_private_session_dir(&storage_dir) {
                     return Err(JsonWriteFailure {
-                        error: anyhow!("synthetic peer settings write failure"),
+                        error,
                         committed: false,
                     });
                 }
-                Some(crate::upstream_peer_settings::SettingsWriteFault::AfterReplacement) => {
-                    return write_json_finalizing(&path, &state, |_| {
-                        bail!("synthetic peer settings finalization failure")
-                    });
+                #[cfg(test)]
+                match fault {
+                    Some(crate::upstream_peer_settings::SettingsWriteFault::BeforeReplacement) => {
+                        return Err(JsonWriteFailure {
+                            error: anyhow!("synthetic peer settings write failure"),
+                            committed: false,
+                        });
+                    }
+                    Some(crate::upstream_peer_settings::SettingsWriteFault::AfterReplacement) => {
+                        return write_json_finalizing(&path, &state, |_| {
+                            bail!("synthetic peer settings finalization failure")
+                        });
+                    }
+                    Some(crate::upstream_peer_settings::SettingsWriteFault::OutcomeUnknown) => {
+                        let _ = write_json_with_commit_status(&path, &state);
+                        panic!("synthetic peer settings writer outcome unknown");
+                    }
+                    None => (),
                 }
-                Some(crate::upstream_peer_settings::SettingsWriteFault::OutcomeUnknown) => {
-                    let _ = write_json_with_commit_status(&path, &state);
-                    panic!("synthetic peer settings writer outcome unknown");
-                }
-                None => (),
-            }
-            write_json_with_commit_status(&path, &state)
+                write_json_with_commit_status(&path, &state)
+            })();
+            // The lock comes back with the outcome and is kept until memory has
+            // the value. A state save that waits for it copies the runtime
+            // settings when it gets the lock: released here, it copied the old
+            // value and wrote it over the file this save had just made durable.
+            (written, persist_guard)
         })
         .await;
-        let result = match result {
-            Ok(result) => result,
+        let (result, _persist_guard) = match result {
+            Ok(written) => written,
             Err(_) => {
                 // The candidate may already be on disk. Reserve its revision
                 // instead of reviving a previously issued CAS token. This is
@@ -1176,30 +1182,35 @@ impl SessionContext {
         let path = state_path(&storage_dir);
         #[cfg(test)]
         let fault = self.history_retention_write_fault.lock().unwrap().take();
-        let result = tokio::task::spawn_blocking(move || {
-            let _persist_guard = persist_guard;
-            if let Err(error) = ensure_existing_private_session_dir(&storage_dir) {
-                return Err(JsonWriteFailure {
-                    error,
-                    committed: false,
-                });
-            }
-            #[cfg(test)]
-            match fault {
-                Some(WorkspaceWriteFault::BeforeReplacement) => {
+        // The lock is kept until memory has the policy, as for the peer
+        // address setting above: a state save that got it sooner wrote the old
+        // policy back over this one.
+        let (result, _persist_guard) = tokio::task::spawn_blocking(move || {
+            let written = (move || {
+                if let Err(error) = ensure_existing_private_session_dir(&storage_dir) {
                     return Err(JsonWriteFailure {
-                        error: anyhow!("synthetic retention write failure before replacement"),
+                        error,
                         committed: false,
-                    })
+                    });
                 }
-                Some(WorkspaceWriteFault::AfterReplacement) => {
-                    return write_json_finalizing(&path, &state, |_| {
-                        bail!("synthetic retention write finalization failure")
-                    })
+                #[cfg(test)]
+                match fault {
+                    Some(WorkspaceWriteFault::BeforeReplacement) => {
+                        return Err(JsonWriteFailure {
+                            error: anyhow!("synthetic retention write failure before replacement"),
+                            committed: false,
+                        })
+                    }
+                    Some(WorkspaceWriteFault::AfterReplacement) => {
+                        return write_json_finalizing(&path, &state, |_| {
+                            bail!("synthetic retention write finalization failure")
+                        })
+                    }
+                    None => (),
                 }
-                None => (),
-            }
-            write_json_with_commit_status(&path, &state)
+                write_json_with_commit_status(&path, &state)
+            })();
+            (written, persist_guard)
         })
         .await
         .map_err(|_| PolicyWriteError::OutcomeUnknown)?;
@@ -5826,6 +5837,79 @@ mod tests {
         })
         .await
         .expect("a state change during the prior write was not checkpointed");
+        drop(session);
+        drop(registry);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Runs a settings save with a state save waiting behind it for the persist
+    /// lock, and gives back what state.json holds once both are done. The lock
+    /// is held first so that the two wait in that order: the state save then
+    /// takes the lock at the moment the settings file has been written.
+    async fn state_written_with_a_state_save_waiting_behind(
+        session: &std::sync::Arc<super::SessionContext>,
+        settings_save: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> serde_json::Value {
+        let held = session.persist_lock.clone().lock_owned().await;
+        let settings_save = tokio::spawn(settings_save);
+        tokio::task::yield_now().await;
+        let state_save = tokio::spawn({
+            let session = session.clone();
+            async move { session.persist_state_only().await }
+        });
+        tokio::task::yield_now().await;
+        drop(held);
+        settings_save.await.unwrap();
+        state_save.await.unwrap().unwrap();
+        serde_json::from_slice(&std::fs::read(super::state_path(session.storage_dir())).unwrap())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_state_save_waiting_behind_a_retention_save_writes_the_new_policy() {
+        let (root, registry, session) = snapshot_correction_fixture().await;
+        let policy = crate::history_retention::HistoryRetentionPolicy::KeepNewest {
+            max_entries: std::num::NonZeroU32::new(500).unwrap(),
+        };
+        let state = state_written_with_a_state_save_waiting_behind(&session, {
+            let (session, policy) = (session.clone(), policy.clone());
+            async move {
+                session
+                    .persist_history_retention_policy(policy, 7)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        assert_eq!(
+            state["runtime"]["http_history_retention"],
+            serde_json::to_value(&policy).unwrap(),
+            "the save that was answered as durable is not what the file holds"
+        );
+        assert_eq!(state["runtime"]["http_history_retention_revision"], 7);
+        drop(session);
+        drop(registry);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_state_save_waiting_behind_a_peer_address_save_writes_the_new_setting() {
+        let (root, registry, session) = snapshot_correction_fixture().await;
+        let state = state_written_with_a_state_save_waiting_behind(&session, {
+            let session = session.clone();
+            async move {
+                session
+                    .persist_upstream_peer_settings(true, Some(3))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        assert_eq!(
+            state["runtime"]["upstream_peer_capture_enabled"], true,
+            "the save that was answered as durable is not what the file holds"
+        );
+        assert_eq!(state["runtime"]["upstream_peer_capture_revision"], 3);
         drop(session);
         drop(registry);
         std::fs::remove_dir_all(root).unwrap();
