@@ -143,3 +143,16 @@ for (const surface of ['history', 'replay']) {
     assert.equal(c.parseEditableRawRequest(imported.requestText, { scheme: 'https' }).body, imported.body);
   });
 }
+
+// Invoke-WebRequest takes -Method from a fixed list (Get, Head, Post, Put,
+// Delete, Trace, Options, Merge, Patch). A method outside it, PURGE for one,
+// stopped the copied command at its parameters; -CustomMethod takes any.
+test('PowerShell export gives a method outside its list as -CustomMethod', () => {
+  const ps = method => c.requestToPowerShell(
+    c.parseRequestForExport(`${method} /cache HTTP/1.1\nHost: example.com`, 'https', '', ''));
+  assert.match(ps('PURGE'), /-CustomMethod 'PURGE'/);
+  assert.doesNotMatch(ps('PURGE'), /-Method /);
+  assert.match(ps('DELETE'), /-Method 'DELETE'/);
+  assert.match(ps('patch'), /-Method 'patch'/);
+  assert.doesNotMatch(ps('GET'), /Method/);
+});

@@ -34983,7 +34983,10 @@ function requestToPowerShell(parsed) {
   // string, so each of them ends the string unless it is doubled.
   const esc = (s) => s.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&");
   const parts = [`Invoke-WebRequest -Uri '${esc(parsed.url)}'`];
-  if (parsed.method !== "GET") parts.push(`-Method '${esc(parsed.method)}'`);
+  // -Method takes one of a fixed list and stops the command at any other;
+  // -CustomMethod (PowerShell 6 and later) takes any method.
+  const listed = /^(?:GET|HEAD|POST|PUT|DELETE|TRACE|OPTIONS|MERGE|PATCH)$/i.test(parsed.method);
+  if (parsed.method !== "GET") parts.push(`${listed ? "-Method" : "-CustomMethod"} '${esc(parsed.method)}'`);
   const headerObj = exportableHeaders(parsed.headers, parsed.url);
   if (headerObj.length) {
     const hLines = headerObj.map((h) => `'${esc(h.name)}'='${esc(h.value)}'`).join("; ");
