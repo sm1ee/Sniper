@@ -1695,7 +1695,9 @@ async fn handle_connect(
         let state = state.clone();
         let session = session.clone();
         let target = target.clone();
-        spawn_tracked_proxy_task(session.id(), PROXY_WORK_PASSTHROUGH_TUNNEL, async move {
+        // Idle transport as a task; its relay holds the session while bytes
+        // pass (`TunnelActivity`).
+        spawn_tracked_proxy_task(session.id(), PROXY_WORK_TUNNEL, async move {
             if let Err(error) = serve_passthrough_tunnel(
                 upgrade,
                 upstream,
@@ -3421,22 +3423,26 @@ async fn serve_connect_tunnel(
             )
             .await;
             let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
-            // Raw CONNECT relays carry live traffic rather than an idle browser
-            // keep-alive socket, so mark them as non-idle work for switches.
-            let _relay_owner =
-                remember_active_proxy_session_owner(session.id(), PROXY_WORK_PASSTHROUGH_TUNNEL);
+            // A raw CONNECT relay can carry live traffic, which an idle
+            // browser keep-alive socket does not: it holds the session for
+            // switches while bytes pass.
+            let activity = TunnelActivity::new(session.id());
             // The TCP record holds how the relay went.
-            let _ = session
-                .tcp_capture
-                .relay_tunnel(
-                    client,
+            let _ = relay_marking_activity(
+                activity.clone(),
+                session.tcp_capture.relay_tunnel(
+                    Box::new(MarksTunnelActivity {
+                        stream: client,
+                        activity,
+                    }),
                     Box::new(upstream),
                     peer.to_string(),
                     target,
                     TcpSource::Connect,
                     via_proxy,
-                )
-                .await;
+                ),
+            )
+            .await;
             Ok(())
         }
     }
@@ -3675,17 +3681,22 @@ async fn serve_passthrough_tunnel(
 
     // Its bytes are kept in TCP history, still undecrypted.
     let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
-    let result = session
-        .tcp_capture
-        .relay_tunnel(
-            Box::new(client_stream),
+    let activity = TunnelActivity::new(session.id());
+    let result = relay_marking_activity(
+        activity.clone(),
+        session.tcp_capture.relay_tunnel(
+            Box::new(MarksTunnelActivity {
+                stream: client_stream,
+                activity,
+            }),
             Box::new(upstream_stream),
             peer.to_string(),
             target,
             TcpSource::Passthrough,
             via_proxy,
-        )
-        .await;
+        ),
+    )
+    .await;
 
     let notes = match &result {
         Ok((client_to_server, server_to_client)) => {
@@ -7314,6 +7325,121 @@ pub(crate) struct ActiveProxySessionGuard {
 impl Drop for ActiveProxySessionGuard {
     fn drop(&mut self) {
         forget_active_proxy_session_owner(self.session_id, self.reason);
+    }
+}
+
+/// How long a relayed tunnel may carry nothing before a switch closes it
+/// without asking, as it closes an HTTPS tunnel between requests.
+const QUIET_TUNNEL_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
+
+/// A tunnel relayed as raw bytes, and whether it holds its session. Sniper
+/// sees no requests in one, so bytes are all it can go by: the tunnel is work
+/// that a switch asks about while they pass, and idle transport once it has
+/// carried none for a while. A browser keeps such tunnels open for minutes.
+struct TunnelActivity {
+    session_id: Uuid,
+    /// When bytes last passed, and the hold on the session while they do.
+    state: std::sync::Mutex<(tokio::time::Instant, Option<ActiveProxySessionGuard>)>,
+}
+
+impl TunnelActivity {
+    /// A new tunnel holds its session: its client is about to speak.
+    fn new(session_id: Uuid) -> Arc<Self> {
+        Arc::new(Self {
+            session_id,
+            state: std::sync::Mutex::new((
+                tokio::time::Instant::now(),
+                Some(remember_active_proxy_session_owner(
+                    session_id,
+                    PROXY_WORK_PASSTHROUGH_TUNNEL,
+                )),
+            )),
+        })
+    }
+
+    /// Holds the session again at once: a switch that looked a moment later
+    /// would close a tunnel that had just begun to carry bytes.
+    fn bytes_passed(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.0 = tokio::time::Instant::now();
+        if state.1.is_none() {
+            state.1 = Some(remember_active_proxy_session_owner(
+                self.session_id,
+                PROXY_WORK_PASSTHROUGH_TUNNEL,
+            ));
+        }
+    }
+
+    /// Lets go of the session once the tunnel has been quiet. Never returns.
+    async fn watch(&self) -> std::convert::Infallible {
+        loop {
+            tokio::time::sleep(QUIET_TUNNEL_AFTER / 5).await;
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.0.elapsed() >= QUIET_TUNNEL_AFTER {
+                state.1 = None;
+            }
+        }
+    }
+}
+
+/// Runs a tunnel's relay, and lets go of its session while it is quiet.
+async fn relay_marking_activity<T>(
+    activity: Arc<TunnelActivity>,
+    relay: impl Future<Output = T>,
+) -> T {
+    tokio::select! {
+        ended = relay => ended,
+        never = activity.watch() => match never {},
+    }
+}
+
+/// One side of a relayed tunnel, which tells its `TunnelActivity` of each
+/// byte that passes either way.
+struct MarksTunnelActivity<S> {
+    stream: S,
+    activity: Arc<TunnelActivity>,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for MarksTunnelActivity<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let read = std::pin::Pin::new(&mut self.stream).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.activity.bytes_passed();
+        }
+        read
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for MarksTunnelActivity<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let written = std::pin::Pin::new(&mut self.stream).poll_write(cx, data);
+        if matches!(written, std::task::Poll::Ready(Ok(count)) if count > 0) {
+            self.activity.bytes_passed();
+        }
+        written
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -11088,6 +11214,59 @@ mod tests {
         state.delete_session(original_id).await.unwrap();
 
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Since 0.4.2 a tunnel relayed as raw bytes held its session as an
+    // exchange in flight does, so every switch asked about a tunnel that a
+    // browser only kept open. It holds the session while bytes pass.
+    #[tokio::test]
+    async fn a_relayed_tunnel_holds_its_session_only_while_bytes_pass() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !holds() {
+                assert!(Instant::now() < deadline, "never: {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let session_id = Uuid::new_v4();
+        let (mut near, far) = tokio::io::duplex(64);
+        let activity = TunnelActivity::new(session_id);
+        assert_eq!(
+            describe_session_proxy_work(session_id),
+            "1 passthrough tunnel",
+            "a new tunnel is about to carry bytes"
+        );
+        let mut far = MarksTunnelActivity {
+            stream: far,
+            activity: activity.clone(),
+        };
+        // The tunnel's task, with a relay that never ends.
+        spawn_tracked_proxy_task(
+            session_id,
+            PROXY_WORK_TUNNEL,
+            relay_marking_activity(activity, std::future::pending::<()>()),
+        );
+
+        until("quiet", || session_only_has_idle_tunnels(session_id)).await;
+        assert_eq!(describe_session_proxy_work(session_id), "1 HTTPS tunnel");
+
+        // Each way, and at once: nothing else runs between the byte and the
+        // look at the session.
+        let mut byte = [0u8; 1];
+        near.write_all(b"x").await.unwrap();
+        far.read_exact(&mut byte).await.unwrap();
+        assert!(!session_only_has_idle_tunnels(session_id), "a byte read");
+        until("quiet again", || session_only_has_idle_tunnels(session_id)).await;
+        far.write_all(b"y").await.unwrap();
+        assert!(!session_only_has_idle_tunnels(session_id), "a byte written");
+
+        until("quiet at last", || {
+            session_only_has_idle_tunnels(session_id)
+        })
+        .await;
+        assert_eq!(abort_session_idle_tunnels(session_id), 1);
+        until("closed", || !session_has_active_proxy_work(session_id)).await;
     }
 
     #[tokio::test]
