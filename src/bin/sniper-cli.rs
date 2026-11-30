@@ -5867,7 +5867,7 @@ fn service_map_technology_schema(exact_row: bool, catalog_version: CatalogVersio
         ]);
     } else {
         properties.extend([
-            ("row_count".into(), json!({"type":"integer","minimum":1,"maximum":50000})),
+            ("row_count".into(), json!({"type":"integer","minimum":1})),
             ("first_seen".into(), json!({"type":"string","format":"date-time"})),
             ("last_seen".into(), json!({"type":"string","format":"date-time"})),
             ("evidence".into(), json!({"type":"array","minItems":1,"maxItems":3,"items":{
@@ -6839,7 +6839,7 @@ fn service_map_output_schema(operation: &str) -> Option<Value> {
         .unwrap()
         .extend([json!("source"), json!("evidence")]);
     // Optional: older servers send neither count.
-    let request_count = json!({"type":"integer","minimum":1,"maximum":50000});
+    let request_count = json!({"type":"integer","minimum":1});
     links["properties"]["request_count"] = request_count.clone();
     links["properties"]["request_kinds"] = json!({
         "type":"object","additionalProperties":false,
@@ -25146,6 +25146,36 @@ mod tests {
             &json!({"all_rows":true,"max_records":null})
         )
         .is_ok());
+    }
+
+    // A whole-history read has no row window, so no count in its answer
+    // stops at the largest window.
+    #[test]
+    fn whole_history_map_schemas_cap_no_count_at_the_row_window() {
+        fn capped(schema: &Value, path: &str, found: &mut Vec<String>) {
+            match schema {
+                Value::Object(fields) => {
+                    if fields.get("maximum") == Some(&json!(sniper::service_map::MAX_RECORDS)) {
+                        found.push(path.to_string());
+                    }
+                    for (name, value) in fields {
+                        capped(value, &format!("{path}/{name}"), found);
+                    }
+                }
+                Value::Array(items) => {
+                    for (index, value) in items.iter().enumerate() {
+                        capped(value, &format!("{path}/{index}"), found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for operation in ["target.service_map.get", "target.service_map.unnamed.get"] {
+            let schema = super::service_map_output_schema(operation).unwrap();
+            let mut found = Vec::new();
+            capped(&schema, "", &mut found);
+            assert!(found.is_empty(), "{operation}: {found:#?}");
+        }
     }
 
     #[test]
