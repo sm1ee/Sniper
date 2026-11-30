@@ -709,7 +709,9 @@ fn parameter_row(
     query: Option<&str>,
 ) -> crate::service_map_parameters::ParameterRow {
     let record = &inner.entries[index];
-    let locator = (inner.by_id.get(&record.id) == Some(&index))
+    // A row that sent no body has none to read. Its locator would take the
+    // whole row, response included, from the read's budget.
+    let locator = (record.request.body_size > 0 && inner.by_id.get(&record.id) == Some(&index))
         .then(|| inner.locators.get(&record.id).copied())
         .flatten();
     crate::service_map_parameters::ParameterRow {
@@ -8017,6 +8019,81 @@ pub(crate) mod tests {
             assert_eq!(result.status, "unsupported");
             assert_eq!(result.reasons, ["unsupported_body_encoding"]);
             assert!(!result.available);
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// An API row answered with `answer` bytes, sent with `form` as its
+        /// body when that is not empty.
+        fn api_record(
+            sequence: u64,
+            method: &str,
+            path: &str,
+            form: &str,
+            answer: usize,
+        ) -> TransactionRecord {
+            let mut record = test_record("api.example.com");
+            record.sequence = sequence;
+            record.method = method.into();
+            record.path = path.into();
+            if !form.is_empty() {
+                record.request.content_type = Some("application/x-www-form-urlencoded".into());
+                record.request.body_preview = form.into();
+                record.request.body_size = form.len();
+            }
+            let response = record.response.as_mut().unwrap();
+            response.body_preview = "x".repeat(answer);
+            response.body_size = answer;
+            record
+        }
+
+        #[tokio::test]
+        async fn openapi_reads_a_form_body_after_rows_that_sent_none() {
+            use crate::service_map_parameters::MAX_TOTAL_BODY_BYTES;
+            // Each row is under the row cap, and the GET rows together leave
+            // less of the budget than one row takes.
+            let answer = 2_000_000;
+            let mut rows: Vec<_> = (1..=MAX_TOTAL_BODY_BYTES / answer)
+                .map(|sequence| api_record(sequence as u64, "GET", "/a", "", answer))
+                .collect();
+            rows.push(api_record(
+                rows.len() as u64 + 1,
+                "POST",
+                "/b",
+                "name=kim",
+                answer,
+            ));
+            let (store, dir) = fixture_store(&rows, true).await;
+            let document = store
+                .service_map_openapi(Uuid::new_v4(), "https://api.example.com")
+                .await
+                .unwrap();
+            assert_eq!(
+                document["paths"]["/b"]["post"]["requestBody"]["content"]
+                    ["application/x-www-form-urlencoded"]["schema"]["properties"]["name"]["type"],
+                "string",
+                "the GET rows have no body to read, so they take none of the budget"
+            );
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn parameters_count_no_unread_body_for_a_row_that_sent_none() {
+            // Over the row cap, all of it the response.
+            let row = api_record(
+                1,
+                "GET",
+                "/big?page=2",
+                "",
+                crate::service_map_parameters::MAX_ROW_BYTES + 1,
+            );
+            let (store, dir) = fixture_store(&[row], true).await;
+            let read = store
+                .service_map_parameters(Uuid::new_v4(), "https://api.example.com", "GET", "/big")
+                .await;
+            assert_eq!((read.rows, read.unread_bodies), (1, 0));
+            assert_eq!(read.parameters[0].name, "page");
             drop(store);
             fs::remove_dir_all(dir).unwrap();
         }
