@@ -278,9 +278,12 @@ def main():
         api("/api/response-intercepts/forward-all" + query, {"session_id": session})
         response_body, response_headers = held.result(timeout=15)
         control("clean request Forward All preserves wire", seen["/held-forward-all"][0] == wire)
-        control("clean response Forward All decoded entity headers", "content-encoding" not in response_headers
-                and response_headers.get("content-length") == str(len(response_body)))
-        integrity("clean response Forward All retains later member", response_body, FULL)
+        # A held answer that is forwarded as it came is the wire's own bytes
+        # under the encoding it named: since 0.4.3 nothing decodes it on the way.
+        control("clean response Forward All preserves wire", response_body == wire
+                and response_headers.get("content-encoding") == "gzip"
+                and response_headers.get("content-length") == str(len(wire)))
+        integrity("clean response Forward All retains later member", gzip.decompress(response_body), FULL)
         api("/api/runtime", {"session_id": session, "expected_active_session_id": session,
                              "intercept_enabled": False})
         detail("/held-forward-all")
