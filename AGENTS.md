@@ -239,7 +239,10 @@ PATH="$HOME/.cargo/bin:$PATH" ALLOW_ADHOC_RELEASE=1 DMG_ARCH=universal \
 
 4. Tag `vX.Y.Z` (lightweight, at the released commit), push the tag, and publish
    with `gh release create` attaching `dist/Sniper-X.Y.Z-universal.dmg` and its
-   `.sha256`.
+   `.sha256`. Use `--title "vX.Y.Z"` and start the notes with
+   `## What's changed`, followed only by the subsections that apply in order:
+   `### New`, `### Changed`, `### Security`, `### Bug Fixes`, `### Packages`,
+   and `### Full Changelog` (`https://github.com/sm1ee/Sniper/compare/vPREV...vX.Y.Z`).
 5. The Windows and Linux packages attach themselves. Pushing the tag runs
    `.github/workflows/windows.yml` and `.github/workflows/linux.yml`, which
    build their packages and wait up to fifteen minutes for the release to appear
