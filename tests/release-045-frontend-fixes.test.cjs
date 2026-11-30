@@ -31,6 +31,31 @@ test("computeUnifiedDiff uses LCS alignment so inserted headers do not cascade d
   );
 });
 
+test("computeUnifiedDiff aligns two changes that are thousands of lines apart", () => {
+  const { computeUnifiedDiff } = loadFunctions(["computeUnifiedDiff"], {});
+  const base = Array.from({ length: 3000 }, (_, i) => `line ${i}`);
+  const target = [...base];
+  target[2899] = "changed";
+  target.splice(10, 0, "inserted");
+  const changed = computeUnifiedDiff(base, target, "Base", "Target").split("\n").filter((line) => /^[+-] /.test(line));
+  // The count first: a diff by position marks some 5,800 lines here.
+  assert.equal(changed.length, 3);
+  assert.deepEqual(changed, ["+ inserted", "- line 2899", "+ changed"]);
+});
+
+test("computeUnifiedDiff compares by position only past the bound of its table", () => {
+  const { computeUnifiedDiff } = loadFunctions(["computeUnifiedDiff"], {});
+  const lines = (count, name) => Array.from({ length: count }, (_, i) => `${name}${i}`);
+  // 4,000 x 4,000 cells are the bound: no line of one side is in the other, so
+  // the table gives every removal and then every addition.
+  const aligned = computeUnifiedDiff(lines(3999, "a"), lines(3999, "b"), "Base", "Target").split("\n");
+  assert.deepEqual(aligned.slice(2, 5), ["- a0", "- a1", "- a2"]);
+  assert.equal(aligned.length, 2 + 3999 * 2);
+  const positional = computeUnifiedDiff(lines(4000, "a"), lines(4000, "b"), "Base", "Target").split("\n");
+  assert.deepEqual(positional.slice(2, 6), ["- a0", "+ b0", "- a1", "+ b1"]);
+  assert.equal(positional.length, 2 + 4000 * 2);
+});
+
 test("cURL importer preserves explicit Content-Length, --request-target, and CRLF line continuations", () => {
   const c = loadFunctions(
     [

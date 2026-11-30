@@ -33300,17 +33300,31 @@ function computeUnifiedDiff(linesA, linesB, labelA, labelB) {
     for (let j = 0; j < n; j++) result.push(`+ ${midB[j]}`);
   } else if (n === 0) {
     for (let i = 0; i < m; i++) result.push(`- ${midA[i]}`);
-  } else if (m * n <= 1_000_000) {
+  } else if ((m + 1) * (n + 1) <= 16_000_000) {
     // Bottom-up LCS table on the differing middle slice so insertions/deletions
     // realign subsequent lines instead of cascading diffs to the end of the file.
+    // The bound is on the table: 16,000,000 cells of two bytes are 32 MB, and
+    // filling them takes about 50 ms. The shorter side is under 4,000 lines
+    // then, so a length fits a cell. Lines are compared as numbers, because
+    // two equal long lines compared as strings cost their length in every
+    // cell. Only the shorter side's lines get a number, so the map stays small.
+    // ponytail: the table costs m*n whatever the sides share; Myers' O(ND)
+    // diff would align larger inputs that differ little.
+    const ids = new Map();
+    for (const line of m <= n ? midA : midB) {
+      if (!ids.has(line)) ids.set(line, ids.size);
+    }
+    const idOf = (line) => ids.get(line) ?? -1;
+    const a = Int32Array.from(midA, idOf);
+    const b = Int32Array.from(midB, idOf);
     const cols = n + 1;
-    const dp = new Uint32Array((m + 1) * cols);
+    const dp = new Uint16Array((m + 1) * cols);
     for (let i = m - 1; i >= 0; i--) {
       const row = i * cols;
       const nextRow = (i + 1) * cols;
-      const lineA = midA[i];
+      const lineA = a[i];
       for (let j = n - 1; j >= 0; j--) {
-        if (lineA === midB[j]) {
+        if (lineA === b[j]) {
           dp[row + j] = dp[nextRow + j + 1] + 1;
         } else {
           const down = dp[nextRow + j];
@@ -33322,7 +33336,7 @@ function computeUnifiedDiff(linesA, linesB, labelA, labelB) {
     let i = 0;
     let j = 0;
     while (i < m && j < n) {
-      if (midA[i] === midB[j]) {
+      if (a[i] === b[j]) {
         result.push(`  ${midA[i]}`);
         i += 1;
         j += 1;
