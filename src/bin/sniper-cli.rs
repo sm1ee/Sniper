@@ -9285,9 +9285,10 @@ fn command_api_preview(command: &Command) -> Result<Value> {
                 session_query_path("/api/runtime", args.session_id),
                 None,
             ),
-            // The run replaces the whole list; null here read as "keep the
-            // current scope". A file or stdin is named, not read: a dry run
-            // stays offline and must not consume stdin.
+            // A list the command names is replaced whole; one it does not
+            // name is left out here, as the run leaves it alone. A file or
+            // stdin is named, not read: a dry run stays offline and must not
+            // consume stdin.
             TargetCommand::SetScope(args) => {
                 let mut body = serde_json::Map::new();
                 body.insert("session_id".to_string(), json!(args.session_id));
@@ -10911,8 +10912,6 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let stdin = call_bool(operation, input, "stdin")?;
             let excludes = call_string_list(operation, input, "excludes", "exclude")?;
             let clear_excludes = call_bool(operation, input, "clear_excludes")?;
-            let has_scope_source = clear || !patterns.is_empty() || file.is_some() || stdin;
-            let has_exclude_source = clear_excludes || !excludes.is_empty();
             validate_call_at_most_one(
                 operation,
                 "scope_source",
@@ -10931,20 +10930,18 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     ("excludes", !excludes.is_empty()),
                 ],
             )?;
-            if !has_scope_source && !has_exclude_source {
-                validate_call_exactly_one(
-                    operation,
-                    "scope_source",
-                    &[
-                        ("clear", false),
-                        ("patterns", false),
-                        ("file", false),
-                        ("stdin", false),
-                        ("clear_excludes", false),
-                        ("excludes", false),
-                    ],
-                )?;
-            }
+            validate_call_at_least_one(
+                operation,
+                "scope_action",
+                &[
+                    ("clear", clear),
+                    ("patterns", !patterns.is_empty()),
+                    ("file", file.is_some()),
+                    ("stdin", stdin),
+                    ("clear_excludes", clear_excludes),
+                    ("excludes", !excludes.is_empty()),
+                ],
+            )?;
             Command::Scope {
                 command: TargetCommand::SetScope(TargetSetScopeArgs {
                     session_id: call_optional(operation, input, "session_id")?,
@@ -12514,8 +12511,10 @@ async fn handle_vulndata(api: ApiClient, command: VulndataCommand) -> Result<()>
 
 async fn handle_tcp(api: ApiClient, command: TcpCommand) -> Result<()> {
     let explicit = command.session_id();
-    // Reads pin the active session once; writes also guard that it is still
-    // the active one, as the relay runs only there.
+    // Reads pin the active session once. A write that names no session means
+    // the active one, so it also guards that the session it pinned is still
+    // active. A named session takes the write with no guard: its relay runs
+    // while it receives, active or not.
     let (session_id, expected) = if command_is_tcp_write(&command) {
         runtime_write_session_ids(&api, explicit).await?
     } else {
