@@ -4395,6 +4395,18 @@ struct ScopeOutput {
     excluded_scope_patterns: Vec<String>,
 }
 
+/// What `scope get-scope` and `scope set-scope` print: the two lists and the
+/// session they are of, so that the next command can name the same session.
+fn scope_output(runtime: RuntimeSettingsSnapshot, session_id: Option<Uuid>) -> Result<Value> {
+    json_value_with_session(
+        &ScopeOutput {
+            scope_patterns: runtime.scope_patterns,
+            excluded_scope_patterns: runtime.excluded_scope_patterns,
+        },
+        session_id,
+    )
+}
+
 #[derive(Serialize)]
 struct InterceptActionResult {
     ok: bool,
@@ -15108,10 +15120,7 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             let session_id = resolve_session_id_arg(&api, args.session_id).await?;
             let path = session_query_path("/api/runtime", session_id);
             let runtime: RuntimeSettingsSnapshot = api.get_json(&path).await?;
-            print_json(&ScopeOutput {
-                scope_patterns: runtime.scope_patterns,
-                excluded_scope_patterns: runtime.excluded_scope_patterns,
-            })
+            print_json(&scope_output(runtime, session_id)?)
         }
         TargetCommand::SetScope(args) => {
             let (session_id, expected_active_session_id) =
@@ -15149,13 +15158,7 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
                     },
                 )
                 .await?;
-            print_json_with_session(
-                &ScopeOutput {
-                    scope_patterns: runtime.scope_patterns,
-                    excluded_scope_patterns: runtime.excluded_scope_patterns,
-                },
-                session_id,
-            )
+            print_json(&scope_output(runtime, session_id)?)
         }
     }
 }
@@ -28900,6 +28903,27 @@ mod tests {
         }
         command_from_operation_input("scope.set", &json!({"clear": true, "clear_excludes": true}))
             .unwrap();
+    }
+
+    // `scope get-scope` printed the two lists and not the session they are
+    // of, which `scope set-scope` and `capture proxy` name. A caller that read
+    // the active session's scope could not hold its next command to it.
+    #[test]
+    fn scope_output_names_its_session() {
+        let runtime: super::RuntimeSettingsSnapshot = serde_json::from_value(json!({
+            "scope_patterns": ["*.example.com"],
+            "excluded_scope_patterns": ["cdn.example.com"],
+        }))
+        .unwrap();
+        let session_id = Uuid::from_u128(7);
+        assert_eq!(
+            super::scope_output(runtime, Some(session_id)).unwrap(),
+            json!({
+                "scope_patterns": ["*.example.com"],
+                "excluded_scope_patterns": ["cdn.example.com"],
+                "session_id": session_id,
+            })
+        );
     }
 
     // A UDP listener has no TLS, so one that is switched to UDP has its TLS
