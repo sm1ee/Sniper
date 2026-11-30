@@ -1096,8 +1096,9 @@ impl AppState {
         activity
     }
 
-    /// The loaded context of each session the registry still lists. A
-    /// read-only context stands in for a writable one of the same session.
+    /// The loaded context of each session the registry still lists: the
+    /// active one, else a writable one, and a read-only one only where the
+    /// session has neither.
     async fn loaded_listed_sessions(&self) -> HashMap<uuid::Uuid, Arc<SessionContext>> {
         let active = self.session().await;
         let mut loaded = HashMap::from([(active.id(), active)]);
