@@ -27433,6 +27433,40 @@ mod tests {
         assert!(Cli::try_parse_from(["sniper-cli", "scope", "set-scope", "--clear"]).is_ok());
     }
 
+    // The command line takes the two lists as a call does: either alone, both
+    // together, and never an exclude list that is given and cleared at once.
+    #[test]
+    fn cli_set_scope_takes_either_list_alone_or_both() {
+        let body = |flags: &[&str]| {
+            let mut argv = vec!["sniper-cli", "scope", "set-scope"];
+            argv.extend_from_slice(flags);
+            let parsed = Cli::try_parse_from(argv).map_err(|error| error.kind())?;
+            Ok::<_, clap::error::ErrorKind>(
+                super::command_api_preview(&parsed.command).unwrap()["body"].clone(),
+            )
+        };
+        assert_eq!(
+            body(&["--pattern", "a.example.com", "--exclude", "b.example.com"]),
+            Ok(json!({
+                "session_id": null,
+                "scope_patterns": ["a.example.com"],
+                "excluded_scope_patterns": ["b.example.com"]
+            }))
+        );
+        assert_eq!(
+            body(&["--exclude", "b.example.com"]),
+            Ok(json!({"session_id": null, "excluded_scope_patterns": ["b.example.com"]}))
+        );
+        assert_eq!(
+            body(&["--clear-excludes"]),
+            Ok(json!({"session_id": null, "excluded_scope_patterns": []}))
+        );
+        assert_eq!(
+            body(&["--exclude", "b.example.com", "--clear-excludes"]),
+            Err(clap::error::ErrorKind::ArgumentConflict)
+        );
+    }
+
     #[test]
     fn cli_requires_explicit_matcher_for_intercept_rule_create() {
         assert!(
