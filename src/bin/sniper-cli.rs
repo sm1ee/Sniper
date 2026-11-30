@@ -9704,13 +9704,15 @@ fn sequence_api_preview(command: &SequenceCommand) -> Value {
             session_query_path(&format!("/api/sequences/{}", args.id), args.session_id),
             None,
         ),
-        // Both send the session in the body, which is where the server reads it.
+        // Both send the session in the body, which is where the server reads
+        // it. A definition's fields go beside it, under no key of their own,
+        // and a dry run does not read them: a note stands for them.
         SequenceCommand::Create(args) => api_preview(
             "POST",
             "/api/sequences",
             Some(json!({
                 "session_id": args.session_id,
-                "definition": "<sequence definition from file/stdin>",
+                "note": "the sequence definition's fields from file/stdin, sent at this level",
             })),
         ),
         SequenceCommand::Run(args) => api_preview(
@@ -22757,6 +22759,40 @@ mod tests {
 
         assert_eq!(input.session_id, Some(session_id));
         assert_eq!(input.definition.id, sequence_id);
+    }
+
+    // The request for `sequence create` holds the definition's own fields
+    // beside the session. The preview showed a `definition` key instead,
+    // which no request has: a reviewer saw a body the server does not get.
+    #[test]
+    fn sequence_create_preview_names_no_field_the_request_lacks() {
+        let session_id = Uuid::from_u128(7);
+        let definition: sniper::sequence::SequenceDefinition = serde_json::from_value(json!({
+            "id": Uuid::from_u128(1), "name": "demo", "steps": [],
+        }))
+        .unwrap();
+        let sent = serde_json::to_value(super::SequenceUpsertPayload {
+            session_id: Some(session_id),
+            expected_active_session_id: None,
+            definition: &definition,
+        })
+        .unwrap();
+        let parsed = Cli::try_parse_from([
+            "sniper-cli",
+            "sequence",
+            "create",
+            "--stdin",
+            "--session-id",
+            &session_id.to_string(),
+        ])
+        .unwrap();
+        let preview = super::command_api_preview(&parsed.command).unwrap();
+        let body = preview["body"].as_object().unwrap();
+        assert_eq!(body["session_id"], sent["session_id"]);
+        for field in body.keys() {
+            // A note is the preview's own word for what it cannot show.
+            assert!(field == "note" || sent.get(field).is_some(), "{field}");
+        }
     }
 
     #[test]
