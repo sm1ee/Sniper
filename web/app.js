@@ -6234,10 +6234,12 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
   ]);
   if (!isCurrent()) return false;
   if (typeof reconcileInterceptQueueTab === "function") reconcileInterceptQueueTab();
-  const failure = results.find((result) => result.status === "rejected");
-  if (failure) throw failure.reason;
   connectEvents();
   renderToolPanels();
+  // Reported last. The session is on screen whether or not every panel could
+  // be read, and without its stream nothing new would reach any of them.
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
 }
 
 async function handleExternalSessionChanged(previousSessionId = currentSessionId()) {

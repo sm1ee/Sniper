@@ -61,6 +61,21 @@ async function finishReload(f, pending, snapshot = f.sessionB) {
   assert.equal(f.state.activeSession.id, snapshot.session_id);
 }
 
+test('a panel that cannot be read leaves the shown session its event stream and its tools', async () => {
+  const f = setup(), done = [];
+  Object.assign(f.context, {
+    loadSequences: async () => { throw new Error('synthetic panel failure'); },
+    connectEvents: () => done.push('events'), renderToolPanels: () => done.push('tools'),
+  });
+  const switching = startReload(f), index = f.requests.length;
+  switching.gate.resolve(); await settled();
+  f.succeed(index, [{ id: 'session-b', name: 'session-b', active: true }]); await settled();
+  f.succeed(index + 1, f.sessionB);
+  await assert.rejects(switching.reloading, /synthetic panel failure/);
+  assert.equal(f.state.activeSession.id, 'session-b');
+  assert.deepEqual(done, ['events', 'tools']);
+});
+
 function settleOldSave(f, index, outcome) {
   if (outcome === 'success') f.succeed(index, { session_id: 'session-a', revision: 11 });
   else f.requests[index].reject(new Error('old session save failed'));
