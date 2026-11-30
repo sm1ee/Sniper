@@ -34997,7 +34997,11 @@ function requestToPowerShell(parsed) {
 
 function requestToCurl(parsed) {
   if (!parsed) return "";
-  const parts = [`curl -X ${shellQuote(parsed.method)}`];
+  // After `-X HEAD` curl waits for the body that the answer's Content-Length
+  // promises and a HEAD answer does not have; --head is its own way to ask.
+  // With a body to send the two cannot be told together, so -X stays.
+  const head = parsed.method === "HEAD" && !(parsed.bodyProvided || parsed.body.length > 0);
+  const parts = [head ? "curl --head" : `curl -X ${shellQuote(parsed.method)}`];
   const versionFlag = curlHttpVersionFlag(parsed.httpVersion);
   if (versionFlag) parts.push(versionFlag);
   if (urlNeedsPathAsIs(parsed.url)) parts.push("--path-as-is");

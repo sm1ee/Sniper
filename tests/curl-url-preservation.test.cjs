@@ -125,3 +125,18 @@ test('declared unsupported import options remain rejected', () => {
     assert.ok(c.parseCurlCommand(`curl https://example.com/ordinary ${option}`).error);
   }
 });
+
+// `curl -X HEAD` sends HEAD and then waits for the body that the answer's
+// Content-Length promises and a HEAD answer does not have: the copied command
+// hung until the server closed the connection. --head is curl's own way.
+// https://curl.se/docs/manpage.html#-X
+test('cURL export asks for a HEAD with --head', () => {
+  const parsed = c.parseRequestForExport('HEAD /status HTTP/1.1\nHost: example.com', 'https', '', '');
+  const command = c.requestToCurl(parsed);
+  const words = c.splitShellWords(command);
+  assert.ok(words.includes('--head'), command);
+  assert.ok(!words.includes('-X'), command);
+  const back = c.parseCurlCommand(command);
+  assert.equal(back.method, 'HEAD');
+  assert.equal(back.path, '/status');
+});
