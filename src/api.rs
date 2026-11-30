@@ -6295,11 +6295,16 @@ async fn get_target_service_map_impl(
     }
     // The Map asks again every five seconds and is mostly answered from the
     // cache: a tag of the bytes lets it skip downloading and parsing the same
-    // map again.
+    // map again. The comparison is the weak one this header asks for: a proxy
+    // that compresses the answer sends its tag on as `W/"…"`.
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.split(',').any(|candidate| candidate.trim() == tag))
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|candidate| candidate.trim().trim_start_matches("W/") == tag)
+        })
     {
         return (
             StatusCode::NOT_MODIFIED,
@@ -19988,6 +19993,16 @@ mod tests {
             "\"map-other\"".parse().unwrap(),
         );
         assert_eq!(read(headers).await.status(), StatusCode::OK);
+        // A proxy that compresses the answer makes its tag weak, and this
+        // header is compared weakly (RFC 9110, 13.1.2).
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            format!("\"map-other\", W/{}", tag.to_str().unwrap())
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(read(headers).await.status(), StatusCode::NOT_MODIFIED);
         drop(state);
         let _ = std::fs::remove_dir_all(data_dir);
     }
