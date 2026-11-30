@@ -1,0 +1,584 @@
+//! What an origin receives from Sniper, byte for byte, and what the history
+//! keeps of it. Each test sends through a real proxy to an origin that keeps
+//! every request as its bytes arrived.
+
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use rcgen::generate_simple_self_signed;
+use rustls::{
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+    ClientConfig, RootCertStore, ServerConfig,
+};
+use sniper::{
+    config::AppConfig,
+    model::{EditableRequest, HeaderRecord, TransactionRecord},
+    proxy::{send_replay_request, serve_proxy},
+    runtime::RuntimeSettingsUpdate,
+    state::AppState,
+    store::ListFilters,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+/// An origin on loopback that keeps each request as it arrived.
+struct Origin {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Origin {
+    /// The kept request whose first line holds `marker`, once it has come.
+    async fn request(&self, marker: &str) -> String {
+        for _ in 0..500 {
+            let found = self.seen.lock().unwrap().iter().find_map(|request| {
+                let text = String::from_utf8_lossy(request).into_owned();
+                text.lines()
+                    .next()
+                    .is_some_and(|line| line.contains(marker))
+                    .then_some(text)
+            });
+            if let Some(found) = found {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the origin never received a request for {marker}");
+    }
+}
+
+/// One request: its head, and a body by its Content-Length or by its chunks.
+async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+    let mut request = Vec::new();
+    let mut byte = [0; 1];
+    while !request.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).await.unwrap_or(0) == 0 {
+            return request;
+        }
+        request.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    let header = |name: &str| {
+        head.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(|value| value.trim().to_string())
+    };
+    if header("transfer-encoding:").is_some_and(|value| value.ends_with("chunked")) {
+        while !request.ends_with(b"0\r\n\r\n") {
+            if stream.read(&mut byte).await.unwrap_or(0) == 0 {
+                break;
+            }
+            request.push(byte[0]);
+        }
+    } else if let Some(length) = header("content-length:").and_then(|value| value.parse().ok()) {
+        let mut body = vec![0; length];
+        let _ = stream.read_exact(&mut body).await;
+        request.extend(body);
+    }
+    request
+}
+
+async fn answer(mut stream: impl AsyncRead + AsyncWrite + Unpin, seen: Arc<Mutex<Vec<Vec<u8>>>>) {
+    let request = read_request(&mut stream).await;
+    seen.lock().unwrap().push(request);
+    let _ = stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        .await;
+    let _ = stream.shutdown().await;
+}
+
+async fn origin() -> Origin {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(answer(stream, kept.clone()));
+        }
+    });
+    Origin { addr, seen }
+}
+
+async fn tls_origin() -> Origin {
+    let certificate = generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(certificate.cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                    certificate.key_pair.serialize_der(),
+                )),
+            )
+            .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, kept) = (acceptor.clone(), kept.clone());
+            tokio::spawn(async move {
+                if let Ok(stream) = acceptor.accept(stream).await {
+                    answer(stream, kept).await;
+                }
+            });
+        }
+    });
+    Origin { addr, seen }
+}
+
+async fn start_proxy(name: &str) -> (Arc<AppState>, SocketAddr) {
+    let config = AppConfig {
+        proxy_addr: "127.0.0.1:0".parse().unwrap(),
+        ui_addr: "127.0.0.1:0".parse().unwrap(),
+        max_entries: 100,
+        max_transaction_entries: 100,
+        body_preview_bytes: 4096,
+        data_dir: std::env::temp_dir().join(format!("sniper-test-{name}-{}", uuid::Uuid::new_v4())),
+    };
+    let state = Arc::new(AppState::new(config).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy_state = state.clone();
+    tokio::spawn(async move {
+        let _ = serve_proxy(listener, proxy_state).await;
+    });
+    (state, address)
+}
+
+/// Sends raw bytes to the proxy and reads its answer to the end.
+async fn through_proxy(proxy: SocketAddr, request: String) -> String {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// The record of the request for `path`, once the history has it.
+async fn record_for(state: &AppState, path: &str) -> TransactionRecord {
+    let session = state.session().await;
+    for _ in 0..500 {
+        let found = session
+            .store
+            .list(&ListFilters::default())
+            .await
+            .into_iter()
+            .find(|summary| summary.path == path && summary.method != "CONNECT");
+        if let Some(summary) = found {
+            return session.store.get(summary.id).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no record for {path}");
+}
+
+fn header<'a>(record: &'a TransactionRecord, name: &str) -> Vec<&'a str> {
+    record
+        .request
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(name))
+        .map(|header| header.value.as_str())
+        .collect()
+}
+
+fn editable(
+    origin: &Origin,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> EditableRequest {
+    EditableRequest {
+        scheme: "http".into(),
+        host: origin.addr.to_string(),
+        method: method.into(),
+        path: path.into(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| HeaderRecord {
+                name: (*name).into(),
+                value: (*value).into(),
+            })
+            .collect(),
+        body: String::new(),
+        body_encoding: Default::default(),
+        preview_truncated: false,
+    }
+}
+
+// A client's chunked request was kept with its `Transfer-Encoding: chunked`
+// beside a body that had been read out of its chunks. Replay, Fuzzer and
+// Sequence refuse a chunked message, so the row could not be sent again.
+#[tokio::test]
+async fn a_chunked_request_is_kept_as_one_that_can_be_sent_again() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-chunked").await;
+    let target = origin.addr;
+    let answer = through_proxy(
+        proxy,
+        format!(
+            "POST http://{target}/chunked HTTP/1.1\r\nHost: {target}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    let record = record_for(&state, "/chunked").await;
+    assert_eq!(header(&record, "transfer-encoding"), Vec::<&str>::new());
+    assert_eq!(header(&record, "content-length"), ["5"]);
+    assert_eq!(record.request.body_preview, "hello");
+
+    let mut again = record.editable_request();
+    again.path = "/chunked-again".into();
+    send_replay_request(state.clone(), again, None, Some(record.id), None)
+        .await
+        .expect("the kept request is sent again");
+    let received = origin.request("/chunked-again").await;
+    assert!(received.ends_with("\r\n\r\nhello"), "{received}");
+}
+
+// `Proxy-Connection` and `Proxy-Authorization` are a client's words to the
+// proxy. The origin never received them, but the row kept them, and a row
+// that was sent again from Replay gave them to the origin.
+#[tokio::test]
+async fn a_header_for_the_proxy_itself_is_not_kept_with_the_request() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-proxy-headers").await;
+    let target = origin.addr;
+    through_proxy(
+        proxy,
+        format!(
+            "GET http://{target}/first HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic c3ludGhldGljOnZhbHVl\r\nX-Kept: yes\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let first = origin.request("/first").await.to_ascii_lowercase();
+    assert!(!first.contains("proxy-"), "{first}");
+
+    let record = record_for(&state, "/first").await;
+    assert_eq!(header(&record, "proxy-connection"), Vec::<&str>::new());
+    assert_eq!(header(&record, "proxy-authorization"), Vec::<&str>::new());
+    assert_eq!(header(&record, "x-kept"), ["yes"]);
+
+    let mut again = record.editable_request();
+    again.path = "/again".into();
+    send_replay_request(state.clone(), again, None, Some(record.id), None)
+        .await
+        .unwrap();
+    let again = origin.request("/again").await.to_ascii_lowercase();
+    assert!(!again.contains("proxy-"), "{again}");
+    assert!(again.contains("x-kept: yes"), "{again}");
+}
+
+// The HTTP client put `Accept: */*` on a request that had none, so the origin
+// received a header that neither the client nor the operator had written.
+#[tokio::test]
+async fn a_request_with_no_accept_header_is_sent_with_none() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-accept").await;
+    let target = origin.addr;
+    through_proxy(
+        proxy,
+        format!(
+            "GET http://{target}/proxied HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let proxied = origin.request("/proxied").await.to_ascii_lowercase();
+    assert!(!proxied.contains("accept:"), "{proxied}");
+
+    let replayed = editable(
+        &origin,
+        "GET",
+        "/replayed",
+        &[("Host", &target.to_string())],
+    );
+    send_replay_request(state.clone(), replayed, None, None, None)
+        .await
+        .unwrap();
+    let replayed = origin.request("/replayed").await.to_ascii_lowercase();
+    assert!(!replayed.contains("accept:"), "{replayed}");
+
+    // One that the request carries is sent as it is.
+    let asked = editable(
+        &origin,
+        "GET",
+        "/asked",
+        &[("Host", &target.to_string()), ("Accept", "text/plain")],
+    );
+    send_replay_request(state.clone(), asked, None, None, None)
+        .await
+        .unwrap();
+    assert!(origin
+        .request("/asked")
+        .await
+        .to_ascii_lowercase()
+        .contains("accept: text/plain"));
+}
+
+// With Intercept on, a request that was held and forwarded as it came went
+// out with a `Host` that Sniper had written again from the URL: lower case,
+// and without a default port. Without Intercept the same request went out
+// with the client's own `Host`, so turning Intercept on changed what the
+// server received.
+#[tokio::test]
+async fn a_held_request_goes_out_with_the_host_the_client_wrote() {
+    let origin = tls_origin().await;
+    let (state, proxy) = start_proxy("wire-host").await;
+    let port = origin.addr.port();
+    let session = state.session().await;
+
+    let send = |path: &'static str| {
+        let state = state.clone();
+        async move {
+            let mut stream = TcpStream::connect(proxy).await.unwrap();
+            stream
+                .write_all(
+                    format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let mut roots = RootCertStore::empty();
+            roots
+                .add(CertificateDer::from(
+                    state.certificates.root_der_bytes().to_vec(),
+                ))
+                .unwrap();
+            let config = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            let mut tls = TlsConnector::from(Arc::new(config))
+                .connect(ServerName::try_from("localhost").unwrap(), stream)
+                .await
+                .unwrap();
+            tls.write_all(
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut answer = Vec::new();
+            let _ =
+                tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut answer)).await;
+        }
+    };
+
+    send("/streamed").await;
+    let streamed = origin.request("/streamed").await;
+    assert!(
+        streamed.to_ascii_lowercase().contains("host:")
+            && streamed.contains(&format!("LOCALHOST:{port}")),
+        "{streamed}"
+    );
+
+    session
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let client = tokio::spawn(send("/held"));
+    let mut held = Vec::new();
+    for _ in 0..500 {
+        held = session.intercepts.list().await;
+        if !held.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let held = held.first().expect("the request is held");
+    let request = session.intercepts.get(held.id).await.unwrap().request;
+    session
+        .intercepts
+        .forward(held.id, request, false)
+        .await
+        .unwrap();
+    let forwarded = origin.request("/held").await;
+    assert!(
+        forwarded.contains(&format!("LOCALHOST:{port}")),
+        "{forwarded}"
+    );
+    // Intercept holds the answer too; let it go so that the client ends.
+    let mut answers = Vec::new();
+    for _ in 0..500 {
+        answers = session.response_intercepts.list().await;
+        if !answers.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let answer = answers.first().expect("the answer is held");
+    let response = session
+        .response_intercepts
+        .get(answer.id)
+        .await
+        .unwrap()
+        .response;
+    session
+        .response_intercepts
+        .forward(answer.id, response, false)
+        .await
+        .unwrap();
+    client.await.unwrap();
+}
+
+// A request that names a Transfer-Encoding does not go out as it is written.
+// The HTTP client frames such a body itself: `xchunked` becomes
+// `xchunked, chunked` over a chunked body, and the Content-Length is gone. The
+// row kept the header as it was written, with no word that the origin had
+// received something else, which is the one thing a test of how two servers
+// read a request has to be able to trust.
+#[tokio::test]
+async fn a_transfer_encoding_that_goes_out_changed_is_said_on_the_row() {
+    let origin = origin().await;
+    let (state, _proxy) = start_proxy("wire-te-replay").await;
+    let target = origin.addr.to_string();
+    let mut request = editable(
+        &origin,
+        "POST",
+        "/te",
+        &[
+            ("Host", &target),
+            ("Transfer-Encoding", "xchunked"),
+            ("Content-Length", "4"),
+        ],
+    );
+    request.body = "abcd".into();
+    let record = send_replay_request(state.clone(), request, None, None, None)
+        .await
+        .unwrap();
+    // What the client library does. If this changes, the note must too.
+    let received = origin.request("/te").await.to_ascii_lowercase();
+    assert!(
+        received.contains("transfer-encoding: xchunked, chunked"),
+        "{received}"
+    );
+    assert!(!received.contains("content-length"), "{received}");
+    assert!(
+        record
+            .notes
+            .iter()
+            .any(|note| note.contains("xchunked, chunked")),
+        "{:?}",
+        record.notes
+    );
+
+    // A request that names none carries no such note.
+    let plain = editable(&origin, "GET", "/plain", &[("Host", &target)]);
+    let record = send_replay_request(state.clone(), plain, None, None, None)
+        .await
+        .unwrap();
+    assert!(
+        !record
+            .notes
+            .iter()
+            .any(|note| note.contains("Transfer-Encoding")),
+        "{:?}",
+        record.notes
+    );
+}
+
+// A held request that the operator gives a Transfer-Encoding goes out without
+// it: a proxied request is sent with its Content-Length. The forward was
+// accepted and the row showed the header, as if the origin had received it.
+#[tokio::test]
+async fn a_transfer_encoding_added_to_a_held_request_is_said_not_to_be_sent() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-te-held").await;
+    let target = origin.addr;
+    let session = state.session().await;
+    session
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let client = tokio::spawn(through_proxy(
+        proxy,
+        format!(
+            "POST http://{target}/held HTTP/1.1\r\nHost: {target}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+        ),
+    ));
+    let mut held = Vec::new();
+    for _ in 0..500 {
+        held = session.intercepts.list().await;
+        if !held.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let held = held.first().expect("the request is held");
+    let mut request = session.intercepts.get(held.id).await.unwrap().request;
+    request.headers.push(HeaderRecord {
+        name: "Transfer-Encoding".into(),
+        value: "xchunked".into(),
+    });
+    session
+        .intercepts
+        .forward(held.id, request, true)
+        .await
+        .unwrap();
+    let received = origin.request("/held").await.to_ascii_lowercase();
+    assert!(!received.contains("transfer-encoding"), "{received}");
+    assert!(received.contains("content-length: 4"), "{received}");
+
+    let mut answers = Vec::new();
+    for _ in 0..500 {
+        answers = session.response_intercepts.list().await;
+        if !answers.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let answer = answers.first().expect("the answer is held");
+    let response = session
+        .response_intercepts
+        .get(answer.id)
+        .await
+        .unwrap()
+        .response;
+    session
+        .response_intercepts
+        .forward(answer.id, response, false)
+        .await
+        .unwrap();
+    client.await.unwrap();
+    let record = record_for(&state, "/held").await;
+    assert!(
+        record
+            .notes
+            .iter()
+            .any(|note| note.contains("Transfer-Encoding") && note.contains("not")),
+        "{:?}",
+        record.notes
+    );
+}

@@ -797,7 +797,9 @@ pub async fn try_send_replay_request_for_session(
 
 const MAX_CACHED_PROXY_CLIENTS: usize = 16;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+// No `Debug`: the key holds the chain's password, which `UpstreamProxy` keeps
+// out of its own debug form.
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ProxyClientCacheKey {
     upstream_insecure: bool,
     proxy_enabled: bool,
@@ -862,12 +864,20 @@ fn build_client(
     Ok(client)
 }
 
+/// The start of every client that carries a client's or the operator's own
+/// traffic: it sends the headers a request has and no others. The HTTP
+/// client's default gave each request without an `Accept` one of `*/*`, a
+/// header that neither the client nor the operator had written.
+fn traffic_client_builder() -> reqwest::ClientBuilder {
+    Client::builder().no_default_headers()
+}
+
 fn client_builder(
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
 ) -> Result<reqwest::ClientBuilder> {
     Ok(proxy
-        .apply(Client::builder())?
+        .apply(traffic_client_builder())?
         // Enabling native-tls for the legacy retry changes reqwest's default;
         // keep the first attempt on rustls.
         .use_rustls_tls()
@@ -1028,6 +1038,8 @@ pub(crate) async fn fetch_render_resource(
     own_listeners: Vec<SocketAddr>,
 ) -> Result<RenderResource> {
     let proxy = session.runtime.upstream_proxy().await;
+    // Sniper's own request, not traffic it carries: it keeps the HTTP
+    // client's `Accept: */*`.
     let client = proxy
         .apply(Client::builder())?
         .use_rustls_tls()
@@ -1128,7 +1140,7 @@ fn build_legacy_tls_client(
     // limits of the attempt it repeats: browser traffic has none, a Replay has
     // REPLAY_TIMEOUTS.
     let builder = proxy
-        .apply(Client::builder())
+        .apply(traffic_client_builder())
         .ok()?
         .redirect(Policy::none())
         .danger_accept_invalid_certs(upstream_insecure)
@@ -1192,7 +1204,7 @@ async fn build_replay_client(
 ) -> Result<ProxyClient> {
     let mut builder = timeouts.apply(
         proxy
-            .apply(Client::builder())?
+            .apply(traffic_client_builder())?
             .use_rustls_tls()
             .redirect(Policy::none())
             .danger_accept_invalid_certs(upstream_insecure),
@@ -2640,6 +2652,41 @@ fn transfer_encoding_tokens(headers: &HeaderMap) -> std::result::Result<Vec<Stri
     Ok(codings)
 }
 
+/// Says on the row what became of a Transfer-Encoding the request names. It
+/// never reaches the origin as it is written: a proxied request and one sent
+/// over HTTP/2 go out without it, and the HTTP client frames the body of any
+/// other itself, so `xchunked` goes out as `xchunked, chunked` over a chunked
+/// body. The row keeps the header as written, and a tester who wrote it to
+/// see which of two servers reads it as chunked has to know that the origin
+/// received something else.
+fn note_transfer_encoding_as_sent(
+    notes: &mut Vec<String>,
+    headers: &HeaderMap,
+    is_proxied: bool,
+    over_http2: bool,
+    has_body: bool,
+) {
+    let named = headers
+        .get_all(TRANSFER_ENCODING)
+        .iter()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if named.is_empty() {
+        return;
+    }
+    notes.push(if is_proxied {
+        format!("Transfer-Encoding: {named} was not sent: a proxied request goes out with its Content-Length.")
+    } else if over_http2 {
+        format!("Transfer-Encoding: {named} was not sent: HTTP/2 has none.")
+    } else if has_body {
+        format!("Transfer-Encoding went out as `{named}, chunked` over a chunked body with no Content-Length: the HTTP client frames the body of a request that names one.")
+    } else {
+        format!("Transfer-Encoding: {named} was not sent: the request has no body.")
+    });
+}
+
 fn text_response(status: StatusCode, message: impl Into<String>) -> Response<Body> {
     text_response_for_method(status, message, "GET")
 }
@@ -3135,6 +3182,26 @@ async fn speaks(server: &tokio::net::TcpStream) -> bool {
     matches!(server.peek(&mut byte).await, Ok(read) if read > 0)
 }
 
+/// Whether a tunnel's target speaks before its client does, within `wait`.
+/// When neither has spoken by then, the target has not: the tunnel goes the
+/// client's way, where a client that starts TLS late is still decrypted and
+/// one that never starts is closed. Handing a silent tunnel to the target as
+/// raw bytes let the TLS that a waiting client sent later go by unread.
+async fn target_speaks_first(
+    client_speaks: impl std::future::Future<Output = ()>,
+    target_speaks: impl std::future::Future<Output = bool>,
+    wait: Duration,
+) -> bool {
+    tokio::time::timeout(wait, async {
+        tokio::select! {
+            _ = client_speaks => false,
+            spoke = target_speaks => spoke,
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Takes the client's end of a CONNECT tunnel and tells what it speaks
 /// without consuming it. A target dialled to hear whether it speaks first
 /// comes back only for `TunnelStart::Other`; otherwise it is closed at once.
@@ -3168,14 +3235,11 @@ async fn sniff_tunnel(
             // speaking, so allow well past that, but still bound the wait so a
             // silent client and silent peer cannot pin descriptors forever.
             const TUNNEL_SILENT_TIMEOUT: Duration = Duration::from_secs(30);
-            let server_first = tokio::time::timeout(TUNNEL_SILENT_TIMEOUT, async {
-                tokio::select! {
-                    _ = socket.readable() => false,
-                    spoke = speaks(server) => spoke,
-                }
-            })
-            .await
-            .unwrap_or(true);
+            let client_speaks = async {
+                let _ = socket.readable().await;
+            };
+            let server_first =
+                target_speaks_first(client_speaks, speaks(server), TUNNEL_SILENT_TIMEOUT).await;
             if server_first {
                 return (Box::new(socket), TunnelStart::Other, upstream);
             }
@@ -3841,8 +3905,16 @@ async fn forward_http_request(
     // When neither Intercept nor Request Match & Replace mutated the request,
     // forward the original raw `HeaderMap` bytes so non-UTF-8 `obs-text` header
     // values pass through intact instead of undergoing lossy UTF-8 round-tripping.
-    let raw_request_headers = (!intercept_edited && original_request_capture.is_none())
-        .then(|| normalize_h2_cookie_headers_if_needed(parts.headers, Some(request_http_version)));
+    let raw_request_headers =
+        (!intercept_edited && original_request_capture.is_none()).then(|| {
+            settle_raw_request_headers(
+                normalize_h2_cookie_headers_if_needed(parts.headers, Some(request_http_version)),
+                request_bytes.len(),
+                absolute_uri
+                    .authority()
+                    .map_or("", |authority| authority.as_str()),
+            )
+        });
 
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
@@ -5026,6 +5098,8 @@ async fn execute_streaming_http_exchange(
         }
     };
 
+    // The streamed path carries proxied requests only.
+    note_transfer_encoding_as_sent(&mut notes, &request_headers, true, false, true);
     let host_override =
         replay_host_override(&request_headers, outbound_uri_authority, &request.host);
     let mut outbound_headers = request_headers.clone();
@@ -5728,6 +5802,13 @@ async fn execute_http_exchange_with_rules(
         }
     };
 
+    note_transfer_encoding_as_sent(
+        &mut notes,
+        &request_headers,
+        is_proxied,
+        requested_http_version == Some(Version::HTTP_2),
+        !request_body.is_empty(),
+    );
     let host_override =
         replay_host_override(&request_headers, outbound_uri_authority, &request.host);
     let mut outbound_headers = request_headers.clone();
@@ -5797,8 +5878,14 @@ async fn execute_http_exchange_with_rules(
             // and triggers 400/PROTOCOL_ERROR on strict HTTP/2 servers. When
             // HTTP/1.1 is negotiated instead, hyper synthesizes `Host` from the
             // URI. Preserve `Host` whenever it is deliberately distinct.
+            // A proxied request always goes out over HTTP/1.1, where the
+            // client's own `Host` is what the server must receive: left out
+            // here, it was written again from the URL, in lower case and
+            // without a default port, whenever Intercept held the request.
             let may_use_h2 = requested_http_version == Some(Version::HTTP_2)
-                || (requested_http_version.is_none() && absolute_uri.scheme_str() == Some("https"));
+                || (!is_proxied
+                    && requested_http_version.is_none()
+                    && absolute_uri.scheme_str() == Some("https"));
             let omit_redundant_h2_host = may_use_h2 && host_matches_uri_authority(&host_override);
             if !omit_redundant_h2_host {
                 request_builder = request_builder.header(HOST, host_override);
@@ -6219,6 +6306,7 @@ fn editable_request_from_parts(
     let mut headers: Vec<HeaderRecord> = parts
         .headers
         .iter()
+        .filter(|(name, _)| !is_for_the_proxy_itself(name.as_str()))
         .filter(|(name, _)| {
             !plain_chunked_transfer
                 || (!name
@@ -6365,6 +6453,50 @@ fn verbatim_header_map_from_records(headers: &[HeaderRecord]) -> HeaderMap {
 /// Consolidates split HTTP/2 `cookie` header fields per RFC 9113 §8.2.3 when
 /// forwarding a raw proxied `HeaderMap` to an upstream without touching any
 /// other header's raw bytes (preserving non-UTF-8 `obs-text` values).
+/// A client's words to the proxy itself. The origin never receives them, so a
+/// request that is kept with them is not the request the origin saw: sent
+/// again from Replay, it gave the origin a `Proxy-Authorization`.
+const FOR_THE_PROXY_ITSELF: [&str; 2] = ["proxy-connection", "proxy-authorization"];
+
+fn is_for_the_proxy_itself(name: &str) -> bool {
+    FOR_THE_PROXY_ITSELF
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+/// The headers kept with a proxied request that nothing edited: what the
+/// client wrote, as `editable_request_from_parts` keeps an edited one. The
+/// body of a chunked request was read out of its chunks, so the row carries
+/// its length, as the origin's copy does; kept as `Transfer-Encoding: chunked`
+/// the row could not be sent again, since Replay refuses a chunked message.
+fn settle_raw_request_headers(
+    mut headers: HeaderMap,
+    body_len: usize,
+    authority: &str,
+) -> HeaderMap {
+    for name in FOR_THE_PROXY_ITSELF {
+        headers.remove(name);
+    }
+    let plain_chunked = transfer_encoding_tokens(&headers)
+        .map(|codings| codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked"))
+        .unwrap_or(false);
+    if plain_chunked {
+        headers.remove(TRANSFER_ENCODING);
+        headers.remove(CONTENT_LENGTH);
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(body_len));
+    }
+    if !headers.contains_key(HOST) && !authority.is_empty() {
+        if let Ok(host) = HeaderValue::from_str(authority) {
+            // First, where the editable form puts it.
+            let mut with_host = HeaderMap::with_capacity(headers.len() + 1);
+            with_host.insert(HOST, host);
+            with_host.extend(headers);
+            return with_host;
+        }
+    }
+    headers
+}
+
 fn normalize_h2_cookie_headers_if_needed(
     mut headers: HeaderMap,
     version: Option<Version>,
@@ -12729,5 +12861,22 @@ mod tests {
                 String::from_utf8_lossy(head)
             );
         }
+    }
+
+    // A client that opens a tunnel and waits before it speaks, as a phone's
+    // spare connection does, had said nothing when the wait for the target's
+    // greeting ended. The tunnel was then the target's: handed over as raw
+    // bytes, so the TLS that came later went by undecrypted and unrecorded.
+    #[tokio::test]
+    async fn a_tunnel_whose_two_ends_stay_silent_is_not_the_targets() {
+        use std::future::pending;
+        let wait = Duration::from_millis(20);
+        assert!(!target_speaks_first(pending::<()>(), pending::<bool>(), wait).await);
+        // A target that greets is still relayed, a client that speaks is still
+        // read, and a target that closes without a word did not speak.
+        let long = Duration::from_secs(30);
+        assert!(target_speaks_first(pending::<()>(), async { true }, long).await);
+        assert!(!target_speaks_first(async {}, pending::<bool>(), long).await);
+        assert!(!target_speaks_first(pending::<()>(), async { false }, long).await);
     }
 }
