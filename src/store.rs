@@ -873,6 +873,12 @@ fn library_lookup(
     let locator = (inner.by_id.get(&record.id) == Some(&index))
         .then(|| inner.locators.get(&record.id).copied())
         .flatten();
+    // A retained row over the row cap is never read (`read_body`), so no map
+    // waits for it. Charged, four such bundles took the whole budget on every
+    // map, and no map was ever complete.
+    if locator.is_some_and(|locator| locator.len as usize > MAX_ROW_BYTES) {
+        return None;
+    }
     let size = locator.map_or(response.body_preview.len().min(MAX_ROW_BYTES), |l| {
         l.len as usize
     });
@@ -8094,6 +8100,44 @@ pub(crate) mod tests {
                 .await;
             assert_eq!((read.rows, read.unread_bodies), (1, 0));
             assert_eq!(read.parameters[0].name, "page");
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn whole_history_map_completes_with_scripts_over_the_row_cap() {
+            use crate::service_map_libraries::{MAX_BYTES_PER_MAP, MAX_ROW_BYTES};
+            // As many bundles as would take the whole budget if each were charged.
+            let rows: Vec<_> = (1..=MAX_BYTES_PER_MAP / MAX_ROW_BYTES)
+                .map(|sequence| {
+                    let mut record = body_record(&"x".repeat(MAX_ROW_BYTES), sequence as u64);
+                    record.response.as_mut().unwrap().content_type =
+                        Some("application/javascript".into());
+                    record
+                })
+                .collect();
+            let (store, dir) = fixture_store(&rows, true).await;
+            for build in ["first", "second"] {
+                let store = store.clone();
+                let (_, complete) = tokio::task::spawn_blocking(move || {
+                    store.service_map_all_rows_blocking(
+                        Uuid::new_v4(),
+                        crate::service_map_technology::CatalogVersion::V2,
+                        &ListFilters::default(),
+                        false,
+                        None,
+                        &[],
+                        &[],
+                    )
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(
+                    complete,
+                    "{build} map: a row over the cap is never read, so no map waits for it"
+                );
+            }
             drop(store);
             fs::remove_dir_all(dir).unwrap();
         }
