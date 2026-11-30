@@ -2023,7 +2023,7 @@ impl TransactionStore {
         // nothing, and a large session could leave the origin's own pages unread.
         let only = origin_filter.clone();
         let mut builder = MapBuilder::new(in_scope_only, origin_filter);
-        let (mut structure, retained, first, last) = {
+        let (mut structure, mut retained, first, last) = {
             let inner = self.inner.blocking_read();
             (
                 inner.service_map_structure_epoch,
@@ -2069,6 +2069,14 @@ impl TransactionStore {
             if inner.service_map_structure_epoch != structure {
                 next = resume_below(&inner, &read).ok_or(ServiceMapStreamError::HistoryChanged)?;
                 structure = inner.service_map_structure_epoch;
+                if read.is_empty() {
+                    // Nothing was read yet, so this is a read of the history
+                    // as it is now: count that one. With the first count, a
+                    // row removed and two captured since would give more rows
+                    // read than retained.
+                    retained = next;
+                    meta.retained_rows = next;
+                }
             }
             let mut caches = self.library_caches();
             caches.trim();
@@ -12733,6 +12741,69 @@ pub(crate) mod tests {
 
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].host, "api.example.test:9443");
+    }
+
+    // A whole-history read counts the retained rows under one lock and reads
+    // its first chunk under the next. A row removed and two captured between
+    // the two start the read again from the newest row: it then read three
+    // rows of a history it had counted as two, and sniper-cli refused the map.
+    #[tokio::test]
+    async fn whole_history_read_counts_the_history_it_starts_again_from() {
+        use futures_util::poll;
+        let store = Arc::new(TransactionStore::from_records(vec![
+            test_record("b.example.com"),
+            test_record("a.example.com"),
+        ]));
+        let snapshot = loop {
+            // The reader waits behind this lock for its first one, the one
+            // it counts under.
+            let gate = store.inner.write().await;
+            let reader = {
+                let store = Arc::clone(&store);
+                thread::spawn(move || {
+                    store.service_map_all_rows_blocking(
+                        Uuid::nil(),
+                        crate::service_map_technology::CatalogVersion::V2,
+                        &ListFilters::default(),
+                        true,
+                        None,
+                        &[],
+                        &[],
+                    )
+                })
+            };
+            // Time for the reader to reach the lock. The check below, not
+            // this wait, says whether it did.
+            thread::sleep(std::time::Duration::from_millis(10));
+            let mut write = Box::pin(store.inner.write());
+            assert!(poll!(&mut write).is_pending());
+            drop(gate);
+            // The lock is fair. A write that still waits is behind the
+            // reader, which holds its first lock and will wait behind the
+            // write for its next: the order is fixed.
+            if poll!(&mut write).is_pending() {
+                let mut inner = write.await;
+                inner.trim_to_max_entries(1);
+                for host in ["c.example.com", "d.example.com"] {
+                    let record = test_record(host);
+                    let summary = record.summary();
+                    inner.push(record, summary);
+                }
+                drop(inner);
+                break reader.join().unwrap().unwrap().0.snapshot;
+            }
+            // The write was not behind the reader, which reads an unchanged
+            // history now. Try again.
+            reader.join().unwrap().unwrap();
+        };
+        assert_eq!(
+            (
+                snapshot.considered_rows,
+                snapshot.retained_rows,
+                snapshot.limits.max_records
+            ),
+            (3, 3, 3)
+        );
     }
 }
 
