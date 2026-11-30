@@ -560,6 +560,9 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("info", title) if title.starts_with("HTML comment") || is_comment_finding(title) => {
             finding.evidence.clone()
         }
+        // The page for a path the server does not have is one page, whichever
+        // path was asked: a stack trace in it is the host's.
+        ("error", title) if not_found_stack_trace(title, &finding.detail) => String::new(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
         ("auth", "Possible open redirect") => endpoint(),
@@ -573,6 +576,16 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("info", title) if title.ends_with(" exposed") && finding.evidence.is_empty() => endpoint(),
         _ => String::new(),
     }
+}
+
+/// Whether an error finding is a stack trace in a 404. The detail that
+/// `check_error_messages` gives a finding begins with the status.
+fn not_found_stack_trace(title: &str, detail: &str) -> bool {
+    let title = title.to_ascii_lowercase();
+    detail.starts_with("HTTP 404 ")
+        && ["stack trace", "traceback", "java exception"]
+            .iter()
+            .any(|kind| title.contains(kind))
 }
 
 /// Information findings an endpoint gives away by answering, not the host.
@@ -2122,6 +2135,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             .collect()
     });
     let mut target_repetitions = None;
+    let mut token_grant = None;
     // A connection string's password is reported with the string it opens.
     let connection = connection_string_password_match(body);
     for (&(_, label, ref severity), re) in PATTERNS.iter().zip(COMPILED.iter()) {
@@ -2154,6 +2168,17 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 };
                 if is_generic_secret_label(label)
                     && !generic_secret_candidate_looks_like_secret(&captures)
+                {
+                    continue;
+                }
+                // An answer that grants the client a token is how token
+                // sign-in works: that token is the client's own, as a session
+                // cookie is. A secret is never the client's.
+                if label == "Secret/Token pattern"
+                    && ["access", "auth"]
+                        .iter()
+                        .any(|key| m.as_str().to_ascii_lowercase().starts_with(key))
+                    && *token_grant.get_or_insert_with(|| grants_a_token(body))
                 {
                     continue;
                 }
@@ -2659,6 +2684,20 @@ fn spells_letters_of_another_script(value: &str) -> bool {
                 .and_then(char::from_u32)
                 .is_some_and(|letter| !letter.is_ascii() && letter.is_alphabetic())
     })
+}
+
+/// Whether a body is an answer that grants a token, by a field OAuth 2 puts
+/// beside one (RFC 6749 §5.1), however the API spells it: `expires_in`,
+/// `expiresIn`, `ExpiresIn`.
+fn grants_a_token(body: &str) -> bool {
+    let fields: String = body
+        .chars()
+        .filter(|ch| !matches!(ch, '_' | '-'))
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    ["\"tokentype\"", "\"expiresin\"", "\"refreshtoken\""]
+        .iter()
+        .any(|field| fields.contains(field))
 }
 
 fn is_generic_secret_label(label: &str) -> bool {
@@ -9702,6 +9741,65 @@ mod tests {
                 .any(|finding| finding.title.contains("Stripe Publishable Key")),
             "Stripe publishable keys are client identifiers and should not create secret findings"
         );
+    }
+
+    // An answer that grants a token is how token sign-in works, and the token
+    // is the client's own: a finding for each sign-in, on every such site.
+    #[test]
+    fn a_token_an_answer_grants_to_its_client_is_not_a_disclosure() {
+        let reported = |body: &str| {
+            let record = make_record(
+                vec![],
+                vec![("content-type", "application/json")],
+                body,
+                200,
+            );
+            scan_transaction(&record, &ScannerConfig::default())
+                .iter()
+                .any(|finding| finding.title.contains("Secret/Token pattern"))
+        };
+        for granted in [
+            r#"{"access_token":"2YotnFZFEjr1zCsicMWpAA8fj3","token_type":"Bearer","expires_in":3600}"#,
+            r#"{"data":{"accessToken":"2YotnFZFEjr1zCsicMWpAA8fj3","refreshToken":"tGzv3JOkF0XG5Qx2TlKWIA9d"}}"#,
+            r#"{"AuthenticationResult":{"AccessToken":"2YotnFZFEjr1zCsicMWpAA8fj3","ExpiresIn":3600}}"#,
+        ] {
+            assert!(!reported(granted), "{granted}");
+        }
+        // A token with nothing of a grant beside it, and a secret that no
+        // client is given.
+        for leaked in [
+            r#"{"config":{"access_token":"2YotnFZFEjr1zCsicMWpAA8fj3"}}"#,
+            r#"{"client_secret":"2YotnFZFEjr1zCsicMWpAA8fj3","token_type":"Bearer"}"#,
+        ] {
+            assert!(reported(leaked), "{leaked}");
+        }
+    }
+
+    // The page for a path the server does not have is one page, whichever
+    // path was asked. A framework that puts a stack trace in it gave a finding
+    // for each path that a scan asked for.
+    #[test]
+    fn a_stack_trace_in_a_not_found_page_is_one_finding_for_the_host() {
+        let key = |body: &str, status: u16, path: &str| {
+            let mut record = make_record(
+                vec![],
+                vec![("content-type", "application/json")],
+                body,
+                status,
+            );
+            record.path = path.into();
+            finding_dedup_key(&findings_for_rule(&record, "error").remove(0))
+        };
+        let trace = r#"{"status":404,"trace":"NoHandlerFound\n\tat java.base/java.lang.Thread.run(Thread.java:840)"}"#;
+        assert_eq!(
+            key(trace, 404, "/swagger.json"),
+            key(trace, 404, "/openapi.yaml")
+        );
+        // An endpoint that fails is a lead of its own, and so is a database
+        // error wherever it shows.
+        assert_ne!(key(trace, 500, "/search"), key(trace, 500, "/login"));
+        let sql = "You have an error in your SQL syntax near 'x' at line 1";
+        assert_ne!(key(sql, 404, "/item"), key(sql, 404, "/search"));
     }
 
     #[test]
