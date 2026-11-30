@@ -152,8 +152,29 @@ impl UiAccessControl {
     }
 
     fn peer_is_same_host(&self, peer: SocketAddr) -> bool {
-        let ip = peer.ip().to_canonical();
+        self.ip_is_this_machine(peer.ip())
+    }
+
+    fn ip_is_this_machine(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         ip.is_loopback() || self.same_host_ips.contains(&ip)
+    }
+
+    /// Whether the request names this machine itself: `localhost` or one of
+    /// its addresses. A page of another site that a browser here has open
+    /// comes from this machine as well, under a name of its own that it has
+    /// led here (DNS rebinding); the UI on loopback refuses that name
+    /// (`request_host_is_allowed_local_api`), and so must this one before it
+    /// takes a request on its address alone.
+    fn request_names_this_machine(&self, headers: &HeaderMap, uri: &Uri) -> bool {
+        request_authority(headers, uri)
+            .and_then(|authority| host_from_request_authority(&authority))
+            .is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| self.ip_is_this_machine(ip))
+            })
     }
 }
 
@@ -709,6 +730,7 @@ async fn remote_ui_auth_guard(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .is_some_and(|peer| access_control.peer_is_same_host(peer.0))
+        && access_control.request_names_this_machine(request.headers(), request.uri())
     {
         if token_was_supplied {
             return remote_ui_auth_redirect(None);
@@ -11848,6 +11870,66 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A page of another site, open in a browser on this machine, reaches a UI
+    // that listens beyond loopback from this machine as well, under a name of
+    // its own that it has led here (DNS rebinding). A UI on loopback refuses
+    // that name; this one took the request on its address alone.
+    #[tokio::test]
+    async fn a_request_from_this_machine_under_another_name_needs_the_session() {
+        let (state, data_dir) = test_state("sniper-remote-ui-rebinding");
+        let access_control =
+            super::UiAccessControl::for_listener("192.0.2.10:23001".parse().unwrap());
+        let app = super::router_with_access_control(state, access_control).layer(
+            axum::middleware::from_fn(
+                |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    request
+                        .extensions_mut()
+                        .insert(axum::extract::connect_info::ConnectInfo(
+                            "127.0.0.1:45678".parse::<std::net::SocketAddr>().unwrap(),
+                        ));
+                    next.run(request).await
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for (host, expected) in [
+            ("attacker.test:23001", reqwest::StatusCode::UNAUTHORIZED),
+            ("127.0.0.1:23001", reqwest::StatusCode::OK),
+            ("localhost:23001", reqwest::StatusCode::OK),
+            ("[::1]:23001", reqwest::StatusCode::OK),
+            // The address the UI is bound to.
+            ("192.0.2.10:23001", reqwest::StatusCode::OK),
+        ] {
+            let response = client
+                .get(format!("http://{addr}/api/runtime"))
+                .header(reqwest::header::HOST, host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{host}");
+        }
+        // The page's own origin is the name it came under, so the check of a
+        // write's Origin against its Host does not stop it.
+        let response = client
+            .post(format!("http://{addr}/api/runtime"))
+            .header(reqwest::header::HOST, "attacker.test:23001")
+            .header(reqwest::header::ORIGIN, "http://attacker.test:23001")
+            .json(&serde_json::json!({ "intercept_enabled": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
 
         server.abort();
         let _ = std::fs::remove_dir_all(data_dir);
