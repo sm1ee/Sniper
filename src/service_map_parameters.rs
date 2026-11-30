@@ -159,7 +159,11 @@ pub(crate) fn decode_parameter_body(
                 .decode(&cleaned[..usable_len])
                 .ok()?;
             let len = decoded.len().min(MAX_BODY_BYTES);
-            Some(String::from_utf8_lossy(&decoded[..len]).into_owned())
+            // One byte for each unreadable sequence. A lossy read's U+FFFD
+            // takes three, so a binary part grew past the 64 KiB that
+            // `ParameterTally::add_row` parses and hid the fields after it.
+            // ponytail: a U+FFFD the body really holds becomes `?` too.
+            Some(String::from_utf8_lossy(&decoded[..len]).replace('\u{FFFD}', "?"))
         }
     }
 }
@@ -785,6 +789,8 @@ mod tests {
             b"--binbound\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n",
         );
         raw.extend_from_slice(&[0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0x01]);
+        // Under the 64 KiB parsed, and three times that as lossy text.
+        raw.extend_from_slice(&[0xff; 40_000]);
         raw.extend_from_slice(
             b"\r\n--binbound\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nhello\r\n--binbound--\r\n",
         );
