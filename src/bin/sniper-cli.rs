@@ -9782,26 +9782,22 @@ fn oast_api_preview(command: &OastCommand) -> Value {
             Some(json!({})),
         ),
         OastCommand::Configure(args) => {
-            let has_updates = args.provider.is_some()
-                || args.url.is_some()
-                || args.token_stdin
-                || args.interval.is_some()
-                || args.enable
-                || args.disable;
-            if has_updates {
-                api_preview(
-                    "POST",
-                    "/api/runtime",
-                    Some(
-                        json!({ "note": "updates OAST runtime settings; token value is read from stdin when token_stdin=true" }),
-                    ),
-                )
-            } else {
+            // The fields come from the function that builds the request, so
+            // the preview cannot fall behind it. A dry run reads no stdin:
+            // the token is named, and no token is ever handed to the preview.
+            let mut body = build_oast_configure_update(args, None, None, None);
+            if args.token_stdin {
+                body.insert("oast_token".into(), json!({ "read_from": "stdin" }));
+            }
+            if body.is_empty() {
                 api_preview(
                     "GET",
                     session_query_path("/api/runtime", args.session_id),
                     None,
                 )
+            } else {
+                body.insert("session_id".into(), json!(args.session_id));
+                api_preview("POST", "/api/runtime", Some(Value::Object(body)))
             }
         }
     }
@@ -22597,6 +22593,62 @@ mod tests {
             Some(&serde_json::json!("11111111-1111-1111-1111-111111111111"))
         );
         assert_eq!(update.get("oast_enabled"), Some(&serde_json::json!(true)));
+    }
+
+    // The dry run of `oast configure` showed a note where the request goes.
+    // It shows the fields the run sends. The token comes from stdin, which a
+    // dry run does not read: it is named there, and never shown.
+    #[test]
+    fn oast_configure_dry_run_shows_what_it_sends_and_never_the_token() {
+        let parsed = Cli::try_parse_from([
+            "sniper-cli",
+            "capture",
+            "oast",
+            "configure",
+            "--provider",
+            "custom",
+            "--url",
+            "https://oast.example.com",
+            "--interval",
+            "30",
+            "--enable",
+            "--token-stdin",
+        ])
+        .unwrap();
+        assert_eq!(
+            super::command_api_preview(&parsed.command).unwrap(),
+            json!({
+                "method": "POST",
+                "path": "/api/runtime",
+                "body": {
+                    "session_id": null,
+                    "oast_provider": "custom",
+                    "oast_server_url": "https://oast.example.com",
+                    "oast_polling_interval_secs": 30,
+                    "oast_enabled": true,
+                    "oast_token": {"read_from": "stdin"},
+                },
+            })
+        );
+        // With nothing to change the command reads the settings.
+        let read = Cli::try_parse_from(["sniper-cli", "capture", "oast", "configure"]).unwrap();
+        assert_eq!(
+            super::command_api_preview(&read.command).unwrap(),
+            json!({"method": "GET", "path": "/api/runtime", "body": null})
+        );
+        // A token on the command line is refused before a dry run is made.
+        // Were one made, no part of it would carry the token.
+        let on_command_line = Command::Capture {
+            command: CaptureCommand::Oast {
+                command: OastCommand::Configure(OastConfigureArgs {
+                    provider: Some("custom".into()),
+                    token: Some("synthetic-oast-token".into()),
+                    ..Default::default()
+                }),
+            },
+        };
+        let plan = dry_run_command(&on_command_line).unwrap().to_string();
+        assert!(!plan.contains("synthetic"), "{plan}");
     }
 
     #[test]
