@@ -17,6 +17,11 @@ const MAX_QUERY: usize = 4096;
 const MAX_DEPTH: usize = 64;
 /// Outputs one query may give; the rest are dropped.
 const MAX_OUTPUTS: usize = 1000;
+/// The most memory, in bytes, of one value a query builds or of one list of
+/// operands it holds. `.+.` hands the next stage a value twice as large, and
+/// a query has room for sixty-four stages. Templates pick a token or a
+/// version out of a document; nothing they build comes near this.
+const MAX_HELD: usize = 1024 * 1024;
 
 /// A compiled `json` extractor query.
 #[derive(Clone, Debug)]
@@ -597,11 +602,30 @@ fn each(expr: &Expr, input: &Value, emit: &mut Emit<'_>) -> Result<(), Halt> {
 
 fn collect(expr: &Expr, input: &Value) -> Result<Vec<Value>, Halt> {
     let mut values = Vec::new();
+    let mut held = 0;
     each(expr, input, &mut |value| {
+        held += weight(&value);
+        if held > MAX_HELD {
+            return Err(Halt::Failed);
+        }
         values.push(value);
         Ok(())
     })?;
     Ok(values)
+}
+
+/// About the memory a value takes.
+fn weight(value: &Value) -> usize {
+    std::mem::size_of::<Value>()
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(weight).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| key.len() + weight(value))
+                .sum(),
+            _ => 0,
+        }
 }
 
 /// A binary operator over every pair of outputs, the right side's outer, as
@@ -657,6 +681,8 @@ fn add(a: &Value, b: &Value) -> Result<Value, Halt> {
         (Value::Number(x), Value::Number(y)) => {
             return number(x.as_f64().unwrap_or(0.0) + y.as_f64().unwrap_or(0.0))
         }
+        // The arms below join their operands into one value.
+        _ if weight(a) + weight(b) > MAX_HELD => return Err(Halt::Failed),
         (Value::String(x), Value::String(y)) => Value::String(format!("{x}{y}")),
         (Value::Array(x), Value::Array(y)) => Value::Array(x.iter().chain(y).cloned().collect()),
         (Value::Object(x), Value::Object(y)) => {
@@ -796,6 +822,26 @@ mod tests {
         ] {
             assert!(Query::compile(query).is_err(), "{query}");
         }
+    }
+
+    // Each stage of `.+.|.+.` hands the next a value twice as large, and a
+    // query has room for sixty-four stages: nothing bounded what it built
+    // between its input and its outputs. Twenty stages are safe to build,
+    // should the bound ever go.
+    #[test]
+    fn what_a_query_builds_and_holds_is_bounded() {
+        let doubling = vec![".+."; 20].join("|");
+        assert!(run(&doubling, "[1]").is_empty());
+        assert!(run(&doubling, r#""0123456789abcdef""#).is_empty());
+        assert_eq!(
+            run(&vec![".+."; 3].join("|"), r#""ab""#),
+            ["abababababababab"]
+        );
+        // The left operands of `+` are held while they are paired: here as
+        // many as the input has elements, squared.
+        let many = serde_json::to_string(&(0..400).collect::<Vec<u32>>()).unwrap();
+        assert!(run(".[]+.[]+.[]", &many).is_empty());
+        assert_eq!(run(".[]+.[]+.[]", "[1,2,3]").len(), 27);
     }
 
     #[test]
