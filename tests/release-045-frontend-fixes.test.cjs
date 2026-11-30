@@ -216,8 +216,8 @@ test("decoder JWT parser trims whitespace and hasher entropy/ruler stay bounded"
   assert.equal(hasherCtx.hasher.ruler("a".repeat(2049), 1), "");
 });
 
-test("TCP Replay marks host/port/TLS edits dirty and reloads when switching TCP connections", () => {
-  const nodes = new Map();
+test("TCP Replay marks host/port/TLS edits dirty and stays open when another TCP connection is chosen", async () => {
+  let nodes = new Map();
   function node() {
     return {
       value: "", checked: false, children: [], dataset: {}, listeners: {}, textContent: "",
@@ -246,20 +246,47 @@ test("TCP Replay marks host/port/TLS edits dirty and reloads when switching TCP 
   replay.load(rec1);
   assert.equal(document.getElementById("tcpReplayHost").value, "edited.example.com");
 
-  let onReplayCalls = 0;
-  const intercept = tcp.createInterceptController({
+  // Choosing a connection in the list is select(): the detail is none while
+  // the chosen record loads, so the panel passes through "no connection".
+  nodes = new Map();
+  const records = {
+    c1: { id: "c1", protocol: "tcp", target: "a.example.com:9000", status: "closed", chunks: [] },
+    c2: { id: "c2", protocol: "tcp", target: "b.example.com:9001", status: "closed", chunks: [] },
+    c3: { id: "c3", protocol: "udp", target: "a.example.com:5353", status: "closed", chunks: [] },
+  };
+  const controller = tcp.createController({
     document,
+    intercept: true,
     sessionId: () => "s1",
     readPath: (p) => p,
     writePath: (p) => p,
-    request: async () => ({ ok: true, status: 200, json: async () => ({ policy: { enabled: false, revision: 1, direction: "both" }, items: [] }) }),
-    onReplay: () => { onReplayCalls += 1; },
+    openSettings() {},
+    request: async (path) => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        const id = /\/api\/tcp\/connections\/([^/?]+)$/.exec(path)?.[1];
+        if (id) return records[id];
+        return path.endsWith("/pending") ? { items: [] } : { enabled: false, revision: 1, direction: "both" };
+      },
+    }),
   });
-  intercept.setConnection({ id: "c1", protocol: "tcp", target: "a.example.com:9000", status: "closed", chunks: [] });
+  const shows = (id) => document.getElementById(id).hidden === false;
+  await controller.select("c1");
   document.getElementById("tcpReplayTab").listeners.click();
-  assert.equal(onReplayCalls, 1);
-  intercept.setConnection({ id: "c2", protocol: "tcp", target: "b.example.com:9001", status: "closed", chunks: [] });
-  assert.equal(onReplayCalls, 2);
-  intercept.setConnection({ id: "c3", protocol: "udp", target: "a.example.com:5353", status: "closed", chunks: [] });
-  assert.equal(onReplayCalls, 2, "UDP records must not trigger TCP replay reload");
+  assert.equal(shows("tcpReplaySurface"), true);
+  assert.equal(document.getElementById("tcpReplayHost").value, "a.example.com");
+  await controller.select("c2");
+  assert.equal(shows("tcpReplaySurface"), true, "Replay stays open for the next TCP connection");
+  assert.equal(document.getElementById("tcpReplayHost").value, "b.example.com");
+  await controller.select("c3");
+  assert.equal(shows("tcpStreamSurface"), true, "a UDP connection has no Replay");
+  assert.equal(document.getElementById("tcpReplayHost").value, "b.example.com");
+  await controller.select("c1");
+  assert.equal(shows("tcpStreamSurface"), true, "Replay does not come back after a connection that had none");
+  document.getElementById("tcpReplayTab").listeners.click();
+  const loading = controller.select("c2");
+  document.getElementById("tcpStreamTab").listeners.click();
+  await loading;
+  assert.equal(shows("tcpStreamSurface"), true, "a tab picked while the connection loads is kept");
 });

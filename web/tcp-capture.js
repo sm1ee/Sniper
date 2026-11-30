@@ -841,6 +841,9 @@
     const el = id => document.getElementById(id), text = (id, value) => { el(id).textContent = value; };
     let generation = 0, version = 0, connection = null, policy = null, items = [], selected = null;
     let fresh = false, busy = false, tab = "stream", reading = null, historyKey = "", historyOwner = "", pickerKey = "", autoSelect = true;
+    // Replay was open when the connection went away. Choosing another one in
+    // the list passes through none while it loads, and Replay opens again for it.
+    let reopenReplay = false;
     let actionFocus = null, originalOwner = "";
     // Store only operator edits, never original previews or resolved ranges. The
     // backend permits at most 32 live connections with two pending directions.
@@ -1132,6 +1135,8 @@
     }
     function setConnection(record) {
       const changed = connection?.id !== record?.id;
+      if (!record && tab === "replay") reopenReplay = true;
+      if (record && reopenReplay) { reopenReplay = false; if (record.protocol !== "udp") tab = "replay"; }
       connection = record;
       if (record) reconcileConnections([record]);
       if (changed) { connectionEpoch++; cancelActionFocus(); closeWait = null; autoSelect = true; version++; reading = null; fresh = false; items = []; selected = null; text("tcpInterceptNotice", ""); clearErrors(); }
@@ -1193,7 +1198,7 @@
       }
     }
     function reset() {
-      generation++; version++; connectionEpoch++; cancelActionFocus(); closeWait = null; connection = null; policy = null; items = []; selected = null; fresh = false; busy = false; reading = null; historyKey = ""; historyOwner = ""; pickerKey = ""; drafts.clear(); tab = "stream"; autoSelect = true;
+      generation++; version++; connectionEpoch++; cancelActionFocus(); closeWait = null; connection = null; policy = null; items = []; selected = null; fresh = false; busy = false; reading = null; historyKey = ""; historyOwner = ""; pickerKey = ""; drafts.clear(); tab = "stream"; reopenReplay = false; autoSelect = true;
       clearErrors(); text("tcpInterceptNotice", ""); render(); renderHistory();
     }
     el("tcpInterceptToggle").addEventListener("click", () => mutate("toggle"));
@@ -1208,9 +1213,9 @@
     el("tcpPendingHex").addEventListener("input", saveDraft);
     el("tcpPendingReset").addEventListener("click", () => { const item = chosen(); if (item && !busy && fresh) { drafts.delete(draftKey(connection.id, item.pending_id)); showError(""); render(); } });
     for (const [id, action] of [["tcpForward", "forward"], ["tcpDrop", "drop"], ["tcpCloseConnection", "close"]]) el(id).addEventListener("click", () => mutate(action));
-    for (const [id, next] of [["tcpStreamTab", "stream"], ["tcpPendingTab", "pending"]]) el(id).addEventListener("click", () => { tab = next; render(); });
+    for (const [id, next] of [["tcpStreamTab", "stream"], ["tcpPendingTab", "pending"]]) el(id).addEventListener("click", () => { tab = next; reopenReplay = false; render(); });
     el("tcpReplayTab").addEventListener("click", () => { if (tab !== "replay") onReplay(); tab = "replay"; render(); });
-    function showStream() { tab = "stream"; render(); }
+    function showStream() { tab = "stream"; reopenReplay = false; render(); }
     reset();
     return {refresh, reset, setConnection, reconcileConnections, showStream};
   }
