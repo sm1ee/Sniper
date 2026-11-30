@@ -2673,22 +2673,56 @@ mod tests {
 
     #[tokio::test]
     async fn poll_interactsh_from_store_skips_mismatched_server_registration() {
+        // A poll that goes out is counted where it arrives. What the poll
+        // returns cannot tell: it is as empty for a poll that failed as for
+        // one that was skipped.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_polls = polls.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                server_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buffer = [0_u8; 1024];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",
+                    )
+                    .await;
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let store = OastStore::new(16);
-        store
-            .pretend_interactsh("https://old.oast.example.test", "cid-old")
-            .await;
-        let new_config = OastConfig {
+        let mut config = OastConfig {
             enabled: true,
-            server_url: "https://new.oast.example.test".to_string(),
-            token: "new-token".to_string(),
+            server_url: server_url.clone(),
+            token: String::new(),
             polling_interval_secs: 5,
             provider: OastProvider::Interactsh,
         };
-        let client = reqwest::Client::new();
-        let callbacks = poll_interactsh_from_store(&store, &new_config, &client).await;
-        assert!(
-            callbacks.is_empty(),
+
+        store
+            .pretend_interactsh("https://old.oast.example.test", "cid-old")
+            .await;
+        poll_interactsh_from_store(&store, &config, &client).await;
+        assert_eq!(
+            polls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
             "must never poll a new server using an older server's Interactsh registration"
         );
+
+        store.pretend_interactsh(&server_url, "cid-old").await;
+        config.token = "new-token".to_string();
+        poll_interactsh_from_store(&store, &config, &client).await;
+        assert_eq!(
+            polls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "must never poll with an Interactsh registration made under another token"
+        );
+        server.abort();
     }
 }
