@@ -96,6 +96,23 @@ for (const path of ['/plain', '/a/../b?key=one&key=two', '/a/./b', '/a//b', '/%2
   });
 }
 
+test('OPTIONS * keeps its request target in cURL, and the formats that cannot send it say so', () => {
+  const imported = c.parseCurlCommand("curl -X OPTIONS --request-target '*' https://example.com");
+  assert.equal(imported.requestText, 'OPTIONS * HTTP/1.1\nHost: example.com');
+  const replayTab = tab(imported.requestText);
+  const command = c.replayRequestToFormat('curl', replayTab);
+  assert.deepEqual(Array.from(c.splitShellWords(command)),
+    ['curl', '-X', 'OPTIONS', '--http1.1', '--request-target', '*', 'https://example.com/']);
+  assert.equal(c.parseCurlCommand(command).path, '*');
+  for (const format of ['python', 'fetch', 'powershell']) {
+    assert.equal(c.replayRequestToFormat(format, replayTab), '');
+    assert.match(toasts.at(-1)[0], /cannot send the request target \*\. Use cURL export instead\./);
+  }
+  const record = { kind: 'http', method: 'OPTIONS', scheme: 'https', host: 'example.com', path: '*', http_version: 'HTTP/1.1',
+    request: { headers: [], body_preview: '', body_encoding: 'utf8', body_size: 0, preview_truncated: false } };
+  assert.equal(c.parseCurlCommand(c.recordToFormat(record, 'curl')).path, '*');
+});
+
 test('explicit empty GET bodies retain their existing Fetch warning', () => {
   const raw = 'GET / HTTP/1.1\nHost: example.com\n\n';
   assert.equal(c.replayRequestToFormat('fetch', tab(raw)), '');

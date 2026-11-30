@@ -34792,7 +34792,11 @@ function parseRequestForExport(rawText, scheme, host, port) {
   const headers = headerLines.map((h) => parseHeaderLineForExport(h)).filter(Boolean);
   const authority = exportHeaderValue(headers, ":authority");
   const exportHost = host || exportHeaderValue(headers, "host") || authority || "localhost";
-  return { method, url: buildUrlFromTarget(scheme, exportHost, port, path), headers, body, bodyProvided, httpVersion };
+  // The `*` of OPTIONS is a request target that no URL holds: written into
+  // one it becomes the path `/*`. The URL names the server alone, and the
+  // exporters get the target apart from it.
+  const requestTarget = path === "*" ? path : "";
+  return { method, url: buildUrlFromTarget(scheme, exportHost, port, requestTarget ? "/" : path), headers, body, bodyProvided, httpVersion, requestTarget };
 }
 
 function parseHeaderLineForExport(line) {
@@ -34922,6 +34926,10 @@ function requestFormatExportBlockedReason(parsed, format) {
   }
   const label = { python: "Python", fetch: "Fetch", powershell: "PowerShell" }[format];
   if (!label) return "";
+  // These APIs take a URL and nothing else to say where the request goes.
+  if (parsed.requestTarget) {
+    return `${label} cannot send the request target ${parsed.requestTarget}. Use cURL export instead.`;
+  }
   // These APIs use header maps or combine field values. Neither can preserve
   // arbitrary repeated fields, and comma-joining changes some header semantics.
   const names = new Set();
@@ -34962,6 +34970,7 @@ function requestToCurl(parsed) {
   // cURL reads [] and {} in a URL as ranges and sets of URLs: `a[0]=1` stops
   // with "bad range", `{x}` is sent as `x` and `{a,b}` as two requests.
   if (/[\[\]{}]/.test(parsed.url)) parts.push("--globoff");
+  if (parsed.requestTarget) parts.push(`--request-target ${shellQuote(parsed.requestTarget)}`);
   for (const h of exportableHeaders(parsed.headers, parsed.url)) {
     // cURL uses a semicolon for an empty field; a colon suppresses the field.
     parts.push(`-H ${shellQuote(h.value ? `${h.name}: ${h.value}` : `${h.name};`)}`);
