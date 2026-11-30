@@ -9149,10 +9149,11 @@ async fn ws_replay_connect(
     };
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
-    // Release the per-session write lock before the outbound handshake so a
-    // slow or unreachable upstream cannot stall unrelated session writes.
-    drop(_operation_guard);
 
+    // Still under the session's operation lock. `connect` registers the
+    // connection and leaves the handshake to a task, so the lock waits for no
+    // upstream. A delete of the session that ran before the connection was
+    // registered would leave it behind, owned by a session that is gone.
     match state
         .ws_replay
         .connect(
@@ -24940,6 +24941,67 @@ mod tests {
         );
         assert!(state.ws_replay.snapshot(connection_id).await.is_none());
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn ws_replay_connect_leaves_no_connection_in_a_session_deleted_meanwhile() {
+        let (state, data_dir) = test_state("sniper-test-ws-replay-connect-delete-race");
+        let session_id = state.session().await.id();
+        // Only a session the main listener does not record into can be deleted.
+        state
+            .create_session(Some("new active".to_string()))
+            .await
+            .unwrap();
+        // The target accepts on loopback and never answers the handshake.
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connection_id = Uuid::new_v4();
+        let (at_registration, register) = state.ws_replay.pause_before_next_registration();
+
+        let connect = tokio::spawn(super::ws_replay_connect(
+            State(state.clone()),
+            Json(super::WsReplayConnectPayload {
+                session_id: Some(session_id),
+                expected_active_session_id: None,
+                expected_workspace_revision: None,
+                id: connection_id,
+                scheme: "ws".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: target.local_addr().unwrap().port(),
+                path: "/socket".to_string(),
+                headers: Vec::new(),
+            }),
+        ));
+        at_registration.await.unwrap();
+
+        // The connect stands where it registers its connection, and a delete
+        // of the session takes the session's operation lock. A delete that
+        // finds the lock free finishes here, before the connection is there.
+        // One that finds it held waits for the connect, and awaiting it here
+        // would wait for ever, so it is asked for after the connect.
+        let delete = state.delete_session(session_id);
+        let lock_is_free = state
+            .session_operation_lock(session_id)
+            .await
+            .try_lock()
+            .is_ok();
+        let response = if lock_is_free {
+            delete.await.unwrap();
+            register.send(()).unwrap();
+            connect.await.unwrap()
+        } else {
+            register.send(()).unwrap();
+            let response = connect.await.unwrap();
+            delete.await.unwrap();
+            response
+        };
+
+        assert_eq!(response.status(), super::StatusCode::OK);
+        assert_eq!(
+            state.ws_replay.owner_session_id(connection_id).await,
+            None,
+            "a connection owned by a deleted session stays"
+        );
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
