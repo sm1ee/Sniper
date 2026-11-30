@@ -4082,6 +4082,13 @@ async fn forward_http_request(
                         if record.original_response.is_none() {
                             record.original_response = record.response.clone();
                         }
+                        // Its status too, when the edit changes it: the scan
+                        // judges the server by what is kept here.
+                        if record.original_status.is_none()
+                            && record.status != Some(status.as_u16())
+                        {
+                            record.original_status = record.status;
+                        }
                         record.status = Some(status.as_u16());
                         record.response = Some(MessageRecord::from_headers_and_body(
                             &headers,
@@ -5531,6 +5538,7 @@ fn apply_streamed_record_update(stored: &mut TransactionRecord, record: &Transac
     stored.response = record.response.clone();
     stored.notes = record.notes.clone();
     stored.original_response = record.original_response.clone();
+    stored.original_status = record.original_status;
     stored.http_version = record.http_version.clone();
     stored.response_http_version = record.response_http_version.clone();
     if stored.annotation_revision == 0 {

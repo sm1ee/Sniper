@@ -826,6 +826,8 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     } else if let Some(original_response) = record.original_response.as_ref() {
         normalized_record = TransactionRecord {
             response: Some(original_response.clone()),
+            // With the status the server sent, where Intercept changed it.
+            status: record.original_status.or(record.status),
             ..record.clone()
         };
         &normalized_record
@@ -12621,6 +12623,40 @@ mod tests {
             "local Match/Replace or Intercept edits stripping security headers must not trigger server findings: {:?}",
             header_findings
         );
+    }
+
+    // The operator changed a held response's status in Intercept. What is
+    // judged is what the server sent, its status too. With the operator's
+    // status a 403 page was given findings for headers that an error page
+    // need not carry, and a 500 with a database error in it lost its finding.
+    #[test]
+    fn a_response_whose_status_was_edited_is_judged_by_the_status_the_server_sent() {
+        let titles = |record: &TransactionRecord| {
+            let mut titles: Vec<String> = scan_transaction(record, &ScannerConfig::default())
+                .into_iter()
+                .map(|finding| finding.title)
+                .collect();
+            titles.sort();
+            titles
+        };
+        let html = || vec![("content-type", "text/html; charset=utf-8")];
+        for (served_status, served_body) in [
+            (403, "<html><body>Forbidden</body></html>"),
+            (
+                500,
+                "<html><body>You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version</body></html>",
+            ),
+        ] {
+            let served = make_record(vec![], html(), served_body, served_status);
+            // The status decides what this page is given, or the case shows nothing.
+            let as_ok = make_record(vec![], html(), served_body, 200);
+            assert_ne!(titles(&as_ok), titles(&served), "{served_status}");
+
+            let mut edited = make_record(vec![], html(), "<html><body>edited</body></html>", 200);
+            edited.original_response = served.response.clone();
+            edited.original_status = Some(served_status);
+            assert_eq!(titles(&edited), titles(&served), "{served_status}");
+        }
     }
 
     // A connection string says more after its password: `…;Encrypt=True`.

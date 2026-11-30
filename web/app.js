@@ -15201,6 +15201,19 @@ function mountServiceMapPacketViewer(container, { packet, row, isCurrent }) {
   };
 }
 
+// The record as the server answered it. The first line of a response comes
+// off the record, so the server's status goes with its headers and body:
+// Intercept can change the status, and the original view showed the edited
+// one over what the server sent. A record whose status was not changed, or
+// one from an older Sniper, has no original_status.
+function originalResponseRecord(record) {
+  return {
+    ...record,
+    response: record.original_response,
+    status: record.original_status ?? record.status,
+  };
+}
+
 function renderMessagePanes() {
   const record = state.selectedRecord;
   const detailLoading = Boolean(state.selectedId && state.loadingDetailId === state.selectedId);
@@ -15216,7 +15229,7 @@ function renderMessagePanes() {
       }
     : record;
   const responseRecord = record && state.showOriginal.response && record.original_response
-    ? { ...record, response: record.original_response }
+    ? originalResponseRecord(record)
     : record;
   const requestText = requestRecord
     ? buildMessagePresentation("request", requestRecord)
@@ -15245,10 +15258,7 @@ function renderMessagePanes() {
     : [];
   const responseChanged = record && !state.showOriginal.response && record.original_response
     && (resMode === "pretty" || resMode === "raw")
-    ? changedLineRanges(responseText, buildMessagePresentation("response", {
-        ...record,
-        response: record.original_response,
-      }))
+    ? changedLineRanges(responseText, buildMessagePresentation("response", originalResponseRecord(record)))
     : [];
 
   // Findings evidence, the way the Findings tab marks it, while HTTP shows findings.
@@ -28243,15 +28253,12 @@ function buildDiffPresentation(target, record) {
       : "No match-replace rules were applied to the response.";
   }
 
+  if (target !== "request") return buildRawResponse(originalResponseRecord(record));
   const fakeOriginal = { ...record };
-  if (target === "request") {
-    fakeOriginal.request = original;
-    fakeOriginal.method = record.original_method ?? record.method;
-    fakeOriginal.path = record.original_path ?? record.path;
-  } else {
-    fakeOriginal.response = original;
-  }
-  return target === "request" ? buildRawRequest(fakeOriginal) : buildRawResponse(fakeOriginal);
+  fakeOriginal.request = original;
+  fakeOriginal.method = record.original_method ?? record.method;
+  fakeOriginal.path = record.original_path ?? record.path;
+  return buildRawRequest(fakeOriginal);
 }
 
 function buildRawRequest(record) {

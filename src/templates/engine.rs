@@ -549,7 +549,8 @@ pub struct ResponseView {
 impl ResponseView {
     /// The response a record holds. Matchers judge what the server sent:
     /// when a Match & Replace rule rewrote the response, that is the
-    /// original, or a stripped security header would read as missing.
+    /// original, or a stripped security header would read as missing. So is
+    /// the status, where Intercept changed it.
     pub fn from_record(
         record: &TransactionRecord,
         url: UrlVars,
@@ -559,7 +560,7 @@ impl ResponseView {
             .original_response
             .as_ref()
             .or(record.response.as_ref())?;
-        let status = record.status?;
+        let status = record.original_status.or(record.status)?;
         Some(Self::from_message(
             status,
             record.response_http_version.as_deref(),
@@ -1352,8 +1353,8 @@ mod tests {
         compile_passive(&parsed, &classification).unwrap()
     }
 
-    fn view(status: u16, headers: &[(&str, &str)], body: &str) -> ResponseView {
-        let message = MessageRecord {
+    fn message(headers: &[(&str, &str)], body: &str) -> MessageRecord {
+        MessageRecord {
             headers: headers
                 .iter()
                 .map(|(name, value)| HeaderRecord {
@@ -1368,7 +1369,36 @@ mod tests {
             preview_truncated: false,
             content_type: None,
             content_decoded: false,
-        };
+        }
+    }
+
+    // Intercept can change a held response's status. A template judges what
+    // the server sent, and the server's body with the operator's status is
+    // neither.
+    #[test]
+    fn a_view_of_an_edited_response_has_the_status_the_server_sent() {
+        let mut record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "example.com".into(),
+            "/app".into(),
+            Some(200),
+            1,
+            message(&[], ""),
+            Some(message(&[], "edited")),
+            Vec::new(),
+            None,
+            Some(message(&[], "Forbidden")),
+        );
+        record.original_status = Some(403);
+        let view =
+            ResponseView::from_record(&record, UrlVars::default(), MAX_PASSIVE_BODY_BYTES).unwrap();
+        assert_eq!((view.status, view.body_text.as_str()), (403, "Forbidden"));
+    }
+
+    fn view(status: u16, headers: &[(&str, &str)], body: &str) -> ResponseView {
+        let message = message(headers, body);
         let url = UrlVars {
             base_url: "https://example.com/app".into(),
             root_url: "https://example.com".into(),

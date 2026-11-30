@@ -486,6 +486,11 @@ pub struct TransactionRecord {
     pub original_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_response: Option<MessageRecord>,
+    /// The status the server sent, when Intercept changed it. A MessageRecord has
+    /// no status, so without this the server's response was read with the
+    /// operator's status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -562,6 +567,7 @@ impl TransactionRecord {
             original_method,
             original_path,
             original_response,
+            original_status: None,
             http_version: None,
             response_http_version: None,
             observed_socket_peer: None,
@@ -635,6 +641,7 @@ impl TransactionRecord {
             original_method: None,
             original_path: None,
             original_response: None,
+            original_status: None,
             http_version: None,
             response_http_version: None,
             observed_socket_peer: None,
