@@ -242,6 +242,7 @@ sniper-cli capture http fuzzer --id <uuid> --dry-run
 sniper-cli capture http annotate --id <uuid> --color red --note "suspicious" --dry-run
 sniper-cli scope get-scope
 sniper-cli scope set-scope --pattern '*.example.com' --dry-run
+sniper-cli scope set-scope --exclude 'cdn.example.com' --dry-run
 sniper-cli replay list
 sniper-cli replay open --transaction-id <uuid> --dry-run
 sniper-cli replay update --tab-id <tab-id> --label "IDOR: other user's profile" --yes

@@ -1328,7 +1328,17 @@ fn tcp_listener_changes(args: &TcpListenerSetArgs) -> Value {
     put("local_port", args.local_port.map(Value::from));
     put("target_host", args.target_host.clone().map(Value::from));
     put("target_port", args.target_port.map(Value::from));
-    put("tls", args.tls.clone().map(Value::from));
+    // A UDP listener has no TLS, as in the page: a listener that is switched
+    // to UDP has its TLS turned off, unless the operator named a mode, which
+    // the server then refuses. The preview and the request both read this.
+    let udp_without_tls = args.protocol.as_deref() == Some("udp") && args.tls.is_none();
+    put(
+        "tls",
+        args.tls
+            .clone()
+            .or(udp_without_tls.then(|| "off".to_string()))
+            .map(Value::from),
+    );
     put("protocol", args.protocol.clone().map(Value::from));
     put("remote", args.remote.map(Value::from));
     put(
@@ -1783,10 +1793,10 @@ fn templates_passive_body(args: &TemplatesPassiveArgs) -> Result<Value> {
     let filter = templates_filter_json(&args.filter);
     let ways = [!args.ids.is_empty(), !filter.is_empty(), args.all];
     if ways.iter().filter(|way| **way).count() != 1 {
-        bail!("give template ids, a filter (--search, --severity, --tag), or --all; exactly one");
+        bail!("invalid template selection: give template ids, a filter (--search, --severity, --tag), or --all; exactly one");
     }
     if let Some(id) = args.ids.iter().find(|id| !valid_template_id(id)) {
-        bail!("`{id}` is not a template id");
+        bail!("invalid template id `{id}`");
     }
     Ok(if args.ids.is_empty() {
         let mut filter = filter;
@@ -1822,10 +1832,10 @@ fn templates_auto_body(args: &TemplatesAutoArgs, session_id: Option<Uuid>) -> Va
 fn templates_auto_templates_body(args: &TemplatesAutoTemplatesArgs) -> Result<Value> {
     let filter = templates_filter_json(&args.filter);
     if args.ids.is_empty() == filter.is_empty() {
-        bail!("give template ids or a filter (--search, --severity, --tag); exactly one");
+        bail!("invalid template selection: give template ids or a filter (--search, --severity, --tag); exactly one");
     }
     if let Some(id) = args.ids.iter().find(|id| !valid_template_id(id)) {
-        bail!("`{id}` is not a template id");
+        bail!("invalid template id `{id}`");
     }
     Ok(if args.ids.is_empty() {
         let mut filter = filter;
@@ -1851,10 +1861,10 @@ fn templates_scan_body(
         .count()
         != 1
     {
-        bail!("give template ids, a filter (--search, --severity, --tag) or --on; exactly one");
+        bail!("invalid template selection: give template ids, a filter (--search, --severity, --tag) or --on; exactly one");
     }
     if let Some(id) = args.ids.iter().find(|id| !valid_template_id(id)) {
-        bail!("`{id}` is not a template id");
+        bail!("invalid template id `{id}`");
     }
     let mut body = json!({
         "session_id": session_id,
@@ -2105,7 +2115,9 @@ struct ProxyChainArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
     /// Replace settings using {enabled, url, username, password, bypass_hosts}
-    /// from stdin. Leaving out bypass_hosts keeps the saved list.
+    /// from stdin: what this command prints without --stdin. Leaving out
+    /// bypass_hosts keeps the saved list. A session_id in the JSON is not
+    /// read; --session-id names the session.
     #[arg(long)]
     stdin: bool,
 }
@@ -3067,13 +3079,16 @@ struct TargetSetScopeArgs {
     /// Clear all include scope patterns.
     #[arg(long)]
     clear: bool,
+    /// A host in scope, such as *.example.com; repeat for more. Replaces the
+    /// list. A URL is cut down to its host.
     #[arg(long = "pattern", action = ArgAction::Append)]
     patterns: Vec<String>,
     #[arg(long)]
     file: Option<PathBuf>,
     #[arg(long)]
     stdin: bool,
-    /// Excluded host/URL patterns (repeatable).
+    /// A host to leave out of scope; repeat for more. Replaces the list. A
+    /// URL is cut down to its host.
     #[arg(long = "exclude", action = ArgAction::Append)]
     excludes: Vec<String>,
     /// Clear all excluded scope patterns.
@@ -10867,6 +10882,21 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             }),
         },
         "scope.set" => {
+            // A list that is there and empty does not say what to do: it read
+            // as "leave the list alone" where the caller had written "none".
+            for (list, clearing) in [
+                ("patterns", "clear"),
+                ("pattern", "clear"),
+                ("excludes", "clear_excludes"),
+                ("exclude", "clear_excludes"),
+            ] {
+                if call_field(operation, input, list)?
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    bail!("field `{list}` must name at least one pattern; set `{clearing}` to true to clear the list");
+                }
+            }
             let clear = call_bool(operation, input, "clear")?;
             let patterns = call_string_list(operation, input, "patterns", "pattern")?;
             let file = call_optional_path(operation, input, "file")?;
@@ -12137,6 +12167,24 @@ fn validate_skill_root_selection(
     Ok(())
 }
 
+/// A pattern the operator named for a scope list has to be one the server
+/// keeps. The server leaves out what it cannot read and keeps the rest, which
+/// suits a list pasted into the page. A command means each pattern it names:
+/// `--exclude "$UNSET"` stored an empty list, put the excluded host back in
+/// scope and answered ok.
+fn check_scope_patterns(source: &str, patterns: &[String]) -> Result<()> {
+    for pattern in patterns {
+        let names_a_host = sniper::runtime::normalize_scope_pattern(pattern)
+            .is_some_and(|host| !host.contains(|c: char| c.is_whitespace() || c == ','));
+        if !names_a_host {
+            bail!(
+                "invalid {source} `{pattern}`: give one host pattern each, such as *.example.com"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_command_preflight(command: &Command) -> Result<()> {
     if let Command::Tcp { command } = command {
         command.validate()?;
@@ -12155,6 +12203,13 @@ fn validate_command_preflight(command: &Command) -> Result<()> {
         {
             bail!("invalid Recon scan_visibility");
         }
+    }
+    if let Command::Scope {
+        command: TargetCommand::SetScope(args),
+    } = command
+    {
+        check_scope_patterns("--pattern", &args.patterns)?;
+        check_scope_patterns("--exclude", &args.excludes)?;
     }
     match command {
         Command::Capture {
@@ -12491,12 +12546,6 @@ async fn handle_tcp(api: ApiClient, command: TcpCommand) -> Result<()> {
                     (&mut settings, tcp_listener_changes(&args))
                 {
                     settings.extend(changes);
-                    // Match UI `syncProtocol()`: UDP listeners do not support
-                    // TLS, so switching a TLS TCP listener to UDP clears TLS
-                    // unless the caller explicitly asked for a TLS mode.
-                    if args.protocol.as_deref() == Some("udp") && args.tls.is_none() {
-                        settings.insert("tls".into(), json!("off"));
-                    }
                 }
                 let body = json!({
                     "enabled": args.enabled.unwrap_or(listener["enabled"] == json!(true)),
@@ -12707,7 +12756,7 @@ async fn handle_templates(api: ApiClient, command: TemplatesCommand) -> Result<(
         }
         TemplatesCommand::Get(args) => {
             if !valid_template_id(&args.id) {
-                bail!("`{}` is not a template id", args.id);
+                bail!("invalid template id `{}`", args.id);
             }
             let detail: Value = api.get_json(&format!("/api/templates/{}", args.id)).await?;
             print_json(&detail)
@@ -12851,9 +12900,14 @@ fn parse_proxy_chain_input(
     raw: &str,
 ) -> Result<(sniper::upstream_proxy::UpstreamProxy, Option<Vec<String>>)> {
     let invalid = || {
-        anyhow!("Expected proxy settings JSON with enabled, url, username, password and optional bypass_hosts")
+        anyhow!("invalid proxy settings: expected JSON with enabled, url, username, password and optional bypass_hosts")
     };
     let mut value: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    // `capture proxy` prints the session it read, and its output is what this
+    // takes. The write goes to the session `--session-id` names.
+    if let Some(object) = value.as_object_mut() {
+        object.remove("session_id");
+    }
     let bypass_hosts = value
         .as_object_mut()
         .and_then(|object| object.remove("bypass_hosts"))
@@ -15069,7 +15123,11 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             } else if args.clear {
                 Some(Vec::new())
             } else {
-                Some(read_lines_input(args.patterns, args.file, args.stdin)?)
+                // The preflight read the flags; a file's or stdin's lines are
+                // known only now.
+                let lines = read_lines_input(args.patterns, args.file, args.stdin)?;
+                check_scope_patterns("scope pattern", &lines)?;
+                Some(lines)
             };
             let excluded_scope_patterns = if args.clear_excludes {
                 Some(Vec::new())
@@ -28573,6 +28631,30 @@ mod tests {
         assert_eq!(older_server["bypass_hosts"], json!([]));
     }
 
+    // `capture proxy` prints the session its answer is for, and what it prints
+    // is what `capture proxy --stdin` is documented to take. The session there
+    // was an unknown field, so the pair of a read and its replace broke.
+    #[test]
+    fn proxy_chain_input_takes_what_the_read_prints() {
+        let printed = json_value_with_session(
+            &proxy_chain_output(&json!({
+                "upstream_proxy": {"enabled": true, "url": "http://127.0.0.1:8081", "username": "", "password": ""},
+                "upstream_bypass_hosts": ["localhost"],
+            })),
+            Some(Uuid::from_u128(7)),
+        )
+        .unwrap();
+        assert_eq!(printed["session_id"], json!(Uuid::from_u128(7)));
+        let (proxy, bypass_hosts) = parse_proxy_chain_input(&printed.to_string()).unwrap();
+        assert!(proxy.enabled);
+        assert_eq!(bypass_hosts, Some(vec!["localhost".to_string()]));
+        // The session is named by --session-id, and nothing else is let through.
+        assert!(parse_proxy_chain_input(r#"{"enabled":true,"session_id":7}"#).is_ok());
+        assert!(
+            parse_proxy_chain_input(r#"{"enabled":true,"session_id":7,"surprise":1}"#).is_err()
+        );
+    }
+
     #[test]
     fn saved_response_diagnostics_distinguish_metadata_reads_from_receipts() {
         for operation in [
@@ -28696,4 +28778,131 @@ mod tests {
             "INVALID_INPUT"
         );
     }
+
+    // The server drops a pattern it cannot read and keeps the rest, which suits
+    // a list pasted into the page. A command names each of its patterns:
+    // `--exclude "$UNSET"` sent one empty pattern, the server stored none, and
+    // the host that was excluded was in scope again with exit 0.
+    #[test]
+    fn a_scope_pattern_that_names_no_host_is_refused_before_it_is_sent() {
+        let preflight = |flag: &str, value: &str| {
+            let parsed =
+                Cli::try_parse_from(["sniper-cli", "scope", "set-scope", flag, value]).unwrap();
+            validate_command_preflight(&parsed.command)
+        };
+        for flag in ["--pattern", "--exclude"] {
+            for value in [
+                "",
+                "   ",
+                "/admin",
+                "https://ops:pw@billing.example.com/",
+                "a.example.com,b.example.com",
+                "a.example.com b.example.com",
+            ] {
+                let error = preflight(flag, value).expect_err(value);
+                assert_eq!(
+                    cli_error_payload("scope.set", &error).code,
+                    "INVALID_INPUT",
+                    "{flag} {value:?}: {error}"
+                );
+            }
+            for value in [
+                "*.example.com",
+                "log-*.example.com",
+                "https://Example.com:8443/app",
+                "[2001:db8::1]:443",
+            ] {
+                preflight(flag, value).unwrap_or_else(|error| panic!("{flag} {value}: {error}"));
+            }
+        }
+    }
+
+    // An empty list in a call said "leave it as it is" where the caller had
+    // written "none": the call answered ok and cleared nothing.
+    #[test]
+    fn a_scope_call_refuses_an_empty_list() {
+        for input in [
+            json!({"patterns": ["*.example.com"], "excludes": []}),
+            json!({"patterns": [], "clear_excludes": true}),
+            json!({"patterns": []}),
+        ] {
+            let error = command_from_operation_input("scope.set", &input)
+                .expect_err("an empty list does not say what to do");
+            assert_eq!(
+                cli_error_payload("scope.set", &error).code,
+                "INVALID_INPUT",
+                "{input}: {error}"
+            );
+        }
+        command_from_operation_input("scope.set", &json!({"clear": true, "clear_excludes": true}))
+            .unwrap();
+    }
+
+    // A UDP listener has no TLS, so one that is switched to UDP has its TLS
+    // turned off. The preview showed the protocol alone.
+    #[test]
+    fn a_listener_switched_to_udp_shows_its_tls_turned_off() {
+        let changes = |extra: &[&str]| {
+            let id = Uuid::from_u128(1).to_string();
+            let mut argv = vec!["sniper-cli", "tcp", "listeners", "set", "--id", id.as_str()];
+            argv.extend_from_slice(extra);
+            let Command::Tcp {
+                command:
+                    TcpCommand::Listeners {
+                        command: TcpListenersCommand::Set(args),
+                    },
+            } = Cli::try_parse_from(argv).unwrap().command
+            else {
+                panic!("not a listener change");
+            };
+            tcp_listener_changes(&args)
+        };
+        assert_eq!(
+            changes(&["--protocol", "udp"]),
+            json!({"protocol": "udp", "tls": "off"})
+        );
+        // What the operator asked for is sent as asked; the server refuses it.
+        assert_eq!(
+            changes(&["--protocol", "udp", "--tls", "decrypt"]),
+            json!({"protocol": "udp", "tls": "decrypt"})
+        );
+        assert_eq!(changes(&["--protocol", "tcp"]), json!({"protocol": "tcp"}));
+        assert_eq!(
+            changes(&["--local-port", "9000"]),
+            json!({"local_port": 9000})
+        );
+    }
+
+    // A selection of templates that is wrong is the caller's input, as a wrong
+    // id for `templates get` is: exit 2, not the exit 1 of a failed command.
+    #[test]
+    fn a_wrong_template_selection_is_bad_input() {
+        for (operation, input) in [
+            ("templates.passive.set_enabled", json!({"enabled": true})),
+            (
+                "templates.passive.set_enabled",
+                json!({"enabled": true, "ids": ["../x"]}),
+            ),
+            (
+                "templates.scan.start",
+                json!({"targets": ["https://example.com"]}),
+            ),
+            (
+                "templates.scan.start",
+                json!({"targets": ["https://example.com"], "ids": ["a/b"]}),
+            ),
+            ("templates.auto.set_templates", json!({"enabled": true})),
+        ] {
+            let error = command_from_operation_input(operation, &input)
+                .and_then(|command| validate_command_preflight(&command))
+                .expect_err("a wrong selection");
+            assert_eq!(
+                cli_error_payload(operation, &error).code,
+                "INVALID_INPUT",
+                "{operation} {input}: {error}"
+            );
+        }
+    }
+
+    use super::{json_value_with_session, tcp_listener_changes, TcpCommand, TcpListenersCommand};
 }

@@ -519,7 +519,10 @@ fn normalize_scope_patterns(patterns: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn normalize_scope_pattern(pattern: &str) -> Option<String> {
+/// The host a scope pattern comes down to, as a settings update stores it, or
+/// `None` when the update leaves the pattern out: a blank, a path with no
+/// host, or a URL that carries a user.
+pub fn normalize_scope_pattern(pattern: &str) -> Option<String> {
     let mut value = pattern.trim().to_ascii_lowercase();
     if value.is_empty() {
         return None;

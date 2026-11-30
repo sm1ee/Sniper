@@ -88,11 +88,13 @@ agent should show that to a reviewer before `--yes`:
 
 ```console
 $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pattern '127.0.0.1:18937' --dry-run
-{"api":{"body":{"scope_patterns":null,"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
+{"api":{"body":{"scope_patterns":["127.0.0.1:18937"],"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"clear_excludes":false,"excludes":[],"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
 ```
 
-Review `input`, not `api.body`. The previewed body shows the request's shape, so
-`scope_patterns` reads `null` there while `input` carries the real patterns.
+`api.body` is what the call sends. A dry run does not read a file or stdin, so
+lines that come from one are named there, not shown. `--pattern` and
+`--exclude` each replace their list; a pattern that names no host is refused
+before anything is sent.
 
 Instead of `--api`, the CLI can take `SNIPER_API_ADDR=http://127.0.0.1:18927`,
 or `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`, from which it finds the running
