@@ -184,6 +184,41 @@ test("no short value ends its own quoting, with or without ANSI-C quoting", () =
   }
 });
 
+// PowerShell reads the ASCII quote and four typographic ones as the quote of
+// a '...' string, and two of them in a row inside it as the second of them.
+// The characters are built here so that no editor can swap one for another.
+const powerShellQuotes = ["'", ...String.fromCharCode(0x2018, 0x2019, 0x201a, 0x201b)];
+function powerShellStrings(command) {
+  const isQuote = index => index < command.length && powerShellQuotes.includes(command[index]);
+  const strings = [];
+  let outside = "";
+  for (let i = 0; i < command.length; i++) {
+    if (!isQuote(i)) {
+      outside += command[i];
+      continue;
+    }
+    let value = "";
+    for (i += 1; ; i++) {
+      assert.ok(i < command.length, "a string is left open");
+      if (!isQuote(i)) value += command[i];
+      else if (isQuote(i + 1)) value += command[++i];
+      else break;
+    }
+    strings.push(value);
+  }
+  return { strings, outside };
+}
+
+for (const q of powerShellQuotes) {
+  test(`PowerShell export keeps U+${q.charCodeAt(0).toString(16).padStart(4, "0")} inside its string`, () => {
+    const raw = `POST /p${q}?k=${q} HTTP/1.1\nHost: example.com\nX-${q}: v${q}\n\nb${q}; calc; ${q}`;
+    const parsed = c.parseRequestForExport(raw, "https", "example.com", "");
+    const { strings, outside } = powerShellStrings(c.requestToPowerShell(parsed));
+    assert.deepEqual(strings, [`https://example.com/p${q}?k=${q}`, "POST", `X-${q}`, `v${q}`, `b${q}; calc; ${q}`]);
+    assert.equal(outside, "Invoke-WebRequest -Uri  `\n  -Method  `\n  -Headers @{=} `\n  -Body ");
+  });
+}
+
 test("continuations join command, option and URL tokens without creating empty arguments", () => {
   const parsed = c.parseCurlCommand("cu\\\nrl \\\n--data-\\\nraw 'body' \\\n'https://example.com/path'");
   assert.ok(parsed && !parsed.error);

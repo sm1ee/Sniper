@@ -34904,7 +34904,9 @@ function requestFormatExportBlockedReason(parsed, format) {
 
 function requestToPowerShell(parsed) {
   if (!parsed || requestFormatExportBlockedReason(parsed, "powershell")) return "";
-  const esc = (s) => s.replace(/'/g, "''");
+  // PowerShell also reads four typographic quotes as the quote of a '...'
+  // string, so each of them ends the string unless it is doubled.
+  const esc = (s) => s.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&");
   const parts = [`Invoke-WebRequest -Uri '${esc(parsed.url)}'`];
   if (parsed.method !== "GET") parts.push(`-Method '${esc(parsed.method)}'`);
   const headerObj = exportableHeaders(parsed.headers, parsed.url);
