@@ -893,12 +893,15 @@ fn library_lookup(
         Some(locator) => LibrarySource::Retained(locator, inner.file_generation),
         None => {
             let mut end = response.body_preview.len().min(MAX_ROW_BYTES);
-            while !response.body_preview.is_char_boundary(end) {
-                end -= 1;
-            }
             if response.body_encoding == crate::model::BodyEncoding::Base64 {
                 // Whole base64 quanta only, so the copy still decodes.
                 end -= end % 4;
+            }
+            // Last, so that no cut falls inside a character. Base64 text has
+            // none past ASCII, but a damaged session file's can, and the
+            // quanta cut then landed inside one and the map's build panicked.
+            while !response.body_preview.is_char_boundary(end) {
+                end -= 1;
             }
             LibrarySource::Resident(
                 response.body_preview[..end].to_string(),
@@ -8182,6 +8185,36 @@ pub(crate) mod tests {
                     "{build} map: a row over the cap is never read, so no map waits for it"
                 );
             }
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        // Base64 text is ASCII, so only a damaged session file holds a
+        // character past it there. The copy of such a body was cut to whole
+        // base64 quanta after it was cut to a character, inside the `é` here,
+        // and the map's build panicked.
+        #[tokio::test]
+        async fn whole_history_map_reads_past_a_damaged_base64_body() {
+            let mut record = body_record("AAAé", 1);
+            record.response.as_mut().unwrap().body_encoding = crate::model::BodyEncoding::Base64;
+            let (store, dir) = fixture_store(&[record], false).await;
+            let reader = store.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                reader.service_map_all_rows_blocking(
+                    Uuid::new_v4(),
+                    crate::service_map_technology::CatalogVersion::V2,
+                    &ListFilters::default(),
+                    false,
+                    None,
+                    &[],
+                    &[],
+                )
+            })
+            .await;
+            assert!(
+                built.is_ok_and(|map| map.is_ok()),
+                "the map's build ended on a body that is not base64"
+            );
             drop(store);
             fs::remove_dir_all(dir).unwrap();
         }
