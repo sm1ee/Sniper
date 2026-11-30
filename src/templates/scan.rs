@@ -338,6 +338,13 @@ impl TemplateScanStore {
         Some((job.id, job.targets.first()?.clone()))
     }
 
+    /// Takes back the mark of an origin the auto scan did not send to after
+    /// all, so that its next sighting queues it again.
+    fn unmark(&self, origin: &str) {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        snapshot.auto.scanned.retain(|scanned| scanned != origin);
+    }
+
     /// Puts an origin back at the head of the auto scan's queue.
     fn requeue(&self, origin: String) {
         let mut snapshot = self.snapshot.lock().unwrap();
@@ -1064,10 +1071,17 @@ pub fn pump(
                 let Some(origin) = snapshot.auto.queued.pop_front() else {
                     return;
                 };
-                let auto = &snapshot.auto;
+                let auto = &mut snapshot.auto;
+                // Marked in the lock that takes it off the queue. In neither
+                // list it looks new to `observe`, which queued it again while
+                // `launch` compiled, and its templates went out twice.
+                if !auto.scanned.contains(&origin) {
+                    auto.scanned.push_back(origin.clone());
+                }
                 (origin, auto.hosts.clone(), auto.rate, auto.concurrency)
             };
             let Ok(target) = parse_target(&origin) else {
+                session.template_scans.unmark(&origin);
                 session.schedule_state_persist();
                 continue;
             };
@@ -1101,13 +1115,10 @@ pub fn pump(
             };
             match launch(&state, &session, plan).await {
                 Ok(_) => {
+                    // The oldest gives way only to an origin that was sent to.
                     let mut snapshot = session.template_scans.snapshot.lock().unwrap();
-                    let auto = &mut snapshot.auto;
-                    if !auto.scanned.contains(&origin) {
-                        auto.scanned.push_back(origin);
-                        if auto.scanned.len() > MAX_AUTO_SCANNED {
-                            auto.scanned.pop_front();
-                        }
+                    if snapshot.auto.scanned.len() > MAX_AUTO_SCANNED {
+                        snapshot.auto.scanned.pop_front();
                     }
                     drop(snapshot);
                     session.schedule_state_persist();
@@ -1116,10 +1127,12 @@ pub fn pump(
                 // A scan the operator started got in first; the host waits
                 // for it to end, as one it takes over from does.
                 Err(_) if session.template_scans.is_running() => {
-                    session.template_scans.requeue(origin);
+                    session.template_scans.requeue(origin.clone());
+                    session.template_scans.unmark(&origin);
                     return;
                 }
                 Err((_, Json(error))) => {
+                    session.template_scans.unmark(&origin);
                     session.schedule_state_persist();
                     session
                         .event_log
@@ -3106,6 +3119,80 @@ mod tests {
         drop(finishing);
         assert_eq!(auto_settled(&session).await.len(), 1);
         server.abort();
+    }
+
+    // The pump takes an origin off the queue, then compiles the templates and
+    // waits for the session before the origin's job exists. Every captured
+    // record of that origin calls `observe` meanwhile.
+    #[tokio::test]
+    async fn a_host_seen_again_while_its_scan_starts_is_sent_to_once() {
+        let (address, log, server) = site(1, false).await;
+        let state = scan_state_with("auto-twice", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        state
+            .templates
+            .set_auto(&["example-auto-config".into()], true)
+            .unwrap();
+        let session = state.session().await;
+        turn_auto(
+            &state,
+            serde_json::json!({"enabled": true, "acknowledged": true, "rate": 50}),
+        )
+        .await;
+        let host = address.to_string();
+        // `launch` waits for this lock, so the job cannot exist yet.
+        let held = state
+            .session_operation_lock(session.id())
+            .await
+            .lock_owned()
+            .await;
+        observe(&state, &session, "http", &host).await;
+        wait_for("the pump to take the origin", || {
+            session.template_scans.snapshot().auto.queued.is_empty()
+        })
+        .await;
+        observe(&state, &session, "http", &host).await;
+        assert!(
+            session.template_scans.snapshot().auto.queued.is_empty(),
+            "an origin whose scan is starting was queued again"
+        );
+        drop(held);
+        wait_for("the auto job", || !auto_jobs(&session).is_empty()).await;
+        let jobs = auto_settled(&session).await;
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        server.abort();
+        let sent = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.path == "/.git/config")
+            .count();
+        assert_eq!(sent, 1);
+    }
+
+    // A scan that could not start sent nothing: its origin is not kept as
+    // sent to, and the next capture of it queues it again.
+    #[tokio::test]
+    async fn an_origin_whose_scan_could_not_start_is_not_kept_as_sent_to() {
+        let state = scan_state_with("auto-unsent", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        state
+            .templates
+            .set_auto(&["example-auto-config".into()], true)
+            .unwrap();
+        // Not the session's current context, so `launch` refuses it.
+        let stale = state
+            .sessions
+            .load_context(state.session().await.id())
+            .unwrap();
+        {
+            let mut snapshot = stale.template_scans.snapshot.lock().unwrap();
+            snapshot.auto.enabled = true;
+            snapshot.auto.queued.push_back("http://127.0.0.1:9".into());
+        }
+        pump(Arc::clone(&state), Arc::clone(&stale)).await;
+        let snapshot = stale.template_scans.snapshot();
+        assert!(snapshot.jobs.is_empty(), "{:?}", snapshot.jobs);
+        assert!(snapshot.auto.queued.is_empty());
+        assert!(snapshot.auto.scanned.is_empty(), "{:?}", snapshot.auto);
     }
 
     #[tokio::test]
