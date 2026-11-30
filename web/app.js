@@ -6473,7 +6473,7 @@ async function recordMainListenerInto(id, { force = false } = {}) {
     if (response.status === 409 && !force && message.includes("proxy activity is still running")) {
       if (activationIntent !== sessionActivationIntent) return;
       showConfirmDialog(
-        `${message}.\n\nMove the proxy anyway? Anything still in flight is cut and will not be recorded.`,
+        `${message}.\n\nMove the proxy anyway? Anything still in flight is cut, and History may not have its answer.`,
         () => {
           if (activationIntent !== sessionActivationIntent) {
             showToast("Canceled because a newer session action was started. Try again from the session's menu.", "error");

@@ -4867,6 +4867,86 @@ impl Drop for KeepsHeldAnswerRecord {
     }
 }
 
+const CLIENT_LEFT_BEFORE_ANSWER_NOTE: &str =
+    "The client's connection ended before the server's answer was read; the request may have reached the server.";
+
+/// What the row of a proxied request is made of before its answer is there.
+struct UnansweredRequest {
+    started_at: chrono::DateTime<Utc>,
+    started: Instant,
+    method: String,
+    scheme: String,
+    host: String,
+    path: String,
+    request: MessageRecord,
+    notes: Vec<String>,
+    original_request: Option<OriginalRequest>,
+    request_version: Option<Version>,
+    color: Option<String>,
+}
+
+/// A proxied request, kept from the moment it is sent until its answer is
+/// read. A row is made of an exchange only when the answer is there. A client
+/// that gives up first takes the request's future with its connection: the
+/// server had the request, perhaps acted on it, and History had no row.
+///
+/// If the wait never comes back, this stores the request alone, with no
+/// status and a note. A forced switch that cuts the tunnel a request came
+/// through ends the wait the same way.
+struct KeepsUnansweredRequest {
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    request: Option<UnansweredRequest>,
+}
+
+impl KeepsUnansweredRequest {
+    /// The wait came back, with an answer or an error: the caller makes the
+    /// row, of what this hands back.
+    fn answered(mut self) -> UnansweredRequest {
+        self.request.take().expect("kept until the wait comes back")
+    }
+}
+
+impl Drop for KeepsUnansweredRequest {
+    fn drop(&mut self) {
+        let Some(mut request) = self.request.take() else {
+            return;
+        };
+        // Nothing runs a task while the runtime goes down.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        request
+            .notes
+            .push(CLIENT_LEFT_BEFORE_ANSWER_NOTE.to_string());
+        let record = with_auto_color(
+            with_record_http_versions(
+                TransactionRecord::http(
+                    request.started_at,
+                    request.method,
+                    request.scheme,
+                    request.host,
+                    request.path,
+                    None,
+                    request.started.elapsed().as_millis() as u64,
+                    request.request,
+                    None,
+                    request.notes,
+                    request.original_request,
+                    None,
+                ),
+                request.request_version,
+                None,
+            ),
+            request.color,
+        );
+        let (state, session) = (self.state.clone(), self.session.clone());
+        spawn_tracked_proxy_task(session.id(), PROXY_WORK_CAPTURE_TASK, async move {
+            store_record_and_scan(&state, &session, record).await;
+        });
+    }
+}
+
 /// Record proxied traffic, unless capture is paused.
 ///
 /// Pausing stops the history filling up while the operator drives the target
@@ -5256,7 +5336,27 @@ async fn execute_streaming_http_exchange(
     // TLS can arrive on either path.
     // Sample the pinned session once immediately before the first exchange.
     let mut peer_capture = peer_capture.freeze(&session).await;
+    // The row's parts wait in the guard and come back with the answer: this
+    // path carries every proxied request, and a copy for each would be waste.
+    let unanswered = KeepsUnansweredRequest {
+        state: state.clone(),
+        session: session.clone(),
+        request: Some(UnansweredRequest {
+            started_at,
+            started,
+            method: method.to_string(),
+            scheme: request.scheme.clone(),
+            host: request.host.clone(),
+            path: path.clone(),
+            request: request_capture,
+            notes,
+            original_request: original_request_capture,
+            request_version: request_http_version,
+            color: request_color.clone(),
+        }),
+    };
     let mut send_result = build_outbound(client).send().await;
+    let mut over_legacy_tls = false;
     if let Err(error) = &send_result {
         if should_retry_over_legacy_tls(error, absolute_uri.scheme_str()) {
             let upstream_insecure = session.runtime.upstream_insecure().await;
@@ -5266,15 +5366,22 @@ async fn execute_streaming_http_exchange(
             {
                 peer_capture.use_attempt(upstream_proxy.route_snapshot());
                 let retried = build_outbound(&legacy_client).send().await;
-                if retried.is_ok() {
-                    notes.push(
-                        "Upstream negotiated only legacy TLS; connected through the platform TLS stack."
-                            .to_string(),
-                    );
-                }
+                over_legacy_tls = retried.is_ok();
                 send_result = retried;
             }
         }
+    }
+    let UnansweredRequest {
+        request: request_capture,
+        mut notes,
+        original_request: original_request_capture,
+        ..
+    } = unanswered.answered();
+    if over_legacy_tls {
+        notes.push(
+            "Upstream negotiated only legacy TLS; connected through the platform TLS stack."
+                .to_string(),
+        );
     }
 
     match send_result {
@@ -5762,6 +5869,7 @@ async fn execute_http_exchange(
         rules,
         retry_timeouts,
         raw_request_headers,
+        request_color.clone(),
     )
     .await;
     exchange.record.color_tag = exchange.record.color_tag.or(request_color);
@@ -5785,6 +5893,7 @@ async fn execute_http_exchange_with_rules(
     response_rules: Vec<MatchReplaceRule>,
     retry_timeouts: Option<RequestTimeouts>,
     raw_request_headers: Option<HeaderMap>,
+    request_color: Option<String>,
 ) -> ExecutedExchange {
     let is_proxied = matches!(peer_capture, SocketPeerCapture::ForwardedHttp(_));
     let request_headers = raw_request_headers.unwrap_or_else(|| {
@@ -6013,6 +6122,26 @@ async fn execute_http_exchange_with_rules(
 
     // Sample the pinned session once immediately before the first exchange.
     let mut peer_capture = peer_capture.freeze(&session).await;
+    // For a proxied request only: what Replay, the Fuzzer or a scan sends is
+    // recorded by the one who sent it. Copies here, because the row's parts
+    // go on into the read of the answer, and this is not the busy path.
+    let unanswered = is_proxied.then(|| KeepsUnansweredRequest {
+        state: state.clone(),
+        session: session.clone(),
+        request: Some(UnansweredRequest {
+            started_at,
+            started,
+            method: method.to_string(),
+            scheme: request.scheme.clone(),
+            host: request.host.clone(),
+            path: path.clone(),
+            request: request_capture.clone(),
+            notes: notes.clone(),
+            original_request: original_request_capture.clone(),
+            request_version: request_http_version,
+            color: request_color,
+        }),
+    });
     let mut send_result = build_outbound(client).send().await;
     if let Err(error) = &send_result {
         // Never retry on the generic legacy TLS client when a Replay target
@@ -6041,7 +6170,7 @@ async fn execute_http_exchange_with_rules(
         }
     }
 
-    finish_buffered_http_exchange(
+    let exchange = finish_buffered_http_exchange(
         state,
         session,
         request,
@@ -6057,7 +6186,12 @@ async fn execute_http_exchange_with_rules(
         peer_capture,
         response_rules,
     )
-    .await
+    .await;
+    // The answer is read, and the caller makes the row of it.
+    if let Some(unanswered) = unanswered {
+        unanswered.answered();
+    }
+    exchange
 }
 
 // Keep response processing separate from dialing so failures after headers can
@@ -7742,7 +7876,8 @@ fn forget_session_task(session_id: Uuid, task_id: Uuid) {
 /// Aborts a session's long-running proxy tasks — HTTPS tunnels, WebSocket relays,
 /// post-capture work. Only for a forced session switch: a browser keeps tunnels
 /// open for minutes, so they never drain on their own. Whatever they were
-/// carrying is cut and not recorded.
+/// carrying is cut. A request that waits for its answer keeps a row with no
+/// answer (`KeepsUnansweredRequest`).
 pub fn abort_session_tracked_tasks(session_id: Uuid) -> usize {
     abort_session_tasks_where(session_id, |_| true)
 }

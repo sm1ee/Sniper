@@ -718,3 +718,93 @@ async fn a_request_whose_client_leaves_while_its_answer_is_held_keeps_its_row() 
         record.notes
     );
 }
+
+/// An origin that takes a request and does not answer it. It says when it
+/// has one.
+async fn silent_origin() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (taken, has_request) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let taken = taken.clone();
+            tokio::spawn(async move {
+                let _ = read_request(&mut stream).await;
+                let _ = taken.send(());
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(stream);
+            });
+        }
+    });
+    (addr, has_request)
+}
+
+// A client that gives up before the server answers takes the request's future
+// with its connection, and nothing was recorded: the server had the request,
+// and History had no row for it. So with Intercept off, where the answer is
+// streamed, and with it on, where the answer is read whole first.
+#[tokio::test]
+async fn a_request_whose_client_leaves_before_the_answer_keeps_its_row() {
+    for intercept in [false, true] {
+        let (origin, mut has_request) = silent_origin().await;
+        let (state, proxy) = start_proxy("wire-unanswered").await;
+        let session = state.session().await;
+        session
+            .runtime
+            .update(RuntimeSettingsUpdate {
+                intercept_enabled: Some(intercept),
+                intercept_scope_only: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "POST http://{origin}/unanswered HTTP/1.1\r\nHost: {origin}\r\nContent-Length: 4\r\n\r\nbody"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        if intercept {
+            let mut held = Vec::new();
+            for _ in 0..500 {
+                held = session.intercepts.list().await;
+                if !held.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let held = held.first().expect("the request is held");
+            let request = session.intercepts.get(held.id).await.unwrap().request;
+            session
+                .intercepts
+                .forward(held.id, request, false)
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), has_request.recv())
+            .await
+            .expect("the origin has the request");
+
+        drop(client);
+
+        let record = record_for(&state, "/unanswered").await;
+        assert_eq!(
+            (record.status, record.response.is_none()),
+            (None, true),
+            "intercept: {intercept}"
+        );
+        assert_eq!(record.request.body_preview, "body");
+        assert!(
+            record
+                .notes
+                .iter()
+                .any(|note| note.contains("before") && note.contains("answer")),
+            "intercept: {intercept}: {:?}",
+            record.notes
+        );
+    }
+}

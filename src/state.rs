@@ -1766,7 +1766,8 @@ impl AppState {
                         // responses, and the long-running tasks behind HTTPS tunnels
                         // and WebSocket relays. A browser keeps tunnels open for
                         // minutes, so none of this drains on its own. Whatever they
-                        // were carrying is cut and never recorded.
+                        // were carrying is cut. A request that waits for its
+                        // answer keeps a row with no answer.
                         crate::proxy::wait_for_session_proxy_work_to_finish(
                             session_id,
                             SESSION_SWITCH_FORCE_TIMEOUT,
