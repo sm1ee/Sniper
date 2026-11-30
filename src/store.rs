@@ -757,16 +757,17 @@ fn parameter_body(
             None
         }
         (None, Some(locator), Some(file)) => {
-            *budget -= locator.len as usize;
-            let current = validate_service_map_body_locator(
+            // Checked before it is charged: a row that is not read must not
+            // take from the rows after it.
+            validate_service_map_body_locator(
                 &inner.blocking_read(),
                 &row.key,
                 file_generation,
                 locator,
-            );
-            current.ok().and_then(|_| {
-                crate::service_map_parameters::read_request_body(file, locator, row.key.record_id)
-            })
+            )
+            .ok()?;
+            *budget -= locator.len as usize;
+            crate::service_map_parameters::read_request_body(file, locator, row.key.record_id)
         }
         _ => Some(String::new()),
     }
@@ -8100,6 +8101,49 @@ pub(crate) mod tests {
                 .await;
             assert_eq!((read.rows, read.unread_bodies), (1, 0));
             assert_eq!(read.parameters[0].name, "page");
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn parameter_read_charges_only_a_row_it_reads() {
+            use crate::service_map_parameters::MAX_TOTAL_BODY_BYTES;
+            let row = api_record(1, "POST", "/b", "name=kim", 0);
+            let (store, dir) = fixture_store(&[row], true).await;
+            let (mut row, current) = {
+                let inner = store.inner.read().await;
+                let generation = store.saved_cursor_generation;
+                (
+                    parameter_row(&inner, 0, Uuid::new_v4(), generation, None),
+                    inner.file_generation,
+                )
+            };
+            let size = row.locator.unwrap().len as usize;
+            let reader = store.clone();
+            let (replaced, read) = tokio::task::spawn_blocking(move || {
+                let mut file = reader.transactions_file();
+                let mut budget = MAX_TOTAL_BODY_BYTES;
+                let mut body = |generation| {
+                    let body = parameter_body(
+                        &reader.inner,
+                        file.as_mut(),
+                        generation,
+                        &mut budget,
+                        &mut row,
+                    );
+                    (body, budget)
+                };
+                // A file that has replaced the row's own, then the row's own.
+                (body(Uuid::new_v4()), body(current))
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                replaced,
+                (None, MAX_TOTAL_BODY_BYTES),
+                "a row that cannot be verified is not read, so it takes nothing"
+            );
+            assert_eq!(read, (Some("name=kim".into()), MAX_TOTAL_BODY_BYTES - size));
             drop(store);
             fs::remove_dir_all(dir).unwrap();
         }
