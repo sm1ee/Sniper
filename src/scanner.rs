@@ -2218,8 +2218,18 @@ fn connection_string_password_match(body: &str) -> Option<(std::ops::Range<usize
             let of_an_object = |at: usize| body[..at].ends_with('.');
             let whole = captures.get(0).expect("whole match");
             let value = captures["value"].trim_matches(['"', '\'']);
+            // A page that shows how to write the string puts a stand-in where
+            // the password goes: a value that names the field (`myPassword`),
+            // a template's variable (`${DB_PASS}`), or `<password>`, which a
+            // page escapes. The Password rule passes over the same values.
+            let lower = value.to_ascii_lowercase();
+            let stands_in = lower.contains("password")
+                || lower.contains("passwd")
+                || lower.starts_with("&lt")
+                || value.starts_with("${");
             !of_an_object(whole.start())
                 && !of_an_object(captures.name("key").expect("password key").start())
+                && !stands_in
                 && !secret_candidate_is_masked(value)
                 && !secret_candidate_is_placeholder(value)
         })
@@ -10093,6 +10103,38 @@ mod tests {
                 .any(|title| title == "Connection string with password detected in response"),
             "{titles:?}"
         );
+    }
+
+    // A page that shows how to write a connection string puts a stand-in
+    // where the password goes.
+    #[test]
+    fn a_stand_in_for_a_connection_strings_password_is_not_a_password() {
+        for body in [
+            "<pre>Server=myServerAddress;Database=myDataBase;User Id=myUsername;Password=myPassword;</pre>",
+            "<pre>Server=db01;Database=app;User Id=sa;Password=&lt;password&gt;;</pre>",
+            "<pre>Server=db01;Database=app;User Id=sa;Password=${DB_PASS}</pre>",
+            r#"<input placeholder="Server=localhost;Database=master;User Id=sa;Password=yourStrong(!)Password">"#,
+        ] {
+            let titles = scan_titles("/docs/database", "text/html", body, 200);
+            assert!(
+                !titles.iter().any(|title| title.starts_with("Connection string")
+                    || title == "Password detected in response"),
+                "{body}: {titles:?}"
+            );
+        }
+        // A real password on such a page is still one, and may begin with `$`
+        // or be quoted in braces, as ODBC quotes a value.
+        for password in ["Pr0d-Passw0rd!", "$7kQ-vT2p9Lm", "{Pr0d-Passw0rd!}"] {
+            let body =
+                format!("<pre>Server=db01;Database=app;User Id=sa;Password={password};</pre>");
+            let titles = scan_titles("/docs/database", "text/html", &body, 200);
+            assert!(
+                titles
+                    .iter()
+                    .any(|title| title == "Connection string with password detected in response"),
+                "{body}: {titles:?}"
+            );
+        }
     }
 
     #[test]
