@@ -761,12 +761,10 @@ pub(crate) fn response_is_snipers_own(record: &TransactionRecord) -> bool {
     if body.is_empty() {
         return false;
     }
-    record.notes.iter().any(|note| {
-        (note.starts_with("Upstream request failed")
-            || note.starts_with("Proxy rejected ")
-            || note.starts_with("Request dropped"))
-            && note.contains(body)
-    })
+    // Whatever the note begins with. The proxy writes such an answer in a
+    // dozen places, each in its own words: a dropped response, a WebSocket
+    // handshake it refused, a method or an encoding it cannot pass on.
+    record.notes.iter().any(|note| note.contains(body))
 }
 
 /// Run all passive scan rules against a transaction record, respecting config.
@@ -12586,5 +12584,87 @@ mod tests {
         }
         // A password with an encoded slash in it is still a password.
         assert!(reported("/proxy?u=http://admin:pa%2Fss@db.example.com/"));
+    }
+
+    // Sniper answers in its own words for more than an upstream that failed:
+    // a response dropped in intercept, a WebSocket handshake it refused, a
+    // method or a transfer encoding it cannot pass on. Each time a note of
+    // the record says what the body says. Only three kinds of note counted,
+    // so a custom rule or a passive template judged the others as the
+    // target's.
+    #[test]
+    fn every_answer_sniper_writes_is_known_as_its_own() {
+        let own = |body: &str, notes: Vec<String>| {
+            let mut record = make_record(
+                vec![],
+                vec![
+                    ("content-type", "text/plain; charset=utf-8"),
+                    ("content-length", "64"),
+                ],
+                body,
+                502,
+            );
+            record.notes = notes;
+            response_is_snipers_own(&record)
+        };
+        // The body, and the note the proxy writes with it.
+        for (body, note) in [
+            (
+                "Response dropped in intercept.",
+                "Response dropped in intercept.",
+            ),
+            (
+                "Request dropped in intercept.",
+                "Request dropped in intercept.",
+            ),
+            (
+                "WebSocket connect failed: tcp connect error",
+                "WebSocket connect failed: tcp connect error",
+            ),
+            (
+                "WebSocket upgrade requests must use GET",
+                "Invalid WebSocket handshake: WebSocket upgrade requests must use GET",
+            ),
+            (
+                "Invalid WebSocket handshake: missing Sec-WebSocket-Key",
+                "Invalid WebSocket handshake: missing Sec-WebSocket-Key",
+            ),
+            (
+                "Invalid WebSocket handshake response: Sec-WebSocket-Accept does not match",
+                "Invalid WebSocket handshake response: Sec-WebSocket-Accept does not match",
+            ),
+            (
+                "Invalid HTTP method: invalid HTTP method",
+                "Invalid HTTP method: invalid HTTP method",
+            ),
+            (
+                "failed to build upstream URI: invalid uri character",
+                "failed to build upstream URI: invalid uri character",
+            ),
+            (
+                "Unsupported upstream response transfer encoding: unsupported Transfer-Encoding chain: gzip, chunked",
+                "Unsupported upstream response transfer encoding: unsupported Transfer-Encoding chain: gzip, chunked",
+            ),
+            (
+                "Failed to read upstream response body: error decoding response body",
+                "Failed to read upstream response body: error decoding response body",
+            ),
+            (
+                "Upstream request failed: connection refused",
+                "Upstream request failed: connection refused",
+            ),
+            (
+                "Refusing to forward to avoid a proxy loop.",
+                "Proxy rejected request: Refusing to forward to avoid a proxy loop. Repeats of it are not listed.",
+            ),
+        ] {
+            assert!(own(body, vec![note.to_string()]), "{note}");
+            // The same line from the target has no such note with it.
+            assert!(!own(body, Vec::new()), "{body}");
+            assert!(
+                !own(body, vec!["Rule (response): synthetic".to_string()]),
+                "{body}"
+            );
+        }
     }
 }
