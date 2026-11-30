@@ -1086,6 +1086,21 @@ pub fn pump(
                 session.schedule_state_persist();
                 continue;
             };
+            // Asked again here, not only when the origin was queued: the queue
+            // is saved with the session, and an address that waited in it over
+            // a restart may now be one Sniper itself listens on.
+            if crate::proxy::targets_own_listener(
+                &state,
+                &session,
+                &target.scheme,
+                &target.authority,
+            )
+            .await
+            {
+                session.template_scans.unmark(&origin);
+                session.schedule_state_persist();
+                continue;
+            }
             let mut warnings = Vec::new();
             if !excluded.is_empty() {
                 let risks: Vec<String> = excluded
@@ -3303,6 +3318,32 @@ mod tests {
         assert!(snapshot.jobs.is_empty(), "{:?}", snapshot.jobs);
         assert!(snapshot.auto.queued.is_empty());
         assert!(snapshot.auto.scanned.is_empty(), "{:?}", snapshot.auto);
+    }
+
+    // The queue is saved with the session. An origin that waited in it over a
+    // restart may by now be an address Sniper itself listens on.
+    #[tokio::test]
+    async fn a_queued_origin_that_became_snipers_own_is_not_sent_to() {
+        let (address, log, server) = site(1, false).await;
+        let state = scan_state_with("auto-own", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        state
+            .templates
+            .set_auto(&["example-auto-config".into()], true)
+            .unwrap();
+        let session = state.session().await;
+        {
+            let mut snapshot = session.template_scans.snapshot.lock().unwrap();
+            snapshot.auto.enabled = true;
+            snapshot.auto.queued.push_back(format!("http://{address}"));
+        }
+        state.set_active_proxy_addr(address).await;
+        pump(Arc::clone(&state), Arc::clone(&session)).await;
+        let snapshot = session.template_scans.snapshot();
+        assert!(snapshot.jobs.is_empty(), "{:?}", snapshot.jobs);
+        assert!(snapshot.auto.queued.is_empty());
+        assert!(snapshot.auto.scanned.is_empty(), "{:?}", snapshot.auto);
+        server.abort();
+        assert!(log.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
