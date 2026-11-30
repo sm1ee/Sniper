@@ -166,6 +166,27 @@ test("fallback text-node search shares original offsets across highlighted eleme
   assert.equal(result.firstMatch.textContent, "İ");
 });
 
+// WebKit ends a composition before the keydown of the Enter that confirms it:
+// the event says isComposing false, and only keyCode 229 tells it apart.
+test("Enter that confirms an input method's text does not move to the next match", () => {
+  let keydown;
+  const moves = [];
+  const input = { value: "query", addEventListener(type, listener) { assert.equal(type, "keydown"); keydown = listener; } };
+  const view = { nextSearchMatch: () => moves.push("next"), prevSearchMatch: () => moves.push("previous") };
+  loadFunctions(["bindSearchInputMatchNav"]).bindSearchInputMatchNav(input, () => view, () => null);
+  const press = event => {
+    let prevented = false;
+    keydown({ key: "Enter", isComposing: false, preventDefault() { prevented = true; }, ...event });
+    return prevented;
+  };
+  assert.equal(press({ keyCode: 229 }), false);
+  assert.equal(press({ isComposing: true, keyCode: 229 }), false);
+  assert.deepEqual(moves, []);
+  assert.equal(press({ keyCode: 13 }), true);
+  assert.equal(press({ keyCode: 13, shiftKey: true }), true);
+  assert.deepEqual(moves, ["next", "previous"]);
+});
+
 test("fallback search after expanding Unicode highlights the displayed character", () => {
   const { result, marked } = domSearch(["İ", "x"], "x");
   assert.equal(result.count, 1);

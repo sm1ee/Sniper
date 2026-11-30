@@ -30495,7 +30495,9 @@ function initReplayResponseCMSearchNavigation() {
 function bindSearchInputMatchNav(input, getCodeView, getFallbackView) {
   if (!input) return;
   input.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+    // WebKit ends a composition before the keydown of the Enter that confirms
+    // it, so isComposing is false there and keyCode 229 is what tells it apart.
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return;
     if (!input.value) return;
     const cv = getCodeView?.();
     if (cv) {
