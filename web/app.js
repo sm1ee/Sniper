@@ -31248,13 +31248,21 @@ function normalizeHostForMatching(host) {
   }
   const hostOnly = value.split(/[/?#]/, 1)[0].trim();
   const normalized = hostWithoutPort(hostOnly).toLowerCase().replace(/\.$/, "");
-  // Match src/scope.rs: canonicalize valid IPv6 literals (e.g. 0:0:0:0:0:0:0:1 -> ::1)
-  // while leaving glob patterns untouched.
-  if (normalized.includes(":") && !normalized.includes("*") && typeof URL === "function") {
+  // Match src/scope.rs, which writes an IP literal as
+  // IpAddr::to_canonical().to_string(): an IPv6 address in its short form
+  // (0:0:0:0:0:0:0:1 -> ::1), and an IPv4-mapped one as the IPv4 address it
+  // stands for (::ffff:1.2.3.4 -> 1.2.3.4). URL is given only what an IPv6
+  // literal is made of: it reads `x@[::1` as a user name and the host ::1, and
+  // a glob pattern stays as written.
+  if (normalized.includes(":") && /^[0-9a-f:.]+$/.test(normalized) && typeof URL === "function") {
     try {
       const canonical = new URL(`http://[${normalized}]/`).hostname;
       if (canonical.startsWith("[") && canonical.endsWith("]")) {
-        return canonical.slice(1, -1);
+        const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(canonical.slice(1, -1));
+        if (!mapped) return canonical.slice(1, -1);
+        const high = parseInt(mapped[1], 16);
+        const low = parseInt(mapped[2], 16);
+        return [high >> 8, high & 255, low >> 8, low & 255].join(".");
       }
     } catch (_) {}
   }
