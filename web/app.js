@@ -18611,6 +18611,9 @@ function renderTarget() {
           const schemes = Array.isArray(host.schemes) ? host.schemes.map(String).filter(Boolean) : [];
           const requestCount = Number.isFinite(Number(host.request_count)) ? Number(host.request_count) : 0;
           const expanded = state.targetExpandedHosts.has(hostName);
+          // A folded host's paths stay out of the page. They were most of the
+          // tree on a large session, and unfolding draws them from the site map.
+          const drawnPaths = expanded ? paths : [];
           return `
             <section class="target-host-card">
               <button
@@ -18629,7 +18632,7 @@ function renderTarget() {
                 </div>
               </button>
               <div class="target-path-list" ${expanded ? "" : "hidden"}>
-                ${paths.map((path) => {
+                ${drawnPaths.map((path) => {
                   const methods = Array.isArray(path.methods) ? path.methods.map(String) : [];
                   const noteCount = Number.isFinite(Number(path.note_count)) ? Number(path.note_count) : 0;
                   // Older servers omit provenance: their paths are all captured.

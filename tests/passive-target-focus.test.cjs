@@ -213,6 +213,30 @@ test("a tree drawn for one session is drawn again for another that would draw th
   }
 });
 
+// On a large session the paths of folded hosts were most of the tree.
+test("only an unfolded host has its paths in the tree", () => {
+  const f = targetFixture();
+  const cards = () => f.tree.innerHTML.split('<section class="target-host-card">').slice(1);
+  assert.doesNotMatch(f.tree.innerHTML, /target-path-item/);
+  f.button("two.example.com").click();
+  assert.doesNotMatch(cards()[0], /target-path-item/);
+  assert.match(cards()[1], /<div class="target-path-item">\s*<div class="target-path-title">\/display-only</);
+  f.button("two.example.com").click();
+  assert.doesNotMatch(f.tree.innerHTML, /target-path-item/);
+  assert.match(cards()[1], /1 captured request · 1 path · https/);
+});
+
+test("unfolding a host draws the paths that the last read brought", () => {
+  const f = targetFixture();
+  const before = f.counts();
+  f.setHosts(["one.example.com", "two.example.com"]);
+  f.state.targetSiteMap[1].paths[0].status = 404;
+  f.render();
+  assert.deepEqual(f.counts(), before);
+  f.button("two.example.com").click();
+  assert.match(f.tree.innerHTML, /Captured · GET · 404 · Last captured: inert/);
+});
+
 test("periodic refresh that draws the tree again preserves host focus even after forced scope-draft sync", () => {
   const f = targetFixture();
   const old = f.button("two.example.com");
@@ -439,7 +463,7 @@ test("Recon discoveries show provenance without implying captured traffic or a l
     captured: false, discovered: true, last_seen: "discovery-time",
     recon_sources: ["wayback", "<script>"], recon_kinds: ["history", "candidate"],
   }];
-  f.render();
+  f.button("example.com").click();
   assert.match(f.tree.innerHTML, /0 captured requests/);
   assert.match(f.tree.innerHTML, /Recon discovery · not captured/);
   assert.match(f.tree.innerHTML, /Last discovered: discovery-time/);
@@ -452,7 +476,7 @@ test("captured paths with Recon evidence retain captured status and source label
   Object.assign(f.state.targetSiteMap[0].paths[0], {
     captured: true, discovered: true, recon_sources: ["crawler"], recon_kinds: ["live"],
   });
-  f.render();
+  f.button("example.com").click();
   assert.match(f.tree.innerHTML, /Captured \+ Recon · GET · 200 · Last captured: inert/);
   assert.match(f.tree.innerHTML, /Recon: crawler · live/);
   assert.doesNotMatch(f.tree.innerHTML, /not captured/);
@@ -460,6 +484,7 @@ test("captured paths with Recon evidence retain captured status and source label
 
 test("legacy sitemap responses remain captured and empty state offers Recon", () => {
   const f = targetFixture(["example.com"]);
+  f.button("example.com").click();
   assert.match(f.tree.innerHTML, /Captured · GET · 200 · Last captured: inert/);
   f.setHosts([]);
   f.render();
