@@ -145,11 +145,13 @@ pub(crate) fn decode_parameter_body(
             use base64::Engine;
             // Decode a bounded base64 prefix (4 base64 chars -> 3 raw bytes).
             let max_b64_chars = (MAX_BODY_BYTES / 3 + 1) * 4;
-            let cleaned: String = body_preview
+            // Bytes, not text: as text a damaged body's byte past ASCII took
+            // two, and the cut to whole quanta below could fall inside it and
+            // panic.
+            let cleaned: Vec<u8> = body_preview
                 .bytes()
                 .filter(|b| !b.is_ascii_whitespace())
                 .take(max_b64_chars)
-                .map(char::from)
                 .collect();
             let usable_len = (cleaned.len() / 4) * 4;
             if usable_len == 0 {
@@ -813,6 +815,17 @@ mod tests {
             &encoded,
             &BodyEncoding::Base64,
             Some("application/octet-stream")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_damaged_base64_body_is_unreadable_without_a_panic() {
+        // Not base64: the cut to whole quanta falls after the first byte of `é`.
+        assert!(decode_parameter_body(
+            "AAAé",
+            &BodyEncoding::Base64,
+            Some("multipart/form-data; boundary=x")
         )
         .is_none());
     }
