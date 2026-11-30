@@ -5377,17 +5377,25 @@ fn percent_decode(value: &str) -> String {
 /// (`\/error_mysql`), and the rules read it as the server's words: the path
 /// `/error_mysql` became a MySQL error and `/.svn/entries` an exposed file.
 /// Lower-cased, as sent and decoded, with JSON's escaped slashes and HTML's
-/// escaped ampersands.
+/// escaped ampersands, and without the slash it begins with.
 fn request_target_forms(record: &TransactionRecord) -> Vec<String> {
     let target = record.path.split('#').next().unwrap_or(&record.path);
     let path = target.split('?').next().unwrap_or(target);
     let mut forms = Vec::new();
     for value in [target, path] {
-        for form in [value.to_string(), percent_decode(value)] {
-            let form = form.to_ascii_lowercase();
-            forms.push(form.replace('/', "\\/"));
-            forms.push(form.replace('&', "&amp;"));
-            forms.push(form);
+        // A framework names the path it could not route without its leading
+        // slash: "The route database.sqlite could not be found." A path of
+        // one word (`/mysql`) keeps its slash: without it the path is that
+        // word alone, and a real error says the word too.
+        let bare = Some(value.trim_start_matches('/'))
+            .filter(|bare| bare.bytes().any(|byte| !byte.is_ascii_alphanumeric()));
+        for value in std::iter::once(value).chain(bare) {
+            for form in [value.to_string(), percent_decode(value)] {
+                let form = form.to_ascii_lowercase();
+                forms.push(form.replace('/', "\\/"));
+                forms.push(form.replace('&', "&amp;"));
+                forms.push(form);
+            }
         }
     }
     // `/` or `/a` is all over a page; a target that short cannot tell a
@@ -12484,5 +12492,58 @@ mod tests {
         for title in [connection, password] {
             assert!(titles.iter().any(|found| found == title), "{titles:?}");
         }
+    }
+
+    // A framework names the path it could not route without its leading
+    // slash: Laravel's JSON 404 and Django's debug 404 do.
+    #[test]
+    fn rules_do_not_read_a_target_repeated_without_its_slash() {
+        let errors = |path: &str, content_type: &str, body: &str, status: u16| -> Vec<String> {
+            let mut record =
+                make_record(vec![], vec![("content-type", content_type)], body, status);
+            record.path = path.into();
+            findings_for_rule(&record, "error")
+                .into_iter()
+                .map(|finding| finding.title)
+                .collect()
+        };
+        for (path, content_type, body) in [
+            (
+                "/database.sqlite",
+                "application/json",
+                r#"{"message":"The route database.sqlite could not be found."}"#,
+            ),
+            (
+                "/error_mysql",
+                "text/html",
+                "<h1>Page not found <span>(404)</span></h1><p>The current path, <code>error_mysql</code>, didn't match any of these.</p>",
+            ),
+        ] {
+            assert_eq!(
+                errors(path, content_type, body, 404),
+                Vec::<String>::new(),
+                "{path}"
+            );
+        }
+        // What the server says of its own is still read: at the same path,
+        // and at a path of one word, which a real error says as well.
+        assert_eq!(
+            errors(
+                "/database.sqlite",
+                "application/json",
+                r#"{"message":"SQLSTATE[HY000]: General error: 1 no such table: users (Connection: sqlite, SQL: select * from users)"}"#,
+                500
+            ),
+            ["SQLite error disclosure in error response"]
+        );
+        assert_eq!(
+            errors(
+                "/mysql",
+                "text/html",
+                "<b>Warning</b>: mysql_connect(): Access denied for user 'app'@'localhost'",
+                500
+            ),
+            ["MySQL error disclosure in error response"]
+        );
     }
 }
