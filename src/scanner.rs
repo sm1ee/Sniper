@@ -557,7 +557,9 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // than one comment.
         ("server", title) if title.ends_with("version disclosure") => finding.evidence.clone(),
         ("cors", _) => finding.evidence.clone(),
-        ("info", title) if title.starts_with("HTML comment") => finding.evidence.clone(),
+        ("info", title) if title.starts_with("HTML comment") || is_comment_finding(title) => {
+            finding.evidence.clone()
+        }
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
         ("auth", "Possible open redirect") => endpoint(),
@@ -584,14 +586,20 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
     "JSP source code in response",
     "ASP source code in response",
     "ColdFusion source code in response",
-    "Server-side include directive in response",
-    "Server-side code in HTML comment",
-    "SQL query in HTML comment",
     "Database dump exposed",
     "Storage bucket listing exposed",
     "Password hash file exposed",
     "Log file exposed",
 ];
+
+/// Whether a finding is of a comment in a page: an include directive, or
+/// the code or the query a comment holds. A comment in a shared template is
+/// on every page of a site. It is one issue wherever it is seen, as a comment
+/// the keyword rule reports is, so the finding's evidence is the comment and
+/// nothing of the page after it.
+fn is_comment_finding(title: &str) -> bool {
+    title.ends_with("in HTML comment") || title == "Server-side include directive in response"
+}
 
 /// Scans retained records again with the current rules, for a session whose
 /// findings came from older ones. Keeps the first finding of each issue in the
@@ -4749,13 +4757,19 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
                 detail: &str,
                 start: usize,
                 len: usize| {
+        let mut evidence = evidence_window(body, start, len, 0, 100);
+        if is_comment_finding(&title) {
+            if let Some(end) = evidence.find("-->") {
+                evidence = &evidence[..end + 3];
+            }
+        }
         let mut finding = make_finding(
             record,
             severity,
             "info",
             title,
             detail,
-            truncate_evidence(evidence_window(body, start, len, 0, 100), 120),
+            truncate_evidence(evidence, 120),
         );
         let line = response.headers.len()
             + 3
@@ -13213,5 +13227,53 @@ mod tests {
         ] {
             assert!(query(comment), "{comment}");
         }
+    }
+
+    // A comment in a shared template is on every page of a site. It is one
+    // issue, as a comment the keyword rule reports is, and was a finding for
+    // each page.
+    #[test]
+    fn a_comment_every_page_carries_is_one_finding() {
+        let page = |text: &str, table: &str| {
+            format!(
+                r#"<html><body><h1>{text}</h1><!--#include virtual="/includes/menu.html" --><p>{text} again</p><footer><!-- $rows = mysql_query("SELECT * FROM {table}") --></footer><p>{text} once more</p></body></html>"#
+            )
+        };
+        let counts = |pages: [(&str, String); 2]| {
+            let mut rescan = Rescan::new(ScannerConfig::default());
+            for (path, body) in pages {
+                let mut record =
+                    make_record(vec![], vec![("content-type", "text/html")], &body, 200);
+                record.path = path.into();
+                rescan.scan(&record);
+            }
+            let found = rescan.finish().0;
+            [
+                "Server-side include directive in response",
+                "Server-side code in HTML comment",
+                "SQL query in HTML comment",
+            ]
+            .map(|title| {
+                found
+                    .iter()
+                    .filter(|finding| finding.title == title)
+                    .count()
+            })
+        };
+        assert_eq!(
+            counts([
+                ("/products", page("Shoes", "users")),
+                ("/contact", page("Write to us", "users")),
+            ]),
+            [1, 1, 1]
+        );
+        // Another comment is another issue.
+        assert_eq!(
+            counts([
+                ("/products", page("Shoes", "users")),
+                ("/contact", page("Write to us", "orders")),
+            ]),
+            [1, 2, 2]
+        );
     }
 }
