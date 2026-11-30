@@ -23583,6 +23583,10 @@ async function sendReplay() {
         setReplayRequestEditorText(replayRequestEditorText(requestText), { preserveSelection: true });
       }
       scheduleWorkspaceStateSave();
+      // The parse changes nothing but a Content-Length that is not the body's
+      // length. The editor kept the one the operator typed, so say that it is
+      // not the one sent.
+      showToast(`Content-Length set to ${headerValue(request.headers, "content-length")}, the length of the body.`, "info", 4000);
     }
     target = getRepeaterTargetConfig(tab, request);
   } catch (e) {
