@@ -723,6 +723,13 @@ pub async fn start_attack(
         *slot = Some(RunningSlot::Starting(attack_id));
         stale
     };
+    // Before the first await: a caller that goes away there must not leave
+    // the slot taken, under an id nobody was told and so nobody can stop.
+    let mut starting_guard = StartingSlotGuard {
+        store: &session.fuzzer,
+        id: attack_id,
+        armed: true,
+    };
     if let Some(finished_id) = stale_finished_id {
         session
             .fuzzer
@@ -733,11 +740,6 @@ pub async fn start_attack(
             })
             .await;
     }
-    let mut starting_guard = StartingSlotGuard {
-        store: &session.fuzzer,
-        id: attack_id,
-        armed: true,
-    };
 
     let started_at = Utc::now();
     let mut record = FuzzerAttackRecord {
@@ -3068,6 +3070,48 @@ mod tests {
         assert!(result.transaction_id.is_some());
         assert_eq!(session.store.len().await, 1);
         server.await.unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A start that finds a finished worker's handle in the slot ends that
+    // worker's record before it goes on. It had taken the slot by then and
+    // did not yet guard it: a caller that went away at that await left the
+    // session unable to start an attack again.
+    #[tokio::test]
+    async fn a_start_whose_caller_goes_away_gives_the_slot_back() {
+        use futures_util::FutureExt as _;
+        let (state, session, data_dir) = scratch_state("start-dropped").await;
+        let (cancel, _cancelled) = watch::channel(false);
+        let task = tokio::spawn(async {});
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        *session.fuzzer.running.lock().unwrap() = Some(RunningSlot::Active(RunningAttack {
+            id: Uuid::new_v4(),
+            cancel,
+            task,
+        }));
+        // The start waits for this to end the finished worker's record.
+        let writing = session.fuzzer.attacks.write().await;
+        let starting = start_attack(
+            state,
+            Arc::clone(&session),
+            local_template("127.0.0.1:9".parse().unwrap(), "/$payload$"),
+            vec!["a".to_string()],
+            None,
+            None,
+            None,
+            FuzzerAttackOptions {
+                attack_type: FuzzerAttackType::BatteringRam,
+                url_encode: true,
+                concurrency: 1,
+                delay: None,
+                stop_match: None,
+            },
+        );
+        assert!(starting.now_or_never().is_none());
+        drop(writing);
+        assert!(!session.fuzzer.is_running());
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
