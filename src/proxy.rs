@@ -564,6 +564,7 @@ async fn serve_listener(
         let (abort, registration) = AbortHandle::new_pair();
         remember_proxy_connection(connection_id, owner, abort);
         tokio::spawn(async move {
+            let _connection = ForgetsConnection(connection_id);
             let service = service_fn(move |request| {
                 // A dual-stack `[::]` listener sees IPv4 clients as `::ffff:a.b.c.d`.
                 CLIENT_ADDRESS.scope(
@@ -580,7 +581,6 @@ async fn serve_listener(
             if let Ok(Err(error)) = Abortable::new(connection, registration).await {
                 warn!(%peer_addr, ?error, "proxy connection failed");
             }
-            forget_proxy_connection(connection_id);
         });
     }
 }
@@ -7641,14 +7641,29 @@ where
     let client = current_client_address();
     tokio::spawn(async move {
         let _session_owner = session_owner;
+        let _connection = ForgetsConnection(connection_id);
+        let _task = SessionTaskRegistration {
+            session_id,
+            task_id: connection_id,
+        };
         let work = Abortable::new(future, registration);
         let _ = match client {
             Some(address) => CLIENT_ADDRESS.scope(address, work).await,
             None => work.await,
         };
-        forget_session_task(session_id, connection_id);
-        forget_proxy_connection(connection_id);
     });
+}
+
+/// Takes a connection off the list when its task ends, however it ends. A
+/// task that panics unwinds past whatever follows its work: its entry stayed,
+/// counted as a live connection, and a shutdown waited for it until its time
+/// was up.
+struct ForgetsConnection(Uuid);
+
+impl Drop for ForgetsConnection {
+    fn drop(&mut self) {
+        forget_proxy_connection(self.0);
+    }
 }
 
 fn remember_session_task(
@@ -11082,6 +11097,30 @@ mod tests {
             "aborting the task must release the session"
         );
         assert_eq!(describe_session_proxy_work(session_id), "");
+    }
+
+    // A task that panics unwinds past whatever follows its work. What it
+    // left behind kept counting as a live connection, which a shutdown waits
+    // for until its time is up.
+    #[tokio::test]
+    async fn a_tracked_task_that_panics_leaves_no_connection_behind() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let session_id = Uuid::new_v4();
+        let left = || connections_where(|owner| owner == ConnectionOwner::SessionTask(session_id));
+        spawn_tracked_proxy_task(session_id, PROXY_WORK_CAPTURE_TASK, async move {
+            panic!("a task of this test panics");
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session_has_active_proxy_work(session_id) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(left().len(), 0, "the connection is still listed");
+        assert_eq!(
+            abort_session_tracked_tasks(session_id),
+            0,
+            "its abort handle is still kept"
+        );
     }
 
     #[test]
