@@ -702,6 +702,38 @@ fn is_binary_body(msg: &MessageRecord) -> bool {
     msg.body_encoding == BodyEncoding::Base64
 }
 
+/// A text answer that is kept as Base64 because it is not UTF-8, such as a
+/// page in EUC-KR, as text: its bytes read lossily, as the Service Map reads
+/// them. Every rule looks for ASCII, which those encodings keep. None for a
+/// body that is UTF-8 already, for one whose type is not text (an image, a
+/// download, an Office file, gRPC's framed JSON), and for one that is still
+/// compressed.
+fn non_utf8_text_response(response: &MessageRecord) -> Option<MessageRecord> {
+    if response.body_encoding != BodyEncoding::Base64 {
+        return None;
+    }
+    let essence = response_mime_essence(response);
+    let text = essence.starts_with("text/")
+        || essence.ends_with("/xml")
+        || essence.ends_with("+xml")
+        || essence.contains("json")
+        || essence.contains("javascript");
+    let compressed = !response.content_decoded
+        && response
+            .header_value("content-encoding")
+            .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"));
+    if !text || compressed || crate::model::is_binary_body_content_type(Some(&essence)) {
+        return None;
+    }
+    let mut text = response.clone();
+    text.body_preview = crate::service_map_libraries::scan_text(
+        std::mem::take(&mut text.body_preview),
+        BodyEncoding::Base64,
+    )?;
+    text.body_encoding = BodyEncoding::Utf8;
+    Some(text)
+}
+
 /// Returns true if the regex match appears to be embedded inside a larger base64
 /// string (e.g., base64-encoded ad payloads in JSON responses). Such matches are
 /// almost always false positives — the token pattern coincidentally appears within
@@ -791,6 +823,19 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         &normalized_record
     } else {
         record
+    };
+    // Every body rule passes over Base64, which is how a text body that is
+    // not UTF-8 is kept: a page in EUC-KR was read no more than an image.
+    let text_record;
+    let record = match record.response.as_ref().and_then(non_utf8_text_response) {
+        Some(response) => {
+            text_record = TransactionRecord {
+                response: Some(response),
+                ..record.clone()
+            };
+            &text_record
+        }
+        None => record,
     };
 
     let mut findings = Vec::new();
@@ -12664,6 +12709,84 @@ mod tests {
             assert!(
                 !own(body, vec!["Rule (response): synthetic".to_string()]),
                 "{body}"
+            );
+        }
+    }
+
+    // A page in EUC-KR is not UTF-8, so its body is kept as Base64, and every
+    // body rule passed over it as over an image.
+    #[test]
+    fn a_text_body_in_another_charset_is_still_read() {
+        let titles = |content_type: &str, coding: Option<&str>, body: &[u8]| -> Vec<String> {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(http::header::CONTENT_TYPE, content_type.parse().unwrap());
+            if let Some(coding) = coding {
+                headers.insert(http::header::CONTENT_ENCODING, coding.parse().unwrap());
+            }
+            let response = MessageRecord::from_headers_and_body(&headers, body, 1024);
+            assert_eq!(
+                response.body_encoding,
+                BodyEncoding::Base64,
+                "{content_type}"
+            );
+            let mut record = make_record(vec![], vec![], "", 200);
+            record.scheme = "http".into();
+            record.response = Some(response);
+            scan_transaction(&record, &ScannerConfig::default())
+                .into_iter()
+                .map(|finding| finding.title)
+                .collect()
+        };
+        // `\xb0\xa1` is a syllable in EUC-KR and `\xe9` a letter in Latin-1:
+        // neither is UTF-8.
+        let secret: &[u8] = b"{\"note\":\"\xb0\xa1\",\"password\":\"CorrectHorseBattery99\"}";
+        let samples: [(&str, &[u8], &str); 4] = [
+            (
+                "text/html; charset=euc-kr",
+                b"<html><body>\xb0\xa1<form method=\"post\" action=\"/login\"><input type=\"password\" name=\"pw\"></form></body></html>",
+                "Password form served over HTTP",
+            ),
+            (
+                "text/html; charset=euc-kr",
+                b"\xb0\xa1<br />\n<b>Warning</b>:  Undefined variable $user in <b>/var/www/html/profile.php</b> on line <b>12</b><br />",
+                "PHP error message in response",
+            ),
+            (
+                "text/plain; charset=iso-8859-1",
+                b"-- MySQL dump 10.13  Distrib 5.7.33, for Linux (x86_64)\n--\n-- Host: localhost    Database: caf\xe9\n",
+                "Database dump exposed",
+            ),
+            (
+                "application/json; charset=euc-kr",
+                secret,
+                "Password detected in response",
+            ),
+        ];
+        for (content_type, body, title) in samples {
+            let found = titles(content_type, None, body);
+            assert!(
+                found.iter().any(|found| found == title),
+                "{content_type}: {found:?}"
+            );
+        }
+        // The same bytes as an image, a download, an Office file or a gRPC
+        // frame are not text, and neither is a body that is still compressed.
+        for (content_type, coding) in [
+            ("image/png", None),
+            ("application/octet-stream", None),
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                None,
+            ),
+            ("application/grpc-web+json", None),
+            ("application/json", Some("gzip")),
+        ] {
+            let found = titles(content_type, coding, secret);
+            assert!(
+                !found
+                    .iter()
+                    .any(|found| found == "Password detected in response"),
+                "{content_type}: {found:?}"
             );
         }
     }
