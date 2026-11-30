@@ -396,7 +396,6 @@ impl TemplateScanStore {
                 }
             }
         }
-        let running_id = running.id;
         let mut guard = RestoreScanOnCancel {
             slot: &self.running,
             running: Some(running),
@@ -411,14 +410,8 @@ impl TemplateScanStore {
             let _ = (&mut active.task).await;
         }
         guard.running.take();
-        // No worker writes after this returns; one that was aborted could not
-        // mark its job.
-        self.update(running_id, |job| {
-            if job.status == "running" {
-                job.status = "cancelled".into();
-                job.finished_at = Some(Utc::now());
-            }
-        });
+        // No worker writes after this returns, and the worker has marked its
+        // job as it went.
         true
     }
 }
@@ -978,7 +971,12 @@ async fn launch(
     // cannot clear the slot before we store its handle.
     {
         let mut running = session.template_scans.running.lock().unwrap();
-        let task = tokio::spawn(run.execute(cancelled));
+        let ended = EndsJob {
+            session: Arc::clone(session),
+            job: job.id,
+            cancel: cancelled.clone(),
+        };
+        let task = tokio::spawn(run.execute(cancelled, ended));
         *running = Some(RunningScan {
             id: job.id,
             cancel,
@@ -1341,6 +1339,33 @@ struct Run {
     skipped: Vec<AtomicBool>,
 }
 
+/// Ends a job with its worker, however the worker goes. One that a stop cuts
+/// off never reaches the end of `execute`, and the stop's caller may be gone
+/// by then: a job left "running" would refuse every later scan in its session.
+struct EndsJob {
+    session: Arc<SessionContext>,
+    job: Uuid,
+    cancel: watch::Receiver<bool>,
+}
+
+impl Drop for EndsJob {
+    fn drop(&mut self) {
+        // Stopped is cancelled; gone without being asked to is not finished.
+        let status = if *self.cancel.borrow() {
+            "cancelled"
+        } else {
+            "interrupted"
+        };
+        self.session.template_scans.update(self.job, |job| {
+            if job.status == "running" {
+                job.status = status.into();
+                job.finished_at = Some(Utc::now());
+            }
+        });
+        self.session.schedule_state_persist();
+    }
+}
+
 /// The session's Interactsh server a scan's OAST markers point at, and the
 /// answers waiting to hear a callback, by the id of the URL they sent.
 struct OastWatch {
@@ -1659,7 +1684,9 @@ impl Run {
         tokio::time::sleep_until(at).await;
     }
 
-    async fn execute(self: Arc<Self>, cancel: watch::Receiver<bool>) {
+    /// `_ended` is an argument so that it is the future's from the start: a
+    /// worker cut off before it first runs has run none of this.
+    async fn execute(self: Arc<Self>, cancel: watch::Receiver<bool>, _ended: EndsJob) {
         // Keep the listener in this future: aborting a scan after its stop
         // grace period must drop a callback blocked in storage as well.
         let (enough, listening) = watch::channel(false);
@@ -3634,6 +3661,62 @@ mod tests {
             session.template_scans.snapshot().jobs[0].status,
             "cancelled"
         );
+    }
+
+    // A stop waits out its grace period for a match being stored. A caller
+    // that goes away meanwhile takes the stop with it, and the worker is cut
+    // off where it stands, short of the end where it would mark its job.
+    #[tokio::test]
+    async fn a_stop_whose_caller_goes_away_still_ends_the_job() {
+        let (address, _log, server) = site(1, false).await;
+        let state = scan_state_with("stop-dropped", &[], OAST_TEMPLATES).await;
+        let session = state.session().await;
+        let body = serde_json::json!({
+            "targets": [format!("http://{address}")],
+            "ids": ["example-plain"],
+            "history": "matched", "acknowledged": true, "rate": 50,
+        });
+        // The worker reaches storage with its match and waits there.
+        let store = session.store.owned_persistence_mutation_guard().await;
+        let started = start(
+            State(Arc::clone(&state)),
+            Json(request(session.id(), body.clone())),
+        )
+        .await
+        .unwrap()
+        .0;
+        let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+        wait_for("the match to reach storage", || {
+            session.template_scans.stores_started.load(Ordering::SeqCst) > 0
+        })
+        .await;
+        let stop = session.template_scans.stop(Some(id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stop)
+                .await
+                .is_err(),
+            "the stop should still be waiting for the worker"
+        );
+        wait_for("the job to end", || {
+            session.template_scans.snapshot().jobs[0].status != "running"
+        })
+        .await;
+        drop(store);
+        drop(session.store.owned_persistence_mutation_guard().await);
+        assert_eq!(
+            session.template_scans.snapshot().jobs[0].status,
+            "cancelled"
+        );
+        assert!(!session.template_scans.is_running());
+        assert_eq!(session.store.len().await, 0);
+        // The session takes its next scan.
+        let again = start(State(Arc::clone(&state)), Json(request(session.id(), body)))
+            .await
+            .unwrap()
+            .0;
+        let again: Uuid = serde_json::from_value(again["id"].clone()).unwrap();
+        assert_eq!(finished(&state, again).await.status, "completed");
+        server.abort();
     }
 
     #[tokio::test]

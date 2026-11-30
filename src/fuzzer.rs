@@ -793,7 +793,12 @@ pub async fn start_attack(
         // cannot call clear_running() before RunningSlot::Active is recorded.
         let mut slot = session.fuzzer.running.lock().unwrap();
         if matches!(&*slot, Some(RunningSlot::Starting(id)) if *id == record.id) {
-            let task = tokio::spawn(run.execute(plan.requests, options.concurrency, cancelled));
+            let ends = EndsAttack {
+                run: Arc::clone(&run),
+                armed: true,
+            };
+            let task =
+                tokio::spawn(run.execute(plan.requests, options.concurrency, cancelled, ends));
             *slot = Some(RunningSlot::Active(RunningAttack {
                 id: record.id,
                 cancel,
@@ -839,12 +844,46 @@ struct AttackRun {
     stop: watch::Sender<bool>,
 }
 
+/// Ends an attack's record with its worker, however the worker goes. One that
+/// a stop cuts off never reaches the end of `execute`, and the stop's caller
+/// may be gone by then, leaving a record that says it is sending for ever.
+struct EndsAttack {
+    run: Arc<AttackRun>,
+    armed: bool,
+}
+
+impl Drop for EndsAttack {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // The records are behind an async lock, which a drop cannot wait for.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let run = Arc::clone(&self.run);
+        runtime.spawn(async move {
+            run.session
+                .fuzzer
+                .update(run.id, |record| {
+                    if record.running {
+                        end_record(record, true);
+                    }
+                })
+                .await;
+        });
+    }
+}
+
 impl AttackRun {
+    /// `ends` is an argument so that it is the future's from the start: a
+    /// worker cut off before it first runs has run none of this.
     async fn execute(
         self: Arc<Self>,
         requests: Vec<(Option<usize>, usize)>,
         concurrency: usize,
         cancel: watch::Receiver<bool>,
+        mut ends: EndsAttack,
     ) {
         futures_util::stream::iter(requests.into_iter().enumerate())
             .for_each_concurrent(concurrency, |(index, (position, payload))| {
@@ -890,6 +929,7 @@ impl AttackRun {
                 ended = Some((record.results.len(), record.planned));
             })
             .await;
+        ends.armed = false;
         self.session.fuzzer.clear_running(self.id);
         if let Some((sent, planned)) = ended {
             self.session
@@ -2179,6 +2219,65 @@ mod tests {
             !session.fuzzer.stop(Some(started.id)).await,
             "nothing left to stop"
         );
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A stop waits out its grace period for a worker that is writing its
+    // record. A caller that goes away meanwhile takes the stop with it, and
+    // the worker is cut off short of the end where it would close the record.
+    #[tokio::test]
+    async fn a_stop_whose_caller_goes_away_still_ends_the_attack() {
+        let addr = upstream(Duration::from_millis(200)).await;
+        let (state, session, data_dir) = scratch_state("stop-dropped").await;
+        let options = FuzzerAttackOptions {
+            attack_type: FuzzerAttackType::BatteringRam,
+            url_encode: true,
+            concurrency: 1,
+            delay: None,
+            stop_match: None,
+        };
+        let payloads: Vec<String> = (0..20).map(|index| format!("p{index}")).collect();
+        let template = local_template(addr, "/$payload$");
+        let started = start_attack(
+            Arc::clone(&state),
+            Arc::clone(&session),
+            template.clone(),
+            payloads.clone(),
+            None,
+            None,
+            None,
+            options.clone(),
+        )
+        .await
+        .unwrap();
+        // The worker can neither record a result nor end its record while
+        // this is held, so the stop finds it still at work.
+        let reading = session.fuzzer.attacks.read().await;
+        let stop = session.fuzzer.stop(Some(started.id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stop)
+                .await
+                .is_err(),
+            "the stop should still be waiting for the worker"
+        );
+        drop(reading);
+        let attack = wait_for_end(&session, started.id).await;
+        assert!(attack.stopped);
+        assert!(!session.fuzzer.is_running());
+        // The session takes its next attack.
+        let next = start_attack(
+            state,
+            Arc::clone(&session),
+            template,
+            payloads,
+            None,
+            None,
+            None,
+            options,
+        )
+        .await
+        .unwrap();
+        assert!(session.fuzzer.stop(Some(next.id)).await);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
