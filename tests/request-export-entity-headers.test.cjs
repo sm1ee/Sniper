@@ -143,19 +143,50 @@ for (const format of objectFormats) {
       assert.equal(JSON.stringify(result), snapshot);
     });
   }
-  test(`${format} permits unique fields, merged Cookie fields, and filtered length fields`, async () => {
+  test(`${format} permits unique fields, the cookie fields of an HTTP/2 request, and filtered length fields`, async () => {
     const result = record("fixture", [
       { name: "Cookie", value: "first=1" }, { name: "cookie", value: "second=2" },
       { name: "x-fixture", value: "first" }, { name: "x-other", value: "second" },
       { name: "content-length", value: "7" }, { name: "Content-Length", value: "7" },
     ]);
+    result.http_version = "HTTP/2";
     const exported = c.recordToFormat(result, format);
     assert.ok(exported);
     assert.match(exported, /first=1; second=2/);
     assert.doesNotMatch(exported, /content-length/i);
     await assertControllers(result, format, exported);
   });
+  test(`${format} refuses the two Cookie lines of an HTTP/1.1 request rather than joining them`, async () => {
+    const result = record("fixture", [{ name: "Cookie", value: "role=user" }, { name: "cookie", value: "role=admin" }]);
+    await assertControllers(result, format, "");
+    assert.match(toasts.at(-1)[0], /repeated headers/i);
+  });
 }
+
+function cookieRecord(httpVersion) {
+  const result = record("", [
+    { name: "Cookie", value: "role=user" }, { name: "X-Between", value: "1" }, { name: "Cookie", value: "role=admin" },
+  ]);
+  result.http_version = httpVersion;
+  return result;
+}
+
+test("History shows and exports the Cookie lines of an HTTP/1.1 request as they were sent", async () => {
+  const result = cookieRecord("HTTP/1.1");
+  assert.equal(c.buildRawRequest(result),
+    "POST /export?key=one&key=two HTTP/1.1\nhost: example.com\nCookie: role=user\nX-Between: 1\nCookie: role=admin");
+  const exported = c.recordToFormat(result, "curl");
+  const at = ["-H 'Cookie: role=user'", "-H 'X-Between: 1'", "-H 'Cookie: role=admin'"].map(word => exported.indexOf(word));
+  assert.ok(at[0] >= 0 && at[0] < at[1] && at[1] < at[2], exported);
+  await assertControllers(result, "curl", exported);
+});
+
+// RFC 9113 8.2.3: an HTTP/2 request may carry its cookies as several fields,
+// which are one header.
+test("History shows the cookie fields of an HTTP/2 request as one header", () => {
+  assert.equal(c.buildRawRequest(cookieRecord("HTTP/2")),
+    "POST /export?key=one&key=two HTTP/2\nhost: example.com\nX-Between: 1\ncookie: role=user; role=admin");
+});
 
 test("cURL keeps repeated exported header fields and their order", async () => {
   const result = record("fixture", [

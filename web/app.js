@@ -28260,7 +28260,7 @@ function buildRawRequestHead(record) {
     ? `CONNECT ${record.host} ${httpVer}`
     : `${record.method} ${record.path || "/"} ${httpVer}`;
   const request = record.request || {};
-  const merged = mergeHeaders(request.headers);
+  const merged = mergeHeaders(request.headers, httpVer);
   // Ensure a host header is present — the proxy stores the host separately
   // and some tunnelled HTTPS requests omit Host from the captured headers.
   if (record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
@@ -28272,7 +28272,12 @@ function buildRawRequestHead(record) {
   return headers ? `${startLine}\n${headers}` : startLine;
 }
 
-function mergeHeaders(headers) {
+// An HTTP/2 request may carry its cookies as several `cookie` fields, which
+// are one header (RFC 9113 8.2.3) and are shown as one. In HTTP/1.x every
+// Cookie line is what was sent: two of them stay two, where they were, as in
+// a Replay draft.
+function mergeHeaders(headers, httpVersion) {
+  if (!/^HTTP\/2/i.test(httpVersion || "")) return normalizedHeaders(headers);
   const merged = [];
   const cookieParts = [];
   for (const h of normalizedHeaders(headers)) {
@@ -28510,7 +28515,7 @@ function buildFindingsRawMessage(record, side) {
       ? `CONNECT ${record.host} ${httpVer}`
       : `${record.method} ${record.path || "/"} ${httpVer}`;
     const request = record.request || {};
-    const merged = mergeHeaders(request.headers);
+    const merged = mergeHeaders(request.headers, httpVer);
     if (record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
       merged.unshift({ name: "host", value: record.host });
     }
@@ -28538,7 +28543,7 @@ function binaryBodyPlaceholder(msg) {
 }
 
 function buildRawWebsocketRequest(session) {
-  const headers = mergeHeaders(session?.request?.headers)
+  const headers = normalizedHeaders(session?.request?.headers)
     .map((header) => `${header.name}: ${header.value}`)
     .join("\n");
   const startLine = `GET ${session?.path || "/"} HTTP/1.1`;

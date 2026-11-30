@@ -31,7 +31,8 @@ test("missing handshake response keeps its established explanatory message", () 
   assert.equal(c.buildRawWebsocketResponse({}), "No handshake response was captured.");
 });
 
-test("existing request cookie merging preserves the final saved cookie whitespace", () => {
+// The handshake is HTTP/1.1, where two Cookie lines are two lines on the wire.
+test("a handshake request keeps its Cookie lines apart, with the last one's whitespace", () => {
   const saved = { request: { headers: [{ name: "Cookie", value: "a=fixture" }, { name: "cookie", value: "b=fixture \t" }] } };
-  assert.equal(c.buildRawWebsocketRequest(saved), "GET / HTTP/1.1\ncookie: a=fixture; b=fixture \t");
+  assert.equal(c.buildRawWebsocketRequest(saved), "GET / HTTP/1.1\nCookie: a=fixture\ncookie: b=fixture \t");
 });
