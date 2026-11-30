@@ -216,7 +216,10 @@ seriously.
   another machine is refused (`refused_to_remote`) keeps a listener's address
   while that listener is down, because the connections it accepted live on.
   The loop guards (`proxies`, `all`) leave it out then. Tell the guards an
-  address before anything listens on it (`announce`).
+  address before anything listens on it (`announce`). A relay listener's port
+  is kept apart (`relays`): it is often the port of the service it relays, 443
+  for one, so another machine is refused it only where the target is this
+  machine, and a name on it is looked up (`remote_client_reaches_relay`).
 - **Never log captured traffic content** — bodies, headers, cookies, or tokens —
   into event logs, error messages, or temp files.
 - **Never put a real hostname in a test fixture, UI placeholder, or example.**

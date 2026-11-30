@@ -2029,10 +2029,15 @@ impl TcpCapture {
     }
     /// What a client on another device may not be relayed to: Sniper's UI and
     /// proxy listeners as they are now, a session port opened since included,
-    /// and the driver ports of the browsers it opened.
+    /// the relay listeners, and the driver ports of the browsers it opened.
     fn guarded(&self) -> Vec<std::net::SocketAddr> {
         let mut guarded = match self.runtime.get() {
-            Some(runtime) => runtime.own_listeners().refused_to_remote(),
+            Some(runtime) => {
+                let own = runtime.own_listeners();
+                let mut guarded = own.refused_to_remote();
+                guarded.extend(own.relays());
+                guarded
+            }
             None => Vec::new(),
         };
         guarded.extend(

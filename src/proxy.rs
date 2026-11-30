@@ -1591,7 +1591,9 @@ async fn handle_connect(
         .path_and_query("/")
         .build();
     if let Ok(uri) = &tunnel {
-        if remote_client_reaches_guarded(&state, peer_addr.ip(), uri).await {
+        if remote_client_reaches_guarded(&state, peer_addr.ip(), uri).await
+            || remote_client_reaches_relay(&state, &session, peer_addr.ip(), uri).await
+        {
             return refuse_connect_once(
                 &state,
                 &session,
@@ -1862,7 +1864,9 @@ async fn handle_forwardable_request(
             .await
         }
     };
-    if remote_client_reaches_guarded(&state, peer_addr.ip(), &absolute_uri).await {
+    if remote_client_reaches_guarded(&state, peer_addr.ip(), &absolute_uri).await
+        || remote_client_reaches_relay(&state, &session, peer_addr.ip(), &absolute_uri).await
+    {
         return refuse_http_once(
             &state,
             &session,
@@ -2196,7 +2200,8 @@ fn remote_client_targets(client: IpAddr, uri: &Uri, ports: &[u16]) -> bool {
     }
 }
 
-/// `remote_client_targets` for the ports Sniper listens on now.
+/// `remote_client_targets` for the ports that only Sniper has now: the UI, its
+/// proxy listeners and the driver ports of the browsers it opened.
 async fn remote_client_reaches_guarded(state: &AppState, client: IpAddr, uri: &Uri) -> bool {
     if client.to_canonical().is_loopback() {
         return false;
@@ -2209,6 +2214,40 @@ async fn remote_client_reaches_guarded(state: &AppState, client: IpAddr, uri: &U
         .collect();
     ports.extend(crate::browser::driver_ports());
     remote_client_targets(client, uri, &ports)
+}
+
+/// What a client on another machine is refused as well: the port of a TCP or
+/// UDP relay listener, where the target is this machine. The proxy's
+/// connection would arrive at the relay from this machine, which a relay that
+/// listens for this machine only, or for listed devices, lets in.
+///
+/// A relay often takes the port of the service it relays, 443 for a TLS relay.
+/// So, unlike the ports of `remote_client_reaches_guarded`, a name on a relay's
+/// port is looked up and refused only when it is this machine. With every name
+/// refused, each HTTPS request a phone made got 403 while a relay listened on
+/// 443.
+// ponytail: looked up once, as in `name_resolves_to_own_listener`, so DNS that
+// answers differently on the connect still reaches the relay. That client is
+// relayed to the relay's own target then, and to nothing else of Sniper's.
+async fn remote_client_reaches_relay(
+    state: &AppState,
+    session: &SessionContext,
+    client: IpAddr,
+    uri: &Uri,
+) -> bool {
+    for relay in state.own_listeners().relays() {
+        // An address of this machine, a name, or a host that does not parse.
+        if !remote_client_targets(client, uri, &[relay.port()]) {
+            continue;
+        }
+        let named = uri.authority().is_some_and(|authority| {
+            matches!(url::Host::parse(authority.host()), Ok(url::Host::Domain(_)))
+        });
+        if !named || name_resolves_to_own_listener(session, uri, relay).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// True when `uri` resolves back to the proxy's own listener, which would make
@@ -11586,6 +11625,47 @@ mod tests {
         let proxy_loopback: Uri = "http://127.0.0.1:18080/".parse().unwrap();
         assert!(remote_client_reaches_guarded(&state, remote, &proxy_loopback).await);
         assert!(!remote_client_reaches_guarded(&state, local, &proxy_loopback).await);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A relay often listens on the port of the service it relays, 443 for a
+    // TLS relay. Another machine is refused that port on this machine, where
+    // the relay is. The same port anywhere else is the service itself: with
+    // every name refused, a phone got 403 for each HTTPS request it made.
+    #[tokio::test]
+    async fn another_machine_is_refused_a_relay_s_port_on_this_machine_only() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-relay-guard");
+        let session = state.session().await;
+        let _relay = state
+            .own_listeners()
+            .guard_capture_listener("0.0.0.0:443".parse().unwrap());
+        let remote: IpAddr = "192.0.2.10".parse().unwrap();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let refused = |client: IpAddr, target: &str| {
+            let (state, session) = (state.clone(), session.clone());
+            let uri: Uri = target.parse().unwrap();
+            async move {
+                remote_client_reaches_guarded(&state, client, &uri).await
+                    || remote_client_reaches_relay(&state, &session, client, &uri).await
+            }
+        };
+        for target in [
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "http://127.0.0.1:443/",
+            // A name is looked up, and this one is this machine.
+            "https://localhost/",
+        ] {
+            assert!(refused(remote, target).await, "{target}");
+            assert!(!refused(local, target).await, "{target}");
+        }
+        for open in [
+            "https://example.com/",
+            "https://192.0.2.44/",
+            "https://example.com:8443/",
+        ] {
+            assert!(!refused(remote, open).await, "{open}");
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
