@@ -4898,9 +4898,10 @@ static DATABASE_DUMP: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A storage service listing a bucket's objects to anyone who asks: S3 and
 /// the services that speak its API, Google Cloud Storage's XML and JSON APIs,
-/// and Azure Blob Storage.
+/// and Azure Blob Storage. Google's XML writes its attributes in single
+/// quotes.
 static BUCKET_LISTING: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<ListBucketResult\s+xmlns="https?://(?:s3\.amazonaws\.com/doc|doc\.s3\.amazonaws\.com)/2006-03-01/?"|<EnumerationResults\s+ServiceEndpoint="https?://[^"\s]+\.blob\.core\.windows\.net/|"kind"\s*:\s*"storage#objects""#)
+    Regex::new(r#"<ListBucketResult\s+xmlns=["']https?://(?:s3\.amazonaws\.com/doc|doc\.s3\.amazonaws\.com)/2006-03-01/?["']|<EnumerationResults\s+ServiceEndpoint="https?://[^"\s]+\.blob\.core\.windows\.net/|"kind"\s*:\s*"storage#objects""#)
         .unwrap()
 });
 
@@ -12912,5 +12913,22 @@ mod tests {
                 "{path}: {found:?}"
             );
         }
+    }
+
+    // Google Cloud Storage's XML API writes its attributes in single quotes.
+    #[test]
+    fn a_google_cloud_storage_listing_is_reported() {
+        let listing = "<?xml version='1.0' encoding='UTF-8'?><ListBucketResult xmlns='http://doc.s3.amazonaws.com/2006-03-01'><Name>assets</Name><Prefix></Prefix><Marker></Marker><IsTruncated>false</IsTruncated><Contents><Key>a.txt</Key></Contents></ListBucketResult>";
+        let exposed = |content_type: &str, body: &str| {
+            scan_titles("/", content_type, body, 200)
+                .iter()
+                .any(|title| title == "Storage bucket listing exposed")
+        };
+        assert!(exposed("application/xml", listing));
+        // A page that quotes the listing is not one.
+        assert!(!exposed(
+            "text/html",
+            &format!("<html><body><pre>{listing}</pre></body></html>")
+        ));
     }
 }
