@@ -2,7 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const vm = require("node:vm");
+const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 function createRawEditorHarness(autoContentLengthChecked = true) {
   const document = {
@@ -24,6 +25,12 @@ function createRawEditorHarness(autoContentLengthChecked = true) {
     "validateRawHttpBodyFraming",
     "parseEditableRawRequest",
     "replayRequestEditCandidate",
+    "acceptReplayRequestEdit",
+    "replayEditorShowsDraft",
+    "replayRequestTextsEquivalent",
+    "replayRequestEditorText",
+    "replayRequestSizeError",
+    "canStoreReplayRequest",
     "replayHttpVersionFromText",
     "normalizeReplayHttpVersion",
     "isHttpPseudoHeaderName",
@@ -37,6 +44,7 @@ function createRawEditorHarness(autoContentLengthChecked = true) {
     document,
     TextEncoder,
     URL,
+    state: { replayMessageViews: { request: "raw" } },
     httpRequestAuthoritiesEquivalent: (a, b) => String(a).toLowerCase() === String(b).toLowerCase(),
   });
 }
@@ -87,6 +95,47 @@ test("replayRequestEditCandidate keeps manual Content-Length edits when body did
     edited,
     "manual Content-Length edit must not snap back while body is unchanged",
   );
+});
+
+test("a body edit made while a header is half typed still sets Content-Length", () => {
+  const ctx = createRawEditorHarness(true);
+  const tab = {
+    baseRequest: { scheme: "https", host: "example.com", body_encoding: "utf8" },
+    requestText: "POST /test HTTP/1.1\nHost: example.com\nContent-Length: 4\nAccept: */*\n\nbody",
+  };
+  const edit = (from, to) => {
+    tab.requestText = ctx.replayRequestEditCandidate(tab, tab.requestText.replace(from, to)).requestText;
+  };
+  // Enter at the end of the last header: the new empty line is the body's first.
+  edit("Accept: */*\n", "Accept: */*\n\n");
+  assert.equal(tab.requestText, "POST /test HTTP/1.1\nHost: example.com\nContent-Length: 5\nAccept: */*\n\n\nbody");
+  // X on that line makes it a header again, one that does not parse yet.
+  edit("Accept: */*\n\n", "Accept: */*\nX\n");
+  // The header is completed. This edit leaves the body alone.
+  edit("\nX\n", "\nX: 1\n");
+  assert.equal(tab.requestText, "POST /test HTTP/1.1\nHost: example.com\nContent-Length: 4\nAccept: */*\nX: 1\n\nbody");
+});
+
+test("removing the body from the menu sets Content-Length as a typed edit does", () => {
+  const ctx = createRawEditorHarness(true);
+  const tab = {
+    id: "tab-1",
+    baseRequest: { scheme: "https", host: "example.com", body_encoding: "utf8" },
+    requestText: "POST /test HTTP/1.1\nHost: example.com\nContent-Length: 4\n\nbody",
+  };
+  let click;
+  const button = { dataset: { replayAction: "toggle-body" }, addEventListener(_type, handler) { click = handler; } };
+  Object.assign(ctx, {
+    getReplayContextMenu: () => ({ querySelectorAll: () => [button] }),
+    replayContextMenuTabId: tab.id,
+    getReplayTabById: id => (id === tab.id ? tab : null),
+    clearReplayResponseForDraftChange() {}, syncReplayRequestEditorForTab() {}, scheduleWorkspaceStateSave() {},
+    closeReplayContextMenu() {},
+  });
+  const start = appSource.indexOf("  // Action buttons\n", appSource.indexOf("function initReplayContextMenu() {"));
+  vm.runInContext(appSource.slice(start, appSource.indexOf("  // Close on outside click\n", start)), ctx);
+  click();
+  assert.equal(tab.requestText, "POST /test HTTP/1.1\nHost: example.com\nContent-Length: 0");
 });
 
 test("replayHttpVersionFromText supports RFC 9110 extension methods like M-SEARCH", () => {

@@ -19,6 +19,10 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => replaySizeCallers.includes(name))) {
     names = [...new Set([...names, "replayRequestSizeError", "canStoreReplayRequest", "replayRequestEditCandidate", "acceptReplayRequestEdit"])];
   }
+  // The parse and the Replay editor write a body's length into the request text.
+  if (names.some(name => ["parseEditableRawRequest", "replayRequestEditCandidate"].includes(name))) {
+    names = [...new Set([...names, "rawRequestWithContentLength"])];
+  }
   // The Replay editor shows a binary body as bytes and keeps the draft in Base64.
   const binaryBodyCallers = ["replayRequestEditorText", "replayEditorShowsDraft", "syncReplayRequestTextFromEditor",
     "changeReplayMethod", "acceptReplayRequestEdit", "renderReplay", "renderReplayViewContent"];

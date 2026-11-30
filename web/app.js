@@ -24322,8 +24322,9 @@ function replayRequestEditCandidate(tab, newText) {
     bodyChanged = before.body !== after.body;
   }
   let request = null;
+  let autoContentLength = false;
   try {
-    const autoContentLength = bodyChanged
+    autoContentLength = bodyChanged
       && Boolean(document.getElementById("proxySettingAutoContentLength")?.checked);
     request = parseEditableRawRequest(
       newText,
@@ -24333,6 +24334,12 @@ function replayRequestEditCandidate(tab, newText) {
     );
   } catch (_error) {
     // Partially typed requests remain valid drafts; their saved base is unchanged.
+    // A changed body still gets its length now. The edits that complete the
+    // head leave the body alone, so none of them would write it.
+    if (autoContentLength) {
+      const encoding = tab.baseRequest?.body_encoding === "base64" ? "base64" : "utf8";
+      newText = rawRequestWithContentLength(newText, editableRequestBodyLength(after.body, encoding));
+    }
   }
   return { request, requestText: request?._normalizedRawText || newText };
 }
@@ -28989,23 +28996,26 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     preview_truncated: previewTruncated,
   };
   if (contentLengthChanged) {
-    // Update only Content-Length value(s) in the raw head slice so duplicate
-    // headers, header casing/order, CRLF endings, blank separators, and
-    // absolute-form targets stay verbatim.
-    const rawText = String(text ?? "");
-    const sepMatch = /\r?\n\r?\n/.exec(rawText);
-    const rawHeadSlice = sepMatch ? rawText.slice(0, sepMatch.index) : rawText;
-    const rawRest = sepMatch ? rawText.slice(sepMatch.index) : "";
-    const surgicalRawText = rawHeadSlice.replace(
-      /^([ \t]*content-length[ \t]*:[ \t]*)[^\r\n]*/gmi,
-      `$1${bodyLength}`,
-    ) + rawRest;
     Object.defineProperty(request, "_normalizedRawText", {
-      value: surgicalRawText,
+      value: rawRequestWithContentLength(text, bodyLength),
       enumerable: false,
     });
   }
   return request;
+}
+
+// Update only Content-Length value(s) in the raw head slice so duplicate
+// headers, header casing/order, CRLF endings, blank separators, and
+// absolute-form targets stay verbatim.
+function rawRequestWithContentLength(text, bodyLength) {
+  const rawText = String(text ?? "");
+  const sepMatch = /\r?\n\r?\n/.exec(rawText);
+  const rawHeadSlice = sepMatch ? rawText.slice(0, sepMatch.index) : rawText;
+  const rawRest = sepMatch ? rawText.slice(sepMatch.index) : "";
+  return rawHeadSlice.replace(
+    /^([ \t]*content-length[ \t]*:[ \t]*)[^\r\n]*/gmi,
+    `$1${bodyLength}`,
+  ) + rawRest;
 }
 
 function responseStatusMustNotIncludeBody(status) {
@@ -35854,8 +35864,9 @@ function initReplayContextMenu() {
         const text = tab.requestText || "";
         const sep = /\r?\n\r?\n/.exec(text);
         const eol = text.includes("\r\n") ? "\r\n" : "\n";
-        const nextText = sep ? text.slice(0, sep.index) : `${text}${eol}${eol}`;
-        if (!acceptReplayRequestEdit(nextText, tab)) return;
+        let nextText = sep ? text.slice(0, sep.index) : `${text}${eol}${eol}`;
+        // The candidate's text has the Content-Length of the body as it is now.
+        if (!acceptReplayRequestEdit(nextText, tab, (candidate) => { nextText = candidate.requestText; })) return;
         tab.requestText = nextText;
         tab.requestBytes = null;
         tab.requestOriginalBytes = null;
