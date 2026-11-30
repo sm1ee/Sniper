@@ -2388,9 +2388,10 @@ fn password_response_match(
     legacy: &Regex,
     excluded: Option<&std::ops::Range<usize>>,
 ) -> Option<std::ops::Range<usize>> {
-    let is_excluded = |start: usize, end: usize| {
-        excluded.is_some_and(|range| range.start <= start && end <= range.end)
-    };
+    // A key inside the connection string is the string's own. Where its
+    // value ends says nothing: the string's password stops at a `;`, and
+    // this pattern reads on through `;Encrypt=True`, past the string's end.
+    let is_excluded = |start: usize| excluded.is_some_and(|range| range.contains(&start));
     let legacy_match = legacy.captures_iter(body).find_map(|captures| {
         let m = captures.get(0)?;
         if !password_candidate_looks_like_secret(&captures, script)
@@ -2404,7 +2405,7 @@ fn password_response_match(
             .or(captures.get(2))
             .and_then(|value| password_quoted_end(body, value.start() - 1))
             .unwrap_or(m.end());
-        if is_excluded(m.start(), end) {
+        if is_excluded(m.start()) {
             return None;
         }
         Some(m.start()..end)
@@ -2430,7 +2431,7 @@ fn password_response_match(
         let Some(end) = password_quoted_end(body, head.end() - 1) else {
             continue;
         };
-        if is_excluded(head.start(), end) {
+        if is_excluded(head.start()) {
             continue;
         }
         let value = &body[head.end()..end - 1];
@@ -12456,5 +12457,32 @@ mod tests {
             "local Match/Replace or Intercept edits stripping security headers must not trigger server findings: {:?}",
             header_findings
         );
+    }
+
+    // A connection string says more after its password: `…;Encrypt=True`.
+    // The Password rule read on to there, past the string's own end, and so
+    // reported the same password a second time.
+    #[test]
+    fn a_connection_strings_password_is_one_finding_wherever_its_key_is() {
+        let connection = "Connection string with password detected in response";
+        let password = "Password detected in response";
+        let titles = scan_titles(
+            "/web.config",
+            "text/plain",
+            r#"connectionString="Server=db01;User ID=sa;Password=Pr0d-Passw0rd!;Encrypt=True""#,
+            200,
+        );
+        assert!(titles.iter().any(|title| title == connection), "{titles:?}");
+        assert!(!titles.iter().any(|title| title == password), "{titles:?}");
+        // A password after the string is another one, and is still reported.
+        let titles = scan_titles(
+            "/appsettings.json",
+            "application/json",
+            r#"{"conn":"Server=db01;User ID=sa;Password=Pr0d-ConnPass99!;Encrypt=True","password":"Pr0d-LaterPass42!"}"#,
+            200,
+        );
+        for title in [connection, password] {
+            assert!(titles.iter().any(|found| found == title), "{titles:?}");
+        }
     }
 }
