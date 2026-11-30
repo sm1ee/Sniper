@@ -4937,10 +4937,19 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
     }
     let body = &response.body_preview;
     let head = &body[..previous_char_boundary(body, body.len().min(DATA_FILE_HEAD_BYTES))];
+    // A dump or a listing is exposed when anyone who asks is given it. One
+    // that was asked for with credentials, or by a signed URL, shows no such
+    // thing, and a dump that came by POST is an export an operator ran from
+    // an admin tool, such as phpMyAdmin.
+    let anonymous =
+        record.request.header_value("authorization").is_none() && !request_url_is_signed(record);
     // A page about databases or storage quotes a dump's header or bucket XML
     // in its text; the files and bucket listings themselves are served as data.
     if !is_html_page_response(response) {
-        if let Some(m) = DATABASE_DUMP.find(head) {
+        if let Some(m) = DATABASE_DUMP
+            .find(head)
+            .filter(|_| anonymous && record.method.eq_ignore_ascii_case("GET"))
+        {
             findings.push(make_finding(
                 record,
                 Severity::High,
@@ -4970,7 +4979,7 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
                 truncate_evidence(evidence_prefix(head, 120), 120),
             ));
         }
-        if let Some(m) = BUCKET_LISTING.find(head) {
+        if let Some(m) = BUCKET_LISTING.find(head).filter(|_| anonymous) {
             findings.push(make_finding(
                 record,
                 Severity::Medium,
@@ -4981,6 +4990,21 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
             ));
         }
     }
+}
+
+/// Whether the request's URL carries a signature: a presigned URL of S3 or
+/// Google Cloud Storage, or an Azure shared access signature.
+fn request_url_is_signed(record: &TransactionRecord) -> bool {
+    let Some((_, query)) = record.path.split_once('?') else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let name = pair.split('=').next().unwrap_or(pair);
+        matches!(
+            percent_decode(name).to_ascii_lowercase().as_str(),
+            "x-amz-signature" | "x-goog-signature" | "sig"
+        )
+    })
 }
 
 // ── Exposures the Service Map names ──
@@ -12787,6 +12811,105 @@ mod tests {
                     .iter()
                     .any(|found| found == "Password detected in response"),
                 "{content_type}: {found:?}"
+            );
+        }
+    }
+
+    // "Exposed" says that anyone who asks is answered. A listing or a dump
+    // that was asked for with credentials, or by a signed URL, shows no such
+    // thing, and neither does an export an operator ran from an admin tool.
+    #[test]
+    fn a_listing_or_a_dump_asked_for_with_credentials_is_not_exposed() {
+        let titles =
+            |method: &str, path: &str, authorized: bool, content_type: &str, body: &str| {
+                let request = if authorized {
+                    vec![("Authorization", "Bearer synthetic-credential")]
+                } else {
+                    vec![]
+                };
+                let mut record =
+                    make_record(request, vec![("content-type", content_type)], body, 200);
+                record.method = method.into();
+                record.path = path.into();
+                findings_for_rule(&record, "info")
+                    .into_iter()
+                    .map(|finding| finding.title)
+                    .collect::<Vec<_>>()
+            };
+        let listing = "Storage bucket listing exposed";
+        let dumped = "Database dump exposed";
+        let s3 = r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>assets</Name><Contents><Key>a.txt</Key></Contents></ListBucketResult>"#;
+        let azure = r#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults ServiceEndpoint="https://example.blob.core.windows.net/" ContainerName="files"><Blobs></Blobs></EnumerationResults>"#;
+        let gcs = r#"{"kind": "storage#objects", "items": [{"kind": "storage#object", "name": "a.txt"}]}"#;
+        let dump = "-- phpMyAdmin SQL Dump\n-- version 5.2.1\n--\n-- Host: localhost\n";
+        for (method, path, authorized, content_type, body) in [
+            (
+                "GET",
+                "/storage/v1/b/assets/o",
+                true,
+                "application/json",
+                gcs,
+            ),
+            (
+                "GET",
+                "/?list-type=2&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=0123abcd",
+                false,
+                "application/xml",
+                s3,
+            ),
+            (
+                "GET",
+                "/assets?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=0123abcd",
+                false,
+                "application/xml",
+                s3,
+            ),
+            (
+                "GET",
+                "/files?restype=container&comp=list&sv=2022-11-02&sp=rl&sig=0123abcd",
+                false,
+                "application/xml",
+                azure,
+            ),
+            (
+                "GET",
+                "/api/backups/7",
+                true,
+                "application/octet-stream",
+                dump,
+            ),
+            (
+                "POST",
+                "/index.php?route=/export",
+                false,
+                "text/x-sql",
+                dump,
+            ),
+        ] {
+            let found = titles(method, path, authorized, content_type, body);
+            assert!(
+                !found
+                    .iter()
+                    .any(|title| title == listing || title == dumped),
+                "{method} {path}: {found:?}"
+            );
+        }
+        // Asked for with nothing, each is exposed.
+        for (path, content_type, body, title) in [
+            ("/storage/v1/b/assets/o", "application/json", gcs, listing),
+            ("/?list-type=2", "application/xml", s3, listing),
+            (
+                "/files?restype=container&comp=list",
+                "application/xml",
+                azure,
+                listing,
+            ),
+            ("/backup.sql", "text/x-sql", dump, dumped),
+        ] {
+            let found = titles("GET", path, false, content_type, body);
+            assert!(
+                found.iter().any(|found| found == title),
+                "{path}: {found:?}"
             );
         }
     }
