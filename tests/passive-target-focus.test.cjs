@@ -22,7 +22,7 @@ function decodeAttribute(text) {
 
 function targetFixture(hosts = ["one.example.com", "two.example.com"]) {
   const document = { activeElement: null };
-  let sessionId = "session-one", replaceHook = null;
+  let sessionId = "session-one", replaceHook = null, writes = 0, listeners = 0;
   const focusCalls = [];
   function node(options = {}) {
     const handlers = new Map();
@@ -46,6 +46,7 @@ function targetFixture(hosts = ["one.example.com", "two.example.com"]) {
       },
       focus(options) { focusCalls.push({ node: this, options }); document.activeElement = this; },
       addEventListener(type, callback) {
+        listeners += 1;
         const callbacks = handlers.get(type) || [];
         callbacks.push(callback);
         handlers.set(type, callbacks);
@@ -77,6 +78,7 @@ function targetFixture(hosts = ["one.example.com", "two.example.com"]) {
     get: () => html,
     set(value) {
       html = value;
+      writes += 1;
       if (tree.contains(document.activeElement)) document.activeElement = document.body;
       tree.buttons.forEach(button => {
         button.isConnected = false;
@@ -130,6 +132,15 @@ function targetFixture(hosts = ["one.example.com", "two.example.com"]) {
     onReplace(callback) { replaceHook = callback; },
     focus(value) { document.activeElement = value; focusCalls.length = 0; },
     render() { context.renderTarget(); },
+    // A read that brings one more captured request, so the tree is drawn again.
+    redraw() {
+      const before = writes;
+      state.targetSiteMap[0].request_count += 1;
+      context.renderTarget();
+      assert.equal(writes, before + 1);
+    },
+    // What the renders did to the tree: writes of its markup, listeners added.
+    counts: () => ({ writes, listeners }),
   };
   fixture.setHosts(hosts);
   fixture.render();
@@ -160,14 +171,56 @@ test("actual Target host click keeps focus on its replacement while expanding an
   }
 });
 
-test("identical periodic refresh preserves host focus even after forced scope-draft sync", () => {
+// The Scope screen reads its site map every 1.2 seconds, and most reads bring
+// what is already drawn.
+test("a refresh that brings the same site map does not touch the tree", () => {
+  const f = targetFixture();
+  f.button("two.example.com").click();
+  const one = f.button("one.example.com"), two = f.button("two.example.com"), before = f.counts();
+  f.focus(two);
+  f.setHosts(["one.example.com", "two.example.com"]);
+  f.render();
+  assert.deepEqual(f.counts(), before);
+  assert.equal(f.button("one.example.com"), one);
+  assert.equal(f.button("two.example.com"), two);
+  assert.equal(two.isConnected, true);
+  assert.equal(f.document.activeElement, two);
+  assert.equal(f.focusCalls.length, 0);
+});
+
+test("a refresh that brings a changed site map draws the tree again", () => {
+  const f = targetFixture();
+  const old = f.button("two.example.com"), before = f.counts();
+  f.state.targetSiteMap[1].request_count = 2;
+  f.render();
+  assert.deepEqual(f.counts(), { writes: before.writes + 1, listeners: before.listeners + 2 });
+  assert.notEqual(f.button("two.example.com"), old);
+  assert.equal(old.isConnected, false);
+  assert.match(f.tree.innerHTML, /2 captured requests/);
+  f.button("two.example.com").click();
+  assert.equal(f.state.targetExpandedHosts.has("two.example.com"), true);
+});
+
+test("a tree drawn for one session is drawn again for another that would draw the same", () => {
+  const f = targetFixture();
+  for (const session of ["session-two", "session-one"]) {
+    const old = f.button("two.example.com");
+    f.setSession(session);
+    f.render();
+    assert.notEqual(f.button("two.example.com"), old);
+    assert.equal(old.isConnected, false);
+    assert.equal(f.tree.dataset.renderedSessionId, session);
+  }
+});
+
+test("periodic refresh that draws the tree again preserves host focus even after forced scope-draft sync", () => {
   const f = targetFixture();
   const old = f.button("two.example.com");
   f.state.targetExpandedHosts.add("two.example.com");
   f.focus(old);
   f.context.syncTargetScopeDraft(true);
   assert.equal(f.state.targetScopeEditorSessionId, null);
-  f.render();
+  f.redraw();
   assertRestored(f, old, "two.example.com");
   assert.equal(f.button("two.example.com").expanded, "true");
 });
@@ -176,7 +229,7 @@ test("focus inside a host button returns to that button after replacement", () =
   const f = targetFixture();
   const old = f.button("two.example.com");
   f.focus(old.label);
-  f.render();
+  f.redraw();
   assertRestored(f, old, "two.example.com");
 });
 
@@ -240,7 +293,7 @@ for (const name of ["targetScopeEditor", "targetScopeExcludeEditor", "saveTarget
     f.els.targetScopeEditor.value = f.state.targetScopeDraft;
     f.els.targetScopeExcludeEditor.value = f.state.targetScopeExcludeDraft;
     f.focus(f.els[name]);
-    f.render();
+    f.redraw();
     assert.equal(f.document.activeElement, f.els[name]);
     assert.equal(f.focusCalls.length, 0);
     assert.equal(f.els.targetScopeEditor.value, "*.draft.example.com");
@@ -253,7 +306,7 @@ test("a similarly classed button outside the current Target tree never transfers
   const f = targetFixture();
   const outside = f.node({ classList: classes(["target-host-toggle"]), dataset: { targetHost: "two.example.com" } });
   f.focus(outside);
-  f.render();
+  f.redraw();
   assert.equal(f.document.activeElement, outside);
   assert.equal(f.focusCalls.length, 0);
 });
@@ -269,7 +322,7 @@ for (const moment of ["before", "during"]) {
       };
       f.focus(f.button("two.example.com"));
       if (moment === "before") change(); else f.onReplace(change);
-      f.render();
+      f.redraw();
       assert.equal(f.document.activeElement, other);
       assert.equal(f.focusCalls.length, 0);
     });
@@ -281,7 +334,7 @@ test("a newer unrelated detached focus owner is not treated as lost host focus",
   const other = f.node({ isConnected: false });
   f.focus(f.button("two.example.com"));
   f.onReplace(() => { f.document.activeElement = other; });
-  f.render();
+  f.redraw();
   assert.equal(f.document.activeElement, other);
   assert.equal(f.focusCalls.length, 0);
 });
@@ -292,7 +345,7 @@ for (const remainingFocus of ["null", "original detached element"]) {
     const old = f.button("two.example.com");
     f.focus(old);
     f.onReplace(() => { f.document.activeElement = remainingFocus === "null" ? null : old; });
-    f.render();
+    f.redraw();
     assertRestored(f, old, "two.example.com");
   });
 }
@@ -308,7 +361,7 @@ for (const [name, change] of [
     const f = targetFixture();
     f.focus(f.button("two.example.com"));
     f.onReplace(() => change(f.button("two.example.com")));
-    f.render();
+    f.redraw();
     assert.equal(f.document.activeElement, f.document.body);
     assert.equal(f.focusCalls.length, 0);
   });
@@ -327,7 +380,7 @@ for (const moment of ["before", "during"]) {
       const f = targetFixture();
       f.focus(f.button("two.example.com"));
       if (moment === "before") change(f); else f.onReplace(() => change(f));
-      f.render();
+      f.redraw();
       assert.equal(f.document.activeElement, f.document.body);
       assert.equal(f.focusCalls.length, 0);
     });
@@ -338,7 +391,7 @@ test("replacing the Target tree reference during rendering prevents stale-tree r
   const f = targetFixture();
   f.focus(f.button("two.example.com"));
   f.onReplace(() => { f.els.targetTree = f.node({ querySelectorAll: () => [] }); });
-  f.render();
+  f.redraw();
   assert.equal(f.document.activeElement, f.document.body);
   assert.equal(f.focusCalls.length, 0);
 });
@@ -349,7 +402,7 @@ for (const moment of ["before", "during"]) {
     f.focus(f.button("two.example.com"));
     const change = () => { f.setSession("session-two"); f.context.syncTargetScopeDraft(true); };
     if (moment === "before") change(); else f.onReplace(change);
-    f.render();
+    f.redraw();
     assert.equal(f.document.activeElement, f.document.body);
     assert.equal(f.focusCalls.length, 0);
   });

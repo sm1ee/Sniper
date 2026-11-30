@@ -18603,7 +18603,7 @@ function renderTarget() {
     Array.from(state.targetExpandedHosts).filter((host) => liveHosts.has(host)),
   );
 
-  targetTree.innerHTML = siteMap.length
+  const markup = siteMap.length
     ? siteMap
         .map((host) => {
           const hostName = String(host.host || "");
@@ -18654,6 +18654,13 @@ function renderTarget() {
         })
         .join("")
     : "<p class=\"empty-copy\">No targets yet. Capture proxy traffic or run Recon.</p>";
+  // The site map is read again every 1.2 seconds, and most reads change
+  // nothing that is drawn. Writing the same tree again made every node new.
+  // A tree drawn for another session, or for none, is replaced even when its
+  // markup is the same.
+  if (targetTree.dataset.renderedSessionId === sessionId && targetTree._markup === markup) return;
+  targetTree.innerHTML = markup;
+  targetTree._markup = markup;
 
   const hostButtons = Array.from(targetTree.querySelectorAll(".target-host-toggle"));
   hostButtons.forEach((button) => {
