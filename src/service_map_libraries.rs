@@ -788,8 +788,12 @@ static ASSET_URL: LazyLock<Regex> = LazyLock::new(|| {
 // `/ajax/libs/jquery/3.7.1/`, jQuery's `/ui/1.13.2/jquery-ui.js`.
 // Under `/npm/` a dist tag (`@latest`) names the package too; elsewhere only
 // a version does, so `/users/jquery@example.com/` is no package.
+// A version is numbers and dots, with a pre-release or a build after `-` or
+// `+`, as a package's is. `jquery@2x.png` is an image for a dense screen and
+// `jquery@3.5.0.min.js` a file's name: read as versions, both rank below
+// the release an advisory names.
 static CDN_PACKAGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)/(?:npm/((?:@[a-z0-9._-]+/)?[a-z0-9._-]+)@(?:([0-9][0-9a-z.+-]{0,39})|[a-z0-9._-]*)|((?:@[a-z0-9._-]+/)?[a-z0-9._-]+)@([0-9][0-9a-z.+-]{0,39}))(?:[/?#]|$)")
+    Regex::new(r"(?i)/(?:npm/((?:@[a-z0-9._-]+/)?[a-z0-9._-]+)@(?:([0-9]+(?:\.[0-9]+)*(?:[-+][0-9a-z.+-]*)?)|[a-z0-9._-]*)|((?:@[a-z0-9._-]+/)?[a-z0-9._-]+)@([0-9]+(?:\.[0-9]+)*(?:[-+][0-9a-z.+-]*)?))(?:[/?#]|$)")
         .expect("valid CDN package pattern")
 });
 static CDN_LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
@@ -1999,5 +2003,49 @@ mod tests {
             map,
             "https://example.com/_next/static/chunks/pages/index-3f2a.js"
         ));
+    }
+
+    // `jquery@2x.png` is an image for a dense screen and `jquery@3.5.0.min.js`
+    // a file's name. Read as versions, `2x.png` and `3.5.0.min.js` rank
+    // below the release an advisory names, so each got its advisories.
+    #[test]
+    fn a_file_name_after_an_at_sign_is_not_a_package_version() {
+        use crate::vulndata::findings::for_record;
+        use crate::vulndata::findings::tests::{jquery_index, script};
+        let index = jquery_index(false);
+        for path in [
+            "/img/jquery@2x.png",
+            "/img/bootstrap@2x.png",
+            "/js/jquery@3.5.0.min.js",
+            "/npm/jquery@3.5.0.min.js",
+        ] {
+            let url = format!("https://example.com{path}");
+            assert!(
+                detect_url(&url).iter().all(|item| item.version.is_none()),
+                "{:?}",
+                found(detect_url(&url))
+            );
+            assert!(for_record(&index, &script(path, None)).is_empty(), "{path}");
+        }
+        // A package's URL still gives its version, a pre-release as well.
+        for (url, id, version) in [
+            (
+                "https://cdn.example.com/jquery@3.4.1/dist/jquery.min.js",
+                "jquery",
+                "3.4.1",
+            ),
+            ("https://cdn.example.com/jquery@3.4.1", "jquery", "3.4.1"),
+            (
+                "https://cdn.example.com/npm/vue@3.4.0-beta.1/dist/vue.global.js",
+                "vue",
+                "3.4.0-beta.1",
+            ),
+        ] {
+            assert_eq!(found(detect_url(url)), [one(id, Some(version))], "{url}");
+        }
+        assert_eq!(
+            for_record(&index, &script("/jquery@3.4.1/dist/jquery.min.js", None)).len(),
+            1
+        );
     }
 }
