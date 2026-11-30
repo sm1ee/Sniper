@@ -4912,7 +4912,8 @@ static PASSWORD_HASH_LINE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A line of an access log, an Apache error log, a Laravel or Monolog log, or
-/// PHP's error log. Three of them in the head of a text answer make a log.
+/// PHP's error log. Three of them make a log, when the first is in the head
+/// of a text answer.
 static LOG_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?m)^(?:\S+ \S+ \S+ \[\d{2}/[A-Z][a-z]{2}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4}\] "[A-Z]+ \S+ HTTP/[\d.]+" \d{3} "#,
@@ -4970,7 +4971,11 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
                 truncate_evidence(m.as_str().split(':').next().unwrap_or(""), 60),
             ));
         }
-        if LOG_LINE.find_iter(head).take(3).count() == 3 {
+        // A log begins in the head, but its next entries may not: an entry
+        // with a stack trace, as Laravel logs an exception, runs to some
+        // ten kilobytes.
+        let entries = &body[..previous_char_boundary(body, body.len().min(EXPOSURE_BODY_BYTES))];
+        if LOG_LINE.is_match(head) && LOG_LINE.find_iter(entries).take(3).count() == 3 {
             findings.push(make_finding(
                 record,
                 Severity::Medium,
@@ -12930,5 +12935,42 @@ mod tests {
             "text/html",
             &format!("<html><body><pre>{listing}</pre></body></html>")
         ));
+    }
+
+    // Laravel logs an exception with its stack trace, a frame to a line, so
+    // one entry runs to some ten kilobytes and the head of the file holds the
+    // first entry's line alone.
+    #[test]
+    fn a_log_whose_entries_carry_stack_traces_is_reported() {
+        let entry = |second: u32| {
+            let mut entry = format!(
+                "[2026-11-26 10:00:{second:02}] production.ERROR: SQLSTATE[HY000] [2002] Connection refused (Connection: mysql, SQL: select * from `users`) {{\"exception\":\"[object] (Illuminate\\\\Database\\\\QueryException(code: 2002): SQLSTATE[HY000] [2002] Connection refused (Connection: mysql, SQL: select * from `users`) at /var/www/html/vendor/laravel/framework/src/Illuminate/Database/Connection.php:829)\n[stacktrace]\n"
+            );
+            // A request passes some twenty middleware, two frames for each.
+            for pair in 0..22 {
+                entry.push_str(&format!(
+                    "#{} /var/www/html/vendor/laravel/framework/src/Illuminate/Pipeline/Pipeline.php(183): Illuminate\\\\Foundation\\\\Http\\\\Middleware\\\\TransformsRequest->handle(Object(Illuminate\\\\Http\\\\Request), Object(Closure))\n#{} /var/www/html/vendor/laravel/framework/src/Illuminate/Foundation/Http/Middleware/TransformsRequest.php(21): Illuminate\\\\Pipeline\\\\Pipeline->Illuminate\\\\Pipeline\\\\{{closure}}(Object(Illuminate\\\\Http\\\\Request))\n",
+                    pair * 2,
+                    pair * 2 + 1
+                ));
+            }
+            entry.push_str("#44 {main}\n\"} \n");
+            entry
+        };
+        assert!(entry(1).len() > DATA_FILE_HEAD_BYTES);
+        let logged = |path: &str, body: &str| {
+            scan_titles(path, "text/plain", body, 200)
+                .iter()
+                .any(|title| title == "Log file exposed")
+        };
+        let log: String = (1..=3).map(entry).collect();
+        assert!(logged("/storage/logs/laravel.log", &log));
+        // A text that quotes three log lines further down does not begin as
+        // a log does.
+        let notes = format!(
+            "{}\n[2026-11-26 10:00:01] production.ERROR: one\n[2026-11-26 10:00:02] production.ERROR: two\n[2026-11-26 10:00:03] production.ERROR: three\n",
+            "Notes on reading a log. ".repeat(250)
+        );
+        assert!(!logged("/notes.txt", &notes));
     }
 }
