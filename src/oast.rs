@@ -932,7 +932,9 @@ async fn poll_interactsh(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            debug!(error = %e, "Interactsh poll request failed");
+            // The error names the URL it was sent to, and this one carries the
+            // registration's secret in its query.
+            debug!(error = %e.without_url(), "Interactsh poll request failed");
             return vec![];
         }
     };
@@ -1242,7 +1244,9 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> Vec<OastC
     {
         Ok(r) => r,
         Err(e) => {
-            debug!(error = %e, "OAST poll failed");
+            // The error names the URL it was sent to, and this one carries the
+            // token in its query.
+            debug!(error = %e.without_url(), "OAST poll failed");
             return vec![];
         }
     };
