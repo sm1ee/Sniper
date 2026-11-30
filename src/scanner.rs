@@ -4725,6 +4725,13 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
     if body.is_empty() {
         return;
     }
+    // Data is data under any type: an API that answers JSON as a page, a
+    // source map sent as a download.
+    if body.trim_start().starts_with(['{', '['])
+        && serde_json::from_str::<serde::de::IgnoredAny>(body).is_ok()
+    {
+        return;
+    }
     let push = |findings: &mut Vec<ScannerFinding>,
                 severity: Severity,
                 title: String,
@@ -4745,18 +4752,38 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
         finding.location = Some(location_for_line(record, "response", line));
         findings.push(finding);
     };
+    // What is not the server's own code. An editor in a page, such as a
+    // CMS's theme editor, holds the code it edits in a textarea; inline
+    // scripts and SSR JSON payloads carry code-like strings as client data.
+    // And a page that shows a request what it sent, as a search for
+    // `<?php echo 1;?>` does, shows the client's code: the request's target
+    // and body are looked at as sent and as a server decodes them.
     let mut ignored_spans: Option<Vec<std::ops::Range<usize>>> = None;
+    let mut sent: Option<String> = None;
+    let mut is_the_servers = |start: usize, code: &str| {
+        let spans =
+            ignored_spans.get_or_insert_with(|| element_spans(body, &["textarea", "script"]));
+        if spans.iter().any(|span| span.contains(&start)) {
+            return false;
+        }
+        let sent = sent.get_or_insert_with(|| {
+            let mut sent = format!(
+                "{}\n{}",
+                record.path,
+                String::from_utf8_lossy(&record.request.body_bytes())
+            );
+            let decoded = percent_decode(&sent.replace('+', " "));
+            sent.push('\n');
+            sent.push_str(&decoded);
+            sent
+        });
+        !sent.contains(code)
+    };
     for (language, pattern) in SOURCE_CODE.iter() {
-        // An editor in a page, such as a CMS's theme editor, holds the code
-        // it edits in a textarea; inline scripts and SSR JSON payloads carry
-        // code-like strings as client data.
-        let Some(m) = pattern.find_iter(body).find(|m| {
-            let spans =
-                ignored_spans.get_or_insert_with(|| element_spans(body, &["textarea", "script"]));
-            !spans
-                .iter()
-                .any(|span| span.start <= m.start() && m.start() < span.end)
-        }) else {
+        let Some(m) = pattern
+            .find_iter(body)
+            .find(|m| is_the_servers(m.start(), m.as_str()))
+        else {
             continue;
         };
         push(
@@ -4768,7 +4795,10 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
             m.len(),
         );
     }
-    if let Some(m) = SERVER_SIDE_INCLUDE.find(body) {
+    if let Some(m) = SERVER_SIDE_INCLUDE
+        .find_iter(body)
+        .find(|m| is_the_servers(m.start(), m.as_str()))
+    {
         push(
             findings,
             Severity::Low,
@@ -4795,12 +4825,14 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
             ..previous_char_boundary(body, close.min(content_start + COMMENT_CODE_BYTES))];
         if code.is_none() {
             code = COMMENT_CODE
-                .find(content)
+                .find_iter(content)
+                .find(|m| is_the_servers(content_start + m.start(), m.as_str()))
                 .map(|m| (content_start + m.start(), m.len()));
         }
         if sql.is_none() {
             sql = COMMENT_SQL
-                .find(content)
+                .find_iter(content)
+                .find(|m| is_the_servers(content_start + m.start(), m.as_str()))
                 .map(|m| (content_start + m.start(), m.len()));
         }
         if code.is_some() && sql.is_some() {
@@ -13003,5 +13035,141 @@ mod tests {
         ] {
             assert!(!source(path), "{path}");
         }
+    }
+
+    // A page that shows a request what it sent shows the client's code, and
+    // data holds code as a value whatever type it is served with. Neither is
+    // code of the server's that was sent instead of run.
+    #[test]
+    fn code_the_request_sent_or_that_data_carries_is_not_the_servers() {
+        let titles =
+            |method: &str, path: &str, sent: &str, content_type: &str, body: &str| -> Vec<String> {
+                let mut record =
+                    make_record(vec![], vec![("content-type", content_type)], body, 200);
+                record.method = method.into();
+                record.path = path.into();
+                record.request.body_preview = sent.into();
+                findings_for_rule(&record, "info")
+                    .into_iter()
+                    .map(|finding| finding.title)
+                    .filter(|title| {
+                        title.contains("source code")
+                            || title.starts_with("Server-side")
+                            || title.ends_with("in HTML comment")
+                    })
+                    .collect()
+            };
+        let none = Vec::<String>::new();
+        // A search page repeats what was searched for, sent in the URL or in
+        // a form.
+        let php = "<p>No results for <?php echo 1;?></p>";
+        let include = r#"<p>No results for <!--#exec cmd="id"--></p>"#;
+        assert_eq!(
+            titles(
+                "GET",
+                "/search?q=%3C%3Fphp%20echo%201%3B%3F%3E",
+                "",
+                "text/html",
+                php
+            ),
+            none
+        );
+        assert_eq!(
+            titles(
+                "POST",
+                "/search",
+                "q=%3C%3Fphp+echo+1%3B%3F%3E",
+                "text/html",
+                php
+            ),
+            none
+        );
+        assert_eq!(
+            titles(
+                "GET",
+                "/search?q=%3C!--%23exec%20cmd%3D%22id%22--%3E",
+                "",
+                "text/html",
+                include
+            ),
+            none
+        );
+        // The same pages for a request that sent no code show the server's.
+        assert_eq!(
+            titles("GET", "/search?q=shoes", "", "text/html", php),
+            ["PHP source code in response"]
+        );
+        assert_eq!(
+            titles("GET", "/search?q=shoes", "", "text/html", include),
+            ["Server-side include directive in response"]
+        );
+
+        // JSON served as a page, and a source map served as a download.
+        assert_eq!(
+            titles(
+                "GET",
+                "/api/snippets/3",
+                "",
+                "text/html",
+                r#"{"snippet":"<?php echo $x; ?>"}"#
+            ),
+            none
+        );
+        assert_eq!(
+            titles(
+                "GET",
+                "/static/main.js.map",
+                "",
+                "application/octet-stream",
+                r#"{"version":3,"sources":["webpack:///./src/editor.js"],"sourcesContent":["export const sample = '<?php echo $x; ?>';"],"mappings":"AAAA"}"#
+            ),
+            none
+        );
+        // Data in a page's script element, and the code an editor holds.
+        assert_eq!(
+            titles(
+                "GET",
+                "/",
+                "",
+                "text/html",
+                r#"<script type="application/json">{"html":"<!-- $_GET['id'] -->"}</script>"#
+            ),
+            none
+        );
+        assert_eq!(
+            titles(
+                "GET",
+                "/",
+                "",
+                "text/html",
+                r#"<textarea name="tpl"><!--#include virtual="/includes/header.html" --></textarea>"#
+            ),
+            none
+        );
+        // A script's backup sent as text is the server's code, and so are a
+        // comment and a directive in the page itself.
+        assert_eq!(
+            titles(
+                "GET",
+                "/config.php.bak",
+                "",
+                "text/plain",
+                "<?php\n$db_pass = 'x';\n"
+            ),
+            ["PHP source code in response"]
+        );
+        assert_eq!(
+            titles(
+                "GET",
+                "/",
+                "",
+                "text/html",
+                r#"<!--#include virtual="/includes/header.html" --><p>Hi</p><!-- $id = $_GET['id']; -->"#
+            ),
+            [
+                "Server-side include directive in response",
+                "Server-side code in HTML comment"
+            ]
+        );
     }
 }
