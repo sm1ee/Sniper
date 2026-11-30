@@ -652,3 +652,69 @@ async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() 
         (Some(404), Some(200))
     );
 }
+
+// The request went out and the server answered. Intercept holds the answer,
+// and the client gives up before the operator lets it go, as a client with a
+// short timeout does. The request's future is dropped with the connection,
+// and the row went with it: History had nothing for a request that the server
+// had taken and the operator had seen answered.
+#[tokio::test]
+async fn a_request_whose_client_leaves_while_its_answer_is_held_keeps_its_row() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-gone-client").await;
+    let session = state.session().await;
+    session
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let authority = origin.addr;
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client
+        .write_all(
+            format!("GET http://{authority}/gone HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..500 {
+        held = session.intercepts.list().await;
+        if !held.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let held = held.first().expect("the request is held");
+    let request = session.intercepts.get(held.id).await.unwrap().request;
+    session
+        .intercepts
+        .forward(held.id, request, false)
+        .await
+        .unwrap();
+    let mut answers = Vec::new();
+    for _ in 0..500 {
+        answers = session.response_intercepts.list().await;
+        if !answers.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(answers.len(), 1, "the answer is held");
+
+    drop(client);
+
+    let record = record_for(&state, "/gone").await;
+    assert_eq!(record.status, Some(200));
+    assert!(
+        record
+            .notes
+            .iter()
+            .any(|note| note.contains("client") && note.contains("Intercept")),
+        "{:?}",
+        record.notes
+    );
+}

@@ -4040,6 +4040,7 @@ async fn forward_http_request(
     let client_response = match exchange.response {
         Ok(response) => {
             let intercepted = maybe_intercept_response(
+                &state,
                 session.clone(),
                 &record,
                 response.status,
@@ -4751,6 +4752,7 @@ async fn maybe_intercept_request(
 }
 
 async fn maybe_intercept_response(
+    state: &Arc<AppState>,
     session: Arc<SessionContext>,
     record: &TransactionRecord,
     status: StatusCode,
@@ -4797,6 +4799,13 @@ async fn maybe_intercept_response(
         .await;
 
     let editable = editable_response_from_parts(status, headers, body);
+    // Held from here until the operator decides, which can be longer than the
+    // client waits.
+    let mut kept = KeepsHeldAnswerRecord {
+        state: state.clone(),
+        session: session.clone(),
+        record: Some(record.clone()),
+    };
     let resolution = run_abortable_intercept_wait(
         session.id(),
         session
@@ -4813,6 +4822,8 @@ async fn maybe_intercept_response(
             }),
     )
     .await;
+    // The wait came back, so its caller decides what is recorded.
+    kept.record = None;
     if resolution.is_err() {
         // Only the cancelled consumer was closed. Keep other live queue entries
         // held even if activation subsequently fails or a different owner is busy.
@@ -4820,6 +4831,40 @@ async fn maybe_intercept_response(
     }
     persist_session_state_quiet(&session);
     resolution
+}
+
+const CLIENT_LEFT_HELD_ANSWER_NOTE: &str =
+    "The client's connection ended while Intercept held this response; it was not passed on.";
+
+/// The record of an exchange whose answer Intercept holds, kept for the case
+/// that the wait never comes back: the client gives up, and the request's
+/// future is dropped with its connection. The request had gone out and the
+/// server had answered, and with no row the operator could not find in
+/// History what they had just seen held.
+///
+/// A wait that a forced switch cuts does come back, to a caller that leaves
+/// the exchange out as that switch says it will.
+struct KeepsHeldAnswerRecord {
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    record: Option<TransactionRecord>,
+}
+
+impl Drop for KeepsHeldAnswerRecord {
+    fn drop(&mut self) {
+        let Some(mut record) = self.record.take() else {
+            return;
+        };
+        // Nothing runs a task while the runtime goes down.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        record.notes.push(CLIENT_LEFT_HELD_ANSWER_NOTE.to_string());
+        let (state, session) = (self.state.clone(), self.session.clone());
+        spawn_tracked_proxy_task(session.id(), PROXY_WORK_CAPTURE_TASK, async move {
+            store_record_and_scan(&state, &session, record).await;
+        });
+    }
 }
 
 /// Record proxied traffic, unless capture is paused.
