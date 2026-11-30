@@ -100,9 +100,10 @@ struct OwnAddrs {
     session_ports: Vec<SocketAddr>,
     /// Session ports that are being opened; see `OwnListeners::announce`.
     opening: Vec<SocketAddr>,
-    /// Active TCP/UDP capture relay listeners; refused to remote clients and
-    /// treated as own listeners so a remote proxy client cannot pivot through
-    /// loopback into a local-only or allowlisted relay.
+    /// Active TCP/UDP capture relay listeners; refused to remote clients on
+    /// this machine (`relays`) and treated as own listeners, so a remote proxy
+    /// client cannot pivot through loopback into a local-only or allowlisted
+    /// relay.
     capture_listeners: Vec<SocketAddr>,
     held: Vec<u16>,
 }
@@ -215,21 +216,26 @@ impl OwnListeners {
         all
     }
 
-    /// What a client on another machine is refused: the UI, every proxy
-    /// address (the main listener's also while that listener is down), and
-    /// every active capture relay listener.
+    /// What a client on another machine is refused under any name: the UI and
+    /// every proxy address, the main listener's also while that listener is
+    /// down. These are ports only Sniper has.
     pub fn refused_to_remote(&self) -> Vec<SocketAddr> {
         let own = self.read();
         let mut refused: Vec<SocketAddr> = own.ui.into_iter().collect();
-        for addr in Self::with_ports(own.main, &own)
-            .into_iter()
-            .chain(own.capture_listeners.iter().copied())
-        {
+        for addr in Self::with_ports(own.main, &own) {
             if !refused.contains(&addr) {
                 refused.push(addr);
             }
         }
         refused
+    }
+
+    /// The TCP and UDP relay listeners that run. A client on another machine
+    /// is refused them too, but they are kept apart from `refused_to_remote`:
+    /// a relay often takes the port of the service it relays, 443 for one, so
+    /// its port is refused only where the target is this machine.
+    pub fn relays(&self) -> Vec<SocketAddr> {
+        self.read().capture_listeners.clone()
     }
 
     fn with_ports(main: Option<SocketAddr>, own: &OwnAddrs) -> Vec<SocketAddr> {
@@ -2486,15 +2492,17 @@ mod tests {
         own.set_main("127.0.0.1:8080".parse().unwrap());
         let capture: SocketAddr = "127.0.0.1:9444".parse().unwrap();
         assert!(!own.all().contains(&capture));
-        assert!(!own.refused_to_remote().contains(&capture));
+        assert!(!own.relays().contains(&capture));
 
         let guard = own.guard_capture_listener(capture);
         assert!(own.all().contains(&capture));
-        assert!(own.refused_to_remote().contains(&capture));
+        assert!(own.relays().contains(&capture));
         assert!(!own.proxies().contains(&capture));
+        // Its port can be a real service's, so no name is refused on it.
+        assert!(!own.refused_to_remote().contains(&capture));
 
         drop(guard);
         assert!(!own.all().contains(&capture));
-        assert!(!own.refused_to_remote().contains(&capture));
+        assert!(!own.relays().contains(&capture));
     }
 }

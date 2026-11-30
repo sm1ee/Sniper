@@ -120,7 +120,8 @@ const REMOTE_UI_TOKEN_FILE: &str = "remote-ui-token";
 #[derive(Clone, Default)]
 struct UiAccessControl {
     remote: Option<Arc<RemoteUiAuth>>,
-    same_host_ips: Arc<HashSet<IpAddr>>,
+    /// The address the UI listens on, when that is beyond loopback.
+    bound_ip: Option<IpAddr>,
 }
 
 struct RemoteUiAuth {
@@ -133,16 +134,9 @@ impl UiAccessControl {
         if addr.ip().is_loopback() {
             return Self::default();
         }
-        let mut same_host_ips: HashSet<IpAddr> = proxy::local_interface_ips()
-            .into_iter()
-            .map(|ip| ip.to_canonical())
-            .collect();
-        if !addr.ip().is_unspecified() {
-            same_host_ips.insert(addr.ip().to_canonical());
-        }
         Self {
             remote: Some(Arc::new(RemoteUiAuth::new())),
-            same_host_ips: Arc::new(same_host_ips),
+            bound_ip: Some(addr.ip().to_canonical()),
         }
     }
 
@@ -152,8 +146,43 @@ impl UiAccessControl {
     }
 
     fn peer_is_same_host(&self, peer: SocketAddr) -> bool {
-        let ip = peer.ip().to_canonical();
-        ip.is_loopback() || self.same_host_ips.contains(&ip)
+        self.ip_is_this_machine(peer.ip())
+    }
+
+    /// Whether `ip` is this machine's now. The interfaces are asked each time:
+    /// a machine that moves to another network leaves its address behind for
+    /// another machine to get. A link-local address is never taken, because it
+    /// says nothing without its interface and a peer's is not known here:
+    /// fe80::1 is the loopback interface's own on macOS and, as often, a
+    /// router's.
+    fn ip_is_this_machine(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        if ip.is_loopback() {
+            return true;
+        }
+        let link_local = matches!(ip, IpAddr::V6(ip) if ip.segments()[0] & 0xffc0 == 0xfe80);
+        !link_local
+            && !ip.is_unspecified()
+            && self
+                .bound_ip
+                .is_some_and(|bound| proxy::ip_belongs_to_this_machine(ip, bound))
+    }
+
+    /// Whether the request names this machine itself: `localhost` or one of
+    /// its addresses. A page of another site that a browser here has open
+    /// comes from this machine as well, under a name of its own that it has
+    /// led here (DNS rebinding); the UI on loopback refuses that name
+    /// (`request_host_is_allowed_local_api`), and so must this one before it
+    /// takes a request on its address alone.
+    fn request_names_this_machine(&self, headers: &HeaderMap, uri: &Uri) -> bool {
+        request_authority(headers, uri)
+            .and_then(|authority| host_from_request_authority(&authority))
+            .is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| self.ip_is_this_machine(ip))
+            })
     }
 }
 
@@ -709,6 +738,7 @@ async fn remote_ui_auth_guard(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .is_some_and(|peer| access_control.peer_is_same_host(peer.0))
+        && access_control.request_names_this_machine(request.headers(), request.uri())
     {
         if token_was_supplied {
             return remote_ui_auth_redirect(None);
@@ -1600,8 +1630,10 @@ fn canonicalize_plain_chunked_transfer_encoding(
             .any(|coding| coding.eq_ignore_ascii_case("chunked"))
     {
         // Leave non-chunked Transfer-Encoding headers (e.g. `xchunked`,
-        // `identity`) untouched so testers can forward them verbatim, matching
-        // Replay's `validate_editable_body_framing`.
+        // `identity`) in the message, as Replay's
+        // `validate_editable_body_framing` does. They are not forwarded: a
+        // proxied request goes out with its Content-Length, and the row says
+        // so (`note_transfer_encoding_as_sent`).
         return Ok(());
     }
     if codings.len() != 1 {
@@ -1661,8 +1693,11 @@ fn validate_editable_body_framing(
             "Transfer-Encoding: chunked is not supported for editable messages".to_string(),
         );
     }
-    // Any other coding is sent as written. A tester writes `xchunked` or
+    // Any other coding is let through: a tester writes `xchunked` or
     // `identity` on purpose, to see which of two servers reads it as chunked.
+    // It does not go out as written. The HTTP client frames such a body
+    // itself, so `xchunked` reaches the origin as `xchunked, chunked` over a
+    // chunked body, and the row says so (`note_transfer_encoding_as_sent`).
 
     let mut content_length: Option<usize> = None;
     for header in headers
@@ -3040,9 +3075,12 @@ struct InterceptForwardPayload {
     request: EditableRequest,
     /// Whether the operator changed the request in the editor. Reported by the
     /// client because only it knows what it displayed: rendering the held request
-    /// and parsing it back can differ on its own.
+    /// and parsing it back can differ on its own. A caller that does not say
+    /// sends the JSON it read with its change in it, and that is compared with
+    /// what is held: reading no word as "not edited" sent the held request as
+    /// it came and dropped the change.
     #[serde(default)]
-    edited: bool,
+    edited: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3051,7 +3089,7 @@ struct ResponseInterceptForwardPayload {
     session_id: Option<Uuid>,
     response: EditableResponse,
     #[serde(default)]
-    edited: bool,
+    edited: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -6257,11 +6295,16 @@ async fn get_target_service_map_impl(
     }
     // The Map asks again every five seconds and is mostly answered from the
     // cache: a tag of the bytes lets it skip downloading and parsing the same
-    // map again.
+    // map again. The comparison is the weak one this header asks for: a proxy
+    // that compresses the answer sends its tag on as `W/"…"`.
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.split(',').any(|candidate| candidate.trim() == tag))
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|candidate| candidate.trim().trim_start_matches("W/") == tag)
+        })
     {
         return (
             StatusCode::NOT_MODIFIED,
@@ -7674,7 +7717,9 @@ async fn forward_intercept(
     let Some(intercept_record) = session.intercepts.get(id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let payload_edited = payload.edited;
+    let payload_edited = payload
+        .edited
+        .unwrap_or_else(|| payload.request != intercept_record.request);
     let request = if payload_edited {
         match canonicalize_intercept_forward_request(payload.request) {
             Ok(request) => request,
@@ -8306,7 +8351,9 @@ async fn forward_response_intercept(
     let Some(intercept_record) = session.response_intercepts.get(id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let payload_edited = payload.edited;
+    let payload_edited = payload
+        .edited
+        .unwrap_or_else(|| payload.response != intercept_record.response);
     let response_payload = if payload_edited {
         match canonicalize_intercept_forward_response(payload.response, &intercept_record.method) {
             Ok(response) => response,
@@ -9107,10 +9154,11 @@ async fn ws_replay_connect(
     };
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
-    // Release the per-session write lock before the outbound handshake so a
-    // slow or unreachable upstream cannot stall unrelated session writes.
-    drop(_operation_guard);
 
+    // Still under the session's operation lock. `connect` registers the
+    // connection and leaves the handshake to a task, so the lock waits for no
+    // upstream. A delete of the session that ran before the connection was
+    // registered would leave it behind, owned by a session that is gone.
     match state
         .ws_replay
         .connect(
@@ -11841,6 +11889,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // A page of another site, open in a browser on this machine, reaches a UI
+    // that listens beyond loopback from this machine as well, under a name of
+    // its own that it has led here (DNS rebinding). A UI on loopback refuses
+    // that name; this one took the request on its address alone.
+    #[tokio::test]
+    async fn a_request_from_this_machine_under_another_name_needs_the_session() {
+        let (state, data_dir) = test_state("sniper-remote-ui-rebinding");
+        let access_control =
+            super::UiAccessControl::for_listener("192.0.2.10:23001".parse().unwrap());
+        let app = super::router_with_access_control(state, access_control).layer(
+            axum::middleware::from_fn(
+                |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    request
+                        .extensions_mut()
+                        .insert(axum::extract::connect_info::ConnectInfo(
+                            "127.0.0.1:45678".parse::<std::net::SocketAddr>().unwrap(),
+                        ));
+                    next.run(request).await
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for (host, expected) in [
+            ("attacker.test:23001", reqwest::StatusCode::UNAUTHORIZED),
+            ("127.0.0.1:23001", reqwest::StatusCode::OK),
+            ("localhost:23001", reqwest::StatusCode::OK),
+            ("[::1]:23001", reqwest::StatusCode::OK),
+            // The address the UI is bound to.
+            ("192.0.2.10:23001", reqwest::StatusCode::OK),
+        ] {
+            let response = client
+                .get(format!("http://{addr}/api/runtime"))
+                .header(reqwest::header::HOST, host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{host}");
+        }
+        // The page's own origin is the name it came under, so the check of a
+        // write's Origin against its Host does not stop it.
+        let response = client
+            .post(format!("http://{addr}/api/runtime"))
+            .header(reqwest::header::HOST, "attacker.test:23001")
+            .header(reqwest::header::ORIGIN, "http://attacker.test:23001")
+            .json(&serde_json::json!({ "intercept_enabled": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[test]
     fn remote_ui_tokens_are_random_url_safe_values() {
         let first = super::random_remote_ui_token();
@@ -11865,6 +11973,40 @@ mod tests {
         assert!(access_control.peer_is_same_host("192.0.2.10:45678".parse().unwrap()));
         assert!(access_control.peer_is_same_host("127.0.0.1:45678".parse().unwrap()));
         assert!(!access_control.peer_is_same_host("192.0.2.11:45678".parse().unwrap()));
+    }
+
+    // The addresses were read once, when the UI started. A machine that moves
+    // to another network leaves its address behind for another machine to get,
+    // and that machine was then taken for this one, with no session.
+    #[test]
+    fn an_address_this_machine_had_is_not_taken_for_this_machine() {
+        let had: std::net::IpAddr = "192.0.2.20".parse().unwrap();
+        let has: std::net::IpAddr = "192.0.2.30".parse().unwrap();
+        let access_control = crate::proxy::with_interface_ips(vec![had], || {
+            super::UiAccessControl::for_listener("0.0.0.0:23001".parse().unwrap())
+        });
+        crate::proxy::with_interface_ips(vec![has], || {
+            assert!(!access_control.peer_is_same_host(std::net::SocketAddr::new(had, 45678)));
+            assert!(access_control.peer_is_same_host(std::net::SocketAddr::new(has, 45678)));
+        });
+    }
+
+    // A link-local address says nothing without its interface, and a peer's
+    // interface is not known here. fe80::1 is the loopback interface's own
+    // address on macOS and, as often, a router's.
+    #[test]
+    fn a_link_local_peer_is_not_taken_for_this_machine() {
+        let link_local: std::net::IpAddr = "fe80::1".parse().unwrap();
+        for listener in ["[::]:23001", "[fe80::1]:23001"] {
+            crate::proxy::with_interface_ips(vec![link_local], || {
+                let access_control =
+                    super::UiAccessControl::for_listener(listener.parse().unwrap());
+                assert!(
+                    !access_control.peer_is_same_host(std::net::SocketAddr::new(link_local, 45678)),
+                    "{listener}"
+                );
+            });
+        }
     }
 
     #[test]
@@ -16496,7 +16638,7 @@ mod tests {
             Json(super::InterceptForwardPayload {
                 session_id: Some(original_id),
                 request: test_editable_request("/conflict"),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -16513,7 +16655,7 @@ mod tests {
             Json(super::InterceptForwardPayload {
                 session_id: Some(original_id),
                 request: test_editable_request("/forwarded"),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -16521,6 +16663,105 @@ mod tests {
         assert!(queue.list().await.is_empty());
         match task.await.unwrap() {
             InterceptResolution::Forward { request, .. } => assert_eq!(request.path, "/forwarded"),
+            other => panic!("expected forward resolution, got {other:?}"),
+        }
+    }
+
+    // A caller of the API that changed a held message and did not say
+    // `edited` had its change dropped: the message went out as it was held,
+    // and the answer was 204. A caller that does not say is asked nothing:
+    // what it sent is compared with what is held.
+    #[tokio::test]
+    async fn a_forward_that_does_not_say_edited_sends_what_it_carries() {
+        let state =
+            Arc::new(AppState::new(test_app_config("sniper-forward-without-edited")).unwrap());
+        let session = state.session().await;
+        let query = || {
+            Query(super::SessionWriteQuery {
+                session_id: None,
+                expected_active_session_id: None,
+            })
+        };
+
+        for (sent, was_edited) in [("/changed", true), ("/held", false)] {
+            let record = InterceptRecord {
+                id: Uuid::new_v4(),
+                started_at: Utc::now(),
+                peer_addr: "127.0.0.1:12345".to_string(),
+                request: test_editable_request("/held"),
+                is_websocket: false,
+            };
+            let id = record.id;
+            let queue = session.intercepts.clone();
+            let task = tokio::spawn({
+                let queue = queue.clone();
+                async move { queue.enqueue(record).await }
+            });
+            for _ in 0..200 {
+                if queue.list().await.len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let payload: super::InterceptForwardPayload = serde_json::from_value(
+                serde_json::json!({ "request": test_editable_request(sent) }),
+            )
+            .unwrap();
+            let response = super::forward_intercept(
+                State(state.clone()),
+                Path(id.to_string()),
+                query(),
+                Json(payload),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            match task.await.unwrap() {
+                InterceptResolution::Forward { request, edited } => {
+                    assert_eq!(request.path, sent);
+                    assert_eq!(edited, was_edited, "{sent}");
+                }
+                other => panic!("expected forward resolution, got {other:?}"),
+            }
+        }
+
+        let record = ResponseInterceptRecord {
+            id: Uuid::new_v4(),
+            started_at: Utc::now(),
+            scheme: "https".to_string(),
+            host: "example.test".to_string(),
+            method: "GET".to_string(),
+            path: "/held".to_string(),
+            status: 200,
+            response: test_editable_response(200),
+        };
+        let id = record.id;
+        let queue = session.response_intercepts.clone();
+        let task = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.enqueue(record).await }
+        });
+        for _ in 0..200 {
+            if queue.list().await.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let payload: super::ResponseInterceptForwardPayload =
+            serde_json::from_value(serde_json::json!({ "response": test_editable_response(403) }))
+                .unwrap();
+        let response = super::forward_response_intercept(
+            State(state.clone()),
+            Path(id.to_string()),
+            query(),
+            Json(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        match task.await.unwrap() {
+            ResponseInterceptResolution::Forward { response, edited } => {
+                assert_eq!(response.status, 403);
+                assert!(edited);
+            }
             other => panic!("expected forward resolution, got {other:?}"),
         }
     }
@@ -16571,7 +16812,7 @@ mod tests {
             Json(super::ResponseInterceptForwardPayload {
                 session_id: Some(original_id),
                 response: test_editable_response(409),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -16588,7 +16829,7 @@ mod tests {
             Json(super::ResponseInterceptForwardPayload {
                 session_id: Some(original_id),
                 response: test_editable_response(204),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -16654,7 +16895,7 @@ mod tests {
             Json(super::ResponseInterceptForwardPayload {
                 session_id: None,
                 response,
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -16724,7 +16965,7 @@ mod tests {
             Json(super::ResponseInterceptForwardPayload {
                 session_id: None,
                 response,
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -17044,7 +17285,7 @@ mod tests {
             Json(super::InterceptForwardPayload {
                 session_id: None,
                 request: test_editable_request("/stale"),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -17071,7 +17312,7 @@ mod tests {
             Json(super::ResponseInterceptForwardPayload {
                 session_id: None,
                 response: test_editable_response(200),
-                edited: true,
+                edited: Some(true),
             }),
         )
         .await;
@@ -18658,6 +18899,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // A session fed by its own port is live without being the active one: the
+    // reads that load no saved session answer for it while the port is open,
+    // and not after.
+    #[tokio::test]
+    async fn service_map_packet_and_parameters_serve_a_session_while_its_port_is_open() {
+        use crate::service_map_packet::PacketVariant::Current;
+        let (state, dir) = test_state("sniper-map-port-session");
+        let agent = state
+            .create_inactive_session(Some("agent".into()))
+            .await
+            .unwrap()
+            .id;
+        state.open_session_port(agent).await.unwrap();
+        let session = state.session_port_context(agent).unwrap();
+        assert_ne!(state.active_session_for_read().await.id(), agent);
+        let mut record = test_replay_response_record("/items?page=2", 200);
+        record.host = "example.com".into();
+        session.store.insert(record).await;
+        let evidence_id = session.store.service_map_snapshot(agent, 1).await.rows[0]
+            .evidence_id
+            .clone();
+        let packet = || async {
+            let query = super::ServiceMapPacketQuery {
+                session_id: agent,
+                evidence_id: evidence_id.clone(),
+                variant: Current,
+            };
+            let response =
+                super::get_target_service_map_packet(State(state.clone()), Query(query)).await;
+            response_json::<serde_json::Value>(response).await
+        };
+        let parameters = || async {
+            let query = super::ServiceMapParametersQuery {
+                session_id: agent,
+                origin: "https://example.com".into(),
+                method: "GET".into(),
+                path: "/items".into(),
+            };
+            let response =
+                super::get_target_service_map_parameters(State(state.clone()), Query(query)).await;
+            response_json::<serde_json::Value>(response).await
+        };
+        assert_eq!(packet().await["available"], true);
+        let read = parameters().await;
+        assert_eq!(read["available"], true);
+        assert_eq!(read["rows"], 1);
+        assert_eq!(read["parameters"][0]["name"], "page");
+
+        state.close_session_port(agent).await.unwrap();
+        assert_eq!(packet().await["reason"], "inactive_session");
+        assert_eq!(
+            parameters().await["reasons"],
+            serde_json::json!(["inactive_session"])
+        );
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn service_map_packet_api_final_publication_rechecks_file_record_and_session_stamp() {
         use crate::service_map_packet::PacketVariant::Current;
@@ -19752,6 +20052,16 @@ mod tests {
             "\"map-other\"".parse().unwrap(),
         );
         assert_eq!(read(headers).await.status(), StatusCode::OK);
+        // A proxy that compresses the answer makes its tag weak, and this
+        // header is compared weakly (RFC 9110, 13.1.2).
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            format!("\"map-other\", W/{}", tag.to_str().unwrap())
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(read(headers).await.status(), StatusCode::NOT_MODIFIED);
         drop(state);
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -24709,6 +25019,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ws_replay_connect_leaves_no_connection_in_a_session_deleted_meanwhile() {
+        let (state, data_dir) = test_state("sniper-test-ws-replay-connect-delete-race");
+        let session_id = state.session().await.id();
+        // Only a session the main listener does not record into can be deleted.
+        state
+            .create_session(Some("new active".to_string()))
+            .await
+            .unwrap();
+        // The target accepts on loopback and never answers the handshake.
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connection_id = Uuid::new_v4();
+        let (at_registration, register) = state.ws_replay.pause_before_next_registration();
+
+        let connect = tokio::spawn(super::ws_replay_connect(
+            State(state.clone()),
+            Json(super::WsReplayConnectPayload {
+                session_id: Some(session_id),
+                expected_active_session_id: None,
+                expected_workspace_revision: None,
+                id: connection_id,
+                scheme: "ws".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: target.local_addr().unwrap().port(),
+                path: "/socket".to_string(),
+                headers: Vec::new(),
+            }),
+        ));
+        at_registration.await.unwrap();
+
+        // The connect stands where it registers its connection, and a delete
+        // of the session takes the session's operation lock. A delete that
+        // finds the lock free finishes here, before the connection is there.
+        // One that finds it held waits for the connect, and awaiting it here
+        // would wait for ever, so it is asked for after the connect.
+        let delete = state.delete_session(session_id);
+        let lock_is_free = state
+            .session_operation_lock(session_id)
+            .await
+            .try_lock()
+            .is_ok();
+        let response = if lock_is_free {
+            delete.await.unwrap();
+            register.send(()).unwrap();
+            connect.await.unwrap()
+        } else {
+            register.send(()).unwrap();
+            let response = connect.await.unwrap();
+            delete.await.unwrap();
+            response
+        };
+
+        assert_eq!(response.status(), super::StatusCode::OK);
+        assert_eq!(
+            state.ws_replay.owner_session_id(connection_id).await,
+            None,
+            "a connection owned by a deleted session stays"
+        );
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn ws_replay_actions_reject_stale_expected_active_session() {
         let data_dir = std::env::temp_dir().join(format!(
             "sniper-test-ws-replay-expected-active-race-{}",
@@ -29398,7 +29769,7 @@ mod tcp_intercept_api_tests {
         let (state, path) = state();
         let access = UiAccessControl {
             remote: Some(Arc::new(RemoteUiAuth::new())),
-            same_host_ips: Arc::new(HashSet::new()),
+            bound_ip: None,
         };
         let app = router_with_access_control(state.clone(), access);
         let id = Uuid::new_v4();

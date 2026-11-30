@@ -24,6 +24,23 @@ test("globs, root dots and ports match as the server's matcher does", () => {
   assert.equal(inScope("[::2]:8443", ["0:0:0:0:0:0:0:1"]), false);
 });
 
+// src/scope.rs writes an IP literal as IpAddr::to_canonical().to_string().
+test("an IPv4-mapped IPv6 literal is the IPv4 address it stands for", () => {
+  assert.equal(inScope("[::ffff:1.2.3.4]:443", ["1.2.3.4"]), true);
+  assert.equal(inScope("[::ffff:1.2.3.4]:443", ["1.2.3.*"]), true);
+  assert.equal(inScope("[::FFFF:102:304]", ["1.2.3.4"]), true);
+  assert.equal(inScope("1.2.3.4:443", ["::ffff:1.2.3.4"]), true);
+  assert.equal(inScope("[::ffff:1.2.3.5]:443", ["1.2.3.4"]), false);
+  assert.equal(inScope("[::ffff:255.0.128.9]", ["255.0.128.9"]), true);
+  assert.equal(inScope("[::1.2.3.4]", ["1.2.3.4"]), false, "only the mapped range is IPv4");
+});
+
+test("a host that is not an IPv6 literal is not read as one", () => {
+  assert.equal(inScope("x@[::1", ["::1"]), false);
+  assert.equal(inScope("x@[::1", ["x@[::1"]), true);
+  assert.equal(inScope("[::1]:8443", ["::1"]), true);
+});
+
 test("excludes work with and without includes", () => {
   assert.equal(inScope("log-1.example.com", [], ["log-*.example.com"]), false);
   assert.equal(inScope("app.example.com", [], ["log-*.example.com"]), true);

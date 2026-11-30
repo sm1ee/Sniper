@@ -637,6 +637,9 @@ fn run_desktop() -> Result<()> {
                         *control_flow = ControlFlow::Exit;
                     }
                     Err(error) => {
+                        let _ = webview.evaluate_script(&desktop_close_blocked_script(
+                            "The session could not be saved. Quit again to retry.",
+                        ));
                         *control_flow = block_desktop_shutdown(error);
                     }
                 }
@@ -646,6 +649,10 @@ fn run_desktop() -> Result<()> {
                     return;
                 }
                 close_flush_in_progress = false;
+                let _ = webview.evaluate_script(&desktop_close_blocked_script(&format!(
+                    "Saving this window took more than {} seconds. Quit again to retry.",
+                    DESKTOP_CLOSE_FLUSH_TIMEOUT.as_secs()
+                )));
                 *control_flow = block_desktop_shutdown(anyhow::anyhow!(
                     "timed out flushing webview state before desktop shutdown"
                 ));
@@ -749,10 +756,20 @@ fn desktop_close_flush_script(generation: u64) -> String {
     post("{DESKTOP_CLOSE_FLUSH_OK_PREFIX}{generation}");
   }} catch (error) {{
     const detail = error && error.message ? error.message : String(error);
+    if (typeof window.__sniperCloseBlocked === "function") {{
+      window.__sniperCloseBlocked(detail);
+    }}
     post("{DESKTOP_CLOSE_FLUSH_ERROR_PREFIX}{generation}:" + detail.slice(0, 200));
   }}
 }})();"#
     )
+}
+
+/// The page's call that says why a quit was refused. The page says so itself
+/// when its own save fails; this is for a refusal the page cannot know of.
+fn desktop_close_blocked_script(reason: &str) -> String {
+    let reason = serde_json::Value::from(reason);
+    format!("window.__sniperCloseBlocked && window.__sniperCloseBlocked({reason})")
 }
 
 fn desktop_devtools_enabled() -> bool {
@@ -1441,14 +1458,14 @@ mod tests {
     use super::request_existing_desktop_focus_with;
     use super::{
         begin_desktop_teardown, block_desktop_shutdown, combine_desktop_persist_results,
-        complete_desktop_shutdown, desktop_close_flush_script, desktop_download_path,
-        desktop_user_event_from_ipc, display_download_path, finish_desktop_teardown,
-        finished_download, handle_navigation_request, handle_new_window_request,
-        is_blocked_desktop_navigation_scheme, is_same_origin, normalize_empty_data_dir_env,
-        persist_desktop_session_state, process_path_points_to_desktop_bundle,
-        should_install_cli_path_on_launch, should_install_skills_on_launch,
-        should_request_existing_desktop_focus, AppConfig, AppState, DesktopUserEvent,
-        SNIPER_DATA_DIR_ENV,
+        complete_desktop_shutdown, desktop_close_blocked_script, desktop_close_flush_script,
+        desktop_download_path, desktop_user_event_from_ipc, display_download_path,
+        finish_desktop_teardown, finished_download, handle_navigation_request,
+        handle_new_window_request, is_blocked_desktop_navigation_scheme, is_same_origin,
+        normalize_empty_data_dir_env, persist_desktop_session_state,
+        process_path_points_to_desktop_bundle, should_install_cli_path_on_launch,
+        should_install_skills_on_launch, should_request_existing_desktop_focus, AppConfig,
+        AppState, DesktopUserEvent, SNIPER_DATA_DIR_ENV,
     };
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -1592,6 +1609,19 @@ mod tests {
         assert!(script.contains("window.__sniperFlushBeforeNativeClose"));
         assert!(script.contains("sniper:native-close-flush-ok:42"));
         assert!(script.contains("sniper:native-close-flush-error:42:"));
+    }
+
+    // A quit that is refused left the window as it was, with a line in the
+    // log only: Cmd+Q looked ignored.
+    #[test]
+    fn a_refused_quit_is_said_on_the_page() {
+        // The page's own reason, when its save fails.
+        assert!(desktop_close_flush_script(42).contains("window.__sniperCloseBlocked(detail)"));
+        // The shell's reason, as one JavaScript string whatever it holds.
+        assert_eq!(
+            desktop_close_blocked_script("it's \"late\""),
+            r#"window.__sniperCloseBlocked && window.__sniperCloseBlocked("it's \"late\"")"#
+        );
     }
 
     #[test]

@@ -1250,8 +1250,9 @@ static HEADERS: LazyLock<HeaderRules> = LazyLock::new(|| {
         values,
     }
 });
-// A session repeats a few Server, Via and Set-Cookie values on every row; each
-// is matched once.
+// A session repeats a few Server and Via values on every row; each is matched
+// once. A header whose value is new on every response is kept out of it
+// (`detect_header`).
 static SEEN: LazyLock<Mutex<HashMap<u64, Vec<Detection>>>> = LazyLock::new(Default::default);
 static COOKIES: LazyLock<Rules> =
     LazyLock::new(|| compile(COOKIE_RULES.iter().map(|(name, _)| *name)));
@@ -1344,10 +1345,11 @@ pub(crate) fn detect_header(name: &str, value: &str) -> Vec<Detection> {
             }
             return found;
         }
-        if name == "set-cookie" {
-            // Almost every Set-Cookie carries unique session tokens/Expires;
-            // routing it through SEEN would thrash and wipe cached Server/Via
-            // detections every 4,096 cookies.
+        if matches!(name.as_str(), "set-cookie" | "x-runtime" | "x-timer") {
+            // Almost every Set-Cookie carries unique session tokens/Expires,
+            // and X-Runtime and X-Timer are the time one response took;
+            // routing them through SEEN would thrash and wipe cached
+            // Server/Via detections every 4,096 values.
             for detection in valued_header(&name, value) {
                 add(Some(detection));
             }
@@ -3083,5 +3085,43 @@ mod tests {
             crate::service_map_libraries::Kind::Page,
         );
         assert!(!server_signal(&page[0]));
+    }
+
+    #[test]
+    fn a_response_time_does_not_empty_the_header_table() {
+        // The table is the whole process's: read it in a single-test
+        // subprocess, where no other test fills or empties it.
+        const ALONE: &str = "SNIPER_MAP_TEST_HEADER_TABLE";
+        if std::env::var_os(ALONE).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "service_map_servers::tests::a_response_time_does_not_empty_the_header_table",
+                    "--nocapture",
+                ])
+                .env(ALONE, "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let remembered = || {
+            SEEN.lock()
+                .unwrap()
+                .values()
+                .flatten()
+                .any(|found| found.product_id == "kestrel")
+        };
+        detect_header("Server", "Kestrel");
+        assert!(remembered());
+        // As many as the table holds, each new as on every response.
+        for index in 0..4096 {
+            detect_header("X-Runtime", &format!("0.{index:06}"));
+            detect_header("X-Timer", &format!("S1700000000.{index:06},VS0,VE1"));
+        }
+        assert!(
+            remembered(),
+            "a value that is new on every response must not empty the table"
+        );
     }
 }

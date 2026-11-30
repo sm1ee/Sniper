@@ -106,6 +106,22 @@ impl UpstreamProxy {
         url::Url::parse(&self.url).map_err(|_| anyhow::anyhow!("Invalid upstream proxy address"))
     }
 
+    /// Whether the proxy runs on this machine, by its address or as
+    /// `localhost`. Such a proxy connects from this machine, and to
+    /// everything that listens here it is a local client; one elsewhere is
+    /// the other machine it is.
+    // ponytail: a name of the proxy's own that leads here is not seen.
+    pub(crate) fn is_on_this_machine(&self) -> bool {
+        self.parsed_url().ok().is_some_and(|url| {
+            url.host_str().is_some_and(|host| {
+                crate::proxy::host_belongs_to_this_machine(
+                    host,
+                    std::net::Ipv4Addr::UNSPECIFIED.into(),
+                )
+            })
+        })
+    }
+
     /// A request sent through one of Sniper's own proxy listeners comes back
     /// in and goes out through the chain again, until the process is out of
     /// sockets.

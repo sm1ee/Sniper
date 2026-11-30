@@ -557,7 +557,12 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // than one comment.
         ("server", title) if title.ends_with("version disclosure") => finding.evidence.clone(),
         ("cors", _) => finding.evidence.clone(),
-        ("info", title) if title.starts_with("HTML comment") => finding.evidence.clone(),
+        ("info", title) if title.starts_with("HTML comment") || is_comment_finding(title) => {
+            finding.evidence.clone()
+        }
+        // The page for a path the server does not have is one page, whichever
+        // path was asked: a stack trace in it is the host's.
+        ("error", title) if not_found_stack_trace(title, &finding.detail) => String::new(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
         ("auth", "Possible open redirect") => endpoint(),
@@ -573,6 +578,16 @@ fn finding_scope(finding: &ScannerFinding) -> String {
     }
 }
 
+/// Whether an error finding is a stack trace in a 404. The detail that
+/// `check_error_messages` gives a finding begins with the status.
+fn not_found_stack_trace(title: &str, detail: &str) -> bool {
+    let title = title.to_ascii_lowercase();
+    detail.starts_with("HTTP 404 ")
+        && ["stack trace", "traceback", "java exception"]
+            .iter()
+            .any(|kind| title.contains(kind))
+}
+
 /// Information findings an endpoint gives away by answering, not the host.
 const ENDPOINT_INFO_TITLES: &[&str] = &[
     "Directory listing enabled",
@@ -584,14 +599,20 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
     "JSP source code in response",
     "ASP source code in response",
     "ColdFusion source code in response",
-    "Server-side include directive in response",
-    "Server-side code in HTML comment",
-    "SQL query in HTML comment",
     "Database dump exposed",
     "Storage bucket listing exposed",
     "Password hash file exposed",
     "Log file exposed",
 ];
+
+/// Whether a finding is of a comment in a page: an include directive, or
+/// the code or the query a comment holds. A comment in a shared template is
+/// on every page of a site. It is one issue wherever it is seen, as a comment
+/// the keyword rule reports is, so the finding's evidence is the comment and
+/// nothing of the page after it.
+fn is_comment_finding(title: &str) -> bool {
+    title.ends_with("in HTML comment") || title == "Server-side include directive in response"
+}
 
 /// Scans retained records again with the current rules, for a session whose
 /// findings came from older ones. Keeps the first finding of each issue in the
@@ -702,6 +723,38 @@ fn is_binary_body(msg: &MessageRecord) -> bool {
     msg.body_encoding == BodyEncoding::Base64
 }
 
+/// A text answer that is kept as Base64 because it is not UTF-8, such as a
+/// page in EUC-KR, as text: its bytes read lossily, as the Service Map reads
+/// them. Every rule looks for ASCII, which those encodings keep. None for a
+/// body that is UTF-8 already, for one whose type is not text (an image, a
+/// download, an Office file, gRPC's framed JSON), and for one that is still
+/// compressed.
+fn non_utf8_text_response(response: &MessageRecord) -> Option<MessageRecord> {
+    if response.body_encoding != BodyEncoding::Base64 {
+        return None;
+    }
+    let essence = response_mime_essence(response);
+    let text = essence.starts_with("text/")
+        || essence.ends_with("/xml")
+        || essence.ends_with("+xml")
+        || essence.contains("json")
+        || essence.contains("javascript");
+    let compressed = !response.content_decoded
+        && response
+            .header_value("content-encoding")
+            .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"));
+    if !text || compressed || crate::model::is_binary_body_content_type(Some(&essence)) {
+        return None;
+    }
+    let mut text = response.clone();
+    text.body_preview = crate::service_map_libraries::scan_text(
+        std::mem::take(&mut text.body_preview),
+        BodyEncoding::Base64,
+    )?;
+    text.body_encoding = BodyEncoding::Utf8;
+    Some(text)
+}
+
 /// Returns true if the regex match appears to be embedded inside a larger base64
 /// string (e.g., base64-encoded ad payloads in JSON responses). Such matches are
 /// almost always false positives — the token pattern coincidentally appears within
@@ -761,12 +814,10 @@ pub(crate) fn response_is_snipers_own(record: &TransactionRecord) -> bool {
     if body.is_empty() {
         return false;
     }
-    record.notes.iter().any(|note| {
-        (note.starts_with("Upstream request failed")
-            || note.starts_with("Proxy rejected ")
-            || note.starts_with("Request dropped"))
-            && note.contains(body)
-    })
+    // Whatever the note begins with. The proxy writes such an answer in a
+    // dozen places, each in its own words: a dropped response, a WebSocket
+    // handshake it refused, a method or an encoding it cannot pass on.
+    record.notes.iter().any(|note| note.contains(body))
 }
 
 /// Run all passive scan rules against a transaction record, respecting config.
@@ -788,11 +839,26 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     } else if let Some(original_response) = record.original_response.as_ref() {
         normalized_record = TransactionRecord {
             response: Some(original_response.clone()),
+            // With the status the server sent, where Intercept changed it.
+            status: record.original_status.or(record.status),
             ..record.clone()
         };
         &normalized_record
     } else {
         record
+    };
+    // Every body rule passes over Base64, which is how a text body that is
+    // not UTF-8 is kept: a page in EUC-KR was read no more than an image.
+    let text_record;
+    let record = match record.response.as_ref().and_then(non_utf8_text_response) {
+        Some(response) => {
+            text_record = TransactionRecord {
+                response: Some(response),
+                ..record.clone()
+            };
+            &text_record
+        }
+        None => record,
     };
 
     let mut findings = Vec::new();
@@ -2069,6 +2135,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             .collect()
     });
     let mut target_repetitions = None;
+    let mut token_grant = None;
     // A connection string's password is reported with the string it opens.
     let connection = connection_string_password_match(body);
     for (&(_, label, ref severity), re) in PATTERNS.iter().zip(COMPILED.iter()) {
@@ -2101,6 +2168,17 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 };
                 if is_generic_secret_label(label)
                     && !generic_secret_candidate_looks_like_secret(&captures)
+                {
+                    continue;
+                }
+                // An answer that grants the client a token is how token
+                // sign-in works: that token is the client's own, as a session
+                // cookie is. A secret is never the client's.
+                if label == "Secret/Token pattern"
+                    && ["access", "auth"]
+                        .iter()
+                        .any(|key| m.as_str().to_ascii_lowercase().starts_with(key))
+                    && *token_grant.get_or_insert_with(|| grants_a_token(body))
                 {
                     continue;
                 }
@@ -2218,8 +2296,18 @@ fn connection_string_password_match(body: &str) -> Option<(std::ops::Range<usize
             let of_an_object = |at: usize| body[..at].ends_with('.');
             let whole = captures.get(0).expect("whole match");
             let value = captures["value"].trim_matches(['"', '\'']);
+            // A page that shows how to write the string puts a stand-in where
+            // the password goes: a value that names the field (`myPassword`),
+            // a template's variable (`${DB_PASS}`), or `<password>`, which a
+            // page escapes. The Password rule passes over the same values.
+            let lower = value.to_ascii_lowercase();
+            let stands_in = lower.contains("password")
+                || lower.contains("passwd")
+                || lower.starts_with("&lt")
+                || value.starts_with("${");
             !of_an_object(whole.start())
                 && !of_an_object(captures.name("key").expect("password key").start())
+                && !stands_in
                 && !secret_candidate_is_masked(value)
                 && !secret_candidate_is_placeholder(value)
         })
@@ -2378,9 +2466,10 @@ fn password_response_match(
     legacy: &Regex,
     excluded: Option<&std::ops::Range<usize>>,
 ) -> Option<std::ops::Range<usize>> {
-    let is_excluded = |start: usize, end: usize| {
-        excluded.is_some_and(|range| range.start <= start && end <= range.end)
-    };
+    // A key inside the connection string is the string's own. Where its
+    // value ends says nothing: the string's password stops at a `;`, and
+    // this pattern reads on through `;Encrypt=True`, past the string's end.
+    let is_excluded = |start: usize| excluded.is_some_and(|range| range.contains(&start));
     let legacy_match = legacy.captures_iter(body).find_map(|captures| {
         let m = captures.get(0)?;
         if !password_candidate_looks_like_secret(&captures, script)
@@ -2394,7 +2483,7 @@ fn password_response_match(
             .or(captures.get(2))
             .and_then(|value| password_quoted_end(body, value.start() - 1))
             .unwrap_or(m.end());
-        if is_excluded(m.start(), end) {
+        if is_excluded(m.start()) {
             return None;
         }
         Some(m.start()..end)
@@ -2420,7 +2509,7 @@ fn password_response_match(
         let Some(end) = password_quoted_end(body, head.end() - 1) else {
             continue;
         };
-        if is_excluded(head.start(), end) {
+        if is_excluded(head.start()) {
             continue;
         }
         let value = &body[head.end()..end - 1];
@@ -2595,6 +2684,20 @@ fn spells_letters_of_another_script(value: &str) -> bool {
                 .and_then(char::from_u32)
                 .is_some_and(|letter| !letter.is_ascii() && letter.is_alphabetic())
     })
+}
+
+/// Whether a body is an answer that grants a token, by a field OAuth 2 puts
+/// beside one (RFC 6749 §5.1), however the API spells it: `expires_in`,
+/// `expiresIn`, `ExpiresIn`.
+fn grants_a_token(body: &str) -> bool {
+    let fields: String = body
+        .chars()
+        .filter(|ch| !matches!(ch, '_' | '-'))
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    ["\"tokentype\"", "\"expiresin\"", "\"refreshtoken\""]
+        .iter()
+        .any(|field| fields.contains(field))
 }
 
 fn is_generic_secret_label(label: &str) -> bool {
@@ -4622,6 +4725,17 @@ static COMMENT_SQL: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Whether what `COMMENT_SQL` matched is capital letters and spaces alone: a
+/// template's note to whoever edits it ("SELECT COUNTRY FROM LIST"), which
+/// may end a sentence. A query shows a `*`, a list of columns, or a name
+/// written as code is.
+fn comment_sql_is_a_note(matched: &str) -> bool {
+    matched
+        .trim_end_matches('.')
+        .bytes()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_whitespace())
+}
+
 /// How far into a comment code is looked for: a commented-out block of a
 /// script runs longer than the 500 characters the keyword rule reads.
 const COMMENT_CODE_BYTES: usize = 16 * 1024;
@@ -4650,18 +4764,32 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
+    // A name that begins as a document's is one with a document's extension
+    // or with none: `upgrade.php.bak` is the backup of a script.
+    let document = matches!(
+        file.rsplit_once('.').map(|(_, extension)| extension),
+        None | Some("txt" | "html" | "htm")
+    );
     if essence.contains("markdown")
         || [".md", ".markdown", ".rst"]
             .iter()
             .any(|ext| file.ends_with(ext))
-        || ["readme", "changelog", "changes", "upgrade", "license"]
-            .iter()
-            .any(|name| file.starts_with(name))
+        || (document
+            && ["readme", "changelog", "changes", "upgrade", "license"]
+                .iter()
+                .any(|name| file.starts_with(name)))
     {
         return;
     }
     let body = &response.body_preview;
     if body.is_empty() {
+        return;
+    }
+    // Data is data under any type: an API that answers JSON as a page, a
+    // source map sent as a download.
+    if body.trim_start().starts_with(['{', '['])
+        && serde_json::from_str::<serde::de::IgnoredAny>(body).is_ok()
+    {
         return;
     }
     let push = |findings: &mut Vec<ScannerFinding>,
@@ -4670,13 +4798,19 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
                 detail: &str,
                 start: usize,
                 len: usize| {
+        let mut evidence = evidence_window(body, start, len, 0, 100);
+        if is_comment_finding(&title) {
+            if let Some(end) = evidence.find("-->") {
+                evidence = &evidence[..end + 3];
+            }
+        }
         let mut finding = make_finding(
             record,
             severity,
             "info",
             title,
             detail,
-            truncate_evidence(evidence_window(body, start, len, 0, 100), 120),
+            truncate_evidence(evidence, 120),
         );
         let line = response.headers.len()
             + 3
@@ -4684,18 +4818,38 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
         finding.location = Some(location_for_line(record, "response", line));
         findings.push(finding);
     };
+    // What is not the server's own code. An editor in a page, such as a
+    // CMS's theme editor, holds the code it edits in a textarea; inline
+    // scripts and SSR JSON payloads carry code-like strings as client data.
+    // And a page that shows a request what it sent, as a search for
+    // `<?php echo 1;?>` does, shows the client's code: the request's target
+    // and body are looked at as sent and as a server decodes them.
     let mut ignored_spans: Option<Vec<std::ops::Range<usize>>> = None;
+    let mut sent: Option<String> = None;
+    let mut is_the_servers = |start: usize, code: &str| {
+        let spans =
+            ignored_spans.get_or_insert_with(|| element_spans(body, &["textarea", "script"]));
+        if spans.iter().any(|span| span.contains(&start)) {
+            return false;
+        }
+        let sent = sent.get_or_insert_with(|| {
+            let mut sent = format!(
+                "{}\n{}",
+                record.path,
+                String::from_utf8_lossy(&record.request.body_bytes())
+            );
+            let decoded = percent_decode(&sent.replace('+', " "));
+            sent.push('\n');
+            sent.push_str(&decoded);
+            sent
+        });
+        !sent.contains(code)
+    };
     for (language, pattern) in SOURCE_CODE.iter() {
-        // An editor in a page, such as a CMS's theme editor, holds the code
-        // it edits in a textarea; inline scripts and SSR JSON payloads carry
-        // code-like strings as client data.
-        let Some(m) = pattern.find_iter(body).find(|m| {
-            let spans =
-                ignored_spans.get_or_insert_with(|| element_spans(body, &["textarea", "script"]));
-            !spans
-                .iter()
-                .any(|span| span.start <= m.start() && m.start() < span.end)
-        }) else {
+        let Some(m) = pattern
+            .find_iter(body)
+            .find(|m| is_the_servers(m.start(), m.as_str()))
+        else {
             continue;
         };
         push(
@@ -4707,7 +4861,10 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
             m.len(),
         );
     }
-    if let Some(m) = SERVER_SIDE_INCLUDE.find(body) {
+    if let Some(m) = SERVER_SIDE_INCLUDE
+        .find_iter(body)
+        .find(|m| is_the_servers(m.start(), m.as_str()))
+    {
         push(
             findings,
             Severity::Low,
@@ -4734,12 +4891,17 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
             ..previous_char_boundary(body, close.min(content_start + COMMENT_CODE_BYTES))];
         if code.is_none() {
             code = COMMENT_CODE
-                .find(content)
+                .find_iter(content)
+                .find(|m| is_the_servers(content_start + m.start(), m.as_str()))
                 .map(|m| (content_start + m.start(), m.len()));
         }
         if sql.is_none() {
             sql = COMMENT_SQL
-                .find(content)
+                .find_iter(content)
+                .find(|m| {
+                    !comment_sql_is_a_note(m.as_str())
+                        && is_the_servers(content_start + m.start(), m.as_str())
+                })
                 .map(|m| (content_start + m.start(), m.len()));
         }
         if code.is_some() && sql.is_some() {
@@ -4844,9 +5006,10 @@ static DATABASE_DUMP: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A storage service listing a bucket's objects to anyone who asks: S3 and
 /// the services that speak its API, Google Cloud Storage's XML and JSON APIs,
-/// and Azure Blob Storage.
+/// and Azure Blob Storage. Google's XML writes its attributes in single
+/// quotes.
 static BUCKET_LISTING: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<ListBucketResult\s+xmlns="https?://(?:s3\.amazonaws\.com/doc|doc\.s3\.amazonaws\.com)/2006-03-01/?"|<EnumerationResults\s+ServiceEndpoint="https?://[^"\s]+\.blob\.core\.windows\.net/|"kind"\s*:\s*"storage#objects""#)
+    Regex::new(r#"<ListBucketResult\s+xmlns=["']https?://(?:s3\.amazonaws\.com/doc|doc\.s3\.amazonaws\.com)/2006-03-01/?["']|<EnumerationResults\s+ServiceEndpoint="https?://[^"\s]+\.blob\.core\.windows\.net/|"kind"\s*:\s*"storage#objects""#)
         .unwrap()
 });
 
@@ -4857,7 +5020,8 @@ static PASSWORD_HASH_LINE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A line of an access log, an Apache error log, a Laravel or Monolog log, or
-/// PHP's error log. Three of them in the head of a text answer make a log.
+/// PHP's error log. Three of them make a log, when the first is in the head
+/// of a text answer.
 static LOG_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?m)^(?:\S+ \S+ \S+ \[\d{2}/[A-Z][a-z]{2}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4}\] "[A-Z]+ \S+ HTTP/[\d.]+" \d{3} "#,
@@ -4883,10 +5047,19 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
     }
     let body = &response.body_preview;
     let head = &body[..previous_char_boundary(body, body.len().min(DATA_FILE_HEAD_BYTES))];
+    // A dump or a listing is exposed when anyone who asks is given it. One
+    // that was asked for with credentials, or by a signed URL, shows no such
+    // thing, and a dump that came by POST is an export an operator ran from
+    // an admin tool, such as phpMyAdmin.
+    let anonymous =
+        record.request.header_value("authorization").is_none() && !request_url_is_signed(record);
     // A page about databases or storage quotes a dump's header or bucket XML
     // in its text; the files and bucket listings themselves are served as data.
     if !is_html_page_response(response) {
-        if let Some(m) = DATABASE_DUMP.find(head) {
+        if let Some(m) = DATABASE_DUMP
+            .find(head)
+            .filter(|_| anonymous && record.method.eq_ignore_ascii_case("GET"))
+        {
             findings.push(make_finding(
                 record,
                 Severity::High,
@@ -4906,7 +5079,11 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
                 truncate_evidence(m.as_str().split(':').next().unwrap_or(""), 60),
             ));
         }
-        if LOG_LINE.find_iter(head).take(3).count() == 3 {
+        // A log begins in the head, but its next entries may not: an entry
+        // with a stack trace, as Laravel logs an exception, runs to some
+        // ten kilobytes.
+        let entries = &body[..previous_char_boundary(body, body.len().min(EXPOSURE_BODY_BYTES))];
+        if LOG_LINE.is_match(head) && LOG_LINE.find_iter(entries).take(3).count() == 3 {
             findings.push(make_finding(
                 record,
                 Severity::Medium,
@@ -4916,7 +5093,7 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
                 truncate_evidence(evidence_prefix(head, 120), 120),
             ));
         }
-        if let Some(m) = BUCKET_LISTING.find(head) {
+        if let Some(m) = BUCKET_LISTING.find(head).filter(|_| anonymous) {
             findings.push(make_finding(
                 record,
                 Severity::Medium,
@@ -4927,6 +5104,21 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
             ));
         }
     }
+}
+
+/// Whether the request's URL carries a signature: a presigned URL of S3 or
+/// Google Cloud Storage, or an Azure shared access signature.
+fn request_url_is_signed(record: &TransactionRecord) -> bool {
+    let Some((_, query)) = record.path.split_once('?') else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let name = pair.split('=').next().unwrap_or(pair);
+        matches!(
+            percent_decode(name).to_ascii_lowercase().as_str(),
+            "x-amz-signature" | "x-goog-signature" | "sig"
+        )
+    })
 }
 
 // ── Exposures the Service Map names ──
@@ -5366,17 +5558,25 @@ fn percent_decode(value: &str) -> String {
 /// (`\/error_mysql`), and the rules read it as the server's words: the path
 /// `/error_mysql` became a MySQL error and `/.svn/entries` an exposed file.
 /// Lower-cased, as sent and decoded, with JSON's escaped slashes and HTML's
-/// escaped ampersands.
+/// escaped ampersands, and without the slash it begins with.
 fn request_target_forms(record: &TransactionRecord) -> Vec<String> {
     let target = record.path.split('#').next().unwrap_or(&record.path);
     let path = target.split('?').next().unwrap_or(target);
     let mut forms = Vec::new();
     for value in [target, path] {
-        for form in [value.to_string(), percent_decode(value)] {
-            let form = form.to_ascii_lowercase();
-            forms.push(form.replace('/', "\\/"));
-            forms.push(form.replace('&', "&amp;"));
-            forms.push(form);
+        // A framework names the path it could not route without its leading
+        // slash: "The route database.sqlite could not be found." A path of
+        // one word (`/mysql`) keeps its slash: without it the path is that
+        // word alone, and a real error says the word too.
+        let bare = Some(value.trim_start_matches('/'))
+            .filter(|bare| bare.bytes().any(|byte| !byte.is_ascii_alphanumeric()));
+        for value in std::iter::once(value).chain(bare) {
+            for form in [value.to_string(), percent_decode(value)] {
+                let form = form.to_ascii_lowercase();
+                forms.push(form.replace('/', "\\/"));
+                forms.push(form.replace('&', "&amp;"));
+                forms.push(form);
+            }
         }
     }
     // `/` or `/a` is all over a page; a target that short cannot tell a
@@ -5490,17 +5690,33 @@ fn url_authority_carries_credentials(text: &str) -> bool {
                     || ch.is_whitespace()
             })
             .unwrap_or(rest.len());
-        let Some((userinfo, host)) = rest[..end].rsplit_once('@') else {
+        let authority = &rest[..end];
+        // A nested URL can keep its scheme and encode the rest:
+        // `https://host%252Fview%253Ft%253D12:30%2526mail%253Da@example.com`.
+        // Decoded, its authority ends at the first `/`, `?` or `#`. When that
+        // much is a host, with or without a port, the rest is its path and
+        // the text names no password. `admin:pa%2Fss@host` does name one:
+        // `pa` is no port.
+        let decoded = percent_decode(&percent_decode(authority));
+        if let Some(cut) = decoded.find(['/', '?', '#']) {
+            let port = decoded[..cut].split_once(':').map_or("", |(_, port)| port);
+            if port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+        }
+        let Some((userinfo, host)) = authority.rsplit_once('@') else {
             return false;
         };
         let Some((user, password)) = userinfo.split_once(':') else {
             return false;
         };
+        // A name on an internal network may carry an underscore (`db_server`).
         !user.is_empty()
             && !password.is_empty()
             && !host.is_empty()
             && host.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'-' | b'_' | b':' | b'[' | b']')
             })
     })
 }
@@ -9527,6 +9743,65 @@ mod tests {
         );
     }
 
+    // An answer that grants a token is how token sign-in works, and the token
+    // is the client's own: a finding for each sign-in, on every such site.
+    #[test]
+    fn a_token_an_answer_grants_to_its_client_is_not_a_disclosure() {
+        let reported = |body: &str| {
+            let record = make_record(
+                vec![],
+                vec![("content-type", "application/json")],
+                body,
+                200,
+            );
+            scan_transaction(&record, &ScannerConfig::default())
+                .iter()
+                .any(|finding| finding.title.contains("Secret/Token pattern"))
+        };
+        for granted in [
+            r#"{"access_token":"2YotnFZFEjr1zCsicMWpAA8fj3","token_type":"Bearer","expires_in":3600}"#,
+            r#"{"data":{"accessToken":"2YotnFZFEjr1zCsicMWpAA8fj3","refreshToken":"tGzv3JOkF0XG5Qx2TlKWIA9d"}}"#,
+            r#"{"AuthenticationResult":{"AccessToken":"2YotnFZFEjr1zCsicMWpAA8fj3","ExpiresIn":3600}}"#,
+        ] {
+            assert!(!reported(granted), "{granted}");
+        }
+        // A token with nothing of a grant beside it, and a secret that no
+        // client is given.
+        for leaked in [
+            r#"{"config":{"access_token":"2YotnFZFEjr1zCsicMWpAA8fj3"}}"#,
+            r#"{"client_secret":"2YotnFZFEjr1zCsicMWpAA8fj3","token_type":"Bearer"}"#,
+        ] {
+            assert!(reported(leaked), "{leaked}");
+        }
+    }
+
+    // The page for a path the server does not have is one page, whichever
+    // path was asked. A framework that puts a stack trace in it gave a finding
+    // for each path that a scan asked for.
+    #[test]
+    fn a_stack_trace_in_a_not_found_page_is_one_finding_for_the_host() {
+        let key = |body: &str, status: u16, path: &str| {
+            let mut record = make_record(
+                vec![],
+                vec![("content-type", "application/json")],
+                body,
+                status,
+            );
+            record.path = path.into();
+            finding_dedup_key(&findings_for_rule(&record, "error").remove(0))
+        };
+        let trace = r#"{"status":404,"trace":"NoHandlerFound\n\tat java.base/java.lang.Thread.run(Thread.java:840)"}"#;
+        assert_eq!(
+            key(trace, 404, "/swagger.json"),
+            key(trace, 404, "/openapi.yaml")
+        );
+        // An endpoint that fails is a lead of its own, and so is a database
+        // error wherever it shows.
+        assert_ne!(key(trace, 500, "/search"), key(trace, 500, "/login"));
+        let sql = "You have an error in your SQL syntax near 'x' at line 1";
+        assert_ne!(key(sql, 404, "/item"), key(sql, 404, "/search"));
+    }
+
     #[test]
     fn sensitive_scanner_detects_quoted_secret_token_assignment() {
         let fake_token = "z9Yx7-Wv5Ut3Sr1Qp0Nm8Lk6";
@@ -10093,6 +10368,38 @@ mod tests {
                 .any(|title| title == "Connection string with password detected in response"),
             "{titles:?}"
         );
+    }
+
+    // A page that shows how to write a connection string puts a stand-in
+    // where the password goes.
+    #[test]
+    fn a_stand_in_for_a_connection_strings_password_is_not_a_password() {
+        for body in [
+            "<pre>Server=myServerAddress;Database=myDataBase;User Id=myUsername;Password=myPassword;</pre>",
+            "<pre>Server=db01;Database=app;User Id=sa;Password=&lt;password&gt;;</pre>",
+            "<pre>Server=db01;Database=app;User Id=sa;Password=${DB_PASS}</pre>",
+            r#"<input placeholder="Server=localhost;Database=master;User Id=sa;Password=yourStrong(!)Password">"#,
+        ] {
+            let titles = scan_titles("/docs/database", "text/html", body, 200);
+            assert!(
+                !titles.iter().any(|title| title.starts_with("Connection string")
+                    || title == "Password detected in response"),
+                "{body}: {titles:?}"
+            );
+        }
+        // A real password on such a page is still one, and may begin with `$`
+        // or be quoted in braces, as ODBC quotes a value.
+        for password in ["Pr0d-Passw0rd!", "$7kQ-vT2p9Lm", "{Pr0d-Passw0rd!}"] {
+            let body =
+                format!("<pre>Server=db01;Database=app;User Id=sa;Password={password};</pre>");
+            let titles = scan_titles("/docs/database", "text/html", &body, 200);
+            assert!(
+                titles
+                    .iter()
+                    .any(|title| title == "Connection string with password detected in response"),
+                "{body}: {titles:?}"
+            );
+        }
     }
 
     #[test]
@@ -12413,6 +12720,694 @@ mod tests {
             header_findings.is_empty(),
             "local Match/Replace or Intercept edits stripping security headers must not trigger server findings: {:?}",
             header_findings
+        );
+    }
+
+    // The operator changed a held response's status in Intercept. What is
+    // judged is what the server sent, its status too. With the operator's
+    // status a 403 page was given findings for headers that an error page
+    // need not carry, and a 500 with a database error in it lost its finding.
+    #[test]
+    fn a_response_whose_status_was_edited_is_judged_by_the_status_the_server_sent() {
+        let titles = |record: &TransactionRecord| {
+            let mut titles: Vec<String> = scan_transaction(record, &ScannerConfig::default())
+                .into_iter()
+                .map(|finding| finding.title)
+                .collect();
+            titles.sort();
+            titles
+        };
+        let html = || vec![("content-type", "text/html; charset=utf-8")];
+        for (served_status, served_body) in [
+            (403, "<html><body>Forbidden</body></html>"),
+            (
+                500,
+                "<html><body>You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version</body></html>",
+            ),
+        ] {
+            let served = make_record(vec![], html(), served_body, served_status);
+            // The status decides what this page is given, or the case shows nothing.
+            let as_ok = make_record(vec![], html(), served_body, 200);
+            assert_ne!(titles(&as_ok), titles(&served), "{served_status}");
+
+            let mut edited = make_record(vec![], html(), "<html><body>edited</body></html>", 200);
+            edited.original_response = served.response.clone();
+            edited.original_status = Some(served_status);
+            assert_eq!(titles(&edited), titles(&served), "{served_status}");
+        }
+    }
+
+    // A connection string says more after its password: `…;Encrypt=True`.
+    // The Password rule read on to there, past the string's own end, and so
+    // reported the same password a second time.
+    #[test]
+    fn a_connection_strings_password_is_one_finding_wherever_its_key_is() {
+        let connection = "Connection string with password detected in response";
+        let password = "Password detected in response";
+        let titles = scan_titles(
+            "/web.config",
+            "text/plain",
+            r#"connectionString="Server=db01;User ID=sa;Password=Pr0d-Passw0rd!;Encrypt=True""#,
+            200,
+        );
+        assert!(titles.iter().any(|title| title == connection), "{titles:?}");
+        assert!(!titles.iter().any(|title| title == password), "{titles:?}");
+        // A password after the string is another one, and is still reported.
+        let titles = scan_titles(
+            "/appsettings.json",
+            "application/json",
+            r#"{"conn":"Server=db01;User ID=sa;Password=Pr0d-ConnPass99!;Encrypt=True","password":"Pr0d-LaterPass42!"}"#,
+            200,
+        );
+        for title in [connection, password] {
+            assert!(titles.iter().any(|found| found == title), "{titles:?}");
+        }
+    }
+
+    // A framework names the path it could not route without its leading
+    // slash: Laravel's JSON 404 and Django's debug 404 do.
+    #[test]
+    fn rules_do_not_read_a_target_repeated_without_its_slash() {
+        let errors = |path: &str, content_type: &str, body: &str, status: u16| -> Vec<String> {
+            let mut record =
+                make_record(vec![], vec![("content-type", content_type)], body, status);
+            record.path = path.into();
+            findings_for_rule(&record, "error")
+                .into_iter()
+                .map(|finding| finding.title)
+                .collect()
+        };
+        for (path, content_type, body) in [
+            (
+                "/database.sqlite",
+                "application/json",
+                r#"{"message":"The route database.sqlite could not be found."}"#,
+            ),
+            (
+                "/error_mysql",
+                "text/html",
+                "<h1>Page not found <span>(404)</span></h1><p>The current path, <code>error_mysql</code>, didn't match any of these.</p>",
+            ),
+        ] {
+            assert_eq!(
+                errors(path, content_type, body, 404),
+                Vec::<String>::new(),
+                "{path}"
+            );
+        }
+        // What the server says of its own is still read: at the same path,
+        // and at a path of one word, which a real error says as well.
+        assert_eq!(
+            errors(
+                "/database.sqlite",
+                "application/json",
+                r#"{"message":"SQLSTATE[HY000]: General error: 1 no such table: users (Connection: sqlite, SQL: select * from users)"}"#,
+                500
+            ),
+            ["SQLite error disclosure in error response"]
+        );
+        assert_eq!(
+            errors(
+                "/mysql",
+                "text/html",
+                "<b>Warning</b>: mysql_connect(): Access denied for user 'app'@'localhost'",
+                500
+            ),
+            ["MySQL error disclosure in error response"]
+        );
+    }
+
+    #[test]
+    fn credentials_in_a_url_know_an_underscore_host_and_an_encoded_path() {
+        let reported = |path: &str| -> bool {
+            let mut record = make_record(vec![], vec![], "", 200);
+            record.path = path.into();
+            findings_for_rule(&record, "auth")
+                .iter()
+                .any(|finding| finding.title == "Credentials in URL")
+        };
+        // A host on an internal network may carry an underscore.
+        assert!(reported("/proxy?u=http://admin:s3cret@db_server:8080/"));
+        assert!(!reported("/r?url=https://example.com/a:b@c_d"));
+        // A nested URL that kept its scheme and encoded the rest has a host,
+        // with or without a port, and then a path: it names no password.
+        for path in [
+            "/r?goto=https://news.example.com%252Fview%253Ft%253D12:30%2526mail%253Da@example.com",
+            "/r?goto=https://news.example.com%2Fview%3Ft%3D12:30%26mail%3Da@example.com",
+            "/r?goto=https://news.example.com:8443%252Fview%253Ft%253D12:30%2526mail%253Da@example.com",
+        ] {
+            assert!(!reported(path), "{path}");
+        }
+        // A password with an encoded slash in it is still a password.
+        assert!(reported("/proxy?u=http://admin:pa%2Fss@db.example.com/"));
+    }
+
+    // Sniper answers in its own words for more than an upstream that failed:
+    // a response dropped in intercept, a WebSocket handshake it refused, a
+    // method or a transfer encoding it cannot pass on. Each time a note of
+    // the record says what the body says. Only three kinds of note counted,
+    // so a custom rule or a passive template judged the others as the
+    // target's.
+    #[test]
+    fn every_answer_sniper_writes_is_known_as_its_own() {
+        let own = |body: &str, notes: Vec<String>| {
+            let mut record = make_record(
+                vec![],
+                vec![
+                    ("content-type", "text/plain; charset=utf-8"),
+                    ("content-length", "64"),
+                ],
+                body,
+                502,
+            );
+            record.notes = notes;
+            response_is_snipers_own(&record)
+        };
+        // The body, and the note the proxy writes with it.
+        for (body, note) in [
+            (
+                "Response dropped in intercept.",
+                "Response dropped in intercept.",
+            ),
+            (
+                "Request dropped in intercept.",
+                "Request dropped in intercept.",
+            ),
+            (
+                "WebSocket connect failed: tcp connect error",
+                "WebSocket connect failed: tcp connect error",
+            ),
+            (
+                "WebSocket upgrade requests must use GET",
+                "Invalid WebSocket handshake: WebSocket upgrade requests must use GET",
+            ),
+            (
+                "Invalid WebSocket handshake: missing Sec-WebSocket-Key",
+                "Invalid WebSocket handshake: missing Sec-WebSocket-Key",
+            ),
+            (
+                "Invalid WebSocket handshake response: Sec-WebSocket-Accept does not match",
+                "Invalid WebSocket handshake response: Sec-WebSocket-Accept does not match",
+            ),
+            (
+                "Invalid HTTP method: invalid HTTP method",
+                "Invalid HTTP method: invalid HTTP method",
+            ),
+            (
+                "failed to build upstream URI: invalid uri character",
+                "failed to build upstream URI: invalid uri character",
+            ),
+            (
+                "Unsupported upstream response transfer encoding: unsupported Transfer-Encoding chain: gzip, chunked",
+                "Unsupported upstream response transfer encoding: unsupported Transfer-Encoding chain: gzip, chunked",
+            ),
+            (
+                "Failed to read upstream response body: error decoding response body",
+                "Failed to read upstream response body: error decoding response body",
+            ),
+            (
+                "Upstream request failed: connection refused",
+                "Upstream request failed: connection refused",
+            ),
+            (
+                "Refusing to forward to avoid a proxy loop.",
+                "Proxy rejected request: Refusing to forward to avoid a proxy loop. Repeats of it are not listed.",
+            ),
+        ] {
+            assert!(own(body, vec![note.to_string()]), "{note}");
+            // The same line from the target has no such note with it.
+            assert!(!own(body, Vec::new()), "{body}");
+            assert!(
+                !own(body, vec!["Rule (response): synthetic".to_string()]),
+                "{body}"
+            );
+        }
+    }
+
+    // A page in EUC-KR is not UTF-8, so its body is kept as Base64, and every
+    // body rule passed over it as over an image.
+    #[test]
+    fn a_text_body_in_another_charset_is_still_read() {
+        let titles = |content_type: &str, coding: Option<&str>, body: &[u8]| -> Vec<String> {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(http::header::CONTENT_TYPE, content_type.parse().unwrap());
+            if let Some(coding) = coding {
+                headers.insert(http::header::CONTENT_ENCODING, coding.parse().unwrap());
+            }
+            let response = MessageRecord::from_headers_and_body(&headers, body, 1024);
+            assert_eq!(
+                response.body_encoding,
+                BodyEncoding::Base64,
+                "{content_type}"
+            );
+            let mut record = make_record(vec![], vec![], "", 200);
+            record.scheme = "http".into();
+            record.response = Some(response);
+            scan_transaction(&record, &ScannerConfig::default())
+                .into_iter()
+                .map(|finding| finding.title)
+                .collect()
+        };
+        // `\xb0\xa1` is a syllable in EUC-KR and `\xe9` a letter in Latin-1:
+        // neither is UTF-8.
+        let secret: &[u8] = b"{\"note\":\"\xb0\xa1\",\"password\":\"CorrectHorseBattery99\"}";
+        let samples: [(&str, &[u8], &str); 4] = [
+            (
+                "text/html; charset=euc-kr",
+                b"<html><body>\xb0\xa1<form method=\"post\" action=\"/login\"><input type=\"password\" name=\"pw\"></form></body></html>",
+                "Password form served over HTTP",
+            ),
+            (
+                "text/html; charset=euc-kr",
+                b"\xb0\xa1<br />\n<b>Warning</b>:  Undefined variable $user in <b>/var/www/html/profile.php</b> on line <b>12</b><br />",
+                "PHP error message in response",
+            ),
+            (
+                "text/plain; charset=iso-8859-1",
+                b"-- MySQL dump 10.13  Distrib 5.7.33, for Linux (x86_64)\n--\n-- Host: localhost    Database: caf\xe9\n",
+                "Database dump exposed",
+            ),
+            (
+                "application/json; charset=euc-kr",
+                secret,
+                "Password detected in response",
+            ),
+        ];
+        for (content_type, body, title) in samples {
+            let found = titles(content_type, None, body);
+            assert!(
+                found.iter().any(|found| found == title),
+                "{content_type}: {found:?}"
+            );
+        }
+        // The same bytes as an image, a download, an Office file or a gRPC
+        // frame are not text, and neither is a body that is still compressed.
+        for (content_type, coding) in [
+            ("image/png", None),
+            ("application/octet-stream", None),
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                None,
+            ),
+            ("application/grpc-web+json", None),
+            ("application/json", Some("gzip")),
+        ] {
+            let found = titles(content_type, coding, secret);
+            assert!(
+                !found
+                    .iter()
+                    .any(|found| found == "Password detected in response"),
+                "{content_type}: {found:?}"
+            );
+        }
+    }
+
+    // "Exposed" says that anyone who asks is answered. A listing or a dump
+    // that was asked for with credentials, or by a signed URL, shows no such
+    // thing, and neither does an export an operator ran from an admin tool.
+    #[test]
+    fn a_listing_or_a_dump_asked_for_with_credentials_is_not_exposed() {
+        let titles =
+            |method: &str, path: &str, authorized: bool, content_type: &str, body: &str| {
+                let request = if authorized {
+                    vec![("Authorization", "Bearer synthetic-credential")]
+                } else {
+                    vec![]
+                };
+                let mut record =
+                    make_record(request, vec![("content-type", content_type)], body, 200);
+                record.method = method.into();
+                record.path = path.into();
+                findings_for_rule(&record, "info")
+                    .into_iter()
+                    .map(|finding| finding.title)
+                    .collect::<Vec<_>>()
+            };
+        let listing = "Storage bucket listing exposed";
+        let dumped = "Database dump exposed";
+        let s3 = r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>assets</Name><Contents><Key>a.txt</Key></Contents></ListBucketResult>"#;
+        let azure = r#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults ServiceEndpoint="https://example.blob.core.windows.net/" ContainerName="files"><Blobs></Blobs></EnumerationResults>"#;
+        let gcs = r#"{"kind": "storage#objects", "items": [{"kind": "storage#object", "name": "a.txt"}]}"#;
+        let dump = "-- phpMyAdmin SQL Dump\n-- version 5.2.1\n--\n-- Host: localhost\n";
+        for (method, path, authorized, content_type, body) in [
+            (
+                "GET",
+                "/storage/v1/b/assets/o",
+                true,
+                "application/json",
+                gcs,
+            ),
+            (
+                "GET",
+                "/?list-type=2&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=0123abcd",
+                false,
+                "application/xml",
+                s3,
+            ),
+            (
+                "GET",
+                "/assets?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=0123abcd",
+                false,
+                "application/xml",
+                s3,
+            ),
+            (
+                "GET",
+                "/files?restype=container&comp=list&sv=2022-11-02&sp=rl&sig=0123abcd",
+                false,
+                "application/xml",
+                azure,
+            ),
+            (
+                "GET",
+                "/api/backups/7",
+                true,
+                "application/octet-stream",
+                dump,
+            ),
+            (
+                "POST",
+                "/index.php?route=/export",
+                false,
+                "text/x-sql",
+                dump,
+            ),
+        ] {
+            let found = titles(method, path, authorized, content_type, body);
+            assert!(
+                !found
+                    .iter()
+                    .any(|title| title == listing || title == dumped),
+                "{method} {path}: {found:?}"
+            );
+        }
+        // Asked for with nothing, each is exposed.
+        for (path, content_type, body, title) in [
+            ("/storage/v1/b/assets/o", "application/json", gcs, listing),
+            ("/?list-type=2", "application/xml", s3, listing),
+            (
+                "/files?restype=container&comp=list",
+                "application/xml",
+                azure,
+                listing,
+            ),
+            ("/backup.sql", "text/x-sql", dump, dumped),
+        ] {
+            let found = titles("GET", path, false, content_type, body);
+            assert!(
+                found.iter().any(|found| found == title),
+                "{path}: {found:?}"
+            );
+        }
+    }
+
+    // Google Cloud Storage's XML API writes its attributes in single quotes.
+    #[test]
+    fn a_google_cloud_storage_listing_is_reported() {
+        let listing = "<?xml version='1.0' encoding='UTF-8'?><ListBucketResult xmlns='http://doc.s3.amazonaws.com/2006-03-01'><Name>assets</Name><Prefix></Prefix><Marker></Marker><IsTruncated>false</IsTruncated><Contents><Key>a.txt</Key></Contents></ListBucketResult>";
+        let exposed = |content_type: &str, body: &str| {
+            scan_titles("/", content_type, body, 200)
+                .iter()
+                .any(|title| title == "Storage bucket listing exposed")
+        };
+        assert!(exposed("application/xml", listing));
+        // A page that quotes the listing is not one.
+        assert!(!exposed(
+            "text/html",
+            &format!("<html><body><pre>{listing}</pre></body></html>")
+        ));
+    }
+
+    // Laravel logs an exception with its stack trace, a frame to a line, so
+    // one entry runs to some ten kilobytes and the head of the file holds the
+    // first entry's line alone.
+    #[test]
+    fn a_log_whose_entries_carry_stack_traces_is_reported() {
+        let entry = |second: u32| {
+            let mut entry = format!(
+                "[2026-11-26 10:00:{second:02}] production.ERROR: SQLSTATE[HY000] [2002] Connection refused (Connection: mysql, SQL: select * from `users`) {{\"exception\":\"[object] (Illuminate\\\\Database\\\\QueryException(code: 2002): SQLSTATE[HY000] [2002] Connection refused (Connection: mysql, SQL: select * from `users`) at /var/www/html/vendor/laravel/framework/src/Illuminate/Database/Connection.php:829)\n[stacktrace]\n"
+            );
+            // A request passes some twenty middleware, two frames for each.
+            for pair in 0..22 {
+                entry.push_str(&format!(
+                    "#{} /var/www/html/vendor/laravel/framework/src/Illuminate/Pipeline/Pipeline.php(183): Illuminate\\\\Foundation\\\\Http\\\\Middleware\\\\TransformsRequest->handle(Object(Illuminate\\\\Http\\\\Request), Object(Closure))\n#{} /var/www/html/vendor/laravel/framework/src/Illuminate/Foundation/Http/Middleware/TransformsRequest.php(21): Illuminate\\\\Pipeline\\\\Pipeline->Illuminate\\\\Pipeline\\\\{{closure}}(Object(Illuminate\\\\Http\\\\Request))\n",
+                    pair * 2,
+                    pair * 2 + 1
+                ));
+            }
+            entry.push_str("#44 {main}\n\"} \n");
+            entry
+        };
+        assert!(entry(1).len() > DATA_FILE_HEAD_BYTES);
+        let logged = |path: &str, body: &str| {
+            scan_titles(path, "text/plain", body, 200)
+                .iter()
+                .any(|title| title == "Log file exposed")
+        };
+        let log: String = (1..=3).map(entry).collect();
+        assert!(logged("/storage/logs/laravel.log", &log));
+        // A text that quotes three log lines further down does not begin as
+        // a log does.
+        let notes = format!(
+            "{}\n[2026-11-26 10:00:01] production.ERROR: one\n[2026-11-26 10:00:02] production.ERROR: two\n[2026-11-26 10:00:03] production.ERROR: three\n",
+            "Notes on reading a log. ".repeat(250)
+        );
+        assert!(!logged("/notes.txt", &notes));
+    }
+
+    // `upgrade.php.bak` is the backup of a script, not the document
+    // `UPGRADE.txt`: a name that only begins as a document's does was passed
+    // over with it.
+    #[test]
+    fn a_script_named_like_a_document_is_still_read() {
+        let source = |path: &str| {
+            scan_titles(path, "text/plain", "<?php\n$db_pass = 'x';\n", 200)
+                .iter()
+                .any(|title| title == "PHP source code in response")
+        };
+        for path in ["/install/upgrade.php.bak", "/license.php~", "/changes.inc"] {
+            assert!(source(path), "{path}");
+        }
+        for path in [
+            "/docs/UPGRADE.txt",
+            "/readme.html",
+            "/readme-ja.txt",
+            "/LICENSE-MIT",
+            "/CHANGELOG",
+        ] {
+            assert!(!source(path), "{path}");
+        }
+    }
+
+    // A page that shows a request what it sent shows the client's code, and
+    // data holds code as a value whatever type it is served with. Neither is
+    // code of the server's that was sent instead of run.
+    #[test]
+    fn code_the_request_sent_or_that_data_carries_is_not_the_servers() {
+        let titles =
+            |method: &str, path: &str, sent: &str, content_type: &str, body: &str| -> Vec<String> {
+                let mut record =
+                    make_record(vec![], vec![("content-type", content_type)], body, 200);
+                record.method = method.into();
+                record.path = path.into();
+                record.request.body_preview = sent.into();
+                findings_for_rule(&record, "info")
+                    .into_iter()
+                    .map(|finding| finding.title)
+                    .filter(|title| {
+                        title.contains("source code")
+                            || title.starts_with("Server-side")
+                            || title.ends_with("in HTML comment")
+                    })
+                    .collect()
+            };
+        let none = Vec::<String>::new();
+        // A search page repeats what was searched for, sent in the URL or in
+        // a form.
+        let php = "<p>No results for <?php echo 1;?></p>";
+        let include = r#"<p>No results for <!--#exec cmd="id"--></p>"#;
+        assert_eq!(
+            titles(
+                "GET",
+                "/search?q=%3C%3Fphp%20echo%201%3B%3F%3E",
+                "",
+                "text/html",
+                php
+            ),
+            none
+        );
+        assert_eq!(
+            titles(
+                "POST",
+                "/search",
+                "q=%3C%3Fphp+echo+1%3B%3F%3E",
+                "text/html",
+                php
+            ),
+            none
+        );
+        assert_eq!(
+            titles(
+                "GET",
+                "/search?q=%3C!--%23exec%20cmd%3D%22id%22--%3E",
+                "",
+                "text/html",
+                include
+            ),
+            none
+        );
+        // The same pages for a request that sent no code show the server's.
+        assert_eq!(
+            titles("GET", "/search?q=shoes", "", "text/html", php),
+            ["PHP source code in response"]
+        );
+        assert_eq!(
+            titles("GET", "/search?q=shoes", "", "text/html", include),
+            ["Server-side include directive in response"]
+        );
+
+        // JSON served as a page, and a source map served as a download.
+        assert_eq!(
+            titles(
+                "GET",
+                "/api/snippets/3",
+                "",
+                "text/html",
+                r#"{"snippet":"<?php echo $x; ?>"}"#
+            ),
+            none
+        );
+        assert_eq!(
+            titles(
+                "GET",
+                "/static/main.js.map",
+                "",
+                "application/octet-stream",
+                r#"{"version":3,"sources":["webpack:///./src/editor.js"],"sourcesContent":["export const sample = '<?php echo $x; ?>';"],"mappings":"AAAA"}"#
+            ),
+            none
+        );
+        // Data in a page's script element, and the code an editor holds.
+        assert_eq!(
+            titles(
+                "GET",
+                "/",
+                "",
+                "text/html",
+                r#"<script type="application/json">{"html":"<!-- $_GET['id'] -->"}</script>"#
+            ),
+            none
+        );
+        assert_eq!(
+            titles(
+                "GET",
+                "/",
+                "",
+                "text/html",
+                r#"<textarea name="tpl"><!--#include virtual="/includes/header.html" --></textarea>"#
+            ),
+            none
+        );
+        // A script's backup sent as text is the server's code, and so are a
+        // comment and a directive in the page itself.
+        assert_eq!(
+            titles(
+                "GET",
+                "/config.php.bak",
+                "",
+                "text/plain",
+                "<?php\n$db_pass = 'x';\n"
+            ),
+            ["PHP source code in response"]
+        );
+        assert_eq!(
+            titles(
+                "GET",
+                "/",
+                "",
+                "text/html",
+                r#"<!--#include virtual="/includes/header.html" --><p>Hi</p><!-- $id = $_GET['id']; -->"#
+            ),
+            [
+                "Server-side include directive in response",
+                "Server-side code in HTML comment"
+            ]
+        );
+    }
+
+    // A template's comment tells its editor what to do, in capitals: "SELECT
+    // COUNTRY FROM LIST". Two capital words made a query of it.
+    #[test]
+    fn capitals_that_tell_a_reader_what_to_do_are_not_a_query() {
+        let query = |comment: &str| {
+            scan_titles("/", "text/html", comment, 200)
+                .iter()
+                .any(|title| title == "SQL query in HTML comment")
+        };
+        for comment in [
+            "<!-- SELECT COUNTRY FROM LIST -->",
+            "<!-- DELETE FROM CART BUTTON -->",
+            "<!-- SELECT OPTION FROM LIST. -->",
+        ] {
+            assert!(!query(comment), "{comment}");
+        }
+        // A query shows a `*`, a list, or a name written as code is.
+        for comment in [
+            "<!-- SELECT * FROM USERS -->",
+            "<!-- SELECT ID, NAME FROM USERS -->",
+            "<!-- SELECT NAME FROM HR.EMPLOYEES -->",
+            "<!-- SELECT id FROM users -->",
+            "<!-- DELETE FROM sessions WHERE id = 1 -->",
+        ] {
+            assert!(query(comment), "{comment}");
+        }
+    }
+
+    // A comment in a shared template is on every page of a site. It is one
+    // issue, as a comment the keyword rule reports is, and was a finding for
+    // each page.
+    #[test]
+    fn a_comment_every_page_carries_is_one_finding() {
+        let page = |text: &str, table: &str| {
+            format!(
+                r#"<html><body><h1>{text}</h1><!--#include virtual="/includes/menu.html" --><p>{text} again</p><footer><!-- $rows = mysql_query("SELECT * FROM {table}") --></footer><p>{text} once more</p></body></html>"#
+            )
+        };
+        let counts = |pages: [(&str, String); 2]| {
+            let mut rescan = Rescan::new(ScannerConfig::default());
+            for (path, body) in pages {
+                let mut record =
+                    make_record(vec![], vec![("content-type", "text/html")], &body, 200);
+                record.path = path.into();
+                rescan.scan(&record);
+            }
+            let found = rescan.finish().0;
+            [
+                "Server-side include directive in response",
+                "Server-side code in HTML comment",
+                "SQL query in HTML comment",
+            ]
+            .map(|title| {
+                found
+                    .iter()
+                    .filter(|finding| finding.title == title)
+                    .count()
+            })
+        };
+        assert_eq!(
+            counts([
+                ("/products", page("Shoes", "users")),
+                ("/contact", page("Write to us", "users")),
+            ]),
+            [1, 1, 1]
+        );
+        // Another comment is another issue.
+        assert_eq!(
+            counts([
+                ("/products", page("Shoes", "users")),
+                ("/contact", page("Write to us", "orders")),
+            ]),
+            [1, 2, 2]
         );
     }
 }

@@ -115,7 +115,8 @@ try:
  worker=threading.Thread(target=echo6,daemon=True);worker.start()
  target=upstream.getsockname()[1]
  result=api('/api/tcp/start'+q,{'local_port':RELAY,'target_host':'[::1]','target_port':target})
- check('bracketed IPv6 normalized in listener status',result['settings']['target_host']=='::1')
+ # The status lists the session's listeners. The refused starts above kept none, so this is the only one.
+ check('bracketed IPv6 normalized in listener status',[l['settings']['target_host'] for l in result['listeners']]==['::1'])
  with socket.create_connection(('127.0.0.1',RELAY),timeout=5) as client:
   client.sendall(bytes([0,255,42]));client.shutdown(socket.SHUT_WR)
   check('actual IPv6 upstream bytes relayed',client.recv(10)==bytes([0,255,42]))
@@ -123,9 +124,8 @@ try:
  rows=poll(lambda:terminal(1))
  check('IPv6 target label is unambiguous',rows[0]['target']==f'[::1]:{target}')
  api('/api/tcp/stop'+q,method='POST')
- # A bound, non-listening port deterministically refuses loopback connects.
- refused=socket.socket();refused.bind(('127.0.0.1',0))
- api('/api/tcp/start'+q,{'local_port':RELAY,'target_host':'127.0.0.1','target_port':refused.getsockname()[1]})
+ # A port nothing is bound to refuses loopback connects. macOS does not answer one that is bound and not listening.
+ api('/api/tcp/start'+q,{'local_port':RELAY,'target_host':'127.0.0.1','target_port':port()})
  check('start does not connect to target',len(api('/api/tcp/connections'))==1)
  with socket.create_connection(('127.0.0.1',RELAY),timeout=5) as client:
   try:client.recv(1)
@@ -137,7 +137,7 @@ try:
  disk=list(DATA.rglob(fid+'.json'))
  check('terminal disk record persists refusal',len(disk)==1 and json.loads(disk[0].read_text()).get('failure')=='connection_refused')
  check('successful IPv6 record has no failure',next(r for r in rows if r['status']=='closed').get('failure') is None)
- refused.close();api('/api/tcp/stop'+q,method='POST')
+ api('/api/tcp/stop'+q,method='POST')
  shutdown();launch()
  reloaded=api('/api/tcp/connections/'+fid)
  check('restart retains safe refusal and saved status',reloaded.get('failure')=='connection_refused' and reloaded['durable'])

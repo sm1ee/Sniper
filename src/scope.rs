@@ -233,7 +233,9 @@ pub fn normalize_host_for_matching(host: &str) -> String {
     let stripped = strip_dns_root_dot(host_without_port(host));
     if !stripped.contains('*') {
         if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
-            return ip.to_string();
+            // `::ffff:a.b.c.d` is the IPv4 address a dual-stack socket names
+            // that way, and the page's matcher reads it the same.
+            return ip.to_canonical().to_string();
         }
     }
     stripped.to_string()
@@ -509,5 +511,27 @@ mod tests {
         let prepared = PreparedScope::new(&["[2001:0db8::1]".into()], &[]);
         assert!(prepared.contains("2001:db8::1"));
         assert!(!prepared.contains("2001:db8::2"));
+    }
+
+    // A dual-stack socket names an IPv4 peer as `::ffff:a.b.c.d`. It is the
+    // same host as `a.b.c.d`: an exclusion or a TLS passthrough written for
+    // the address did not hold when the host came in the other form.
+    #[test]
+    fn an_ipv4_mapped_address_is_the_ipv4_address() {
+        assert!(host_matches_pattern("[::ffff:10.0.0.5]:8443", "10.0.0.5"));
+        assert!(host_matches_pattern("10.0.0.5", "::ffff:10.0.0.5"));
+        assert!(host_matches_pattern("::ffff:a00:5", "10.0.0.5"));
+        assert!(!host_matches_pattern("[::ffff:10.0.0.6]", "10.0.0.5"));
+        assert_eq!(normalize_host_for_matching("[::FFFF:10.0.0.5]"), "10.0.0.5");
+        // An address that only looks like one is left as it is.
+        assert_eq!(
+            normalize_host_for_matching("[64:ff9b::a00:5]"),
+            "64:ff9b::a00:5"
+        );
+        assert!(!is_host_in_scope(
+            "[::ffff:10.0.0.5]",
+            &[],
+            &["10.0.0.5".to_string()]
+        ));
     }
 }

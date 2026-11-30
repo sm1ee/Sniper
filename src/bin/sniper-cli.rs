@@ -1328,7 +1328,17 @@ fn tcp_listener_changes(args: &TcpListenerSetArgs) -> Value {
     put("local_port", args.local_port.map(Value::from));
     put("target_host", args.target_host.clone().map(Value::from));
     put("target_port", args.target_port.map(Value::from));
-    put("tls", args.tls.clone().map(Value::from));
+    // A UDP listener has no TLS, as in the page: a listener that is switched
+    // to UDP has its TLS turned off, unless the operator named a mode, which
+    // the server then refuses. The preview and the request both read this.
+    let udp_without_tls = args.protocol.as_deref() == Some("udp") && args.tls.is_none();
+    put(
+        "tls",
+        args.tls
+            .clone()
+            .or(udp_without_tls.then(|| "off".to_string()))
+            .map(Value::from),
+    );
     put("protocol", args.protocol.clone().map(Value::from));
     put("remote", args.remote.map(Value::from));
     put(
@@ -1783,10 +1793,10 @@ fn templates_passive_body(args: &TemplatesPassiveArgs) -> Result<Value> {
     let filter = templates_filter_json(&args.filter);
     let ways = [!args.ids.is_empty(), !filter.is_empty(), args.all];
     if ways.iter().filter(|way| **way).count() != 1 {
-        bail!("give template ids, a filter (--search, --severity, --tag), or --all; exactly one");
+        bail!("invalid template selection: give template ids, a filter (--search, --severity, --tag), or --all; exactly one");
     }
     if let Some(id) = args.ids.iter().find(|id| !valid_template_id(id)) {
-        bail!("`{id}` is not a template id");
+        bail!("invalid template id `{id}`");
     }
     Ok(if args.ids.is_empty() {
         let mut filter = filter;
@@ -1822,10 +1832,10 @@ fn templates_auto_body(args: &TemplatesAutoArgs, session_id: Option<Uuid>) -> Va
 fn templates_auto_templates_body(args: &TemplatesAutoTemplatesArgs) -> Result<Value> {
     let filter = templates_filter_json(&args.filter);
     if args.ids.is_empty() == filter.is_empty() {
-        bail!("give template ids or a filter (--search, --severity, --tag); exactly one");
+        bail!("invalid template selection: give template ids or a filter (--search, --severity, --tag); exactly one");
     }
     if let Some(id) = args.ids.iter().find(|id| !valid_template_id(id)) {
-        bail!("`{id}` is not a template id");
+        bail!("invalid template id `{id}`");
     }
     Ok(if args.ids.is_empty() {
         let mut filter = filter;
@@ -1851,10 +1861,10 @@ fn templates_scan_body(
         .count()
         != 1
     {
-        bail!("give template ids, a filter (--search, --severity, --tag) or --on; exactly one");
+        bail!("invalid template selection: give template ids, a filter (--search, --severity, --tag) or --on; exactly one");
     }
     if let Some(id) = args.ids.iter().find(|id| !valid_template_id(id)) {
-        bail!("`{id}` is not a template id");
+        bail!("invalid template id `{id}`");
     }
     let mut body = json!({
         "session_id": session_id,
@@ -2105,7 +2115,9 @@ struct ProxyChainArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
     /// Replace settings using {enabled, url, username, password, bypass_hosts}
-    /// from stdin. Leaving out bypass_hosts keeps the saved list.
+    /// from stdin: what this command prints without --stdin. Leaving out
+    /// bypass_hosts keeps the saved list. A session_id in the JSON is not
+    /// read; --session-id names the session.
     #[arg(long)]
     stdin: bool,
 }
@@ -2638,37 +2650,37 @@ fn parse_service_map_extension(value: &str) -> Result<String, String> {
 enum ServiceMapCommand {
     /// Read both selected retained messages for one exact row, without sending traffic.
     #[command(
-        after_help = "Requires the current active session UUID, an unchanged exact-row evidence token, and explicit current or original variant. Returns both retained messages in one read; originals are never synthesized. Inactive sessions remain unavailable. The whole serialized packet and disk row each have a 2 MiB limit. Headers and bodies may contain sensitive captured values. Stored previews are not wire transcripts. No target requests, retries, UUID fallback, decoding or activation."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open), an unchanged exact-row evidence token, and explicit current or original variant. Returns both retained messages in one read; originals are never synthesized. Inactive sessions remain unavailable. The whole serialized packet and disk row each have a 2 MiB limit. Headers and bodies may contain sensitive captured values. Stored previews are not wire transcripts. No target requests, retries, UUID fallback, decoding or activation."
     )]
     Packet(ServiceMapPacketArgs),
-    /// Explicitly inspect one retained response preview in the active session only.
+    /// Explicitly inspect one retained response preview in a session that receives traffic now.
     #[command(
-        after_help = "Requires the current active session UUID and an exact-row evidence token. An inactive session returns unavailable; this command never loads or activates it. Reads one retained UTF-8 HTML/JavaScript preview only, with no target requests, automatic reads, or batch reads. Literal HTTP(S) references do not establish calls or ownership; offsets address the retained preview, not wire bytes or a full body."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and an exact-row evidence token. An inactive session returns unavailable; this command never loads or activates it. Reads one retained UTF-8 HTML/JavaScript preview only, with no target requests, automatic reads, or batch reads. Literal HTTP(S) references do not establish calls or ownership; offsets address the retained preview, not wire bytes or a full body."
     )]
     BodyReferences(ServiceMapBodyReferencesArgs),
     /// Explicitly inspect literal generator declarations in one retained HTML preview.
     #[command(
-        after_help = "Requires the current active session UUID and exact-row evidence token. Reads one retained UTF-8 text/html preview only; no inactive-session loading, target requests, automatic reads, batch reads, retries, or fallback. Fixed generator catalog 1 recognizes WordPress and Drupal declarations in an explicit HTML head. Partial or unsupported inspection does not mean no generator was found. Reported products and numeric versions are literal declarations, not verified software installations. Spans address retained UTF-8 bytes; the parser stop is a raw byte cursor, not a slicing boundary."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and exact-row evidence token. Reads one retained UTF-8 text/html preview only; no inactive-session loading, target requests, automatic reads, batch reads, retries, or fallback. Fixed generator catalog 1 recognizes WordPress and Drupal declarations in an explicit HTML head. Partial or unsupported inspection does not mean no generator was found. Reported products and numeric versions are literal declarations, not verified software installations. Spans address retained UTF-8 bytes; the parser stop is a raw byte cursor, not a slicing boundary."
     )]
     HtmlGenerators(ServiceMapHtmlGeneratorsArgs),
     /// Explicitly inspect literal declarations in one retained response's Link headers.
     #[command(
-        after_help = "Requires the current active session UUID and exact-row evidence token. Reads bounded retained response headers for GET or HEAD status 200 only; no bodies, inactive-session loading, target requests, automatic/batch reads, retries, redirects, or fallback. Fixed relation catalog 1 recognizes service-doc, service-desc, describedby, and preconnect. Partial or unsupported inspection does not mean no declarations exist. Origins and retained-header UTF-8 spans describe literal declarations, not verified calls, ownership, or connections."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and exact-row evidence token. Reads bounded retained response headers for GET or HEAD status 200 only; no bodies, inactive-session loading, target requests, automatic/batch reads, retries, redirects, or fallback. Fixed relation catalog 1 recognizes service-doc, service-desc, describedby, and preconnect. Partial or unsupported inspection does not mean no declarations exist. Origins and retained-header UTF-8 spans describe literal declarations, not verified calls, ownership, or connections."
     )]
     LinkDeclarations(ServiceMapLinkDeclarationsArgs),
     /// Explicitly compare recorded direct socket peers for one exact retained source row.
     #[command(
-        after_help = "Requires the current active session UUID and unchanged exact-row evidence token. Compares only retained direct-route source, address family, IP and port observations in a bounded latest-row window. No arbitrary IP/host/URL input, target requests, discovery, capture changes, inactive loading, body/header reads, retries, redirects, or fallback. Counts are retained rows, including duplicate transaction UUIDs, and exclude the source. Inspect source.in_window, timestamps, reasons and omissions. Equal recorded peer values do not prove a shared physical endpoint, deployment, ownership, or origin IP."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and unchanged exact-row evidence token. Compares only retained direct-route source, address family, IP and port observations in a bounded latest-row window. No arbitrary IP/host/URL input, target requests, discovery, capture changes, inactive loading, body/header reads, retries, redirects, or fallback. Counts are retained rows, including duplicate transaction UUIDs, and exclude the source. Inspect source.in_window, timestamps, reasons and omissions. Equal recorded peer values do not prove a shared physical endpoint, deployment, ownership, or origin IP."
     )]
     SocketPeerMatches(ServiceMapSocketPeerMatchesArgs),
     /// List the parameters one endpoint was called with, read from its newest retained rows.
     #[command(
-        after_help = "Requires the current active session UUID. Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured, each cut to 80 characters. No target requests, inactive-session loading or automatic reads."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured, each cut to 80 characters. No target requests, inactive-session loading or automatic reads."
     )]
     Parameters(ServiceMapParametersArgs),
     /// Describe one origin's API as an OpenAPI 3.1 document, from its retained rows.
     #[command(
-        after_help = "Requires the current active session UUID. Reads every retained row of the origin: each method and path template (ID segments as {number}, {uuid}, {hex} or mixed {id}), query and form, top-level JSON or multipart body field names from each observed method/path variant's newest 20 rows, with native JSON types preserved and text types guessed from their values, response statuses with media types, and the credentials the rows showed as security schemes. No captured value is included. Operations that only answered with pages or static files, OPTIONS requests and methods OpenAPI cannot hold are left out; at most 500 operations are listed. No target requests, inactive-session loading or automatic reads."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads every retained row of the origin: each method and path template (ID segments as {number}, {uuid}, {hex} or mixed {id}), query and form, top-level JSON or multipart body field names from each observed method/path variant's newest 20 rows, with native JSON types preserved and text types guessed from their values, response statuses with media types, and the credentials the rows showed as security schemes. No captured value is included. Operations that only answered with pages or static files, OPTIONS requests and methods OpenAPI cannot hold are left out; at most 500 operations are listed. No target requests, inactive-session loading or automatic reads."
     )]
     Openapi(ServiceMapOpenApiArgs),
     /// Show one origin's requests and those of the origins it links to, in time order by page load.
@@ -2844,7 +2856,7 @@ fn summarize_unnamed(map: &ServiceMap, kind: Option<&str>, limit: usize) -> Unna
 
 #[derive(Args, Debug)]
 struct ServiceMapOpenApiArgs {
-    /// Explicit current active session UUID; an inactive session is refused.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused.
     #[arg(long)]
     session_id: Uuid,
     /// Exact canonical HTTP(S) origin to describe.
@@ -2870,7 +2882,7 @@ struct ServiceMapFlowArgs {
 
 #[derive(Args, Debug)]
 struct ServiceMapParametersArgs {
-    /// Explicit current active session UUID; inactive sessions remain unavailable.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
     /// Exact canonical HTTP(S) origin of the endpoint.
@@ -2900,7 +2912,7 @@ fn parse_service_map_parameters_path(value: &str) -> Result<String, String> {
 
 #[derive(Args, Debug)]
 struct ServiceMapSocketPeerMatchesArgs {
-    /// Explicit current active session UUID; inactive sessions remain unavailable.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
     /// Complete unchanged token from Service Map for exactly one retained source row.
@@ -2916,7 +2928,7 @@ struct ServiceMapSocketPeerMatchesArgs {
 
 #[derive(Args, Debug)]
 struct ServiceMapLinkDeclarationsArgs {
-    /// Explicit current active session UUID; inactive sessions remain unavailable.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
     /// Complete unchanged token from Service Map for exactly one retained row.
@@ -2926,7 +2938,7 @@ struct ServiceMapLinkDeclarationsArgs {
 
 #[derive(Args, Debug)]
 struct ServiceMapHtmlGeneratorsArgs {
-    /// Explicit current active session UUID; inactive sessions remain unavailable.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
     /// Complete unchanged token from Service Map for exactly one retained row.
@@ -2947,7 +2959,7 @@ struct ServiceMapPacketArgs {
 
 #[derive(Args, Debug)]
 struct ServiceMapBodyReferencesArgs {
-    /// Explicit current active session UUID; inactive sessions remain unavailable.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
     /// Complete unchanged token from Service Map for exactly one retained row.
@@ -3067,13 +3079,16 @@ struct TargetSetScopeArgs {
     /// Clear all include scope patterns.
     #[arg(long)]
     clear: bool,
+    /// A host in scope, such as *.example.com; repeat for more. Replaces the
+    /// list. A URL is cut down to its host.
     #[arg(long = "pattern", action = ArgAction::Append)]
     patterns: Vec<String>,
     #[arg(long)]
     file: Option<PathBuf>,
     #[arg(long)]
     stdin: bool,
-    /// Excluded host/URL patterns (repeatable).
+    /// A host to leave out of scope; repeat for more. Replaces the list. A
+    /// URL is cut down to its host.
     #[arg(long = "exclude", action = ArgAction::Append)]
     excludes: Vec<String>,
     /// Clear all excluded scope patterns.
@@ -4378,6 +4393,18 @@ async fn runtime_write_session_ids(
 struct ScopeOutput {
     scope_patterns: Vec<String>,
     excluded_scope_patterns: Vec<String>,
+}
+
+/// What `scope get-scope` and `scope set-scope` print: the two lists and the
+/// session they are of, so that the next command can name the same session.
+fn scope_output(runtime: RuntimeSettingsSnapshot, session_id: Option<Uuid>) -> Result<Value> {
+    json_value_with_session(
+        &ScopeOutput {
+            scope_patterns: runtime.scope_patterns,
+            excluded_scope_patterns: runtime.excluded_scope_patterns,
+        },
+        session_id,
+    )
 }
 
 #[derive(Serialize)]
@@ -5852,7 +5879,7 @@ fn service_map_technology_schema(exact_row: bool, catalog_version: CatalogVersio
         ]);
     } else {
         properties.extend([
-            ("row_count".into(), json!({"type":"integer","minimum":1,"maximum":50000})),
+            ("row_count".into(), json!({"type":"integer","minimum":1})),
             ("first_seen".into(), json!({"type":"string","format":"date-time"})),
             ("last_seen".into(), json!({"type":"string","format":"date-time"})),
             ("evidence".into(), json!({"type":"array","minItems":1,"maxItems":3,"items":{
@@ -6824,7 +6851,7 @@ fn service_map_output_schema(operation: &str) -> Option<Value> {
         .unwrap()
         .extend([json!("source"), json!("evidence")]);
     // Optional: older servers send neither count.
-    let request_count = json!({"type":"integer","minimum":1,"maximum":50000});
+    let request_count = json!({"type":"integer","minimum":1});
     links["properties"]["request_count"] = request_count.clone();
     links["properties"]["request_kinds"] = json!({
         "type":"object","additionalProperties":false,
@@ -7024,7 +7051,7 @@ fn service_map_input_schema(operation: &str) -> Option<Value> {
         "target.service_map.socket_peer_matches.get" => Some(json!({
             "type":"object", "additionalProperties":false, "required":["session_id","evidence_id"],
             "properties":{
-                "session_id":legacy_uuid_input_schema(false, "Explicit current active session UUID. This read never loads or activates an inactive session."),
+                "session_id":legacy_uuid_input_schema(false, "UUID of a session that receives traffic now: the active one, or one with its own port open. This read never loads or activates a session."),
                 "evidence_id":{"type":"string","minLength":1,"maxLength":200,"pattern":evidence_pattern,"description":"Complete unchanged exact source-row token from Service Map. Never an IP, hostname, URL or transaction UUID."},
                 "in_scope_only":{"type":"boolean","default":false,"description":"Filter with the existing shared scope matcher on captured host spelling. Omission selects false; null is invalid."},
                 "max_records":{"type":"integer","minimum":1,"maximum":50000,"default":10000,"description":"Latest retained rows considered, including the source when in-window. Counts of matches exclude the source. Omission selects 10000; null is invalid."}
@@ -7043,14 +7070,14 @@ fn service_map_input_schema(operation: &str) -> Option<Value> {
         | "target.service_map.link_declarations.get" => Some(json!({
             "type":"object", "additionalProperties":false, "required":["session_id","evidence_id"],
             "properties":{
-                "session_id":legacy_uuid_input_schema(false, "Explicit current active session UUID. Inactive sessions return unavailable; this read never loads or activates a session."),
+                "session_id":legacy_uuid_input_schema(false, "UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable; this read never loads or activates a session."),
                 "evidence_id":{"type":"string","minLength":1,"maxLength":200,"pattern":evidence_pattern,"description":"Complete unchanged v1 evidence token for one retained row. Explicit one-row retained inspection only; no batch reads or target requests."}
             }
         })),
         "target.service_map.parameters.get" => Some(json!({
             "type":"object", "additionalProperties":false, "required":["session_id","origin","method","path"],
             "properties":{
-                "session_id":legacy_uuid_input_schema(false, "Explicit current active session UUID. Inactive sessions return unavailable; this read never loads or activates a session."),
+                "session_id":legacy_uuid_input_schema(false, "UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable; this read never loads or activates a session."),
                 "origin":{"type":"string","description":"Exact canonical HTTP(S) origin of the endpoint, as a map card names it."},
                 "method":{"type":"string","minLength":1,"maxLength":64,"not":{"pattern":"[^A-Za-z0-9!#$%&'*+.^_`|~-]"},"description":"The endpoint's exact HTTP method token, preserving case and punctuation."},
                 "path":{"type":"string","pattern":"^/[^?#]{0,4095}$","description":"The endpoint's exact path, without query or fragment."}
@@ -7076,7 +7103,7 @@ fn service_map_input_schema(operation: &str) -> Option<Value> {
         "target.service_map.openapi.get" => Some(json!({
             "type":"object", "additionalProperties":false, "required":["session_id","origin"],
             "properties":{
-                "session_id":legacy_uuid_input_schema(false, "Explicit current active session UUID. An inactive session is refused; this read never loads or activates a session."),
+                "session_id":legacy_uuid_input_schema(false, "UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused; this read never loads or activates a session."),
                 "origin":{"type":"string","description":"Exact canonical HTTP(S) origin to describe, as a map card names it."}
             }
         })),
@@ -9258,9 +9285,10 @@ fn command_api_preview(command: &Command) -> Result<Value> {
                 session_query_path("/api/runtime", args.session_id),
                 None,
             ),
-            // The run replaces the whole list; null here read as "keep the
-            // current scope". A file or stdin is named, not read: a dry run
-            // stays offline and must not consume stdin.
+            // A list the command names is replaced whole; one it does not
+            // name is left out here, as the run leaves it alone. A file or
+            // stdin is named, not read: a dry run stays offline and must not
+            // consume stdin.
             TargetCommand::SetScope(args) => {
                 let mut body = serde_json::Map::new();
                 body.insert("session_id".to_string(), json!(args.session_id));
@@ -9676,13 +9704,15 @@ fn sequence_api_preview(command: &SequenceCommand) -> Value {
             session_query_path(&format!("/api/sequences/{}", args.id), args.session_id),
             None,
         ),
-        // Both send the session in the body, which is where the server reads it.
+        // Both send the session in the body, which is where the server reads
+        // it. A definition's fields go beside it, under no key of their own,
+        // and a dry run does not read them: a note stands for them.
         SequenceCommand::Create(args) => api_preview(
             "POST",
             "/api/sequences",
             Some(json!({
                 "session_id": args.session_id,
-                "definition": "<sequence definition from file/stdin>",
+                "note": "the sequence definition's fields from file/stdin, sent at this level",
             })),
         ),
         SequenceCommand::Run(args) => api_preview(
@@ -9755,26 +9785,22 @@ fn oast_api_preview(command: &OastCommand) -> Value {
             Some(json!({})),
         ),
         OastCommand::Configure(args) => {
-            let has_updates = args.provider.is_some()
-                || args.url.is_some()
-                || args.token_stdin
-                || args.interval.is_some()
-                || args.enable
-                || args.disable;
-            if has_updates {
-                api_preview(
-                    "POST",
-                    "/api/runtime",
-                    Some(
-                        json!({ "note": "updates OAST runtime settings; token value is read from stdin when token_stdin=true" }),
-                    ),
-                )
-            } else {
+            // The fields come from the function that builds the request, so
+            // the preview cannot fall behind it. A dry run reads no stdin:
+            // the token is named, and no token is ever handed to the preview.
+            let mut body = build_oast_configure_update(args, None, None, None);
+            if args.token_stdin {
+                body.insert("oast_token".into(), json!({ "read_from": "stdin" }));
+            }
+            if body.is_empty() {
                 api_preview(
                     "GET",
                     session_query_path("/api/runtime", args.session_id),
                     None,
                 )
+            } else {
+                body.insert("session_id".into(), json!(args.session_id));
+                api_preview("POST", "/api/runtime", Some(Value::Object(body)))
             }
         }
     }
@@ -10867,14 +10893,27 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             }),
         },
         "scope.set" => {
+            // A list that is there and empty does not say what to do: it read
+            // as "leave the list alone" where the caller had written "none".
+            for (list, clearing) in [
+                ("patterns", "clear"),
+                ("pattern", "clear"),
+                ("excludes", "clear_excludes"),
+                ("exclude", "clear_excludes"),
+            ] {
+                if call_field(operation, input, list)?
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    bail!("field `{list}` must name at least one pattern; set `{clearing}` to true to clear the list");
+                }
+            }
             let clear = call_bool(operation, input, "clear")?;
             let patterns = call_string_list(operation, input, "patterns", "pattern")?;
             let file = call_optional_path(operation, input, "file")?;
             let stdin = call_bool(operation, input, "stdin")?;
             let excludes = call_string_list(operation, input, "excludes", "exclude")?;
             let clear_excludes = call_bool(operation, input, "clear_excludes")?;
-            let has_scope_source = clear || !patterns.is_empty() || file.is_some() || stdin;
-            let has_exclude_source = clear_excludes || !excludes.is_empty();
             validate_call_at_most_one(
                 operation,
                 "scope_source",
@@ -10893,20 +10932,18 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     ("excludes", !excludes.is_empty()),
                 ],
             )?;
-            if !has_scope_source && !has_exclude_source {
-                validate_call_exactly_one(
-                    operation,
-                    "scope_source",
-                    &[
-                        ("clear", false),
-                        ("patterns", false),
-                        ("file", false),
-                        ("stdin", false),
-                        ("clear_excludes", false),
-                        ("excludes", false),
-                    ],
-                )?;
-            }
+            validate_call_at_least_one(
+                operation,
+                "scope_action",
+                &[
+                    ("clear", clear),
+                    ("patterns", !patterns.is_empty()),
+                    ("file", file.is_some()),
+                    ("stdin", stdin),
+                    ("clear_excludes", clear_excludes),
+                    ("excludes", !excludes.is_empty()),
+                ],
+            )?;
             Command::Scope {
                 command: TargetCommand::SetScope(TargetSetScopeArgs {
                     session_id: call_optional(operation, input, "session_id")?,
@@ -12137,6 +12174,24 @@ fn validate_skill_root_selection(
     Ok(())
 }
 
+/// A pattern the operator named for a scope list has to be one the server
+/// keeps. The server leaves out what it cannot read and keeps the rest, which
+/// suits a list pasted into the page. A command means each pattern it names:
+/// `--exclude "$UNSET"` stored an empty list, put the excluded host back in
+/// scope and answered ok.
+fn check_scope_patterns(source: &str, patterns: &[String]) -> Result<()> {
+    for pattern in patterns {
+        let names_a_host = sniper::runtime::normalize_scope_pattern(pattern)
+            .is_some_and(|host| !host.contains(|c: char| c.is_whitespace() || c == ','));
+        if !names_a_host {
+            bail!(
+                "invalid {source} `{pattern}`: give one host pattern each, such as *.example.com"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_command_preflight(command: &Command) -> Result<()> {
     if let Command::Tcp { command } = command {
         command.validate()?;
@@ -12155,6 +12210,13 @@ fn validate_command_preflight(command: &Command) -> Result<()> {
         {
             bail!("invalid Recon scan_visibility");
         }
+    }
+    if let Command::Scope {
+        command: TargetCommand::SetScope(args),
+    } = command
+    {
+        check_scope_patterns("--pattern", &args.patterns)?;
+        check_scope_patterns("--exclude", &args.excludes)?;
     }
     match command {
         Command::Capture {
@@ -12451,8 +12513,10 @@ async fn handle_vulndata(api: ApiClient, command: VulndataCommand) -> Result<()>
 
 async fn handle_tcp(api: ApiClient, command: TcpCommand) -> Result<()> {
     let explicit = command.session_id();
-    // Reads pin the active session once; writes also guard that it is still
-    // the active one, as the relay runs only there.
+    // Reads pin the active session once. A write that names no session means
+    // the active one, so it also guards that the session it pinned is still
+    // active. A named session takes the write with no guard: its relay runs
+    // while it receives, active or not.
     let (session_id, expected) = if command_is_tcp_write(&command) {
         runtime_write_session_ids(&api, explicit).await?
     } else {
@@ -12491,12 +12555,6 @@ async fn handle_tcp(api: ApiClient, command: TcpCommand) -> Result<()> {
                     (&mut settings, tcp_listener_changes(&args))
                 {
                     settings.extend(changes);
-                    // Match UI `syncProtocol()`: UDP listeners do not support
-                    // TLS, so switching a TLS TCP listener to UDP clears TLS
-                    // unless the caller explicitly asked for a TLS mode.
-                    if args.protocol.as_deref() == Some("udp") && args.tls.is_none() {
-                        settings.insert("tls".into(), json!("off"));
-                    }
                 }
                 let body = json!({
                     "enabled": args.enabled.unwrap_or(listener["enabled"] == json!(true)),
@@ -12707,7 +12765,7 @@ async fn handle_templates(api: ApiClient, command: TemplatesCommand) -> Result<(
         }
         TemplatesCommand::Get(args) => {
             if !valid_template_id(&args.id) {
-                bail!("`{}` is not a template id", args.id);
+                bail!("invalid template id `{}`", args.id);
             }
             let detail: Value = api.get_json(&format!("/api/templates/{}", args.id)).await?;
             print_json(&detail)
@@ -12851,9 +12909,14 @@ fn parse_proxy_chain_input(
     raw: &str,
 ) -> Result<(sniper::upstream_proxy::UpstreamProxy, Option<Vec<String>>)> {
     let invalid = || {
-        anyhow!("Expected proxy settings JSON with enabled, url, username, password and optional bypass_hosts")
+        anyhow!("invalid proxy settings: expected JSON with enabled, url, username, password and optional bypass_hosts")
     };
     let mut value: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+    // `capture proxy` prints the session it read, and its output is what this
+    // takes. The write goes to the session `--session-id` names.
+    if let Some(object) = value.as_object_mut() {
+        object.remove("session_id");
+    }
     let bypass_hosts = value
         .as_object_mut()
         .and_then(|object| object.remove("bypass_hosts"))
@@ -13538,7 +13601,7 @@ async fn service_map_get_with_catalog<T: DeserializeOwned>(
             if status == StatusCode::CONFLICT {
                 return Err(ServiceMapCliError {
                     code: "SESSION_INACTIVE",
-                    message: "OpenAPI reads the active session only; activate that session first",
+                    message: "OpenAPI reads a session that receives traffic now; open that session's port or activate it first",
                     status: Some(409),
                 }
                 .into());
@@ -15054,10 +15117,7 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             let session_id = resolve_session_id_arg(&api, args.session_id).await?;
             let path = session_query_path("/api/runtime", session_id);
             let runtime: RuntimeSettingsSnapshot = api.get_json(&path).await?;
-            print_json(&ScopeOutput {
-                scope_patterns: runtime.scope_patterns,
-                excluded_scope_patterns: runtime.excluded_scope_patterns,
-            })
+            print_json(&scope_output(runtime, session_id)?)
         }
         TargetCommand::SetScope(args) => {
             let (session_id, expected_active_session_id) =
@@ -15069,7 +15129,11 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             } else if args.clear {
                 Some(Vec::new())
             } else {
-                Some(read_lines_input(args.patterns, args.file, args.stdin)?)
+                // The preflight read the flags; a file's or stdin's lines are
+                // known only now.
+                let lines = read_lines_input(args.patterns, args.file, args.stdin)?;
+                check_scope_patterns("scope pattern", &lines)?;
+                Some(lines)
             };
             let excluded_scope_patterns = if args.clear_excludes {
                 Some(Vec::new())
@@ -15091,13 +15155,7 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
                     },
                 )
                 .await?;
-            print_json_with_session(
-                &ScopeOutput {
-                    scope_patterns: runtime.scope_patterns,
-                    excluded_scope_patterns: runtime.excluded_scope_patterns,
-                },
-                session_id,
-            )
+            print_json(&scope_output(runtime, session_id)?)
         }
     }
 }
@@ -22538,6 +22596,62 @@ mod tests {
         assert_eq!(update.get("oast_enabled"), Some(&serde_json::json!(true)));
     }
 
+    // The dry run of `oast configure` showed a note where the request goes.
+    // It shows the fields the run sends. The token comes from stdin, which a
+    // dry run does not read: it is named there, and never shown.
+    #[test]
+    fn oast_configure_dry_run_shows_what_it_sends_and_never_the_token() {
+        let parsed = Cli::try_parse_from([
+            "sniper-cli",
+            "capture",
+            "oast",
+            "configure",
+            "--provider",
+            "custom",
+            "--url",
+            "https://oast.example.com",
+            "--interval",
+            "30",
+            "--enable",
+            "--token-stdin",
+        ])
+        .unwrap();
+        assert_eq!(
+            super::command_api_preview(&parsed.command).unwrap(),
+            json!({
+                "method": "POST",
+                "path": "/api/runtime",
+                "body": {
+                    "session_id": null,
+                    "oast_provider": "custom",
+                    "oast_server_url": "https://oast.example.com",
+                    "oast_polling_interval_secs": 30,
+                    "oast_enabled": true,
+                    "oast_token": {"read_from": "stdin"},
+                },
+            })
+        );
+        // With nothing to change the command reads the settings.
+        let read = Cli::try_parse_from(["sniper-cli", "capture", "oast", "configure"]).unwrap();
+        assert_eq!(
+            super::command_api_preview(&read.command).unwrap(),
+            json!({"method": "GET", "path": "/api/runtime", "body": null})
+        );
+        // A token on the command line is refused before a dry run is made.
+        // Were one made, no part of it would carry the token.
+        let on_command_line = Command::Capture {
+            command: CaptureCommand::Oast {
+                command: OastCommand::Configure(OastConfigureArgs {
+                    provider: Some("custom".into()),
+                    token: Some("synthetic-oast-token".into()),
+                    ..Default::default()
+                }),
+            },
+        };
+        let plan = dry_run_command(&on_command_line).unwrap().to_string();
+        assert!(!plan.contains("synthetic"), "{plan}");
+    }
+
     #[test]
     fn raw_request_parser_preserves_http_version() {
         let parsed = parse_editable_raw_request_with_version(
@@ -22645,6 +22759,40 @@ mod tests {
 
         assert_eq!(input.session_id, Some(session_id));
         assert_eq!(input.definition.id, sequence_id);
+    }
+
+    // The request for `sequence create` holds the definition's own fields
+    // beside the session. The preview showed a `definition` key instead,
+    // which no request has: a reviewer saw a body the server does not get.
+    #[test]
+    fn sequence_create_preview_names_no_field_the_request_lacks() {
+        let session_id = Uuid::from_u128(7);
+        let definition: sniper::sequence::SequenceDefinition = serde_json::from_value(json!({
+            "id": Uuid::from_u128(1), "name": "demo", "steps": [],
+        }))
+        .unwrap();
+        let sent = serde_json::to_value(super::SequenceUpsertPayload {
+            session_id: Some(session_id),
+            expected_active_session_id: None,
+            definition: &definition,
+        })
+        .unwrap();
+        let parsed = Cli::try_parse_from([
+            "sniper-cli",
+            "sequence",
+            "create",
+            "--stdin",
+            "--session-id",
+            &session_id.to_string(),
+        ])
+        .unwrap();
+        let preview = super::command_api_preview(&parsed.command).unwrap();
+        let body = preview["body"].as_object().unwrap();
+        assert_eq!(body["session_id"], sent["session_id"]);
+        for field in body.keys() {
+            // A note is the preview's own word for what it cannot show.
+            assert!(field == "note" || sent.get(field).is_some(), "{field}");
+        }
     }
 
     #[test]
@@ -25090,6 +25238,36 @@ mod tests {
         .is_ok());
     }
 
+    // A whole-history read has no row window, so no count in its answer
+    // stops at the largest window.
+    #[test]
+    fn whole_history_map_schemas_cap_no_count_at_the_row_window() {
+        fn capped(schema: &Value, path: &str, found: &mut Vec<String>) {
+            match schema {
+                Value::Object(fields) => {
+                    if fields.get("maximum") == Some(&json!(sniper::service_map::MAX_RECORDS)) {
+                        found.push(path.to_string());
+                    }
+                    for (name, value) in fields {
+                        capped(value, &format!("{path}/{name}"), found);
+                    }
+                }
+                Value::Array(items) => {
+                    for (index, value) in items.iter().enumerate() {
+                        capped(value, &format!("{path}/{index}"), found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for operation in ["target.service_map.get", "target.service_map.unnamed.get"] {
+            let schema = super::service_map_output_schema(operation).unwrap();
+            let mut found = Vec::new();
+            capped(&schema, "", &mut found);
+            assert!(found.is_empty(), "{operation}: {found:#?}");
+        }
+    }
+
     #[test]
     fn service_map_method_input_schema_matches_http_tokens() {
         let schema = super::service_map_input_schema("target.service_map.parameters.get").unwrap();
@@ -27345,6 +27523,40 @@ mod tests {
         assert!(Cli::try_parse_from(["sniper-cli", "scope", "set-scope", "--clear"]).is_ok());
     }
 
+    // The command line takes the two lists as a call does: either alone, both
+    // together, and never an exclude list that is given and cleared at once.
+    #[test]
+    fn cli_set_scope_takes_either_list_alone_or_both() {
+        let body = |flags: &[&str]| {
+            let mut argv = vec!["sniper-cli", "scope", "set-scope"];
+            argv.extend_from_slice(flags);
+            let parsed = Cli::try_parse_from(argv).map_err(|error| error.kind())?;
+            Ok::<_, clap::error::ErrorKind>(
+                super::command_api_preview(&parsed.command).unwrap()["body"].clone(),
+            )
+        };
+        assert_eq!(
+            body(&["--pattern", "a.example.com", "--exclude", "b.example.com"]),
+            Ok(json!({
+                "session_id": null,
+                "scope_patterns": ["a.example.com"],
+                "excluded_scope_patterns": ["b.example.com"]
+            }))
+        );
+        assert_eq!(
+            body(&["--exclude", "b.example.com"]),
+            Ok(json!({"session_id": null, "excluded_scope_patterns": ["b.example.com"]}))
+        );
+        assert_eq!(
+            body(&["--clear-excludes"]),
+            Ok(json!({"session_id": null, "excluded_scope_patterns": []}))
+        );
+        assert_eq!(
+            body(&["--exclude", "b.example.com", "--clear-excludes"]),
+            Err(clap::error::ErrorKind::ArgumentConflict)
+        );
+    }
+
     #[test]
     fn cli_requires_explicit_matcher_for_intercept_rule_create() {
         assert!(
@@ -28573,6 +28785,30 @@ mod tests {
         assert_eq!(older_server["bypass_hosts"], json!([]));
     }
 
+    // `capture proxy` prints the session its answer is for, and what it prints
+    // is what `capture proxy --stdin` is documented to take. The session there
+    // was an unknown field, so the pair of a read and its replace broke.
+    #[test]
+    fn proxy_chain_input_takes_what_the_read_prints() {
+        let printed = json_value_with_session(
+            &proxy_chain_output(&json!({
+                "upstream_proxy": {"enabled": true, "url": "http://127.0.0.1:8081", "username": "", "password": ""},
+                "upstream_bypass_hosts": ["localhost"],
+            })),
+            Some(Uuid::from_u128(7)),
+        )
+        .unwrap();
+        assert_eq!(printed["session_id"], json!(Uuid::from_u128(7)));
+        let (proxy, bypass_hosts) = parse_proxy_chain_input(&printed.to_string()).unwrap();
+        assert!(proxy.enabled);
+        assert_eq!(bypass_hosts, Some(vec!["localhost".to_string()]));
+        // The session is named by --session-id, and nothing else is let through.
+        assert!(parse_proxy_chain_input(r#"{"enabled":true,"session_id":7}"#).is_ok());
+        assert!(
+            parse_proxy_chain_input(r#"{"enabled":true,"session_id":7,"surprise":1}"#).is_err()
+        );
+    }
+
     #[test]
     fn saved_response_diagnostics_distinguish_metadata_reads_from_receipts() {
         for operation in [
@@ -28696,4 +28932,152 @@ mod tests {
             "INVALID_INPUT"
         );
     }
+
+    // The server drops a pattern it cannot read and keeps the rest, which suits
+    // a list pasted into the page. A command names each of its patterns:
+    // `--exclude "$UNSET"` sent one empty pattern, the server stored none, and
+    // the host that was excluded was in scope again with exit 0.
+    #[test]
+    fn a_scope_pattern_that_names_no_host_is_refused_before_it_is_sent() {
+        let preflight = |flag: &str, value: &str| {
+            let parsed =
+                Cli::try_parse_from(["sniper-cli", "scope", "set-scope", flag, value]).unwrap();
+            validate_command_preflight(&parsed.command)
+        };
+        for flag in ["--pattern", "--exclude"] {
+            for value in [
+                "",
+                "   ",
+                "/admin",
+                "https://ops:pw@billing.example.com/",
+                "a.example.com,b.example.com",
+                "a.example.com b.example.com",
+            ] {
+                let error = preflight(flag, value).expect_err(value);
+                assert_eq!(
+                    cli_error_payload("scope.set", &error).code,
+                    "INVALID_INPUT",
+                    "{flag} {value:?}: {error}"
+                );
+            }
+            for value in [
+                "*.example.com",
+                "log-*.example.com",
+                "https://Example.com:8443/app",
+                "[2001:db8::1]:443",
+            ] {
+                preflight(flag, value).unwrap_or_else(|error| panic!("{flag} {value}: {error}"));
+            }
+        }
+    }
+
+    // An empty list in a call said "leave it as it is" where the caller had
+    // written "none": the call answered ok and cleared nothing.
+    #[test]
+    fn a_scope_call_refuses_an_empty_list() {
+        for input in [
+            json!({"patterns": ["*.example.com"], "excludes": []}),
+            json!({"patterns": [], "clear_excludes": true}),
+            json!({"patterns": []}),
+        ] {
+            let error = command_from_operation_input("scope.set", &input)
+                .expect_err("an empty list does not say what to do");
+            assert_eq!(
+                cli_error_payload("scope.set", &error).code,
+                "INVALID_INPUT",
+                "{input}: {error}"
+            );
+        }
+        command_from_operation_input("scope.set", &json!({"clear": true, "clear_excludes": true}))
+            .unwrap();
+    }
+
+    // `scope get-scope` printed the two lists and not the session they are
+    // of, which `scope set-scope` and `capture proxy` name. A caller that read
+    // the active session's scope could not hold its next command to it.
+    #[test]
+    fn scope_output_names_its_session() {
+        let runtime: super::RuntimeSettingsSnapshot = serde_json::from_value(json!({
+            "scope_patterns": ["*.example.com"],
+            "excluded_scope_patterns": ["cdn.example.com"],
+        }))
+        .unwrap();
+        let session_id = Uuid::from_u128(7);
+        assert_eq!(
+            super::scope_output(runtime, Some(session_id)).unwrap(),
+            json!({
+                "scope_patterns": ["*.example.com"],
+                "excluded_scope_patterns": ["cdn.example.com"],
+                "session_id": session_id,
+            })
+        );
+    }
+
+    // A UDP listener has no TLS, so one that is switched to UDP has its TLS
+    // turned off. The preview showed the protocol alone.
+    #[test]
+    fn a_listener_switched_to_udp_shows_its_tls_turned_off() {
+        let changes = |extra: &[&str]| {
+            let id = Uuid::from_u128(1).to_string();
+            let mut argv = vec!["sniper-cli", "tcp", "listeners", "set", "--id", id.as_str()];
+            argv.extend_from_slice(extra);
+            let Command::Tcp {
+                command:
+                    TcpCommand::Listeners {
+                        command: TcpListenersCommand::Set(args),
+                    },
+            } = Cli::try_parse_from(argv).unwrap().command
+            else {
+                panic!("not a listener change");
+            };
+            tcp_listener_changes(&args)
+        };
+        assert_eq!(
+            changes(&["--protocol", "udp"]),
+            json!({"protocol": "udp", "tls": "off"})
+        );
+        // What the operator asked for is sent as asked; the server refuses it.
+        assert_eq!(
+            changes(&["--protocol", "udp", "--tls", "decrypt"]),
+            json!({"protocol": "udp", "tls": "decrypt"})
+        );
+        assert_eq!(changes(&["--protocol", "tcp"]), json!({"protocol": "tcp"}));
+        assert_eq!(
+            changes(&["--local-port", "9000"]),
+            json!({"local_port": 9000})
+        );
+    }
+
+    // A selection of templates that is wrong is the caller's input, as a wrong
+    // id for `templates get` is: exit 2, not the exit 1 of a failed command.
+    #[test]
+    fn a_wrong_template_selection_is_bad_input() {
+        for (operation, input) in [
+            ("templates.passive.set_enabled", json!({"enabled": true})),
+            (
+                "templates.passive.set_enabled",
+                json!({"enabled": true, "ids": ["../x"]}),
+            ),
+            (
+                "templates.scan.start",
+                json!({"targets": ["https://example.com"]}),
+            ),
+            (
+                "templates.scan.start",
+                json!({"targets": ["https://example.com"], "ids": ["a/b"]}),
+            ),
+            ("templates.auto.set_templates", json!({"enabled": true})),
+        ] {
+            let error = command_from_operation_input(operation, &input)
+                .and_then(|command| validate_command_preflight(&command))
+                .expect_err("a wrong selection");
+            assert_eq!(
+                cli_error_payload(operation, &error).code,
+                "INVALID_INPUT",
+                "{operation} {input}: {error}"
+            );
+        }
+    }
+
+    use super::{json_value_with_session, tcp_listener_changes, TcpCommand, TcpListenersCommand};
 }

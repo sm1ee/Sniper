@@ -113,7 +113,9 @@ Changes that must land in more than one place:
   (`AppState::session_port_context`). Do not load a context for a session
   another way: a second one on the same directory shows another request's body
   with no error. This is also what lets a session be written while work runs
-  in it; no check refuses such a write.
+  in it; no check refuses such a write. A context is loaded from the session's
+  files by `AppState::load_session_files` alone: it lets one load of a session
+  end before the next starts, and a load runs on after its caller is gone.
 - **A session's relay listeners run while it receives.** They start where a
   session starts to receive (`start_saved_tcp_listeners`, activation,
   `open_session_port_as`, `resume_after_cancelled_shutdown`) and stop where it
@@ -202,7 +204,10 @@ seriously.
   the UI anywhere else turns auth on: `UiAccessControl::for_listener`
   (`src/api.rs`) mints a one-time bootstrap token plus a session token, and
   `remote_ui_auth_guard` rejects every request that is neither from this host nor
-  carrying the session cookie. Nothing validates the bind address itself, so that
+  carrying the session cookie. A request from this host counts only when it
+  also names this host, `localhost` or one of its addresses: a page of another
+  site in a browser here comes from this host too, under a name it has led
+  here. Nothing validates the bind address itself, so that
   guard is the only thing standing between a remote listener and someone else's
   captured traffic. Do not remove it, and do not add a path that bypasses it.
   The proxy is one when it listens beyond loopback, since its own connection to
@@ -216,7 +221,10 @@ seriously.
   another machine is refused (`refused_to_remote`) keeps a listener's address
   while that listener is down, because the connections it accepted live on.
   The loop guards (`proxies`, `all`) leave it out then. Tell the guards an
-  address before anything listens on it (`announce`).
+  address before anything listens on it (`announce`). A relay listener's port
+  is kept apart (`relays`): it is often the port of the service it relays, 443
+  for one, so another machine is refused it only where the target is this
+  machine, and a name on it is looked up (`remote_client_reaches_relay`).
 - **Never log captured traffic content** — bodies, headers, cookies, or tokens —
   into event logs, error messages, or temp files.
 - **Never put a real hostname in a test fixture, UI placeholder, or example.**

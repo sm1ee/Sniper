@@ -709,7 +709,9 @@ fn parameter_row(
     query: Option<&str>,
 ) -> crate::service_map_parameters::ParameterRow {
     let record = &inner.entries[index];
-    let locator = (inner.by_id.get(&record.id) == Some(&index))
+    // A row that sent no body has none to read. Its locator would take the
+    // whole row, response included, from the read's budget.
+    let locator = (record.request.body_size > 0 && inner.by_id.get(&record.id) == Some(&index))
         .then(|| inner.locators.get(&record.id).copied())
         .flatten();
     crate::service_map_parameters::ParameterRow {
@@ -755,16 +757,17 @@ fn parameter_body(
             None
         }
         (None, Some(locator), Some(file)) => {
-            *budget -= locator.len as usize;
-            let current = validate_service_map_body_locator(
+            // Checked before it is charged: a row that is not read must not
+            // take from the rows after it.
+            validate_service_map_body_locator(
                 &inner.blocking_read(),
                 &row.key,
                 file_generation,
                 locator,
-            );
-            current.ok().and_then(|_| {
-                crate::service_map_parameters::read_request_body(file, locator, row.key.record_id)
-            })
+            )
+            .ok()?;
+            *budget -= locator.len as usize;
+            crate::service_map_parameters::read_request_body(file, locator, row.key.record_id)
         }
         _ => Some(String::new()),
     }
@@ -871,6 +874,12 @@ fn library_lookup(
     let locator = (inner.by_id.get(&record.id) == Some(&index))
         .then(|| inner.locators.get(&record.id).copied())
         .flatten();
+    // A retained row over the row cap is never read (`read_body`), so no map
+    // waits for it. Charged, four such bundles took the whole budget on every
+    // map, and no map was ever complete.
+    if locator.is_some_and(|locator| locator.len as usize > MAX_ROW_BYTES) {
+        return None;
+    }
     let size = locator.map_or(response.body_preview.len().min(MAX_ROW_BYTES), |l| {
         l.len as usize
     });
@@ -884,12 +893,15 @@ fn library_lookup(
         Some(locator) => LibrarySource::Retained(locator, inner.file_generation),
         None => {
             let mut end = response.body_preview.len().min(MAX_ROW_BYTES);
-            while !response.body_preview.is_char_boundary(end) {
-                end -= 1;
-            }
             if response.body_encoding == crate::model::BodyEncoding::Base64 {
                 // Whole base64 quanta only, so the copy still decodes.
                 end -= end % 4;
+            }
+            // Last, so that no cut falls inside a character. Base64 text has
+            // none past ASCII, but a damaged session file's can, and the
+            // quanta cut then landed inside one and the map's build panicked.
+            while !response.body_preview.is_char_boundary(end) {
+                end -= 1;
             }
             LibrarySource::Resident(
                 response.body_preview[..end].to_string(),
@@ -2023,7 +2035,7 @@ impl TransactionStore {
         // nothing, and a large session could leave the origin's own pages unread.
         let only = origin_filter.clone();
         let mut builder = MapBuilder::new(in_scope_only, origin_filter);
-        let (mut structure, retained, first, last) = {
+        let (mut structure, mut retained, first, last) = {
             let inner = self.inner.blocking_read();
             (
                 inner.service_map_structure_epoch,
@@ -2069,6 +2081,14 @@ impl TransactionStore {
             if inner.service_map_structure_epoch != structure {
                 next = resume_below(&inner, &read).ok_or(ServiceMapStreamError::HistoryChanged)?;
                 structure = inner.service_map_structure_epoch;
+                if read.is_empty() {
+                    // Nothing was read yet, so this is a read of the history
+                    // as it is now: count that one. With the first count, a
+                    // row removed and two captured since would give more rows
+                    // read than retained.
+                    retained = next;
+                    meta.retained_rows = next;
+                }
             }
             let mut caches = self.library_caches();
             caches.trim();
@@ -8012,6 +8032,192 @@ pub(crate) mod tests {
             drop(store);
             fs::remove_dir_all(dir).unwrap();
         }
+
+        /// An API row answered with `answer` bytes, sent with `form` as its
+        /// body when that is not empty.
+        fn api_record(
+            sequence: u64,
+            method: &str,
+            path: &str,
+            form: &str,
+            answer: usize,
+        ) -> TransactionRecord {
+            let mut record = test_record("api.example.com");
+            record.sequence = sequence;
+            record.method = method.into();
+            record.path = path.into();
+            if !form.is_empty() {
+                record.request.content_type = Some("application/x-www-form-urlencoded".into());
+                record.request.body_preview = form.into();
+                record.request.body_size = form.len();
+            }
+            let response = record.response.as_mut().unwrap();
+            response.body_preview = "x".repeat(answer);
+            response.body_size = answer;
+            record
+        }
+
+        #[tokio::test]
+        async fn openapi_reads_a_form_body_after_rows_that_sent_none() {
+            use crate::service_map_parameters::MAX_TOTAL_BODY_BYTES;
+            // Each row is under the row cap, and the GET rows together leave
+            // less of the budget than one row takes.
+            let answer = 2_000_000;
+            let mut rows: Vec<_> = (1..=MAX_TOTAL_BODY_BYTES / answer)
+                .map(|sequence| api_record(sequence as u64, "GET", "/a", "", answer))
+                .collect();
+            rows.push(api_record(
+                rows.len() as u64 + 1,
+                "POST",
+                "/b",
+                "name=kim",
+                answer,
+            ));
+            let (store, dir) = fixture_store(&rows, true).await;
+            let document = store
+                .service_map_openapi(Uuid::new_v4(), "https://api.example.com")
+                .await
+                .unwrap();
+            assert_eq!(
+                document["paths"]["/b"]["post"]["requestBody"]["content"]
+                    ["application/x-www-form-urlencoded"]["schema"]["properties"]["name"]["type"],
+                "string",
+                "the GET rows have no body to read, so they take none of the budget"
+            );
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn parameters_count_no_unread_body_for_a_row_that_sent_none() {
+            // Over the row cap, all of it the response.
+            let row = api_record(
+                1,
+                "GET",
+                "/big?page=2",
+                "",
+                crate::service_map_parameters::MAX_ROW_BYTES + 1,
+            );
+            let (store, dir) = fixture_store(&[row], true).await;
+            let read = store
+                .service_map_parameters(Uuid::new_v4(), "https://api.example.com", "GET", "/big")
+                .await;
+            assert_eq!((read.rows, read.unread_bodies), (1, 0));
+            assert_eq!(read.parameters[0].name, "page");
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn parameter_read_charges_only_a_row_it_reads() {
+            use crate::service_map_parameters::MAX_TOTAL_BODY_BYTES;
+            let row = api_record(1, "POST", "/b", "name=kim", 0);
+            let (store, dir) = fixture_store(&[row], true).await;
+            let (mut row, current) = {
+                let inner = store.inner.read().await;
+                let generation = store.saved_cursor_generation;
+                (
+                    parameter_row(&inner, 0, Uuid::new_v4(), generation, None),
+                    inner.file_generation,
+                )
+            };
+            let size = row.locator.unwrap().len as usize;
+            let reader = store.clone();
+            let (replaced, read) = tokio::task::spawn_blocking(move || {
+                let mut file = reader.transactions_file();
+                let mut budget = MAX_TOTAL_BODY_BYTES;
+                let mut body = |generation| {
+                    let body = parameter_body(
+                        &reader.inner,
+                        file.as_mut(),
+                        generation,
+                        &mut budget,
+                        &mut row,
+                    );
+                    (body, budget)
+                };
+                // A file that has replaced the row's own, then the row's own.
+                (body(Uuid::new_v4()), body(current))
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                replaced,
+                (None, MAX_TOTAL_BODY_BYTES),
+                "a row that cannot be verified is not read, so it takes nothing"
+            );
+            assert_eq!(read, (Some("name=kim".into()), MAX_TOTAL_BODY_BYTES - size));
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn whole_history_map_completes_with_scripts_over_the_row_cap() {
+            use crate::service_map_libraries::{MAX_BYTES_PER_MAP, MAX_ROW_BYTES};
+            // As many bundles as would take the whole budget if each were charged.
+            let rows: Vec<_> = (1..=MAX_BYTES_PER_MAP / MAX_ROW_BYTES)
+                .map(|sequence| {
+                    let mut record = body_record(&"x".repeat(MAX_ROW_BYTES), sequence as u64);
+                    record.response.as_mut().unwrap().content_type =
+                        Some("application/javascript".into());
+                    record
+                })
+                .collect();
+            let (store, dir) = fixture_store(&rows, true).await;
+            for build in ["first", "second"] {
+                let store = store.clone();
+                let (_, complete) = tokio::task::spawn_blocking(move || {
+                    store.service_map_all_rows_blocking(
+                        Uuid::new_v4(),
+                        crate::service_map_technology::CatalogVersion::V2,
+                        &ListFilters::default(),
+                        false,
+                        None,
+                        &[],
+                        &[],
+                    )
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(
+                    complete,
+                    "{build} map: a row over the cap is never read, so no map waits for it"
+                );
+            }
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        // Base64 text is ASCII, so only a damaged session file holds a
+        // character past it there. The copy of such a body was cut to whole
+        // base64 quanta after it was cut to a character, inside the `é` here,
+        // and the map's build panicked.
+        #[tokio::test]
+        async fn whole_history_map_reads_past_a_damaged_base64_body() {
+            let mut record = body_record("AAAé", 1);
+            record.response.as_mut().unwrap().body_encoding = crate::model::BodyEncoding::Base64;
+            let (store, dir) = fixture_store(&[record], false).await;
+            let reader = store.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                reader.service_map_all_rows_blocking(
+                    Uuid::new_v4(),
+                    crate::service_map_technology::CatalogVersion::V2,
+                    &ListFilters::default(),
+                    false,
+                    None,
+                    &[],
+                    &[],
+                )
+            })
+            .await;
+            assert!(
+                built.is_ok_and(|map| map.is_ok()),
+                "the map's build ended on a body that is not base64"
+            );
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     mod retention_tests {
@@ -12733,6 +12939,69 @@ pub(crate) mod tests {
 
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].host, "api.example.test:9443");
+    }
+
+    // A whole-history read counts the retained rows under one lock and reads
+    // its first chunk under the next. A row removed and two captured between
+    // the two start the read again from the newest row: it then read three
+    // rows of a history it had counted as two, and sniper-cli refused the map.
+    #[tokio::test]
+    async fn whole_history_read_counts_the_history_it_starts_again_from() {
+        use futures_util::poll;
+        let store = Arc::new(TransactionStore::from_records(vec![
+            test_record("b.example.com"),
+            test_record("a.example.com"),
+        ]));
+        let snapshot = loop {
+            // The reader waits behind this lock for its first one, the one
+            // it counts under.
+            let gate = store.inner.write().await;
+            let reader = {
+                let store = Arc::clone(&store);
+                thread::spawn(move || {
+                    store.service_map_all_rows_blocking(
+                        Uuid::nil(),
+                        crate::service_map_technology::CatalogVersion::V2,
+                        &ListFilters::default(),
+                        true,
+                        None,
+                        &[],
+                        &[],
+                    )
+                })
+            };
+            // Time for the reader to reach the lock. The check below, not
+            // this wait, says whether it did.
+            thread::sleep(std::time::Duration::from_millis(10));
+            let mut write = Box::pin(store.inner.write());
+            assert!(poll!(&mut write).is_pending());
+            drop(gate);
+            // The lock is fair. A write that still waits is behind the
+            // reader, which holds its first lock and will wait behind the
+            // write for its next: the order is fixed.
+            if poll!(&mut write).is_pending() {
+                let mut inner = write.await;
+                inner.trim_to_max_entries(1);
+                for host in ["c.example.com", "d.example.com"] {
+                    let record = test_record(host);
+                    let summary = record.summary();
+                    inner.push(record, summary);
+                }
+                drop(inner);
+                break reader.join().unwrap().unwrap().0.snapshot;
+            }
+            // The write was not behind the reader, which reads an unchanged
+            // history now. Try again.
+            reader.join().unwrap().unwrap();
+        };
+        assert_eq!(
+            (
+                snapshot.considered_rows,
+                snapshot.retained_rows,
+                snapshot.limits.max_records
+            ),
+            (3, 3, 3)
+        );
     }
 }
 

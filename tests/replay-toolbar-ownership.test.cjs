@@ -73,6 +73,28 @@ for (const legacy of [false, true]) {
   }
 }
 
+test("Send says that it set a typed Content-Length to the body's length", async () => {
+  const f = setup();
+  const getElementById = f.document.getElementById;
+  f.document.getElementById = id => id === "proxySettingAutoContentLength" ? { checked: true } : getElementById(id);
+  f.a.requestText = "POST /a HTTP/1.1\nHost: example.com\nContent-Length: 5\n\nhello";
+  f.render();
+  // The operator types a 0 after the 5. The body is the same, so the editor keeps the 50.
+  const end = f.cv().getContent().indexOf("\n\nhello");
+  f.edit(end, end, "0");
+  assert.equal(f.a.requestText, "POST /a HTTP/1.1\nHost: example.com\nContent-Length: 50\n\nhello");
+  assert.deepEqual(f.toasts, []);
+  await f.context.sendReplay();
+  assert.equal(f.replays.length, 1);
+  assert.deepEqual(f.replays[0].request.headers.filter(header => header.name === "Content-Length").map(header => header.value), ["5"]);
+  assert.equal(f.cv().getContent(), "POST /a HTTP/1.1\nHost: example.com\nContent-Length: 5\n\nhello");
+  assert.deepEqual(f.toasts.map(([message]) => message), ["Content-Length set to 5, the length of the body."]);
+  // A length that is already the body's is sent with no word.
+  await f.context.sendReplay();
+  assert.equal(f.replays.length, 2);
+  assert.equal(f.toasts.length, 1);
+});
+
 for (const control of ["host", "port", "scheme", "version"]) test(`same-owner redraw preserves the focused ${control} draft`, () => {
   const f = setup();
   const [focused, draft] = {

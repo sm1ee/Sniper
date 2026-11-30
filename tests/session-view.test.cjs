@@ -137,7 +137,7 @@ test("a busy proxy asks before it is moved by force, and cuts nothing until then
   await moving;
   assert.equal(f.requests.length, 1);
   assert.equal(f.confirms.length, 1);
-  assert.match(f.confirms[0].message, /Anything still in flight is cut and will not be recorded/);
+  assert.match(f.confirms[0].message, /Anything still in flight is cut, and History may not have its answer/);
   assert.deepEqual({ ...f.confirms[0].options }, { title: "Proxy is busy", confirmLabel: "Move anyway" });
   assert.equal(f.refreshed.length, 0);
   f.confirms[0].confirm();

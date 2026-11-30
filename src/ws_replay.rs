@@ -301,13 +301,37 @@ impl WsReplayConnection {
 /// Manages all active WS replay connections.
 pub struct WsReplayStore {
     connections: WsReplayConnectionMap,
+    #[cfg(test)]
+    registration_gate: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 impl WsReplayStore {
     pub fn new() -> Self {
         Self {
             connections: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            registration_gate: Default::default(),
         }
+    }
+
+    /// Holds the next connect where it registers its connection. The first
+    /// half tells that it is there, the second lets it go on.
+    #[cfg(test)]
+    pub(crate) fn pause_before_next_registration(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, wait) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        *self.registration_gate.lock().unwrap() = Some((reached, release));
+        (wait, resume)
     }
 
     #[cfg(test)]
@@ -372,6 +396,14 @@ impl WsReplayStore {
             close_sent: false,
             error: None,
         }));
+        #[cfg(test)]
+        {
+            let gate = self.registration_gate.lock().unwrap().take();
+            if let Some((reached, resume)) = gate {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+        }
         let previous = self
             .replace_connection_for_owner(id, owner_session_id, conn.clone())
             .await?;

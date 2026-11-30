@@ -86,6 +86,16 @@ test("in the desktop app Download stays busy until the save ends, a cancel inclu
   assert.deepEqual(toasts, [], "a cancel in the save panel says nothing");
 });
 
+// A quit the desktop app refuses left the window as it was and said nothing.
+test("the desktop app says why it did not quit", () => {
+  const toasts = [];
+  const { reportDesktopCloseBlocked } = loadFunctions(["reportDesktopCloseBlocked"], { showToast: (...args) => toasts.push(args) });
+  reportDesktopCloseBlocked("Finish or cancel the note edit before closing again.");
+  assert.equal(toasts[0][0], "Did not quit. Finish or cancel the note edit before closing again.");
+  assert.equal(toasts[0][1], "error");
+  assert.ok(toasts[0][2] >= 8000, "long enough to read the reason");
+});
+
 test("the desktop app's download report says where the file went", () => {
   const toasts = [];
   const { reportDesktopDownload } = loadFunctions(["reportDesktopDownload"], { pendingDesktopDownload: null, showToast: (...args) => toasts.push(args) });

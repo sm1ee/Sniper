@@ -932,7 +932,9 @@ async fn poll_interactsh(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            debug!(error = %e, "Interactsh poll request failed");
+            // The error names the URL it was sent to, and this one carries the
+            // registration's secret in its query.
+            debug!(error = %e.without_url(), "Interactsh poll request failed");
             return vec![];
         }
     };
@@ -1242,7 +1244,9 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> Vec<OastC
     {
         Ok(r) => r,
         Err(e) => {
-            debug!(error = %e, "OAST poll failed");
+            // The error names the URL it was sent to, and this one carries the
+            // token in its query.
+            debug!(error = %e.without_url(), "OAST poll failed");
             return vec![];
         }
     };
@@ -1495,9 +1499,17 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
         if !config.enabled || config.server_url.is_empty() {
             // Clear and deregister any stored Interactsh registration on this
             // session even when OAST was disabled while another session was
-            // active or before a restart.
+            // active or before a restart. `prev_url` is the server of the
+            // session polled last, so only that session's registration may
+            // fall back on it: another session's would take its secret and
+            // token to a server that is not its own.
+            let fallback_url = if same_session_as_previous {
+                &prev_url
+            } else {
+                &None
+            };
             let pending_deregistration =
-                pending_interactsh_deregistration(&session.oast, &prev_url).await;
+                pending_interactsh_deregistration(&session.oast, fallback_url).await;
             if pending_deregistration.is_some()
                 || (same_session_as_previous
                     && prev_provider.as_ref() == Some(&OastProvider::Interactsh))
@@ -2570,6 +2582,130 @@ mod tests {
         assert_eq!(pending.secret_key, "secret");
     }
 
+    #[tokio::test]
+    async fn state_poller_does_not_deregister_at_the_server_of_another_session() {
+        // Stands in for the OAST server of the session that is polled, and
+        // passes on what it is sent.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = [0_u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let _ = requests_tx.send(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                    )
+                    .await;
+            }
+        });
+        async fn next_request(
+            requests: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+            start: &str,
+        ) -> String {
+            loop {
+                let request = requests.recv().await.expect("the OAST server ended");
+                if request.starts_with(start) {
+                    return request;
+                }
+            }
+        }
+
+        let data_dir = std::env::temp_dir().join(format!(
+            "sniper-test-oast-state-poller-other-session-{}",
+            Uuid::new_v4()
+        ));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 100,
+                max_transaction_entries: 100,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        // OAST is off in this session, and its registration is an old record
+        // that does not say which server it was made with.
+        let old = state.session().await;
+        old.oast
+            .set_registration(RegistrationState::Interactsh {
+                server_url: String::new(),
+                token: "old-session-token".to_string(),
+                correlation_id: "cid-old".to_string(),
+                secret_key: "secret-old".to_string(),
+                private_key: rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap(),
+            })
+            .await;
+        // The poller copies a session's settings into its store when it comes
+        // to the session, so this value tells that it has.
+        old.runtime
+            .update(RuntimeSettingsUpdate {
+                oast_polling_interval_secs: Some(7),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+
+        state
+            .create_session(Some("polled".to_string()))
+            .await
+            .unwrap();
+        state
+            .session()
+            .await
+            .runtime
+            .update(RuntimeSettingsUpdate {
+                oast_enabled: Some(true),
+                oast_server_url: Some(format!("http://{addr}")),
+                oast_provider: Some(OastProvider::Custom),
+                oast_polling_interval_secs: Some(1),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        let poller = start_oast_poller_for_state(state.clone());
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            next_request(&mut requests, "GET /poll"),
+        )
+        .await
+        .expect("the session with OAST on should be polled");
+
+        state.activate_session(old.id()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while old.oast.get_config().await.polling_interval_secs != 7 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the poller should come to the session that is active now");
+        // It holds the session's operation lock until it is done with the
+        // session, so past this line what it had to send is on its way, and
+        // half a second is long for a request on loopback.
+        drop(state.session_operation_lock(old.id()).await.lock().await);
+
+        let deregistration = tokio::time::timeout(
+            Duration::from_millis(500),
+            next_request(&mut requests, "POST /deregister "),
+        )
+        .await;
+        assert!(
+            deregistration.is_err(),
+            "the registration was sent to the server of another session: {deregistration:?}"
+        );
+
+        poller.abort();
+        server.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[test]
     fn oast_poll_target_matches_only_same_enabled_endpoint() {
         let config = interactsh_config("token-a");
@@ -2673,22 +2809,56 @@ mod tests {
 
     #[tokio::test]
     async fn poll_interactsh_from_store_skips_mismatched_server_registration() {
+        // A poll that goes out is counted where it arrives. What the poll
+        // returns cannot tell: it is as empty for a poll that failed as for
+        // one that was skipped.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_polls = polls.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                server_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buffer = [0_u8; 1024];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",
+                    )
+                    .await;
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let store = OastStore::new(16);
-        store
-            .pretend_interactsh("https://old.oast.example.test", "cid-old")
-            .await;
-        let new_config = OastConfig {
+        let mut config = OastConfig {
             enabled: true,
-            server_url: "https://new.oast.example.test".to_string(),
-            token: "new-token".to_string(),
+            server_url: server_url.clone(),
+            token: String::new(),
             polling_interval_secs: 5,
             provider: OastProvider::Interactsh,
         };
-        let client = reqwest::Client::new();
-        let callbacks = poll_interactsh_from_store(&store, &new_config, &client).await;
-        assert!(
-            callbacks.is_empty(),
+
+        store
+            .pretend_interactsh("https://old.oast.example.test", "cid-old")
+            .await;
+        poll_interactsh_from_store(&store, &config, &client).await;
+        assert_eq!(
+            polls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
             "must never poll a new server using an older server's Interactsh registration"
         );
+
+        store.pretend_interactsh(&server_url, "cid-old").await;
+        config.token = "new-token".to_string();
+        poll_interactsh_from_store(&store, &config, &client).await;
+        assert_eq!(
+            polls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "must never poll with an Interactsh registration made under another token"
+        );
+        server.abort();
     }
 }

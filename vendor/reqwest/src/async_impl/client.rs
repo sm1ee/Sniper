@@ -1167,6 +1167,17 @@ impl ClientBuilder {
         self
     }
 
+    /// Send only the headers a request carries.
+    ///
+    /// This Sniper-specific extension removes the defaults a builder starts
+    /// with. `new()` gives every client `Accept: */*`, which is then put on
+    /// each request that has no `Accept` of its own; `default_headers` can add
+    /// to the defaults but cannot take one away.
+    pub fn no_default_headers(mut self) -> ClientBuilder {
+        self.config.headers.clear();
+        self
+    }
+
     /// Enable a persistent cookie store for the client.
     ///
     /// Cookies received in responses will be preserved and included in

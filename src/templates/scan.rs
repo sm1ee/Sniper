@@ -338,6 +338,13 @@ impl TemplateScanStore {
         Some((job.id, job.targets.first()?.clone()))
     }
 
+    /// Takes back the mark of an origin the auto scan did not send to after
+    /// all, so that its next sighting queues it again.
+    fn unmark(&self, origin: &str) {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        snapshot.auto.scanned.retain(|scanned| scanned != origin);
+    }
+
     /// Puts an origin back at the head of the auto scan's queue.
     fn requeue(&self, origin: String) {
         let mut snapshot = self.snapshot.lock().unwrap();
@@ -389,7 +396,6 @@ impl TemplateScanStore {
                 }
             }
         }
-        let running_id = running.id;
         let mut guard = RestoreScanOnCancel {
             slot: &self.running,
             running: Some(running),
@@ -404,14 +410,8 @@ impl TemplateScanStore {
             let _ = (&mut active.task).await;
         }
         guard.running.take();
-        // No worker writes after this returns; one that was aborted could not
-        // mark its job.
-        self.update(running_id, |job| {
-            if job.status == "running" {
-                job.status = "cancelled".into();
-                job.finished_at = Some(Utc::now());
-            }
-        });
+        // No worker writes after this returns, and the worker has marked its
+        // job as it went.
         true
     }
 }
@@ -919,6 +919,15 @@ async fn launch(
         }
         snapshot.jobs.push(job.clone());
     }
+    // The job says "running" from here on, and the worker that would end it
+    // does not exist yet. `ended` ends it if this future is dropped first,
+    // as it is when the caller goes away at the await below.
+    let (cancel, cancelled) = watch::channel(false);
+    let ended = EndsJob {
+        session: Arc::clone(session),
+        job: job.id,
+        cancel: cancelled.clone(),
+    };
     session.schedule_state_persist();
     session
         .event_log
@@ -938,7 +947,6 @@ async fn launch(
             ),
         )
         .await;
-    let (cancel, cancelled) = watch::channel(false);
     let oast = oast
         .filter(|_| templates.iter().any(|template| template.oast))
         .map(|urls| OastWatch {
@@ -971,7 +979,7 @@ async fn launch(
     // cannot clear the slot before we store its handle.
     {
         let mut running = session.template_scans.running.lock().unwrap();
-        let task = tokio::spawn(run.execute(cancelled));
+        let task = tokio::spawn(run.execute(cancelled, ended));
         *running = Some(RunningScan {
             id: job.id,
             cancel,
@@ -1064,13 +1072,35 @@ pub fn pump(
                 let Some(origin) = snapshot.auto.queued.pop_front() else {
                     return;
                 };
-                let auto = &snapshot.auto;
+                let auto = &mut snapshot.auto;
+                // Marked in the lock that takes it off the queue. In neither
+                // list it looks new to `observe`, which queued it again while
+                // `launch` compiled, and its templates went out twice.
+                if !auto.scanned.contains(&origin) {
+                    auto.scanned.push_back(origin.clone());
+                }
                 (origin, auto.hosts.clone(), auto.rate, auto.concurrency)
             };
             let Ok(target) = parse_target(&origin) else {
+                session.template_scans.unmark(&origin);
                 session.schedule_state_persist();
                 continue;
             };
+            // Asked again here, not only when the origin was queued: the queue
+            // is saved with the session, and an address that waited in it over
+            // a restart may now be one Sniper itself listens on.
+            if crate::proxy::targets_own_listener(
+                &state,
+                &session,
+                &target.scheme,
+                &target.authority,
+            )
+            .await
+            {
+                session.template_scans.unmark(&origin);
+                session.schedule_state_persist();
+                continue;
+            }
             let mut warnings = Vec::new();
             if !excluded.is_empty() {
                 let risks: Vec<String> = excluded
@@ -1101,13 +1131,10 @@ pub fn pump(
             };
             match launch(&state, &session, plan).await {
                 Ok(_) => {
+                    // The oldest gives way only to an origin that was sent to.
                     let mut snapshot = session.template_scans.snapshot.lock().unwrap();
-                    let auto = &mut snapshot.auto;
-                    if !auto.scanned.contains(&origin) {
-                        auto.scanned.push_back(origin);
-                        if auto.scanned.len() > MAX_AUTO_SCANNED {
-                            auto.scanned.pop_front();
-                        }
+                    if snapshot.auto.scanned.len() > MAX_AUTO_SCANNED {
+                        snapshot.auto.scanned.pop_front();
                     }
                     drop(snapshot);
                     session.schedule_state_persist();
@@ -1116,10 +1143,12 @@ pub fn pump(
                 // A scan the operator started got in first; the host waits
                 // for it to end, as one it takes over from does.
                 Err(_) if session.template_scans.is_running() => {
-                    session.template_scans.requeue(origin);
+                    session.template_scans.requeue(origin.clone());
+                    session.template_scans.unmark(&origin);
                     return;
                 }
                 Err((_, Json(error))) => {
+                    session.template_scans.unmark(&origin);
                     session.schedule_state_persist();
                     session
                         .event_log
@@ -1328,6 +1357,34 @@ struct Run {
     skipped: Vec<AtomicBool>,
 }
 
+/// Ends a job with its worker, however the worker goes, and before there is a
+/// worker with the start that was to make one. A worker that a stop cuts off
+/// never reaches the end of `execute`, and the stop's caller may be gone by
+/// then: a job left "running" would refuse every later scan in its session.
+struct EndsJob {
+    session: Arc<SessionContext>,
+    job: Uuid,
+    cancel: watch::Receiver<bool>,
+}
+
+impl Drop for EndsJob {
+    fn drop(&mut self) {
+        // Stopped is cancelled; gone without being asked to is not finished.
+        let status = if *self.cancel.borrow() {
+            "cancelled"
+        } else {
+            "interrupted"
+        };
+        self.session.template_scans.update(self.job, |job| {
+            if job.status == "running" {
+                job.status = status.into();
+                job.finished_at = Some(Utc::now());
+            }
+        });
+        self.session.schedule_state_persist();
+    }
+}
+
 /// The session's Interactsh server a scan's OAST markers point at, and the
 /// answers waiting to hear a callback, by the id of the URL they sent.
 struct OastWatch {
@@ -1354,7 +1411,11 @@ struct Waiting {
     template: Arc<ActiveTemplate>,
     block: usize,
     target: usize,
+    /// The request that carried the OAST URL: the exchange a finding shows.
     hop: Hop,
+    /// The last answer of the chain, when a redirect led on from `hop`: the
+    /// one the matchers read, as `judge` reads a chain last first.
+    last: Option<Hop>,
     values: HashMap<String, String>,
     number: usize,
     history: Vec<Option<Arc<ResponseView>>>,
@@ -1518,13 +1579,18 @@ struct Judged {
     answer: Option<Arc<ResponseView>>,
 }
 
+/// A cookie a response set, for the run's later requests to its host.
+struct JarCookie {
+    host: String,
+    name: String,
+    value: String,
+    /// Set with `Secure`: sent over https only.
+    secure: bool,
+}
+
 /// The cookies a response set, by name, for the run's later requests to the
 /// same host.
-fn remember_cookies(
-    jar: &mut Vec<(String, String, String)>,
-    host: &str,
-    record: &TransactionRecord,
-) {
+fn remember_cookies(jar: &mut Vec<JarCookie>, host: &str, record: &TransactionRecord) {
     let Some(response) = record
         .original_response
         .as_ref()
@@ -1536,18 +1602,32 @@ fn remember_cookies(
         if !header.name.eq_ignore_ascii_case("set-cookie") {
             continue;
         }
-        let Some((name, value)) = header
-            .value
-            .split(';')
-            .next()
-            .and_then(|pair| pair.split_once('='))
-        else {
+        let mut parts = header.value.split(';');
+        let Some((name, value)) = parts.next().and_then(|pair| pair.split_once('=')) else {
             continue;
         };
+        let secure = parts.any(|attribute| attribute.trim().eq_ignore_ascii_case("secure"));
         let (name, value) = (name.trim().to_string(), value.trim().to_string());
-        jar.retain(|(h, n, _)| !(h == host && *n == name));
-        jar.push((host.to_string(), name, value));
+        jar.retain(|kept| !(kept.host == host && kept.name == name));
+        jar.push(JarCookie {
+            host: host.to_string(),
+            name,
+            value,
+            secure,
+        });
     }
+}
+
+/// The jar's cookies for a request to `host`. Each request of a run starts on
+/// the target's scheme again, so a cookie a redirect to https set `Secure`
+/// would go out in the clear with the next request to an http target; like
+/// Go's jar, this sends such a cookie over https only.
+fn jar_cookies(jar: &[JarCookie], host: &str, scheme: &str) -> Vec<String> {
+    let https = scheme.eq_ignore_ascii_case("https");
+    jar.iter()
+        .filter(|kept| kept.host == host && (https || !kept.secure))
+        .map(|kept| format!("{}={}", kept.name, kept.value))
+        .collect()
 }
 
 impl Run {
@@ -1646,7 +1726,9 @@ impl Run {
         tokio::time::sleep_until(at).await;
     }
 
-    async fn execute(self: Arc<Self>, cancel: watch::Receiver<bool>) {
+    /// `_ended` is an argument so that it is the future's from the start: a
+    /// worker cut off before it first runs has run none of this.
+    async fn execute(self: Arc<Self>, cancel: watch::Receiver<bool>, _ended: EndsJob) {
         // Keep the listener in this future: aborting a scan after its stop
         // grace period must drop a callback blocked in storage as well.
         let (enough, listening) = watch::channel(false);
@@ -1802,11 +1884,11 @@ impl Run {
                             continue;
                         }
                         let values = run.values();
-                        // Judge late OAST callbacks against the final redirect
-                        // hop, matching `judge()`'s order.
                         let waiting = (!oast_ids.is_empty()).then(|| {
+                            let redirected = hops.len() > 1;
                             (
-                                hops.last().cloned().expect("non-empty hops"),
+                                hops[0].clone(),
+                                redirected.then(|| hops[hops.len() - 1].clone()),
                                 values.clone(),
                             )
                         });
@@ -1822,7 +1904,7 @@ impl Run {
                             )
                             .await;
                         status |= judged.answered;
-                        if let (Some(watch), Some((hop, values))) = (&self.oast, waiting) {
+                        if let (Some(watch), Some((hop, last, values))) = (&self.oast, waiting) {
                             if judged.matched {
                                 watch.forget(&oast_ids);
                             } else {
@@ -1831,6 +1913,7 @@ impl Run {
                                     block: block_index,
                                     target: target_index,
                                     hop,
+                                    last,
                                     values,
                                     number: index + 1,
                                     history: history.clone(),
@@ -1861,7 +1944,7 @@ impl Run {
         block: &active::Block,
         target_index: usize,
         built: active::BuiltRequest,
-        jar: &mut Vec<(String, String, String)>,
+        jar: &mut Vec<JarCookie>,
         cancel: &mut watch::Receiver<bool>,
     ) -> Vec<Hop> {
         let target = &self.targets[target_index];
@@ -2016,25 +2099,21 @@ impl Run {
         body: &str,
         body_dropped: bool,
         template_headers: &[(String, String)],
-        jar: &[(String, String, String)],
+        jar: &[JarCookie],
     ) -> EditableRequest {
         let host = host_of(authority);
         let mut headers = vec![HeaderRecord {
             name: "Host".into(),
             value: authority.to_string(),
         }];
-        let downgraded_scheme =
-            target.scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("https");
         for (name, value) in template_headers {
-            // Go keeps credentials to the host and transport security they were
-            // meant for, and a body a redirect dropped takes its description along.
+            // Go keeps credentials to the host they were meant for, and a body
+            // a redirect dropped takes its description along.
             let credential =
                 name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie");
             let describes_body = name.eq_ignore_ascii_case("content-type")
                 || name.eq_ignore_ascii_case("content-length");
-            if (credential && (host != target.host || downgraded_scheme))
-                || (describes_body && body_dropped)
-            {
+            if (credential && host != target.host) || (describes_body && body_dropped) {
                 continue;
             }
             headers.push(HeaderRecord {
@@ -2057,14 +2136,7 @@ impl Run {
                 });
             }
         }
-        let cookies: Vec<String> = if downgraded_scheme {
-            Vec::new()
-        } else {
-            jar.iter()
-                .filter(|(owner, _, _)| *owner == host)
-                .map(|(_, name, value)| format!("{name}={value}"))
-                .collect()
-        };
+        let cookies = jar_cookies(jar, &host, scheme);
         if !cookies.is_empty() {
             let jar_cookie = cookies.join("; ");
             if let Some(existing) = headers
@@ -2330,8 +2402,9 @@ impl Run {
             &callback.remote_addr,
         );
         let results = tokio::task::spawn_blocking(move || {
-            let view = ResponseView::from_record(&judging.hop.record, vars, MAX_ACTIVE_BODY_BYTES)?
-                .with_request(request_text(&judging.hop.request), judging.values.clone())
+            let read = judging.last.as_ref().unwrap_or(&judging.hop);
+            let view = ResponseView::from_record(&read.record, vars, MAX_ACTIVE_BODY_BYTES)?
+                .with_request(request_text(&read.request), judging.values.clone())
                 .with_history(judging.number, judging.history.clone())
                 .with_interaction(interaction);
             Some(
@@ -2508,6 +2581,9 @@ mod tests {
                             "moved",
                         )
                             .into_response(),
+                        "/secure" => {
+                            ([("set-cookie", "sid=abc; Path=/; Secure")], "set").into_response()
+                        }
                         "/home" if cookie.contains("sid=abc") => "Welcome back".into_response(),
                         "/home" => "Who are you".into_response(),
                         "/out" => (
@@ -2846,6 +2922,68 @@ mod tests {
         assert!(seen.iter().all(|seen| seen.host == address.to_string()));
     }
 
+    // Each request of a run starts on the target's scheme again. A cookie a
+    // server marks `Secure` must not ride along when that scheme is http.
+    #[tokio::test]
+    async fn a_cookie_set_secure_is_not_sent_over_http() {
+        const SECURE: &[(&str, &str)] = &[("secure-cookie", "id: example-secure-cookie\ninfo: {}\nhttp:\n  - raw:\n      - |\n        GET /secure HTTP/1.1\n        Host: {{Hostname}}\n      - |\n        GET /home HTTP/1.1\n        Host: {{Hostname}}\n    matchers:\n      - type: word\n        words: ['Welcome back']\n")];
+        let (address, _log, server) = site(1, false).await;
+        let state = scan_state_with("secure-cookie", &[], SECURE).await;
+        let session = state.session().await;
+        let started = start(
+            State(state.clone()),
+            Json(request(
+                session.id(),
+                serde_json::json!({
+                    "targets": [format!("http://{address}")],
+                    "ids": ["example-secure-cookie"],
+                    "acknowledged": true, "rate": 50,
+                }),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+        let job = finished(&state, id).await;
+        server.abort();
+        // `/home` welcomes whoever sends the cookie back.
+        assert_eq!((job.sent, job.matched), (2, 0), "{job:?}");
+    }
+
+    #[test]
+    fn the_jar_sends_a_secure_cookie_over_https_only() {
+        let message = |value: serde_json::Value| {
+            serde_json::from_value::<crate::model::MessageRecord>(value).unwrap()
+        };
+        let answer = message(serde_json::json!({"headers": [
+            {"name": "Set-Cookie", "value": "sid=abc; Path=/; secure; HttpOnly"},
+            {"name": "set-cookie", "value": "theme=dark; Path=/"},
+        ]}));
+        let record = TransactionRecord::http(
+            Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "example.com".into(),
+            "/".into(),
+            Some(200),
+            1,
+            message(serde_json::json!({})),
+            Some(answer),
+            Vec::new(),
+            None,
+            None,
+        );
+        let mut jar = Vec::new();
+        remember_cookies(&mut jar, "example.com", &record);
+        assert_eq!(
+            jar_cookies(&jar, "example.com", "https"),
+            ["sid=abc", "theme=dark"]
+        );
+        assert_eq!(jar_cookies(&jar, "example.com", "http"), ["theme=dark"]);
+        assert!(jar_cookies(&jar, "example.org", "https").is_empty());
+    }
+
     const BLOCK_TEMPLATES: &[(&str, &str)] = &[
         // The second block sends what the first one extracted, as Nuclei's
         // template context hands it on.
@@ -3106,6 +3244,106 @@ mod tests {
         drop(finishing);
         assert_eq!(auto_settled(&session).await.len(), 1);
         server.abort();
+    }
+
+    // The pump takes an origin off the queue, then compiles the templates and
+    // waits for the session before the origin's job exists. Every captured
+    // record of that origin calls `observe` meanwhile.
+    #[tokio::test]
+    async fn a_host_seen_again_while_its_scan_starts_is_sent_to_once() {
+        let (address, log, server) = site(1, false).await;
+        let state = scan_state_with("auto-twice", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        state
+            .templates
+            .set_auto(&["example-auto-config".into()], true)
+            .unwrap();
+        let session = state.session().await;
+        turn_auto(
+            &state,
+            serde_json::json!({"enabled": true, "acknowledged": true, "rate": 50}),
+        )
+        .await;
+        let host = address.to_string();
+        // `launch` waits for this lock, so the job cannot exist yet.
+        let held = state
+            .session_operation_lock(session.id())
+            .await
+            .lock_owned()
+            .await;
+        observe(&state, &session, "http", &host).await;
+        wait_for("the pump to take the origin", || {
+            session.template_scans.snapshot().auto.queued.is_empty()
+        })
+        .await;
+        observe(&state, &session, "http", &host).await;
+        assert!(
+            session.template_scans.snapshot().auto.queued.is_empty(),
+            "an origin whose scan is starting was queued again"
+        );
+        drop(held);
+        wait_for("the auto job", || !auto_jobs(&session).is_empty()).await;
+        let jobs = auto_settled(&session).await;
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        server.abort();
+        let sent = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.path == "/.git/config")
+            .count();
+        assert_eq!(sent, 1);
+    }
+
+    // A scan that could not start sent nothing: its origin is not kept as
+    // sent to, and the next capture of it queues it again.
+    #[tokio::test]
+    async fn an_origin_whose_scan_could_not_start_is_not_kept_as_sent_to() {
+        let state = scan_state_with("auto-unsent", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        state
+            .templates
+            .set_auto(&["example-auto-config".into()], true)
+            .unwrap();
+        // Not the session's current context, so `launch` refuses it.
+        let stale = state
+            .sessions
+            .load_context(state.session().await.id())
+            .unwrap();
+        {
+            let mut snapshot = stale.template_scans.snapshot.lock().unwrap();
+            snapshot.auto.enabled = true;
+            snapshot.auto.queued.push_back("http://127.0.0.1:9".into());
+        }
+        pump(Arc::clone(&state), Arc::clone(&stale)).await;
+        let snapshot = stale.template_scans.snapshot();
+        assert!(snapshot.jobs.is_empty(), "{:?}", snapshot.jobs);
+        assert!(snapshot.auto.queued.is_empty());
+        assert!(snapshot.auto.scanned.is_empty(), "{:?}", snapshot.auto);
+    }
+
+    // The queue is saved with the session. An origin that waited in it over a
+    // restart may by now be an address Sniper itself listens on.
+    #[tokio::test]
+    async fn a_queued_origin_that_became_snipers_own_is_not_sent_to() {
+        let (address, log, server) = site(1, false).await;
+        let state = scan_state_with("auto-own", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        state
+            .templates
+            .set_auto(&["example-auto-config".into()], true)
+            .unwrap();
+        let session = state.session().await;
+        {
+            let mut snapshot = session.template_scans.snapshot.lock().unwrap();
+            snapshot.auto.enabled = true;
+            snapshot.auto.queued.push_back(format!("http://{address}"));
+        }
+        state.set_active_proxy_addr(address).await;
+        pump(Arc::clone(&state), Arc::clone(&session)).await;
+        let snapshot = session.template_scans.snapshot();
+        assert!(snapshot.jobs.is_empty(), "{:?}", snapshot.jobs);
+        assert!(snapshot.auto.queued.is_empty());
+        assert!(snapshot.auto.scanned.is_empty(), "{:?}", snapshot.auto);
+        server.abort();
+        assert!(log.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3456,6 +3694,91 @@ mod tests {
         );
     }
 
+    // A callback is judged with the last answer of a redirect chain, as any
+    // answer is. The request that carried the OAST URL is the first of the
+    // chain, and that is the exchange its finding has to show.
+    #[tokio::test]
+    async fn a_callbacks_finding_shows_the_request_that_carried_the_url() {
+        const REDIRECTED: &[(&str, &str)] = &[("oast-redirect", "id: example-oast-redirect\ninfo: {}\nhttp:\n  - method: POST\n    path: ['{{BaseURL}}/login']\n    redirects: true\n    body: 'u=http://{{interactsh-url}}/x'\n    matchers-condition: and\n    matchers:\n      - type: word\n        part: interactsh_protocol\n        words: [http]\n      - type: word\n        words: ['Welcome back']\n")];
+        for (history, kept) in [("matched", 1), ("all", 2)] {
+            let (address, log, server) = site(1, false).await;
+            let state = scan_state_with("oast-redirect", &[], REDIRECTED).await;
+            let session = state.session().await;
+            session
+                .oast
+                .pretend_interactsh("https://oast.example.com", &"c".repeat(20))
+                .await;
+            let started = start(
+                State(Arc::clone(&state)),
+                Json(request(
+                    session.id(),
+                    serde_json::json!({
+                        "targets": [format!("http://{address}")],
+                        "ids": ["example-oast-redirect"],
+                        "history": history, "acknowledged": true, "rate": 50,
+                    }),
+                )),
+            )
+            .await
+            .unwrap()
+            .0;
+            let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+            let job = || {
+                let jobs = session.template_scans.snapshot().jobs;
+                jobs.into_iter().find(|job| job.id == id).unwrap()
+            };
+            // Both answers are in before the callback comes.
+            wait_for("the chain to be judged", || job().recent.len() == 2).await;
+            let correlation = log
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|seen| {
+                    let rest = seen.body.strip_prefix("u=http://")?;
+                    Some(rest.split('.').next()?.to_string())
+                })
+                .unwrap();
+            session
+                .oast
+                .push(OastCallback {
+                    id: Uuid::new_v4(),
+                    received_at: Utc::now(),
+                    protocol: "http".into(),
+                    remote_addr: "192.0.2.10".into(),
+                    raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
+                    correlation_id: correlation.clone(),
+                })
+                .await;
+            wait_for("the callback to match", || job().matched == 1).await;
+            session.template_scans.stop(Some(id)).await;
+            server.abort();
+
+            let job = job();
+            let result = &job.results[0];
+            assert_eq!(result.method, "POST", "{history}");
+            assert!(result.url.ends_with("/login"), "{history}: {}", result.url);
+            let record = session.store.get(result.record_id).await.unwrap();
+            assert_eq!(
+                (record.method.as_str(), record.path.as_str()),
+                ("POST", "/login")
+            );
+            assert!(
+                record.request.body_preview.contains(&correlation),
+                "{history}"
+            );
+            assert!(record
+                .notes
+                .iter()
+                .any(|note| note == "OAST: http callback from 192.0.2.10."));
+            assert_eq!(session.store.len().await, kept, "{history}");
+            let finding = session.scanner.snapshot(None).await.remove(0);
+            assert_eq!(finding.record_id, result.record_id, "{history}");
+            assert_eq!(finding.path, "/login", "{history}");
+            let entry = job.recent.iter().find(|entry| entry.matched).unwrap();
+            assert_eq!(entry.record_id, Some(result.record_id), "{history}");
+        }
+    }
+
     // A manual scan keeps every exchange in history, as Fuzzer does, so each
     // line of its log opens what was sent and what came back. Told to, it keeps
     // only the matched ones, as the auto scan always does.
@@ -3547,6 +3870,62 @@ mod tests {
             session.template_scans.snapshot().jobs[0].status,
             "cancelled"
         );
+    }
+
+    // A stop waits out its grace period for a match being stored. A caller
+    // that goes away meanwhile takes the stop with it, and the worker is cut
+    // off where it stands, short of the end where it would mark its job.
+    #[tokio::test]
+    async fn a_stop_whose_caller_goes_away_still_ends_the_job() {
+        let (address, _log, server) = site(1, false).await;
+        let state = scan_state_with("stop-dropped", &[], OAST_TEMPLATES).await;
+        let session = state.session().await;
+        let body = serde_json::json!({
+            "targets": [format!("http://{address}")],
+            "ids": ["example-plain"],
+            "history": "matched", "acknowledged": true, "rate": 50,
+        });
+        // The worker reaches storage with its match and waits there.
+        let store = session.store.owned_persistence_mutation_guard().await;
+        let started = start(
+            State(Arc::clone(&state)),
+            Json(request(session.id(), body.clone())),
+        )
+        .await
+        .unwrap()
+        .0;
+        let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+        wait_for("the match to reach storage", || {
+            session.template_scans.stores_started.load(Ordering::SeqCst) > 0
+        })
+        .await;
+        let stop = session.template_scans.stop(Some(id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stop)
+                .await
+                .is_err(),
+            "the stop should still be waiting for the worker"
+        );
+        wait_for("the job to end", || {
+            session.template_scans.snapshot().jobs[0].status != "running"
+        })
+        .await;
+        drop(store);
+        drop(session.store.owned_persistence_mutation_guard().await);
+        assert_eq!(
+            session.template_scans.snapshot().jobs[0].status,
+            "cancelled"
+        );
+        assert!(!session.template_scans.is_running());
+        assert_eq!(session.store.len().await, 0);
+        // The session takes its next scan.
+        let again = start(State(Arc::clone(&state)), Json(request(session.id(), body)))
+            .await
+            .unwrap()
+            .0;
+        let again: Uuid = serde_json::from_value(again["id"].clone()).unwrap();
+        assert_eq!(finished(&state, again).await.status, "completed");
+        server.abort();
     }
 
     #[tokio::test]
@@ -4241,6 +4620,81 @@ mod tests {
     #[tokio::test]
     async fn an_oast_checkpoint_waits_for_its_exchange_to_be_stored() {
         checkpoint_while_match_storage_waits(true).await;
+    }
+
+    /// Polls `future` one await at a time and drops it at the first await
+    /// where `leave` says to, as a caller that goes away does. A task may
+    /// make only so many of tokio's operations in one turn; all but one are
+    /// spent here before each poll, so the future has to stop at every await
+    /// on tokio that it makes.
+    async fn left_at<F: Future>(future: F, mut leave: impl FnMut() -> bool) -> Option<F::Output> {
+        use std::task::Poll;
+        use tokio::task::coop;
+        let mut future = std::pin::pin!(future);
+        loop {
+            // A new turn of this task, with its whole allowance.
+            tokio::task::yield_now().await;
+            let step = std::future::poll_fn(|cx| {
+                for spent in 0.. {
+                    assert!(spent < 100_000, "this task has no allowance to spend");
+                    let Poll::Ready(unit) = coop::poll_proceed(cx) else {
+                        return Poll::Pending;
+                    };
+                    // The last unit is given back when `unit` drops unused.
+                    if !coop::has_budget_remaining() {
+                        break;
+                    }
+                    unit.made_progress();
+                }
+                Poll::Ready(future.as_mut().poll(cx))
+            })
+            .await;
+            match step {
+                Poll::Ready(output) => return Some(output),
+                Poll::Pending if leave() => return None,
+                Poll::Pending => {}
+            }
+        }
+    }
+
+    // The job is written as running a few steps before its worker starts,
+    // with an await in between. A caller that went away there left a running
+    // job that nothing would ever end.
+    #[tokio::test]
+    async fn a_start_whose_caller_goes_away_leaves_no_running_job() {
+        let (address, log, server) = site(1, false).await;
+        let state = scan_state("start-dropped", &[]).await;
+        let session = state.session().await;
+        let body = serde_json::json!({
+            "targets": [format!("http://{address}")],
+            "ids": ["example-config"], "acknowledged": true, "rate": 50,
+        });
+        let starting = start(
+            State(Arc::clone(&state)),
+            Json(request(session.id(), body.clone())),
+        );
+        // Where the job is written and its worker does not exist yet.
+        let unwatched = || {
+            let scans = &session.template_scans;
+            let running = |job: &ScanJob| job.status == "running";
+            scans.snapshot().jobs.iter().any(running) && scans.running.lock().unwrap().is_none()
+        };
+        assert!(
+            left_at(starting, unwatched).await.is_none(),
+            "the start was not left on its way"
+        );
+        let jobs = session.template_scans.snapshot().jobs;
+        assert_eq!(jobs[0].status, "interrupted", "{jobs:?}");
+        assert!(!session.template_scans.is_running());
+        assert!(log.lock().unwrap().is_empty());
+        // The session takes its next scan.
+        let again = start(State(Arc::clone(&state)), Json(request(session.id(), body)))
+            .await
+            .unwrap()
+            .0;
+        let again: Uuid = serde_json::from_value(again["id"].clone()).unwrap();
+        assert_eq!(finished(&state, again).await.status, "completed");
+        server.abort();
     }
 
     #[tokio::test]

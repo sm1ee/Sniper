@@ -2029,10 +2029,15 @@ impl TcpCapture {
     }
     /// What a client on another device may not be relayed to: Sniper's UI and
     /// proxy listeners as they are now, a session port opened since included,
-    /// and the driver ports of the browsers it opened.
+    /// the relay listeners, and the driver ports of the browsers it opened.
     fn guarded(&self) -> Vec<std::net::SocketAddr> {
         let mut guarded = match self.runtime.get() {
-            Some(runtime) => runtime.own_listeners().refused_to_remote(),
+            Some(runtime) => {
+                let own = runtime.own_listeners();
+                let mut guarded = own.refused_to_remote();
+                guarded.extend(own.relays());
+                guarded
+            }
             None => Vec::new(),
         };
         guarded.extend(
@@ -3475,28 +3480,12 @@ async fn open_upstream(
     guarded: &[std::net::SocketAddr],
 ) -> Result<(TcpStream, bool), TcpFailure> {
     if let Some(proxy) = proxy.filter(|proxy| routes_through(proxy, &settings.target_host)) {
-        // Check local resolution when available so hostnames resolving to
-        // Sniper's own listeners or this relay cannot bypass guards via a local
-        // upstream proxy. Keep proxy-only internal hostnames working if local
-        // DNS does not resolve them.
-        if let Ok(resolved) = connection_stage(
-            tokio::net::lookup_host((settings.target_host.as_str(), settings.target_port)),
-            Duration::from_secs(5),
-            true,
-        )
-        .await
-        {
-            let addresses: Vec<_> = resolved.collect();
-            if addresses
-                .iter()
-                .any(|address| targets_self_listener(*address, settings))
-            {
-                return Err(TcpFailure::SelfTarget);
-            }
-            if reaches_guarded(&addresses, guarded) {
-                return Err(TcpFailure::GuardedTarget);
-            }
-        }
+        // The proxy resolves the name, as for HTTP through a chain
+        // (`name_resolves_to_own_listener`), so it is not looked up here. A
+        // lookup sent every target's name to this machine's resolver, and its
+        // answer refused a target that a hosts entry here leads to this
+        // machine, which is how an app is brought to the relay. A target that
+        // names this machine goes direct (`routes_through`) and is checked below.
         // The proxy's own errors can name hosts; only the code is kept.
         return proxy
             .connect(&settings.target_host, settings.target_port)
@@ -6112,6 +6101,37 @@ mod tests {
         );
         let record = wait_saved(&capture, 1).await.remove(0);
         assert!(record.via_proxy);
+        capture.stop().await.unwrap();
+    }
+    // The app's server name can lead to this machine here, by a hosts entry that
+    // brings the app to the relay, while the upstream proxy knows the real
+    // address. `127.1` stands for such a name: the resolver reads it as
+    // 127.0.0.1 and `routes_through` as a name for the proxy. The proxy resolves
+    // what goes through it; an answer from this machine says nothing about it.
+    #[tokio::test]
+    async fn a_target_the_upstream_proxy_resolves_is_not_looked_up_here() {
+        let target = echo_server().await;
+        let (proxy_port, mut seen) = connect_proxy(target).await;
+        let capture = temporary();
+        capture.use_runtime(proxied(proxy_port, &[]));
+        let port = free_port();
+        capture
+            .add_listener(TcpListenerInput {
+                enabled: true,
+                settings: TcpSettings {
+                    local_port: port,
+                    target_host: "127.1".into(),
+                    target_port: port,
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(echo_through(port, b"through").await, b"through");
+        assert_eq!(
+            seen.recv().await.unwrap(),
+            format!("CONNECT 127.1:{port} HTTP/1.1")
+        );
         capture.stop().await.unwrap();
     }
     #[tokio::test]

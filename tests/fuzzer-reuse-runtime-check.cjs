@@ -6,23 +6,16 @@ const vm = require('node:vm');
 const crypto = require('node:crypto');
 const served = fs.readFileSync(process.argv[2]);
 assert.ok(served.equals(fs.readFileSync(path.join(__dirname, '../web/app.js'))), 'Served app.js must match this checkout');
-const appSource = served.toString('utf8').replace(/\r\n/g, '\n');
-function loadFunctions(names, globals = {}) {
-  const context = vm.createContext({ console, ...globals });
-  for (const name of names) {
-    assert.match(name, /^[A-Za-z_$][\w$]*$/);
-    const match = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, 'm'));
-    assert.ok(match, `Missing served frontend function: ${name}`);
-    vm.runInContext(match[0], context, { filename: `served-app.js:${name}` });
-  }
-  return context;
-}
+// The served file is this checkout's, byte for byte, so the fixture loads its
+// functions as the unit tests do: the shared loader also brings the functions
+// they call. A loader of its own here stopped at the first new helper.
+const helpers = require('./frontend-test-helpers.cjs');
 const fixturePath = path.join(__dirname, 'fuzzer-results-workflow.test.cjs');
 const fixtureSource = fs.readFileSync(fixturePath, 'utf8');
 const boundary = fixtureSource.indexOf("\ntest('status, byte and time filters");
 assert.ok(boundary > 0, 'Fixture declaration boundary must remain explicit');
 const context = { TextEncoder, setImmediate, console, module: { exports: {} }, require(name) {
-  if (name === './frontend-test-helpers.cjs') return { appSource, loadFunctions };
+  if (name === './frontend-test-helpers.cjs') return helpers;
   assert.ok(['node:assert/strict', 'node:test', 'node:vm'].includes(name), `Unexpected fixture dependency: ${name}`);
   return require(name);
 } };

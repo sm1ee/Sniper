@@ -315,13 +315,19 @@ impl ReconStore {
         // its session is removed, or race a new run's inventory.
         let _ = (&mut active.task).await;
         guard.running.take();
+        self.cancel_job(running_id);
+        true
+    }
+
+    /// Marks a job that a stop cut off, and the sources it had not finished.
+    fn cancel_job(&self, id: Uuid) {
         if let Some(job) = self
             .snapshot
             .lock()
             .unwrap()
             .jobs
             .iter_mut()
-            .find(|job| job.id == running_id)
+            .find(|job| job.id == id)
         {
             if job.status == "running" {
                 job.status = "cancelled".into();
@@ -339,7 +345,6 @@ impl ReconStore {
                 }
             }
         }
-        true
     }
 }
 
@@ -702,26 +707,30 @@ async fn run(
                     *running = None;
                 }
             }
-            // Leave cancelled aborts for `ReconStore::stop()` to mark
-            // `"cancelled"` along with their in-flight sources; only mark
-            // `"failed"` if the task unwound unexpectedly without cancel.
-            if !self.finished && !self.cancel.load(Ordering::Acquire) {
-                if let Some(job) = self
-                    .session
-                    .recon
-                    .snapshot
-                    .lock()
-                    .unwrap()
-                    .jobs
-                    .iter_mut()
-                    .find(|job| job.id == self.id)
-                {
-                    if job.status == "running" {
-                        job.status = "failed".into();
-                        job.finished_at = Some(Utc::now());
-                    }
+            if self.finished {
+                return;
+            }
+            // The job ends with its worker, however the worker went. One that
+            // a stop cut off says cancelled, whether or not the stop's caller
+            // waited to say so; one that unwound unasked says failed.
+            if self.cancel.load(Ordering::Acquire) {
+                self.session.recon.cancel_job(self.id);
+            } else if let Some(job) = self
+                .session
+                .recon
+                .snapshot
+                .lock()
+                .unwrap()
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == self.id)
+            {
+                if job.status == "running" {
+                    job.status = "failed".into();
+                    job.finished_at = Some(Utc::now());
                 }
             }
+            self.session.schedule_state_persist();
         }
     }
     let mut finish_guard = FinishReconGuard {
@@ -1696,6 +1705,77 @@ mod tests {
         );
         assert_eq!(store.snapshot().jobs[0].status, "cancelled");
         assert!(!store.is_running());
+    }
+
+    // Stop cuts the worker off and waits for it to go. A caller that goes
+    // away in that wait takes the stop with it, and nothing was left to say
+    // that the job had ended.
+    #[tokio::test]
+    async fn a_stop_whose_caller_goes_away_still_ends_the_job() {
+        use futures_util::FutureExt as _;
+        // Takes the crawler's connection and never answers it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("sniper-recon-stop-dropped-{}", Uuid::new_v4()));
+        let (_registry, session) =
+            crate::session::SessionRegistry::load_or_create(&dir, 32, 32).unwrap();
+        let request: StartRecon = serde_json::from_value(serde_json::json!({
+            "session_id": session.id(), "target_url": format!("http://{address}/"),
+            "sources": ["crawler"]
+        }))
+        .unwrap();
+        let scope = validate(&request).unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let id = Uuid::new_v4();
+        session.recon.snapshot.lock().unwrap().jobs.push(ReconJob {
+            id,
+            target_url: request.target_url.clone(),
+            status: "running".into(),
+            started_at: Utc::now(),
+            finished_at: None,
+            error: None,
+            sources: vec![ReconSource {
+                source: "crawler".into(),
+                status: "queued".into(),
+                requests: 0,
+                discovered: 0,
+                truncated: false,
+                warnings: vec![],
+            }],
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(run(
+            session.clone(),
+            id,
+            request,
+            scope,
+            client.clone(),
+            client,
+            cancel.clone(),
+        ));
+        *session.recon.running.lock().unwrap() = Some(RunningJob { id, cancel, task });
+        let source_status = || session.recon.snapshot().jobs[0].sources[0].status.clone();
+        for _ in 0..500 {
+            if source_status() == "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(source_status(), "running");
+        // Polled once: the worker is cut off, and the stop is left waiting.
+        assert!(session.recon.stop(Some(id)).now_or_never().is_none());
+        for _ in 0..100 {
+            if !session.recon.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let job = session.recon.snapshot().jobs.remove(0);
+        assert_eq!(job.status, "cancelled");
+        assert_eq!(job.sources[0].status, "cancelled");
+        assert!(job.finished_at.is_some());
+        drop(listener);
     }
 
     #[tokio::test]

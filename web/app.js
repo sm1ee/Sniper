@@ -3676,6 +3676,12 @@ function reportDesktopDownload(result) {
   else showToast(`Could not save ${result.place}.`, "error", 6000);
 }
 window.__sniperDownloadFinished = reportDesktopDownload;
+// The desktop app stays open when it cannot save before it quits. With no
+// word from it, Cmd+Q looked ignored.
+function reportDesktopCloseBlocked(reason) {
+  showToast(`Did not quit. ${reason}`, "error", 8000);
+}
+window.__sniperCloseBlocked = reportDesktopCloseBlocked;
 
 // The steps the server reports that the button reacts to. It sends others meant
 // for logs, such as where the installer's log file is; those are ignored here, so an
@@ -6234,10 +6240,12 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
   ]);
   if (!isCurrent()) return false;
   if (typeof reconcileInterceptQueueTab === "function") reconcileInterceptQueueTab();
-  const failure = results.find((result) => result.status === "rejected");
-  if (failure) throw failure.reason;
   connectEvents();
   renderToolPanels();
+  // Reported last. The session is on screen whether or not every panel could
+  // be read, and without its stream nothing new would reach any of them.
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
 }
 
 async function handleExternalSessionChanged(previousSessionId = currentSessionId()) {
@@ -6471,7 +6479,7 @@ async function recordMainListenerInto(id, { force = false } = {}) {
     if (response.status === 409 && !force && message.includes("proxy activity is still running")) {
       if (activationIntent !== sessionActivationIntent) return;
       showConfirmDialog(
-        `${message}.\n\nMove the proxy anyway? Anything still in flight is cut and will not be recorded.`,
+        `${message}.\n\nMove the proxy anyway? Anything still in flight is cut, and History may not have its answer.`,
         () => {
           if (activationIntent !== sessionActivationIntent) {
             showToast("Canceled because a newer session action was started. Try again from the session's menu.", "error");
@@ -11436,7 +11444,12 @@ function applySessionActivity(entries) {
     const activity = next.get(session.id);
     if (activity) session.active = activity.active;
   }
-  if (feeds(next) !== feedsBefore) renderSessionFeed();
+  if (feeds(next) !== feedsBefore) {
+    renderSessionFeed();
+    // The Service Map keeps its inspections off once the server said that no
+    // traffic reaches the session, and no reset follows a change of feed.
+    if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.sessionFeedChanged();
+  }
   // sniper-cli and agents create, rename and delete sessions too.
   const listed = new Map(state.sessions.map((session) => [session.id, session.name]));
   if (!sessionListRefresh
@@ -15194,6 +15207,19 @@ function mountServiceMapPacketViewer(container, { packet, row, isCurrent }) {
   };
 }
 
+// The record as the server answered it. The first line of a response comes
+// off the record, so the server's status goes with its headers and body:
+// Intercept can change the status, and the original view showed the edited
+// one over what the server sent. A record whose status was not changed, or
+// one from an older Sniper, has no original_status.
+function originalResponseRecord(record) {
+  return {
+    ...record,
+    response: record.original_response,
+    status: record.original_status ?? record.status,
+  };
+}
+
 function renderMessagePanes() {
   const record = state.selectedRecord;
   const detailLoading = Boolean(state.selectedId && state.loadingDetailId === state.selectedId);
@@ -15209,7 +15235,7 @@ function renderMessagePanes() {
       }
     : record;
   const responseRecord = record && state.showOriginal.response && record.original_response
-    ? { ...record, response: record.original_response }
+    ? originalResponseRecord(record)
     : record;
   const requestText = requestRecord
     ? buildMessagePresentation("request", requestRecord)
@@ -15238,10 +15264,7 @@ function renderMessagePanes() {
     : [];
   const responseChanged = record && !state.showOriginal.response && record.original_response
     && (resMode === "pretty" || resMode === "raw")
-    ? changedLineRanges(responseText, buildMessagePresentation("response", {
-        ...record,
-        response: record.original_response,
-      }))
+    ? changedLineRanges(responseText, buildMessagePresentation("response", originalResponseRecord(record)))
     : [];
 
   // Findings evidence, the way the Findings tab marks it, while HTTP shows findings.
@@ -18586,7 +18609,7 @@ function renderTarget() {
     Array.from(state.targetExpandedHosts).filter((host) => liveHosts.has(host)),
   );
 
-  targetTree.innerHTML = siteMap.length
+  const markup = siteMap.length
     ? siteMap
         .map((host) => {
           const hostName = String(host.host || "");
@@ -18594,6 +18617,9 @@ function renderTarget() {
           const schemes = Array.isArray(host.schemes) ? host.schemes.map(String).filter(Boolean) : [];
           const requestCount = Number.isFinite(Number(host.request_count)) ? Number(host.request_count) : 0;
           const expanded = state.targetExpandedHosts.has(hostName);
+          // A folded host's paths stay out of the page. They were most of the
+          // tree on a large session, and unfolding draws them from the site map.
+          const drawnPaths = expanded ? paths : [];
           return `
             <section class="target-host-card">
               <button
@@ -18612,7 +18638,7 @@ function renderTarget() {
                 </div>
               </button>
               <div class="target-path-list" ${expanded ? "" : "hidden"}>
-                ${paths.map((path) => {
+                ${drawnPaths.map((path) => {
                   const methods = Array.isArray(path.methods) ? path.methods.map(String) : [];
                   const noteCount = Number.isFinite(Number(path.note_count)) ? Number(path.note_count) : 0;
                   // Older servers omit provenance: their paths are all captured.
@@ -18637,6 +18663,13 @@ function renderTarget() {
         })
         .join("")
     : "<p class=\"empty-copy\">No targets yet. Capture proxy traffic or run Recon.</p>";
+  // The site map is read again every 1.2 seconds, and most reads change
+  // nothing that is drawn. Writing the same tree again made every node new.
+  // A tree drawn for another session, or for none, is replaced even when its
+  // markup is the same.
+  if (targetTree.dataset.renderedSessionId === sessionId && targetTree._markup === markup) return;
+  targetTree.innerHTML = markup;
+  targetTree._markup = markup;
 
   const hostButtons = Array.from(targetTree.querySelectorAll(".target-host-toggle"));
   hostButtons.forEach((button) => {
@@ -23583,6 +23616,10 @@ async function sendReplay() {
         setReplayRequestEditorText(replayRequestEditorText(requestText), { preserveSelection: true });
       }
       scheduleWorkspaceStateSave();
+      // The parse changes nothing but a Content-Length that is not the body's
+      // length. The editor kept the one the operator typed, so say that it is
+      // not the one sent.
+      showToast(`Content-Length set to ${headerValue(request.headers, "content-length")}, the length of the body.`, "info", 4000);
     }
     target = getRepeaterTargetConfig(tab, request);
   } catch (e) {
@@ -24318,8 +24355,9 @@ function replayRequestEditCandidate(tab, newText) {
     bodyChanged = before.body !== after.body;
   }
   let request = null;
+  let autoContentLength = false;
   try {
-    const autoContentLength = bodyChanged
+    autoContentLength = bodyChanged
       && Boolean(document.getElementById("proxySettingAutoContentLength")?.checked);
     request = parseEditableRawRequest(
       newText,
@@ -24329,6 +24367,12 @@ function replayRequestEditCandidate(tab, newText) {
     );
   } catch (_error) {
     // Partially typed requests remain valid drafts; their saved base is unchanged.
+    // A changed body still gets its length now. The edits that complete the
+    // head leave the body alone, so none of them would write it.
+    if (autoContentLength) {
+      const encoding = tab.baseRequest?.body_encoding === "base64" ? "base64" : "utf8";
+      newText = rawRequestWithContentLength(newText, editableRequestBodyLength(after.body, encoding));
+    }
   }
   return { request, requestText: request?._normalizedRawText || newText };
 }
@@ -28225,15 +28269,12 @@ function buildDiffPresentation(target, record) {
       : "No match-replace rules were applied to the response.";
   }
 
+  if (target !== "request") return buildRawResponse(originalResponseRecord(record));
   const fakeOriginal = { ...record };
-  if (target === "request") {
-    fakeOriginal.request = original;
-    fakeOriginal.method = record.original_method ?? record.method;
-    fakeOriginal.path = record.original_path ?? record.path;
-  } else {
-    fakeOriginal.response = original;
-  }
-  return target === "request" ? buildRawRequest(fakeOriginal) : buildRawResponse(fakeOriginal);
+  fakeOriginal.request = original;
+  fakeOriginal.method = record.original_method ?? record.method;
+  fakeOriginal.path = record.original_path ?? record.path;
+  return buildRawRequest(fakeOriginal);
 }
 
 function buildRawRequest(record) {
@@ -28249,7 +28290,7 @@ function buildRawRequestHead(record) {
     ? `CONNECT ${record.host} ${httpVer}`
     : `${record.method} ${record.path || "/"} ${httpVer}`;
   const request = record.request || {};
-  const merged = mergeHeaders(request.headers);
+  const merged = mergeHeaders(request.headers, httpVer);
   // Ensure a host header is present — the proxy stores the host separately
   // and some tunnelled HTTPS requests omit Host from the captured headers.
   if (record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
@@ -28261,7 +28302,12 @@ function buildRawRequestHead(record) {
   return headers ? `${startLine}\n${headers}` : startLine;
 }
 
-function mergeHeaders(headers) {
+// An HTTP/2 request may carry its cookies as several `cookie` fields, which
+// are one header (RFC 9113 8.2.3) and are shown as one. In HTTP/1.x every
+// Cookie line is what was sent: two of them stay two, where they were, as in
+// a Replay draft.
+function mergeHeaders(headers, httpVersion) {
+  if (!/^HTTP\/2/i.test(httpVersion || "")) return normalizedHeaders(headers);
   const merged = [];
   const cookieParts = [];
   for (const h of normalizedHeaders(headers)) {
@@ -28499,7 +28545,7 @@ function buildFindingsRawMessage(record, side) {
       ? `CONNECT ${record.host} ${httpVer}`
       : `${record.method} ${record.path || "/"} ${httpVer}`;
     const request = record.request || {};
-    const merged = mergeHeaders(request.headers);
+    const merged = mergeHeaders(request.headers, httpVer);
     if (record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
       merged.unshift({ name: "host", value: record.host });
     }
@@ -28527,7 +28573,7 @@ function binaryBodyPlaceholder(msg) {
 }
 
 function buildRawWebsocketRequest(session) {
-  const headers = mergeHeaders(session?.request?.headers)
+  const headers = normalizedHeaders(session?.request?.headers)
     .map((header) => `${header.name}: ${header.value}`)
     .join("\n");
   const startLine = `GET ${session?.path || "/"} HTTP/1.1`;
@@ -28985,23 +29031,26 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     preview_truncated: previewTruncated,
   };
   if (contentLengthChanged) {
-    // Update only Content-Length value(s) in the raw head slice so duplicate
-    // headers, header casing/order, CRLF endings, blank separators, and
-    // absolute-form targets stay verbatim.
-    const rawText = String(text ?? "");
-    const sepMatch = /\r?\n\r?\n/.exec(rawText);
-    const rawHeadSlice = sepMatch ? rawText.slice(0, sepMatch.index) : rawText;
-    const rawRest = sepMatch ? rawText.slice(sepMatch.index) : "";
-    const surgicalRawText = rawHeadSlice.replace(
-      /^([ \t]*content-length[ \t]*:[ \t]*)[^\r\n]*/gmi,
-      `$1${bodyLength}`,
-    ) + rawRest;
     Object.defineProperty(request, "_normalizedRawText", {
-      value: surgicalRawText,
+      value: rawRequestWithContentLength(text, bodyLength),
       enumerable: false,
     });
   }
   return request;
+}
+
+// Update only Content-Length value(s) in the raw head slice so duplicate
+// headers, header casing/order, CRLF endings, blank separators, and
+// absolute-form targets stay verbatim.
+function rawRequestWithContentLength(text, bodyLength) {
+  const rawText = String(text ?? "");
+  const sepMatch = /\r?\n\r?\n/.exec(rawText);
+  const rawHeadSlice = sepMatch ? rawText.slice(0, sepMatch.index) : rawText;
+  const rawRest = sepMatch ? rawText.slice(sepMatch.index) : "";
+  return rawHeadSlice.replace(
+    /^([ \t]*content-length[ \t]*:[ \t]*)[^\r\n]*/gmi,
+    `$1${bodyLength}`,
+  ) + rawRest;
 }
 
 function responseStatusMustNotIncludeBody(status) {
@@ -30469,7 +30518,9 @@ function initReplayResponseCMSearchNavigation() {
 function bindSearchInputMatchNav(input, getCodeView, getFallbackView) {
   if (!input) return;
   input.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+    // WebKit ends a composition before the keydown of the Enter that confirms
+    // it, so isComposing is false there and keyCode 229 is what tells it apart.
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return;
     if (!input.value) return;
     const cv = getCodeView?.();
     if (cv) {
@@ -31229,13 +31280,21 @@ function normalizeHostForMatching(host) {
   }
   const hostOnly = value.split(/[/?#]/, 1)[0].trim();
   const normalized = hostWithoutPort(hostOnly).toLowerCase().replace(/\.$/, "");
-  // Match src/scope.rs: canonicalize valid IPv6 literals (e.g. 0:0:0:0:0:0:0:1 -> ::1)
-  // while leaving glob patterns untouched.
-  if (normalized.includes(":") && !normalized.includes("*") && typeof URL === "function") {
+  // Match src/scope.rs, which writes an IP literal as
+  // IpAddr::to_canonical().to_string(): an IPv6 address in its short form
+  // (0:0:0:0:0:0:0:1 -> ::1), and an IPv4-mapped one as the IPv4 address it
+  // stands for (::ffff:1.2.3.4 -> 1.2.3.4). URL is given only what an IPv6
+  // literal is made of: it reads `x@[::1` as a user name and the host ::1, and
+  // a glob pattern stays as written.
+  if (normalized.includes(":") && /^[0-9a-f:.]+$/.test(normalized) && typeof URL === "function") {
     try {
       const canonical = new URL(`http://[${normalized}]/`).hostname;
       if (canonical.startsWith("[") && canonical.endsWith("]")) {
-        return canonical.slice(1, -1);
+        const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(canonical.slice(1, -1));
+        if (!mapped) return canonical.slice(1, -1);
+        const high = parseInt(mapped[1], 16);
+        const low = parseInt(mapped[2], 16);
+        return [high >> 8, high & 255, low >> 8, low & 255].join(".");
       }
     } catch (_) {}
   }
@@ -33281,17 +33340,31 @@ function computeUnifiedDiff(linesA, linesB, labelA, labelB) {
     for (let j = 0; j < n; j++) result.push(`+ ${midB[j]}`);
   } else if (n === 0) {
     for (let i = 0; i < m; i++) result.push(`- ${midA[i]}`);
-  } else if (m * n <= 1_000_000) {
+  } else if ((m + 1) * (n + 1) <= 16_000_000) {
     // Bottom-up LCS table on the differing middle slice so insertions/deletions
     // realign subsequent lines instead of cascading diffs to the end of the file.
+    // The bound is on the table: 16,000,000 cells of two bytes are 32 MB, and
+    // filling them takes about 50 ms. The shorter side is under 4,000 lines
+    // then, so a length fits a cell. Lines are compared as numbers, because
+    // two equal long lines compared as strings cost their length in every
+    // cell. Only the shorter side's lines get a number, so the map stays small.
+    // ponytail: the table costs m*n whatever the sides share; Myers' O(ND)
+    // diff would align larger inputs that differ little.
+    const ids = new Map();
+    for (const line of m <= n ? midA : midB) {
+      if (!ids.has(line)) ids.set(line, ids.size);
+    }
+    const idOf = (line) => ids.get(line) ?? -1;
+    const a = Int32Array.from(midA, idOf);
+    const b = Int32Array.from(midB, idOf);
     const cols = n + 1;
-    const dp = new Uint32Array((m + 1) * cols);
+    const dp = new Uint16Array((m + 1) * cols);
     for (let i = m - 1; i >= 0; i--) {
       const row = i * cols;
       const nextRow = (i + 1) * cols;
-      const lineA = midA[i];
+      const lineA = a[i];
       for (let j = n - 1; j >= 0; j--) {
-        if (lineA === midB[j]) {
+        if (lineA === b[j]) {
           dp[row + j] = dp[nextRow + j + 1] + 1;
         } else {
           const down = dp[nextRow + j];
@@ -33303,7 +33376,7 @@ function computeUnifiedDiff(linesA, linesB, labelA, labelB) {
     let i = 0;
     let j = 0;
     while (i < m && j < n) {
-      if (midA[i] === midB[j]) {
+      if (a[i] === b[j]) {
         result.push(`  ${midA[i]}`);
         i += 1;
         j += 1;
@@ -34714,25 +34787,19 @@ function getReplayExportTarget(tab) {
 }
 
 function shellQuote(value) {
-  const text = String(value);
-  // ANSI-C quoting preserves carriage returns and control bytes when a cURL
-  // command is pasted into a terminal or clipboard that normalizes raw CRs.
-  if (/[\x00-\x08\x0b-\x1f\x7f]/.test(text)) {
-    let out = "$'";
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      const code = text.charCodeAt(i);
-      if (ch === "\\") out += "\\\\";
-      else if (ch === "'") out += "\\'";
-      else if (ch === "\r") out += "\\r";
-      else if (ch === "\n") out += "\\n";
-      else if (ch === "\t") out += "\\t";
-      else if (code < 0x20 || code === 0x7f) out += `\\x${code.toString(16).padStart(2, "0")}`;
-      else out += ch;
-    }
-    return `${out}'`;
-  }
-  return `'${text.replace(/'/g, "'\\''")}'`;
+  // ANSI-C quoting keeps carriage returns and control bytes when the command
+  // goes through a terminal or clipboard that normalizes raw CRs. Only those
+  // bytes are written in $'\xHH' pieces. A quote or a backslash of the value
+  // is always in a POSIX '...' piece: inside $'...' it would need `\'`, and a
+  // shell that does not know $'...' (dash) ends the quoting at that quote and
+  // runs what follows.
+  const quoted = String(value).replace(
+    /([\x00-\x08\x0b-\x1f\x7f]+)|[^\x00-\x08\x0b-\x1f\x7f]+/g,
+    (piece, control) => (control
+      ? `$'${Array.from(control, (ch) => `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`).join("")}'`
+      : `'${piece.replace(/'/g, "'\\''")}'`),
+  );
+  return quoted || "''";
 }
 
 function parseRequestForExport(rawText, scheme, host, port) {
@@ -34765,7 +34832,11 @@ function parseRequestForExport(rawText, scheme, host, port) {
   const headers = headerLines.map((h) => parseHeaderLineForExport(h)).filter(Boolean);
   const authority = exportHeaderValue(headers, ":authority");
   const exportHost = host || exportHeaderValue(headers, "host") || authority || "localhost";
-  return { method, url: buildUrlFromTarget(scheme, exportHost, port, path), headers, body, bodyProvided, httpVersion };
+  // The `*` of OPTIONS is a request target that no URL holds: written into
+  // one it becomes the path `/*`. The URL names the server alone, and the
+  // exporters get the target apart from it.
+  const requestTarget = path === "*" ? path : "";
+  return { method, url: buildUrlFromTarget(scheme, exportHost, port, requestTarget ? "/" : path), headers, body, bodyProvided, httpVersion, requestTarget };
 }
 
 function parseHeaderLineForExport(line) {
@@ -34895,6 +34966,10 @@ function requestFormatExportBlockedReason(parsed, format) {
   }
   const label = { python: "Python", fetch: "Fetch", powershell: "PowerShell" }[format];
   if (!label) return "";
+  // These APIs take a URL and nothing else to say where the request goes.
+  if (parsed.requestTarget) {
+    return `${label} cannot send the request target ${parsed.requestTarget}. Use cURL export instead.`;
+  }
   // These APIs use header maps or combine field values. Neither can preserve
   // arbitrary repeated fields, and comma-joining changes some header semantics.
   const names = new Set();
@@ -34910,9 +34985,14 @@ function requestFormatExportBlockedReason(parsed, format) {
 
 function requestToPowerShell(parsed) {
   if (!parsed || requestFormatExportBlockedReason(parsed, "powershell")) return "";
-  const esc = (s) => s.replace(/'/g, "''");
+  // PowerShell also reads four typographic quotes as the quote of a '...'
+  // string, so each of them ends the string unless it is doubled.
+  const esc = (s) => s.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&");
   const parts = [`Invoke-WebRequest -Uri '${esc(parsed.url)}'`];
-  if (parsed.method !== "GET") parts.push(`-Method '${esc(parsed.method)}'`);
+  // -Method takes one of a fixed list and stops the command at any other;
+  // -CustomMethod (PowerShell 6 and later) takes any method.
+  const listed = /^(?:GET|HEAD|POST|PUT|DELETE|TRACE|OPTIONS|MERGE|PATCH)$/i.test(parsed.method);
+  if (parsed.method !== "GET") parts.push(`${listed ? "-Method" : "-CustomMethod"} '${esc(parsed.method)}'`);
   const headerObj = exportableHeaders(parsed.headers, parsed.url);
   if (headerObj.length) {
     const hLines = headerObj.map((h) => `'${esc(h.name)}'='${esc(h.value)}'`).join("; ");
@@ -34926,10 +35006,18 @@ function requestToPowerShell(parsed) {
 
 function requestToCurl(parsed) {
   if (!parsed) return "";
-  const parts = [`curl -X ${shellQuote(parsed.method)}`];
+  // After `-X HEAD` curl waits for the body that the answer's Content-Length
+  // promises and a HEAD answer does not have; --head is its own way to ask.
+  // With a body to send the two cannot be told together, so -X stays.
+  const head = parsed.method === "HEAD" && !(parsed.bodyProvided || parsed.body.length > 0);
+  const parts = [head ? "curl --head" : `curl -X ${shellQuote(parsed.method)}`];
   const versionFlag = curlHttpVersionFlag(parsed.httpVersion);
   if (versionFlag) parts.push(versionFlag);
   if (urlNeedsPathAsIs(parsed.url)) parts.push("--path-as-is");
+  // cURL reads [] and {} in a URL as ranges and sets of URLs: `a[0]=1` stops
+  // with "bad range", `{x}` is sent as `x` and `{a,b}` as two requests.
+  if (/[\[\]{}]/.test(parsed.url)) parts.push("--globoff");
+  if (parsed.requestTarget) parts.push(`--request-target ${shellQuote(parsed.requestTarget)}`);
   for (const h of exportableHeaders(parsed.headers, parsed.url)) {
     // cURL uses a semicolon for an empty field; a colon suppresses the field.
     parts.push(`-H ${shellQuote(h.value ? `${h.name}: ${h.value}` : `${h.name};`)}`);
@@ -35854,8 +35942,9 @@ function initReplayContextMenu() {
         const text = tab.requestText || "";
         const sep = /\r?\n\r?\n/.exec(text);
         const eol = text.includes("\r\n") ? "\r\n" : "\n";
-        const nextText = sep ? text.slice(0, sep.index) : `${text}${eol}${eol}`;
-        if (!acceptReplayRequestEdit(nextText, tab)) return;
+        let nextText = sep ? text.slice(0, sep.index) : `${text}${eol}${eol}`;
+        // The candidate's text has the Content-Length of the body as it is now.
+        if (!acceptReplayRequestEdit(nextText, tab, (candidate) => { nextText = candidate.requestText; })) return;
         tab.requestText = nextText;
         tab.requestBytes = null;
         tab.requestOriginalBytes = null;

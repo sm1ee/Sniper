@@ -176,12 +176,12 @@ try:
  api('/api/sessions/'+capsession['id']+'/activate',method='POST');api('/api/tcp/start',settings)
  for i in range(256):assert exchange(bytes([i]))==bytes([i])
  full=poll(lambda:terminal(256));ids={r['id'] for r in full}
- try:exchange(b'over-cap')
- except OSError:pass
- check('256 history cap refuses admission without eviction',{r['id'] for r in api('/api/tcp/connections')}==ids)
+ # A full history must not break the app under test: past the cap a connection is relayed, not recorded, and counted.
+ check('256 history cap relays without recording or eviction',exchange(b'over-cap')==b'over-cap' and {r['id'] for r in api('/api/tcp/connections')}==ids and api('/api/tcp/status')['unrecorded_count']==1)
  api('/api/tcp/stop',method='POST')
- try:api('/api/tcp/start',settings);raise AssertionError('full history restart allowed')
- except urllib.error.HTTPError as e:check('full history start reports 400',e.code==400)
+ # So a full history refuses no start. The count is the session's: a stop and a start do not reset it.
+ status=api('/api/tcp/start',settings)
+ check('full history start is allowed and relays unrecorded',status['enabled'] and status['history_count']==256 and exchange(b'restarted')==b'restarted' and {r['id'] for r in api('/api/tcp/connections')}==ids and api('/api/tcp/status')['unrecorded_count']==2)
  graceful=api('/api/sessions',{'name':'TCP graceful shutdown'})
  api('/api/tcp/start',settings)
  conn=socket.create_connection(('127.0.0.1',RELAY));conn.sendall(b'graceful');assert conn.recv(8)==b'graceful'

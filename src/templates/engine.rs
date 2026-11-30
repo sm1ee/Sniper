@@ -549,7 +549,8 @@ pub struct ResponseView {
 impl ResponseView {
     /// The response a record holds. Matchers judge what the server sent:
     /// when a Match & Replace rule rewrote the response, that is the
-    /// original, or a stripped security header would read as missing.
+    /// original, or a stripped security header would read as missing. So is
+    /// the status, where Intercept changed it.
     pub fn from_record(
         record: &TransactionRecord,
         url: UrlVars,
@@ -559,7 +560,7 @@ impl ResponseView {
             .original_response
             .as_ref()
             .or(record.response.as_ref())?;
-        let status = record.status?;
+        let status = record.original_status.or(record.status)?;
         Some(Self::from_message(
             status,
             record.response_http_version.as_deref(),
@@ -1352,8 +1353,8 @@ mod tests {
         compile_passive(&parsed, &classification).unwrap()
     }
 
-    fn view(status: u16, headers: &[(&str, &str)], body: &str) -> ResponseView {
-        let message = MessageRecord {
+    fn message(headers: &[(&str, &str)], body: &str) -> MessageRecord {
+        MessageRecord {
             headers: headers
                 .iter()
                 .map(|(name, value)| HeaderRecord {
@@ -1368,7 +1369,36 @@ mod tests {
             preview_truncated: false,
             content_type: None,
             content_decoded: false,
-        };
+        }
+    }
+
+    // Intercept can change a held response's status. A template judges what
+    // the server sent, and the server's body with the operator's status is
+    // neither.
+    #[test]
+    fn a_view_of_an_edited_response_has_the_status_the_server_sent() {
+        let mut record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "example.com".into(),
+            "/app".into(),
+            Some(200),
+            1,
+            message(&[], ""),
+            Some(message(&[], "edited")),
+            Vec::new(),
+            None,
+            Some(message(&[], "Forbidden")),
+        );
+        record.original_status = Some(403);
+        let view =
+            ResponseView::from_record(&record, UrlVars::default(), MAX_PASSIVE_BODY_BYTES).unwrap();
+        assert_eq!((view.status, view.body_text.as_str()), (403, "Forbidden"));
+    }
+
+    fn view(status: u16, headers: &[(&str, &str)], body: &str) -> ResponseView {
+        let message = message(headers, body);
         let url = UrlVars {
             base_url: "https://example.com/app".into(),
             root_url: "https://example.com".into(),
@@ -1380,6 +1410,29 @@ mod tests {
             scheme: "https".into(),
         };
         ResponseView::from_message(status, None, &message, 120, url, MAX_PASSIVE_BODY_BYTES)
+    }
+
+    // What indexing a library does with each template: read it, classify it,
+    // compile it. One that nests markers or chains operators past the bounds
+    // comes out refused; it used to take the process down.
+    #[test]
+    fn a_template_past_the_expression_bounds_is_refused_when_indexed() {
+        let hollow = format!("{}{}", "{{".repeat(20_000), "}}".repeat(20_000));
+        let chain = format!("1{} == 3", "+1".repeat(500_000));
+        for (word, expression) in [(hollow.as_str(), "true"), ("x", chain.as_str())] {
+            let parsed = parse(&format!(
+                "id: example-bounds\ninfo: {{}}\nhttp:\n  - method: GET\n    path: ['{{{{BaseURL}}}}']\n    matchers:\n      - type: word\n        words: ['{word}']\n      - type: dsl\n        dsl: ['{expression}']\n"
+            ))
+            .unwrap();
+            let classification = classify(&parsed);
+            assert!(compile_passive(&parsed, &classification).is_err());
+            assert!(crate::templates::active::compile_active(
+                &parsed,
+                &classification,
+                &HashMap::new()
+            )
+            .is_err());
+        }
     }
 
     #[test]

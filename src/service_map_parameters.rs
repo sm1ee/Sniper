@@ -145,11 +145,13 @@ pub(crate) fn decode_parameter_body(
             use base64::Engine;
             // Decode a bounded base64 prefix (4 base64 chars -> 3 raw bytes).
             let max_b64_chars = (MAX_BODY_BYTES / 3 + 1) * 4;
-            let cleaned: String = body_preview
+            // Bytes, not text: as text a damaged body's byte past ASCII took
+            // two, and the cut to whole quanta below could fall inside it and
+            // panic.
+            let cleaned: Vec<u8> = body_preview
                 .bytes()
                 .filter(|b| !b.is_ascii_whitespace())
                 .take(max_b64_chars)
-                .map(char::from)
                 .collect();
             let usable_len = (cleaned.len() / 4) * 4;
             if usable_len == 0 {
@@ -159,7 +161,11 @@ pub(crate) fn decode_parameter_body(
                 .decode(&cleaned[..usable_len])
                 .ok()?;
             let len = decoded.len().min(MAX_BODY_BYTES);
-            Some(String::from_utf8_lossy(&decoded[..len]).into_owned())
+            // One byte for each unreadable sequence. A lossy read's U+FFFD
+            // takes three, so a binary part grew past the 64 KiB that
+            // `ParameterTally::add_row` parses and hid the fields after it.
+            // ponytail: a U+FFFD the body really holds becomes `?` too.
+            Some(String::from_utf8_lossy(&decoded[..len]).replace('\u{FFFD}', "?"))
         }
     }
 }
@@ -785,6 +791,8 @@ mod tests {
             b"--binbound\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n",
         );
         raw.extend_from_slice(&[0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0x01]);
+        // Under the 64 KiB parsed, and three times that as lossy text.
+        raw.extend_from_slice(&[0xff; 40_000]);
         raw.extend_from_slice(
             b"\r\n--binbound\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nhello\r\n--binbound--\r\n",
         );
@@ -807,6 +815,17 @@ mod tests {
             &encoded,
             &BodyEncoding::Base64,
             Some("application/octet-stream")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_damaged_base64_body_is_unreadable_without_a_panic() {
+        // Not base64: the cut to whole quanta falls after the first byte of `é`.
+        assert!(decode_parameter_body(
+            "AAAé",
+            &BodyEncoding::Base64,
+            Some("multipart/form-data; boundary=x")
         )
         .is_none());
     }

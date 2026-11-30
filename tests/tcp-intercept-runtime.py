@@ -121,14 +121,16 @@ try:
  try:decide(cid,item);raise AssertionError('duplicate accepted')
  except urllib.error.HTTPError as e:check('duplicate decision rejected409',e.code==409)
  client.sendall(b'drop');item=pending(cid)[0]
+ # Off forwards what it holds. So the drop is decided while intercept is on, and Off releases the read after it.
+ decide(cid,item,'drop');client.sendall(b'next');poll(lambda:api('/api/tcp/intercept')['paused_count']==1)
  policy=api('/api/tcp/intercept'+q,{'enabled':False,'direction':'both','expected_revision':policy['revision']},'PUT')
- check('Off retains held ranges',policy['pending_count']==1 and len(pending(cid))==1)
- decide(cid,item,'drop');client.sendall(b'next');check('Drop permits subsequent bytes without closing',server.recv(64)==b'next')
+ check('Off forwards held ranges',policy['paused_count']==0 and pending(cid,0)==[])
+ check('Drop permits subsequent bytes without closing',server.recv(64)==b'next')
  client.shutdown(socket.SHUT_WR);check('client half-close forwarded after decision',server.recv(1)==b'')
  server.sendall(b'response');server.shutdown(socket.SHUT_WR);check('opposite direction survives half-close',client.recv(64)==b'response')
  poll(lambda:api(f'/api/tcp/connections/{cid}')['durable']);record=api(f'/api/tcp/connections/{cid}')
  check('received and delivered accounting differ correctly',record['client_received_bytes']==13 and record['client_bytes']==11)
- events=record['intercept_events'];check('history preserves original edited dropped outcomes',len(events)==2 and events[0]['edited'] and base64.b64decode(events[0]['original_base64'])==original and base64.b64decode(events[0]['selected_base64'])==edited and events[0]['written_bytes']==7 and events[1]['state']=='dropped')
+ events=record['intercept_events'];check('history preserves original edited dropped released outcomes',len(events)==3 and events[0]['edited'] and base64.b64decode(events[0]['original_base64'])==original and base64.b64decode(events[0]['selected_base64'])==edited and events[0]['written_bytes']==7 and events[1]['state']=='dropped' and events[2]['state']=='forwarded' and not events[2]['edited'] and base64.b64decode(events[2]['original_base64'])==b'next' and events[2]['written_bytes']==4)
  api('/api/tcp/stop'+q,method='POST');shutdown();launch()
  check('restart never re-enables interception',not api('/api/tcp/intercept')['enabled'])
  check('terminal event history restored unchanged',api(f'/api/tcp/connections/{cid}')==record)
@@ -162,7 +164,9 @@ try:
  client,server,cid3=open_pair();client.sendall(b'crash pending');pending(cid3)
  shutdown(kill=True);launch();r=api(f'/api/tcp/connections/{cid3}')
  check('crash does not invent sent or dropped outcomes',r['status']=='interrupted' and r['capture_truncated'] and r['intercept_truncated'] and r['client_bytes']==0 and r['intercept_events']==[])
- check('crash restart keeps listener off',not api('/api/tcp/status')['enabled'])
+ # A session keeps its listeners: one that was on starts again at launch, after a crash too. Intercept is not kept.
+ status=poll(lambda:(s if (s:=api('/api/tcp/status'))['enabled'] else None))
+ check('crash restart starts the saved listener again with intercept off',[(l['enabled'],l['running'],l['settings']) for l in status['listeners']]==[(True,True,settings)] and not api('/api/tcp/intercept')['enabled'])
  print(json.dumps({'passed':len(results),'checks':results,'data_dir':str(DATA)},indent=2))
 finally:
  shutdown()

@@ -31,6 +31,31 @@ test("computeUnifiedDiff uses LCS alignment so inserted headers do not cascade d
   );
 });
 
+test("computeUnifiedDiff aligns two changes that are thousands of lines apart", () => {
+  const { computeUnifiedDiff } = loadFunctions(["computeUnifiedDiff"], {});
+  const base = Array.from({ length: 3000 }, (_, i) => `line ${i}`);
+  const target = [...base];
+  target[2899] = "changed";
+  target.splice(10, 0, "inserted");
+  const changed = computeUnifiedDiff(base, target, "Base", "Target").split("\n").filter((line) => /^[+-] /.test(line));
+  // The count first: a diff by position marks some 5,800 lines here.
+  assert.equal(changed.length, 3);
+  assert.deepEqual(changed, ["+ inserted", "- line 2899", "+ changed"]);
+});
+
+test("computeUnifiedDiff compares by position only past the bound of its table", () => {
+  const { computeUnifiedDiff } = loadFunctions(["computeUnifiedDiff"], {});
+  const lines = (count, name) => Array.from({ length: count }, (_, i) => `${name}${i}`);
+  // 4,000 x 4,000 cells are the bound: no line of one side is in the other, so
+  // the table gives every removal and then every addition.
+  const aligned = computeUnifiedDiff(lines(3999, "a"), lines(3999, "b"), "Base", "Target").split("\n");
+  assert.deepEqual(aligned.slice(2, 5), ["- a0", "- a1", "- a2"]);
+  assert.equal(aligned.length, 2 + 3999 * 2);
+  const positional = computeUnifiedDiff(lines(4000, "a"), lines(4000, "b"), "Base", "Target").split("\n");
+  assert.deepEqual(positional.slice(2, 6), ["- a0", "+ b0", "- a1", "+ b1"]);
+  assert.equal(positional.length, 2 + 4000 * 2);
+});
+
 test("cURL importer preserves explicit Content-Length, --request-target, and CRLF line continuations", () => {
   const c = loadFunctions(
     [
@@ -96,7 +121,7 @@ test("code exporters quote PowerShell methods, encode non-ASCII Python bodies, a
   assert.match(py, /data = "한글\\r\\nline2"\.encode\("utf-8"\)/);
 
   const quoted = c.shellQuote("a\r\nb'c\\d");
-  assert.equal(quoted, "$'a\\r\\nb\\'c\\\\d'");
+  assert.equal(quoted, "'a'$'\\x0d''\nb'\\''c\\d'");
   assert.deepEqual(Array.from(c.splitShellWords(quoted)), ["a\r\nb'c\\d"]);
 });
 
@@ -191,8 +216,8 @@ test("decoder JWT parser trims whitespace and hasher entropy/ruler stay bounded"
   assert.equal(hasherCtx.hasher.ruler("a".repeat(2049), 1), "");
 });
 
-test("TCP Replay marks host/port/TLS edits dirty and reloads when switching TCP connections", () => {
-  const nodes = new Map();
+test("TCP Replay marks host/port/TLS edits dirty and stays open when another TCP connection is chosen", async () => {
+  let nodes = new Map();
   function node() {
     return {
       value: "", checked: false, children: [], dataset: {}, listeners: {}, textContent: "",
@@ -221,20 +246,47 @@ test("TCP Replay marks host/port/TLS edits dirty and reloads when switching TCP 
   replay.load(rec1);
   assert.equal(document.getElementById("tcpReplayHost").value, "edited.example.com");
 
-  let onReplayCalls = 0;
-  const intercept = tcp.createInterceptController({
+  // Choosing a connection in the list is select(): the detail is none while
+  // the chosen record loads, so the panel passes through "no connection".
+  nodes = new Map();
+  const records = {
+    c1: { id: "c1", protocol: "tcp", target: "a.example.com:9000", status: "closed", chunks: [] },
+    c2: { id: "c2", protocol: "tcp", target: "b.example.com:9001", status: "closed", chunks: [] },
+    c3: { id: "c3", protocol: "udp", target: "a.example.com:5353", status: "closed", chunks: [] },
+  };
+  const controller = tcp.createController({
     document,
+    intercept: true,
     sessionId: () => "s1",
     readPath: (p) => p,
     writePath: (p) => p,
-    request: async () => ({ ok: true, status: 200, json: async () => ({ policy: { enabled: false, revision: 1, direction: "both" }, items: [] }) }),
-    onReplay: () => { onReplayCalls += 1; },
+    openSettings() {},
+    request: async (path) => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        const id = /\/api\/tcp\/connections\/([^/?]+)$/.exec(path)?.[1];
+        if (id) return records[id];
+        return path.endsWith("/pending") ? { items: [] } : { enabled: false, revision: 1, direction: "both" };
+      },
+    }),
   });
-  intercept.setConnection({ id: "c1", protocol: "tcp", target: "a.example.com:9000", status: "closed", chunks: [] });
+  const shows = (id) => document.getElementById(id).hidden === false;
+  await controller.select("c1");
   document.getElementById("tcpReplayTab").listeners.click();
-  assert.equal(onReplayCalls, 1);
-  intercept.setConnection({ id: "c2", protocol: "tcp", target: "b.example.com:9001", status: "closed", chunks: [] });
-  assert.equal(onReplayCalls, 2);
-  intercept.setConnection({ id: "c3", protocol: "udp", target: "a.example.com:5353", status: "closed", chunks: [] });
-  assert.equal(onReplayCalls, 2, "UDP records must not trigger TCP replay reload");
+  assert.equal(shows("tcpReplaySurface"), true);
+  assert.equal(document.getElementById("tcpReplayHost").value, "a.example.com");
+  await controller.select("c2");
+  assert.equal(shows("tcpReplaySurface"), true, "Replay stays open for the next TCP connection");
+  assert.equal(document.getElementById("tcpReplayHost").value, "b.example.com");
+  await controller.select("c3");
+  assert.equal(shows("tcpStreamSurface"), true, "a UDP connection has no Replay");
+  assert.equal(document.getElementById("tcpReplayHost").value, "b.example.com");
+  await controller.select("c1");
+  assert.equal(shows("tcpStreamSurface"), true, "Replay does not come back after a connection that had none");
+  document.getElementById("tcpReplayTab").listeners.click();
+  const loading = controller.select("c2");
+  document.getElementById("tcpStreamTab").listeners.click();
+  await loading;
+  assert.equal(shows("tcpStreamSurface"), true, "a tab picked while the connection loads is kept");
 });
