@@ -1392,7 +1392,11 @@ struct Waiting {
     template: Arc<ActiveTemplate>,
     block: usize,
     target: usize,
+    /// The request that carried the OAST URL: the exchange a finding shows.
     hop: Hop,
+    /// The last answer of the chain, when a redirect led on from `hop`: the
+    /// one the matchers read, as `judge` reads a chain last first.
+    last: Option<Hop>,
     values: HashMap<String, String>,
     number: usize,
     history: Vec<Option<Arc<ResponseView>>>,
@@ -1842,11 +1846,11 @@ impl Run {
                             continue;
                         }
                         let values = run.values();
-                        // Judge late OAST callbacks against the final redirect
-                        // hop, matching `judge()`'s order.
                         let waiting = (!oast_ids.is_empty()).then(|| {
+                            let redirected = hops.len() > 1;
                             (
-                                hops.last().cloned().expect("non-empty hops"),
+                                hops[0].clone(),
+                                redirected.then(|| hops[hops.len() - 1].clone()),
                                 values.clone(),
                             )
                         });
@@ -1862,7 +1866,7 @@ impl Run {
                             )
                             .await;
                         status |= judged.answered;
-                        if let (Some(watch), Some((hop, values))) = (&self.oast, waiting) {
+                        if let (Some(watch), Some((hop, last, values))) = (&self.oast, waiting) {
                             if judged.matched {
                                 watch.forget(&oast_ids);
                             } else {
@@ -1871,6 +1875,7 @@ impl Run {
                                     block: block_index,
                                     target: target_index,
                                     hop,
+                                    last,
                                     values,
                                     number: index + 1,
                                     history: history.clone(),
@@ -2370,8 +2375,9 @@ impl Run {
             &callback.remote_addr,
         );
         let results = tokio::task::spawn_blocking(move || {
-            let view = ResponseView::from_record(&judging.hop.record, vars, MAX_ACTIVE_BODY_BYTES)?
-                .with_request(request_text(&judging.hop.request), judging.values.clone())
+            let read = judging.last.as_ref().unwrap_or(&judging.hop);
+            let view = ResponseView::from_record(&read.record, vars, MAX_ACTIVE_BODY_BYTES)?
+                .with_request(request_text(&read.request), judging.values.clone())
                 .with_history(judging.number, judging.history.clone())
                 .with_interaction(interaction);
             Some(
@@ -3568,6 +3574,91 @@ mod tests {
             "{:?}",
             record.notes
         );
+    }
+
+    // A callback is judged with the last answer of a redirect chain, as any
+    // answer is. The request that carried the OAST URL is the first of the
+    // chain, and that is the exchange its finding has to show.
+    #[tokio::test]
+    async fn a_callbacks_finding_shows_the_request_that_carried_the_url() {
+        const REDIRECTED: &[(&str, &str)] = &[("oast-redirect", "id: example-oast-redirect\ninfo: {}\nhttp:\n  - method: POST\n    path: ['{{BaseURL}}/login']\n    redirects: true\n    body: 'u=http://{{interactsh-url}}/x'\n    matchers-condition: and\n    matchers:\n      - type: word\n        part: interactsh_protocol\n        words: [http]\n      - type: word\n        words: ['Welcome back']\n")];
+        for (history, kept) in [("matched", 1), ("all", 2)] {
+            let (address, log, server) = site(1, false).await;
+            let state = scan_state_with("oast-redirect", &[], REDIRECTED).await;
+            let session = state.session().await;
+            session
+                .oast
+                .pretend_interactsh("https://oast.example.com", &"c".repeat(20))
+                .await;
+            let started = start(
+                State(Arc::clone(&state)),
+                Json(request(
+                    session.id(),
+                    serde_json::json!({
+                        "targets": [format!("http://{address}")],
+                        "ids": ["example-oast-redirect"],
+                        "history": history, "acknowledged": true, "rate": 50,
+                    }),
+                )),
+            )
+            .await
+            .unwrap()
+            .0;
+            let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+            let job = || {
+                let jobs = session.template_scans.snapshot().jobs;
+                jobs.into_iter().find(|job| job.id == id).unwrap()
+            };
+            // Both answers are in before the callback comes.
+            wait_for("the chain to be judged", || job().recent.len() == 2).await;
+            let correlation = log
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|seen| {
+                    let rest = seen.body.strip_prefix("u=http://")?;
+                    Some(rest.split('.').next()?.to_string())
+                })
+                .unwrap();
+            session
+                .oast
+                .push(OastCallback {
+                    id: Uuid::new_v4(),
+                    received_at: Utc::now(),
+                    protocol: "http".into(),
+                    remote_addr: "192.0.2.10".into(),
+                    raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
+                    correlation_id: correlation.clone(),
+                })
+                .await;
+            wait_for("the callback to match", || job().matched == 1).await;
+            session.template_scans.stop(Some(id)).await;
+            server.abort();
+
+            let job = job();
+            let result = &job.results[0];
+            assert_eq!(result.method, "POST", "{history}");
+            assert!(result.url.ends_with("/login"), "{history}: {}", result.url);
+            let record = session.store.get(result.record_id).await.unwrap();
+            assert_eq!(
+                (record.method.as_str(), record.path.as_str()),
+                ("POST", "/login")
+            );
+            assert!(
+                record.request.body_preview.contains(&correlation),
+                "{history}"
+            );
+            assert!(record
+                .notes
+                .iter()
+                .any(|note| note == "OAST: http callback from 192.0.2.10."));
+            assert_eq!(session.store.len().await, kept, "{history}");
+            let finding = session.scanner.snapshot(None).await.remove(0);
+            assert_eq!(finding.record_id, result.record_id, "{history}");
+            assert_eq!(finding.path, "/login", "{history}");
+            let entry = job.recent.iter().find(|entry| entry.matched).unwrap();
+            assert_eq!(entry.record_id, Some(result.record_id), "{history}");
+        }
     }
 
     // A manual scan keeps every exchange in history, as Fuzzer does, so each
