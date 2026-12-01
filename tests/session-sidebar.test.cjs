@@ -1135,14 +1135,28 @@ test("a row begins with what the session is doing: a job running, one that ended
   assert.deepEqual(status("busy"), [" running", ' title="Running: Fuzzer"']);
 });
 
+test("traffic that arrives is one green in the top strip and in the list, in every theme", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
+  const rule = selector => css.match(new RegExp(`^${selector.replace(/[.:[\]="]/g, "\\$&")} \\{[^}]*\\}`, "m"))?.[0] || "";
+  // The colour of "running", which each light theme darkens for its ground. A
+  // theme's --success is its quiet tone for text: a steel grey in the default
+  // theme, where it made a proxy that listens look like one that does not.
+  for (const [selector, property] of [
+    [".proxy-status-indicator.online", "color"],
+    [".proxy-status-indicator.online .proxy-status-dot", "background"],
+    [".session-sidebar-status.receiving::before", "background"],
+  ]) {
+    assert.match(rule(selector), new RegExp(`\\{\\s*${property}: var\\(--toggle-run\\);\\s*\\}`), selector);
+  }
+  assert.match(css, /^:root \{[^}]*--toggle-run: #50c878;/m, "green on the default ground");
+});
+
 test("the mark is in the column of a group's caret, and the rows run the list's width", () => {
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
   const rule = selector => css.match(new RegExp(`^${selector.replace(/[.:[\]="]/g, "\\$&")} \\{[^}]*\\}`, "m"))?.[0] || "";
   assert.match(rule(".session-sidebar-group-list"), /padding: 0;/, "no indent: the mark's place is the indent");
   // The place is as wide as a folder's icon, which is in the same column.
   assert.match(rule(".session-sidebar-status"), /flex: none;[^}]*width: 14px;[^}]*height: 14px;/);
-  // The green of the proxy indicator, which says the same of the session on screen.
-  assert.match(rule(".session-sidebar-status.receiving::before"), /background: #50c878;/);
   assert.match(rule(".session-sidebar-status.finished::before"), /background: var\(--point\);/);
   assert.match(rule(".session-sidebar-status.paused::before"), /background: var\(--toggle-warn\);/);
   // A dot is smaller than its place and in the middle of it: a quiet signal,

@@ -825,12 +825,15 @@ code {
   transition: background 0.16s;
 }
 
+/* Green, the colour of running. A theme's --success is its quiet tone for
+   text, a steel grey in the default theme: a proxy that listens looked like
+   one that does not. */
 .proxy-status-indicator.online .proxy-status-dot {
-  background: var(--success);
+  background: var(--toggle-run);
 }
 
 .proxy-status-indicator.online {
-  color: var(--success);
+  color: var(--toggle-run);
 }
 
 .proxy-status-indicator.offline .proxy-status-dot {
@@ -1596,7 +1599,7 @@ summary {
 /* Traffic reaches it: the green of the proxy indicator, which says the same
    of the session on screen. */
 .session-sidebar-status.receiving::before {
-  background: #50c878;
+  background: var(--toggle-run);
 }
 
 /* A job that ended while another session was open. */
