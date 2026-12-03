@@ -10975,6 +10975,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // A window asks for the activity rows every few seconds, and for the list
+    // only when the rows differ from it. The group is in them, so a window
+    // learns of a move that sniper-cli or an agent made.
+    #[tokio::test]
+    async fn the_activity_rows_say_which_group_a_session_is_in() {
+        let (state, data_dir) = test_state("session-activity-group");
+        let moved = state
+            .create_inactive_session(Some("moved".into()))
+            .await
+            .unwrap()
+            .id;
+        let group = || {
+            let state = state.clone();
+            async move {
+                let (_, body) =
+                    api_route_response(state, reqwest::Method::GET, "/api/sessions/activity", None)
+                        .await;
+                let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+                let row = rows
+                    .into_iter()
+                    .find(|row| row["id"] == moved.to_string())
+                    .unwrap();
+                // No group is no field, as in the list.
+                row.get("group").cloned()
+            }
+        };
+        assert_eq!(group().await, None);
+        for (path, sent, kept) in [
+            (
+                format!("/api/sessions/{moved}/group"),
+                serde_json::json!({ "group": "acme" }),
+                Some(serde_json::json!("acme")),
+            ),
+            (
+                "/api/session-groups/rename".to_string(),
+                serde_json::json!({ "from": "acme", "to": "lab" }),
+                Some(serde_json::json!("lab")),
+            ),
+            (
+                format!("/api/sessions/{moved}/group"),
+                serde_json::json!({ "group": null }),
+                None,
+            ),
+        ] {
+            let (status, body) =
+                api_route_json(state.clone(), reqwest::Method::POST, &path, sent).await;
+            assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+            assert_eq!(group().await, kept, "after {path}");
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn a_session_port_opens_and_closes_over_the_api() {
         let (state, data_dir) = test_state("session-port-routes");

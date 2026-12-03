@@ -112,6 +112,29 @@ test("sessions created, renamed or deleted elsewhere are read again", () => {
   assert.equal(f.reloads.length, 1);
 });
 
+test("a session that an agent moves to another group, into one or out of one is read again", () => {
+  const start = () => fixture({
+    sessions: [session("a", "01", { group: "acme" }), session("b", "02", { group: "lab" }), session("c", "03")],
+    activeId: "c",
+  });
+  // A row carries the group its session is in, and none for a session in no group.
+  const rows = groups => ["a", "b", "c"].map(id => ({
+    id, name: `Session ${id}`, running: [], held: 0, ...(groups[id] ? { group: groups[id] } : {}),
+  }));
+  let f = start();
+  f.context.applySessionActivity(rows({ a: "acme", b: "lab" }));
+  assert.equal(f.reloads.length, 0, "the groups the list has are not read again");
+  // `sniper-cli session group set` put the only session of acme in lab.
+  f.context.applySessionActivity(rows({ a: "lab", b: "lab" }));
+  assert.deepEqual(f.reloads.map(options => options.preserveWorkspaceOwner), [true]);
+  f = start();
+  f.context.applySessionActivity(rows({ b: "lab" }));
+  assert.equal(f.reloads.length, 1, "taken out of its group");
+  f = start();
+  f.context.applySessionActivity(rows({ a: "acme", b: "lab", c: "lab" }));
+  assert.equal(f.reloads.length, 1, "put into a group");
+});
+
 test("a hidden sidebar draws nothing and its button offers to show it", () => {
   const f = fixture({ sessions: [session("a", "01")], activeId: "a", hidden: true });
   f.context.renderSessionSidebar();

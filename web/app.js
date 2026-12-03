@@ -11421,6 +11421,8 @@ function applySessionActivity(entries) {
       // A browser Sniper opened sends to the session and still runs.
       browser: entry.browser === true,
       capturePaused: entry.capture_paused === true,
+      // No field for a session in no group.
+      group: typeof entry.group === "string" ? entry.group : "",
       // The relay listeners the session has on: where each listens, where it
       // relays to, and whether it started.
       tcp: (Array.isArray(entry.tcp) ? entry.tcp : [])
@@ -11450,10 +11452,14 @@ function applySessionActivity(entries) {
     // traffic reaches the session, and no reset follows a change of feed.
     if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.sessionFeedChanged();
   }
-  // sniper-cli and agents create, rename and delete sessions too.
-  const listed = new Map(state.sessions.map((session) => [session.id, session.name]));
-  if (!sessionListRefresh
-    && (listed.size !== next.size || [...next].some(([id, entry]) => listed.get(id) !== entry.name))) {
+  // sniper-cli and agents create, rename and delete sessions too, and move
+  // them between groups.
+  const listed = new Map(state.sessions.map((session) => [session.id, session]));
+  const differs = ([id, entry]) => {
+    const session = listed.get(id);
+    return session?.name !== entry.name || (session.group || "") !== entry.group;
+  };
+  if (!sessionListRefresh && (listed.size !== next.size || [...next].some(differs))) {
     sessionListRefresh = loadSessions({ preserveWorkspaceOwner: true })
       .catch((error) => console.error(error))
       .finally(() => { sessionListRefresh = null; });
