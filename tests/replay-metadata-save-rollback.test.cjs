@@ -87,17 +87,21 @@ for (const [kind, initial, attempted] of [
 }
 
 for (const kind of ["pin", "label"]) {
-  test(`${kind} rejected revision keeps the existing conflict barrier`, async () => {
-    const f = setup(kind), initial = f.value();
-    f.edit(kind === "pin" ? true : "local");
+  test(`${kind} rejected revision is kept and saved again on the newer workspace`, async () => {
+    const f = setup(kind), initial = f.value(), attempted = kind === "pin" ? true : "local";
+    f.edit(attempted);
     f.requests[0].resolve({ ok: false, status: 409, json: async () => f.remoteValue(initial, 12) });
     await settled();
-    assert.equal(f.value(), initial);
-    assert.equal(f.context.workspaceSaveConflictPending, true);
-    assert.equal(f.context.workspaceSaveDirty, true);
-    assert.equal(f.context.workspaceUnloadPayload(f.context.snapshotWorkspaceState()), null);
-    await f.context.flushQueuedWorkspaceStateSave();
-    assert.equal(f.requests.length, 1);
+    assert.equal(f.value(), attempted);
+    assert.equal(f.requests.length, 2);
+    const again = JSON.parse(f.requests[1].options.body);
+    assert.equal(again.revision, 12);
+    assert.equal(again.replay.tabs[0][f.key], attempted);
+    f.succeed(1, { session_id: "session-a", revision: 13 });
+    await settled();
+    assert.equal(f.value(), attempted);
+    assert.equal(f.context.workspaceSaveConflictPending, false);
+    assert.deepEqual(f.errors, []);
   });
 
   test(`${kind} keeps the pending desired value after an unrelated newer workspace revision`, async () => {

@@ -155,11 +155,15 @@ test('failure keeps conflict latest, cancels timers and blocks autosave and unlo
   assert.match(f.toasts.at(-1)[0], /restored locally; changes are unsaved/);
 });
 
-test('409 close failure preserves server latest while recovering only its tab', async () => {
-  const f = setup(), closing = f.context.closeRepeaterTab(f.a.id), latest = f.remote([f.b], 17);
-  f.requests[0].resolve({ ok: false, status: 409, json: async () => latest }); await closing;
-  assert.equal(f.context.workspaceSaveConflictLatest, latest);
-  assert.equal(f.state.replayTabs.includes(f.a), true); assert.equal(f.context.workspaceSaveConflictPending, true);
+test('a close refused by a newer workspace is saved again on it', async () => {
+  const f = setup(), closing = f.context.closeRepeaterTab(f.a.id), latest = f.remote([f.a, f.b], 17);
+  f.requests[0].resolve({ ok: false, status: 409, json: async () => latest });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.requests.length, 2);
+  const again = JSON.parse(f.requests[1].options.body);
+  assert.equal(again.revision, 17); assert.deepEqual(again.replay.tabs.map(t => t.id), [f.b.id]);
+  f.succeed(1, { session_id: 'session-a', revision: 18 }); await closing;
+  assert.equal(f.state.replayTabs.includes(f.a), false); assert.equal(f.context.workspaceSaveConflictPending, false);
 });
 
 for (const cap of [false, true]) {

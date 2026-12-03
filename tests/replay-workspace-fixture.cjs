@@ -29,7 +29,7 @@ const functions = [
   "snapshotReplayTabsState", "cloneReplayTabState", "cloneRepeaterHistoryEntry", "restoreReplayTabsState",
   "scheduleWorkspaceStateSave", "flushQueuedWorkspaceStateSave", "runQueuedWorkspaceStateSaves", "saveWorkspaceState",
   "flushWorkspaceState", "clearBypassableWorkspaceConflict", "isActiveSessionChangedConflict", "isTooManyReplayTabsError",
-  "showWorkspaceConflictError", "reconcileWorkspaceConflict",
+  "showWorkspaceConflictError", "reconcileWorkspaceConflict", "handleReplayWorkspaceRevisionConflict",
   "flushWorkspaceStateOnUnload", "requestWorkspaceUnloadPrompt", "workspaceUnloadPayload", "utf8ByteLength",
 ];
 function deferred() {

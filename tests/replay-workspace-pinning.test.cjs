@@ -122,21 +122,22 @@ for (const pinned of [false, true]) for (const revision of [11, 12]) {
   });
 }
 
-test("a racing pin save rejected with 409 keeps the existing persistent conflict policy", async () => {
+test("a racing pin save rejected with 409 keeps the pin and saves it on the newer workspace", async () => {
   const f = setup(); f.a.pinned = true;
   f.context.scheduleWorkspaceStateSave();
   const saving = f.context.flushQueuedWorkspaceStateSave();
-  const latest = remotePin(f, false, 12);
-  f.requests[0].resolve({ ok: false, status: 409, json: async () => latest });
+  f.requests[0].resolve({ ok: false, status: 409, json: async () => remotePin(f, false, 12) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.requests.length, 2);
+  const again = JSON.parse(f.requests[1].options.body);
+  assert.equal(again.revision, 12);
+  assert.equal(again.replay.tabs.find(tab => tab.id === f.a.id).pinned, true);
+  f.succeed(1, { session_id: "session-a", revision: 13 });
   await saving;
   assert.equal(f.a.pinned, true);
-  assert.equal(f.state.workspaceRevision, 10);
-  assert.equal(f.context.workspaceSaveConflictPending, true);
-  assert.equal(f.context.workspaceSaveDirty, true);
-  assert.equal(f.context.workspaceUnloadPayload(f.context.snapshotWorkspaceState()), null);
-  await f.adopt(remotePin(f, false, 13));
-  assert.equal(f.requests.length, 1, "later external state cannot silently clear a conflict");
-  assert.equal(f.notices.length, 1);
+  assert.equal(baseline(f).pinned, true);
+  assert.equal(f.context.workspaceSaveConflictPending, false);
+  assert.equal(f.notices.length, 0);
 });
 
 test("external HTTP pin adoption does not touch WebSocket pin or live objects", async () => {
