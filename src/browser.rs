@@ -403,9 +403,15 @@ impl Driver {
             // Gives this instance its own name so `ego-browser` can be pointed at it
             // instead of at the user's everyday ego. It costs nothing, so it is
             // always set, which keeps an agent from reaching the wrong instance.
+            // Every session has a profile of its own, and ego starts each new one
+            // on its onboarding, which asks again for setup the user already
+            // did and offers to import everyday browser data into a test
+            // profile. `--skip-onboarding` is not documented; it is a switch
+            // ego lite 0.6.4 carries, and Chromium ignores a switch it lacks.
             Driver::EgoCli => server_name
                 .map(|name| format!("--ego-server-name={name}"))
                 .into_iter()
+                .chain(["--skip-onboarding".to_string()])
                 .collect(),
             // Aside's CLI documents no way to name or choose an instance.
             Driver::AsideCli => Vec::new(),
@@ -2575,12 +2581,20 @@ mod tests {
         for agent in [false, true] {
             assert_eq!(
                 Driver::EgoCli.launch_args(agent, Some("sniper-8080"), None),
-                vec!["--ego-server-name=sniper-8080".to_string()],
+                vec![
+                    "--ego-server-name=sniper-8080".to_string(),
+                    "--skip-onboarding".to_string()
+                ],
                 "ego is named whether or not an agent was asked for, so an agent can \
                  never be pointed at the user's own instance by omission"
             );
         }
-        assert!(Driver::EgoCli.launch_args(true, None, None).is_empty());
+        assert_eq!(
+            Driver::EgoCli.launch_args(true, None, None),
+            vec!["--skip-onboarding".to_string()],
+            "every session's profile is new to ego, which would otherwise start each \
+             one on its onboarding"
+        );
         assert_eq!(
             Driver::BrowserosMcp.launch_args(true, None, Some(5000)),
             vec!["--browseros-server-port=5000".to_string()]
