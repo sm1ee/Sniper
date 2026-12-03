@@ -128,6 +128,11 @@ Changes that must land in more than one place:
   `session_id`, and do not send `expected_active_session_id`. `sessionFeed(id)`
   says how traffic reaches a session; ask it, not `session.active`, before
   offering an action the server refuses for a fed session.
+- **What `sniper-cli` can change in a session's row** must be in the activity
+  rows (`SessionActivity` in `src/session.rs`). A window asks for those every
+  few seconds and reads the list again only when a row differs from it
+  (`applySessionActivity` in `web/app.js`). The name and the group are
+  compared; a field in the list alone shows its old value until a reload.
 - **A new workspace section** must also be adopted in `adoptExternalWorkspace`
   (`web/app.js`). The app saves the whole workspace at the revision it last
   adopted, so a section it does not adopt puts back what another writer, such

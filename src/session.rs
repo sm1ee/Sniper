@@ -166,6 +166,11 @@ pub struct SessionActivity {
     /// Whether HTTP capture is currently paused for this session.
     #[serde(default)]
     pub capture_paused: bool,
+    /// The group the session is in, as in the list. A window reads the list
+    /// again when a row differs from it, which is how it learns of a move
+    /// that sniper-cli or an agent made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// A relay listener of a session, for the session list.

@@ -58,24 +58,82 @@ test("Reload keeps the Fuzzer edited here over another writer's Fuzzer", async (
   assert.equal(f.context.snapshotWorkspaceState().fuzzer.payloads_text, "local-draft");
 });
 
-test("Reload after a refused save brings in a tab opened elsewhere and keeps the local edit", async () => {
+test("Reload after a refused send brings in a tab opened elsewhere and keeps the local edit", async () => {
   const { f, tabs: [a] } = seeded("a");
   const theirs = f.context.createReplayTab({ customLabel: "opened elsewhere", requestText: "GET /cli HTTP/1.1\r\nHost: example.com\r\n\r\n" });
   f.state.replayTabs = f.state.replayTabs.filter(tab => tab.id !== theirs.id);
   const latest = f.remote([plain(f.context.workspaceSaveCommittedSnapshot.replay.tabs[0]), theirs], 11);
   a.customLabel = "local label";
-  f.context.scheduleWorkspaceStateSave();
-  const saving = f.context.flushQueuedWorkspaceStateSave();
-  f.requests[0].resolve({ ok: false, status: 409, json: async () => latest });
-  await saving;
+  // A send is not repeated for the operator, so its refusal still waits for Reload.
+  f.context.handleReplayWorkspaceRevisionConflict(latest);
   assert.equal(f.context.workspaceSaveConflictPending, true);
-  assert.match(f.notices.at(-1).message, /changed elsewhere/);
+  assert.match(f.notices.at(-1).message, /changed elsewhere .*the replay was not sent/);
 
   await reload(f, latest);
   assert.equal(f.context.workspaceSaveConflictPending, false);
   assert.equal(f.state.workspaceRevision, 11);
   assert.deepEqual([...f.state.replayTabs.map(tab => tab.id)], [a.id, theirs.id]);
   assert.equal(a.customLabel, "local label");
+});
+
+// A save refused only because sniper-cli or another window saved first is the
+// race the workspace_state event lost. Had the event come first, the window
+// would have taken that workspace without a word; it does the same now, then
+// saves again. The notice stayed up while an agent kept opening tabs.
+const settled = () => new Promise(resolve => setImmediate(resolve));
+
+async function refuseFirstSave(f, latest) {
+  f.context.scheduleWorkspaceStateSave();
+  const saving = f.context.flushQueuedWorkspaceStateSave();
+  f.requests.at(-1).resolve({ ok: false, status: 409, json: async () => latest });
+  await settled();
+  return { saving };
+}
+
+test("a save another writer beat takes that writer's workspace and saves again, with no notice", async () => {
+  const { f, tabs: [a] } = seeded("a");
+  const theirs = f.context.createReplayTab({ customLabel: "opened elsewhere", requestText: "GET /cli HTTP/1.1\r\nHost: example.com\r\n\r\n" });
+  f.state.replayTabs = f.state.replayTabs.filter(tab => tab.id !== theirs.id);
+  a.pinned = true;
+  const { saving } = await refuseFirstSave(f, f.remote([plain(f.context.workspaceSaveCommittedSnapshot.replay.tabs[0]), theirs], 11));
+  assert.equal(f.requests.length, 2, "saved again, without reading the workspace the refusal carried");
+  const again = JSON.parse(f.requests[1].options.body);
+  assert.equal(again.revision, 11);
+  assert.deepEqual(again.replay.tabs.map(tab => [tab.id, tab.pinned]), [[a.id, true], [theirs.id, false]]);
+  f.succeed(1, { session_id: "session-a", revision: 12 });
+  await saving;
+  assert.equal(f.context.workspaceSaveConflictPending, false);
+  assert.equal(f.state.workspaceRevision, 12);
+  assert.deepEqual(f.notices, []);
+});
+
+test("a save refused after its event already brought the newer workspace saves again", async () => {
+  const { f, tabs: [a] } = seeded("a");
+  a.pinned = true;
+  f.context.scheduleWorkspaceStateSave();
+  const saving = f.context.flushQueuedWorkspaceStateSave();
+  const latest = f.remote([plain(f.context.workspaceSaveCommittedSnapshot.replay.tabs[0])], 11);
+  await f.adopt(latest);
+  assert.equal(f.state.workspaceRevision, 11);
+  f.requests[0].resolve({ ok: false, status: 409, json: async () => latest });
+  await settled();
+  assert.equal(f.requests.length, 3);
+  assert.equal(JSON.parse(f.requests[2].options.body).revision, 11);
+  f.succeed(2, { session_id: "session-a", revision: 12 });
+  await saving;
+  assert.equal(f.context.workspaceSaveConflictPending, false);
+  assert.deepEqual(f.notices, []);
+});
+
+test("a refused save stops at a tab edited here and closed elsewhere, as the event would", async () => {
+  const { f, tabs: [a, b] } = seeded("a", "b");
+  a.customLabel = "edited here";
+  await (await refuseFirstSave(f, f.remote([b], 11))).saving;
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.context.workspaceSaveConflictPending, true);
+  assert.equal(f.state.workspaceRevision, 10);
+  assert.match(f.notices.at(-1).message, /closed elsewhere/);
+  assert.equal(f.notices.at(-1).reload, true);
 });
 
 test("a save that may have committed offers no Reload and Reload does nothing", async () => {

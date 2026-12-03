@@ -155,8 +155,10 @@ for (const [description, payload, status] of [
   });
 }
 
-test("ordinary 409 keeps the conflict barrier and offers Reload", async () => {
-  const f = setup(), latest = f.remote([f.a], 11), result = startSave(f);
+// A 409 that brings a newer workspace is followed and saved again
+// (workspace-conflict-reload.test.cjs); one that brings none cannot be.
+test("a 409 that brings no newer workspace keeps the conflict barrier and offers Reload", async () => {
+  const f = setup(), latest = f.remote([f.a], 10), result = startSave(f);
   f.fail(0, latest, 409);
   const error = await result;
   assert.equal(error.name, "WorkspaceStateConflictError");

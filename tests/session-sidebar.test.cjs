@@ -112,6 +112,29 @@ test("sessions created, renamed or deleted elsewhere are read again", () => {
   assert.equal(f.reloads.length, 1);
 });
 
+test("a session that an agent moves to another group, into one or out of one is read again", () => {
+  const start = () => fixture({
+    sessions: [session("a", "01", { group: "acme" }), session("b", "02", { group: "lab" }), session("c", "03")],
+    activeId: "c",
+  });
+  // A row carries the group its session is in, and none for a session in no group.
+  const rows = groups => ["a", "b", "c"].map(id => ({
+    id, name: `Session ${id}`, running: [], held: 0, ...(groups[id] ? { group: groups[id] } : {}),
+  }));
+  let f = start();
+  f.context.applySessionActivity(rows({ a: "acme", b: "lab" }));
+  assert.equal(f.reloads.length, 0, "the groups the list has are not read again");
+  // `sniper-cli session group set` put the only session of acme in lab.
+  f.context.applySessionActivity(rows({ a: "lab", b: "lab" }));
+  assert.deepEqual(f.reloads.map(options => options.preserveWorkspaceOwner), [true]);
+  f = start();
+  f.context.applySessionActivity(rows({ b: "lab" }));
+  assert.equal(f.reloads.length, 1, "taken out of its group");
+  f = start();
+  f.context.applySessionActivity(rows({ a: "acme", b: "lab", c: "lab" }));
+  assert.equal(f.reloads.length, 1, "put into a group");
+});
+
 test("a hidden sidebar draws nothing and its button offers to show it", () => {
   const f = fixture({ sessions: [session("a", "01")], activeId: "a", hidden: true });
   f.context.renderSessionSidebar();
@@ -1135,14 +1158,28 @@ test("a row begins with what the session is doing: a job running, one that ended
   assert.deepEqual(status("busy"), [" running", ' title="Running: Fuzzer"']);
 });
 
+test("traffic that arrives is one green in the top strip and in the list, in every theme", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
+  const rule = selector => css.match(new RegExp(`^${selector.replace(/[.:[\]="]/g, "\\$&")} \\{[^}]*\\}`, "m"))?.[0] || "";
+  // The colour of "running", which each light theme darkens for its ground. A
+  // theme's --success is its quiet tone for text: a steel grey in the default
+  // theme, where it made a proxy that listens look like one that does not.
+  for (const [selector, property] of [
+    [".proxy-status-indicator.online", "color"],
+    [".proxy-status-indicator.online .proxy-status-dot", "background"],
+    [".session-sidebar-status.receiving::before", "background"],
+  ]) {
+    assert.match(rule(selector), new RegExp(`\\{\\s*${property}: var\\(--toggle-run\\);\\s*\\}`), selector);
+  }
+  assert.match(css, /^:root \{[^}]*--toggle-run: #50c878;/m, "green on the default ground");
+});
+
 test("the mark is in the column of a group's caret, and the rows run the list's width", () => {
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
   const rule = selector => css.match(new RegExp(`^${selector.replace(/[.:[\]="]/g, "\\$&")} \\{[^}]*\\}`, "m"))?.[0] || "";
   assert.match(rule(".session-sidebar-group-list"), /padding: 0;/, "no indent: the mark's place is the indent");
   // The place is as wide as a folder's icon, which is in the same column.
   assert.match(rule(".session-sidebar-status"), /flex: none;[^}]*width: 14px;[^}]*height: 14px;/);
-  // The green of the proxy indicator, which says the same of the session on screen.
-  assert.match(rule(".session-sidebar-status.receiving::before"), /background: #50c878;/);
   assert.match(rule(".session-sidebar-status.finished::before"), /background: var\(--point\);/);
   assert.match(rule(".session-sidebar-status.paused::before"), /background: var\(--toggle-warn\);/);
   // A dot is smaller than its place and in the middle of it: a quiet signal,

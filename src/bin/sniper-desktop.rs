@@ -1897,6 +1897,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // A child process started just before the quit stopped the listeners
+    // holds a copy of each until it runs its program, as a Linux
+    // `posix_spawn` does for a moment, and the copy still answers on the
+    // port. The quit tried each port once, found it taken, and left the proxy
+    // offline: the test above failed on Linux beside the one that runs `open`.
+    #[test]
+    #[cfg(unix)]
+    fn a_quit_stopped_by_a_failed_save_brings_back_listeners_a_child_still_holds() {
+        use std::io::{Read, Write};
+        use std::os::unix::process::CommandExt;
+
+        let _listeners = LISTENER_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root =
+            std::env::temp_dir().join(format!("sniper-desktop-quit-held-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 32,
+                max_transaction_entries: 32,
+                body_preview_bytes: 4096,
+                data_dir: root.clone(),
+            })
+            .unwrap(),
+        );
+        let (proxy_addr, session_dir, agent, opened) = runtime.block_on(async {
+            let start = state.get_active_proxy_addr().await;
+            sniper::proxy::rebind_proxy(state.clone(), start)
+                .await
+                .unwrap();
+            let agent = state
+                .create_inactive_session(Some("agent".to_string()))
+                .await
+                .unwrap()
+                .id;
+            let opened = state.open_session_port(agent).await.unwrap();
+            (
+                state.get_active_proxy_addr().await,
+                state.session().await.storage_dir().to_path_buf(),
+                agent,
+                opened,
+            )
+        });
+        let held = session_dir.with_extension("held");
+        std::fs::rename(&session_dir, &held).unwrap();
+        std::fs::write(&session_dir, b"storage unavailable").unwrap();
+
+        // The child says when it exists, then waits before its exec.
+        let (forked, mut told) = std::os::unix::net::UnixStream::pair().unwrap();
+        let child = std::thread::spawn(move || {
+            let mut command = std::process::Command::new("/usr/bin/true");
+            // SAFETY: the closure runs in the forked child, where it only
+            // writes to a socket and sleeps.
+            unsafe {
+                command.pre_exec(move || {
+                    (&forked).write_all(&[1])?;
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    Ok(())
+                });
+            }
+            command.status()
+        });
+        told.read_exact(&mut [0]).unwrap();
+
+        persist_desktop_session_state(&runtime, &state).unwrap_err();
+
+        assert!(state.is_proxy_online());
+        assert_eq!(state.session_port_status(agent), opened);
+        assert!(child.join().unwrap().unwrap().success());
+        runtime.block_on(async {
+            tokio::net::TcpStream::connect(proxy_addr)
+                .await
+                .expect("the proxy listener answers again after the quit was stopped");
+            state.close_session_port(agent).await.unwrap();
+            state.abort_proxy_task().await;
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn desktop_persist_aborts_proxy_task_before_returning_success() {
         let _listeners = LISTENER_TESTS

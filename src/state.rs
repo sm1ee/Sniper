@@ -1064,7 +1064,8 @@ impl AppState {
         };
         let main_port = self.get_active_proxy_addr().await.port();
         let mut activity = Vec::new();
-        for summary in self.sessions.summaries() {
+        for listing in self.sessions.listings() {
+            let summary = listing.summary;
             let (running, held) = match loaded.get(&summary.id) {
                 Some(session) => session.activity().await,
                 None => (Vec::new(), 0),
@@ -1091,6 +1092,7 @@ impl AppState {
                 proxy_port_open: port.open,
                 tcp,
                 capture_paused,
+                group: listing.group,
             });
         }
         activity

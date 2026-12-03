@@ -4112,15 +4112,21 @@ function fuzzerWorkspaceChanged(left, right) {
 // CLI-closed tab, or the Fuzzer as it was before the CLI changed it, back.
 // `keepLocal` is reconcileWorkspaceConflict's Reload: it runs during a conflict
 // and keeps the local side of the two conflicts below instead of stopping.
-async function adoptExternalWorkspace({ keepLocal = false } = {}) {
+// `given` is a workspace already in hand, the one a refused save brought back.
+async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) {
   if (!workspaceLoaded || (workspaceSaveConflictPending && !keepLocal)) return;
   const sessionId = currentSessionId();
   if (!sessionId) return;
   const stateGeneration = workspaceStateGeneration;
-  const loadGeneration = ++workspaceExternalLoadGeneration;
-  const response = await fetch(sessionQueryPath("/api/workspace-state", sessionId));
-  if (!response.ok) return;
-  const snapshot = await response.json();
+  // A workspace in hand does not retire a read still on its way, which may
+  // bring a newer one; the revision check below keeps an older one out.
+  const loadGeneration = given ? workspaceExternalAppliedGeneration : ++workspaceExternalLoadGeneration;
+  let snapshot = given;
+  if (!snapshot) {
+    const response = await fetch(sessionQueryPath("/api/workspace-state", sessionId));
+    if (!response.ok) return;
+    snapshot = await response.json();
+  }
   if (
     !workspaceLoaded || (workspaceSaveConflictPending && !keepLocal)
     || sessionId !== currentSessionId() || stateGeneration !== workspaceStateGeneration
@@ -4910,6 +4916,20 @@ async function runQueuedWorkspaceStateSaves(options = {}) {
           flushQueuedWorkspaceStateSave().catch((error) => console.error(error));
         }, 1000);
         throw error;
+      }
+      // Refused only because sniper-cli or another window saved first: the race
+      // that writer's workspace_state event lost. Take its workspace as the
+      // event would and save again on top of it. A real conflict found there
+      // stops with its own notice, as it does for the event.
+      if (!error.commitUncertain && !isActiveSessionChangedConflict(error.latest)) {
+        if (Array.isArray(error.latest?.replay?.tabs)) await adoptExternalWorkspace({ given: error.latest });
+        if (stateGeneration !== workspaceStateGeneration || sessionId !== currentSessionId()
+          || workspaceSaveConflictPending) return;
+        // ponytail: each pass needs a newer revision, so this ends when the other writer stops.
+        if (state.workspaceRevision > snapshot.revision) {
+          workspaceSaveDirty = true;
+          continue;
+        }
       }
       workspaceSaveConflictPending = true;
       workspaceSaveConflictLatest = error.latest || null;
@@ -11421,6 +11441,8 @@ function applySessionActivity(entries) {
       // A browser Sniper opened sends to the session and still runs.
       browser: entry.browser === true,
       capturePaused: entry.capture_paused === true,
+      // No field for a session in no group.
+      group: typeof entry.group === "string" ? entry.group : "",
       // The relay listeners the session has on: where each listens, where it
       // relays to, and whether it started.
       tcp: (Array.isArray(entry.tcp) ? entry.tcp : [])
@@ -11450,10 +11472,14 @@ function applySessionActivity(entries) {
     // traffic reaches the session, and no reset follows a change of feed.
     if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.sessionFeedChanged();
   }
-  // sniper-cli and agents create, rename and delete sessions too.
-  const listed = new Map(state.sessions.map((session) => [session.id, session.name]));
-  if (!sessionListRefresh
-    && (listed.size !== next.size || [...next].some(([id, entry]) => listed.get(id) !== entry.name))) {
+  // sniper-cli and agents create, rename and delete sessions too, and move
+  // them between groups.
+  const listed = new Map(state.sessions.map((session) => [session.id, session]));
+  const differs = ([id, entry]) => {
+    const session = listed.get(id);
+    return session?.name !== entry.name || (session.group || "") !== entry.group;
+  };
+  if (!sessionListRefresh && (listed.size !== next.size || [...next].some(differs))) {
     sessionListRefresh = loadSessions({ preserveWorkspaceOwner: true })
       .catch((error) => console.error(error))
       .finally(() => { sessionListRefresh = null; });
