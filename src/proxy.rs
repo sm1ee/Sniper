@@ -265,6 +265,24 @@ pub async fn bind_proxy_listener(addr: SocketAddr) -> std::io::Result<TcpListene
     crate::session_ports::bind_exclusive(addr).await
 }
 
+/// `bind_proxy_listener` for a port that may have been the listener's a
+/// moment ago, tried again for a while. macOS may not release such a port at
+/// once, and a child process started just before the old listener closed
+/// holds a copy of it until it runs its program, as a Linux `posix_spawn`
+/// does for a moment; the copy answers on the port until then.
+async fn bind_proxy_listener_again(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let mut tries = 1;
+    loop {
+        match bind_proxy_listener(addr).await {
+            Err(_) if tries < 10 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Try to rebind the proxy listener to a new address at runtime.
 /// On success: aborts old proxy task, spawns new one, updates active_proxy_addr.
 /// On failure: attempts to restore the old listener; returns the error message.
@@ -325,27 +343,7 @@ pub async fn rebind_proxy_locked(
     // client. Kept until the address is the main listener's.
     let announced = state.own_listeners().announce(new_addr);
 
-    // Bind the new address with SO_REUSEADDR.
-    // Retry a few times because macOS may not release the port instantly
-    // after the old TcpListener is dropped.
-    let bind_result = {
-        let mut last_err = None;
-        let mut listener = None;
-        for attempt in 0..10 {
-            if attempt > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            match bind_proxy_listener(new_addr).await {
-                Ok(l) => {
-                    listener = Some(l);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        listener.ok_or_else(|| last_err.unwrap())
-    };
-    let listener = match bind_result {
+    let listener = match bind_proxy_listener_again(new_addr).await {
         Ok(l) => l,
         Err(bind_err) => {
             // New bind failed — try to restore the old listener
@@ -439,7 +437,7 @@ async fn restart_proxy_listener_on_current_addr(
     state: Arc<AppState>,
     addr: SocketAddr,
 ) -> std::result::Result<(), String> {
-    let listener = bind_proxy_listener(addr)
+    let listener = bind_proxy_listener_again(addr)
         .await
         .map_err(|error| format!("Could not bind to {addr} ({error})"))?;
     let bound_addr = listener
