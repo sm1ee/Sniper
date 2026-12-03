@@ -386,12 +386,20 @@ impl Driver {
         })
     }
 
+    /// Whether this machine has been through the driver's own first-run setup.
+    /// ego registers `ego-browser` when its setup ends, and nothing else does.
+    fn first_run_done(self) -> bool {
+        self != Driver::EgoCli || command_found("ego-browser")
+    }
+
     /// The switches this driver adds so that something can drive the browser.
+    /// `first_run_done` is `first_run_done()`, asked once per launch.
     fn launch_args(
         self,
         agent: bool,
         server_name: Option<&str>,
         own_port: Option<u16>,
+        first_run_done: bool,
     ) -> Vec<String> {
         match self {
             // Port 0 lets the OS pick, and the browser writes the choice to
@@ -406,12 +414,15 @@ impl Driver {
             // Every session has a profile of its own, and ego starts each new one
             // on its onboarding, which asks again for setup the user already
             // did and offers to import everyday browser data into a test
-            // profile. `--skip-onboarding` is not documented; it is a switch
-            // ego lite 0.6.4 carries, and Chromium ignores a switch it lacks.
+            // profile. It is skipped only once it has registered `ego-browser`:
+            // someone who opens ego only from here would otherwise never get
+            // the command an agent drives it with. `--skip-onboarding` is not
+            // documented; it is a switch ego lite 0.6.4 carries, and Chromium
+            // ignores a switch it lacks.
             Driver::EgoCli => server_name
                 .map(|name| format!("--ego-server-name={name}"))
                 .into_iter()
-                .chain(["--skip-onboarding".to_string()])
+                .chain(first_run_done.then(|| "--skip-onboarding".to_string()))
                 .collect(),
             // Aside's CLI documents no way to name or choose an instance.
             Driver::AsideCli => Vec::new(),
@@ -967,6 +978,7 @@ async fn launch_at(
         None => profiles_root.join(kind.name()),
     };
     let server_name = driver.server_name(ctx.proxy_addr.port(), &profile);
+    let first_run_done = driver.first_run_done();
 
     let prepared = {
         let (root, profile) = (profiles_root.clone(), profile.clone());
@@ -1022,7 +1034,12 @@ async fn launch_at(
                         &proxy,
                         &spki,
                         None,
-                        &driver.launch_args(request.agent, server_name.as_deref(), None),
+                        &driver.launch_args(
+                            request.agent,
+                            server_name.as_deref(),
+                            None,
+                            first_run_done,
+                        ),
                         &url,
                     );
                     // No log: the running browser has that file open, and opening it
@@ -1082,7 +1099,12 @@ async fn launch_at(
                     &proxy,
                     &spki,
                     own_port,
-                    &driver.launch_args(request.agent, server_name.as_deref(), own_port),
+                    &driver.launch_args(
+                        request.agent,
+                        server_name.as_deref(),
+                        own_port,
+                        first_run_done,
+                    ),
                     &url,
                 );
                 let child = match spawn_browser(exe, &args, &profile, true) {
@@ -2573,14 +2595,14 @@ mod tests {
     // that is where it is pinned down.
     #[test]
     fn each_driver_adds_only_its_own_switches() {
-        assert!(Driver::Cdp.launch_args(false, None, None).is_empty());
+        assert!(Driver::Cdp.launch_args(false, None, None, true).is_empty());
         assert_eq!(
-            Driver::Cdp.launch_args(true, None, None),
+            Driver::Cdp.launch_args(true, None, None, true),
             vec!["--remote-debugging-port=0".to_string()]
         );
         for agent in [false, true] {
             assert_eq!(
-                Driver::EgoCli.launch_args(agent, Some("sniper-8080"), None),
+                Driver::EgoCli.launch_args(agent, Some("sniper-8080"), None, true),
                 vec![
                     "--ego-server-name=sniper-8080".to_string(),
                     "--skip-onboarding".to_string()
@@ -2590,17 +2612,23 @@ mod tests {
             );
         }
         assert_eq!(
-            Driver::EgoCli.launch_args(true, None, None),
+            Driver::EgoCli.launch_args(true, None, None, true),
             vec!["--skip-onboarding".to_string()],
             "every session's profile is new to ego, which would otherwise start each \
              one on its onboarding"
         );
         assert_eq!(
-            Driver::BrowserosMcp.launch_args(true, None, Some(5000)),
+            Driver::EgoCli.launch_args(true, Some("sniper-8080"), None, false),
+            vec!["--ego-server-name=sniper-8080".to_string()],
+            "ego's onboarding is what registers `ego-browser`, so it is shown until \
+             that command is there"
+        );
+        assert_eq!(
+            Driver::BrowserosMcp.launch_args(true, None, Some(5000), true),
             vec!["--browseros-server-port=5000".to_string()]
         );
         assert_eq!(
-            Driver::BrowserosMcp.launch_args(false, None, Some(5000)),
+            Driver::BrowserosMcp.launch_args(false, None, Some(5000), true),
             vec![
                 "--browseros-server-port=5000".to_string(),
                 BROWSEROS_SERVER_OFF.to_string()
@@ -3598,7 +3626,7 @@ mod tests {
             Some(21420),
             "its daemon stays out of the proxy"
         );
-        assert!(driver.launch_args(true, None, Some(21420)).is_empty());
+        assert!(driver.launch_args(true, None, Some(21420), true).is_empty());
         let control = serde_json::to_value(driver.control(None, None).unwrap()).unwrap();
         assert_eq!(control["driver"], "aside-cli");
         assert_eq!(control["command"], "aside repl '<code>'");
