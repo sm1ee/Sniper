@@ -10969,7 +10969,7 @@ function sessionSidebarRow(session, active, editing) {
     + `${detail.text ? `<span class="session-sidebar-identity" title="${escapeHtml(detail.title)}">${escapeHtml(detail.text)}</span>` : ""}</span>`
     + `${relay ? `<span class="session-sidebar-tcp${relays.some((listener) => !listener.running) ? " failed" : ""}" title="${escapeHtml(relayLines.join("\n"))}">`
       + `${relay.udp ? "udp" : "tcp"}:${relay.port}${relays.length > 1 ? `+${relays.length - 1}` : ""}</span>` : ""}`
-    + `${browser ? `<span class="session-sidebar-browser" title="${browser}"></span>` : ""}`
+    + `${browser ? `<span class="session-sidebar-browser"${activity.browserColor ? ` style="--browser-color: ${activity.browserColor}"` : ""} title="${browser}"></span>` : ""}`
     + `${port ? `<span class="session-sidebar-port" title="${portTitle}">${escapeHtml(port)}</span>` : ""}`
     + `${held ? `<span class="findings-badge session-sidebar-held" title="${heldLabel}">${held.toLocaleString()}</span>` : ""}`
     + "</button>"
@@ -11440,6 +11440,9 @@ function applySessionActivity(entries) {
       portOpen: entry.proxy_port_open === true,
       // A browser Sniper opened sends to the session and still runs.
       browser: entry.browser === true,
+      // The colour its window wears. It goes into a style attribute, so only
+      // the form the server writes is taken.
+      browserColor: /^#[0-9a-f]{6}$/.test(entry.browser_color) ? entry.browser_color : "",
       capturePaused: entry.capture_paused === true,
       // No field for a session in no group.
       group: typeof entry.group === "string" ? entry.group : "",

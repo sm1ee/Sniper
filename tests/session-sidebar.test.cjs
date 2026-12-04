@@ -1201,14 +1201,21 @@ test("a row shows that a browser Sniper opened is sending to the session, before
   const rowsNow = () => Object.fromEntries(f.els.sessionSidebarList.innerHTML.split("</li>").filter(part => part.includes("data-id="))
     .map(part => [part.match(/data-id="([^"]+)"/)[1], part]));
   f.context.applySessionActivity([
-    { id: "a", name: "Session a", running: [], held: 0, active: true, browser: true },
+    { id: "a", name: "Session a", running: [], held: 0, active: true, browser: true, browser_color: "#917608" },
     { id: "b", name: "Session b", running: [], held: 0, active: false },
   ]);
   assert.equal(f.state.sessionActivity.get("a").browser, true);
   assert.equal(f.state.sessionActivity.get("b").browser, false, "nothing said is no browser");
-  assert.match(rowsNow().a, /<span class="session-sidebar-browser" title="A browser opened from Sniper sends its traffic here"><\/span><span class="session-sidebar-port"[^>]*>:8080<\/span>/);
+  // The globe wears the colour of the browser's window.
+  assert.match(rowsNow().a, /<span class="session-sidebar-browser" style="--browser-color: #917608" title="A browser opened from Sniper sends its traffic here"><\/span><span class="session-sidebar-port"[^>]*>:8080<\/span>/);
   assert.match(rowsNow().a, /aria-label="Session a, proxy :8080, browser open"/);
   assert.doesNotMatch(rowsNow().b, /session-sidebar-browser|browser open/);
+  // Only a colour written as the server writes one reaches the attribute.
+  f.context.applySessionActivity([
+    { id: "a", name: "Session a", running: [], held: 0, active: true, browser: true, browser_color: "red\" onclick=\"x" },
+    { id: "b", name: "Session b", running: [], held: 0, active: false },
+  ]);
+  assert.match(rowsNow().a, /<span class="session-sidebar-browser" title=/);
   // The browser quits: the next read takes the mark away.
   f.context.applySessionActivity([
     { id: "a", name: "Session a", running: [], held: 0, active: true, browser: false },
@@ -1216,7 +1223,7 @@ test("a row shows that a browser Sniper opened is sending to the session, before
   ]);
   assert.doesNotMatch(rowsNow().a, /session-sidebar-browser/);
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
-  assert.match(css, /^\.session-sidebar-browser \{[^}]*mask: url\("data:image\/svg\+xml,[^}]*background: var\(--text-dim\);/m);
+  assert.match(css, /^\.session-sidebar-browser \{[^}]*mask: url\("data:image\/svg\+xml,[^}]*background: var\(--browser-color, var\(--text-dim\)\);/m);
 });
 
 // ── the relay listeners a session runs ──

@@ -1088,6 +1088,11 @@ async fn launch_at(
                         _ => {}
                     }
                 }
+                // On every start, so the colour follows the port the browser is
+                // started for. A browser already running keeps the one it read.
+                if let Err(error) = paint_profile(&profile, port_color(ctx.proxy_addr.port())) {
+                    warnings.push(format!("could not colour the browser: {error}"));
+                }
                 let own_port = driver.own_port();
                 // Guard `own_port` before spawning so remote proxy clients
                 // cannot reach it during the `read_port` wait window.
@@ -1414,6 +1419,71 @@ fn prepare_profile(profile: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     fs::create_dir_all(profile)
+}
+
+/// The colours a browser's window wears, one for each proxy port, so the
+/// window says which session it sends to. In this order a port and the next
+/// differ the most, and each reads on the dark and the light themes.
+const BROWSER_COLORS: [u32; 6] = [
+    0x307acd, // blue
+    0xb96215, // orange
+    0x288b39, // green
+    0x9a5cd0, // purple
+    0x917608, // yellow
+    0xda413b, // red
+];
+
+fn port_color(port: u16) -> u32 {
+    BROWSER_COLORS[usize::from(port) % BROWSER_COLORS.len()]
+}
+
+/// The colour of a port's browsers, as the session list draws it.
+pub fn port_color_css(port: u16) -> String {
+    format!("#{:06x}", port_color(port))
+}
+
+/// Gives the profile Chromium's own theme colour, as choosing one in
+/// "Customize Chrome" does. Chromium reads it only when it starts, so this is
+/// written before then, into the same file ChromeDriver seeds a new profile's
+/// settings in. The rest of the file is kept: it is the browser's settings.
+fn paint_profile(profile: &Path, color: u32) -> io::Result<()> {
+    let dir = profile.join("Default");
+    let path = dir.join("Preferences");
+    let mut prefs = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error),
+    };
+    // Each step is an object Chromium wrote, or one that is not there yet.
+    fn object_at<'a>(
+        mut value: &'a mut serde_json::Value,
+        keys: &[&str],
+    ) -> io::Result<&'a mut serde_json::Map<String, serde_json::Value>> {
+        let unexpected = || io::Error::new(io::ErrorKind::InvalidData, "unexpected Preferences");
+        for key in keys {
+            value = value
+                .as_object_mut()
+                .ok_or_else(unexpected)?
+                .entry(*key)
+                .or_insert_with(|| serde_json::json!({}));
+        }
+        value.as_object_mut().ok_or_else(unexpected)
+    }
+    object_at(&mut prefs, &["extensions", "theme"])?
+        .insert("id".into(), "user_color_theme_id".into());
+    let theme = object_at(&mut prefs, &["browser", "theme"])?;
+    // An opaque ARGB colour as a signed number, as Chromium keeps it, and
+    // the variant Chromium gives a colour picked in its own menu.
+    theme.insert("user_color2".into(), ((0xff00_0000 | color) as i32).into());
+    theme.insert("color_variant2".into(), 1.into());
+
+    fs::create_dir_all(&dir)?;
+    let temporary = dir.join("Preferences.sniper-tmp");
+    fs::write(
+        &temporary,
+        serde_json::to_vec(&prefs).map_err(io::Error::other)?,
+    )?;
+    crate::platform::rename(&temporary, &path)
 }
 
 /// The browser's stderr goes to a file in its profile, so a browser that cannot
@@ -3708,6 +3778,95 @@ mod tests {
         assert!(!process_runs_as(0, &exe));
     }
 
+    // WCAG's contrast ratio between two colours.
+    fn contrast(a: u32, b: u32) -> f64 {
+        let luminance = |color: u32| {
+            let channel = |shift: u32| {
+                let c = f64::from((color >> shift) & 0xff) / 255.0;
+                if c <= 0.03928 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn neighbouring_ports_wear_colours_that_differ_and_read_in_every_theme() {
+        for port in [8080, 18081, 18089, u16::MAX - 1] {
+            assert_ne!(port_color(port), port_color(port + 1), "{port}");
+        }
+        // The lightest dark ground and the darkest light ground of the themes.
+        for color in BROWSER_COLORS {
+            assert!(contrast(color, 0x1c2229) >= 3.0, "{color:06x} on dark");
+            assert!(contrast(color, 0xe6e2da) >= 3.0, "{color:06x} on light");
+        }
+        assert_eq!(port_color_css(18890), "#288b39");
+    }
+
+    fn painted(profile: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(profile.join("Default").join("Preferences")).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn painting_a_profile_sets_its_theme_colour_and_keeps_its_other_settings() {
+        let profile = std::env::temp_dir().join(format!("sniper-paint-{}", Uuid::new_v4()));
+        fs::create_dir_all(profile.join("Default")).unwrap();
+        fs::write(
+            profile.join("Default").join("Preferences"),
+            r#"{"browser":{"show_home_button":true,"theme":{"color_scheme2":2}},
+                "extensions":{"theme":{"id":""}},"homepage":"https://example.com/"}"#,
+        )
+        .unwrap();
+
+        paint_profile(&profile, 0x307acd).unwrap();
+
+        let prefs = painted(&profile);
+        // Chromium keeps a colour as a signed 32-bit ARGB number.
+        assert_eq!(prefs["browser"]["theme"]["user_color2"], -13_600_051);
+        assert_eq!(prefs["browser"]["theme"]["color_variant2"], 1);
+        assert_eq!(prefs["extensions"]["theme"]["id"], "user_color_theme_id");
+        assert_eq!(prefs["browser"]["theme"]["color_scheme2"], 2);
+        assert_eq!(prefs["browser"]["show_home_button"], true);
+        assert_eq!(prefs["homepage"], "https://example.com/");
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn a_profile_no_browser_has_started_in_is_painted_before_it_starts() {
+        let profile = std::env::temp_dir().join(format!("sniper-paint-{}", Uuid::new_v4()));
+        fs::create_dir_all(&profile).unwrap();
+
+        paint_profile(&profile, 0xda413b).unwrap();
+
+        let prefs = painted(&profile);
+        assert_eq!(prefs["browser"]["theme"]["user_color2"], -2_473_669);
+        assert_eq!(prefs["extensions"]["theme"]["id"], "user_color_theme_id");
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    // A file Sniper cannot read as Chromium writes it is the browser's to
+    // repair; writing over it would lose every setting in it.
+    #[test]
+    fn a_preferences_file_sniper_cannot_read_is_left_as_it_is() {
+        for text in ["{\"browser\":", r#"{"browser":{"theme":7}}"#] {
+            let profile = std::env::temp_dir().join(format!("sniper-paint-{}", Uuid::new_v4()));
+            fs::create_dir_all(profile.join("Default")).unwrap();
+            let path = profile.join("Default").join("Preferences");
+            fs::write(&path, text).unwrap();
+
+            assert!(paint_profile(&profile, 0x307acd).is_err(), "{text}");
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            fs::remove_dir_all(profile).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     mod spawn {
         use super::*;
@@ -3884,6 +4043,33 @@ mod tests {
                 !profile.join(format!("{OWNER_FILE}.tmp")).exists(),
                 "the record is renamed into place, not left beside it"
             );
+        }
+
+        // The browser reads its theme when it starts, so the colour must be in
+        // the profile before then: the fake browser copies what it finds.
+        #[tokio::test]
+        async fn a_new_browser_wears_the_colour_of_the_port_it_sends_to() {
+            let fixture = Fixture::new();
+            let prefs = fixture.profile("ego").join("Default").join("Preferences");
+            let seen = fixture.dir.join("seen.json");
+            let exe = fixture.open_browser(&format!(
+                "cp '{prefs}' '{seen}.tmp' && mv '{seen}.tmp' '{seen}'",
+                prefs = prefs.display(),
+                seen = seen.display()
+            ));
+
+            launch_at(
+                &fixture.ctx(),
+                BrowserKind::Ego,
+                &exe,
+                LaunchRequest::default(),
+            )
+            .await
+            .unwrap();
+
+            let seen: serde_json::Value = serde_json::from_str(&wait_for(&seen).await).unwrap();
+            let argb = (0xff00_0000 | port_color(18890)) as i32;
+            assert_eq!(seen["browser"]["theme"]["user_color2"], argb);
         }
 
         // The case that made a plain "already open" refusal wrong: on macOS closing

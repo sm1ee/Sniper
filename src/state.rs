@@ -214,21 +214,22 @@ async fn session_summary_with_live_counts(
     summary
 }
 
-/// Whether one of the browsers Sniper opened sends to a session. A browser
-/// is wired to one proxy port: the main listener's reaches the session that
-/// listener records into, and a session's own reaches it while it is open.
+/// The port one of the browsers Sniper opened sends a session's traffic
+/// through, if one does. A browser is wired to one proxy port: the main
+/// listener's reaches the session that listener records into, and a
+/// session's own reaches it while it is open.
 fn browser_sends_to(
     records_main: bool,
     port: &crate::session_ports::SessionPortStatus,
     main_port: u16,
     browser_ports: &[u16],
-) -> bool {
+) -> Option<u16> {
     let receives_from = if records_main {
         Some(main_port)
     } else {
         port.proxy_port.filter(|_| port.open)
     };
-    receives_from.is_some_and(|port| browser_ports.contains(&port))
+    receives_from.filter(|port| browser_ports.contains(port))
 }
 
 impl AppState {
@@ -1081,13 +1082,15 @@ impl AppState {
                 Some(session) => !session.runtime.http_capture_enabled().await,
                 None => false,
             };
+            let browser = browser_sends_to(summary.active, &port, main_port, &browser_ports);
             activity.push(crate::session::SessionActivity {
                 id: summary.id,
                 name: summary.name,
                 active: summary.active,
                 running,
                 held,
-                browser: browser_sends_to(summary.active, &port, main_port, &browser_ports),
+                browser: browser.is_some(),
+                browser_color: browser.map(crate::browser::port_color_css),
                 proxy_port: port.proxy_port,
                 proxy_port_open: port.open,
                 tcp,
@@ -4955,34 +4958,32 @@ mod tests {
         };
         let browsers = [8080, 18081];
         // The session the main listener records into.
-        assert!(browser_sends_to(true, &port(None, false), 8080, &browsers));
-        assert!(!browser_sends_to(true, &port(None, false), 9090, &browsers));
+        assert_eq!(
+            browser_sends_to(true, &port(None, false), 8080, &browsers),
+            Some(8080)
+        );
+        assert_eq!(
+            browser_sends_to(true, &port(None, false), 9090, &browsers),
+            None
+        );
         // A session with its own port open.
-        assert!(browser_sends_to(
-            false,
-            &port(Some(18081), true),
-            8080,
-            &browsers
-        ));
-        assert!(!browser_sends_to(
-            false,
-            &port(Some(18082), true),
-            8080,
-            &browsers
-        ));
+        assert_eq!(
+            browser_sends_to(false, &port(Some(18081), true), 8080, &browsers),
+            Some(18081)
+        );
+        assert_eq!(
+            browser_sends_to(false, &port(Some(18082), true), 8080, &browsers),
+            None
+        );
         // A port that is kept but closed receives nothing, whatever sends to it.
-        assert!(!browser_sends_to(
-            false,
-            &port(Some(18081), false),
-            8080,
-            &browsers
-        ));
-        assert!(!browser_sends_to(
-            false,
-            &port(None, false),
-            8080,
-            &browsers
-        ));
+        assert_eq!(
+            browser_sends_to(false, &port(Some(18081), false), 8080, &browsers),
+            None
+        );
+        assert_eq!(
+            browser_sends_to(false, &port(None, false), 8080, &browsers),
+            None
+        );
     }
 
     #[tokio::test]
@@ -5005,6 +5006,20 @@ mod tests {
         let after = state.session_activity().await;
         assert!(browser(&after, recording));
         assert!(!browser(&after, other.id));
+        // The globe wears the colour the browser's window wears.
+        let color = |id| {
+            after
+                .iter()
+                .find(|entry| entry.id == id)
+                .unwrap()
+                .browser_color
+                .clone()
+        };
+        assert_eq!(
+            color(recording),
+            Some(crate::browser::port_color_css(main.port()))
+        );
+        assert_eq!(color(other.id), None);
 
         drop(state);
         std::fs::remove_dir_all(data_dir).unwrap();
