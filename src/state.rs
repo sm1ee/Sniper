@@ -1057,12 +1057,13 @@ impl AppState {
         let loaded = self.loaded_listed_sessions().await;
         // Reads each profile's record and asks whether its process runs: off
         // the runtime, as the list asks every few seconds.
-        let browser_ports = {
+        let browsers = {
             let data_dir = self.config.data_dir.clone();
-            tokio::task::spawn_blocking(move || crate::browser::live_browser_proxy_ports(&data_dir))
+            tokio::task::spawn_blocking(move || crate::browser::live_browsers(&data_dir))
                 .await
                 .unwrap_or_default()
         };
+        let browser_ports: Vec<u16> = browsers.iter().map(|browser| browser.proxy_port).collect();
         let main_port = self.get_active_proxy_addr().await.port();
         let mut activity = Vec::new();
         for listing in self.sessions.listings() {
@@ -1090,7 +1091,9 @@ impl AppState {
                 running,
                 held,
                 browser: browser.is_some(),
-                browser_color: browser.map(crate::browser::port_color_css),
+                browser_color: browser
+                    .and_then(|port| crate::browser::port_color(&browsers, port))
+                    .map(crate::browser::color_css),
                 proxy_port: port.proxy_port,
                 proxy_port_open: port.open,
                 tcp,
@@ -5002,24 +5005,30 @@ mod tests {
         assert!(!browser(&before, recording) && !browser(&before, other.id));
 
         let main = state.get_active_proxy_addr().await;
-        crate::browser::stand_in_for_a_running_browser(&data_dir, &main.to_string());
+        crate::browser::stand_in_for_a_running_browser(
+            &data_dir,
+            &main.to_string(),
+            Some(0x9a5cd0),
+        );
         let after = state.session_activity().await;
         assert!(browser(&after, recording));
         assert!(!browser(&after, other.id));
         // The globe wears the colour the browser's window wears.
-        let color = |id| {
-            after
+        let color = |activity: &[crate::session::SessionActivity], id| {
+            activity
                 .iter()
                 .find(|entry| entry.id == id)
                 .unwrap()
                 .browser_color
                 .clone()
         };
-        assert_eq!(
-            color(recording),
-            Some(crate::browser::port_color_css(main.port()))
-        );
-        assert_eq!(color(other.id), None);
+        assert_eq!(color(&after, recording).as_deref(), Some("#9a5cd0"));
+        assert_eq!(color(&after, other.id), None);
+        // A browser opened before there were colours wears none.
+        crate::browser::stand_in_for_a_running_browser(&data_dir, &main.to_string(), None);
+        let unpainted = state.session_activity().await;
+        assert!(browser(&unpainted, recording));
+        assert_eq!(color(&unpainted, recording), None);
 
         drop(state);
         std::fs::remove_dir_all(data_dir).unwrap();

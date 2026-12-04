@@ -160,8 +160,8 @@ pub struct SessionActivity {
     /// one wired to the port the session receives from. A browser a person
     /// pointed at the proxy by hand is not known here.
     pub browser: bool,
-    /// The colour that browser's window wears, `#rrggbb`: the colour of the
-    /// port it sends to.
+    /// The colour that browser's window wears, `#rrggbb`. None for one that
+    /// wears none, such as a browser opened before Sniper gave colours.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_color: Option<String>,
     /// The session's TCP and UDP listeners that are on, in the order it
