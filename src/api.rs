@@ -151,9 +151,26 @@ impl UiAccessControl {
         Some(format!("http://{addr}/?token={token}"))
     }
 
-    fn peer_is_same_host(&self, peer: SocketAddr) -> bool {
-        let ip = peer.ip().to_canonical();
+    fn ip_is_same_host(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         ip.is_loopback() || self.same_host_ips.contains(&ip)
+    }
+
+    fn peer_is_same_host(&self, peer: SocketAddr) -> bool {
+        self.ip_is_same_host(peer.ip())
+    }
+
+    fn request_host_is_same_host(&self, headers: &HeaderMap, uri: &Uri) -> bool {
+        let Some(authority) = request_authority(headers, uri) else {
+            return false;
+        };
+        let Some(host) = host_from_request_authority(&authority) else {
+            return false;
+        };
+        host == "localhost"
+            || host
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| self.ip_is_same_host(ip))
     }
 }
 
@@ -713,9 +730,16 @@ async fn remote_ui_auth_guard(
         if token_was_supplied {
             return remote_ui_auth_redirect(None);
         }
-        request
-            .extensions_mut()
-            .insert(AuthorizedNonLoopbackUiRequest);
+        // Unauthenticated same-host connections must still carry a same-host
+        // Host header (localhost or an IP of this machine) so DNS-rebinding
+        // pages cannot bypass local_api_write_guard when UI binds non-loopback.
+        if auth.has_session_cookie(request.headers())
+            || access_control.request_host_is_same_host(request.headers(), request.uri())
+        {
+            request
+                .extensions_mut()
+                .insert(AuthorizedNonLoopbackUiRequest);
+        }
         return next.run(request).await;
     }
 
@@ -969,7 +993,7 @@ fn format_authority_for_origin(host: &str, port: u16, scheme: &str) -> String {
 fn authorities_equivalent_for_origin(left: &str, right: &str, scheme: &str) -> bool {
     let left = authority_to_origin_parts(left, scheme);
     let right = authority_to_origin_parts(right, scheme);
-    left == right
+    matches!((left, right), (Some(left), Some(right)) if left == right)
 }
 
 fn authority_to_origin_parts(authority: &str, scheme: &str) -> Option<(String, u16)> {

@@ -27,10 +27,18 @@ pub fn may_name_a_library(record: &TransactionRecord) -> bool {
         )
 }
 
+fn upstream_response(record: &TransactionRecord) -> Option<&crate::model::MessageRecord> {
+    if crate::scanner::response_is_snipers_own(record) {
+        return None;
+    }
+    record
+        .original_response
+        .as_ref()
+        .or(record.response.as_ref())
+}
+
 fn body_kind(record: &TransactionRecord) -> Option<Kind> {
-    let content_type = record
-        .response
-        .as_ref()?
+    let content_type = upstream_response(record)?
         .content_type
         .as_deref()?
         .to_ascii_lowercase();
@@ -55,7 +63,7 @@ pub fn for_record(index: &VulnIndex, record: &TransactionRecord) -> Vec<ScannerF
             merge(&mut found, detection);
         }
     }
-    if let (Some(kind), Some(response)) = (kind, record.response.as_ref()) {
+    if let (Some(kind), Some(response)) = (kind, upstream_response(record)) {
         if response.body_preview.len() <= MAX_ROW_BYTES {
             let body = match response.body_encoding {
                 BodyEncoding::Utf8 => Some(Cow::Borrowed(response.body_preview.as_str())),

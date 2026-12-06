@@ -606,9 +606,14 @@ pub(crate) fn apply_response_rules_with_bodyless(
             annotations: RuleAnnotations::default(),
         };
     }
-    // Keep the original raw `HeaderMap` so non-matching or annotation-only
-    // response rules never corrupt raw non-UTF-8 (`obs-text`) header bytes.
+    // Keep the original raw `HeaderMap` and per-header raw `HeaderValue` bytes
+    // so non-matching rules and untouched headers never corrupt raw non-UTF-8
+    // (`obs-text`) bytes even when another header or Content-Length changes.
     let original_headers = headers.clone();
+    let mut raw_header_values: Vec<Option<http::header::HeaderValue>> = original_headers
+        .iter()
+        .map(|(_, value)| Some(value.clone()))
+        .collect();
     let mut headers = header_records(headers);
     let mut body = body;
     let needs_response_body = rules.iter().any(|rule| {
@@ -675,13 +680,16 @@ pub(crate) fn apply_response_rules_with_bodyless(
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderValue
         ) {
-            for header in &mut headers {
+            for (index, header) in headers.iter_mut().enumerate() {
                 if let Ok((value, changed)) = replace_text(&header.value, &rule) {
                     if changed && valid_header_value(&value) {
                         if header.name.eq_ignore_ascii_case("content-encoding") {
                             body_annotation_eligible = false;
                         }
                         header.value = value;
+                        if let Some(raw) = raw_header_values.get_mut(index) {
+                            *raw = None;
+                        }
                         headers_changed = true;
                         matched = true;
                     }
@@ -689,10 +697,12 @@ pub(crate) fn apply_response_rules_with_bodyless(
             }
         }
 
-        if matches!(
-            rule.target,
-            MatchReplaceTarget::Any | MatchReplaceTarget::Body
-        ) {
+        if !known_bodyless
+            && matches!(
+                rule.target,
+                MatchReplaceTarget::Any | MatchReplaceTarget::Body
+            )
+        {
             if let Ok(text) = std::str::from_utf8(body_for_rules.as_ref()) {
                 if let Ok((value, changed)) = replace_text(text, &rule) {
                     if changed {
@@ -715,7 +725,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
     if body_changed {
         body = body_for_rules;
         if decoded_body_for_rules.is_some() {
-            strip_content_encoding_records(&mut headers);
+            strip_content_encoding_records_with_raw(&mut headers, &mut raw_header_values);
         }
     }
 
@@ -723,7 +733,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
     // when only headers changed.
     let mut normalized_headers = false;
     if body_changed || (headers_changed && !known_bodyless) {
-        normalize_content_length_records(&mut headers, body.len());
+        normalize_content_length_records_with_raw(&mut headers, &mut raw_header_values, body.len());
         normalized_headers = true;
     }
 
@@ -733,7 +743,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
     {
         original_headers
     } else {
-        header_map(headers)
+        header_map_preserving_raw(headers, raw_header_values)
     };
 
     AppliedResponse {
@@ -753,6 +763,24 @@ fn strip_content_encoding_records(headers: &mut Vec<HeaderRecord>) {
     headers.retain(|header| !header.name.eq_ignore_ascii_case("content-encoding"));
 }
 
+fn strip_content_encoding_records_with_raw(
+    headers: &mut Vec<HeaderRecord>,
+    raw_values: &mut Vec<Option<http::header::HeaderValue>>,
+) {
+    let mut write = 0;
+    for read in 0..headers.len() {
+        if !headers[read].name.eq_ignore_ascii_case("content-encoding") {
+            if write != read {
+                headers.swap(write, read);
+                raw_values.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    headers.truncate(write);
+    raw_values.truncate(write);
+}
+
 fn normalize_content_length_records(headers: &mut Vec<HeaderRecord>, body_len: usize) {
     let mut had_content_length = false;
     headers.retain(|header| {
@@ -768,6 +796,35 @@ fn normalize_content_length_records(headers: &mut Vec<HeaderRecord>, body_len: u
             name: "Content-Length".to_string(),
             value: body_len.to_string(),
         });
+    }
+}
+
+fn normalize_content_length_records_with_raw(
+    headers: &mut Vec<HeaderRecord>,
+    raw_values: &mut Vec<Option<http::header::HeaderValue>>,
+    body_len: usize,
+) {
+    let mut had_content_length = false;
+    let mut write = 0;
+    for read in 0..headers.len() {
+        if headers[read].name.eq_ignore_ascii_case("content-length") {
+            had_content_length = true;
+        } else {
+            if write != read {
+                headers.swap(write, read);
+                raw_values.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    headers.truncate(write);
+    raw_values.truncate(write);
+    if had_content_length {
+        headers.push(HeaderRecord {
+            name: "Content-Length".to_string(),
+            value: body_len.to_string(),
+        });
+        raw_values.push(None);
     }
 }
 
@@ -833,6 +890,27 @@ fn header_map(headers: Vec<HeaderRecord>) -> HeaderMap {
         ) {
             map.append(name, value);
         }
+    }
+    map
+}
+
+fn header_map_preserving_raw(
+    headers: Vec<HeaderRecord>,
+    raw_values: Vec<Option<http::header::HeaderValue>>,
+) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (header, raw) in headers.into_iter().zip(raw_values.into_iter()) {
+        let Ok(name) = http::HeaderName::from_bytes(header.name.as_bytes()) else {
+            continue;
+        };
+        let value = match raw {
+            Some(raw_value) => raw_value,
+            None => match http::HeaderValue::from_str(&header.value) {
+                Ok(parsed) => parsed,
+                Err(_) => continue,
+            },
+        };
+        map.append(name, value);
     }
     map
 }

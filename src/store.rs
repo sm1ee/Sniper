@@ -1202,8 +1202,10 @@ impl TransactionStore {
             library_versions: Mutex::new(LibraryCaches::default()),
             service_map_result: Mutex::new(None),
             max_entries,
-            next_sequence: AtomicU64::new(max_seq + 1),
-            next_event_sequence: AtomicU64::new(max_seq.max(latest_event_sequence) + 1),
+            next_sequence: AtomicU64::new(max_seq.saturating_add(1)),
+            next_event_sequence: AtomicU64::new(
+                max_seq.max(latest_event_sequence).saturating_add(1),
+            ),
             #[cfg(test)]
             before_transaction_event_hook: Mutex::new(None),
         }
@@ -1508,6 +1510,14 @@ impl TransactionStore {
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.service_map_structure_epoch = Uuid::new_v4();
         drop(inner);
+        if !automatic_retention {
+            // An explicit delete must not keep returning removed rows during
+            // the whole-history cache's recent-poll cooldown window.
+            *self
+                .service_map_result
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
         let event_sequence = self.next_event_sequence.fetch_add(1, Ordering::Relaxed);
         let event = if automatic_retention {
             self.retention_trim_sequence
@@ -4062,13 +4072,15 @@ impl TransactionStore {
         inner.file_generation = current.file_generation;
         *current = inner;
         drop(current);
-        self.next_sequence.store(max_seq + 1, Ordering::Relaxed);
+        *self
+            .service_map_result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.next_sequence
+            .store(max_seq.saturating_add(1), Ordering::Relaxed);
         let mut current = self.next_event_sequence.load(Ordering::Relaxed);
         loop {
-            let next = current
-                .checked_add(1)
-                .expect("transaction event sequence exhausted")
-                .max(max_seq + 1);
+            let next = current.saturating_add(1).max(max_seq.saturating_add(1));
             match self.next_event_sequence.compare_exchange_weak(
                 current,
                 next,

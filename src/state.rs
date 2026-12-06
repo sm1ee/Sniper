@@ -914,6 +914,13 @@ impl AppState {
         &self,
         id: uuid::Uuid,
     ) -> Result<Arc<SessionContext>> {
+        // Enforce the single-writable-context invariant directly inside the
+        // shared resolver: the initial active session lives in `active_session`,
+        // not `session_contexts`, so never load a second context on its dir.
+        let active = self.active_session.read().await.clone();
+        if active.id() == id {
+            return Ok(active);
+        }
         self.read_only_session_contexts.lock().await.remove(&id);
         {
             let mut contexts = self.session_contexts.lock().await;
@@ -1414,6 +1421,10 @@ impl AppState {
     /// through: the main listener, the TCP relay and the session ports.
     /// Sniper then carries on, and must carry on as it was.
     pub async fn resume_after_cancelled_shutdown(&self) {
+        // Hold `session_activation_lock` across clearing `tcp_shutdown` and
+        // draining `suspended` so a concurrent open/close cannot race in
+        // between and cause a double-bind or ghost-reopen of a closed port.
+        let _activation_guard = self.session_activation_lock.lock().await;
         self.cancel_tcp_shutdown();
         let state = Arc::new(self.clone());
         // The accept task is gone once the shutdown got as far as stopping
@@ -1453,8 +1464,11 @@ impl AppState {
                 }
             }
         }
-        self.start_saved_tcp_listeners().await;
-        let _activation_guard = self.session_activation_lock.lock().await;
+        if !self.tcp_shutdown.load(Ordering::Acquire) {
+            let active = self.session().await;
+            self.arm_tcp_capture(&active).await;
+            active.tcp_capture.start_saved().await;
+        }
         // If shutdown failed in `stop_background_jobs()` before proxy listeners
         // were suspended, open session ports still hold their proxy sockets
         // while their TCP/UDP capture listeners were stopped; restart them too.
@@ -1471,10 +1485,11 @@ impl AppState {
         }
         for (session, addr) in self.session_ports.take_suspended() {
             let id = session.id();
-            // Deleted, reloaded or made the default while its port was
-            // stopped: then the port stays closed.
+            // Deleted, reloaded, reopened, or made the default while its port
+            // was stopped: then the port stays closed (or keeps its new open).
             if !self.sessions.contains_session(id)
                 || self.sessions.active_session_id() == id
+                || self.session_ports.is_open(id)
                 || !self.is_current_session_context(&session).await
             {
                 continue;
@@ -1550,6 +1565,9 @@ impl AppState {
             return Ok(self.session_ports.status(id));
         }
         let Some(session) = self.session_ports.context(id) else {
+            // An explicit close while ports are suspended must also drop any
+            // pending resume entry so cancelling shutdown cannot reopen it.
+            self.session_ports.clear_suspended(id);
             return Ok(self.session_ports.status(id));
         };
         let addr = self.session_ports.unregister(id).await;

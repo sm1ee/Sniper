@@ -555,11 +555,14 @@ impl ResponseView {
         url: UrlVars,
         body_limit: usize,
     ) -> Option<Self> {
+        if crate::scanner::response_is_snipers_own(record) {
+            return None;
+        }
         let response = record
             .original_response
             .as_ref()
             .or(record.response.as_ref())?;
-        let status = record.status?;
+        let status = record.original_status.or(record.status)?;
         Some(Self::from_message(
             status,
             record.response_http_version.as_deref(),

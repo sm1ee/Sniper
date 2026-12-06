@@ -9457,6 +9457,11 @@ function replaceHistoryItemsForGap(items, { live = false } = {}) {
 
   state.items = freshItems;
   state._connectCount = connectCount;
+  if (state.historyPaging) {
+    // Replacing from server offset 0 re-anchors the loaded window at the newest
+    // row, so any previously trimmed head rows no longer precede state.items[0].
+    state.historyPaging.trimmedHeadCount = 0;
+  }
   rebuildHistoryItemIndex();
   state._itemsVersion += 1;
   invalidateVisibleEntriesCache();
@@ -10116,6 +10121,9 @@ function scheduleIncrementalRefresh() {
         && canUseSequenceCursorForHistoryPaging();
       if (state.historyPaging) {
         state.historyPaging._trimmedTailOnLastMerge = false;
+        // Incremental refresh fetches from server offset 0 (the newest edge),
+        // so once merged/replaced the loaded window starts at offset 0 again.
+        state.historyPaging.trimmedHeadCount = 0;
       }
       const added = hasGapBeforeLoadedWindow
         ? replaceHistoryItemsForGap(recent, { live: true })
@@ -31220,7 +31228,9 @@ function hostMatchesScopePattern(hostname, pattern) {
 }
 
 function normalizeHostForMatching(host) {
-  let value = String(host || "").trim().toLowerCase();
+  // Match src/scope.rs: ASCII-only case folding so Unicode characters such as
+  // Kelvin sign (U+212A) or dotted I (U+0130) never diverge between Rust and UI.
+  let value = String(host || "").trim().replace(/[A-Z]/g, (ch) => ch.toLowerCase());
   const schemeIndex = value.indexOf("://");
   if (schemeIndex >= 0) {
     value = value.slice(schemeIndex + 3);
@@ -31228,14 +31238,24 @@ function normalizeHostForMatching(host) {
     value = value.slice(2);
   }
   const hostOnly = value.split(/[/?#]/, 1)[0].trim();
-  const normalized = hostWithoutPort(hostOnly).toLowerCase().replace(/\.$/, "");
+  const normalized = hostWithoutPort(hostOnly)
+    .replace(/[A-Z]/g, (ch) => ch.toLowerCase())
+    .replace(/\.$/, "");
   // Match src/scope.rs: canonicalize valid IPv6 literals (e.g. 0:0:0:0:0:0:0:1 -> ::1)
-  // while leaving glob patterns untouched.
+  // while leaving glob patterns untouched, and format IPv4-mapped IPv6
+  // (::ffff:xxxx:yyyy) in dotted-quad notation matching Rust IpAddr::to_string().
   if (normalized.includes(":") && !normalized.includes("*") && typeof URL === "function") {
     try {
       const canonical = new URL(`http://[${normalized}]/`).hostname;
       if (canonical.startsWith("[") && canonical.endsWith("]")) {
-        return canonical.slice(1, -1);
+        const inner = canonical.slice(1, -1);
+        const mapped = inner.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+        if (mapped) {
+          const hi = parseInt(mapped[1], 16);
+          const lo = parseInt(mapped[2], 16);
+          return `::ffff:${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        }
+        return inner;
       }
     } catch (_) {}
   }

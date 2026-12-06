@@ -47,12 +47,13 @@ pub fn below(version: &Version, bound: &Version) -> Option<bool> {
         }
     }
     let rest = bound.numbers.get(version.numbers.len()..).unwrap_or(&[]);
-    if !rest.is_empty() {
-        // Every release a partial version could be is at or above the bound
-        // only when what it leaves out is zero there.
-        return (version.pre.is_none() && rest.iter().all(|number| *number == 0)).then_some(false);
+    if !rest.is_empty() && !rest.iter().all(|number| *number == 0) {
+        // A partial version with non-zero trailing segments on the bound could
+        // resolve either below or at/above the bound; leave it undecided.
+        return None;
     }
-    // The same numbers: a pre-release ranks below its release.
+    // The same numeric value (including trailing zeros on the bound):
+    // a pre-release ranks below its release.
     Some(match (&version.pre, &bound.pre) {
         (Some(pre), Some(limit)) => compare_prerelease(pre, limit).is_lt(),
         (Some(_), None) => true,
@@ -79,12 +80,17 @@ fn compare_prerelease(left: &str, right: &str) -> std::cmp::Ordering {
                 let a_num = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
                 let b_num = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
                 let ord = match (a_num, b_num) {
-                    (true, true) => a
-                        .parse::<u128>()
-                        .ok()
-                        .zip(b.parse::<u128>().ok())
-                        .map(|(x, y)| x.cmp(&y))
-                        .unwrap_or_else(|| a.len().cmp(&b.len()).then_with(|| a.cmp(b))),
+                    (true, true) => {
+                        // Canonical arbitrary-precision numeric order (strip leading
+                        // zeros, compare length then ASCII digits): strict weak order
+                        // with zero overflow and no u128/length-fallback transitivity cycles.
+                        let a_canon = a.trim_start_matches('0');
+                        let b_canon = b.trim_start_matches('0');
+                        a_canon
+                            .len()
+                            .cmp(&b_canon.len())
+                            .then_with(|| a_canon.cmp(b_canon))
+                    }
                     (true, false) => Ordering::Less,
                     (false, true) => Ordering::Greater,
                     (false, false) => a.cmp(b),

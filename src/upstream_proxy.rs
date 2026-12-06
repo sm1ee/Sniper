@@ -110,12 +110,25 @@ impl UpstreamProxy {
     /// in and goes out through the chain again, until the process is out of
     /// sockets.
     fn refuse_own_listener(&self) -> Result<()> {
-        let loops = self.url.parse::<http::Uri>().is_ok_and(|uri| {
-            self.own_listeners
-                .proxies()
-                .iter()
-                .any(|addr| crate::proxy::request_targets_own_listener(&uri, *addr))
-        });
+        // Parse with `self.parsed_url()` (WHATWG `url::Url`) — the exact same
+        // parser used to dial the upstream proxy — so percent-encoded hosts
+        // such as `http://%31%32%37.0.0.1:8080` cannot fail open under `http::Uri`.
+        let parsed = self.parsed_url()?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| anyhow::anyhow!("Invalid upstream proxy address"))?;
+        let authority = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        let uri: http::Uri = format!("{}://{authority}/", parsed.scheme())
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid upstream proxy address"))?;
+        let loops = self
+            .own_listeners
+            .proxies()
+            .iter()
+            .any(|addr| crate::proxy::request_targets_own_listener(&uri, *addr));
         if loops {
             bail!("Upstream proxy cannot be Sniper's own listener");
         }

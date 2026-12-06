@@ -436,7 +436,10 @@ impl WorkspaceStateStore {
     ) -> WorkspaceStateSnapshot {
         let mut current = self.inner.write().await;
         let mut snapshot = snapshot;
-        snapshot.revision = current.revision.saturating_add(1);
+        snapshot.revision = current
+            .revision
+            .checked_add(1)
+            .expect("workspace revision exhausted");
         *current = snapshot;
         let committed = current.clone();
         drop(current);
@@ -452,8 +455,11 @@ impl WorkspaceStateStore {
         if !can_replace_snapshot(&snapshot, &current) {
             return Err(current.clone());
         }
+        let Some(next_revision) = current.revision.checked_add(1) else {
+            return Err(current.clone());
+        };
         let mut snapshot = snapshot;
-        snapshot.revision = current.revision.saturating_add(1);
+        snapshot.revision = next_revision;
         *current = snapshot;
         let committed = current.clone();
         drop(current);
@@ -474,8 +480,11 @@ impl WorkspaceStateStore {
         if !can_replace_snapshot(&snapshot, &current) {
             return Err(WorkspaceReplaceError::Conflict(Box::new(current.clone())));
         }
+        let Some(next_revision) = current.revision.checked_add(1) else {
+            return Err(WorkspaceReplaceError::Conflict(Box::new(current.clone())));
+        };
         let mut next = snapshot;
-        next.revision = current.revision.saturating_add(1);
+        next.revision = next_revision;
 
         let persist_result = persist(next.clone())
             .await
@@ -542,20 +551,45 @@ impl WorkspaceStateStore {
 ///
 /// Closing tabs by hand does not look like this: the sequence only ever counts
 /// up, so a deliberate "close everything" still carries the sequence it reached.
+fn fuzzer_has_state(fuzzer: &FuzzerWorkspaceState) -> bool {
+    fuzzer.base_request.is_some()
+        || !fuzzer.request_text.is_empty()
+        || !fuzzer.payloads_text.is_empty()
+        || fuzzer.attack_record_id.is_some()
+        || fuzzer.attack_record.is_some()
+}
+
 fn discards_stored_replay_tabs(
     snapshot: &WorkspaceStateSnapshot,
     current: &WorkspaceStateSnapshot,
 ) -> bool {
-    !current.replay.tabs.is_empty()
+    if current.replay.tabs.is_empty() || !snapshot.replay.tabs.is_empty() {
+        return false;
+    }
+    // Reject empty-tab writes from a stale revision (including same-client
+    // bypass) or from an unloaded reset where tab_sequence dropped back to 0,
+    // while allowing a deliberate close-all at matching revision even on legacy
+    // snapshots that already had tab_sequence == 0.
+    snapshot.revision != current.revision
+        || (snapshot.replay.tab_sequence == 0 && current.replay.tab_sequence > 0)
+}
+
+fn discards_stored_fuzzer(
+    snapshot: &WorkspaceStateSnapshot,
+    current: &WorkspaceStateSnapshot,
+) -> bool {
+    fuzzer_has_state(&current.fuzzer)
+        && !fuzzer_has_state(&snapshot.fuzzer)
         && snapshot.replay.tabs.is_empty()
         && snapshot.replay.tab_sequence == 0
+        && snapshot.revision != current.revision
 }
 
 pub fn can_replace_snapshot(
     snapshot: &WorkspaceStateSnapshot,
     current: &WorkspaceStateSnapshot,
 ) -> bool {
-    if discards_stored_replay_tabs(snapshot, current) {
+    if discards_stored_replay_tabs(snapshot, current) || discards_stored_fuzzer(snapshot, current) {
         return false;
     }
     if snapshot.revision == current.revision {

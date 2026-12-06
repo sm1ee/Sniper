@@ -2117,7 +2117,8 @@ fn host_belongs_to_this_machine(host: &str, bound_ip: IpAddr) -> bool {
         Ok(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
         Ok(url::Host::Ipv6(ip)) => ip.to_canonical(),
         Ok(url::Host::Domain(name)) => {
-            return name.trim_end_matches('.') == "localhost";
+            let clean = name.trim_end_matches('.');
+            return clean == "localhost" || clean.ends_with(".localhost");
         }
         Err(_) => return false,
     };
@@ -2125,6 +2126,8 @@ fn host_belongs_to_this_machine(host: &str, bound_ip: IpAddr) -> bool {
 }
 
 pub(crate) fn ip_belongs_to_this_machine(ip: IpAddr, bound_ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    let bound_ip = bound_ip.to_canonical();
     if ip.is_loopback() || ip.is_unspecified() {
         return true;
     }
@@ -3844,6 +3847,47 @@ async fn forward_http_request(
     let raw_request_headers = (!intercept_edited && original_request_capture.is_none())
         .then(|| normalize_h2_cookie_headers_if_needed(parts.headers, Some(request_http_version)));
 
+    // Re-check remote-client and proxy-loop guards whenever Intercept or
+    // Match & Replace rewrote the request target/host so a remote proxy client
+    // cannot pivot into Sniper's own listeners via a post-guard Host rewrite.
+    if intercept_edited || original_request_capture.is_some() {
+        let effective_host = forwarded_request
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("host"))
+            .map(|h| h.value.trim())
+            .filter(|h| !h.is_empty())
+            .unwrap_or(forwarded_request.host.as_str());
+        let effective_path = if forwarded_request.path.starts_with('/') {
+            forwarded_request.path.as_str()
+        } else {
+            "/"
+        };
+        if let Ok(mutated_uri) = format!(
+            "{}://{effective_host}{effective_path}",
+            forwarded_request.scheme
+        )
+        .parse::<Uri>()
+        {
+            if remote_client_reaches_guarded(&state, peer_addr.ip(), &mutated_uri).await {
+                return text_response_for_method(
+                    StatusCode::FORBIDDEN,
+                    REMOTE_GUARDED_MESSAGE.to_string(),
+                    &forwarded_request.method,
+                );
+            }
+            if let Some(proxy_addr) = own_proxy_listener_for(&state, &session, &mutated_uri).await {
+                return text_response_for_method(
+                    StatusCode::LOOP_DETECTED,
+                    format!(
+                        "Request targets Sniper's own proxy listener ({proxy_addr}); refusing to forward to avoid a proxy loop."
+                    ),
+                    &forwarded_request.method,
+                );
+            }
+        }
+    }
+
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
     let client = match build_client(upstream_insecure, &upstream_proxy) {
@@ -3944,9 +3988,12 @@ async fn forward_http_request(
                             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                         // Keep what the server actually sent before overwriting
                         // it, so the history view has an original to show against
-                        // the edit.
+                        // the edit and passive scans read the upstream status.
                         if record.original_response.is_none() {
                             record.original_response = record.response.clone();
+                        }
+                        if record.original_status.is_none() {
+                            record.original_status = record.status;
                         }
                         record.status = Some(status.as_u16());
                         record.response = Some(MessageRecord::from_headers_and_body(

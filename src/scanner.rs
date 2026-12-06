@@ -764,7 +764,11 @@ pub(crate) fn response_is_snipers_own(record: &TransactionRecord) -> bool {
     record.notes.iter().any(|note| {
         (note.starts_with("Upstream request failed")
             || note.starts_with("Proxy rejected ")
-            || note.starts_with("Request dropped"))
+            || note.starts_with("Request dropped")
+            || note.starts_with("Response dropped in intercept.")
+            || note.starts_with("Failed to read upstream response body:")
+            || note.starts_with("Unsupported upstream response transfer encoding:")
+            || note.starts_with("Invalid HTTP method:"))
             && note.contains(body)
     })
 }
@@ -787,6 +791,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         &normalized_record
     } else if let Some(original_response) = record.original_response.as_ref() {
         normalized_record = TransactionRecord {
+            status: record.original_status.or(record.status),
             response: Some(original_response.clone()),
             ..record.clone()
         };
