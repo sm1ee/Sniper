@@ -31314,9 +31314,9 @@ function hostWithoutPort(host) {
   const value = String(host || "").trim();
   if (value.startsWith("[")) {
     const end = value.indexOf("]");
-    if (end > 0) return value.slice(1, end);
+    if (end > 0) return value.slice(1, end).trim();
   }
-  return (value.match(/:/g) || []).length === 1 ? value.split(":")[0] : value;
+  return (value.match(/:/g) || []).length === 1 ? value.split(":")[0].trim() : value;
 }
 
 function extractHostPort(host) {

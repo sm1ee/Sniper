@@ -2032,4 +2032,56 @@ mod tests {
         assert!(!applied.traffic_changed);
         assert_eq!(applied.annotations.color.as_deref(), Some("blue"));
     }
+
+    #[test]
+    fn prop_bodyless_response_never_fabricates_body_and_preserves_representation_cl_and_obs_text() {
+        for byte in 0x80u8..=0xfe {
+            let raw_obs = vec![b'v', b'-', byte, b'-', b'x'];
+            let mut headers = HeaderMap::new();
+            headers.insert("x-obs", http::HeaderValue::from_bytes(&raw_obs).unwrap());
+            headers.insert("x-edit", http::HeaderValue::from_static("before"));
+            headers.insert("content-length", http::HeaderValue::from_static("999"));
+            let rules = vec![
+                MatchReplaceRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    description: "edit header".into(),
+                    scope: MatchReplaceScope::Response,
+                    target: MatchReplaceTarget::HeaderValue,
+                    search: "before".into(),
+                    replace: "after".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    annotation_only_enabled: None,
+                    annotation_note: None,
+                    annotation_color: None,
+                },
+                MatchReplaceRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    description: "empty regex body edit".into(),
+                    scope: MatchReplaceScope::Response,
+                    target: MatchReplaceTarget::Body,
+                    search: "^$".into(),
+                    replace: "FABRICATED".into(),
+                    regex: true,
+                    case_sensitive: true,
+                    annotation_only_enabled: None,
+                    annotation_note: None,
+                    annotation_color: None,
+                },
+            ];
+            let applied = apply_response_rules_with_bodyless(headers, Bytes::new(), rules, true);
+            assert!(applied.body.is_empty());
+            assert_eq!(
+                applied.headers.get("x-obs").unwrap().as_bytes(),
+                raw_obs.as_slice()
+            );
+            assert_eq!(
+                applied.headers.get("content-length").unwrap().as_bytes(),
+                b"999"
+            );
+            assert_eq!(applied.headers.get("x-edit").unwrap().as_bytes(), b"after");
+        }
+    }
 }

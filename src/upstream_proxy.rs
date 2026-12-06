@@ -404,4 +404,34 @@ mod peer_route_tests {
         assert!(url.password().unwrap().contains("%2525"));
         assert!(proxy.apply(reqwest::Client::builder()).is_ok());
     }
+
+    #[test]
+    fn prop_refuse_own_listener_rejects_every_loopback_encoding_and_subdomain() {
+        let own = crate::session_ports::OwnListeners::default();
+        own.set_main("127.0.0.1:18080".parse().unwrap());
+        let spellings = [
+            "http://127.0.0.1:18080",
+            "http://%31%32%37.0.0.1:18080",
+            "http://localhost:18080",
+            "http://sub.localhost:18080",
+            "http://a.b.LOCALHOST.:18080",
+            "http://[::ffff:127.0.0.1]:18080",
+            "http://[0:0:0:0:0:ffff:7f00:1]:18080",
+            "socks5://127.0.0.1:18080",
+            "socks5h://%31%32%37.0.0.1:18080",
+            "socks5h://foo.localhost:18080",
+        ];
+        for url in spellings {
+            let proxy = UpstreamProxy {
+                enabled: true,
+                url: url.into(),
+                own_listeners: own.clone(),
+                ..Default::default()
+            };
+            assert!(
+                proxy.check_ready().is_err(),
+                "upstream proxy spelling {url:?} must be refused as self-loop"
+            );
+        }
+    }
 }
