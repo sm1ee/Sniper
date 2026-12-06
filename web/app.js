@@ -10016,17 +10016,34 @@ function summaryMatchesAdvancedSearch(item, filters) {
   const headers = item.header_search_text || "";
   let matched = false;
   if (filters.regex) {
-    try {
-      const regex = new RegExp(term, filters.caseSensitive ? "" : "i");
-      matched = regex.test(haystack) || (headers.length > 0 && regex.test(headers));
-    } catch (_) {
-      return !filters.negativeSearch;
+    const flags = filters.caseSensitive ? "" : "i";
+    const cacheKey = `${flags}\0${term}`;
+    let regex;
+    if (summaryMatchesAdvancedSearch._lastKey === cacheKey) {
+      if (summaryMatchesAdvancedSearch._lastInvalid) {
+        return !filters.negativeSearch;
+      }
+      regex = summaryMatchesAdvancedSearch._lastRegex;
+    } else {
+      try {
+        regex = new RegExp(term, flags);
+        summaryMatchesAdvancedSearch._lastKey = cacheKey;
+        summaryMatchesAdvancedSearch._lastRegex = regex;
+        summaryMatchesAdvancedSearch._lastInvalid = false;
+      } catch (_) {
+        summaryMatchesAdvancedSearch._lastKey = cacheKey;
+        summaryMatchesAdvancedSearch._lastRegex = null;
+        summaryMatchesAdvancedSearch._lastInvalid = true;
+        return !filters.negativeSearch;
+      }
     }
+    matched = regex.test(haystack) || (headers.length > 0 && regex.test(headers));
+  } else if (filters.caseSensitive) {
+    matched = haystack.includes(term) || (headers.length > 0 && headers.includes(term));
   } else {
-    matched = filters.caseSensitive
-      ? haystack.includes(term) || headers.includes(term)
-      : haystack.toLowerCase().includes(term.toLowerCase())
-        || foldHeaderSearchText(headers).includes(foldHeaderSearchText(term));
+    const termLower = term.toLowerCase();
+    matched = haystack.toLowerCase().includes(termLower)
+      || (headers.length > 0 && foldHeaderSearchText(headers).includes(foldHeaderSearchText(term)));
   }
   return filters.negativeSearch ? !matched : matched;
 }
@@ -12245,49 +12262,68 @@ function getFilteredFindings() {
   const catFilter = els.findingsFilterCategory ? els.findingsFilterCategory.value : "";
   const searchTerm = els.findingsFilterSearch ? els.findingsFilterSearch.value.toLowerCase().trim() : "";
   const inScopeOnly = els.findingsInScopeOnly ? els.findingsInScopeOnly.classList.contains("active") : false;
+  const sevThreshold = sevFilter ? (SEVERITY_ORDER[sevFilter] ?? 5) : 5;
+  const scopeCache = inScopeOnly ? new Map() : null;
 
-  let filtered = findingsData.filter((f) => {
-    if (inScopeOnly && !isInScopeHost(f.host)) return false;
-    if (sevFilter) {
-      const threshold = SEVERITY_ORDER[sevFilter] ?? 5;
-      const fLevel = SEVERITY_ORDER[f.severity] ?? 5;
-      if (fLevel > threshold) return false;
+  const filtered = [];
+  for (let i = 0; i < findingsData.length; i += 1) {
+    const f = findingsData[i];
+    if (inScopeOnly) {
+      const hostKey = f.host || "";
+      let allowed = scopeCache.get(hostKey);
+      if (allowed === undefined) {
+        allowed = isInScopeHost(f.host);
+        scopeCache.set(hostKey, allowed);
+      }
+      if (!allowed) continue;
     }
-    if (catFilter && f.category !== catFilter) return false;
+    if (sevFilter) {
+      const fLevel = SEVERITY_ORDER[f.severity] ?? 5;
+      if (fLevel > sevThreshold) continue;
+    }
+    if (catFilter && f.category !== catFilter) continue;
     if (searchTerm) {
       const haystack = `${f.title} ${f.host} ${f.path} ${f.category}`.toLowerCase();
-      if (!haystack.includes(searchTerm)) return false;
+      if (!haystack.includes(searchTerm)) continue;
     }
-    return true;
-  });
+    filtered.push(f);
+  }
 
-  // Sort
+  // Sort using a Schwarzian transform so sort keys (especially timestamp
+  // normalization and lowercasing) are computed O(N) times instead of O(N log N).
   const dir = findingsSortDir === "asc" ? 1 : -1;
+  const TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{3}(?:\d{3}){0,2}))?Z$/;
   const timestampSortKey = (value) => {
     const text = value || "";
-    const match = typeof text === "string"
-      && text.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{3}(?:\d{3}){0,2}))?Z$/);
+    const match = typeof text === "string" && TIMESTAMP_RE.exec(text);
     // Chrono varies fractional precision; padding keeps Z from reversing prefix timestamps.
     return match ? `${match[1]}.${(match[2] || "").padEnd(9, "0")}Z` : text;
   };
-  filtered.sort((a, b) => {
-    let va, vb;
-    if (findingsSortKey === "severity") {
-      // By how severe, so descending (↓) puts critical on top, as newest-first
-      // is descending elsewhere. SEVERITY_ORDER ranks critical as 0.
-      va = -(SEVERITY_ORDER[a.severity] ?? 5);
-      vb = -(SEVERITY_ORDER[b.severity] ?? 5);
-    } else if (findingsSortKey === "found_at") {
-      va = timestampSortKey(a.found_at);
-      vb = timestampSortKey(b.found_at);
-    } else {
-      va = (a[findingsSortKey] || "").toLowerCase();
-      vb = (b[findingsSortKey] || "").toLowerCase();
+  const n = filtered.length;
+  const decorated = new Array(n);
+  if (findingsSortKey === "severity") {
+    // By how severe, so descending (↓) puts critical on top, as newest-first
+    // is descending elsewhere. SEVERITY_ORDER ranks critical as 0.
+    for (let i = 0; i < n; i += 1) {
+      decorated[i] = { item: filtered[i], key: -(SEVERITY_ORDER[filtered[i].severity] ?? 5) };
     }
-    if (va < vb) return -1 * dir;
-    if (va > vb) return 1 * dir;
+  } else if (findingsSortKey === "found_at") {
+    for (let i = 0; i < n; i += 1) {
+      decorated[i] = { item: filtered[i], key: timestampSortKey(filtered[i].found_at) };
+    }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      decorated[i] = { item: filtered[i], key: (filtered[i][findingsSortKey] || "").toLowerCase() };
+    }
+  }
+  decorated.sort((a, b) => {
+    if (a.key < b.key) return -1 * dir;
+    if (a.key > b.key) return 1 * dir;
     return 0;
   });
+  for (let i = 0; i < n; i += 1) {
+    filtered[i] = decorated[i].item;
+  }
 
   return filtered;
 }
@@ -12322,23 +12358,35 @@ function updateCategoryFilter() {
   // The capped list may no longer contain this category. Keep the active
   // filter, like built-in categories, rather than silently showing all rows.
   if (current && !BUILTIN_FINDING_CATEGORIES.has(current)) extraCats.add(current);
-  // Remove old custom options
+  // Remove old custom options and snapshot existing option values once so the
+  // per-finding loop is O(1) instead of rescanning the select DOM every row.
+  const existingOptions = new Set();
   Array.from(els.findingsFilterCategory.options).forEach((opt) => {
-    if (opt.dataset.custom) opt.remove();
+    if (opt.dataset.custom) {
+      opt.remove();
+    } else {
+      existingOptions.add(opt.value);
+    }
   });
 
   for (const f of findingsData) {
     const category = String(f.category || "").trim();
     if (!category) continue;
     if (BUILTIN_FINDING_CATEGORIES.has(category)) {
-      ensureFindingsCategoryOption(category);
+      if (!existingOptions.has(category)) {
+        ensureFindingsCategoryOption(category);
+        existingOptions.add(category);
+      }
     } else {
       extraCats.add(category);
     }
   }
 
   for (const cat of [...extraCats].sort((a, b) => a.localeCompare(b))) {
-    ensureFindingsCategoryOption(cat, { custom: true });
+    if (!existingOptions.has(cat)) {
+      ensureFindingsCategoryOption(cat, { custom: true });
+      existingOptions.add(cat);
+    }
   }
   els.findingsFilterCategory.value = current;
 }

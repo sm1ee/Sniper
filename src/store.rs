@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -9,6 +9,8 @@ use std::{
     },
     thread,
 };
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock};
@@ -500,10 +502,15 @@ pub(crate) struct ServiceMapMetadataEpoch(Uuid);
 
 struct StoreInner {
     /// Oldest to newest. New captures append, queries iterate in reverse.
-    entries: Vec<TransactionRecord>,
-    summaries: Vec<CachedSummary>,
+    /// `VecDeque` + `head_offset` makes cap-enforcing `trim_to_max_entries` O(1)
+    /// per evicted record instead of O(N) memmove + `by_id` map rebuild.
+    entries: VecDeque<TransactionRecord>,
+    summaries: VecDeque<CachedSummary>,
     // Parallel to entries, including duplicate IDs. Only annotations retain a token.
-    body_generations: Vec<Uuid>,
+    body_generations: VecDeque<Uuid>,
+    // Logical index of `entries[0]`; `by_id` stores logical indices so front
+    // trims advance `head_offset` in O(1) without rewriting the map.
+    head_offset: usize,
     // Displaced lazy rows whose saved bodies could not be recovered. Their
     // ordering rows remain present, but no compaction may silently erase them.
     unresolved_body_generations: HashSet<Uuid>,
@@ -620,6 +627,95 @@ fn rehydrate_checked(
     Ok(full)
 }
 
+/// Same contract as `rehydrate_checked`, reusing a single open file handle and
+/// byte buffer across forward-ordered disk reads as long as `file_generation`
+/// is unchanged.
+fn rehydrate_checked_reusing_file(
+    record: &TransactionRecord,
+    inner: &StoreInner,
+    storage_dir: Option<&Path>,
+    open_file: &mut Option<(Uuid, fs::File, PathBuf)>,
+    line_buf: &mut Vec<u8>,
+) -> io::Result<TransactionRecord> {
+    let Some(locator) = inner.locators.get(&record.id).copied() else {
+        return Ok(record.clone());
+    };
+    let storage_dir = storage_dir.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "transaction body storage is unavailable",
+        )
+    })?;
+    let need_reopen = open_file
+        .as_ref()
+        .is_none_or(|(generation, _, _)| *generation != inner.file_generation);
+    if need_reopen {
+        let path = storage_dir.join("transactions.ndjson");
+        let file = fs::File::open(&path)?;
+        *open_file = Some((inner.file_generation, file, path));
+    }
+    let (_, file, path) = open_file.as_mut().expect("opened file above");
+    let mut full = crate::session::read_transaction_from_file(file, path, locator, line_buf)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "transaction body could not be read",
+            )
+        })?;
+    if full.id != record.id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "transaction body locator points to a different record",
+        ));
+    }
+    full.notes = record.notes.clone();
+    full.color_tag = record.color_tag.clone();
+    full.user_note = record.user_note.clone();
+    full.annotation_revision = record.annotation_revision;
+    full.annotation_client_versions = record.annotation_client_versions.clone();
+    Ok(full)
+}
+
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ScopeMemo<'a> {
+    scope: crate::scope::PreparedScope,
+    cache: HashMap<&'a str, bool>,
+}
+
+impl<'a> ScopeMemo<'a> {
+    fn new(include: &[String], exclude: &[String]) -> Self {
+        Self {
+            scope: crate::scope::PreparedScope::new(include, exclude),
+            cache: HashMap::new(),
+        }
+    }
+
+    fn contains(&mut self, host: &'a str) -> bool {
+        if let Some(&allowed) = self.cache.get(host) {
+            return allowed;
+        }
+        let mut remaining = usize::MAX;
+        let allowed = self
+            .scope
+            .contains_bounded(host, &mut remaining)
+            .unwrap_or(false);
+        self.cache.insert(host, allowed);
+        allowed
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ServiceMapPacketRead {
     pub(crate) bytes: Vec<u8>,
@@ -682,7 +778,7 @@ fn validate_service_map_body_locator(
 ) -> Result<(), &'static str> {
     let index = service_map_body_row_index(inner, key)?;
     if inner.file_generation != file_generation
-        || inner.by_id.get(&key.record_id) != Some(&index)
+        || !inner.is_authoritative(&key.record_id, index)
         || inner.locators.get(&key.record_id) != Some(&locator)
     {
         return Err("body_identity_unverifiable");
@@ -709,7 +805,8 @@ fn parameter_row(
     query: Option<&str>,
 ) -> crate::service_map_parameters::ParameterRow {
     let record = &inner.entries[index];
-    let locator = (inner.by_id.get(&record.id) == Some(&index))
+    let locator = inner
+        .is_authoritative(&record.id, index)
         .then(|| inner.locators.get(&record.id).copied())
         .flatten();
     crate::service_map_parameters::ParameterRow {
@@ -868,7 +965,8 @@ fn library_lookup(
         caches.rows.insert(row_key, Vec::new());
         return Some(Ok(Vec::new()));
     }
-    let locator = (inner.by_id.get(&record.id) == Some(&index))
+    let locator = inner
+        .is_authoritative(&record.id, index)
         .then(|| inner.locators.get(&record.id).copied())
         .flatten();
     let size = locator.map_or(response.body_preview.len().min(MAX_ROW_BYTES), |l| {
@@ -922,9 +1020,7 @@ fn resume_below(inner: &StoreInner, read: &[(Uuid, Uuid)]) -> Option<usize> {
     }
     read.iter().find_map(|&(id, generation)| {
         inner
-            .by_id
-            .get(&id)
-            .copied()
+            .index_of(&id)
             .filter(|&index| inner.body_generations.get(index) == Some(&generation))
     })
 }
@@ -1066,22 +1162,42 @@ impl CachedSummary {
 }
 
 impl StoreInner {
+    fn index_of(&self, id: &Uuid) -> Option<usize> {
+        let index = self.by_id.get(id)?.checked_sub(self.head_offset)?;
+        (index < self.entries.len()).then_some(index)
+    }
+
+    fn is_authoritative(&self, id: &Uuid, index: usize) -> bool {
+        self.index_of(id) == Some(index)
+    }
+
+    fn rebase_indices(&mut self) {
+        self.head_offset = 0;
+        self.by_id = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, record)| (record.id, index))
+            .collect();
+    }
+
     fn from_newest_first(records: Vec<TransactionRecord>) -> Self {
         Self::from_oldest_first(records.into_iter().rev().collect())
     }
 
     fn from_oldest_first(mut entries: Vec<TransactionRecord>) -> Self {
         normalize_storage_sequences(&mut entries);
-        let summaries = summarize_records(&entries);
+        let summaries: VecDeque<CachedSummary> = summarize_records(&entries).into();
         let mut by_id = HashMap::with_capacity(entries.len());
         for (index, record) in entries.iter().enumerate() {
             by_id.insert(record.id, index);
         }
-        let body_generations = entries.iter().map(|_| Uuid::new_v4()).collect();
+        let body_generations: VecDeque<Uuid> = entries.iter().map(|_| Uuid::new_v4()).collect();
         Self {
-            entries,
+            entries: entries.into(),
             summaries,
             body_generations,
+            head_offset: 0,
             unresolved_body_generations: HashSet::new(),
             file_generation: Uuid::new_v4(),
             service_map_metadata_epoch: Uuid::new_v4(),
@@ -1104,13 +1220,22 @@ impl StoreInner {
     }
 
     fn push(&mut self, record: TransactionRecord, summary: TransactionSummary) {
-        let index = self.entries.len();
-        self.by_id.insert(record.id, index);
+        let Some(logical) = self.head_offset.checked_add(self.entries.len()) else {
+            self.rebase_indices();
+            let logical = self.entries.len();
+            self.by_id.insert(record.id, logical);
+            self.locators.remove(&record.id);
+            self.body_generations.push_back(Uuid::new_v4());
+            self.entries.push_back(record);
+            self.summaries.push_back(CachedSummary::new(summary));
+            return;
+        };
+        self.by_id.insert(record.id, logical);
         // Reusing an ID creates a new full record, never a view of the old body.
         self.locators.remove(&record.id);
-        self.body_generations.push(Uuid::new_v4());
-        self.entries.push(record);
-        self.summaries.push(CachedSummary::new(summary));
+        self.body_generations.push_back(Uuid::new_v4());
+        self.entries.push_back(record);
+        self.summaries.push_back(CachedSummary::new(summary));
     }
 
     fn trim_to_max_entries(&mut self, max_entries: usize) -> bool {
@@ -1120,6 +1245,7 @@ impl StoreInner {
             self.entries.clear();
             self.summaries.clear();
             self.body_generations.clear();
+            self.head_offset = 0;
             self.unresolved_body_generations.clear();
             self.by_id.clear();
             self.locators.clear();
@@ -1135,18 +1261,22 @@ impl StoreInner {
         }
 
         let remove_count = self.entries.len().saturating_sub(max_entries);
-        self.entries.drain(0..remove_count);
-        self.summaries.drain(0..remove_count);
-        for generation in self.body_generations.drain(0..remove_count) {
-            self.unresolved_body_generations.remove(&generation);
+        for _ in 0..remove_count {
+            let evicted_logical = self.head_offset;
+            self.head_offset += 1;
+            if let Some(removed) = self.entries.pop_front() {
+                // Only remove from `by_id` and `locators` when no newer duplicate
+                // row owns this UUID.
+                if self.by_id.get(&removed.id) == Some(&evicted_logical) {
+                    self.by_id.remove(&removed.id);
+                    self.locators.remove(&removed.id);
+                }
+            }
+            self.summaries.pop_front();
+            if let Some(generation) = self.body_generations.pop_front() {
+                self.unresolved_body_generations.remove(&generation);
+            }
         }
-        self.by_id = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(index, record)| (record.id, index))
-            .collect();
-        self.locators.retain(|id, _| self.by_id.contains_key(id));
         self.service_map_metadata_epoch = Uuid::new_v4();
         self.service_map_structure_epoch = Uuid::new_v4();
         true
@@ -1337,7 +1467,7 @@ impl TransactionStore {
         };
         let summary = record.summary();
         let mut inner = self.inner.write().await;
-        if let Some(&index) = inner.by_id.get(&record.id) {
+        if let Some(index) = inner.index_of(&record.id) {
             inner.service_map_metadata_epoch = Uuid::new_v4();
             // Duplicate IDs remain separate ordering rows. Before moving the
             // authoritative ID to the new row, keep the old row self-contained.
@@ -1477,7 +1607,7 @@ impl TransactionStore {
 
         let mut inner = self.inner.write().await;
         let mut removed_generations = Vec::new();
-        let retained_generations = inner
+        let retained_generations: VecDeque<_> = inner
             .entries
             .iter()
             .zip(&inner.body_generations)
@@ -1501,12 +1631,7 @@ impl TransactionStore {
             .summaries
             .retain(|cached| !selected.contains(&cached.summary.id));
         inner.locators.retain(|id, _| !selected.contains(id));
-        inner.by_id = inner
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(index, record)| (record.id, index))
-            .collect();
+        inner.rebase_indices();
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.service_map_structure_epoch = Uuid::new_v4();
         drop(inner);
@@ -1577,6 +1702,10 @@ impl TransactionStore {
         let summaries = &inner.summaries;
         let total = summaries.len();
 
+        let mut scope_memo = filters
+            .in_scope_only
+            .then(|| ScopeMemo::new(&filters.scope_patterns, &filters.excluded_scope_patterns));
+
         if can_stream_index_order(filters) {
             let descending = !matches!(filters.sort_direction.as_deref(), Some("asc"));
             let scan_end = if descending {
@@ -1599,14 +1728,14 @@ impl TransactionStore {
             };
 
             let iter: Box<dyn Iterator<Item = &CachedSummary> + '_> = if descending {
-                Box::new(summaries[..scan_end].iter().rev())
+                Box::new(summaries.range(..scan_end).rev())
             } else {
                 Box::new(summaries.iter())
             };
             for cached in iter {
                 if filters.hide_connect
                     && cached.summary.method == "CONNECT"
-                    && matches_filters(
+                    && matches_filters_with_scope(
                         cached,
                         query.as_deref(),
                         method.as_deref(),
@@ -1618,11 +1747,12 @@ impl TransactionStore {
                         filters,
                         advanced_matcher.as_ref(),
                         false,
+                        scope_memo.as_mut(),
                     )
                 {
                     hidden_connect_count += 1;
                 }
-                if !matches_filters(
+                if !matches_filters_with_scope(
                     cached,
                     query.as_deref(),
                     method.as_deref(),
@@ -1634,6 +1764,7 @@ impl TransactionStore {
                     filters,
                     advanced_matcher.as_ref(),
                     filters.hide_connect,
+                    scope_memo.as_mut(),
                 ) {
                     continue;
                 }
@@ -1670,7 +1801,7 @@ impl TransactionStore {
             if filters.hide_connect
                 && before_sequence.is_none()
                 && cached.summary.method == "CONNECT"
-                && matches_filters(
+                && matches_filters_with_scope(
                     cached,
                     query.as_deref(),
                     method.as_deref(),
@@ -1682,11 +1813,12 @@ impl TransactionStore {
                     filters,
                     advanced_matcher.as_ref(),
                     false,
+                    scope_memo.as_mut(),
                 )
             {
                 hidden_connect_count += 1;
             }
-            if matches_filters(
+            if matches_filters_with_scope(
                 cached,
                 query.as_deref(),
                 method.as_deref(),
@@ -1698,26 +1830,28 @@ impl TransactionStore {
                 filters,
                 advanced_matcher.as_ref(),
                 filters.hide_connect,
+                scope_memo.as_mut(),
             ) {
                 filtered.push(cached);
             }
         }
         let filtered_total = filtered.len();
 
-        sort_filtered_records(&mut filtered, filters);
-
         let items: Vec<TransactionSummary> = if limit == 0 {
             // limit=0 means unlimited
+            sort_filtered_records(&mut filtered, filters);
             filtered
                 .into_iter()
                 .skip(offset)
                 .map(|cached| cached.list_summary(filters.search_headers))
                 .collect()
+        } else if offset >= filtered_total {
+            Vec::new()
         } else {
-            filtered
-                .into_iter()
-                .skip(offset)
-                .take(limit)
+            let page_end = offset.saturating_add(limit).min(filtered_total);
+            sort_filtered_records_window(&mut filtered, filters, offset, page_end);
+            filtered[offset..page_end]
+                .iter()
                 .map(|cached| cached.list_summary(filters.search_headers))
                 .collect()
         };
@@ -2038,8 +2172,8 @@ impl TransactionStore {
             (
                 inner.service_map_structure_epoch,
                 inner.entries.len(),
-                inner.entries.first().map(|r| r.started_at),
-                inner.entries.last().map(|r| r.started_at),
+                inner.entries.front().map(|r| r.started_at),
+                inner.entries.back().map(|r| r.started_at),
             )
         };
         let mut meta = MetadataSnapshot {
@@ -2295,8 +2429,8 @@ impl TransactionStore {
         let mut snapshot = MetadataSnapshot {
             generation: self.saved_cursor_generation,
             captured_at: chrono::Utc::now(),
-            first_retained_started_at: inner.entries.first().map(|r| r.started_at),
-            last_retained_started_at: inner.entries.last().map(|r| r.started_at),
+            first_retained_started_at: inner.entries.front().map(|r| r.started_at),
+            last_retained_started_at: inner.entries.back().map(|r| r.started_at),
             oldest_considered_at: None,
             latest_considered_at: None,
             retained_rows: inner.entries.len(),
@@ -2369,10 +2503,13 @@ impl TransactionStore {
                 continue;
             };
             // Serialization measures only the safe projection, never bodies or
-            // raw headers. Bound cumulative memory even for high-cardinality paths.
-            bytes = bytes.saturating_add(
-                serde_json::to_vec(&row).map_or(MAX_METADATA_BYTES + 1, |v| v.len()),
-            );
+            // raw headers. Count bytes directly without allocating a Vec per row.
+            let mut counter = CountingWriter(0);
+            let row_bytes = match serde_json::to_writer(&mut counter, &row) {
+                Ok(()) => counter.0,
+                Err(_) => MAX_METADATA_BYTES + 1,
+            };
+            bytes = bytes.saturating_add(row_bytes);
             if bytes > MAX_METADATA_BYTES {
                 snapshot.stopped_by.insert("metadata_bytes".into());
                 snapshot.omitted_rows += 1;
@@ -2872,7 +3009,8 @@ impl TransactionStore {
                 let located = if unresolved {
                     None
                 } else {
-                    (current.by_id.get(&key.record_id) == Some(&index))
+                    current
+                        .is_authoritative(&key.record_id, index)
                         .then(|| current.locators.get(&key.record_id).copied())
                         .flatten()
                         .map(|locator| (locator, current.file_generation))
@@ -3025,7 +3163,8 @@ impl TransactionStore {
                 Err("response_unavailable") => return missing("response_unavailable"),
                 Err(reason) => return unsupported_result(session_id, id.into(), reason),
             };
-            let locator = (inner.by_id.get(&record.id) == Some(&index))
+            let locator = inner
+                .is_authoritative(&record.id, index)
                 .then(|| inner.locators.get(&record.id).copied())
                 .flatten();
             match locator {
@@ -3350,7 +3489,7 @@ impl TransactionStore {
 
     pub async fn get(&self, id: Uuid) -> Option<TransactionRecord> {
         let inner = self.inner.read().await;
-        let index = *inner.by_id.get(&id)?;
+        let index = inner.index_of(&id)?;
         let record = inner.entries.get(index)?;
         // This is the one caller that needs the body text, so it is where a record
         // whose bodies live on disk gets them back.
@@ -3379,7 +3518,7 @@ impl TransactionStore {
                 // By ID, not position: a trim meanwhile shifts every later row.
                 let record = {
                     let inner = inner.blocking_read();
-                    let Some(&index) = inner.by_id.get(&id) else {
+                    let Some(index) = inner.index_of(&id) else {
                         continue;
                     };
                     let generation = inner.body_generations[index];
@@ -3420,11 +3559,6 @@ impl TransactionStore {
         filters: &ListFilters,
         request: &BodySearchRequest,
     ) -> BodySearchOutcome {
-        let needle = if request.case_sensitive {
-            request.value.clone()
-        } else {
-            request.value.to_ascii_lowercase()
-        };
         let mut outcome = BodySearchOutcome {
             transactions: Vec::new(),
             match_count: 0,
@@ -3435,7 +3569,7 @@ impl TransactionStore {
             stopped_by: None,
             unsearchable: 0,
         };
-        if needle.is_empty() {
+        if request.value.is_empty() {
             return outcome;
         }
 
@@ -3472,12 +3606,15 @@ impl TransactionStore {
                 .as_ref()
                 .map(|value| value.to_ascii_lowercase());
             let advanced_matcher = AdvancedSearchMatcher::new(filters);
+            let mut scope_memo = filters
+                .in_scope_only
+                .then(|| ScopeMemo::new(&filters.scope_patterns, &filters.excluded_scope_patterns));
             inner
                 .summaries
                 .iter()
                 .enumerate()
                 .filter(|(_, cached)| {
-                    matches_filters(
+                    matches_filters_with_scope(
                         cached,
                         query.as_deref(),
                         method.as_deref(),
@@ -3489,6 +3626,7 @@ impl TransactionStore {
                         filters,
                         advanced_matcher.as_ref(),
                         filters.hide_connect,
+                        scope_memo.as_mut(),
                     )
                 })
                 .map(|(index, cached)| {
@@ -3497,7 +3635,7 @@ impl TransactionStore {
                         id,
                         index,
                         body_generation: inner.body_generations[index],
-                        sort_offset: if inner.by_id.get(&id) == Some(&index) {
+                        sort_offset: if inner.is_authoritative(&id, index) {
                             inner.locators.get(&id).map_or(0, |locator| locator.offset)
                         } else {
                             0
@@ -3508,6 +3646,15 @@ impl TransactionStore {
         };
         outcome.records_considered = candidates.len();
 
+        let searcher = match AhoCorasickBuilder::new()
+            .ascii_case_insensitive(!request.case_sensitive)
+            .build([request.value.as_str()])
+        {
+            Ok(ac) => ac,
+            Err(_) => return outcome,
+        };
+        let needs_bodies = request.sides.request_body || request.sides.response_body;
+
         // The reads are blocking file I/O over as much as the byte budget allows,
         // which is far too long to hold a runtime worker that proxy tasks share.
         let storage_dir = self.storage_dir.clone();
@@ -3517,6 +3664,8 @@ impl TransactionStore {
             // File order, so the pass over transactions.ndjson only moves forward.
             let mut ordered = candidates;
             ordered.sort_by_key(|candidate| candidate.sort_offset);
+            let mut open_file: Option<(Uuid, fs::File, PathBuf)> = None;
+            let mut line_buf: Vec<u8> = Vec::new();
             for candidate in ordered {
                 if outcome.match_count >= request.max_matches {
                     outcome.stop("max_matches");
@@ -3543,7 +3692,7 @@ impl TransactionStore {
                     // UUIDs), then fall back to `by_id` or a backward scan.
                     let resolved_index = if matches_candidate(candidate.index) {
                         Some(candidate.index)
-                    } else if let Some(&idx) = inner.by_id.get(&candidate.id) {
+                    } else if let Some(idx) = inner.index_of(&candidate.id) {
                         if matches_candidate(idx) {
                             Some(idx)
                         } else {
@@ -3559,8 +3708,19 @@ impl TransactionStore {
                     let current = resolved_index
                         .and_then(|idx| inner.entries.get(idx).map(|record| (idx, record)));
                     match current.and_then(|(idx, record)| {
-                        if inner.by_id.get(&candidate.id) == Some(&idx) {
-                            rehydrate_checked(record, &inner, storage_dir.as_deref()).ok()
+                        if !needs_bodies {
+                            // URL and headers are always resident in memory; avoid
+                            // seeking transactions.ndjson when bodies are unchecked.
+                            Some(record.clone())
+                        } else if inner.is_authoritative(&candidate.id, idx) {
+                            rehydrate_checked_reusing_file(
+                                record,
+                                &inner,
+                                storage_dir.as_deref(),
+                                &mut open_file,
+                                &mut line_buf,
+                            )
+                            .ok()
                         } else {
                             // An older duplicate owns its resident body, never
                             // the locator belonging to the newest same-ID row.
@@ -3585,7 +3745,7 @@ impl TransactionStore {
                             .map(|message| message.body_size as u64)
                             .unwrap_or(0),
                     );
-                collect_record_matches(&record, record.sequence, &needle, &request, &mut outcome);
+                collect_record_matches(&record, record.sequence, &searcher, &request, &mut outcome);
             }
             if outcome.unsearchable > 0 {
                 outcome.complete = false;
@@ -3683,7 +3843,8 @@ impl TransactionStore {
             body_generations
                 .entry(record.id)
                 .or_insert(inner.body_generations[index]);
-            let locator = (inner.by_id.get(&record.id) == Some(&index))
+            let locator = inner
+                .is_authoritative(&record.id, index)
                 .then(|| inner.locators.get(&record.id).copied())
                 .flatten();
             entries.push((record.clone(), locator));
@@ -3756,7 +3917,7 @@ impl TransactionStore {
         let _mutation_guard = self.insert_lock.lock().await;
         let mut updated_record = {
             let inner = self.inner.read().await;
-            let Some(index) = inner.by_id.get(&id).copied() else {
+            let Some(index) = inner.index_of(&id) else {
                 return Ok(None);
             };
             let Some(record) = inner.entries.get(index) else {
@@ -3798,7 +3959,7 @@ impl TransactionStore {
         }
         let summary = updated_record.summary();
         let mut inner = self.inner.write().await;
-        let Some(index) = inner.by_id.get(&id).copied() else {
+        let Some(index) = inner.index_of(&id) else {
             return Ok(None);
         };
         if index >= inner.entries.len() {
@@ -3866,7 +4027,7 @@ impl TransactionStore {
         let _mutation_guard = self.insert_lock.lock().await;
         let (previous_color_tag, previous_user_note, previous_annotation_revision) = {
             let inner = self.inner.read().await;
-            let Some(index) = inner.by_id.get(&id).copied() else {
+            let Some(index) = inner.index_of(&id) else {
                 return Ok(None);
             };
             let Some(record) = inner.entries.get(index) else {
@@ -3942,7 +4103,7 @@ impl TransactionStore {
             }
         }
         let mut inner = self.inner.write().await;
-        let Some(index) = inner.by_id.get(&id).copied() else {
+        let Some(index) = inner.index_of(&id) else {
             return Ok(None);
         };
         let Some(record) = inner.entries.get_mut(index) else {
@@ -3997,7 +4158,7 @@ impl TransactionStore {
         let _mutation_guard = self.insert_lock.lock().await;
         let previous_annotation_revision = {
             let inner = self.inner.read().await;
-            let Some(index) = inner.by_id.get(&id).copied() else {
+            let Some(index) = inner.index_of(&id) else {
                 return Ok(false);
             };
             let Some(record) = inner.entries.get(index) else {
@@ -4043,7 +4204,7 @@ impl TransactionStore {
             return Err(error);
         }
         let mut inner = self.inner.write().await;
-        let Some(index) = inner.by_id.get(&id).copied() else {
+        let Some(index) = inner.index_of(&id) else {
             return Ok(false);
         };
         let Some(record) = inner.entries.get_mut(index) else {
@@ -4138,7 +4299,7 @@ impl TransactionStore {
         // Precompute every decision before rename. New full records keep their
         // resident bodies; annotation-only edits retain their generation and data.
         locators.retain(|id, _| {
-            inner.by_id.get(id).is_some_and(|&index| {
+            inner.index_of(id).is_some_and(|index| {
                 snapshot.body_generations.get(id) == inner.body_generations.get(index)
             })
         });
@@ -4146,7 +4307,7 @@ impl TransactionStore {
         rename()?;
         for index in 0..inner.entries.len() {
             let id = inner.entries[index].id;
-            if locators.contains_key(&id) && inner.by_id.get(&id) == Some(&index) {
+            if locators.contains_key(&id) && inner.is_authoritative(&id, index) {
                 strip_transaction_bodies(&mut inner.entries[index]);
             }
         }
@@ -4439,7 +4600,7 @@ fn normalized_transaction_sort_direction(filters: &ListFilters) -> &str {
         .unwrap_or("desc")
 }
 
-fn newest_scan_end(summaries: &[CachedSummary], before_sequence: Option<u64>) -> usize {
+fn newest_scan_end(summaries: &VecDeque<CachedSummary>, before_sequence: Option<u64>) -> usize {
     before_sequence
         .map(|before| summaries.partition_point(|cached| cached.summary.sequence < before))
         .unwrap_or(summaries.len())
@@ -4889,46 +5050,37 @@ fn match_context(haystack: &str, at: usize, len: usize, width: usize) -> String 
 fn push_matches(
     haystack: &str,
     side: &'static str,
-    needle: &str,
+    searcher: &AhoCorasick,
     request: &BodySearchRequest,
     found: &mut Vec<BodySearchMatch>,
     outcome: &mut BodySearchOutcome,
 ) {
-    let subject = if request.case_sensitive {
-        haystack.to_string()
-    } else {
-        haystack.to_ascii_lowercase()
-    };
-    let mut from = 0usize;
-    while let Some(offset) = subject[from..].find(needle) {
-        let at = from + offset;
+    for m in searcher.find_iter(haystack) {
         if outcome.match_count >= request.max_matches {
             outcome.stop("max_matches");
             return;
         }
+        let at = m.start();
+        let len = m.end() - m.start();
         found.push(BodySearchMatch {
             side,
             offset: at,
-            context: match_context(haystack, at, needle.len(), request.context_bytes),
+            context: match_context(haystack, at, len, request.context_bytes),
         });
         outcome.match_count += 1;
-        from = at + needle.len().max(1);
-        if from >= subject.len() {
-            break;
-        }
     }
 }
 
 fn collect_record_matches(
     record: &TransactionRecord,
     sequence: u64,
-    needle: &str,
+    searcher: &AhoCorasick,
     request: &BodySearchRequest,
     outcome: &mut BodySearchOutcome,
 ) {
     let mut found = Vec::new();
     let mut search = |haystack: &str, side: &'static str| {
-        push_matches(haystack, side, needle, request, &mut found, outcome)
+        push_matches(haystack, side, searcher, request, &mut found, outcome)
     };
     if request.sides.url {
         search(&record.path, "url");
@@ -4974,6 +5126,36 @@ fn matches_filters(
     advanced_matcher: Option<&AdvancedSearchMatcher>,
     hide_connect: bool,
 ) -> bool {
+    matches_filters_with_scope(
+        cached,
+        query,
+        method,
+        host,
+        status_pred,
+        since,
+        mime,
+        before_sequence,
+        filters,
+        advanced_matcher,
+        hide_connect,
+        None,
+    )
+}
+
+fn matches_filters_with_scope<'a>(
+    cached: &'a CachedSummary,
+    query: Option<&str>,
+    method: Option<&str>,
+    host: Option<&str>,
+    status_pred: Option<&StatusPredicate>,
+    since: Option<&chrono::DateTime<chrono::Utc>>,
+    mime: Option<&str>,
+    before_sequence: Option<u64>,
+    filters: &ListFilters,
+    advanced_matcher: Option<&AdvancedSearchMatcher>,
+    hide_connect: bool,
+    scope_memo: Option<&mut ScopeMemo<'a>>,
+) -> bool {
     let summary = &cached.summary;
 
     if let Some(before) = before_sequence {
@@ -5012,14 +5194,18 @@ fn matches_filters(
         }
     }
 
-    if filters.in_scope_only
-        && !crate::scope::is_host_in_scope(
-            &summary.host,
-            &filters.scope_patterns,
-            &filters.excluded_scope_patterns,
-        )
-    {
-        return false;
+    if filters.in_scope_only {
+        let in_scope = match scope_memo {
+            Some(memo) => memo.contains(summary.host.as_str()),
+            None => crate::scope::is_host_in_scope(
+                &summary.host,
+                &filters.scope_patterns,
+                &filters.excluded_scope_patterns,
+            ),
+        };
+        if !in_scope {
+            return false;
+        }
     }
 
     if hide_connect && summary.method == "CONNECT" {
@@ -5075,67 +5261,93 @@ fn matches_filters(
         || (filters.search_headers && cached.header_haystack_lower.contains(value))
 }
 
+fn compare_filtered_record(
+    key: &str,
+    ascending: bool,
+    left: &CachedSummary,
+    right: &CachedSummary,
+) -> std::cmp::Ordering {
+    let ord = match key {
+        "index" => compare_sequence(left, right),
+        "host" => left
+            .host_lower
+            .cmp(&right.host_lower)
+            .then_with(|| compare_sequence(left, right)),
+        "method" => left
+            .method_upper
+            .cmp(&right.method_upper)
+            .then_with(|| compare_sequence(left, right)),
+        "path" => left
+            .path_lower
+            .cmp(&right.path_lower)
+            .then_with(|| compare_sequence(left, right)),
+        "status" => left
+            .summary
+            .status
+            .unwrap_or(0)
+            .cmp(&right.summary.status.unwrap_or(0))
+            .then_with(|| compare_sequence(left, right)),
+        "length" => left
+            .total_bytes
+            .cmp(&right.total_bytes)
+            .then_with(|| compare_sequence(left, right)),
+        "mime" => left
+            .mime
+            .cmp(right.mime)
+            .then_with(|| compare_sequence(left, right)),
+        "notes" => visible_note_count(&left.summary)
+            .cmp(&visible_note_count(&right.summary))
+            .then_with(|| compare_sequence(left, right)),
+        "tls" => left
+            .is_tls
+            .cmp(&right.is_tls)
+            .then_with(|| compare_sequence(left, right)),
+        "edited" => left
+            .summary
+            .has_match_replace
+            .cmp(&right.summary.has_match_replace)
+            .then_with(|| compare_sequence(left, right)),
+        "started_at" | _ => compare_started_at(left, right),
+    };
+    if ascending {
+        ord
+    } else {
+        ord.reverse()
+    }
+}
+
 fn sort_filtered_records(records: &mut [&CachedSummary], filters: &ListFilters) {
     let key = normalized_transaction_sort_key(filters);
-    let direction = normalized_transaction_sort_direction(filters);
-    let ascending = direction == "asc";
+    let ascending = normalized_transaction_sort_direction(filters) == "asc";
+    records.sort_by(|left, right| compare_filtered_record(key, ascending, left, right));
+}
 
-    match key {
-        "index" => records.sort_by(|left, right| compare_sequence(left, right)),
-        "host" => records.sort_by(|left, right| {
-            left.host_lower
-                .cmp(&right.host_lower)
-                .then_with(|| compare_sequence(left, right))
-        }),
-        "method" => records.sort_by(|left, right| {
-            left.method_upper
-                .cmp(&right.method_upper)
-                .then_with(|| compare_sequence(left, right))
-        }),
-        "path" => records.sort_by(|left, right| {
-            left.path_lower
-                .cmp(&right.path_lower)
-                .then_with(|| compare_sequence(left, right))
-        }),
-        "status" => records.sort_by(|left, right| {
-            left.summary
-                .status
-                .unwrap_or(0)
-                .cmp(&right.summary.status.unwrap_or(0))
-                .then_with(|| compare_sequence(left, right))
-        }),
-        "length" => records.sort_by(|left, right| {
-            left.total_bytes
-                .cmp(&right.total_bytes)
-                .then_with(|| compare_sequence(left, right))
-        }),
-        "mime" => records.sort_by(|left, right| {
-            left.mime
-                .cmp(right.mime)
-                .then_with(|| compare_sequence(left, right))
-        }),
-        "notes" => records.sort_by(|left, right| {
-            visible_note_count(&left.summary)
-                .cmp(&visible_note_count(&right.summary))
-                .then_with(|| compare_sequence(left, right))
-        }),
-        "tls" => records.sort_by(|left, right| {
-            left.is_tls
-                .cmp(&right.is_tls)
-                .then_with(|| compare_sequence(left, right))
-        }),
-        "edited" => records.sort_by(|left, right| {
-            left.summary
-                .has_match_replace
-                .cmp(&right.summary.has_match_replace)
-                .then_with(|| compare_sequence(left, right))
-        }),
-        "started_at" => records.sort_by(|left, right| compare_started_at(left, right)),
-        _ => records.sort_by(|left, right| compare_started_at(left, right)),
+/// Partial sort that orders only `records[offset..page_end]` when a page is
+/// smaller than the full filtered set, reducing O(N log N) to O(N + K log K).
+fn sort_filtered_records_window(
+    records: &mut [&CachedSummary],
+    filters: &ListFilters,
+    offset: usize,
+    page_end: usize,
+) {
+    let key = normalized_transaction_sort_key(filters);
+    let ascending = normalized_transaction_sort_direction(filters) == "asc";
+    let cmp = |left: &&CachedSummary, right: &&CachedSummary| {
+        compare_filtered_record(key, ascending, left, right)
+    };
+    if page_end >= records.len() {
+        records.sort_by(cmp);
+        return;
     }
-
-    if !ascending {
-        records.reverse();
+    // Put the smallest `page_end` elements into `records[..page_end]`, then
+    // narrow to `records[offset..page_end]` and sort only that page.
+    records.select_nth_unstable_by(page_end - 1, cmp);
+    let top = &mut records[..page_end];
+    if offset > 0 && offset < top.len() {
+        top.select_nth_unstable_by(offset, cmp);
+        top[offset..].sort_by(cmp);
+    } else {
+        top.sort_by(cmp);
     }
 }
 

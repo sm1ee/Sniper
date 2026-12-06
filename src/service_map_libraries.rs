@@ -731,9 +731,16 @@ const URL_MARKERS: &[(&str, &str)] = &[
 const VERSION: &str = r"([0-9][0-9A-Za-z.+-]{0,39})";
 
 struct Signatures {
+    /// Sound Teddy-SIMD multi-literal prefilter; only the handful of rules
+    /// whose required ASCII literal appears in `text` are verified with `exact`.
+    prefilter: crate::service_map_servers::AnchorPrefilter,
+    /// Kept for coverage tests inspecting the combined set directly.
+    #[cfg_attr(not(test), allow(dead_code))]
     set: RegexSet,
-    /// The rules that name a version, compiled again to capture it.
-    each: Vec<Option<Regex>>,
+    /// Exact regex for every rule (verifies prefilter candidates and captures versions).
+    exact: Vec<Regex>,
+    /// Whether the rule captures a version (`§`).
+    has_version: Vec<bool>,
     ids: Vec<&'static str>,
 }
 
@@ -742,44 +749,45 @@ fn compile(rules: &'static [(&'static str, &'static str)]) -> Signatures {
         .iter()
         .map(|(_, pattern)| pattern.replace('§', VERSION))
         .collect();
+    let prefilter_patterns: Vec<String> = patterns
+        .iter()
+        .map(|pattern| pattern.replace(r"\b", r"(?-u:\b)"))
+        .collect();
+    let prefilter = crate::service_map_servers::AnchorPrefilter::build(&patterns);
     Signatures {
-        set: RegexSet::new(&patterns).expect("valid front-end signatures"),
-        each: rules
+        prefilter,
+        set: RegexSet::new(&prefilter_patterns).expect("valid front-end signatures"),
+        exact: patterns
             .iter()
-            .zip(&patterns)
-            .map(|((_, rule), pattern)| {
-                rule.contains('§')
-                    .then(|| Regex::new(pattern).expect("valid front-end signature"))
-            })
+            .map(|pattern| Regex::new(pattern).expect("valid front-end signature"))
             .collect(),
+        has_version: rules.iter().map(|(_, rule)| rule.contains('§')).collect(),
         ids: rules.iter().map(|(id, _)| *id).collect(),
     }
 }
 
 static SCRIPTS: LazyLock<Signatures> = LazyLock::new(|| compile(SCRIPT_SIGNATURES));
 static PAGES: LazyLock<Signatures> = LazyLock::new(|| compile(PAGE_SIGNATURES));
-// A combined Unicode word-boundary search can lose the regex engine's fast
-// literal search across an entire multilingual page. Individual rules retain
-// their own prefilters; keep the same patterns and separate version eligibility.
-static PAGE_EACH: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    PAGE_SIGNATURES
-        .iter()
-        .map(|(_, pattern)| {
-            Regex::new(&pattern.replace('§', VERSION)).expect("valid front-end signature")
-        })
-        .collect()
-});
 static MARKERS: LazyLock<Signatures> = LazyLock::new(|| compile(URL_MARKERS));
+static HTML_TAG_PREFILTER: LazyLock<aho_corasick::AhoCorasick> = LazyLock::new(|| {
+    aho_corasick::AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build(["<meta", "<script", "<link"])
+        .expect("valid HTML tag prefilter")
+});
 static GENERATOR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)<meta\b[^>]*\bname\s*=\s*["']generator["'][^>]*>"#)
+    Regex::new(r#"(?i)<meta(?-u:\b)[^>]*?(?-u:\b)name\s*=\s*["']generator["'][^>]*>"#)
         .expect("valid generator pattern")
 });
 static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\bcontent\s*=\s*["']([^"']{1,120})["']"#).expect("valid content pattern")
+    Regex::new(r#"(?i)(?-u:\b)content\s*=\s*["']([^"']{1,120})["']"#)
+        .expect("valid content pattern")
 });
 static ASSET_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)<(?:script|link)\b[^>]*?\s(?:src|href)\s*=\s*["']([^"'\s<>]{1,512})["']"#)
-        .expect("valid asset URL pattern")
+    Regex::new(
+        r#"(?i)<(?:script|link)(?-u:\b)[^>]*?\s(?:src|href)\s*=\s*["']([^"'\s<>]{1,512})["']"#,
+    )
+    .expect("valid asset URL pattern")
 });
 // A package and its version as CDNs path them, a version in a file name, and
 // WordPress's own version on the core assets it serves. The paths, not the
@@ -922,48 +930,62 @@ fn scan_matches(
     indexes: impl IntoIterator<Item = usize>,
 ) {
     for index in indexes {
-        let version = signatures.each[index]
-            .as_ref()
-            .and_then(|rule| rule.captures(text))
-            .and_then(|captures| captures.get(1))
-            .map(|version| version.as_str());
+        let version = signatures.has_version[index]
+            .then(|| {
+                signatures.exact[index]
+                    .captures(text)
+                    .and_then(|captures| captures.get(1))
+                    .map(|version| version.as_str())
+            })
+            .flatten();
         if let Some(detection) = known(signatures.ids[index], version) {
             merge(found, detection);
         }
     }
 }
 
-fn scan(signatures: &Signatures, text: &str, found: &mut Vec<Detection>) {
-    scan_matches(signatures, text, found, signatures.set.matches(text));
+impl Signatures {
+    fn matching_indexes(&self, text: &str) -> Vec<usize> {
+        self.prefilter
+            .candidate_indexes(text)
+            .into_iter()
+            .filter(|&index| self.exact[index].is_match(text))
+            .collect()
+    }
 }
 
+fn scan(signatures: &Signatures, text: &str, found: &mut Vec<Detection>) {
+    scan_matches(signatures, text, found, signatures.matching_indexes(text));
+}
+
+#[cfg(test)]
 fn scan_page(text: &str, found: &mut Vec<Detection>) {
-    if text.is_ascii() {
-        scan(&PAGES, text, found);
-    } else {
-        scan_matches(
-            &PAGES,
-            text,
-            found,
-            PAGE_EACH
-                .iter()
-                .enumerate()
-                .filter_map(|(index, rule)| rule.is_match(text).then_some(index)),
-        );
-    }
+    scan(&PAGES, text, found);
 }
 
 /// Every technology this body declares, one entry per product.
 pub(crate) fn detect(body: &str, kind: Kind) -> Vec<Detection> {
+    detect_inner(body, kind, true)
+}
+
+/// Versioned-library detection path used by `vulndata::findings`: skips
+/// `detect_exposures` because exposures never produce a library version.
+pub(crate) fn detect_for_vulns(body: &str, kind: Kind) -> Vec<Detection> {
+    detect_inner(body, kind, false)
+}
+
+fn detect_inner(body: &str, kind: Kind, include_exposures: bool) -> Vec<Detection> {
     use crate::service_map_servers::{detect_exposures, Exposed};
     let mut found = Vec::new();
-    let exposed = match kind {
-        Kind::Script => Exposed::Script,
-        Kind::Page => Exposed::Page,
-        Kind::Data => Exposed::Error,
-    };
-    for detection in detect_exposures(body, exposed) {
-        merge(&mut found, detection);
+    if include_exposures {
+        let exposed = match kind {
+            Kind::Script => Exposed::Script,
+            Kind::Page => Exposed::Page,
+            Kind::Data => Exposed::Error,
+        };
+        for detection in detect_exposures(body, exposed) {
+            merge(&mut found, detection);
+        }
     }
     match kind {
         Kind::Script => {
@@ -973,18 +995,33 @@ pub(crate) fn detect(body: &str, kind: Kind) -> Vec<Detection> {
             scan(&SCRIPTS, body, &mut found);
         }
         Kind::Page => {
-            scan_page(body, &mut found);
-            for tag in GENERATOR.find_iter(body).take(4) {
-                if let Some(detection) = CONTENT
-                    .captures(tag.as_str())
-                    .and_then(|captures| generator(&captures[1]))
-                {
-                    merge(&mut found, detection);
+            scan(&PAGES, body, &mut found);
+            let mut has_meta = false;
+            let mut has_asset_tag = false;
+            for m in HTML_TAG_PREFILTER.find_iter(body) {
+                match m.pattern().as_usize() {
+                    0 => has_meta = true,
+                    _ => has_asset_tag = true,
+                }
+                if has_meta && has_asset_tag {
+                    break;
                 }
             }
-            for url in ASSET_URL.captures_iter(body).take(MAX_PAGE_URLS) {
-                for detection in detect_url(&url[1]) {
-                    merge(&mut found, detection);
+            if has_meta {
+                for tag in GENERATOR.find_iter(body).take(4) {
+                    if let Some(detection) = CONTENT
+                        .captures(tag.as_str())
+                        .and_then(|captures| generator(&captures[1]))
+                    {
+                        merge(&mut found, detection);
+                    }
+                }
+            }
+            if has_asset_tag {
+                for url in ASSET_URL.captures_iter(body).take(MAX_PAGE_URLS) {
+                    for detection in detect_url(&url[1]) {
+                        merge(&mut found, detection);
+                    }
                 }
             }
             for detection in crate::service_map_servers::detect_body(body) {
@@ -1099,11 +1136,14 @@ pub(crate) fn detect_url(url: &str) -> Vec<Detection> {
         };
         add(Some(product), captures.get(2).map(|v| v.as_str()));
     }
-    for index in MARKERS.set.matches(url).iter() {
-        let version = MARKERS.each[index]
-            .as_ref()
-            .and_then(|rule| rule.captures(url))
-            .and_then(|captures| captures.get(1));
+    for index in MARKERS.matching_indexes(url) {
+        let version = MARKERS.has_version[index]
+            .then(|| {
+                MARKERS.exact[index]
+                    .captures(url)
+                    .and_then(|captures| captures.get(1))
+            })
+            .flatten();
         add(Some(MARKERS.ids[index]), version.map(|v| v.as_str()));
     }
     found
@@ -1268,18 +1308,26 @@ mod tests {
     use super::*;
 
     fn assert_page_scan_equivalent(body: &str) {
-        let mut original = Vec::new();
-        scan(&PAGES, body, &mut original);
-        let mut optimized = Vec::new();
-        scan_page(body, &mut optimized);
-        assert_eq!(optimized, original, "page signature differential: {body:?}");
-        let combined: Vec<_> = PAGES.set.matches(body).into_iter().collect();
-        let separate: Vec<_> = PAGE_EACH
+        static EXACT_PAGES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+            PAGE_SIGNATURES
+                .iter()
+                .map(|(_, pattern)| {
+                    Regex::new(&pattern.replace('§', VERSION)).expect("valid front-end signature")
+                })
+                .collect()
+        });
+        let separate: Vec<_> = EXACT_PAGES
             .iter()
             .enumerate()
             .filter_map(|(index, rule)| rule.is_match(body).then_some(index))
             .collect();
+        let combined: Vec<_> = PAGES.matching_indexes(body);
         assert_eq!(separate, combined, "page rule-index differential: {body:?}");
+        let mut original = Vec::new();
+        scan_matches(&PAGES, body, &mut original, separate);
+        let mut optimized = Vec::new();
+        scan(&PAGES, body, &mut optimized);
+        assert_eq!(optimized, original, "page signature differential: {body:?}");
     }
 
     #[test]

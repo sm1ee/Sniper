@@ -520,13 +520,16 @@ impl Interaction {
 }
 
 /// A response as Nuclei presents it to matchers: Go-canonical header names,
-/// the status line first, the decoded body.
+/// the status line first, the decoded body. Header and body text are slices of
+/// `all_text`, avoiding duplicate multi-kilobyte copies on every UTF-8 capture.
 pub struct ResponseView {
     status: u16,
-    header_text: String,
-    body: Vec<u8>,
-    body_text: String,
     all_text: String,
+    header_len: usize,
+    body_start: usize,
+    /// Present only when raw body bytes differ from `body_text().as_bytes()`
+    /// (Base64 binary payloads or mid-character truncation).
+    raw_body: Option<Vec<u8>>,
     /// Lower snake header names (`content_type`) with values joined by a
     /// space, as Nuclei names them in expressions.
     header_vars: Vec<(String, String)>,
@@ -581,19 +584,42 @@ impl ResponseView {
         url: UrlVars,
         body_limit: usize,
     ) -> Self {
-        let mut body = match message.body_encoding {
-            BodyEncoding::Utf8 => message.body_preview.as_bytes().to_vec(),
-            BodyEncoding::Base64 => {
-                use base64::{engine::general_purpose::STANDARD, Engine as _};
-                STANDARD.decode(&message.body_preview).unwrap_or_default()
-            }
-        };
         let mut truncated = message.preview_truncated;
-        if body.len() > body_limit {
-            body.truncate(body_limit);
-            truncated = true;
-        }
-        let body_text = String::from_utf8_lossy(&body).into_owned();
+        let (body_len, raw_body, body_slice_or_owned): (usize, Option<Vec<u8>>, Cow<'_, str>) =
+            match message.body_encoding {
+                BodyEncoding::Utf8 => {
+                    if message.body_preview.len() <= body_limit {
+                        (
+                            message.body_preview.len(),
+                            None,
+                            Cow::Borrowed(message.body_preview.as_str()),
+                        )
+                    } else {
+                        truncated = true;
+                        let bytes = message.body_preview.as_bytes()[..body_limit].to_vec();
+                        let len = bytes.len();
+                        match String::from_utf8(bytes.clone()) {
+                            Ok(valid) => (len, None, Cow::Owned(valid)),
+                            Err(_) => {
+                                let text = String::from_utf8_lossy(&bytes).into_owned();
+                                (len, Some(bytes), Cow::Owned(text))
+                            }
+                        }
+                    }
+                }
+                BodyEncoding::Base64 => {
+                    use base64::{engine::general_purpose::STANDARD, Engine as _};
+                    let mut bytes = STANDARD.decode(&message.body_preview).unwrap_or_default();
+                    if bytes.len() > body_limit {
+                        bytes.truncate(body_limit);
+                        truncated = true;
+                    }
+                    let len = bytes.len();
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    let raw = (text.as_bytes() != bytes.as_slice()).then_some(bytes);
+                    (len, raw, Cow::Owned(text))
+                }
+            };
         let reason = http::StatusCode::from_u16(status)
             .ok()
             .and_then(|code| code.canonical_reason())
@@ -602,16 +628,23 @@ impl ResponseView {
             Some(version) if version.starts_with("HTTP/") => version,
             _ => "HTTP/1.1",
         };
-        let mut header_text = format!("{version} {status} {reason}")
-            .trim_end()
-            .to_string();
-        let mut header_vars: Vec<(String, String)> = Vec::new();
+        let estimated_headers = 32 + message.headers.len() * 48;
+        let mut all_text = String::with_capacity(estimated_headers + body_slice_or_owned.len() + 4);
+        all_text.push_str(version);
+        all_text.push(' ');
+        use std::fmt::Write as _;
+        let _ = write!(all_text, "{status}");
+        if !reason.is_empty() {
+            all_text.push(' ');
+            all_text.push_str(reason);
+        }
+        let mut header_vars: Vec<(String, String)> = Vec::with_capacity(message.headers.len());
         let mut cookies = Vec::new();
         for header in &message.headers {
-            header_text.push_str("\r\n");
-            header_text.push_str(&canonical_header_name(&header.name));
-            header_text.push_str(": ");
-            header_text.push_str(&header.value);
+            all_text.push_str("\r\n");
+            push_canonical_header_name(&mut all_text, &header.name);
+            all_text.push_str(": ");
+            all_text.push_str(&header.value);
             let key = header.name.to_ascii_lowercase().replace('-', "_");
             match header_vars.iter_mut().find(|(name, _)| *name == key) {
                 Some((_, value)) => {
@@ -633,19 +666,22 @@ impl ResponseView {
                 }
             }
         }
-        header_text.push_str("\r\n");
-        let all_text = format!("{header_text}\r\n{body_text}");
+        all_text.push_str("\r\n");
+        let header_len = all_text.len();
+        all_text.push_str("\r\n");
+        let body_start = all_text.len();
+        all_text.push_str(&body_slice_or_owned);
         let content_length = header_vars
             .iter()
             .find(|(name, _)| name == "content_length")
             .and_then(|(_, value)| value.trim().parse::<f64>().ok())
-            .unwrap_or(body.len() as f64);
+            .unwrap_or(body_len as f64);
         Self {
             status,
-            header_text,
-            body,
-            body_text,
             all_text,
+            header_len,
+            body_start,
+            raw_body,
             header_vars,
             cookies,
             content_length,
@@ -658,6 +694,20 @@ impl ResponseView {
             history: Vec::new(),
             interaction: None,
         }
+    }
+
+    fn header_text(&self) -> &str {
+        &self.all_text[..self.header_len]
+    }
+
+    fn body_text(&self) -> &str {
+        &self.all_text[self.body_start..]
+    }
+
+    fn body_bytes(&self) -> &[u8] {
+        self.raw_body
+            .as_deref()
+            .unwrap_or_else(|| self.body_text().as_bytes())
     }
 
     /// The answer with the callback its request caused, which matchers read
@@ -689,8 +739,8 @@ impl ResponseView {
 
     fn part_text(&self, part: &Part) -> Option<Cow<'_, str>> {
         Some(match part {
-            Part::Body => Cow::Borrowed(self.body_text.as_str()),
-            Part::Header => Cow::Borrowed(self.header_text.as_str()),
+            Part::Body => Cow::Borrowed(self.body_text()),
+            Part::Header => Cow::Borrowed(self.header_text()),
             Part::All => Cow::Borrowed(self.all_text.as_str()),
             Part::Request => Cow::Borrowed(self.request_text.as_deref()?),
             Part::Var(name) => self.var(name)?.text().into_owned().into(),
@@ -699,7 +749,7 @@ impl ResponseView {
 
     fn part_bytes(&self, part: &Part) -> Option<Cow<'_, [u8]>> {
         match part {
-            Part::Body => Some(Cow::Borrowed(&self.body)),
+            Part::Body => Some(Cow::Borrowed(self.body_bytes())),
             other => self
                 .part_text(other)
                 .map(|text| Cow::Owned(text.into_owned().into_bytes())),
@@ -714,8 +764,8 @@ impl ResponseView {
             "status_code" => Some(Val::Num(self.status as f64)),
             "content_length" => Some(Val::Num(self.content_length)),
             "duration" => Some(Val::Num(self.duration)),
-            "body" => text(&self.body_text),
-            "header" | "all_headers" => text(&self.header_text),
+            "body" => text(self.body_text()),
+            "header" | "all_headers" => text(self.header_text()),
             "response" | "raw" | "all" => text(&self.all_text),
             "request" => text(self.request_text.as_deref()?),
             "interactsh_protocol" => text(&self.interaction.as_ref()?.protocol),
@@ -756,8 +806,7 @@ impl ResponseView {
 }
 
 /// Go's `http.CanonicalHeaderKey`: each dash-separated word capitalised.
-fn canonical_header_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
+fn push_canonical_header_name(out: &mut String, name: &str) {
     let mut upper = true;
     for c in name.chars() {
         if upper {
@@ -767,7 +816,6 @@ fn canonical_header_name(name: &str) -> String {
         }
         upper = c == '-';
     }
-    out
 }
 
 /// What expressions see while one template judges one response: the
@@ -787,7 +835,7 @@ impl Vars for Scope<'_> {
 
     fn bytes(&self, name: &str) -> Option<Cow<'_, [u8]>> {
         (name == "body" && !self.dynamic.contains_key(name))
-            .then(|| Cow::Borrowed(self.view.body.as_slice()))
+            .then(|| Cow::Borrowed(self.view.body_bytes()))
     }
 }
 
@@ -809,7 +857,16 @@ impl CompiledTemplate {
         let mut dynamic: HashMap<String, String> = HashMap::new();
         let mut carried = Vec::new();
         let mut extracted = Vec::new();
-        for extractor in &operators.extractors {
+        // When matchers exist, defer non-internal extractors that are neither
+        // named nor carried until after matchers succeed, skipping regex/JSON
+        // work on non-matching responses.
+        let can_defer_plain_extractors = !operators.matchers.is_empty();
+        let mut deferred_indices = Vec::new();
+        for (idx, extractor) in operators.extractors.iter().enumerate() {
+            if can_defer_plain_extractors && !extractor.internal && extractor.name.is_none() {
+                deferred_indices.push(idx);
+                continue;
+            }
             let values = run_extractor(extractor, view, &dynamic);
             if let (Some(name), Some(first)) = (&extractor.name, values.first()) {
                 dynamic.insert(name.clone(), first.clone());
@@ -825,9 +882,29 @@ impl CompiledTemplate {
                 }
             }
         }
-        let results = self.match_view(view, &dynamic, extracted);
+        let mut results = self.match_view(view, &dynamic, extracted);
         let matchers = &operators.matchers;
         let matched = !matchers.is_empty() && !results.is_empty();
+        if matched && !deferred_indices.is_empty() {
+            let mut late_extracted = Vec::new();
+            for idx in deferred_indices {
+                let extractor = &operators.extractors[idx];
+                for value in run_extractor(extractor, view, &dynamic) {
+                    if !late_extracted.contains(&value) {
+                        late_extracted.push(value);
+                    }
+                }
+            }
+            if !late_extracted.is_empty() {
+                for result in &mut results {
+                    for value in &late_extracted {
+                        if !result.extracted.contains(value) {
+                            result.extracted.push(value.clone());
+                        }
+                    }
+                }
+            }
+        }
         // Nuclei prints nothing for a match only internal matchers made: such
         // a block is a precondition for the ones after it.
         let quiet = matched && matchers.iter().all(|matcher| matcher.internal);
@@ -870,6 +947,42 @@ impl CompiledTemplate {
             };
         }
         let scope = Scope { view, dynamic };
+        if operators.and {
+            // Evaluate cheap O(1) matchers (status, size) first and short-circuit
+            // on the first failure without running body regexes or DSL expressions.
+            let mut order: Vec<usize> = (0..operators.matchers.len()).collect();
+            order.sort_by_key(|&i| match &operators.matchers[i].kind {
+                MatcherKind::Status(_) => 0u8,
+                MatcherKind::Size(_) => 1u8,
+                MatcherKind::Words(_) if matches!(operators.matchers[i].part, Part::Header) => 2u8,
+                MatcherKind::Words(_) => 3u8,
+                MatcherKind::HexWords(_) | MatcherKind::Binary(_) => 4u8,
+                MatcherKind::Regex(_) => 5u8,
+                MatcherKind::Dsl(_) => 6u8,
+            });
+            let mut snippets_by_index: Vec<Vec<String>> =
+                vec![Vec::new(); operators.matchers.len()];
+            for idx in order {
+                let matcher = &operators.matchers[idx];
+                let (raw_matched, snippets) = run_matcher(matcher, &scope);
+                let matched = if matcher.negative {
+                    !raw_matched
+                } else {
+                    raw_matched
+                };
+                if !matched {
+                    return Vec::new();
+                }
+                if !matcher.negative {
+                    snippets_by_index[idx] = snippets;
+                }
+            }
+            return vec![TemplateMatch {
+                matcher: None,
+                extracted,
+                snippets: snippets_by_index.into_iter().flatten().collect(),
+            }];
+        }
         let outcomes: Vec<(bool, Vec<String>)> = operators
             .matchers
             .iter()
@@ -882,19 +995,6 @@ impl CompiledTemplate {
                 }
             })
             .collect();
-        if operators.and {
-            if !outcomes.iter().all(|(matched, _)| *matched) {
-                return Vec::new();
-            }
-            return vec![TemplateMatch {
-                matcher: None,
-                extracted,
-                snippets: outcomes
-                    .into_iter()
-                    .flat_map(|(_, snippets)| snippets)
-                    .collect(),
-            }];
-        }
         // Or: each named matcher that matched is its own result, as Nuclei
         // reports `template:matcher`; anything else that matched is one more.
         let mut results = Vec::new();
@@ -1012,29 +1112,26 @@ fn run_matcher(matcher: &Matcher, scope: &Scope<'_>) -> (bool, Vec<String>) {
             )
         }
         MatcherKind::Dsl(items) => {
-            let hits: Vec<bool> = items
-                .iter()
-                .map(|item| {
-                    let value = match item {
-                        DslItem::Static(expr) => expr.eval(scope).ok(),
-                        DslItem::Rendered(interp, allow) => interp
-                            .render(scope)
-                            .ok()
-                            .and_then(|filled| Expr::compile(&filled, *allow).ok())
-                            .and_then(|expr| {
-                                expr.eval(scope)
-                                    .ok()
-                                    .map(|v| matches!(v, Val::Bool(true)))
-                                    .map(Val::Bool)
-                            }),
-                    };
-                    matches!(value, Some(Val::Bool(true)))
-                })
-                .collect();
+            let eval_item = |item: &DslItem| -> bool {
+                let value = match item {
+                    DslItem::Static(expr) => expr.eval(scope).ok(),
+                    DslItem::Rendered(interp, allow) => interp
+                        .render(scope)
+                        .ok()
+                        .and_then(|filled| Expr::compile(&filled, *allow).ok())
+                        .and_then(|expr| {
+                            expr.eval(scope)
+                                .ok()
+                                .map(|v| matches!(v, Val::Bool(true)))
+                                .map(Val::Bool)
+                        }),
+                };
+                matches!(value, Some(Val::Bool(true)))
+            };
             let matched = if matcher.and {
-                !hits.is_empty() && hits.iter().all(|hit| *hit)
+                !items.is_empty() && items.iter().all(eval_item)
             } else {
-                hits.iter().any(|hit| *hit)
+                items.iter().any(eval_item)
             };
             // An expression has no text of its own to show as evidence.
             (matched, Vec::new())
@@ -1110,8 +1207,8 @@ fn run_extractor(
 // ---- Passive sets ----
 
 /// What must be in a response for a template to have any chance of
-/// matching: one of these literals. None when that cannot be said, and the
-/// template is always evaluated.
+/// matching: one of these literals, patterns, statuses, or body hashes. None
+/// when that cannot be said, and the template is always evaluated.
 enum Need {
     Word {
         text: String,
@@ -1121,11 +1218,76 @@ enum Need {
         part: Part,
         source: String,
     },
+    Status(u16),
+    BodyMmh3Base64Py(String),
 }
 
-fn matcher_needs(matcher: &Matcher) -> Option<Vec<Need>> {
+fn need_list_rank(needs: &[Need]) -> (u8, usize, usize) {
+    let worst_kind = needs
+        .iter()
+        .map(|need| match need {
+            Need::BodyMmh3Base64Py(_) => 0u8,
+            Need::Word { .. } => 1u8,
+            Need::Pattern { .. } => 2u8,
+            Need::Status(_) => 3u8,
+        })
+        .max()
+        .unwrap_or(4);
+    let min_word_len = needs
+        .iter()
+        .filter_map(|need| match need {
+            Need::Word { text, .. } => Some(text.len()),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(0);
+    (worst_kind, needs.len(), usize::MAX - min_word_len)
+}
+
+fn from_dsl_need(need: dsl::DslPrefilterNeed) -> Need {
+    match need {
+        dsl::DslPrefilterNeed::Word {
+            text,
+            ascii_case_insensitive,
+        } => Need::Word {
+            text,
+            ascii_case_insensitive,
+        },
+        dsl::DslPrefilterNeed::Status(code) => Need::Status(code),
+        dsl::DslPrefilterNeed::BodyMmh3Base64Py(hash) => Need::BodyMmh3Base64Py(hash),
+    }
+}
+
+fn matcher_needs(matcher: &Matcher, allow_dsl_response_vars: bool) -> Option<Vec<Need>> {
     if matcher.negative {
         return None;
+    }
+    match &matcher.kind {
+        MatcherKind::Status(codes) if !codes.is_empty() => {
+            return Some(codes.iter().copied().map(Need::Status).collect());
+        }
+        MatcherKind::Dsl(items) if allow_dsl_response_vars && !items.is_empty() => {
+            if matcher.and {
+                return items
+                    .iter()
+                    .filter_map(|item| match item {
+                        DslItem::Static(expr) => expr
+                            .prefilter_needs()
+                            .map(|list| list.into_iter().map(from_dsl_need).collect::<Vec<_>>()),
+                        DslItem::Rendered(..) => None,
+                    })
+                    .min_by_key(|needs| need_list_rank(needs));
+            }
+            let mut all = Vec::new();
+            for item in items {
+                let DslItem::Static(expr) = item else {
+                    return None;
+                };
+                all.extend(expr.prefilter_needs()?.into_iter().map(from_dsl_need));
+            }
+            return Some(all);
+        }
+        _ => {}
     }
     if !matches!(matcher.part, Part::Body | Part::Header | Part::All) {
         return None;
@@ -1188,17 +1350,27 @@ fn template_needs(template: &CompiledTemplate) -> Option<Vec<Need>> {
     if operators.matchers.is_empty() {
         return None;
     }
+    let shadows_response_var = operators.extractors.iter().any(|extractor| {
+        extractor.name.as_deref().is_some_and(|name| {
+            matches!(
+                name,
+                "body" | "header" | "all_headers" | "response" | "raw" | "all" | "status_code"
+            )
+        })
+    });
+    let allow_dsl = !shadows_response_var;
     if operators.and {
-        // Any one matcher with a literal need is a need of the template.
+        // Any one matcher with a need is a need of the template; pick the most
+        // selective need (body hash > literal word > regex > status code).
         operators
             .matchers
             .iter()
-            .filter_map(matcher_needs)
-            .min_by_key(Vec::len)
+            .filter_map(|matcher| matcher_needs(matcher, allow_dsl))
+            .min_by_key(|needs| need_list_rank(needs))
     } else {
         let mut all = Vec::new();
         for matcher in &operators.matchers {
-            all.extend(matcher_needs(matcher)?);
+            all.extend(matcher_needs(matcher, allow_dsl)?);
         }
         Some(all)
     }
@@ -1212,6 +1384,8 @@ pub struct PassiveSet {
     words: Option<(AhoCorasick, Vec<usize>)>,
     words_folded: Option<(AhoCorasick, Vec<usize>)>,
     patterns: Vec<(Part, RegexSet, Vec<usize>)>,
+    statuses: HashMap<u16, Vec<usize>>,
+    body_mmh3: HashMap<String, Vec<usize>>,
 }
 
 impl PassiveSet {
@@ -1220,6 +1394,8 @@ impl PassiveSet {
         let mut words: (Vec<String>, Vec<usize>) = (Vec::new(), Vec::new());
         let mut folded: (Vec<String>, Vec<usize>) = (Vec::new(), Vec::new());
         let mut patterns: Vec<(Part, Vec<String>, Vec<usize>)> = Vec::new();
+        let mut statuses: HashMap<u16, Vec<usize>> = HashMap::new();
+        let mut body_mmh3: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, template) in templates.iter().enumerate() {
             let Some(needs) = template_needs(template) else {
                 always.push(index);
@@ -1246,6 +1422,10 @@ impl PassiveSet {
                             }
                             None => patterns.push((part, vec![source], vec![index])),
                         }
+                    }
+                    Need::Status(code) => statuses.entry(code).or_default().push(index),
+                    Need::BodyMmh3Base64Py(hash) => {
+                        body_mmh3.entry(hash).or_default().push(index);
                     }
                 }
             }
@@ -1278,6 +1458,8 @@ impl PassiveSet {
             words: automaton(words, false),
             words_folded: automaton(folded, true),
             patterns: built_patterns,
+            statuses,
+            body_mmh3,
         }
     }
 
@@ -1299,9 +1481,25 @@ impl PassiveSet {
         for &index in &self.always {
             selected[index] = true;
         }
+        if let Some(owners) = self.statuses.get(&view.status) {
+            for &index in owners {
+                selected[index] = true;
+            }
+        }
+        if !self.body_mmh3.is_empty() {
+            if let Some(hash) = dsl::mmh3_base64_py(view.body_bytes()) {
+                if let Some(owners) = self.body_mmh3.get(&hash) {
+                    for &index in owners {
+                        selected[index] = true;
+                    }
+                }
+            }
+        }
         for (automaton, owners) in self.words.iter().chain(self.words_folded.iter()) {
-            for found in automaton.find_overlapping_iter(view.all_text.as_str()) {
-                selected[owners[found.pattern().as_usize()]] = true;
+            if automaton.is_match(view.all_text.as_str()) {
+                for found in automaton.find_overlapping_iter(view.all_text.as_str()) {
+                    selected[owners[found.pattern().as_usize()]] = true;
+                }
             }
         }
         for (part, set, owners) in &self.patterns {
@@ -1570,7 +1768,7 @@ mod tests {
             "",
         );
         assert_eq!(
-            header.header_text,
+            header.header_text(),
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-A: 1\r\nX-A: 2\r\n"
         );
         assert_eq!(header.var("x_a"), Some(Val::Str(Cow::Borrowed("1 2"))));

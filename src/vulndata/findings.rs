@@ -11,7 +11,9 @@ use uuid::Uuid;
 use super::index::VulnIndex;
 use crate::model::{BodyEncoding, TransactionRecord};
 use crate::scanner::{ScannerFinding, Severity};
-use crate::service_map_libraries::{detect, detect_url, merge, scan_text, Kind, MAX_ROW_BYTES};
+use crate::service_map_libraries::{
+    detect_for_vulns, detect_url, merge, scan_text, Kind, MAX_ROW_BYTES,
+};
 
 pub const RULE_PREFIX: &str = "known-cve:";
 pub const CATEGORY: &str = "known_cve";
@@ -71,7 +73,10 @@ pub fn for_record(index: &VulnIndex, record: &TransactionRecord) -> Vec<ScannerF
                     scan_text(response.body_preview.clone(), BodyEncoding::Base64).map(Cow::Owned)
                 }
             };
-            for detection in body.map(|body| detect(&body, kind)).unwrap_or_default() {
+            for detection in body
+                .map(|body| detect_for_vulns(&body, kind))
+                .unwrap_or_default()
+            {
                 merge(&mut found, detection);
             }
         }

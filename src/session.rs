@@ -3763,10 +3763,20 @@ fn push_transaction_line(
 pub fn read_transaction_at(storage_dir: &Path, locator: BodyLocator) -> Option<TransactionRecord> {
     let path = transactions_path(storage_dir);
     let mut file = fs::File::open(&path).ok()?;
+    let mut line = Vec::new();
+    read_transaction_from_file(&mut file, &path, locator, &mut line)
+}
+
+pub(crate) fn read_transaction_from_file(
+    file: &mut fs::File,
+    path: &Path,
+    locator: BodyLocator,
+    line: &mut Vec<u8>,
+) -> Option<TransactionRecord> {
     file.seek(std::io::SeekFrom::Start(locator.offset)).ok()?;
-    let mut line = vec![0u8; locator.len as usize];
-    file.read_exact(&mut line).ok()?;
-    match serde_json::from_slice(&line) {
+    line.resize(locator.len as usize, 0);
+    file.read_exact(line).ok()?;
+    match serde_json::from_slice(line) {
         Ok(record) => Some(record),
         Err(error) => {
             warn!(?error, path = %path.display(), "transaction line did not parse");
@@ -3872,6 +3882,25 @@ fn invalidate_transactions_meta(storage_dir: &Path) -> Result<()> {
     }
 }
 
+/// Minimal fields decoded from an existing `transactions.ndjson` line during
+/// snapshot compaction to verify record identity and detect annotation drift
+/// without allocating request/response body or header strings. `serde_json`
+/// still parses and syntax-validates every skipped field via `IgnoredAny`.
+#[derive(Deserialize)]
+struct StoredLineAnnotationCheck {
+    id: Uuid,
+    #[serde(default)]
+    notes: Vec<String>,
+    #[serde(default)]
+    color_tag: Option<String>,
+    #[serde(default)]
+    user_note: Option<String>,
+    #[serde(default)]
+    annotation_revision: u64,
+    #[serde(default)]
+    annotation_client_versions: std::collections::BTreeMap<String, u64>,
+}
+
 fn prepare_transactions_file_streaming(
     path: &Path,
     source: &Path,
@@ -3884,12 +3913,15 @@ fn prepare_transactions_file_streaming(
     }
     let needs_source = entries.iter().any(|(_, locator)| locator.is_some());
     let mut reader = if needs_source {
-        Some(BufReader::new(fs::File::open(source).context(
-            "failed to open stored transaction bodies for snapshot",
-        )?))
+        Some(BufReader::with_capacity(
+            64 * 1024,
+            fs::File::open(source)
+                .context("failed to open stored transaction bodies for snapshot")?,
+        ))
     } else {
         None
     };
+    let mut reader_pos: Option<u64> = Some(0);
     let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
     let temp = TempJsonFile::new(tmp_path.clone());
     let mut locators = HashMap::with_capacity(entries.len());
@@ -3909,34 +3941,62 @@ fn prepare_transactions_file_streaming(
                         .as_mut()
                         .expect("located rows require a source reader");
                     line.resize(locator.len as usize, 0);
-                    reader
-                        .seek(std::io::SeekFrom::Start(locator.offset))
-                        .and_then(|_| reader.read_exact(&mut line))
-                        .context("failed to copy stored transaction bodies for snapshot")?;
-                    if let Ok(mut full) = serde_json::from_slice::<TransactionRecord>(&line) {
+                    // Avoid discarding BufReader's buffer when consecutive
+                    // locators sit adjacent in the source file (e.g. +1 byte `\n`).
+                    let read_result = if reader_pos == Some(locator.offset) {
+                        reader.read_exact(&mut line)
+                    } else if reader_pos.is_some_and(|pos| pos + 1 == locator.offset) {
+                        let mut sep = [0u8; 1];
+                        reader
+                            .read_exact(&mut sep)
+                            .and_then(|_| reader.read_exact(&mut line))
+                    } else {
+                        reader
+                            .seek(std::io::SeekFrom::Start(locator.offset))
+                            .and_then(|_| reader.read_exact(&mut line))
+                    };
+                    read_result.context("failed to copy stored transaction bodies for snapshot")?;
+                    reader_pos = locator.offset.checked_add(locator.len as u64);
+                    if let Ok(check) = serde_json::from_slice::<StoredLineAnnotationCheck>(&line) {
                         // A whole line of another record means stale offsets,
                         // not damage: emptying the row would drop a body that
                         // is still in the file.
-                        if full.id != record.id {
+                        if check.id != record.id {
                             bail!("stored transaction locator does not match its record");
                         }
                         // An annotation changes without materializing the body. Its
                         // durable line must still carry the snapshot's annotations:
                         // the optional metadata cache cannot be their sole copy.
-                        if full.notes != record.notes
-                            || full.color_tag != record.color_tag
-                            || full.user_note != record.user_note
-                            || full.annotation_revision != record.annotation_revision
-                            || full.annotation_client_versions != record.annotation_client_versions
-                        {
-                            full.notes.clone_from(&record.notes);
-                            full.color_tag.clone_from(&record.color_tag);
-                            full.user_note.clone_from(&record.user_note);
-                            full.annotation_revision = record.annotation_revision;
-                            full.annotation_client_versions
-                                .clone_from(&record.annotation_client_versions);
-                            line = serde_json::to_vec(&full)
-                                .context("failed to serialize annotated transaction record")?;
+                        let annotations_changed = check.notes != record.notes
+                            || check.color_tag != record.color_tag
+                            || check.user_note != record.user_note
+                            || check.annotation_revision != record.annotation_revision
+                            || check.annotation_client_versions
+                                != record.annotation_client_versions;
+                        if annotations_changed {
+                            if let Ok(mut full) = serde_json::from_slice::<TransactionRecord>(&line)
+                            {
+                                full.notes.clone_from(&record.notes);
+                                full.color_tag.clone_from(&record.color_tag);
+                                full.user_note.clone_from(&record.user_note);
+                                full.annotation_revision = record.annotation_revision;
+                                full.annotation_client_versions
+                                    .clone_from(&record.annotation_client_versions);
+                                line = serde_json::to_vec(&full)
+                                    .context("failed to serialize annotated transaction record")?;
+                            } else {
+                                if !kept_aside {
+                                    keep_damaged_transactions_file_aside(source);
+                                    kept_aside = true;
+                                }
+                                warn!(
+                                    record_id = %record.id,
+                                    offset = locator.offset,
+                                    "stored transaction line is damaged; keeping the record without bodies"
+                                );
+                                line = serde_json::to_vec(record)
+                                    .context("failed to serialize transaction record")?;
+                            }
                         }
                     } else {
                         // A torn write after power loss. Refusing would refuse
@@ -4563,6 +4623,30 @@ fn replay_transaction_journal(
     }
 
     normalize_snapshot_transaction_sequences(&mut snapshot.transactions);
+
+    // Fast path for a cleanly saved session: when neither checkpoint nor active
+    // journal carries any bytes, skip building replay maps over the whole history.
+    let journal_is_empty = match fs::metadata(&journal_path) {
+        Ok(meta) => meta.len() == 0,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    if !checkpoint_consumed && journal_is_empty {
+        snapshot.transactions.truncate(max_entries);
+        let max_seq = snapshot
+            .transactions
+            .iter()
+            .map(|record| record.sequence)
+            .max()
+            .unwrap_or(0);
+        return Ok(TransactionJournalReplayResult {
+            replayed_transaction_ids: HashSet::new(),
+            replayed_deletion: false,
+            mutated_snapshot: false,
+            transaction_event_sequence: snapshot.transaction_event_sequence.max(max_seq),
+        });
+    }
+
     let mut order = Vec::with_capacity(snapshot.transactions.len());
     let mut records = HashMap::with_capacity(snapshot.transactions.len());
     let mut seen = HashSet::with_capacity(snapshot.transactions.len());
@@ -5169,6 +5253,7 @@ fn replay_transaction_journal_file(
     let mut reader = BufReader::new(file);
     let mut inserted_order = VecDeque::new();
     let mut annotation_mutated_record_ids = HashSet::new();
+    let mut had_delete = false;
     let mut line = Vec::new();
     let mut line_number = 0usize;
     let mut offset = 0u64;
@@ -5261,20 +5346,21 @@ fn replay_transaction_journal_file(
                 }
             }
             TransactionJournalEntry::Delete { ids } => {
-                let deleted: HashSet<_> = ids.into_iter().collect();
-                *replayed_deletion |= !deleted.is_empty();
+                if !ids.is_empty() {
+                    *replayed_deletion = true;
+                    had_delete = true;
+                }
                 // Keep the ids in `seen`: a duplicate insert in an overlapping
                 // checkpoint or active journal must not resurrect a tombstone.
-                for id in &deleted {
-                    seen.insert(*id);
-                    records.remove(id);
-                    backfill_records.remove(id);
-                    replayed_transaction_ids.remove(id);
-                    transaction_locators.remove(id);
+                // Defer pruning the order vectors to one O(N) pass at EOF so
+                // many single-row deletes stay O(D + N) instead of O(D * N).
+                for id in ids {
+                    seen.insert(id);
+                    records.remove(&id);
+                    backfill_records.remove(&id);
+                    replayed_transaction_ids.remove(&id);
+                    transaction_locators.remove(&id);
                 }
-                order.retain(|id| !deleted.contains(id));
-                inserted_order.retain(|id| !deleted.contains(id));
-                backfill_order.retain(|id| !deleted.contains(id));
             }
             TransactionJournalEntry::Annotation {
                 id,
@@ -5332,6 +5418,11 @@ fn replay_transaction_journal_file(
             }
         }
         valid_prefix_len = offset;
+    }
+    if had_delete {
+        order.retain(|id| records.contains_key(id));
+        inserted_order.retain(|id| records.contains_key(id));
+        backfill_order.retain(|id| backfill_records.contains_key(id));
     }
     if !inserted_order.is_empty() {
         let mut replayed_order = Vec::with_capacity(inserted_order.len() + order.len());

@@ -1,4 +1,8 @@
-use std::collections::HashSet;
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -165,20 +169,16 @@ impl AnnotationCollector {
     }
 }
 
-fn condition_matches(rule: &MatchReplaceRule, value: &str) -> bool {
+fn condition_matches_compiled(
+    rule: &MatchReplaceRule,
+    value: &str,
+    compiled: Option<&Regex>,
+) -> bool {
     if rule.search.is_empty() {
         return false;
     }
     if rule.regex || !rule.case_sensitive {
-        let pattern = if rule.regex {
-            rule.search.clone()
-        } else {
-            regex::escape(&rule.search)
-        };
-        RegexBuilder::new(&pattern)
-            .case_insensitive(!rule.case_sensitive)
-            .build()
-            .is_ok_and(|regex| regex.is_match(value))
+        compiled.is_some_and(|regex| regex.is_match(value))
     } else {
         value.contains(&rule.search)
     }
@@ -190,24 +190,25 @@ fn annotation_match(
     path: Option<&str>,
     host: Option<&str>,
     body: Option<&str>,
+    compiled: Option<&Regex>,
 ) -> (bool, bool) {
     if !rule.is_enabled() || !rule.has_annotation() || rule.search.is_empty() {
         return (false, false);
     }
     let any = matches!(rule.target, MatchReplaceTarget::Any);
     let matched = ((any || matches!(rule.target, MatchReplaceTarget::Path))
-        && path.is_some_and(|value| condition_matches(rule, value)))
+        && path.is_some_and(|value| condition_matches_compiled(rule, value, compiled)))
         || ((any || matches!(rule.target, MatchReplaceTarget::HeaderName))
             && headers
                 .iter()
-                .any(|header| condition_matches(rule, &header.name)))
+                .any(|header| condition_matches_compiled(rule, &header.name, compiled)))
         || ((any || matches!(rule.target, MatchReplaceTarget::HeaderValue))
-            && (host.is_some_and(|value| condition_matches(rule, value))
+            && (host.is_some_and(|value| condition_matches_compiled(rule, value, compiled))
                 || headers
                     .iter()
-                    .any(|header| condition_matches(rule, &header.value))))
+                    .any(|header| condition_matches_compiled(rule, &header.value, compiled))))
         || ((any || matches!(rule.target, MatchReplaceTarget::Body))
-            && body.is_some_and(|value| condition_matches(rule, value)));
+            && body.is_some_and(|value| condition_matches_compiled(rule, value, compiled)));
     (
         matched,
         !matched && (any || matches!(rule.target, MatchReplaceTarget::Body)) && body.is_none(),
@@ -231,6 +232,15 @@ pub(crate) fn annotate_streamed_response(
     max_preview: usize,
     known_bodyless: bool,
 ) -> RuleAnnotations {
+    let has_annotation_rule = rules.iter().any(|rule| {
+        rule.is_enabled()
+            && rule.has_annotation()
+            && !rule.search.is_empty()
+            && matches!(rule.scope, MatchReplaceScope::Response)
+    });
+    if !has_annotation_rule {
+        return RuleAnnotations::default();
+    }
     let headers = header_records(headers.clone());
     let needs_body = rules.iter().any(|rule| {
         rule.is_enabled()
@@ -263,7 +273,9 @@ pub(crate) fn annotate_streamed_response(
         .iter()
         .filter(|rule| matches!(rule.scope, MatchReplaceScope::Response))
     {
-        let (matched, unavailable) = annotation_match(rule, &headers, None, None, body);
+        let compiled = compile_rule_regex(rule);
+        let (matched, unavailable) =
+            annotation_match(rule, &headers, None, None, body, compiled.as_ref());
         collector.observe(rule, matched, unavailable);
     }
     collector.finish()
@@ -438,6 +450,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
         .into_iter()
         .filter(|rule| rule.is_enabled() && matches!(rule.scope, MatchReplaceScope::Request))
     {
+        let compiled = compile_rule_regex(&rule);
         let body = if body_annotation_eligible {
             decoded_body_text_for_rules.as_deref().or_else(|| {
                 (!has_content_encoding(&request.headers)
@@ -453,6 +466,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             Some(&request.path),
             Some(&request.host),
             body,
+            compiled.as_ref(),
         );
         annotations.observe(&rule, annotation_matched, unavailable);
         if !rule.replacement_enabled() {
@@ -462,11 +476,10 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
 
         match rule.target {
             MatchReplaceTarget::Any | MatchReplaceTarget::Path => {
-                if let Ok((value, changed)) = replace_text(&request.path, &rule) {
-                    if changed {
-                        request.path = value;
-                        matched = true;
-                    }
+                if let Some(value) = replace_text_compiled(&request.path, &rule, compiled.as_ref())
+                {
+                    request.path = value;
+                    matched = true;
                 }
             }
             _ => {}
@@ -477,8 +490,8 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderName
         ) {
             for header in &mut request.headers {
-                if let Ok((value, changed)) = replace_text(&header.name, &rule) {
-                    if changed && valid_header_name(&value) {
+                if let Some(value) = replace_text_compiled(&header.name, &rule, compiled.as_ref()) {
+                    if valid_header_name(&value) {
                         // Legacy replacement keeps its frozen body representation.
                         // Do not annotate later bodies under changed encoding metadata.
                         if header.name.eq_ignore_ascii_case("content-encoding")
@@ -498,16 +511,15 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderValue
         ) {
-            if let Ok((value, changed)) = replace_text(&request.host, &rule) {
-                if changed {
-                    request.host = value;
-                    matched = true;
-                }
+            if let Some(value) = replace_text_compiled(&request.host, &rule, compiled.as_ref()) {
+                request.host = value;
+                matched = true;
             }
 
             for header in &mut request.headers {
-                if let Ok((value, changed)) = replace_text(&header.value, &rule) {
-                    if changed && valid_header_value(&value) {
+                if let Some(value) = replace_text_compiled(&header.value, &rule, compiled.as_ref())
+                {
+                    if valid_header_value(&value) {
                         if header.name.eq_ignore_ascii_case("content-encoding") {
                             body_annotation_eligible = false;
                         }
@@ -527,21 +539,18 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             MatchReplaceTarget::Any | MatchReplaceTarget::Body
         ) {
             if let Some(body_text) = decoded_body_text_for_rules.as_mut() {
-                if let Ok((value, changed)) = replace_text(body_text, &rule) {
-                    if changed {
-                        *body_text = value;
-                        matched = true;
-                        body_changed = true;
-                        decoded_body_changed = true;
-                    }
+                if let Some(value) = replace_text_compiled(body_text, &rule, compiled.as_ref()) {
+                    *body_text = value;
+                    matched = true;
+                    body_changed = true;
+                    decoded_body_changed = true;
                 }
             } else if matches!(request.body_encoding, BodyEncoding::Utf8) {
-                if let Ok((value, changed)) = replace_text(&request.body, &rule) {
-                    if changed {
-                        request.body = value;
-                        matched = true;
-                        body_changed = true;
-                    }
+                if let Some(value) = replace_text_compiled(&request.body, &rule, compiled.as_ref())
+                {
+                    request.body = value;
+                    matched = true;
+                    body_changed = true;
                 }
             }
         }
@@ -644,10 +653,12 @@ pub(crate) fn apply_response_rules_with_bodyless(
         .into_iter()
         .filter(|rule| rule.is_enabled() && matches!(rule.scope, MatchReplaceScope::Response))
     {
+        let compiled = compile_rule_regex(&rule);
         let text = body_annotation_eligible
             .then(|| std::str::from_utf8(body_for_rules.as_ref()).ok())
             .flatten();
-        let (annotation_matched, unavailable) = annotation_match(&rule, &headers, None, None, text);
+        let (annotation_matched, unavailable) =
+            annotation_match(&rule, &headers, None, None, text, compiled.as_ref());
         annotations.observe(&rule, annotation_matched, unavailable);
         if !rule.replacement_enabled() {
             continue;
@@ -659,8 +670,8 @@ pub(crate) fn apply_response_rules_with_bodyless(
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderName
         ) {
             for header in &mut headers {
-                if let Ok((value, changed)) = replace_text(&header.name, &rule) {
-                    if changed && valid_header_name(&value) {
+                if let Some(value) = replace_text_compiled(&header.name, &rule, compiled.as_ref()) {
+                    if valid_header_name(&value) {
                         // Legacy replacement keeps its frozen body representation.
                         // Do not annotate later bodies under changed encoding metadata.
                         if header.name.eq_ignore_ascii_case("content-encoding")
@@ -681,8 +692,9 @@ pub(crate) fn apply_response_rules_with_bodyless(
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderValue
         ) {
             for (index, header) in headers.iter_mut().enumerate() {
-                if let Ok((value, changed)) = replace_text(&header.value, &rule) {
-                    if changed && valid_header_value(&value) {
+                if let Some(value) = replace_text_compiled(&header.value, &rule, compiled.as_ref())
+                {
+                    if valid_header_value(&value) {
                         if header.name.eq_ignore_ascii_case("content-encoding") {
                             body_annotation_eligible = false;
                         }
@@ -704,12 +716,10 @@ pub(crate) fn apply_response_rules_with_bodyless(
             )
         {
             if let Ok(text) = std::str::from_utf8(body_for_rules.as_ref()) {
-                if let Ok((value, changed)) = replace_text(text, &rule) {
-                    if changed {
-                        body_for_rules = Bytes::from(value);
-                        matched = true;
-                        body_changed = true;
-                    }
+                if let Some(value) = replace_text_compiled(text, &rule, compiled.as_ref()) {
+                    body_for_rules = Bytes::from(value);
+                    matched = true;
+                    body_changed = true;
                 }
             }
         }
@@ -836,39 +846,79 @@ fn valid_header_value(value: &str) -> bool {
     http::HeaderValue::from_str(value).is_ok()
 }
 
-fn replace_text(value: &str, rule: &MatchReplaceRule) -> Result<(String, bool)> {
+const REGEX_CACHE_CAP: usize = 512;
+
+thread_local! {
+    // Thread-local bounded cache eliminates both regex recompilation and mutex
+    // contention across hot proxy headers and requests.
+    static LOCAL_REGEX_CACHE: RefCell<HashMap<(String, bool, bool), Regex>> =
+        RefCell::new(HashMap::new());
+}
+
+fn compile_rule_regex(rule: &MatchReplaceRule) -> Option<Regex> {
+    if rule.search.is_empty() || (!rule.regex && rule.case_sensitive) {
+        return None;
+    }
+    cached_regex(&rule.search, rule.regex, rule.case_sensitive).ok()
+}
+
+fn cached_regex(search: &str, is_regex: bool, case_sensitive: bool) -> Result<Regex> {
+    if let Some(regex) = LOCAL_REGEX_CACHE.with(|cell| {
+        cell.borrow()
+            .get(&(search.to_string(), is_regex, case_sensitive))
+            .cloned()
+    }) {
+        return Ok(regex);
+    }
+    let pattern = if is_regex {
+        Cow::Borrowed(search)
+    } else {
+        Cow::Owned(regex::escape(search))
+    };
+    let compiled = RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .build()?;
+    LOCAL_REGEX_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= REGEX_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(
+            (search.to_string(), is_regex, case_sensitive),
+            compiled.clone(),
+        );
+    });
+    Ok(compiled)
+}
+
+fn replace_text_compiled(
+    value: &str,
+    rule: &MatchReplaceRule,
+    compiled: Option<&Regex>,
+) -> Option<String> {
     if rule.search.is_empty() {
-        return Ok((value.to_string(), false));
+        return None;
     }
 
     if rule.regex {
-        let regex = build_regex(rule)?;
-        let replaced = regex.replace_all(value, rule.replace.as_str()).into_owned();
-        let changed = replaced != value;
-        Ok((replaced, changed))
+        let regex = compiled?;
+        match regex.replace_all(value, rule.replace.as_str()) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(replaced) => (replaced != value).then_some(replaced),
+        }
     } else if rule.case_sensitive {
+        if !value.contains(&rule.search) {
+            return None;
+        }
         let replaced = value.replace(&rule.search, &rule.replace);
-        let changed = replaced != value;
-        Ok((replaced, changed))
+        (replaced != value).then_some(replaced)
     } else {
-        replace_case_insensitive(value, &rule.search, &rule.replace)
+        let regex = compiled?;
+        match regex.replace_all(value, regex::NoExpand(rule.replace.as_str())) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(replaced) => (replaced != value).then_some(replaced),
+        }
     }
-}
-
-fn replace_case_insensitive(value: &str, search: &str, replace: &str) -> Result<(String, bool)> {
-    let escaped = regex::escape(search);
-    let regex = RegexBuilder::new(&escaped).case_insensitive(true).build()?;
-    let replaced = regex
-        .replace_all(value, regex::NoExpand(replace))
-        .into_owned();
-    let changed = replaced != value;
-    Ok((replaced, changed))
-}
-
-fn build_regex(rule: &MatchReplaceRule) -> Result<Regex> {
-    Ok(RegexBuilder::new(&rule.search)
-        .case_insensitive(!rule.case_sensitive)
-        .build()?)
 }
 
 fn header_records(headers: HeaderMap) -> Vec<HeaderRecord> {

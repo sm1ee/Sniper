@@ -523,6 +523,19 @@ pub struct Expr {
     node: Node,
 }
 
+/// A sound necessary condition extracted from a static DSL matcher expression
+/// for `PassiveSet` prefiltering. If none of the returned disjunctive needs
+/// hold for a response, the expression is guaranteed not to evaluate to `true`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DslPrefilterNeed {
+    Word {
+        text: String,
+        ascii_case_insensitive: bool,
+    },
+    Status(u16),
+    BodyMmh3Base64Py(String),
+}
+
 impl Expr {
     pub fn compile(source: &str, allow: Allow) -> Result<Self, CompileError> {
         let tokens =
@@ -554,6 +567,211 @@ impl Expr {
         let mut found = Vec::new();
         collect_variables(&self.node, &mut found);
         found
+    }
+
+    /// Extracts a sound disjunction of prefilter needs from this expression, or
+    /// `None` when no prefilterable necessary condition can be proven.
+    pub fn prefilter_needs(&self) -> Option<Vec<DslPrefilterNeed>> {
+        extract_dsl_needs(&self.node)
+    }
+}
+
+/// Computes `mmh3(base64_py(bytes))` identically to the DSL evaluator so
+/// `PassiveSet` can hash a response body at most once across all favicon/body
+/// hash templates.
+pub fn mmh3_base64_py(bytes: &[u8]) -> Option<String> {
+    let encoded = base64_py(bytes);
+    (encoded.len() <= MAX_TEXT).then(|| (murmur3(encoded.as_bytes()) as i32).to_string())
+}
+
+fn dsl_need_rank(needs: &[DslPrefilterNeed]) -> (u8, usize, usize) {
+    let worst_kind = needs
+        .iter()
+        .map(|need| match need {
+            DslPrefilterNeed::BodyMmh3Base64Py(_) => 0u8,
+            DslPrefilterNeed::Word { .. } => 1u8,
+            DslPrefilterNeed::Status(_) => 2u8,
+        })
+        .max()
+        .unwrap_or(3);
+    let min_word_len = needs
+        .iter()
+        .filter_map(|need| match need {
+            DslPrefilterNeed::Word { text, .. } => Some(text.len()),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(0);
+    (worst_kind, needs.len(), usize::MAX - min_word_len)
+}
+
+fn is_response_text_var(name: &str) -> bool {
+    matches!(
+        name,
+        "body" | "header" | "all_headers" | "response" | "raw" | "all"
+    )
+}
+
+fn response_haystack_folding(node: &Node) -> Option<bool> {
+    match node {
+        Node::Var(name) if is_response_text_var(name) => Some(false),
+        Node::Call {
+            func: Func::ToLower,
+            args,
+            ..
+        } if args.len() == 1 => match &args[0] {
+            Node::Var(name) if is_response_text_var(name) => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn word_need_from_literal(needle: &str, folded: bool) -> Option<DslPrefilterNeed> {
+    if needle.is_empty() {
+        return None;
+    }
+    if folded {
+        // Unicode to_lowercase() can map non-ASCII or uppercase chars differently
+        // from ASCII folding; only prefilter ASCII lowercase literals.
+        if !needle.is_ascii() || needle.bytes().any(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        Some(DslPrefilterNeed::Word {
+            text: needle.to_string(),
+            ascii_case_insensitive: true,
+        })
+    } else {
+        Some(DslPrefilterNeed::Word {
+            text: needle.to_string(),
+            ascii_case_insensitive: false,
+        })
+    }
+}
+
+fn is_mmh3_base64_py_body(node: &Node) -> bool {
+    let Node::Call {
+        func: Func::Mmh3,
+        args,
+        ..
+    } = node
+    else {
+        return false;
+    };
+    let [Node::Call {
+        func: Func::Base64Py,
+        args: inner,
+        ..
+    }] = args.as_slice()
+    else {
+        return false;
+    };
+    matches!(inner.as_slice(), [Node::Var(name)] if name == "body")
+}
+
+fn extract_status_literal(node: &Node) -> Option<u16> {
+    let Node::Lit(Val::Num(n)) = node else {
+        return None;
+    };
+    if n.is_finite() && n.fract() == 0.0 && (100.0..=599.0).contains(n) {
+        Some(*n as u16)
+    } else {
+        None
+    }
+}
+
+fn extract_dsl_needs(node: &Node) -> Option<Vec<DslPrefilterNeed>> {
+    match node {
+        Node::And(left, right) => match (extract_dsl_needs(left), extract_dsl_needs(right)) {
+            (Some(a), Some(b)) => {
+                if dsl_need_rank(&a) <= dsl_need_rank(&b) {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        },
+        Node::Or(left, right) => {
+            let mut a = extract_dsl_needs(left)?;
+            let b = extract_dsl_needs(right)?;
+            a.extend(b);
+            Some(a)
+        }
+        Node::Call {
+            func: Func::Contains,
+            args,
+            ..
+        } if args.len() == 2 => {
+            let folded = response_haystack_folding(&args[0])?;
+            let Node::Lit(Val::Str(needle)) = &args[1] else {
+                return None;
+            };
+            Some(vec![word_need_from_literal(needle, folded)?])
+        }
+        Node::Call {
+            func: Func::ContainsAll,
+            args,
+            ..
+        } if args.len() >= 2 => {
+            let folded = response_haystack_folding(&args[0])?;
+            args[1..]
+                .iter()
+                .filter_map(|arg| match arg {
+                    Node::Lit(Val::Str(needle)) => word_need_from_literal(needle, folded),
+                    _ => None,
+                })
+                .max_by_key(|need| match need {
+                    DslPrefilterNeed::Word { text, .. } => text.len(),
+                    _ => 0,
+                })
+                .map(|need| vec![need])
+        }
+        Node::Call {
+            func: Func::ContainsAny,
+            args,
+            ..
+        } if args.len() >= 2 => {
+            let folded = response_haystack_folding(&args[0])?;
+            let mut needs = Vec::with_capacity(args.len() - 1);
+            for arg in &args[1..] {
+                let Node::Lit(Val::Str(needle)) = arg else {
+                    return None;
+                };
+                needs.push(word_need_from_literal(needle, folded)?);
+            }
+            Some(needs)
+        }
+        Node::Cmp(Cmp::Eq, left, right) => {
+            if matches!(left.as_ref(), Node::Var(name) if name == "status_code") {
+                if let Some(code) = extract_status_literal(right) {
+                    return Some(vec![DslPrefilterNeed::Status(code)]);
+                }
+            }
+            if matches!(right.as_ref(), Node::Var(name) if name == "status_code") {
+                if let Some(code) = extract_status_literal(left) {
+                    return Some(vec![DslPrefilterNeed::Status(code)]);
+                }
+            }
+            if is_mmh3_base64_py_body(left) {
+                if let Node::Lit(Val::Str(hash)) = right.as_ref() {
+                    return Some(vec![DslPrefilterNeed::BodyMmh3Base64Py(
+                        hash.clone().into_owned(),
+                    )]);
+                }
+            }
+            if is_mmh3_base64_py_body(right) {
+                if let Node::Lit(Val::Str(hash)) = left.as_ref() {
+                    return Some(vec![DslPrefilterNeed::BodyMmh3Base64Py(
+                        hash.clone().into_owned(),
+                    )]);
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
