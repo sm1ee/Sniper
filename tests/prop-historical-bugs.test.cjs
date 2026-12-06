@@ -2,6 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 const { PropRng, propCases, shrinkString } = require("./prop-harness.cjs");
 
@@ -315,25 +317,32 @@ test("prop: computeUnifiedDiff accurately reconstructs both A and B for arbitrar
 // Family 13: Cross-language Rust <-> JS scope normalization & matching parity
 // ---------------------------------------------------------------------------
 
-test("prop: JS normalizeHostForMatching & hostMatchesScopePattern match Rust src/scope.rs semantics", () => {
+test("prop: JS normalizeHostForMatching & hostMatchesScopePattern agree with shared Rust parity vectors and idempotence", () => {
   const c = loadFunctions(
     ["normalizeHostForMatching", "hostMatchesScopePattern", "hostWithoutPort"],
     { URL }
   );
   const rng = PropRng.fromEnv(13);
 
-  // Explicit cross-language parity cases that previously diverged before Pillar 4:
-  assert.equal(c.normalizeHostForMatching("[::ffff:127.0.0.1]:8443"), "::ffff:127.0.0.1");
-  assert.equal(c.normalizeHostForMatching("0:0:0:0:0:ffff:7f00:0001"), "::ffff:127.0.0.1");
-  assert.equal(c.normalizeHostForMatching("[0:0:0:0:0:0:0:1]:443"), "::1");
-  // ASCII-only lowercasing: Unicode Kelvin sign (U+212A) must NOT become ASCII 'k'.
-  assert.equal(c.normalizeHostForMatching("\u212a.example.com"), "\u212a.example.com");
-  assert.equal(c.normalizeHostForMatching("\u0130.example.com"), "\u0130.example.com");
-
-  // Regression found by this property test: whitespace inside brackets must be idempotent.
-  assert.equal(c.normalizeHostForMatching("[\n]"), "");
-  assert.equal(c.normalizeHostForMatching("[ ::1 ]:443"), "::1");
-  assert.equal(c.normalizeHostForMatching("Example.COM :8080"), "example.com");
+  // Shared canonical vector corpus exercised by BOTH this JS test and Rust
+  // `tests/prop_historical_bugs.rs` (`prop_scope_normalization_and_boolean_algebra`).
+  const parityVectors = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "fixtures", "scope_parity_vectors.json"), "utf8")
+  );
+  for (const [raw, expected] of parityVectors.normalize) {
+    assert.equal(
+      c.normalizeHostForMatching(raw),
+      expected,
+      `JS normalizeHostForMatching drifted from shared Rust vector for ${JSON.stringify(raw)}`
+    );
+  }
+  for (const [host, pattern, expected] of parityVectors.matches) {
+    assert.equal(
+      c.hostMatchesScopePattern(c.normalizeHostForMatching(host), pattern),
+      expected,
+      `JS hostMatchesScopePattern drifted from shared Rust vector for (${JSON.stringify(host)}, ${JSON.stringify(pattern)})`
+    );
+  }
 
   for (let i = 0; i < propCases(256); i++) {
     // Idempotence across realistic URL, hostname, glob, bracketed IPv6, port, and padded inputs.
@@ -371,39 +380,101 @@ test("prop: JS normalizeHostForMatching & hostMatchesScopePattern match Rust src
 });
 
 // ---------------------------------------------------------------------------
-// Family 14: History paging trimmedHeadCount contiguity after gap replacement
+// Family 14: History paging window contiguity across head trims & gap recovery
 // ---------------------------------------------------------------------------
 
-test("prop: replaceHistoryItemsForGap always resets trimmedHeadCount to 0", () => {
-  const c = loadFunctions(["replaceHistoryItemsForGap"], {
-    state: {
-      items: [],
-      _connectCount: 0,
-      _itemsVersion: 0,
-      historyPaging: { trimmedHeadCount: 0, offset: 0, total: 0 },
-    },
-    applyPendingAnnotationsToItems: () => {},
-    prepareHistoryItem: () => {},
-    rebuildHistoryItemIndex: () => {},
-    invalidateVisibleEntriesCache: () => {},
-    keepLiveEvictedSelection: () => {},
-    moveHistorySelectionIfMissing: () => {},
-    refreshHistoryPagingCursorFromItems: () => {},
-  });
+test("prop: head trim -> gap replacement -> cursor refresh -> loadNewerTransactions preserves contiguous paging", async () => {
+  let newerFetchCount = 0;
+  const maxLoaded = 8;
+  const c = loadFunctions(
+    [
+      "trimHistoryCache",
+      "replaceHistoryItemsForGap",
+      "refreshHistoryPagingCursorFromItems",
+      "loadNewerTransactions",
+    ],
+    {
+      HTTP_HISTORY_MAX_LOADED_ITEMS: maxLoaded,
+      state: {
+        items: [],
+        _connectCount: 0,
+        _itemsVersion: 0,
+        selectedId: null,
+        historyPaging: {
+          trimmedHeadCount: 0,
+          trimmedTailCount: 0,
+          _trimmedTailOnLastMerge: false,
+          offset: 0,
+          beforeSequence: null,
+          total: 0,
+          hasMore: false,
+          fullyLoaded: true,
+          loading: false,
+          generation: 1,
+          querySignature: "sig",
+          pageSize: 10,
+        },
+      },
+      canUseSequenceCursorForHistoryPaging: () => true,
+      applyPendingAnnotationsToItems: () => {},
+      prepareHistoryItem: () => {},
+      rebuildHistoryItemIndex: () => {},
+      invalidateVisibleEntriesCache: () => {},
+      keepLiveEvictedSelection: () => {},
+      moveHistorySelectionIfMissing: () => {},
+      reconcileHistorySelectionAfterTrim: () => {},
+      adjustHistoryScrollAfterHeadTrim: () => {},
+      createHistoryQueryState: () => ({}),
+      historyQuerySignature: () => "sig",
+      fetchTransactionPage: async () => {
+        newerFetchCount += 1;
+        return { items: [] };
+      },
+    }
+  );
   const rng = PropRng.fromEnv(14);
 
   for (let i = 0; i < propCases(128); i++) {
-    c.state.historyPaging.trimmedHeadCount = 1 + rng.int(5000);
-    const fresh = Array.from({ length: 1 + rng.int(20) }, (_, idx) => ({
-      id: `id-${i}-${idx}`,
+    // 1. Seed > maxLoaded rows (newest first by sequence) and trim from the head
+    //    as happens when scrolling down through older pages.
+    const totalSeed = maxLoaded + 1 + rng.int(15);
+    c.state.items = Array.from({ length: totalSeed }, (_, idx) => ({
+      id: `old-${i}-${idx}`,
+      sequence: 1000 - idx,
+      method: idx % 4 === 0 ? "CONNECT" : "GET",
+    }));
+    c.state.historyPaging.trimmedHeadCount = 0;
+    const trimmed = c.trimHistoryCache("older", { live: false });
+    assert.equal(trimmed, totalSeed - maxLoaded);
+    assert.equal(c.state.historyPaging.trimmedHeadCount, trimmed);
+    assert.equal(c.state.historyPaging.offset, maxLoaded);
+
+    // 2. Live gap recovery replaces the window from server offset 0 (newest rows).
+    const freshCount = 1 + rng.int(maxLoaded);
+    const fresh = Array.from({ length: freshCount }, (_, idx) => ({
+      id: `fresh-${i}-${idx}`,
+      sequence: 5000 - idx,
       method: idx % 5 === 0 ? "CONNECT" : "GET",
     }));
     const count = c.replaceHistoryItemsForGap(fresh, { live: rng.bool() });
     assert.equal(count, fresh.length);
+    assert.equal(c.state.historyPaging.trimmedHeadCount, 0);
+    assert.equal(c.state.historyPaging.offset, fresh.length);
     assert.equal(
-      c.state.historyPaging.trimmedHeadCount,
-      0,
-      "gap replacement from server offset 0 must reset trimmedHeadCount to 0"
+      c.state.historyPaging.beforeSequence,
+      fresh[fresh.length - 1].sequence,
+      "cursor must point to oldest row of the fresh gap window"
+    );
+
+    // 3. Because offset 0 is now anchored at state.items[0], loadNewerTransactions
+    //    must be a complete no-op and issue zero network fetches.
+    const fetchedBefore = newerFetchCount;
+    const loadedNewer = await c.loadNewerTransactions({ background: true });
+    assert.equal(loadedNewer, 0);
+    assert.equal(
+      newerFetchCount,
+      fetchedBefore,
+      "loadNewerTransactions must not fetch phantom trimmed head rows after gap recovery"
     );
   }
 });

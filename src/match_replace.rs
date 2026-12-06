@@ -841,13 +841,22 @@ fn valid_header_value(value: &str) -> bool {
     http::HeaderValue::from_str(value).is_ok()
 }
 
-const REGEX_CACHE_CAP: usize = 512;
+const REGEX_CACHE_CAP: usize = 128;
+const REGEX_CACHE_MAX_SINGLE_PATTERN_BYTES: usize = 16 * 1024;
+const REGEX_CACHE_MAX_TOTAL_PATTERN_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct BoundedRegexCache {
+    entries: HashMap<(String, bool, bool), Regex>,
+    total_pattern_bytes: usize,
+}
 
 thread_local! {
-    // Thread-local bounded cache eliminates both regex recompilation and mutex
-    // contention across hot proxy headers and requests.
-    static LOCAL_REGEX_CACHE: RefCell<HashMap<(String, bool, bool), Regex>> =
-        RefCell::new(HashMap::new());
+    // Thread-local cache bounded by both entry count and pattern byte budget
+    // eliminates regex recompilation and mutex contention without letting
+    // oversized user patterns accumulate per worker thread.
+    static LOCAL_REGEX_CACHE: RefCell<BoundedRegexCache> =
+        RefCell::new(BoundedRegexCache::default());
 }
 
 fn compile_rule_regex(rule: &MatchReplaceRule) -> Option<Regex> {
@@ -858,12 +867,15 @@ fn compile_rule_regex(rule: &MatchReplaceRule) -> Option<Regex> {
 }
 
 fn cached_regex(search: &str, is_regex: bool, case_sensitive: bool) -> Result<Regex> {
-    if let Some(regex) = LOCAL_REGEX_CACHE.with(|cell| {
-        cell.borrow()
-            .get(&(search.to_string(), is_regex, case_sensitive))
-            .cloned()
-    }) {
-        return Ok(regex);
+    if search.len() <= REGEX_CACHE_MAX_SINGLE_PATTERN_BYTES {
+        if let Some(regex) = LOCAL_REGEX_CACHE.with(|cell| {
+            cell.borrow()
+                .entries
+                .get(&(search.to_string(), is_regex, case_sensitive))
+                .cloned()
+        }) {
+            return Ok(regex);
+        }
     }
     let pattern = if is_regex {
         Cow::Borrowed(search)
@@ -873,16 +885,28 @@ fn cached_regex(search: &str, is_regex: bool, case_sensitive: bool) -> Result<Re
     let compiled = RegexBuilder::new(&pattern)
         .case_insensitive(!case_sensitive)
         .build()?;
-    LOCAL_REGEX_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if cache.len() >= REGEX_CACHE_CAP {
-            cache.clear();
-        }
-        cache.insert(
-            (search.to_string(), is_regex, case_sensitive),
-            compiled.clone(),
-        );
-    });
+    if search.len() <= REGEX_CACHE_MAX_SINGLE_PATTERN_BYTES {
+        LOCAL_REGEX_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.entries.len() >= REGEX_CACHE_CAP
+                || cache.total_pattern_bytes.saturating_add(search.len())
+                    > REGEX_CACHE_MAX_TOTAL_PATTERN_BYTES
+            {
+                cache.entries.clear();
+                cache.total_pattern_bytes = 0;
+            }
+            if cache
+                .entries
+                .insert(
+                    (search.to_string(), is_regex, case_sensitive),
+                    compiled.clone(),
+                )
+                .is_none()
+            {
+                cache.total_pattern_bytes = cache.total_pattern_bytes.saturating_add(search.len());
+            }
+        });
+    }
     Ok(compiled)
 }
 

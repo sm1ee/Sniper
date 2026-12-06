@@ -3879,25 +3879,6 @@ fn invalidate_transactions_meta(storage_dir: &Path) -> Result<()> {
     }
 }
 
-/// Minimal fields decoded from an existing `transactions.ndjson` line during
-/// snapshot compaction to verify record identity and detect annotation drift
-/// without allocating request/response body or header strings. `serde_json`
-/// still parses and syntax-validates every skipped field via `IgnoredAny`.
-#[derive(Deserialize)]
-struct StoredLineAnnotationCheck {
-    id: Uuid,
-    #[serde(default)]
-    notes: Vec<String>,
-    #[serde(default)]
-    color_tag: Option<String>,
-    #[serde(default)]
-    user_note: Option<String>,
-    #[serde(default)]
-    annotation_revision: u64,
-    #[serde(default)]
-    annotation_client_versions: std::collections::BTreeMap<String, u64>,
-}
-
 fn prepare_transactions_file_streaming(
     path: &Path,
     source: &Path,
@@ -3954,52 +3935,42 @@ fn prepare_transactions_file_streaming(
                     };
                     read_result.context("failed to copy stored transaction bodies for snapshot")?;
                     reader_pos = locator.offset.checked_add(locator.len as u64);
-                    if let Ok(check) = serde_json::from_slice::<StoredLineAnnotationCheck>(&line) {
+                    // Validate the full `TransactionRecord` schema so a line
+                    // that is syntactically valid JSON but structurally corrupt
+                    // is still quarantined and replaced with the metadata copy.
+                    if let Ok(mut stored) = serde_json::from_slice::<TransactionRecord>(&line) {
                         // A whole line of another record means stale offsets,
                         // not damage: emptying the row would drop a body that
                         // is still in the file.
-                        if check.id != record.id {
+                        if stored.id != record.id {
                             bail!("stored transaction locator does not match its record");
                         }
                         // An annotation changes without materializing the body. Its
                         // durable line must still carry the snapshot's annotations:
                         // the optional metadata cache cannot be their sole copy.
-                        let annotations_changed = check.notes != record.notes
-                            || check.color_tag != record.color_tag
-                            || check.user_note != record.user_note
-                            || check.annotation_revision != record.annotation_revision
-                            || check.annotation_client_versions
+                        let annotations_changed = stored.notes != record.notes
+                            || stored.color_tag != record.color_tag
+                            || stored.user_note != record.user_note
+                            || stored.annotation_revision != record.annotation_revision
+                            || stored.annotation_client_versions
                                 != record.annotation_client_versions;
                         if annotations_changed {
-                            if let Ok(mut full) = serde_json::from_slice::<TransactionRecord>(&line)
-                            {
-                                full.notes.clone_from(&record.notes);
-                                full.color_tag.clone_from(&record.color_tag);
-                                full.user_note.clone_from(&record.user_note);
-                                full.annotation_revision = record.annotation_revision;
-                                full.annotation_client_versions
-                                    .clone_from(&record.annotation_client_versions);
-                                line = serde_json::to_vec(&full)
-                                    .context("failed to serialize annotated transaction record")?;
-                            } else {
-                                if !kept_aside {
-                                    keep_damaged_transactions_file_aside(source);
-                                    kept_aside = true;
-                                }
-                                warn!(
-                                    record_id = %record.id,
-                                    offset = locator.offset,
-                                    "stored transaction line is damaged; keeping the record without bodies"
-                                );
-                                line = serde_json::to_vec(record)
-                                    .context("failed to serialize transaction record")?;
-                            }
+                            stored.notes.clone_from(&record.notes);
+                            stored.color_tag.clone_from(&record.color_tag);
+                            stored.user_note.clone_from(&record.user_note);
+                            stored.annotation_revision = record.annotation_revision;
+                            stored
+                                .annotation_client_versions
+                                .clone_from(&record.annotation_client_versions);
+                            line = serde_json::to_vec(&stored)
+                                .context("failed to serialize annotated transaction record")?;
                         }
                     } else {
-                        // A torn write after power loss. Refusing would refuse
-                        // every later save and load, so the row keeps its
-                        // metadata without bodies, and the file as it was goes
-                        // aside first: nothing this rewrite drops is lost.
+                        // A torn write or structurally invalid line. Refusing
+                        // would refuse every later save and load, so the row
+                        // keeps its metadata without bodies, and the file as
+                        // it was goes aside first: nothing this rewrite drops
+                        // is lost.
                         if !kept_aside {
                             keep_damaged_transactions_file_aside(source);
                             kept_aside = true;
@@ -13414,7 +13385,12 @@ mod tests {
         // the next save does, or when a replayed annotation needs its body.
         // A whole line of another record still aborts the save: see
         // snapshot_missing_or_mismatched_source_fails_without_publishing_empty_bodies.
-        for damage in ["torn-on-load", "torn-on-save", "torn-annotated"] {
+        for damage in [
+            "torn-on-load",
+            "torn-on-save",
+            "torn-annotated",
+            "schema-corrupt-json",
+        ] {
             let (root, registry, session) = snapshot_correction_fixture().await;
             let mut ids = Vec::new();
             for sequence in 1..=3 {
@@ -13451,11 +13427,22 @@ mod tests {
             let locator = meta.iter().find(|(row, _)| row.id == ids[1]).unwrap().1;
             let mut before = std::fs::read(&path).unwrap();
             let start = locator.offset as usize;
-            before[start..start + 8].copy_from_slice(&[0; 8]);
+            if damage == "schema-corrupt-json" {
+                // Syntactically valid JSON with matching id, but missing
+                // required TransactionRecord fields: compaction must still
+                // quarantine the file and fall back to the metadata copy.
+                let end = start + locator.len as usize;
+                let stub = format!(r#"{{"id":"{}","corrupt":true}}"#, ids[1]);
+                assert!(stub.len() <= locator.len as usize);
+                before[start..end].fill(b' ');
+                before[start..start + stub.len()].copy_from_slice(stub.as_bytes());
+            } else {
+                before[start..start + 8].copy_from_slice(&[0; 8]);
+            }
             std::fs::write(&path, &before).unwrap();
 
             let session = registry.load_context(session_id).unwrap();
-            if damage.ends_with("-on-save") {
+            if damage.ends_with("-on-save") || damage == "schema-corrupt-json" {
                 session.persist().await.unwrap();
             }
             let aside: Vec<Vec<u8>> = std::fs::read_dir(&storage)

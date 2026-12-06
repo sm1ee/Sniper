@@ -3838,42 +3838,12 @@ async fn forward_http_request(
 
     // Re-check remote-client and proxy-loop guards whenever Intercept or
     // Match & Replace rewrote the request target/host so a remote proxy client
-    // cannot pivot into Sniper's own listeners via a post-guard Host rewrite.
+    // cannot pivot into Sniper's own listeners via a post-guard rewrite.
     if intercept_edited || original_request_capture.is_some() {
-        let effective_host = forwarded_request
-            .headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case("host"))
-            .map(|h| h.value.trim())
-            .filter(|h| !h.is_empty())
-            .unwrap_or(forwarded_request.host.as_str());
-        let effective_path = if forwarded_request.path.starts_with('/') {
-            forwarded_request.path.as_str()
-        } else {
-            "/"
-        };
-        if let Ok(mutated_uri) = format!(
-            "{}://{effective_host}{effective_path}",
-            forwarded_request.scheme
-        )
-        .parse::<Uri>()
+        if let Some(refusal) =
+            check_post_mutation_guards(&state, &session, peer_addr.ip(), &forwarded_request).await
         {
-            if remote_client_reaches_guarded(&state, peer_addr.ip(), &mutated_uri).await {
-                return text_response_for_method(
-                    StatusCode::FORBIDDEN,
-                    REMOTE_GUARDED_MESSAGE.to_string(),
-                    &forwarded_request.method,
-                );
-            }
-            if let Some(proxy_addr) = own_proxy_listener_for(&state, &session, &mutated_uri).await {
-                return text_response_for_method(
-                    StatusCode::LOOP_DETECTED,
-                    format!(
-                        "Request targets Sniper's own proxy listener ({proxy_addr}); refusing to forward to avoid a proxy loop."
-                    ),
-                    &forwarded_request.method,
-                );
-            }
+            return refusal;
         }
     }
 
@@ -6318,6 +6288,76 @@ fn normalize_h2_cookie_headers_if_needed(
         }
     }
     headers
+}
+
+async fn check_post_mutation_guards(
+    state: &Arc<AppState>,
+    session: &Arc<SessionContext>,
+    peer_ip: std::net::IpAddr,
+    forwarded_request: &EditableRequest,
+) -> Option<Response<Body>> {
+    let dialed_uri = match build_uri_from_request(forwarded_request, None) {
+        Ok(uri) => uri,
+        Err(error) => {
+            // Fail-closed: if the mutated request cannot form a valid dial
+            // URI, refuse before dialing rather than bypassing the guards.
+            return Some(text_response_for_method(
+                StatusCode::BAD_REQUEST,
+                error.to_string(),
+                &forwarded_request.method,
+            ));
+        }
+    };
+    if remote_client_reaches_guarded(state, peer_ip, &dialed_uri).await {
+        return Some(text_response_for_method(
+            StatusCode::FORBIDDEN,
+            REMOTE_GUARDED_MESSAGE.to_string(),
+            &forwarded_request.method,
+        ));
+    }
+    if let Some(proxy_addr) = own_proxy_listener_for(state, session, &dialed_uri).await {
+        return Some(text_response_for_method(
+            StatusCode::LOOP_DETECTED,
+            format!(
+                "Request targets Sniper's own proxy listener ({proxy_addr}); refusing to forward to avoid a proxy loop."
+            ),
+            &forwarded_request.method,
+        ));
+    }
+    // Also check the effective `Host` header when it differs from the
+    // dialed authority, so a virtual-host rewrite cannot target a guarded listener.
+    if let Some(host_hdr) = forwarded_request
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("host"))
+        .map(|h| h.value.trim())
+        .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(&forwarded_request.host))
+    {
+        if let Ok(host_uri) = Uri::builder()
+            .scheme(forwarded_request.scheme.as_str())
+            .authority(host_hdr)
+            .path_and_query("/")
+            .build()
+        {
+            if remote_client_reaches_guarded(state, peer_ip, &host_uri).await {
+                return Some(text_response_for_method(
+                    StatusCode::FORBIDDEN,
+                    REMOTE_GUARDED_MESSAGE.to_string(),
+                    &forwarded_request.method,
+                ));
+            }
+            if let Some(proxy_addr) = own_proxy_listener_for(state, session, &host_uri).await {
+                return Some(text_response_for_method(
+                    StatusCode::LOOP_DETECTED,
+                    format!(
+                        "Request targets Sniper's own proxy listener ({proxy_addr}); refusing to forward to avoid a proxy loop."
+                    ),
+                    &forwarded_request.method,
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn build_uri_from_request(
@@ -12637,5 +12677,89 @@ mod tests {
                 String::from_utf8_lossy(head)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn post_mutation_guards_fail_closed_and_check_actual_dialed_host() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-proxy-post-guard-{}", uuid::Uuid::new_v4()));
+        let proxy_addr: std::net::SocketAddr = "127.0.0.1:18940".parse().unwrap();
+        let ui_addr: std::net::SocketAddr = "127.0.0.1:18941".parse().unwrap();
+        let state = Arc::new(
+            AppState::new(crate::config::AppConfig {
+                proxy_addr,
+                ui_addr,
+                max_entries: 32,
+                max_transaction_entries: 32,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let session = state.session().await;
+        let local_peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let remote_peer: std::net::IpAddr = "198.51.100.42".parse().unwrap();
+
+        // 1. Unparseable mutated host must fail closed with 400 Bad Request.
+        let invalid = EditableRequest {
+            method: "GET".into(),
+            scheme: "http".into(),
+            host: "bad host with spaces".into(),
+            path: "/".into(),
+            headers: vec![HeaderRecord {
+                name: "Host".into(),
+                value: "example.com".into(),
+            }],
+            body: String::new(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        };
+        let res = check_post_mutation_guards(&state, &session, local_peer, &invalid)
+            .await
+            .expect("invalid mutated host must fail closed");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Dialed host targeting Sniper's own proxy listener must be refused
+        //    with 508 even when the Host header names a benign external domain.
+        let loop_req = EditableRequest {
+            method: "GET".into(),
+            scheme: "http".into(),
+            host: proxy_addr.to_string(),
+            path: "/".into(),
+            headers: vec![HeaderRecord {
+                name: "Host".into(),
+                value: "example.com".into(),
+            }],
+            body: String::new(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        };
+        let res = check_post_mutation_guards(&state, &session, local_peer, &loop_req)
+            .await
+            .expect("dialed own proxy listener must be refused");
+        assert_eq!(res.status(), StatusCode::LOOP_DETECTED);
+
+        // 3. Remote client rewritten to dial Sniper's UI listener must get 403.
+        let ui_req = EditableRequest {
+            method: "GET".into(),
+            scheme: "http".into(),
+            host: ui_addr.to_string(),
+            path: "/api/transactions".into(),
+            headers: vec![HeaderRecord {
+                name: "Host".into(),
+                value: "example.com".into(),
+            }],
+            body: String::new(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        };
+        let res = check_post_mutation_guards(&state, &session, remote_peer, &ui_req)
+            .await
+            .expect("remote client targeting UI must be refused");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

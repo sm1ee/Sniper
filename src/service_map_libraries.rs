@@ -749,14 +749,10 @@ fn compile(rules: &'static [(&'static str, &'static str)]) -> Signatures {
         .iter()
         .map(|(_, pattern)| pattern.replace('§', VERSION))
         .collect();
-    let prefilter_patterns: Vec<String> = patterns
-        .iter()
-        .map(|pattern| pattern.replace(r"\b", r"(?-u:\b)"))
-        .collect();
     let prefilter = crate::service_map_servers::AnchorPrefilter::build(&patterns);
     Signatures {
         prefilter,
-        set: RegexSet::new(&prefilter_patterns).expect("valid front-end signatures"),
+        set: RegexSet::new(&patterns).expect("valid front-end signatures"),
         exact: patterns
             .iter()
             .map(|pattern| Regex::new(pattern).expect("valid front-end signature"))
@@ -775,17 +771,19 @@ static HTML_TAG_PREFILTER: LazyLock<aho_corasick::AhoCorasick> = LazyLock::new(|
         .build(["<meta", "<script", "<link"])
         .expect("valid HTML tag prefilter")
 });
+// HTML tag and attribute names are ASCII case-insensitive per HTML5, matching
+// `HTML_TAG_PREFILTER` so non-ASCII Unicode fold characters (`<ſcript`, `<linK`)
+// are not mistaken for HTML tags by either the prefilter or the regex.
 static GENERATOR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)<meta(?-u:\b)[^>]*?(?-u:\b)name\s*=\s*["']generator["'][^>]*>"#)
+    Regex::new(r#"(?i-u:<meta)\b[^>]*?\b(?i-u:name)\s*=\s*["'](?i-u:generator)["'][^>]*>"#)
         .expect("valid generator pattern")
 });
 static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?-u:\b)content\s*=\s*["']([^"']{1,120})["']"#)
-        .expect("valid content pattern")
+    Regex::new(r#"\b(?i-u:content)\s*=\s*["']([^"']{1,120})["']"#).expect("valid content pattern")
 });
 static ASSET_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)<(?:script|link)(?-u:\b)[^>]*?\s(?:src|href)\s*=\s*["']([^"'\s<>]{1,512})["']"#,
+        r#"(?i-u:<(?:script|link))\b[^>]*?\s(?i-u:src|href)\s*=\s*["']([^"'\s<>]{1,512})["']"#,
     )
     .expect("valid asset URL pattern")
 });
@@ -2047,5 +2045,45 @@ mod tests {
             map,
             "https://example.com/_next/static/chunks/pages/index-3f2a.js"
         ));
+    }
+
+    #[test]
+    fn html_tag_prefilter_agrees_with_asset_and_generator_regexes() {
+        // HTML5 tag and attribute names are ASCII case-insensitive, so neither
+        // the prefilter nor the regexes treat Unicode `<ſcript` or `<linK` as
+        // HTML tags, while mixed-case ASCII tags match identically in both.
+        let samples = [
+            "<html><\u{17f}cript src=\"https://code.jquery.com/jquery-3.5.1.min.js\"></\u{17f}cript></html>",
+            "<html><lin\u{212a} rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/bootstrap@4.6.0/dist/css/bootstrap.min.css\"></html>",
+            "<html><ScRiPt SrC=\"https://code.jquery.com/jquery-3.5.1.min.js\"></ScRiPt></html>",
+            "<html><MeTa NaMe=\"GeNeRaToR\" CoNtEnT=\"WordPress 6.4.2\"></html>",
+        ];
+        for body in samples {
+            let mut direct = Vec::new();
+            for tag in GENERATOR.find_iter(body).take(4) {
+                if let Some(detection) = CONTENT
+                    .captures(tag.as_str())
+                    .and_then(|captures| generator(&captures[1]))
+                {
+                    merge(&mut direct, detection);
+                }
+            }
+            for url in ASSET_URL.captures_iter(body).take(MAX_PAGE_URLS) {
+                for detection in detect_url(&url[1]) {
+                    merge(&mut direct, detection);
+                }
+            }
+            let got = detect(body, Kind::Page);
+            assert_eq!(
+                got.iter()
+                    .map(|d| (&d.product_id, &d.version))
+                    .collect::<Vec<_>>(),
+                direct
+                    .iter()
+                    .map(|d| (&d.product_id, &d.version))
+                    .collect::<Vec<_>>(),
+                "prefiltered detect() disagreed with direct regex scan on {body:?}"
+            );
+        }
     }
 }

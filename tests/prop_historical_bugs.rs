@@ -15,6 +15,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use flate2::{write::GzEncoder, Compression};
 use http::{HeaderMap, HeaderName, HeaderValue};
+use sniper::config::AppConfig;
 use sniper::fuzzer::base64_body_originals;
 use sniper::match_replace::{
     MatchReplaceRule, MatchReplaceScope, MatchReplaceStore, MatchReplaceTarget,
@@ -23,6 +24,8 @@ use sniper::model::{BodyEncoding, HeaderRecord, MessageRecord, TrafficKind, Tran
 use sniper::scanner::{scan_transaction, ScannerConfig};
 use sniper::scope::{host_matches_pattern, is_host_in_scope, normalize_host_for_matching};
 use sniper::service_map_openapi::operation_path;
+use sniper::session::SessionRegistry;
+use sniper::state::AppState;
 use sniper::store::{ListFilters, TransactionStore};
 use sniper::templates::dsl::{self, Allow, Expr};
 use sniper::templates::engine::{
@@ -214,6 +217,30 @@ fn prop_scope_normalization_and_boolean_algebra() {
         "example.com"
     );
 
+    // Cross-language canonical fixture shared with `tests/prop-historical-bugs.test.cjs`.
+    let parity: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/scope_parity_vectors.json"))
+            .expect("valid scope parity fixture");
+    for pair in parity["normalize"].as_array().unwrap() {
+        let raw = pair[0].as_str().unwrap();
+        let expected = pair[1].as_str().unwrap();
+        assert_eq!(
+            normalize_host_for_matching(raw),
+            expected,
+            "Rust normalize_host_for_matching drifted from shared parity vector {raw:?}"
+        );
+    }
+    for triple in parity["matches"].as_array().unwrap() {
+        let host = triple[0].as_str().unwrap();
+        let pat = triple[1].as_str().unwrap();
+        let expected = triple[2].as_bool().unwrap();
+        assert_eq!(
+            host_matches_pattern(host, pat),
+            expected,
+            "Rust host_matches_pattern drifted from shared parity vector ({host:?}, {pat:?})"
+        );
+    }
+
     for case in 0..cases {
         // Idempotence across realistic URL, hostname, glob, bracketed IPv6, port, and padded inputs.
         let scheme = *rng.choose(&["", "http://", "HTTPS://", "//"]);
@@ -373,6 +400,65 @@ fn prop_upstream_proxy_validation_credentials_and_bypass_parity() {
         assert!(proxy.bypasses("0:0:0:0:0:0:0:1"));
         assert!(!proxy.bypasses("api.example.com"));
     }
+
+    // Fail-closed own-listener loop refusal across percent-encoded loopback
+    // and IPv6-mapped representations (the exact parser-differential bug fixed
+    // in refuse_own_listener).
+    let data_dir = std::env::temp_dir().join(format!("sniper-prop-upstream-{}", Uuid::new_v4()));
+    let proxy_port = 18971u16;
+    let state = AppState::new(AppConfig {
+        proxy_addr: format!("127.0.0.1:{proxy_port}").parse().unwrap(),
+        ui_addr: "127.0.0.1:0".parse().unwrap(),
+        max_entries: 16,
+        max_transaction_entries: 16,
+        body_preview_bytes: 1024,
+        data_dir: data_dir.clone(),
+    })
+    .unwrap();
+    let own = state.own_listeners().clone();
+    let pct_encode_some = |raw: &str, rng: &mut Rng| -> String {
+        let mut out = String::new();
+        let mut encoded_any = false;
+        for byte in raw.bytes() {
+            if byte != b'.' && byte != b':' && byte != b'[' && byte != b']' && rng.bool() {
+                out.push_str(&format!("%{byte:02X}"));
+                encoded_any = true;
+            } else {
+                out.push(byte as char);
+            }
+        }
+        if !encoded_any {
+            if let Some(first) = raw.bytes().next() {
+                return format!("%{first:02X}{}", &raw[1..]);
+            }
+        }
+        out
+    };
+    for _ in 0..cases {
+        let scheme = *rng.choose(&["http", "socks5", "socks5h"]);
+        let host = match rng.usize(5) {
+            0 => pct_encode_some("127.0.0.1", &mut rng),
+            1 => pct_encode_some("localhost", &mut rng),
+            2 => "127.0.0.1".to_string(),
+            3 => "[::ffff:127.0.0.1]".to_string(),
+            _ => "0x7f.0.0.1".to_string(),
+        };
+        let loop_proxy = UpstreamProxy {
+            enabled: true,
+            url: format!("{scheme}://{host}:{proxy_port}"),
+            username: String::new(),
+            password: String::new(),
+            bypass_hosts: Vec::new(),
+            own_listeners: own.clone(),
+        };
+        assert!(
+            loop_proxy.apply(reqwest::Client::builder()).is_err(),
+            "own-listener upstream proxy URL {:?} must be refused fail-closed",
+            loop_proxy.url
+        );
+    }
+    drop(state);
+    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -480,15 +566,18 @@ async fn prop_transaction_store_stateful_model_check() {
     let cap = 25usize;
     let temp_dir = std::env::temp_dir().join(format!("sniper-prop-store-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir).unwrap();
-    let journal_path = temp_dir.join("transactions.journal");
-    let store = TransactionStore::from_records_with_journal(Vec::new(), journal_path, Some(cap));
+    let (mut registry, mut session) = SessionRegistry::load_or_create(&temp_dir, cap, cap).unwrap();
+    let session_id = session.id();
     // Reference model: oldest-to-newest list of (id, path, status, body, color_tag).
+    // Supports duplicate IDs matching TransactionStore's newest-authoritative semantics.
     let mut model: Vec<(Uuid, String, u16, String, Option<String>)> = Vec::new();
+    let mut seq = 0u64;
 
-    for step in 0..prop_cases(300) {
-        let op = rng.usize(10);
+    for step in 0..prop_cases(240) {
+        let op = rng.usize(12);
         if op < 5 || model.is_empty() {
-            // Insert
+            // Insert (occasionally reusing an existing UUID to stress duplicate-ID trimming/indexing)
+            seq += 1;
             let host = *rng.choose(&[
                 "api.example.com",
                 "cdn.example.com",
@@ -497,23 +586,24 @@ async fn prop_transaction_store_stateful_model_check() {
             ]);
             let status = *rng.choose(&[200u16, 201, 302, 404, 500]);
             let body = format!("body-{step}-{}", rng.ascii_token(4, 16));
-            let rec = sample_record(step as u64 + 1, host, status, "text/plain", body.clone());
+            let mut rec = sample_record(seq, host, status, "text/plain", body.clone());
+            if !model.is_empty() && rng.usize(10) == 0 {
+                rec.id = model[rng.usize(model.len())].0;
+            }
             let id = rec.id;
             let path = rec.path.clone();
-            store.insert(rec).await;
+            session.store.insert(rec).await;
             model.push((id, path, status, body, None));
-            if model.len() > cap {
-                let overflow = model.len() - cap;
-                model.drain(0..overflow);
-            }
         } else if op < 7 {
-            // Update existing record
+            // Update existing record (updates newest authoritative row for that ID)
             let pick = rng.usize(model.len());
             let id = model[pick].0;
+            let latest_idx = model.iter().rposition(|row| row.0 == id).unwrap();
             let new_body = format!("updated-{step}-{}", rng.ascii_token(3, 12));
             let new_status = *rng.choose(&[200u16, 204, 403, 502]);
             let nb = new_body.clone();
-            let updated = store
+            let updated = session
+                .store
                 .update_record(id, move |r| {
                     r.status = Some(new_status);
                     if let Some(resp) = r.response.as_mut() {
@@ -522,34 +612,55 @@ async fn prop_transaction_store_stateful_model_check() {
                 })
                 .await;
             assert!(updated.is_some());
-            model[pick].2 = new_status;
-            model[pick].3 = new_body;
+            model[latest_idx].2 = new_status;
+            model[latest_idx].3 = new_body;
         } else if op < 9 {
-            // Annotate
+            // Annotate (updates newest authoritative row for that ID)
             let pick = rng.usize(model.len());
             let id = model[pick].0;
+            let latest_idx = model.iter().rposition(|row| row.0 == id).unwrap();
             let color = Some((*rng.choose(&["red", "green", "blue"])).to_string());
-            let res = store
+            let res = session
+                .store
                 .update_annotations(id, Some(color.clone()), None)
                 .await;
             assert!(res.is_some());
-            model[pick].4 = color;
-        } else {
-            // Delete 1..=3 records
+            model[latest_idx].4 = color;
+        } else if op < 10 {
+            // Delete 1..=3 records by ID (removes all rows matching those IDs)
             let count = (1 + rng.usize(3)).min(model.len());
             let mut ids = Vec::with_capacity(count);
             for _ in 0..count {
                 let idx = rng.usize(model.len());
-                ids.push(model.remove(idx).0);
+                ids.push(model[idx].0);
             }
-            let removed = store.delete_ids(&ids).await.unwrap();
-            assert_eq!(removed, ids.len());
+            let unique_ids: std::collections::HashSet<Uuid> = ids.iter().copied().collect();
+            model.retain(|row| !unique_ids.contains(&row.0));
+            let removed = session.store.delete_ids(&ids).await.unwrap();
+            assert_eq!(removed, unique_ids.len());
+        } else {
+            // Persist snapshot (rewrites transactions.ndjson, updates BodyLocators)
+            // and periodically reload the session from disk across a simulated restart.
+            session.persist().await.unwrap();
+            if rng.bool() {
+                drop(session);
+                drop(registry);
+                let reloaded = SessionRegistry::load_or_create(&temp_dir, cap, cap).unwrap();
+                registry = reloaded.0;
+                session = reloaded.1;
+                assert_eq!(session.id(), session_id);
+            }
         }
 
-        // Verify full store parity with reference model after every step.
-        assert_eq!(store.len().await, model.len());
-        for (id, path, status, body, color) in &model {
-            let got = store
+        // Verify full store parity (including on-disk BodyLocator body reads!) after every step.
+        assert_eq!(session.store.len().await, model.len());
+        let mut checked_ids = std::collections::HashSet::new();
+        for (id, path, status, body, color) in model.iter().rev() {
+            if !checked_ids.insert(*id) {
+                continue;
+            }
+            let got = session
+                .store
                 .get(*id)
                 .await
                 .expect("every retained model ID must resolve via store.get");
@@ -561,32 +672,86 @@ async fn prop_transaction_store_stateful_model_check() {
         }
     }
 
-    // Verify list_page scope filtering + partial sort window matches full sort.
-    let filters = ListFilters {
-        in_scope_only: true,
-        scope_patterns: vec!["*.example.com".into()],
-        excluded_scope_patterns: vec!["cdn.example.com".into()],
-        sort_key: Some("status".into()),
-        sort_direction: Some("asc".into()),
-        limit: Some(5),
-        offset: Some(2),
-        ..ListFilters::default()
-    };
-    let page = store.list_page(&filters).await;
-    let full = store
-        .list_page(&ListFilters {
-            limit: Some(0),
-            offset: Some(0),
-            ..filters.clone()
-        })
-        .await;
-    let expected: Vec<Uuid> = full.items.iter().skip(2).take(5).map(|s| s.id).collect();
-    let actual: Vec<Uuid> = page.items.iter().map(|s| s.id).collect();
-    assert_eq!(
-        actual, expected,
-        "partial sort window must match full sort slice"
+    // Verify list_page scope filtering + partial sort window matches full sort
+    // across randomized sort keys, directions, limits, and offsets.
+    for sort_key in ["time", "status", "host", "path", "method", "size"] {
+        for sort_dir in ["asc", "desc"] {
+            let offset = rng.usize(6);
+            let limit = 1 + rng.usize(7);
+            let filters = ListFilters {
+                in_scope_only: true,
+                scope_patterns: vec!["*.example.com".into()],
+                excluded_scope_patterns: vec!["cdn.example.com".into()],
+                sort_key: Some(sort_key.into()),
+                sort_direction: Some(sort_dir.into()),
+                limit: Some(limit),
+                offset: Some(offset),
+                ..ListFilters::default()
+            };
+            let page = session.store.list_page(&filters).await;
+            let full = session
+                .store
+                .list_page(&ListFilters {
+                    limit: Some(0),
+                    offset: Some(0),
+                    ..filters.clone()
+                })
+                .await;
+            let expected: Vec<u64> = full
+                .items
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|s| s.sequence)
+                .collect();
+            let actual: Vec<u64> = page.items.iter().map(|s| s.sequence).collect();
+            assert_eq!(
+                actual, expected,
+                "partial sort window disagreed with full sort for key={sort_key} dir={sort_dir} offset={offset} limit={limit}"
+            );
+        }
+    }
+    drop(session);
+    drop(registry);
+
+    // Part B: Bounded-cap TransactionStore stress test for `VecDeque` + `head_offset`
+    // trimming with duplicate UUIDs, updates, annotations, and deletes.
+    let bounded_dir = temp_dir.join("bounded");
+    std::fs::create_dir_all(&bounded_dir).unwrap();
+    let bounded = TransactionStore::from_records_with_journal(
+        Vec::new(),
+        bounded_dir.join("transactions.journal"),
+        Some(cap),
     );
-    drop(store);
+    let mut bounded_model: Vec<(Uuid, String, u16)> = Vec::new();
+    for step in 0..prop_cases(200) {
+        seq += 1;
+        let body = format!("b-{step}");
+        let mut rec = sample_record(seq, "api.example.com", 200, "text/plain", body.clone());
+        if !bounded_model.is_empty() && rng.usize(6) == 0 {
+            rec.id = bounded_model[rng.usize(bounded_model.len())].0;
+        }
+        let id = rec.id;
+        bounded.insert(rec).await;
+        bounded_model.push((id, body, 200));
+        if bounded_model.len() > cap {
+            let overflow = bounded_model.len() - cap;
+            bounded_model.drain(0..overflow);
+        }
+        assert_eq!(bounded.len().await, bounded_model.len());
+        let mut seen = std::collections::HashSet::new();
+        for (mid, mbody, _) in bounded_model.iter().rev() {
+            if !seen.insert(*mid) {
+                continue;
+            }
+            let got = bounded
+                .get(*mid)
+                .await
+                .expect("bounded store id must resolve");
+            assert_eq!(got.response.as_ref().unwrap().body_preview, *mbody);
+        }
+    }
+    drop(bounded);
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
@@ -656,6 +821,27 @@ async fn prop_workspace_concurrency_and_anti_wipe() {
             can_replace_snapshot(&close_all, &current),
             "deliberate close-all at matching revision must succeed"
         );
+
+        // Loaded same-client keepalive close-all (tab_sequence > 0, stale rev,
+        // higher client_version) must also succeed without a spurious 409.
+        if cur_tseq > 0 {
+            let keepalive_close = WorkspaceStateSnapshot {
+                revision: cur_rev.wrapping_add(1),
+                client_id: Some("client-a".into()),
+                client_version: 6,
+                replay: ReplayWorkspaceState {
+                    tabs: Vec::new(),
+                    tab_sequence: cur_tseq,
+                    ..ReplayWorkspaceState::default()
+                },
+                fuzzer: current.fuzzer.clone(),
+                ..WorkspaceStateSnapshot::default()
+            };
+            assert!(
+                can_replace_snapshot(&keepalive_close, &current),
+                "loaded same-client keepalive close-all must succeed"
+            );
+        }
     }
 
     // Revision u64::MAX must never silently saturate on replace_snapshot_checked.
@@ -730,14 +916,16 @@ fn prop_vulndata_semver_strict_weak_order_and_partial_soundness() {
         // Exact equivalence with at_or_above: below(a, b) == !at_or_above(a, b)
         assert_eq!(Some(!ab), at_or_above(&a, &b));
 
-        // Partial version soundness: whenever `below(partial, bound) == Some(decided)`,
-        // every concrete extension `maj.min.ext` must agree with `decided`.
+        // Partial version soundness (both release AND prerelease partial versions!):
+        // whenever `below(partial, bound) == Some(decided)`, every concrete extension
+        // `maj.min.ext` (carrying the same prerelease) must agree with `decided`.
         let pmaj = rng.usize(4);
         let pmin = rng.usize(4);
-        let partial = Version::parse(&format!("{pmaj}.{pmin}")).unwrap();
+        let ppre = gen_prerelease(&mut rng);
+        let partial = Version::parse(&format!("{pmaj}.{pmin}{ppre}")).unwrap();
         if let Some(decided) = below(&partial, &b) {
             for ext in [0u32, 1, 5, 99] {
-                let concrete = Version::parse(&format!("{pmaj}.{pmin}.{ext}")).unwrap();
+                let concrete = Version::parse(&format!("{pmaj}.{pmin}.{ext}{ppre}")).unwrap();
                 assert_eq!(
                     below(&concrete, &b),
                     Some(decided),
@@ -748,10 +936,19 @@ fn prop_vulndata_semver_strict_weak_order_and_partial_soundness() {
         let _ = in_range(&a, Some(&b), &c);
     }
 
-    // Specific trailing-zero congruence counterexample we fixed in Pillar 4:
+    // Partial prerelease conservatism: `3.5.0-alpha` vs `3.5.0.0` (and `1.2-beta` vs `1.2.0`)
+    // must return `None` because concrete extensions disagree (`3.5.0.0-alpha < 3.5.0.0`,
+    // whereas `3.5.0.1-alpha > 3.5.0.0`).
     let alpha = Version::parse("3.5.0-alpha").unwrap();
     let four_seg = Version::parse("3.5.0.0").unwrap();
-    assert_eq!(below(&alpha, &four_seg), Some(true));
+    assert_eq!(below(&alpha, &four_seg), None);
+    assert_eq!(
+        below(
+            &Version::parse("1.2-beta").unwrap(),
+            &Version::parse("1.2.0").unwrap()
+        ),
+        None
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -786,17 +983,21 @@ fn prop_templates_untrusted_panic_freedom_and_passive_set_equivalence() {
         "ALPHA only",
         "exact favicon payload 1",
         "한글 페이지 with Token-42",
+        "Welcome to \u{212a}ibana and OPEN AP\u{0130} with To\u{212a}en-42",
+        "HIT FIRST=1 SECOND=2 THIRD=3",
         "",
     ];
     let hash0 = dsl::mmh3_base64_py(sample_bodies[2].as_bytes()).unwrap();
     let sources = [
         "id: p-word-and\ninfo: {}\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}']\n    matchers-condition: and\n    matchers:\n      - type: status\n        status: [200]\n      - type: word\n        words: ['alpha', 'beta']\n        condition: and\n".to_string(),
         "id: p-dsl-tolower\ninfo: {}\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}']\n    matchers:\n      - type: dsl\n        dsl:\n          - \"status_code == 200 && contains(tolower(body), 'token-42')\"\n".to_string(),
+        "id: p-dsl-tolower-unicode\ninfo: {}\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}']\n    matchers:\n      - type: dsl\n        dsl:\n          - \"contains(tolower(body), 'kibana') || contains(tolower(body), 'api') || contains_any(tolower(all_headers), 'kong', 'zzz')\"\n".to_string(),
         format!(
             "id: p-dsl-mmh3\ninfo: {{}}\nhttp:\n  - method: GET\n    path: ['{{{{BaseURL}}}}']\n    matchers:\n      - type: dsl\n        dsl:\n          - \"status_code == 200 && mmh3(base64_py(body)) == '{hash0}'\"\n"
         ),
         "id: p-dsl-or\ninfo: {}\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}']\n    matchers:\n      - type: dsl\n        dsl:\n          - \"contains(body, 'gamma') || contains(header, 'X-Special')\"\n".to_string(),
         "id: p-status-only\ninfo: {}\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}']\n    matchers:\n      - type: status\n        status: [404, 500]\n".to_string(),
+        "id: p-extract-order\ninfo: {}\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}']\n    matchers:\n      - type: word\n        words: ['HIT']\n    extractors:\n      - type: regex\n        regex: ['FIRST=[0-9]+']\n      - type: regex\n        name: mid\n        regex: ['SECOND=[0-9]+']\n      - type: regex\n        regex: ['THIRD=[0-9]+']\n".to_string(),
     ];
     for src in &sources {
         let parsed = parse_template(src).unwrap();
@@ -808,7 +1009,7 @@ fn prop_templates_untrusted_panic_freedom_and_passive_set_equivalence() {
     assert_eq!(
         set.always_evaluated(),
         0,
-        "all 5 DSL/Word/Status templates must be prefiltered"
+        "all 7 DSL/Word/Status templates must be prefiltered"
     );
 
     for i in 0..cases {
@@ -823,6 +1024,12 @@ fn prop_templates_untrusted_panic_freedom_and_passive_set_equivalence() {
             rec.response.as_mut().unwrap().headers.push(HeaderRecord {
                 name: "X-Special".into(),
                 value: "yes".into(),
+            });
+        }
+        if rng.bool() {
+            rec.response.as_mut().unwrap().headers.push(HeaderRecord {
+                name: "Server".into(),
+                value: (*rng.choose(&["\u{212a}ong/3.4", "nginx", "AP\u{0130}-gw"])).into(),
             });
         }
         let view = ResponseView::from_record(&rec, UrlVars::of_record(&rec).unwrap(), 1024 * 1024)

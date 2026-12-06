@@ -1035,20 +1035,6 @@ pub(crate) fn infer_finding_location(
     record: &TransactionRecord,
     finding: &ScannerFinding,
 ) -> Option<FindingLocation> {
-    // A "Missing <header>" finding with no evidence points to the response
-    // headers block as a whole; avoid scanning a large response body for the
-    // absent header name.
-    if finding.evidence.is_empty()
-        && finding.title.starts_with("Missing ")
-        && matches!(finding.category.as_str(), "header" | "misconfig")
-    {
-        return Some(FindingLocation {
-            side: "response".to_string(),
-            section: "headers".to_string(),
-            line: None,
-        });
-    }
-
     let prefer_request = finding.category == "auth"
         || finding.evidence.len() >= 14
             && finding.evidence.as_bytes()[..14].eq_ignore_ascii_case(b"authorization:");
@@ -12976,5 +12962,72 @@ mod tests {
             "local Match/Replace or Intercept edits stripping security headers must not trigger server findings: {:?}",
             header_findings
         );
+    }
+
+    #[test]
+    fn sensitive_prefilter_and_gates_never_drop_synthetic_matches() {
+        // Synthetic responses exercising sensitive data patterns, Unicode
+        // case-folding (U+017F 'ſ', U+212A 'K'), error/stack/PHP/WSDL gates,
+        // credit card prefix gates, and Discord token structural precheck.
+        let discord_token = format!("M{}.{}.{}", "A".repeat(23), "abc123", "B".repeat(27));
+        let github_pat = concat!("ghp_", "0123456789abcdef0123456789abcdef0123");
+        let stripe_live = concat!("sk", "_live_0123456789abcdefghijklmnop");
+        let jwt = concat!(
+            "Bearer eyJhbGciOiJIUzI1NiJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        );
+        let pem = concat!(
+            "-----BEGIN RSA PRIVATE",
+            " KEY-----\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun"
+        );
+        let samples: &[(&str, &str, &str)] = &[
+            ("text/plain", github_pat, "GitHub Personal Access Token"),
+            ("text/plain", stripe_live, "Stripe"),
+            ("text/plain", jwt, "JWT"),
+            ("text/plain", pem, "Private Key"),
+            ("text/plain", &discord_token, "Discord"),
+            (
+                "text/plain",
+                "postgres://admin:supersecret@db.internal.example.com:5432/prod",
+                "Connection string",
+            ),
+            (
+                "text/plain",
+                // Unicode long-s ('ſ' -> s) and Kelvin ('K' -> k) fold under (?i)
+                "aw\u{017f}_\u{017f}ecret_acce\u{017f}\u{017f}_\u{212a}ey = \"0123456789abcdef0123456789abcdef01234567\"",
+                "AWS Secret Access Key",
+            ),
+            (
+                "text/html",
+                "<b>Fatal error</b>: Uncaught Error in <b>/var/www/index.php</b> on line <b>42</b>",
+                "PHP",
+            ),
+            (
+                "text/plain",
+                "Traceback (most recent call last):\n  File \"/app/main.py\", line 12, in <module>",
+                "Python traceback",
+            ),
+            (
+                "application/xml",
+                "<wsdl:definitions xmlns:wsdl=\"http://schemas.xmlsoap.org/wsdl/\"></wsdl:definitions>",
+                "WSDL",
+            ),
+        ];
+
+        let config = ScannerConfig::default();
+        for &(ct, body, expected_title_substr) in samples {
+            let record = make_record(vec![], vec![("content-type", ct)], body, 200);
+            let findings = scan_transaction(&record, &config);
+            if !expected_title_substr.is_empty() {
+                assert!(
+                    findings
+                        .iter()
+                        .any(|f| f.title.to_ascii_lowercase().contains(&expected_title_substr.to_ascii_lowercase())),
+                    "scanner prefilter/gate missed expected finding {expected_title_substr:?} for body {body:?}; got: {:?}",
+                    findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 }

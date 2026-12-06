@@ -859,11 +859,22 @@ impl CompiledTemplate {
         let mut extracted = Vec::new();
         // When matchers exist, defer non-internal extractors that are neither
         // named nor carried until after matchers succeed, skipping regex/JSON
-        // work on non-matching responses.
+        // work on non-matching responses while preserving exact extractor
+        // declaration order when matchers do match.
         let can_defer_plain_extractors = !operators.matchers.is_empty();
+        let has_deferrable = can_defer_plain_extractors
+            && operators
+                .extractors
+                .iter()
+                .any(|extractor| !extractor.internal && extractor.name.is_none());
         let mut deferred_indices = Vec::new();
+        let mut extracted_slots = if has_deferrable {
+            vec![Vec::new(); operators.extractors.len()]
+        } else {
+            Vec::new()
+        };
         for (idx, extractor) in operators.extractors.iter().enumerate() {
-            if can_defer_plain_extractors && !extractor.internal && extractor.name.is_none() {
+            if has_deferrable && !extractor.internal && extractor.name.is_none() {
                 deferred_indices.push(idx);
                 continue;
             }
@@ -875,9 +886,13 @@ impl CompiledTemplate {
                 }
             }
             if !extractor.internal {
-                for value in values {
-                    if !extracted.contains(&value) {
-                        extracted.push(value);
+                if has_deferrable {
+                    extracted_slots[idx] = values;
+                } else {
+                    for value in values {
+                        if !extracted.contains(&value) {
+                            extracted.push(value);
+                        }
                     }
                 }
             }
@@ -885,29 +900,33 @@ impl CompiledTemplate {
         let mut results = self.match_view(view, &dynamic, extracted);
         let matchers = &operators.matchers;
         let matched = !matchers.is_empty() && !results.is_empty();
-        if matched && !deferred_indices.is_empty() {
-            let mut late_extracted = Vec::new();
-            for idx in deferred_indices {
-                let extractor = &operators.extractors[idx];
-                for value in run_extractor(extractor, view, &dynamic) {
-                    if !late_extracted.contains(&value) {
-                        late_extracted.push(value);
-                    }
-                }
-            }
-            if !late_extracted.is_empty() {
-                for result in &mut results {
-                    for value in &late_extracted {
-                        if !result.extracted.contains(value) {
-                            result.extracted.push(value.clone());
-                        }
-                    }
-                }
-            }
-        }
         // Nuclei prints nothing for a match only internal matchers made: such
         // a block is a precondition for the ones after it.
         let quiet = matched && matchers.iter().all(|matcher| matcher.internal);
+        if matched && !quiet && has_deferrable {
+            for idx in deferred_indices {
+                let extractor = &operators.extractors[idx];
+                extracted_slots[idx] = run_extractor(extractor, view, &dynamic);
+            }
+            let mut merged = Vec::new();
+            for values in extracted_slots {
+                for value in values {
+                    if !merged.contains(&value) {
+                        merged.push(value);
+                    }
+                }
+            }
+            if !merged.is_empty() {
+                let last = results.len() - 1;
+                for (index, result) in results.iter_mut().enumerate() {
+                    result.extracted = if index == last {
+                        std::mem::take(&mut merged)
+                    } else {
+                        merged.clone()
+                    };
+                }
+            }
+        }
         Verdict {
             results: if quiet { Vec::new() } else { results },
             matched,
@@ -1383,6 +1402,13 @@ pub struct PassiveSet {
     always: Vec<usize>,
     words: Option<(AhoCorasick, Vec<usize>)>,
     words_folded: Option<(AhoCorasick, Vec<usize>)>,
+    /// Templates whose case-insensitive word/DSL-`tolower` need contains ASCII
+    /// `i` or `k`. In Unicode, `U+0130` (`İ` -> `i\u{307}`) and `U+212A`
+    /// (`K` -> `k`) are the only non-ASCII codepoints whose `to_lowercase()`
+    /// emits an ASCII character, so an ASCII case-insensitive Aho-Corasick pass
+    /// cannot match them; when a non-ASCII response contains either codepoint,
+    /// these templates are unconditionally offered as candidates.
+    words_folded_unicode_fallback: Vec<usize>,
     patterns: Vec<(Part, RegexSet, Vec<usize>)>,
     statuses: HashMap<u16, Vec<usize>>,
     body_mmh3: HashMap<String, Vec<usize>>,
@@ -1393,6 +1419,7 @@ impl PassiveSet {
         let mut always = Vec::new();
         let mut words: (Vec<String>, Vec<usize>) = (Vec::new(), Vec::new());
         let mut folded: (Vec<String>, Vec<usize>) = (Vec::new(), Vec::new());
+        let mut words_folded_unicode_fallback = Vec::new();
         let mut patterns: Vec<(Part, Vec<String>, Vec<usize>)> = Vec::new();
         let mut statuses: HashMap<u16, Vec<usize>> = HashMap::new();
         let mut body_mmh3: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1411,6 +1438,12 @@ impl PassiveSet {
                         words.1.push(index);
                     }
                     Need::Word { text, .. } => {
+                        if text
+                            .bytes()
+                            .any(|byte| matches!(byte, b'i' | b'I' | b'k' | b'K'))
+                        {
+                            words_folded_unicode_fallback.push(index);
+                        }
                         folded.0.push(text);
                         folded.1.push(index);
                     }
@@ -1452,11 +1485,14 @@ impl PassiveSet {
         }
         always.sort_unstable();
         always.dedup();
+        words_folded_unicode_fallback.sort_unstable();
+        words_folded_unicode_fallback.dedup();
         Self {
             templates,
             always,
             words: automaton(words, false),
             words_folded: automaton(folded, true),
+            words_folded_unicode_fallback,
             patterns: built_patterns,
             statuses,
             body_mmh3,
@@ -1500,6 +1536,14 @@ impl PassiveSet {
                 for found in automaton.find_overlapping_iter(view.all_text.as_str()) {
                     selected[owners[found.pattern().as_usize()]] = true;
                 }
+            }
+        }
+        if !self.words_folded_unicode_fallback.is_empty()
+            && !view.all_text.is_ascii()
+            && (view.all_text.contains('\u{212a}') || view.all_text.contains('\u{0130}'))
+        {
+            for &index in &self.words_folded_unicode_fallback {
+                selected[index] = true;
             }
         }
         for (part, set, owners) in &self.patterns {
@@ -1895,5 +1939,96 @@ http:
         let hits = set.scan(&response);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0.info.id, "regex-ci-check");
+    }
+
+    #[test]
+    fn dsl_tolower_and_case_insensitive_words_handle_unicode_lowercase_equivalents() {
+        // Exhaustively verify against Rust's own Unicode tables that U+0130 ('İ')
+        // and U+212A ('K') are the only non-ASCII codepoints whose `to_lowercase()`
+        // produces any ASCII character.
+        let non_ascii_to_ascii: Vec<char> = (0x80u32..=0x10_FFFF)
+            .filter_map(char::from_u32)
+            .filter(|ch| ch.to_lowercase().any(|lower| lower.is_ascii()))
+            .collect();
+        assert_eq!(
+            non_ascii_to_ascii,
+            vec!['\u{0130}', '\u{212a}'],
+            "words_folded_unicode_fallback depends on U+0130 and U+212A being the only non-ASCII codepoints folding to ASCII under to_lowercase()"
+        );
+
+        let dsl_cases = [
+            (
+                "contains(tolower(body), \"kibana\")",
+                &[][..],
+                "Welcome to \u{212a}ibana",
+            ),
+            (
+                "contains(tolower(body), \"api\")",
+                &[][..],
+                "OPEN AP\u{0130}",
+            ),
+            (
+                "contains_any(tolower(all_headers), \"kong\", \"zzz-unused\")",
+                &[("server", "\u{212a}ong/3.4")][..],
+                "x",
+            ),
+        ];
+        for (index, (expr, headers, body)) in dsl_cases.iter().enumerate() {
+            let yaml = format!(
+                "id: t-dsl-lower-{index}\ninfo: {{}}\nhttp:\n  - method: GET\n    path: ['{{{{BaseURL}}}}']\n    matchers:\n      - type: dsl\n        dsl:\n          - '{expr}'\n"
+            );
+            let template = Arc::new(compiled(&yaml));
+            let set = PassiveSet::new(vec![Arc::clone(&template)]);
+            assert_eq!(set.always_evaluated(), 0);
+            let response = view(200, headers, body);
+            assert_eq!(
+                set.scan(&response).len(),
+                1,
+                "prefiltered DSL scan dropped Unicode lowercase match for {expr}"
+            );
+            assert_eq!(
+                set.scan(&response).len(),
+                set.scan_without_prefilter(&response).len()
+            );
+        }
+
+        // Same Unicode fallback holds for case-insensitive word matchers.
+        let word_tpl = Arc::new(compiled(
+            "id: word-ci-unicode\ninfo: {}\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}']\n    matchers:\n      - type: word\n        case-insensitive: true\n        words:\n          - 'kibana'\n          - 'api'\n",
+        ));
+        let set = PassiveSet::new(vec![word_tpl]);
+        assert_eq!(set.always_evaluated(), 0);
+        for body in ["\u{212a}ibana", "AP\u{0130}"] {
+            let response = view(200, &[], body);
+            assert_eq!(set.scan(&response).len(), 1, "word CI missed {body:?}");
+        }
+    }
+
+    #[test]
+    fn deferred_unnamed_extractors_preserve_declaration_order() {
+        let template = compiled(
+            r#"
+id: extractor-order
+info: {}
+http:
+  - method: GET
+    path: ["{{BaseURL}}"]
+    matchers:
+      - type: word
+        words: ["HIT"]
+    extractors:
+      - type: regex
+        regex: ["FIRST=[0-9]+"]
+      - type: regex
+        name: middle
+        regex: ["SECOND=[0-9]+"]
+      - type: regex
+        regex: ["THIRD=[0-9]+"]
+"#,
+        );
+        let response = view(200, &[], "HIT FIRST=1 SECOND=2 THIRD=3");
+        let results = template.evaluate(&response);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].extracted, vec!["FIRST=1", "SECOND=2", "THIRD=3"]);
     }
 }

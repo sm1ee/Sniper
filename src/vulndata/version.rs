@@ -47,13 +47,16 @@ pub fn below(version: &Version, bound: &Version) -> Option<bool> {
         }
     }
     let rest = bound.numbers.get(version.numbers.len()..).unwrap_or(&[]);
-    if !rest.is_empty() && !rest.iter().all(|number| *number == 0) {
-        // A partial version with non-zero trailing segments on the bound could
-        // resolve either below or at/above the bound; leave it undecided.
-        return None;
+    if !rest.is_empty() {
+        // A partial version never stands in for its lowest release. When the
+        // bound's remaining segments are all zero and `version` has no
+        // prerelease (e.g. `1.2` vs `1.2.0`), every concrete extension `1.2.x`
+        // is >= `1.2.0`, so `below` is `Some(false)`. When `version` carries a
+        // prerelease (e.g. `1.2-beta` vs `1.2.0`), `1.2.0-beta < 1.2.0` while
+        // `1.2.1-beta > 1.2.0`, so it must stay undecided (`None`).
+        return (version.pre.is_none() && rest.iter().all(|number| *number == 0)).then_some(false);
     }
-    // The same numeric value (including trailing zeros on the bound):
-    // a pre-release ranks below its release.
+    // The same written segments: a pre-release ranks below its release.
     Some(match (&version.pre, &bound.pre) {
         (Some(pre), Some(limit)) => compare_prerelease(pre, limit).is_lt(),
         (Some(_), None) => true,
@@ -163,5 +166,18 @@ mod tests {
         assert_eq!(below(&v("1.0.0-beta.10"), &v("1.0.0-beta.2")), Some(false));
         assert_eq!(below(&v("1.0.0-1"), &v("1.0.0-alpha")), Some(true));
         assert_eq!(v("V1.2.3"), v("v1.2.3"));
+    }
+
+    #[test]
+    fn partial_prerelease_decisions_stay_conservative_when_extensions_disagree() {
+        // 1.2-beta could represent 1.2.0-beta (< 1.2.0) or 1.2.1-beta (> 1.2.0).
+        assert_eq!(below(&v("1.2-beta"), &v("1.2.0")), None);
+        assert_eq!(below(&v("1.2.0-beta"), &v("1.2.0")), Some(true));
+        assert_eq!(below(&v("1.2.1-beta"), &v("1.2.0")), Some(false));
+
+        // 3.5.0-alpha could represent 3.5.0.0-alpha (< 3.5.0.0) or 3.5.0.1-alpha (> 3.5.0.0).
+        assert_eq!(below(&v("3.5.0-alpha"), &v("3.5.0.0")), None);
+        assert_eq!(below(&v("3.5.0.0-alpha"), &v("3.5.0.0")), Some(true));
+        assert_eq!(below(&v("3.5.0.1-alpha"), &v("3.5.0.0")), Some(false));
     }
 }

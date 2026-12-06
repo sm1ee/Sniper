@@ -1193,16 +1193,96 @@ const EXPOSURE_RULES: &[(&str, &str)] = &[
 ];
 // A private address in a URL a script calls (`http://10.1.2.3:8080/api`), or
 // anywhere in an error. A page's prose about routers is not read for these.
-const PRIVATE_URL: &str = r"(?:https?:)?//(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}(?-u:\b)";
+const PRIVATE_URL: &str = r"(?:https?:)?//(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\b";
 const PRIVATE_IP: &str = r"(?:^|[^0-9A-Za-z.])(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}(?:[^0-9A-Za-z.]|$)";
 
 const VERSION: &str = r"([0-9][0-9A-Za-z.+-]{0,39})";
+
+/// Advances past a regex character class starting at `bytes[start] == b'['`.
+/// Returns `None` (bail out to unanchored fallback) on nested classes (`[[:digit:]]`,
+/// `[a-z&&[^b]]`), multi-byte escapes (`\x`, `\u`, `\p`), or unclosed classes.
+fn skip_safe_char_class(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'^') {
+        i += 1;
+    }
+    // A `]` immediately after `[` or `[^` is a literal character inside the class.
+    if bytes.get(i) == Some(&b']') {
+        i += 1;
+    }
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                let &esc = bytes.get(i + 1)?;
+                if is_single_char_regex_escape(esc) {
+                    i += 2;
+                } else {
+                    return None;
+                }
+            }
+            // Reject POSIX classes (`[:digit:]`) and nested set operations (`[a&&[b]]`).
+            b'[' => return None,
+            b']' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn is_single_char_regex_escape(esc: u8) -> bool {
+    matches!(
+        esc,
+        b'n' | b'r'
+            | b't'
+            | b'v'
+            | b'f'
+            | b'a'
+            | b'd'
+            | b'D'
+            | b'w'
+            | b'W'
+            | b's'
+            | b'S'
+            | b'b'
+            | b'B'
+            | b'A'
+            | b'z'
+            | b'.'
+            | b'/'
+            | b'-'
+            | b'+'
+            | b'*'
+            | b'?'
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'^'
+            | b'$'
+            | b'|'
+            | b'\\'
+            | b':'
+            | b'='
+            | b'<'
+            | b'>'
+            | b'"'
+            | b'\''
+            | b'_'
+            | b' '
+    )
+}
 
 /// Extracts a sound disjunction of required ASCII literal substrings (len >= 3)
 /// from a regex pattern: every match of `pattern` is guaranteed to contain at
 /// least one returned literal. Returns `(literals, case_insensitive, has_unicode_ci_fold)`
 /// where `has_unicode_ci_fold` is true if `case_insensitive` and any literal
 /// contains ASCII `k`/`s` (which Unicode `(?i)` folds with U+212A / U+017F).
+///
+/// Strictly allowlist-based: any regex construct outside the proven-safe subset
+/// (`\x`, `\u`, `\p`, `\Q`, POSIX/nested character classes, inline flag toggles)
+/// returns `None` so the rule falls back to full regex matching.
 pub(crate) fn extract_required_ascii_literals(pattern: &str) -> Option<(Vec<String>, bool, bool)> {
     let mut rest = pattern;
     let mut case_insensitive = false;
@@ -1223,12 +1303,24 @@ pub(crate) fn extract_required_ascii_literals(pattern: &str) -> Option<(Vec<Stri
     // Conservatively decline patterns with inline flag toggles inside the body.
     let bytes = rest.as_bytes();
     let mut idx = 0;
-    while idx + 2 < bytes.len() {
+    while idx < bytes.len() {
         if bytes[idx] == b'\\' {
+            let &esc = bytes.get(idx + 1)?;
+            if !is_single_char_regex_escape(esc) {
+                return None;
+            }
             idx += 2;
             continue;
         }
-        if bytes[idx] == b'(' && bytes[idx + 1] == b'?' && !matches!(bytes[idx + 2], b':' | b'P') {
+        if bytes[idx] == b'[' {
+            idx = skip_safe_char_class(bytes, idx)?;
+            continue;
+        }
+        if idx + 2 < bytes.len()
+            && bytes[idx] == b'('
+            && bytes[idx + 1] == b'?'
+            && !matches!(bytes[idx + 2], b':' | b'P')
+        {
             return None;
         }
         idx += 1;
@@ -1238,7 +1330,6 @@ pub(crate) fn extract_required_ascii_literals(pattern: &str) -> Option<(Vec<Stri
     let mut branches = Vec::new();
     let mut start = 0usize;
     let mut paren_depth = 0usize;
-    let mut in_class = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -1246,17 +1337,15 @@ pub(crate) fn extract_required_ascii_literals(pattern: &str) -> Option<(Vec<Stri
             i += 2;
             continue;
         }
-        if in_class {
-            if b == b']' {
-                in_class = false;
-            }
-            i += 1;
-            continue;
-        }
         match b {
-            b'[' => in_class = true,
+            b'[' => {
+                i = skip_safe_char_class(bytes, i)?;
+                continue;
+            }
             b'(' => paren_depth += 1,
-            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b')' => {
+                paren_depth = paren_depth.checked_sub(1)?;
+            }
             b'|' if paren_depth == 0 => {
                 branches.push(&rest[start..i]);
                 start = i + 1;
@@ -1264,6 +1353,9 @@ pub(crate) fn extract_required_ascii_literals(pattern: &str) -> Option<(Vec<Stri
             _ => {}
         }
         i += 1;
+    }
+    if paren_depth != 0 {
+        return None;
     }
     branches.push(&rest[start..]);
 
@@ -1285,7 +1377,6 @@ pub(crate) fn extract_required_ascii_literals(pattern: &str) -> Option<(Vec<Stri
 fn longest_required_literal_in_branch(branch: &str) -> Option<String> {
     let bytes = branch.as_bytes();
     let mut paren_depth = 0usize;
-    let mut in_class = false;
     let mut cur = String::new();
     let mut best = String::new();
     let flush = |cur: &mut String, best: &mut String| {
@@ -1298,25 +1389,21 @@ fn longest_required_literal_in_branch(branch: &str) -> Option<String> {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_class {
-            if b == b'\\' {
-                i += 2;
-            } else {
-                if b == b']' {
-                    in_class = false;
-                }
-                i += 1;
-            }
-            continue;
-        }
         if paren_depth > 0 {
             if b == b'\\' {
+                let &esc = bytes.get(i + 1)?;
+                if !is_single_char_regex_escape(esc) {
+                    return None;
+                }
                 i += 2;
             } else {
                 match b {
-                    b'[' => in_class = true,
+                    b'[' => {
+                        i = skip_safe_char_class(bytes, i)?;
+                        continue;
+                    }
                     b'(' => paren_depth += 1,
-                    b')' => paren_depth -= 1,
+                    b')' => paren_depth = paren_depth.checked_sub(1)?,
                     _ => {}
                 }
                 i += 1;
@@ -1325,10 +1412,10 @@ fn longest_required_literal_in_branch(branch: &str) -> Option<String> {
         }
         // Top level (depth 0, outside character class):
         let (lit_char, token_end) = if b == b'\\' {
-            let Some(&esc) = bytes.get(i + 1) else {
-                flush(&mut cur, &mut best);
-                break;
-            };
+            let &esc = bytes.get(i + 1)?;
+            if !is_single_char_regex_escape(esc) {
+                return None;
+            }
             let decoded = match esc {
                 b'n' => Some('\n'),
                 b'r' => Some('\r'),
@@ -1350,8 +1437,7 @@ fn longest_required_literal_in_branch(branch: &str) -> Option<String> {
             match b {
                 b'[' => {
                     flush(&mut cur, &mut best);
-                    in_class = true;
-                    i += 1;
+                    i = skip_safe_char_class(bytes, i)?;
                     continue;
                 }
                 b'(' => {
@@ -1368,9 +1454,10 @@ fn longest_required_literal_in_branch(branch: &str) -> Option<String> {
                     while i < bytes.len() && bytes[i] != b'}' {
                         i += 1;
                     }
-                    if i < bytes.len() {
-                        i += 1;
+                    if i >= bytes.len() {
+                        return None;
                     }
+                    i += 1;
                     continue;
                 }
                 b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'}' | b')' | b'|' => {
@@ -1466,9 +1553,9 @@ impl AnchorPrefilter {
             (ac, folded_owners)
         });
         let fallback_set = (!unanchored.is_empty()).then(|| {
-            let sub: Vec<String> = unanchored
+            let sub: Vec<&str> = unanchored
                 .iter()
-                .map(|&idx| patterns[idx].replace(r"\b", r"(?-u:\b)"))
+                .map(|&idx| patterns[idx].as_str())
                 .collect();
             RegexSet::new(&sub).expect("valid unanchored fallback set")
         });
@@ -1539,14 +1626,10 @@ fn compile<'a>(patterns: impl Iterator<Item = &'a str>) -> Rules {
     let patterns: Vec<String> = patterns
         .map(|pattern| pattern.replace('§', VERSION))
         .collect();
-    let prefilter_patterns: Vec<String> = patterns
-        .iter()
-        .map(|pattern| pattern.replace(r"\b", r"(?-u:\b)"))
-        .collect();
     let prefilter = AnchorPrefilter::build(&patterns);
     Rules {
         prefilter,
-        set: RegexSet::new(&prefilter_patterns).expect("valid server rules"),
+        set: RegexSet::new(&patterns).expect("valid server rules"),
         each: patterns
             .iter()
             .map(|pattern| Regex::new(pattern).expect("valid server rule"))
@@ -3407,5 +3490,48 @@ mod tests {
             crate::service_map_libraries::Kind::Page,
         );
         assert!(!server_signal(&page[0]));
+    }
+
+    #[test]
+    fn anchor_prefilter_extractor_fails_closed_on_advanced_regex_syntax() {
+        let cases: &[(&str, &str)] = &[
+            (r"\x41BCDE", "ABCDE"),
+            (r"[[:digit:]]xyz12", "7xyz12"),
+            (r"a\pLbcde", "aZbcde"),
+            (r"[]a]bcdef", "]bcdef"),
+            (r"[^]a]bcdef", "Zbcdef"),
+            (r"\u0041bcde", "Abcde"),
+            (r"\u{41}bcde", "Abcde"),
+            (r"\P{ASCII}bcde", "한bcde"),
+            (r"[a-z--b]cdef", "acdef"),
+        ];
+        for (pattern, witness) in cases {
+            let exact = Regex::new(pattern).expect("pattern must compile");
+            assert!(
+                exact.is_match(witness),
+                "witness {witness:?} must match exact regex {pattern:?}"
+            );
+            let prefilter = AnchorPrefilter::build(&[pattern.to_string()]);
+            assert!(
+                prefilter.candidate_indexes(witness).contains(&0),
+                "AnchorPrefilter dropped exact match for {pattern:?} on {witness:?} (extracted={:?})",
+                extract_required_ascii_literals(pattern)
+            );
+        }
+    }
+
+    #[test]
+    fn anchor_prefilter_fallback_preserves_unicode_word_boundary() {
+        let pattern = r"(?i)\b[ab]\d\b";
+        let exact = Regex::new(pattern).unwrap();
+        let prefilter = AnchorPrefilter::build(&[pattern.to_string()]);
+        for sample in ["a1", " a1 ", "\u{17f}a1", "\u{212a}a1", "a1\u{17f}", "xa1"] {
+            let matched = exact.is_match(sample);
+            let offered = prefilter.candidate_indexes(sample).contains(&0);
+            assert_eq!(
+                offered, matched,
+                "fallback prefilter disagreed with exact regex on {sample:?}"
+            );
+        }
     }
 }

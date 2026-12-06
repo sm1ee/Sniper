@@ -122,12 +122,15 @@ pub struct AppState {
     /// Handle for the running proxy task so it can be aborted on rebind.
     proxy_task: Arc<RwLock<Option<JoinHandle<()>>>>,
     /// Serializes runtime proxy rebinds so reported state cannot race the actual listener.
+    /// Lock order across runtime locks:
+    /// `startup_settings_lock` -> `proxy_rebind_lock` -> `session_activation_lock`.
     pub proxy_rebind_lock: Arc<AsyncMutex<()>>,
     /// Serializes persisted startup settings with the hot-rebound listener state.
     pub startup_settings_lock: Arc<AsyncMutex<()>>,
     /// Serializes session operations so inactive writes and deletion cannot race each other.
     session_operation_locks: Arc<AsyncMutex<HashMap<uuid::Uuid, Arc<AsyncMutex<()>>>>>,
     /// Serializes session activation so old/new session operation locks cannot deadlock.
+    /// Always acquired after `proxy_rebind_lock` when both are needed.
     session_activation_lock: Arc<AsyncMutex<()>>,
     /// Canonical contexts for inactive sessions loaded through the API.
     session_contexts: Arc<AsyncMutex<HashMap<uuid::Uuid, Arc<SessionContext>>>>,
@@ -1421,18 +1424,22 @@ impl AppState {
     /// through: the main listener, the TCP relay and the session ports.
     /// Sniper then carries on, and must carry on as it was.
     pub async fn resume_after_cancelled_shutdown(&self) {
-        // Hold `session_activation_lock` across clearing `tcp_shutdown` and
-        // draining `suspended` so a concurrent open/close cannot race in
-        // between and cause a double-bind or ghost-reopen of a closed port.
-        let _activation_guard = self.session_activation_lock.lock().await;
-        self.cancel_tcp_shutdown();
+        // Obey global lock order (`proxy_rebind_lock` -> `session_activation_lock`)
+        // so a concurrent `update_startup_settings` / `rebind_proxy_locked` cannot
+        // ABBA-deadlock with cancelled-shutdown recovery. Restore the main proxy
+        // listener before acquiring `session_activation_lock` (because
+        // `rebind_proxy_locked` may acquire `session_activation_lock` if the
+        // address changed), then hold `session_activation_lock` across clearing
+        // `tcp_shutdown` and draining `suspended` so a concurrent open/close
+        // cannot race in between and cause a double-bind or ghost-reopen.
+        let _rebind_guard = self.proxy_rebind_lock.lock().await;
         let state = Arc::new(self.clone());
         // The accept task is gone once the shutdown got as far as stopping
         // it, whatever the status still says.
         if self.proxy_task.read().await.is_none() {
             self.set_proxy_online(false);
             let proxy_addr = self.get_active_proxy_addr().await;
-            match crate::proxy::rebind_proxy(state, proxy_addr).await {
+            match crate::proxy::rebind_proxy_locked(state, proxy_addr).await {
                 Ok(()) => {
                     tracing::warn!(
                         %proxy_addr,
@@ -1464,6 +1471,8 @@ impl AppState {
                 }
             }
         }
+        let _activation_guard = self.session_activation_lock.lock().await;
+        self.cancel_tcp_shutdown();
         if !self.tcp_shutdown.load(Ordering::Acquire) {
             let active = self.session().await;
             self.arm_tcp_capture(&active).await;
@@ -5780,6 +5789,41 @@ mod tests {
         })
         .unwrap();
         (data_dir, state)
+    }
+
+    #[tokio::test]
+    async fn resume_after_cancelled_shutdown_does_not_deadlock_with_startup_rebind() {
+        let (data_dir, state) = activation_commit_test_state();
+        assert!(state.proxy_task.read().await.is_none());
+        // Simulate `update_startup_settings`: acquire `proxy_rebind_lock` first...
+        let rebind_guard = state.proxy_rebind_lock.clone().lock_owned().await;
+        let resumer = {
+            let copy = state.clone();
+            tokio::spawn(async move { copy.resume_after_cancelled_shutdown().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // ...then `rebind_proxy_locked` to a different address acquires
+        // `session_activation_lock`. Because `resume_after_cancelled_shutdown`
+        // obeys `proxy_rebind_lock` -> `session_activation_lock`, this must not
+        // ABBA-deadlock.
+        let rebind = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::proxy::rebind_proxy_locked(Arc::new(state.clone()), "[::1]:0".parse().unwrap()),
+        )
+        .await;
+        assert!(
+            rebind.is_ok(),
+            "ABBA deadlock: resume_after_cancelled_shutdown held session_activation_lock while waiting on proxy_rebind_lock"
+        );
+        drop(rebind_guard);
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(5), resumer).await;
+        assert!(
+            resumed.is_ok(),
+            "resume_after_cancelled_shutdown did not complete after releasing proxy_rebind_lock"
+        );
+        state.abort_proxy_task().await;
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
