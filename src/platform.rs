@@ -59,6 +59,78 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn sync_directory_with_context(path: &Path, label: &str) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    sync_directory(path).with_context(|| format!("failed to sync {label} {}", path.display()))
+}
+
+pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)?;
+    tighten_private_dir(path)
+}
+
+pub(crate) fn tighten_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+pub(crate) fn tighten_private_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+pub(crate) fn open_private_truncate_file(path: &Path) -> io::Result<fs::File> {
+    let file = create_private_file(path)?;
+    tighten_private_file(path)?;
+    Ok(file)
+}
+
+pub(crate) fn open_private_append_file(path: &Path, sync_new_parent: bool) -> io::Result<fs::File> {
+    let created = sync_new_parent && !path.exists();
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    tighten_private_file(path)?;
+    if created {
+        if let Some(parent) = path.parent() {
+            sync_directory(parent)?;
+        }
+    }
+    Ok(file)
+}
+
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     #[cfg(not(windows))]
     {

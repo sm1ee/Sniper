@@ -353,11 +353,6 @@ impl MatchReplaceStore {
         let rules = self.rules.read().await.clone();
         apply_response_rules(headers, body, rules)
     }
-
-    pub async fn has_enabled_response_rules(&self) -> bool {
-        let rules = self.rules.read().await;
-        response_replacement_enabled(rules.as_slice())
-    }
 }
 
 impl Default for MatchReplaceStore {

@@ -17,9 +17,6 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, O
 use tracing::warn;
 use uuid::Uuid;
 
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
 use crate::{
     api::validate_workspace_state,
     event_log::{EventLogEntry, EventLogStore},
@@ -4273,60 +4270,13 @@ fn ensure_existing_private_session_dir(storage_dir: &Path) -> Result<()> {
     }
 }
 
-fn create_private_dir_all(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    tighten_private_dir(path)
-}
+pub(crate) use crate::platform::{
+    create_private_dir_all, create_private_file, sync_directory_with_context as sync_directory,
+    tighten_private_dir, tighten_private_file,
+};
 
-#[cfg(unix)]
-fn tighten_private_dir(path: &Path) -> io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn tighten_private_dir(_path: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
-    fs::File::create(path)
-}
-
-#[cfg(unix)]
 fn open_private_append_file(path: &Path) -> io::Result<fs::File> {
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)?;
-    tighten_private_file(path)?;
-    Ok(file)
-}
-
-#[cfg(not(unix))]
-fn open_private_append_file(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new().create(true).append(true).open(path)
-}
-
-#[cfg(unix)]
-fn tighten_private_file(path: &Path) -> io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn tighten_private_file(_path: &Path) -> io::Result<()> {
-    Ok(())
+    crate::platform::open_private_append_file(path, false)
 }
 
 fn load_session_snapshot(
@@ -5755,11 +5705,6 @@ impl Drop for TempJsonFile {
             let _ = fs::remove_file(&self.path);
         }
     }
-}
-
-fn sync_directory(path: &Path, label: &str) -> Result<()> {
-    crate::platform::sync_directory(path)
-        .with_context(|| format!("failed to sync {label} {}", path.display()))
 }
 
 #[cfg(test)]

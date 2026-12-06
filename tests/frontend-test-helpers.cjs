@@ -72,6 +72,26 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderIntercepts", "renderResponseIntercepts"].includes(name)) && !("formatHeldTime" in globals)) {
     names = [...new Set([...names, "formatHeldTime"])];
   }
+  // Pane and column resizers share one drag-session helper.
+  const dragResizers = [
+    "bindFindingsColumnResizers", "initFindingsResizer", "initFuzzerResizers",
+    "bindTableColumnResizers", "bindListDetailResizer", "bindServiceMapResizer",
+    "bindSessionSidebarResizer", "initFrameDetailResizer", "bindWsColumnResizers",
+    "bindHistoryColumnResizers", "bindWorkbenchStackResizer", "bindPaneResizer",
+    "bindWebsocketPaneResizer", "bindWebsocketStackResizer",
+  ];
+  if (names.some(name => dragResizers.includes(name))) {
+    names = [...new Set([...names, "startDragResize", "bindHorizontalWidthResizer"])];
+  }
+  // Request and response intercept queues share one queue loader/action helper.
+  const interceptQueueCallers = [
+    "loadIntercepts", "loadResponseIntercepts", "loadInterceptDetail", "loadResponseInterceptDetail",
+    "forwardSelectedIntercept", "dropSelectedIntercept",
+    "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept",
+  ];
+  if (names.some(name => interceptQueueCallers.includes(name))) {
+    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction"])];
+  }
   for (const name of names) {
     assert.match(name, /^[A-Za-z_$][\w$]*$/);
     const match = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"));

@@ -252,11 +252,6 @@ pub async fn run_proxy_listener(state: Arc<AppState>) -> Result<TcpListener> {
     Ok(listener)
 }
 
-pub async fn run_proxy(state: Arc<AppState>) -> Result<()> {
-    let listener = run_proxy_listener(state.clone()).await?;
-    serve_proxy(listener, state).await
-}
-
 /// Binds a proxy listener that nothing else answers on. `SO_REUSEADDR` is
 /// used only for a port that is waiting out its last connections, so a
 /// listener that was just closed starts again at once; see
@@ -1665,13 +1660,13 @@ async fn handle_connect(
                     Some(request_http_version),
                     Some(Version::HTTP_11),
                 );
-                let insert_outcome = insert_transaction_quiet(
+                insert_and_persist_quiet(
+                    &state,
                     &session,
                     record,
                     "passthrough tunnel connect failure",
                 )
                 .await;
-                persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     "passthrough tunnel upstream connect failed",
@@ -2906,8 +2901,7 @@ async fn record_noted_http_rejection(
         request_http_version,
         Some(Version::HTTP_11),
     );
-    let insert_outcome = insert_transaction_quiet(session, record, context).await;
-    persist_transaction_insert_outcome(state, session, insert_outcome).await;
+    insert_and_persist_quiet(state, session, record, context).await;
     response
 }
 
@@ -2973,8 +2967,7 @@ async fn record_noted_connect_rejection(
         Some(request_http_version),
         Some(Version::HTTP_11),
     );
-    let insert_outcome = insert_transaction_quiet(session, record, "invalid connect target").await;
-    persist_transaction_insert_outcome(state, session, insert_outcome).await;
+    insert_and_persist_quiet(state, session, record, "invalid connect target").await;
     response
 }
 
@@ -3024,8 +3017,7 @@ async fn record_connect_tunnel(
         Some(request_http_version),
         Some(Version::HTTP_11),
     );
-    let insert_outcome = insert_transaction_quiet(session, record, "connect tunnel").await;
-    persist_transaction_insert_outcome(state, session, insert_outcome).await;
+    insert_and_persist_quiet(state, session, record, "connect tunnel").await;
 }
 
 /// What a client speaks through a CONNECT tunnel, told by its first bytes.
@@ -3463,8 +3455,7 @@ async fn serve_special_host_tls(
         Some(request_http_version),
         Some(Version::HTTP_11),
     );
-    let insert_outcome = insert_transaction_quiet(&session, record, "special-host tunnel").await;
-    persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
+    insert_and_persist_quiet(&state, &session, record, "special-host tunnel").await;
 
     let io = TokioIo::new(tls_stream);
     let special_host_authority = request_authority.clone();
@@ -3693,7 +3684,8 @@ async fn handle_special_host_request(
                 &state,
                 parts.method.as_str(),
             );
-            let insert_outcome = insert_transaction_quiet(
+            insert_and_persist_quiet(
+                &state,
                 &session,
                 with_record_http_versions(
                     TransactionRecord::http(
@@ -3716,7 +3708,6 @@ async fn handle_special_host_request(
                 "special host body collection failed",
             )
             .await;
-            persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
             return Ok(response);
         }
     };
@@ -3740,7 +3731,8 @@ async fn handle_special_host_request(
         state.config.body_preview_bytes,
     );
 
-    let insert_outcome = insert_transaction_quiet(
+    insert_and_persist_quiet(
+        &state,
         &session,
         with_record_http_versions(
             TransactionRecord::http(
@@ -3763,7 +3755,6 @@ async fn handle_special_host_request(
         "special-host request",
     )
     .await;
-    persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
 
     Ok(build_local_response_for_method(
         status,
@@ -3823,9 +3814,7 @@ async fn forward_http_request(
                     "Request dropped in intercept.",
                     Some(request_http_version),
                 );
-                let insert_outcome =
-                    insert_transaction_quiet(&session, dropped.record, "dropped request").await;
-                persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
+                insert_and_persist_quiet(&state, &session, dropped.record, "dropped request").await;
                 return dropped.response;
             }
         };
@@ -4056,10 +4045,13 @@ async fn forward_websocket_request(
                     "WebSocket upgrade dropped in intercept.",
                     Some(request_http_version),
                 );
-                let insert_outcome =
-                    insert_transaction_quiet(&session, dropped.record, "dropped websocket upgrade")
-                        .await;
-                persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
+                insert_and_persist_quiet(
+                    &state,
+                    &session,
+                    dropped.record,
+                    "dropped websocket upgrade",
+                )
+                .await;
                 return dropped.response;
             }
         };
@@ -4131,44 +4123,33 @@ async fn forward_websocket_request(
         &forwarded_request.body_bytes(),
         state.config.body_preview_bytes,
     );
+    let request_path = normalize_request_path(&forwarded_request.path);
     if let Some(message) =
         websocket_upgrade_validation_error_for_editable(&forwarded_request, &request_headers)
     {
-        let (client_response, response_capture) = synthetic_error_response_for_method(
-            StatusCode::BAD_REQUEST,
-            message,
-            &state,
-            &forwarded_request.method,
-        );
-        let record = with_record_http_versions(
-            TransactionRecord::http(
-                started_at,
-                forwarded_request.method.clone(),
-                forwarded_request.scheme.clone(),
-                forwarded_request.host.clone(),
-                normalize_request_path(&forwarded_request.path),
-                Some(StatusCode::BAD_REQUEST.as_u16()),
-                started.elapsed().as_millis() as u64,
-                request_capture,
-                Some(response_capture),
-                merge_notes(
-                    request_notes,
-                    vec![format!("Invalid WebSocket handshake: {message}")],
-                ),
-                original_request_capture,
-                None,
-            ),
+        return ExchangeMeta::from_request(
+            &forwarded_request,
+            request_path,
+            started_at,
+            started,
+            request_capture,
+            original_request_capture,
             Some(request_http_version),
-            Some(Version::HTTP_11),
-        );
-        let insert_outcome = insert_transaction_quiet(
+        )
+        .persist_error_quiet(
+            &state,
             &session,
-            with_auto_color(record, request_color.clone()),
+            StatusCode::BAD_REQUEST,
+            message.to_string(),
+            merge_notes(
+                request_notes,
+                vec![format!("Invalid WebSocket handshake: {message}")],
+            ),
+            None,
+            request_color,
             "invalid edited websocket upgrade",
         )
         .await;
-        persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
-        return client_response;
     }
 
     if special_host::is_special_host(&forwarded_request.host) {
@@ -4203,10 +4184,13 @@ async fn forward_websocket_request(
             None,
         )
         .await;
-        let record = exchange.record.clone();
-        let insert_outcome =
-            insert_transaction_quiet(&session, record, "special-host websocket request").await;
-        persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
+        insert_and_persist_quiet(
+            &state,
+            &session,
+            exchange.record.clone(),
+            "special-host websocket request",
+        )
+        .await;
         return match exchange.response {
             Ok(response) => rebuild_response(
                 response.headers,
@@ -4218,6 +4202,15 @@ async fn forward_websocket_request(
         };
     }
 
+    let ws_meta = ExchangeMeta::from_request(
+        &forwarded_request,
+        request_path.clone(),
+        started_at,
+        started,
+        request_capture.clone(),
+        original_request_capture.clone(),
+        Some(request_http_version),
+    );
     let response = match connect_upstream_websocket(
         &forwarded_request,
         session.runtime.upstream_insecure().await,
@@ -4236,72 +4229,43 @@ async fn forward_websocket_request(
                 body.as_ref(),
                 state.config.body_preview_bytes,
             );
-            let record = with_record_http_versions(
-                TransactionRecord::http(
-                    started_at,
-                    forwarded_request.method.clone(),
-                    forwarded_request.scheme.clone(),
-                    forwarded_request.host.clone(),
-                    normalize_request_path(&forwarded_request.path),
-                    Some(status.as_u16()),
-                    started.elapsed().as_millis() as u64,
-                    request_capture,
-                    Some(response_capture),
-                    merge_notes(
-                        request_notes,
-                        vec![format!(
-                            "Upstream WebSocket handshake returned HTTP {status}"
-                        )],
-                    ),
-                    original_request_capture,
-                    None,
+            let record = ws_meta.into_record(
+                status,
+                Some(response_capture),
+                merge_notes(
+                    request_notes,
+                    vec![format!(
+                        "Upstream WebSocket handshake returned HTTP {status}"
+                    )],
                 ),
-                Some(request_http_version),
-                Some(Version::HTTP_11),
+                None,
+                Version::HTTP_11,
+                None,
             );
-            let insert_outcome = insert_transaction_quiet(
+            insert_and_persist_quiet(
+                &state,
                 &session,
-                with_auto_color(record, request_color.clone()),
+                with_auto_color(record, request_color),
                 "websocket upstream http response",
             )
             .await;
-            persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
             return rebuild_response(headers, status, body, &forwarded_request.method);
         }
         Err(UpstreamWebSocketConnectError::Other(error)) => {
             let message = format!("WebSocket connect failed: {error}");
-            let (client_response, response_capture) = synthetic_error_response_for_method(
-                StatusCode::BAD_GATEWAY,
-                &message,
-                &state,
-                &forwarded_request.method,
-            );
-            let record = with_record_http_versions(
-                TransactionRecord::http(
-                    started_at,
-                    forwarded_request.method.clone(),
-                    forwarded_request.scheme.clone(),
-                    forwarded_request.host.clone(),
-                    normalize_request_path(&forwarded_request.path),
-                    Some(StatusCode::BAD_GATEWAY.as_u16()),
-                    started.elapsed().as_millis() as u64,
-                    request_capture,
-                    Some(response_capture),
-                    merge_notes(request_notes, vec![message]),
-                    original_request_capture,
+            let notes = merge_notes(request_notes, vec![message.clone()]);
+            return ws_meta
+                .persist_error_quiet(
+                    &state,
+                    &session,
+                    StatusCode::BAD_GATEWAY,
+                    message,
+                    notes,
                     None,
-                ),
-                Some(request_http_version),
-                Some(Version::HTTP_11),
-            );
-            let insert_outcome = insert_transaction_quiet(
-                &session,
-                with_auto_color(record, request_color.clone()),
-                "websocket connect failure",
-            )
-            .await;
-            persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
-            return client_response;
+                    request_color,
+                    "websocket connect failure",
+                )
+                .await;
         }
     };
 
@@ -4312,38 +4276,19 @@ async fn forward_websocket_request(
         Ok(headers) => headers,
         Err(error) => {
             let message = format!("Invalid WebSocket handshake: {error}");
-            let (client_response, response_capture) = synthetic_error_response_for_method(
-                StatusCode::BAD_REQUEST,
-                &message,
-                &state,
-                &forwarded_request.method,
-            );
-            let record = with_record_http_versions(
-                TransactionRecord::http(
-                    started_at,
-                    forwarded_request.method.clone(),
-                    forwarded_request.scheme.clone(),
-                    forwarded_request.host.clone(),
-                    normalize_request_path(&forwarded_request.path),
-                    Some(StatusCode::BAD_REQUEST.as_u16()),
-                    started.elapsed().as_millis() as u64,
-                    request_capture,
-                    Some(response_capture),
-                    merge_notes(request_notes, vec![message]),
-                    original_request_capture,
+            let notes = merge_notes(request_notes, vec![message.clone()]);
+            return ws_meta
+                .persist_error_quiet(
+                    &state,
+                    &session,
+                    StatusCode::BAD_REQUEST,
+                    message,
+                    notes,
                     None,
-                ),
-                Some(request_http_version),
-                Some(Version::HTTP_11),
-            );
-            let insert_outcome = insert_transaction_quiet(
-                &session,
-                with_auto_color(record, request_color.clone()),
-                "invalid websocket handshake",
-            )
-            .await;
-            persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
-            return client_response;
+                    request_color,
+                    "invalid websocket handshake",
+                )
+                .await;
         }
     };
     let original_response_capture = MessageRecord::from_headers_and_body(
@@ -4384,41 +4329,22 @@ async fn forward_websocket_request(
         &applied_response.headers,
     ) {
         let message = format!("Invalid WebSocket handshake response: {error}");
-        let (client_response, response_capture) = synthetic_error_response_for_method(
-            StatusCode::BAD_REQUEST,
-            &message,
-            &state,
-            &forwarded_request.method,
+        let notes = merge_notes(
+            merge_notes(request_notes, applied_response.notes),
+            vec![message.clone()],
         );
-        let record = with_record_http_versions(
-            TransactionRecord::http(
-                started_at,
-                forwarded_request.method.clone(),
-                forwarded_request.scheme.clone(),
-                forwarded_request.host.clone(),
-                normalize_request_path(&forwarded_request.path),
-                Some(StatusCode::BAD_REQUEST.as_u16()),
-                started.elapsed().as_millis() as u64,
-                request_capture,
-                Some(response_capture),
-                merge_notes(
-                    merge_notes(request_notes, applied_response.notes),
-                    vec![message],
-                ),
-                original_request_capture,
+        return ws_meta
+            .persist_error_quiet(
+                &state,
+                &session,
+                StatusCode::BAD_REQUEST,
+                message,
+                notes,
                 original_response_capture,
-            ),
-            Some(request_http_version),
-            Some(Version::HTTP_11),
-        );
-        let insert_outcome = insert_transaction_quiet(
-            &session,
-            with_auto_color(record, response_color.clone()),
-            "invalid websocket response",
-        )
-        .await;
-        persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
-        return client_response;
+                response_color,
+                "invalid websocket response",
+            )
+            .await;
     }
 
     let response_capture = MessageRecord::from_headers_and_body(
@@ -4426,36 +4352,25 @@ async fn forward_websocket_request(
         &[],
         state.config.body_preview_bytes,
     );
-    let request_path = normalize_request_path(&forwarded_request.path);
     let capture_enabled = session.runtime.websocket_capture_enabled().await;
-    let http_record = with_record_http_versions(
-        TransactionRecord::http(
-            started_at,
-            forwarded_request.method.clone(),
-            forwarded_request.scheme.clone(),
-            forwarded_request.host.clone(),
-            request_path.clone(),
-            Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
-            started.elapsed().as_millis() as u64,
-            request_capture.clone(),
-            Some(response_capture.clone()),
-            merge_notes(
-                merge_notes(request_notes, applied_response.notes),
-                vec![websocket_upgrade_transaction_note(capture_enabled).to_string()],
-            ),
-            original_request_capture,
-            original_response_capture,
+    let http_record = ws_meta.into_record(
+        StatusCode::SWITCHING_PROTOCOLS,
+        Some(response_capture.clone()),
+        merge_notes(
+            merge_notes(request_notes, applied_response.notes),
+            vec![websocket_upgrade_transaction_note(capture_enabled).to_string()],
         ),
-        Some(request_http_version),
-        Some(Version::HTTP_11),
+        original_response_capture,
+        Version::HTTP_11,
+        None,
     );
-    let insert_outcome = insert_transaction_quiet(
+    insert_and_persist_quiet(
+        &state,
         &session,
         with_auto_color(http_record, response_color),
         "websocket upgrade transaction",
     )
     .await;
-    persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
     session
         .event_log
         .push(
@@ -4908,6 +4823,282 @@ async fn persist_transaction_insert_outcome(
     }
 }
 
+async fn insert_and_persist_quiet(
+    state: &Arc<AppState>,
+    session: &Arc<SessionContext>,
+    record: TransactionRecord,
+    context: &'static str,
+) {
+    let insert_outcome = insert_transaction_quiet(session, record, context).await;
+    persist_transaction_insert_outcome(state, session, insert_outcome).await;
+}
+
+struct ExchangeMeta {
+    started_at: chrono::DateTime<Utc>,
+    started: Instant,
+    method: String,
+    scheme: String,
+    host: String,
+    path: String,
+    request_capture: MessageRecord,
+    original_request_capture: Option<OriginalRequest>,
+    request_http_version: Option<Version>,
+}
+
+impl ExchangeMeta {
+    fn from_request(
+        request: &EditableRequest,
+        path: String,
+        started_at: chrono::DateTime<Utc>,
+        started: Instant,
+        request_capture: MessageRecord,
+        original_request_capture: Option<OriginalRequest>,
+        request_http_version: Option<Version>,
+    ) -> Self {
+        Self {
+            started_at,
+            started,
+            method: request.method.clone(),
+            scheme: request.scheme.clone(),
+            host: request.host.clone(),
+            path,
+            request_capture,
+            original_request_capture,
+            request_http_version,
+        }
+    }
+
+    fn into_record(
+        self,
+        status: StatusCode,
+        response_capture: Option<MessageRecord>,
+        notes: Vec<String>,
+        original_response_capture: Option<MessageRecord>,
+        response_http_version: Version,
+        observed_socket_peer: Option<ObservedSocketPeer>,
+    ) -> TransactionRecord {
+        with_record_http_versions(
+            TransactionRecord::http(
+                self.started_at,
+                self.method,
+                self.scheme,
+                self.host,
+                self.path,
+                Some(status.as_u16()),
+                self.started.elapsed().as_millis() as u64,
+                self.request_capture,
+                response_capture,
+                notes,
+                self.original_request_capture,
+                original_response_capture,
+            ),
+            self.request_http_version,
+            Some(response_http_version),
+        )
+        .with_observed_socket_peer(observed_socket_peer)
+    }
+
+    fn into_synthetic_error(
+        self,
+        state: &Arc<AppState>,
+        status: StatusCode,
+        message: String,
+        notes: Vec<String>,
+        original_response_capture: Option<MessageRecord>,
+        observed_socket_peer: Option<ObservedSocketPeer>,
+    ) -> (Response<Body>, TransactionRecord, StatusCode, String) {
+        let (response, response_capture) =
+            synthetic_error_response_for_method(status, &message, state, &self.method);
+        let record = self.into_record(
+            status,
+            Some(response_capture),
+            notes,
+            original_response_capture,
+            Version::HTTP_11,
+            observed_socket_peer,
+        );
+        (response, record, status, message)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_error_quiet(
+        self,
+        state: &Arc<AppState>,
+        session: &Arc<SessionContext>,
+        status: StatusCode,
+        message: String,
+        notes: Vec<String>,
+        original_response_capture: Option<MessageRecord>,
+        color: Option<String>,
+        context: &'static str,
+    ) -> Response<Body> {
+        let (response, record, _, _) = self.into_synthetic_error(
+            state,
+            status,
+            message,
+            notes,
+            original_response_capture,
+            None,
+        );
+        insert_and_persist_quiet(state, session, with_auto_color(record, color), context).await;
+        response
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn store_error_response(
+        self,
+        state: &Arc<AppState>,
+        session: &Arc<SessionContext>,
+        status: StatusCode,
+        message: String,
+        notes: Vec<String>,
+        observed_socket_peer: Option<ObservedSocketPeer>,
+        color: Option<String>,
+    ) -> Response<Body> {
+        let (response, record, _, _) =
+            self.into_synthetic_error(state, status, message, notes, None, observed_socket_peer);
+        store_record_and_scan(state, session, with_auto_color(record, color)).await;
+        response
+    }
+
+    fn into_error_exchange(
+        self,
+        state: &Arc<AppState>,
+        status: StatusCode,
+        message: String,
+        notes: Vec<String>,
+        observed_socket_peer: Option<ObservedSocketPeer>,
+    ) -> ExecutedExchange {
+        let (_, record, status, message) =
+            self.into_synthetic_error(state, status, message, notes, None, observed_socket_peer);
+        ExecutedExchange {
+            record,
+            response: Err(UpstreamError { status, message }),
+        }
+    }
+}
+
+fn host_matches_uri_authority(absolute_uri: &Uri, host: &HeaderValue) -> bool {
+    let Ok(raw_host) = host.to_str() else {
+        return false;
+    };
+    let Some(authority) = absolute_uri.authority() else {
+        return false;
+    };
+    let default_port = match absolute_uri.scheme_str() {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => None,
+    };
+    let normalize = |value: &str| -> String {
+        let trimmed = value.trim();
+        if let Ok(parsed) = trimmed.parse::<Authority>() {
+            let host_part = parsed.host().to_ascii_lowercase();
+            match parsed.port_u16() {
+                Some(port) if Some(port) != default_port => format!("{host_part}:{port}"),
+                _ => host_part,
+            }
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    };
+    normalize(raw_host) == normalize(authority.as_str())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_prepared_outbound_request(
+    session: &SessionContext,
+    client: &ProxyClient,
+    method: &Method,
+    absolute_uri: &Uri,
+    request_headers: &HeaderMap,
+    request_body: &[u8],
+    request_host: &str,
+    outbound_uri_authority: Option<&str>,
+    requested_http_version: Option<Version>,
+    peer_capture: SocketPeerCapture,
+    strip_hop_by_hop: bool,
+    omit_redundant_h2_host: bool,
+    allow_legacy_tls_retry: bool,
+    retry_timeouts: Option<RequestTimeouts>,
+    notes: &mut Vec<String>,
+) -> (
+    std::result::Result<reqwest::Response, reqwest::Error>,
+    FrozenSocketPeerCapture,
+) {
+    let host_override = replay_host_override(request_headers, outbound_uri_authority, request_host);
+    let mut outbound_headers = request_headers.clone();
+    if strip_hop_by_hop {
+        strip_hop_by_hop_headers(&mut outbound_headers);
+    }
+    let preserve_zero_content_length = request_body.is_empty()
+        && request_headers
+            .get_all(CONTENT_LENGTH)
+            .iter()
+            .any(|value| value.to_str().ok().map(str::trim) == Some("0"));
+    outbound_headers.remove(HOST);
+    outbound_headers.remove(CONTENT_LENGTH);
+    if preserve_zero_content_length {
+        outbound_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    }
+
+    let build_outbound = |client: &ProxyClient| {
+        let mut request_builder = client
+            .request(method.clone(), absolute_uri.to_string())
+            .raw_path_and_query(
+                absolute_uri
+                    .path_and_query()
+                    .cloned()
+                    .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
+            )
+            .headers(outbound_headers.clone())
+            .body(request_body.to_vec());
+        if let Some(version) = requested_http_version {
+            request_builder = request_builder.version(version);
+        }
+        if let Some(host_override) = host_override.clone() {
+            // For HTTP/2 (explicit or ALPN-negotiated over HTTPS), `:authority`
+            // already carries the normalized authority; sending a redundant
+            // `Host: example.com:443` disagrees with `:authority: example.com`
+            // and triggers 400/PROTOCOL_ERROR on strict HTTP/2 servers.
+            let may_use_h2 = requested_http_version == Some(Version::HTTP_2)
+                || (requested_http_version.is_none() && absolute_uri.scheme_str() == Some("https"));
+            let skip_host = omit_redundant_h2_host
+                && may_use_h2
+                && host_matches_uri_authority(absolute_uri, &host_override);
+            if !skip_host {
+                request_builder = request_builder.header(HOST, host_override);
+            }
+        }
+        request_builder
+    };
+
+    // Sample the pinned session once immediately before the first exchange.
+    let mut peer_capture = peer_capture.freeze(session).await;
+    let mut send_result = build_outbound(client).send().await;
+    if let Err(error) = &send_result {
+        if allow_legacy_tls_retry && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
+        {
+            let upstream_insecure = session.runtime.upstream_insecure().await;
+            let upstream_proxy = session.runtime.upstream_proxy().await;
+            if let Some(legacy_client) =
+                build_legacy_tls_client(upstream_insecure, &upstream_proxy, retry_timeouts)
+            {
+                peer_capture.use_attempt(upstream_proxy.route_snapshot());
+                let retried = build_outbound(&legacy_client).send().await;
+                if retried.is_ok() {
+                    notes.push(
+                        "Upstream negotiated only legacy TLS; connected through the platform TLS stack."
+                            .to_string(),
+                    );
+                }
+                send_result = retried;
+            }
+        }
+    }
+    (send_result, peer_capture)
+}
+
 /// How much transaction journal (active file plus checkpoint) may pile up before a
 /// full session snapshot is rewritten to compact it.
 ///
@@ -4999,140 +5190,75 @@ async fn execute_streaming_http_exchange(
         state.config.body_preview_bytes,
     );
     let path = normalize_request_path(&request.path);
+    let mut meta = ExchangeMeta::from_request(
+        &request,
+        path,
+        started_at,
+        started,
+        request_capture,
+        original_request_capture,
+        request_http_version,
+    );
     let method = match Method::from_bytes(request.method.as_bytes()) {
         Ok(method) => method,
         Err(error) => {
             let message = format!("Invalid HTTP method: {error}");
             notes.push(message.clone());
-            let (response, response_capture) =
-                synthetic_error_response(StatusCode::BAD_REQUEST, &message, &state);
-            let record = with_record_http_versions(
-                TransactionRecord::http(
-                    started_at,
-                    request.method,
-                    request.scheme,
-                    request.host,
-                    path,
-                    Some(StatusCode::BAD_REQUEST.as_u16()),
-                    started.elapsed().as_millis() as u64,
-                    request_capture,
-                    Some(response_capture),
+            return meta
+                .store_error_response(
+                    &state,
+                    &session,
+                    StatusCode::BAD_REQUEST,
+                    message,
                     notes,
-                    original_request_capture,
                     None,
-                ),
-                request_http_version,
-                Some(Version::HTTP_11),
-            );
-            store_record_and_scan(
-                &state,
-                &session,
-                with_auto_color(record, request_color.clone()),
-            )
-            .await;
-            return response;
+                    request_color,
+                )
+                .await;
         }
     };
+    meta.method = method.to_string();
 
     let absolute_uri = match build_uri_from_request(&request, outbound_uri_authority) {
         Ok(uri) => uri,
         Err(error) => {
             let message = error.to_string();
             notes.push(message.clone());
-            let (response, response_capture) = synthetic_error_response_for_method(
-                StatusCode::BAD_REQUEST,
-                &message,
-                &state,
-                method.as_str(),
-            );
-            let record = with_record_http_versions(
-                TransactionRecord::http(
-                    started_at,
-                    method.to_string(),
-                    request.scheme,
-                    request.host,
-                    path,
-                    Some(StatusCode::BAD_REQUEST.as_u16()),
-                    started.elapsed().as_millis() as u64,
-                    request_capture,
-                    Some(response_capture),
+            return meta
+                .store_error_response(
+                    &state,
+                    &session,
+                    StatusCode::BAD_REQUEST,
+                    message,
                     notes,
-                    original_request_capture,
                     None,
-                ),
-                request_http_version,
-                Some(Version::HTTP_11),
-            );
-            store_record_and_scan(
-                &state,
-                &session,
-                with_auto_color(record, request_color.clone()),
-            )
-            .await;
-            return response;
+                    request_color,
+                )
+                .await;
         }
-    };
-
-    let host_override =
-        replay_host_override(&request_headers, outbound_uri_authority, &request.host);
-    let mut outbound_headers = request_headers.clone();
-    strip_hop_by_hop_headers(&mut outbound_headers);
-    let preserve_zero_content_length = request_body.is_empty()
-        && request_headers
-            .get_all(CONTENT_LENGTH)
-            .iter()
-            .any(|value| value.to_str().ok().map(str::trim) == Some("0"));
-    outbound_headers.remove(HOST);
-    outbound_headers.remove(CONTENT_LENGTH);
-    if preserve_zero_content_length {
-        outbound_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-    }
-
-    let build_outbound = |client: &ProxyClient| {
-        let mut request_builder = client
-            .request(method.clone(), absolute_uri.to_string())
-            .raw_path_and_query(
-                absolute_uri
-                    .path_and_query()
-                    .cloned()
-                    .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
-            )
-            .headers(outbound_headers.clone())
-            .body(request_body.clone());
-        if let Some(version) = requested_http_version {
-            request_builder = request_builder.version(version);
-        }
-        if let Some(host_override) = host_override.clone() {
-            request_builder = request_builder.header(HOST, host_override);
-        }
-        request_builder
     };
 
     // Same legacy-TLS retry as the buffered path: whether a response streams is
     // decided before the connection is made, so a host that only speaks legacy
     // TLS can arrive on either path.
-    // Sample the pinned session once immediately before the first exchange.
-    let mut peer_capture = peer_capture.freeze(&session).await;
-    let mut send_result = build_outbound(client).send().await;
-    if let Err(error) = &send_result {
-        if should_retry_over_legacy_tls(error, absolute_uri.scheme_str()) {
-            let upstream_insecure = session.runtime.upstream_insecure().await;
-            let upstream_proxy = session.runtime.upstream_proxy().await;
-            if let Some(legacy_client) =
-                build_legacy_tls_client(upstream_insecure, &upstream_proxy, None)
-            {
-                peer_capture.use_attempt(upstream_proxy.route_snapshot());
-                let retried = build_outbound(&legacy_client).send().await;
-                if retried.is_ok() {
-                    notes.push(
-                        "Upstream negotiated only legacy TLS; connected through the platform TLS stack."
-                            .to_string(),
-                    );
-                }
-                send_result = retried;
-            }
-        }
-    }
+    let (send_result, peer_capture) = send_prepared_outbound_request(
+        &session,
+        client,
+        &method,
+        &absolute_uri,
+        &request_headers,
+        &request_body,
+        &request.host,
+        outbound_uri_authority,
+        requested_http_version,
+        peer_capture,
+        true,
+        false,
+        true,
+        None,
+        &mut notes,
+    )
+    .await;
 
     match send_result {
         Ok(response) => {
@@ -5140,7 +5266,6 @@ async fn execute_streaming_http_exchange(
             let status = response.status();
             let response_version = response.version();
             let response_headers = response.headers().clone();
-            let method_text = method.to_string();
             if let Err(error) = validate_supported_transfer_encoding(&response_headers) {
                 let message = format!("Unsupported upstream response transfer encoding: {error}");
                 notes.push(message.clone());
@@ -5153,39 +5278,19 @@ async fn execute_streaming_http_exchange(
                         message.clone(),
                     )
                     .await;
-                let (response, response_capture) = synthetic_error_response_for_method(
-                    StatusCode::BAD_GATEWAY,
-                    &message,
-                    &state,
-                    method.as_str(),
-                );
-                let record = with_record_http_versions(
-                    TransactionRecord::http(
-                        started_at,
-                        method.to_string(),
-                        request.scheme,
-                        request.host,
-                        path,
-                        Some(StatusCode::BAD_GATEWAY.as_u16()),
-                        started.elapsed().as_millis() as u64,
-                        request_capture,
-                        Some(response_capture),
+                return meta
+                    .store_error_response(
+                        &state,
+                        &session,
+                        StatusCode::BAD_GATEWAY,
+                        message,
                         notes,
-                        original_request_capture,
-                        None,
-                    ),
-                    request_http_version,
-                    Some(Version::HTTP_11),
-                )
-                .with_observed_socket_peer(observed_socket_peer);
-                store_record_and_scan(
-                    &state,
-                    &session,
-                    with_auto_color(record, request_color.clone()),
-                )
-                .await;
-                return response;
+                        observed_socket_peer,
+                        request_color,
+                    )
+                    .await;
             }
+            let method_text = meta.method;
             let persist_generation = remember_persist_context(&session);
             let context = StreamedRecordContext {
                 request_color,
@@ -5199,18 +5304,18 @@ async fn execute_streaming_http_exchange(
                 persist_generation,
                 record_id: None,
                 _record_protection: None,
-                started_at,
-                started,
+                started_at: meta.started_at,
+                started: meta.started,
                 method: method_text.clone(),
-                scheme: request.scheme,
-                host: request.host,
-                path,
+                scheme: meta.scheme,
+                host: meta.host,
+                path: meta.path,
                 status,
-                request_capture,
+                request_capture: meta.request_capture,
                 response_headers: response_headers.clone(),
                 notes,
-                original_request_capture,
-                request_version: request_http_version,
+                original_request_capture: meta.original_request_capture,
+                request_version: meta.request_http_version,
                 response_version,
                 observed_socket_peer,
                 client_address: current_client_address(),
@@ -5247,37 +5352,16 @@ async fn execute_streaming_http_exchange(
                     message.clone(),
                 )
                 .await;
-            let (response, response_capture) = synthetic_error_response_for_method(
-                StatusCode::BAD_GATEWAY,
-                &message,
-                &state,
-                method.as_str(),
-            );
-            let record = with_record_http_versions(
-                TransactionRecord::http(
-                    started_at,
-                    method.to_string(),
-                    request.scheme,
-                    request.host,
-                    path,
-                    Some(StatusCode::BAD_GATEWAY.as_u16()),
-                    started.elapsed().as_millis() as u64,
-                    request_capture,
-                    Some(response_capture),
-                    notes,
-                    original_request_capture,
-                    None,
-                ),
-                request_http_version,
-                Some(Version::HTTP_11),
-            );
-            store_record_and_scan(
+            meta.store_error_response(
                 &state,
                 &session,
-                with_auto_color(record, request_color.clone()),
+                StatusCode::BAD_GATEWAY,
+                message,
+                notes,
+                None,
+                request_color,
             )
-            .await;
-            response
+            .await
         }
     }
 }
@@ -5664,32 +5748,16 @@ async fn execute_http_exchange_with_rules(
         Err(error) => {
             let message = format!("Invalid HTTP method: {error}");
             notes.push(message.clone());
-            let (_response, response_capture) =
-                synthetic_error_response(StatusCode::BAD_REQUEST, &message, &state);
-            return ExecutedExchange {
-                record: with_record_http_versions(
-                    TransactionRecord::http(
-                        started_at,
-                        request.method,
-                        request.scheme,
-                        request.host,
-                        path,
-                        Some(StatusCode::BAD_REQUEST.as_u16()),
-                        started.elapsed().as_millis() as u64,
-                        request_capture,
-                        Some(response_capture),
-                        notes,
-                        None,
-                        None,
-                    ),
-                    request_http_version,
-                    Some(Version::HTTP_11),
-                ),
-                response: Err(UpstreamError {
-                    status: StatusCode::BAD_REQUEST,
-                    message,
-                }),
-            };
+            return ExchangeMeta::from_request(
+                &request,
+                path,
+                started_at,
+                started,
+                request_capture,
+                None,
+                request_http_version,
+            )
+            .into_error_exchange(&state, StatusCode::BAD_REQUEST, message, notes, None);
         }
     };
 
@@ -5710,24 +5778,24 @@ async fn execute_http_exchange_with_rules(
             state.config.body_preview_bytes,
         );
         notes.extend(response.notes.clone());
+        let mut meta = ExchangeMeta::from_request(
+            &request,
+            path,
+            started_at,
+            started,
+            request_capture,
+            original_request_capture,
+            request_http_version,
+        );
+        meta.method = method.to_string();
         return ExecutedExchange {
-            record: with_record_http_versions(
-                TransactionRecord::http(
-                    started_at,
-                    method.to_string(),
-                    request.scheme,
-                    request.host,
-                    path,
-                    Some(response.status.as_u16()),
-                    started.elapsed().as_millis() as u64,
-                    request_capture,
-                    Some(response_capture),
-                    notes,
-                    original_request_capture,
-                    None,
-                ),
-                request_http_version,
-                Some(Version::HTTP_11),
+            record: meta.into_record(
+                response.status,
+                Some(response_capture),
+                notes,
+                None,
+                Version::HTTP_11,
+                None,
             ),
             response: Ok(UpstreamResponse {
                 status: response.status,
@@ -5742,147 +5810,43 @@ async fn execute_http_exchange_with_rules(
         Err(error) => {
             let message = error.to_string();
             notes.push(message.clone());
-            let (_response, response_capture) = synthetic_error_response_for_method(
-                StatusCode::BAD_REQUEST,
-                &message,
-                &state,
-                method.as_str(),
+            let mut meta = ExchangeMeta::from_request(
+                &request,
+                path,
+                started_at,
+                started,
+                request_capture,
+                original_request_capture,
+                request_http_version,
             );
-            return ExecutedExchange {
-                record: with_record_http_versions(
-                    TransactionRecord::http(
-                        started_at,
-                        method.to_string(),
-                        request.scheme,
-                        request.host,
-                        path,
-                        Some(StatusCode::BAD_REQUEST.as_u16()),
-                        started.elapsed().as_millis() as u64,
-                        request_capture,
-                        Some(response_capture),
-                        notes,
-                        original_request_capture,
-                        None,
-                    ),
-                    request_http_version,
-                    Some(Version::HTTP_11),
-                ),
-                response: Err(UpstreamError {
-                    status: StatusCode::BAD_REQUEST,
-                    message,
-                }),
-            };
+            meta.method = method.to_string();
+            return meta.into_error_exchange(&state, StatusCode::BAD_REQUEST, message, notes, None);
         }
     };
 
-    let host_override =
-        replay_host_override(&request_headers, outbound_uri_authority, &request.host);
-    let mut outbound_headers = request_headers.clone();
     // Strip hop-by-hop headers when forwarding proxied client traffic or when
     // HTTP/2 is explicitly requested (RFC 9113 §8.2.2 forbids connection-specific
-    // headers). Originated HTTP/1.x requests (Replay/Fuzzer/Sequence/Templates)
-    // keep user-crafted `Connection`, `Upgrade`, `TE`, `Trailer`, `Keep-Alive`,
-    // `Connection`-nominated headers, and non-`chunked` `Transfer-Encoding`.
-    if is_proxied || requested_http_version == Some(Version::HTTP_2) {
-        strip_hop_by_hop_headers(&mut outbound_headers);
-    }
-    let preserve_zero_content_length = request_body.is_empty()
-        && request_headers
-            .get_all(CONTENT_LENGTH)
-            .iter()
-            .any(|value| value.to_str().ok().map(str::trim) == Some("0"));
-    outbound_headers.remove(HOST);
-    outbound_headers.remove(CONTENT_LENGTH);
-    if preserve_zero_content_length {
-        outbound_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-    }
-
-    let host_matches_uri_authority = |host: &HeaderValue| -> bool {
-        let Ok(raw_host) = host.to_str() else {
-            return false;
-        };
-        let Some(authority) = absolute_uri.authority() else {
-            return false;
-        };
-        let default_port = match absolute_uri.scheme_str() {
-            Some("https") => Some(443),
-            Some("http") => Some(80),
-            _ => None,
-        };
-        let normalize = |value: &str| -> String {
-            let trimmed = value.trim();
-            if let Ok(parsed) = trimmed.parse::<Authority>() {
-                let host_part = parsed.host().to_ascii_lowercase();
-                match parsed.port_u16() {
-                    Some(port) if Some(port) != default_port => format!("{host_part}:{port}"),
-                    _ => host_part,
-                }
-            } else {
-                trimmed.to_ascii_lowercase()
-            }
-        };
-        normalize(raw_host) == normalize(authority.as_str())
-    };
-    let build_outbound = |client: &ProxyClient| {
-        let mut request_builder = client
-            .request(method.clone(), absolute_uri.to_string())
-            .raw_path_and_query(
-                absolute_uri
-                    .path_and_query()
-                    .cloned()
-                    .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
-            )
-            .headers(outbound_headers.clone())
-            .body(request_body.clone());
-        if let Some(version) = requested_http_version {
-            request_builder = request_builder.version(version);
-        }
-        if let Some(host_override) = host_override.clone() {
-            // For HTTP/2 (explicit or ALPN-negotiated over HTTPS), `:authority`
-            // already carries the normalized authority; sending a redundant
-            // `Host: example.com:443` disagrees with `:authority: example.com`
-            // and triggers 400/PROTOCOL_ERROR on strict HTTP/2 servers. When
-            // HTTP/1.1 is negotiated instead, hyper synthesizes `Host` from the
-            // URI. Preserve `Host` whenever it is deliberately distinct.
-            let may_use_h2 = requested_http_version == Some(Version::HTTP_2)
-                || (requested_http_version.is_none() && absolute_uri.scheme_str() == Some("https"));
-            let omit_redundant_h2_host = may_use_h2 && host_matches_uri_authority(&host_override);
-            if !omit_redundant_h2_host {
-                request_builder = request_builder.header(HOST, host_override);
-            }
-        }
-        request_builder
-    };
-
-    // Sample the pinned session once immediately before the first exchange.
-    let mut peer_capture = peer_capture.freeze(&session).await;
-    let mut send_result = build_outbound(client).send().await;
-    if let Err(error) = &send_result {
-        // Never retry on the generic legacy TLS client when a Replay target
-        // override is active (that client has neither resolve_to_addrs nor
-        // override bypass and would leak the request to the real host) or when
-        // HTTP/2 was explicitly requested (legacy client is http1_only).
-        if outbound_uri_authority.is_none()
-            && requested_http_version != Some(Version::HTTP_2)
-            && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
-        {
-            let upstream_insecure = session.runtime.upstream_insecure().await;
-            let upstream_proxy = session.runtime.upstream_proxy().await;
-            if let Some(legacy_client) =
-                build_legacy_tls_client(upstream_insecure, &upstream_proxy, retry_timeouts)
-            {
-                peer_capture.use_attempt(upstream_proxy.route_snapshot());
-                let retried = build_outbound(&legacy_client).send().await;
-                if retried.is_ok() {
-                    notes.push(
-                        "Upstream negotiated only legacy TLS; connected through the platform TLS stack."
-                            .to_string(),
-                    );
-                }
-                send_result = retried;
-            }
-        }
-    }
+    // headers). Originated HTTP/1.x requests keep user-crafted hop-by-hop headers.
+    // Never retry on the generic legacy TLS client when a Replay target override
+    // is active or when HTTP/2 was explicitly requested (legacy client is http1_only).
+    let (send_result, peer_capture) = send_prepared_outbound_request(
+        &session,
+        client,
+        &method,
+        &absolute_uri,
+        &request_headers,
+        &request_body,
+        &request.host,
+        outbound_uri_authority,
+        requested_http_version,
+        peer_capture,
+        is_proxied || requested_http_version == Some(Version::HTTP_2),
+        true,
+        outbound_uri_authority.is_none() && requested_http_version != Some(Version::HTTP_2),
+        retry_timeouts,
+        &mut notes,
+    )
+    .await;
 
     finish_buffered_http_exchange(
         state,
@@ -5921,6 +5885,17 @@ async fn finish_buffered_http_exchange(
     peer_capture: FrozenSocketPeerCapture,
     response_rules: Vec<MatchReplaceRule>,
 ) -> ExecutedExchange {
+    let meta = ExchangeMeta {
+        started_at,
+        started,
+        method: method.to_string(),
+        scheme: request.scheme,
+        host: request.host,
+        path,
+        request_capture,
+        original_request_capture,
+        request_http_version,
+    };
     match send_result {
         Ok(response) => {
             let observed_socket_peer = peer_capture.observe_response(&response);
@@ -5939,60 +5914,31 @@ async fn finish_buffered_http_exchange(
                         message.clone(),
                     )
                     .await;
-                let (_response, response_capture) = synthetic_error_response_for_method(
-                    StatusCode::BAD_GATEWAY,
-                    &message,
+                return meta.into_error_exchange(
                     &state,
-                    method.as_str(),
+                    StatusCode::BAD_GATEWAY,
+                    message,
+                    notes,
+                    observed_socket_peer,
                 );
-                return ExecutedExchange {
-                    record: with_record_http_versions(
-                        TransactionRecord::http(
-                            started_at,
-                            method.to_string(),
-                            request.scheme,
-                            request.host,
-                            path,
-                            Some(StatusCode::BAD_GATEWAY.as_u16()),
-                            started.elapsed().as_millis() as u64,
-                            request_capture,
-                            Some(response_capture),
-                            notes,
-                            original_request_capture,
-                            None,
-                        ),
-                        request_http_version,
-                        Some(Version::HTTP_11),
-                    )
-                    .with_observed_socket_peer(observed_socket_peer),
-                    response: Err(UpstreamError {
-                        status: StatusCode::BAD_GATEWAY,
-                        message,
-                    }),
-                };
             }
             match read_response_body_limited(response, MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES).await
             {
                 Ok(response_bytes) => {
-                    let original_response_capture = {
-                        let pre = MessageRecord::from_headers_and_body(
-                            &response_headers,
-                            response_bytes.as_ref(),
-                            state.config.body_preview_bytes,
-                        );
-                        Some(pre)
-                    };
+                    let original_response_capture = MessageRecord::from_headers_and_body(
+                        &response_headers,
+                        response_bytes.as_ref(),
+                        state.config.body_preview_bytes,
+                    );
                     let applied_response = match_replace::apply_response_rules_with_bodyless(
                         response_headers,
                         response_bytes,
                         response_rules,
                         response_must_not_include_body(status, method.as_str()),
                     );
-                    let original_response_capture = if !applied_response.traffic_changed {
-                        None
-                    } else {
-                        original_response_capture
-                    };
+                    let original_response_capture = applied_response
+                        .traffic_changed
+                        .then_some(original_response_capture);
                     if applied_response.traffic_changed {
                         session
                             .event_log
@@ -6013,25 +5959,14 @@ async fn finish_buffered_http_exchange(
                     );
                     ExecutedExchange {
                         record: with_auto_color(
-                            with_record_http_versions(
-                                TransactionRecord::http(
-                                    started_at,
-                                    method.to_string(),
-                                    request.scheme,
-                                    request.host,
-                                    path,
-                                    Some(status.as_u16()),
-                                    started.elapsed().as_millis() as u64,
-                                    request_capture,
-                                    Some(response_capture),
-                                    notes,
-                                    original_request_capture,
-                                    original_response_capture,
-                                ),
-                                request_http_version,
-                                Some(resp_version),
-                            )
-                            .with_observed_socket_peer(observed_socket_peer),
+                            meta.into_record(
+                                status,
+                                Some(response_capture),
+                                notes,
+                                original_response_capture,
+                                resp_version,
+                                observed_socket_peer,
+                            ),
                             applied_response.annotations.color,
                         ),
                         response: Ok(UpstreamResponse {
@@ -6053,37 +5988,13 @@ async fn finish_buffered_http_exchange(
                             message.clone(),
                         )
                         .await;
-                    let (_response, response_capture) = synthetic_error_response_for_method(
-                        StatusCode::BAD_GATEWAY,
-                        &message,
+                    meta.into_error_exchange(
                         &state,
-                        method.as_str(),
-                    );
-                    ExecutedExchange {
-                        record: with_record_http_versions(
-                            TransactionRecord::http(
-                                started_at,
-                                method.to_string(),
-                                request.scheme,
-                                request.host,
-                                path,
-                                Some(StatusCode::BAD_GATEWAY.as_u16()),
-                                started.elapsed().as_millis() as u64,
-                                request_capture,
-                                Some(response_capture),
-                                notes,
-                                original_request_capture,
-                                None,
-                            ),
-                            request_http_version,
-                            Some(Version::HTTP_11),
-                        )
-                        .with_observed_socket_peer(observed_socket_peer),
-                        response: Err(UpstreamError {
-                            status: StatusCode::BAD_GATEWAY,
-                            message,
-                        }),
-                    }
+                        StatusCode::BAD_GATEWAY,
+                        message,
+                        notes,
+                        observed_socket_peer,
+                    )
                 }
             }
         }
@@ -6102,36 +6013,7 @@ async fn finish_buffered_http_exchange(
                     message.clone(),
                 )
                 .await;
-            let (_response, response_capture) = synthetic_error_response_for_method(
-                StatusCode::BAD_GATEWAY,
-                &message,
-                &state,
-                method.as_str(),
-            );
-            ExecutedExchange {
-                record: with_record_http_versions(
-                    TransactionRecord::http(
-                        started_at,
-                        method.to_string(),
-                        request.scheme,
-                        request.host,
-                        path,
-                        Some(StatusCode::BAD_GATEWAY.as_u16()),
-                        started.elapsed().as_millis() as u64,
-                        request_capture,
-                        Some(response_capture),
-                        notes,
-                        original_request_capture,
-                        None,
-                    ),
-                    request_http_version,
-                    Some(Version::HTTP_11),
-                ),
-                response: Err(UpstreamError {
-                    status: StatusCode::BAD_GATEWAY,
-                    message,
-                }),
-            }
+            meta.into_error_exchange(&state, StatusCode::BAD_GATEWAY, message, notes, None)
         }
     }
 }
@@ -7415,18 +7297,6 @@ pub fn describe_session_proxy_work(session_id: Uuid) -> String {
         .join(", ")
 }
 
-/// Whether the only thing holding this session is work a forced switch can stop.
-pub fn session_proxy_work_is_only_streams(session_id: Uuid) -> bool {
-    let owners = ACTIVE_PROXY_SESSION_OWNERS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    owners.get(&session_id).is_some_and(|reasons| {
-        reasons
-            .iter()
-            .all(|(reason, count)| *count == 0 || *reason == PROXY_WORK_STREAMED_RESPONSE)
-    })
-}
-
 fn forget_active_proxy_session_owner(session_id: Uuid, reason: &'static str) {
     let mut owners = ACTIVE_PROXY_SESSION_OWNERS
         .lock()
@@ -7587,15 +7457,6 @@ fn abort_session_tasks_where(session_id: Uuid, matches: impl Fn(&'static str) ->
         abort.abort();
     }
     aborted
-}
-
-/// Number of proxy connections currently in flight, for telling the user what is
-/// holding a session switch up.
-pub fn active_proxy_connection_count() -> usize {
-    ACTIVE_PROXY_CONNECTIONS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .len()
 }
 
 pub async fn drain_proxy_connections(timeout: Duration) {

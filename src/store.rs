@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
@@ -16,9 +16,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock};
 use tracing::warn;
 use uuid::Uuid;
-
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use regex::{Regex, RegexBuilder};
 
@@ -4613,55 +4610,12 @@ fn snapshot_entries(inner: &StoreInner, limit: Option<usize>) -> Vec<Transaction
     }
 }
 
-fn create_private_dir_all(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    tighten_private_dir(path)
-}
-
-#[cfg(unix)]
-fn tighten_private_dir(path: &Path) -> io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn tighten_private_dir(_path: &Path) -> io::Result<()> {
-    Ok(())
-}
+use crate::platform::{
+    create_private_dir_all, open_private_truncate_file, sync_directory, tighten_private_file,
+};
 
 fn open_private_append_file(path: &Path) -> io::Result<fs::File> {
-    let created = !path.exists();
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let file = options.open(path)?;
-    tighten_private_file(path)?;
-    if created {
-        if let Some(parent) = path.parent() {
-            sync_directory(parent)?;
-        }
-    }
-    Ok(file)
-}
-
-fn open_private_truncate_file(path: &Path) -> io::Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let file = options.open(path)?;
-    tighten_private_file(path)?;
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn tighten_private_file(path: &Path) -> io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn tighten_private_file(_path: &Path) -> io::Result<()> {
-    Ok(())
+    crate::platform::open_private_append_file(path, true)
 }
 
 fn start_transaction_journal_writer(
@@ -4875,10 +4829,6 @@ fn merge_transaction_journal_checkpoint(checkpoint_path: &Path, active: &[u8]) -
         let _ = fs::remove_file(&tmp_path);
     }
     write_result
-}
-
-fn sync_directory(path: &Path) -> io::Result<()> {
-    crate::platform::sync_directory(path)
 }
 
 pub(crate) fn transaction_journal_checkpoint_path(journal_path: &Path) -> PathBuf {
@@ -8611,7 +8561,10 @@ pub(crate) mod tests {
                 else {
                     panic!("expected acknowledged tombstone");
                 };
-                let mut journal = OpenOptions::new().append(true).open(&journal_path).unwrap();
+                let mut journal = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&journal_path)
+                    .unwrap();
                 journal.write_all(&line).unwrap();
                 journal.flush().unwrap();
                 journal.sync_all().unwrap();

@@ -3235,13 +3235,6 @@ input.switch-input:focus-visible {
   font-weight: 600;
 }
 
-.inspector-header-copy {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
 /* Pretty, Raw, Hex and Render switch a message pane's view. They are drawn as
    the tabs above them are, a little tighter to fit a pane's header. */
 .view-tabs {
@@ -3329,17 +3322,6 @@ input.switch-input:focus-visible {
   font-size: var(--font-xs);
   line-height: 1.48;
   tab-size: 2;
-}
-
-.code-gutter {
-  padding: 12px 8px 12px 0;
-  border-right: 1px solid rgba(255, 255, 255, 0.05);
-  background: var(--code-gutter-bg);
-  color: var(--code-gutter-text);
-  text-align: right;
-  user-select: none;
-  overflow: hidden;
-  white-space: pre;
 }
 
 .code-view {
@@ -4962,12 +4944,6 @@ body.pane-resizing-y {
 .websocket-workbench.ws-swapped .pane-resizer { order: 2; }
 .websocket-workbench.ws-swapped .websocket-frames-column { order: 1; }
 
-.websocket-handshake-column .simple-code-card {
-  flex: 1;
-  overflow: auto;
-  min-height: 0;
-}
-
 .websocket-handshake-column .simple-code-view {
   min-height: 100%;
   box-sizing: border-box;
@@ -6226,12 +6202,6 @@ button.utility-button.replay-tab-add {
   flex: 1;
 }
 
-.scanner-global-toggle {
-  padding-bottom: 12px;
-  margin-bottom: 12px;
-  border-bottom: 1px solid var(--line);
-}
-
 .scanner-rules-section {
   margin-bottom: 16px;
 }
@@ -6473,13 +6443,6 @@ button.utility-button.replay-tab-add {
     inset 0 -1px 0 var(--findings-selected-ring);
 }
 
-.findings-path-cell {
-  max-width: 200px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .severity-badge {
   display: inline-block;
   flex-shrink: 0;
@@ -6716,11 +6679,6 @@ button.utility-button.replay-tab-add {
 .findings-pane .code-view {
   overflow: auto;
   height: 100%;
-}
-
-.findings-pane .code-gutter {
-  height: 100%;
-  overflow: hidden;
 }
 
 /* Evidence highlight — line background */
@@ -7069,31 +7027,6 @@ button.utility-button.replay-tab-add {
   text-align: right;
 }
 
-.dual-code-panel {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  min-height: 0;
-  gap: 0;
-}
-
-.simple-code-card {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  min-height: 0;
-  border-right: 1px solid var(--line);
-}
-
-.simple-code-card:last-child {
-  border-right: none;
-}
-
-.simple-code-card h3 {
-  margin: 0;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--line);
-  font-size: var(--font-sm);
-}
-
 .settings-form {
   display: grid;
   gap: 12px;
@@ -7176,10 +7109,6 @@ button.utility-button.replay-tab-add {
 
 .modal-card-wide {
   width: min(1080px, 100%);
-}
-
-#filterSettingsModal .modal-card {
-  width: min(1480px, calc(100vw - 32px));
 }
 
 .display-settings-grid {
@@ -8217,11 +8146,7 @@ button.utility-button.replay-tab-add {
 }
 
 /* ─── Settings divider ─── */
-.settings-divider {
-  height: 1px;
-  background: var(--line);
-  margin: 4px 0;
-}
+
 
 /* ─── OAST panel ─── */
 .oast-payload-display {
@@ -8503,22 +8428,6 @@ button.utility-button.replay-tab-add {
   color: var(--text-dim);
   font-size: 12px;
   line-height: 1;
-}
-
-.context-menu-note {
-  width: 100%;
-  padding: 5px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel-code);
-  color: var(--text);
-  font: inherit;
-  font-size: var(--font-sm);
-  outline: none;
-}
-
-.context-menu-note:focus {
-  border-color: var(--point-border);
 }
 
 .context-menu-methods {
@@ -8984,14 +8893,7 @@ button.utility-button.replay-tab-add {
 }
 
 /* ─── Color tag indicator in history row ─── */
-.row-color-tag {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  vertical-align: middle;
-  margin-right: 4px;
-}
+
 
 .row-color-tag-red { background: #e05252; }
 .row-color-tag-orange { background: #e0943a; }

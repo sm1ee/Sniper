@@ -503,22 +503,6 @@ pub fn generate_correlation_id() -> String {
     hex[..12].to_string()
 }
 
-/// Build an OAST payload URL from server URL and correlation ID.
-pub fn build_oast_payload(server_url: &str, correlation_id: &str) -> String {
-    if let Ok(payload) = build_oast_payload_checked(server_url, correlation_id) {
-        return payload;
-    }
-    let base = server_url.trim_end_matches('/');
-    if let Some(domain) = base
-        .strip_prefix("https://")
-        .or_else(|| base.strip_prefix("http://"))
-    {
-        format!("{correlation_id}.{domain}")
-    } else {
-        format!("{base}/{correlation_id}")
-    }
-}
-
 /// Build an OAST payload, rejecting server URLs that cannot produce a valid DNS payload.
 pub fn build_oast_payload_checked(
     server_url: &str,
@@ -1314,25 +1298,6 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> Vec<OastC
         })
         .filter(callback_fields_within_oast_limits)
         .collect()
-}
-
-/// Legacy function kept for backward compatibility.
-/// Routes to the correct backend based on provider config.
-pub async fn poll_oast_callbacks(
-    config: &OastConfig,
-    client: &reqwest::Client,
-) -> Vec<OastCallback> {
-    if !config.enabled || config.server_url.is_empty() {
-        return vec![];
-    }
-
-    match config.provider {
-        OastProvider::Custom => poll_custom(config, client).await,
-        OastProvider::Boast => poll_boast(&config.server_url, client).await,
-        // Interactsh polling requires registration state; this legacy path
-        // falls back to custom for callers that don't go through start_oast_poller.
-        OastProvider::Interactsh => poll_custom(config, client).await,
-    }
 }
 
 // ══════════════════════════════════════════════════════════════════════

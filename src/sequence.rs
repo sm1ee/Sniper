@@ -233,11 +233,6 @@ impl SequenceStore {
         evicted
     }
 
-    pub async fn replace_runs(&self, runs: Vec<SequenceRunRecord>) {
-        let mut current = self.runs.write().await;
-        *current = sanitize_sequence_runs(runs, self.max_entries);
-    }
-
     pub async fn remove_run_and_restore(&self, id: Uuid, restore: Vec<SequenceRunRecord>) -> bool {
         let mut runs = self.runs.write().await;
         let before = runs.len();
