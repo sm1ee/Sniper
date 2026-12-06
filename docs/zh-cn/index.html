@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e8dfca">
+  <title>Sniper — 面向 Web 安全测试的拦截代理</title>
+  <meta name="description" content="面向 macOS、Windows 和 Linux 的开源桌面 Web 代理。查看 HTTP、HTTPS 与 WebSocket 流量，重放请求，并将工作保存在本地会话中。">
+  <meta property="og:title" content="Sniper — 面向 Web 安全测试的拦截代理">
+  <meta property="og:description" content="开源桌面 Web 代理。捕获、检查并重放流量，自带原生桌面应用与 JSON 优先 CLI。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://smlee.io/Sniper/zh-cn/">
+  <meta property="og:image" content="https://smlee.io/Sniper/assets/sniper-logo-wide.png">
+  <meta property="og:image:alt" content="Sniper 熊形吉祥物与文字标志">
+  <link rel="canonical" href="https://smlee.io/Sniper/zh-cn/">
+  <link rel="alternate" hreflang="en" href="https://smlee.io/Sniper/">
+  <link rel="alternate" hreflang="ko" href="https://smlee.io/Sniper/ko/">
+  <link rel="alternate" hreflang="ja" href="https://smlee.io/Sniper/ja/">
+  <link rel="alternate" hreflang="zh-CN" href="https://smlee.io/Sniper/zh-cn/">
+  <link rel="alternate" hreflang="es" href="https://smlee.io/Sniper/es/">
+  <link rel="alternate" hreflang="x-default" href="https://smlee.io/Sniper/">
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/site.css?v=39e44aeec03b">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至正文</a>
+  <header class="site-header wrap">
+    <a class="wordmark" href="./" aria-label="Sniper 首页">Sniper<span class="brand-dot" aria-hidden="true">.</span></a>
+    <nav aria-label="主导航">
+      <a href="#workflow">使用流程</a><a href="#ai-workflow">搭配 AI</a><a href="#download">下载</a><a href="#docs">文档</a>
+      <a class="nav-source" href="https://github.com/sm1ee/Sniper">GitHub <span aria-hidden="true">↗</span></a>
+      <details class="lang-menu">
+        <summary aria-label="语言">中文</summary>
+        <div class="lang-menu-list" role="menu">
+          <a href="../" hreflang="en" lang="en">English</a>
+          <a href="../ko/" hreflang="ko" lang="ko">한국어</a>
+          <a href="../ja/" hreflang="ja" lang="ja">日本語</a>
+          <span aria-current="page">简体中文</span>
+          <a href="../es/" hreflang="es" lang="es">Español</a>
+        </div>
+      </details>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="small-rule" aria-hidden="true"></span> 开源 Web 代理</p>
+        <h1 id="hero-title">面向 Web 测试的<br>拦截代理</h1>
+        <p class="hero-description">Sniper 捕获待测应用的 HTTP、HTTPS 和 WebSocket 流量，支持拦下、编辑并重放请求。</p>
+        <div class="hero-actions"><a class="button" href="#download">获取 Sniper <span aria-hidden="true">↓</span></a><a class="text-link" href="guides/http-debugging">阅读指南 <span aria-hidden="true">↗</span></a></div>
+        <p class="platform-note">macOS · Windows · Linux &nbsp; / &nbsp; Rust 编写 · MIT 许可</p>
+      </div>
+      <aside class="hero-brand" aria-label="关于 Sniper">
+        <img src="../assets/sniper-logo-wide.png" alt="Sniper 熊形吉祥物与文字标志" width="600" height="333" fetchpriority="high">
+        <div class="brand-note"><span>单个 Rust 二进制，<br>内置界面</span><span class="brand-index" aria-hidden="true">HTTP<br>HTTPS<br>WS</span></div>
+      </aside>
+    </section>
+    <div class="principles wrap" aria-label="概览">
+      <p><span>01</span> 原生桌面应用</p><p><span>02</span> 会话存于本地</p><p><span>03</span> 可脚本化 CLI</p>
+    </div>
+    <figure class="product-preview wrap">
+      <a class="preview-image" href="../assets/sniper-v0.4.0-http.jpg" aria-label="查看 Sniper v0.4.0 HTTP 历史记录原图">
+        <img src="../assets/sniper-v0.4.0-http.jpg" alt="Sniper v0.4.0 使用合成 example.com 流量的界面：含一个置顶会话与两个分组的会话列表、已选中 Capture 与 HTTP、一条带标记的 POST /v1/cart 请求，以及下方的请求与响应检查器。" width="1152" height="720" loading="lazy">
+      </a>
+      <figcaption><span>工作区</span><span>v0.4.0 · 合成 example.com 流量 · <a href="../assets/sniper-v0.4.0-http.jpg">查看原图 ↗</a></span></figcaption>
+    </figure>
+    <figure class="product-preview wrap">
+      <a class="preview-image" href="../assets/sniper-v0.4.0-map.jpg" aria-label="查看 Sniper v0.4.0 Service Map 原图">
+        <img src="../assets/sniper-v0.4.0-map.jpg" alt="同一流量下的 Map 工具：浏览器和 curl 客户端，商店页面、API、登录和 CDN 源站及各自的服务端、框架与登录信息，以及检查器中 www.example.com 的端点列表。" width="1152" height="720" loading="lazy">
+      </a>
+      <figcaption><span>Service Map</span><span>v0.4.0 · 同一流量的 Service Map 视图 · <a href="../assets/sniper-v0.4.0-map.jpg">查看原图 ↗</a></span></figcaption>
+    </figure>
+    <section class="tour wrap section-space" id="tour" aria-labelledby="tour-title">
+      <div class="section-intro"><p class="eyebrow">截图</p><h2 id="tour-title">各工具一览</h2><p>采自 Sniper v0.4.0，使用合成的 example.com 流量。</p></div>
+      <div class="tour-grid">
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-session.jpg"><img src="../assets/sniper-v0.4.0-session.jpg" alt="会话列表旁的 Session 页面：当前打开会话的请求数、发现项、最后捕获时间与体积、Scope、最活跃主机、置顶的 Replay 标签页、Replace 规则、手动扫描以及按严重级别分类的发现项。左侧列表有一个置顶会话、两个分组和 Default，并标明各会话接收流量的端口。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Session</strong>打开前即可查看会话摘要：体积、请求数、发现项、Scope、置顶项、规则与扫描任务。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-replay.jpg"><img src="../assets/sniper-v0.4.0-replay.jpg" alt="Replay 中名为 Cart total check 的置顶标签页：左侧为 POST /v1/cart 请求，右侧为 201 JSON 响应。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Replay</strong>编辑已捕获请求、再次发送，在右侧对照查看响应。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-scan.jpg"><img src="../assets/sniper-v0.4.0-scan.jpg" alt="Scan ▸ Active Scan：模板库含 14,224 个 Nuclei 模板，针对 admin.example.com 的手动扫描已完成并有 3 条命中，展示命中的 /actuator/health 请求与响应。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Scan ▸ Active Scan</strong>对指定目标运行 Nuclei 模板；命中项连同验证依据的完整请求与响应一并打开。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-intercept.jpg"><img src="../assets/sniper-v0.4.0-intercept.jpg" alt="收起会话列表后的 Intercept 界面：请求队列中拦下一条 POST /v1/cart 请求，请求头与 JSON 正文可编辑，配有 Drop 和 Forward 按钮。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Intercept</strong>在请求发出前拦下并编辑，随后选择放行或丢弃。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-fuzzer.jpg"><img src="../assets/sniper-v0.4.0-fuzzer.jpg" alt="Fuzzer 中标记了 page 参数，结果按状态码排序：引号类 payload 返回 500，其他返回 400。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Fuzzer</strong>向标记位置批量发送 payload，比较状态码、长度与耗时。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-findings.jpg"><img src="../assets/sniper-v0.4.0-findings.jpg" alt="来自被动检测与模板命中的 Findings 列表：当前选中 Spring Boot 健康检查端点，响应中高亮了匹配词。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Findings</strong>被动检测与模板扫描的命中结果，逐条高亮证据。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-flow.jpg"><img src="../assets/sniper-v0.4.0-flow.jpg" alt="Map ▸ Flow：客户端、www.example.com、api.example.com 和 auth.example.org 分为四条泳道，按时间顺序绘制每次页面加载的请求与重定向。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Map ▸ Flow</strong>按页面加载批次、依时间顺序查看单个源站的请求。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-tools.jpg"><img src="../assets/sniper-v0.4.0-tools.jpg" alt="粘贴 JWT 后的 Tools 界面：自动打开 JWT 工具，展示解码后的 header、claims 和 alg none 变体。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Tools</strong>粘贴 JWT 即自动打开 JWT 工具：解码 header 与 claims，备好 <code>alg: none</code> 变体。</figcaption></figure>
+      </div>
+    </section>
+    <section class="workflow wrap section-space" id="workflow" aria-labelledby="workflow-title">
+      <div class="section-intro">
+        <p class="eyebrow">快速开始</p><h2 id="workflow-title">三步看到<br>第一条请求</h2>
+        <p>Sniper 的浏览器启动器会自动为独立测试配置文件设好代理和证书信任。</p>
+        <a class="text-link" href="guides/http-debugging#or-open-a-browser-that-is-already-wired">了解预设代理浏览器 <span aria-hidden="true">↗</span></a>
+      </div>
+      <ol class="steps">
+        <li><span class="step-number" aria-hidden="true">01</span><div><h3>安装并打开 Sniper</h3><p>选择 macOS 应用、Windows 安装包或 Debian 软件包。桌面工作区与自带的 CLI 操作的是同一个本地实例。</p></div></li>
+        <li><span class="step-number" aria-hidden="true">02</span><div><h3>点击 “Open browser”</h3><p>使用本机已安装且受支持的浏览器，并配独立测试配置文件。下拉菜单可切换浏览器并设为默认。Sniper 不会代为安装浏览器。</p></div></li>
+        <li><span class="step-number" aria-hidden="true">03</span><div><h3>跟踪一条请求</h3><p>访问你有权测试的应用。查看请求与响应，收窄 Scope，把有价值的流量留在会话里。</p></div></li>
+      </ol>
+    </section>
+    <section class="tools-section" aria-labelledby="tools-title">
+      <div class="wrap section-space">
+        <div class="tools-heading"><p class="eyebrow">工具</p><h2 id="tools-title">每个工具做什么</h2><p>以下所有工具共用同一份已捕获流量。</p></div>
+        <dl class="tool-list">
+          <div><dt>捕获与检查</dt><dd>同屏查看 HTTP、HTTPS 历史记录与 WebSocket 流量。Scope 过滤与站点地图帮你聚焦目标。</dd></div>
+          <div><dt>拦截与重放</dt><dd>暂留请求、修改后再放行。随时调出已捕获请求重发，对比应用响应。</dd></div>
+          <div><dt>隔离上下文</dt><dd>按会话拆分工作，每个会话独立保存记录、Scope 与状态，全部存于本机。</dd></div>
+          <div><dt>查看发现项</dt><dd>被动检测标记已捕获流量中的潜在问题，包括敏感数据泄露与安全响应头配置问题。</dd></div>
+          <div><dt>编解码与转换</dt><dd>无需离开应用即可编解码、计算哈希和检查 JWT；Fuzzer 支持基于 payload 的测试。</dd></div>
+          <div><dt>终端协同</dt><dd>自带的 <code>sniper-cli</code> 为脚本和编程代理提供 JSON 优先访问。<a href="#ai-workflow">查看 AI Agent 如何使用 Sniper。</a></dd></div>
+        </dl>
+        <div class="source-note"><span>MIT 许可。</span><a href="https://github.com/sm1ee/Sniper">查看源码 <span aria-hidden="true">↗</span></a></div>
+      </div>
+    </section>
+    <section class="ai-section wrap section-space" id="ai-workflow" aria-labelledby="ai-title">
+      <div class="ai-workflow">
+        <div class="section-intro">
+          <p class="eyebrow">搭配编程代理</p><h2 id="ai-title">在 Claude Code 或 Codex 中<br>读取已捕获流量</h2>
+          <p>Claude Code 或 Codex 可直接以 Sniper 捕获的请求为上下文。代理独立运行，通过自带的 <code>sniper-cli</code> 从本地会话读取结构化 JSON。</p>
+          <div class="integration-links"><a class="text-link" href="integrations/claude-code">Claude Code 配置 <span aria-hidden="true">↗</span></a><a class="text-link" href="integrations/codex">Codex 配置 <span aria-hidden="true">↗</span></a></div>
+        </div>
+        <ol class="steps">
+          <li><span class="step-number" aria-hidden="true">01</span><div><h3>捕获测试流量</h3><p>打开 Sniper 并浏览你有权测试的应用。保持 Sniper 运行，以便代理读取会话中的捕获记录。</p></div></li>
+          <li><span class="step-number" aria-hidden="true">02</span><div><h3>安装可选的 Sniper 技能</h3><p>单独配置好 Claude Code 或 Codex（含登录）。确保终端可用 <code>sniper-cli</code>，再按集成指南安装 <code>sniper-operator</code>。该技能只提供操作说明，不会安装或登录 AI 应用。</p></div></li>
+          <li><span class="step-number" aria-hidden="true">03</span><div><h3>直接询问已捕获请求</h3><p>可以这样问：“汇总当前会话里的失败请求，并解释我选定的那条响应。”代理会用 CLI 列出记录、读取所选请求和响应详情，再协助分析行为或整理调试笔记。</p></div></li>
+        </ol>
+      </div>
+      <aside class="ai-data-note" aria-labelledby="ai-data-title"><h3 id="ai-data-title">代理能看到什么</h3><p>会话保存在本机，但外部代理读取的记录会进入其上下文，并可能发往对应的模型服务商或写入对话记录。捕获内容可能包含 Cookie、令牌和个人数据，Sniper 不会自动脱敏。请使用专用会话，并仅放入可共享的测试数据。</p></aside>
+    </section>
+    <section class="download-section wrap section-space" id="download" aria-labelledby="download-title">
+      <div class="section-heading"><div><p class="eyebrow">下载</p><h2 id="download-title">下载 Sniper</h2></div><p>选择你的平台。发布文件与 SHA-256 校验和均发布在 GitHub。</p></div>
+      <div class="downloads">
+        <article class="download-option" aria-labelledby="mac-title">
+          <div class="download-title"><h3 id="mac-title">macOS</h3><span>Apple silicon + Intel</span></div>
+          <p>用 Homebrew 安装，同时会把自带的 <code>sniper-cli</code> 加入 PATH。</p>
+          <pre tabindex="0" aria-label="Homebrew 安装命令"><code>brew install --cask sm1ee/tap/sniper</code></pre>
+          <p class="install-alternative">或从最新发布页下载通用 <strong>.dmg</strong>，将 Sniper 拖入 Applications。</p>
+          <a class="button button-outline" href="https://github.com/sm1ee/Sniper/releases/latest">macOS 发布文件 <span aria-hidden="true">↗</span></a>
+          <p class="install-note">应用为临时签名（ad-hoc signed），未经公证。macOS 可能要求你在“系统设置 → 隐私与安全性 → 仍要打开（Open Anyway）”中放行。</p>
+        </article>
+        <article class="download-option" aria-labelledby="windows-title">
+          <div class="download-title"><h3 id="windows-title">Windows</h3><span>Windows 10 / 11 · x64</span></div>
+          <p>选择 <strong>-setup.exe</strong> 做单用户安装，或完整解压便携版 <strong>.zip</strong> 后打开 <code>sniper-desktop.exe</code>。</p>
+          <p class="windows-runtime">桌面应用依赖 <a href="https://developer.microsoft.com/en-us/microsoft-edge/webview2/">WebView2 Evergreen Runtime</a> 与 <a href="https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist">Microsoft Visual C++ v14 Redistributable</a>，安装包未内置这两项。</p>
+          <a class="button button-outline" href="https://github.com/sm1ee/Sniper/releases/latest">Windows 发布文件 <span aria-hidden="true">↗</span></a>
+          <p class="install-note">Windows 发布包未做签名，运行前请核对对应的 .sha256 文件。<a href="https://github.com/sm1ee/Sniper/blob/main/packaging/windows/README.md">Windows 安装说明 <span aria-hidden="true">↗</span></a></p>
+        </article>
+      </div>
+      <div class="release-note"><span>Linux · Debian 13 x86_64（X11）：发布页提供 <strong>.deb</strong> 与便携版 <strong>.tar.gz</strong> 及对应校验和。</span><a href="https://github.com/sm1ee/Sniper/blob/main/packaging/linux/README.md">Linux 安装说明 <span aria-hidden="true">↗</span></a></div>
+      <div class="release-note"><span>已安装旧版？更新前请先查看发布说明。</span><a href="https://github.com/sm1ee/Sniper/releases">全部版本 <span aria-hidden="true">↗</span></a></div>
+    </section>
+    <section class="docs-section wrap section-space" id="docs" aria-labelledby="docs-title">
+      <div class="section-intro"><p class="eyebrow">文档</p><h2 id="docs-title">文档</h2><p>从代理基础用法开始，再看 CLI、集成指南与架构说明。</p></div>
+      <ul class="docs-list">
+        <li><a href="guides/http-debugging"><span><strong>调试 HTTP</strong><small>捕获、过滤 Scope、检查与重放</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="guides/cli"><span><strong>使用 sniper-cli</strong><small>PATH 配置、JSON 命令、会话端口与技能</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="integrations/claude-code"><span><strong>Claude Code 集成</strong><small>安装仓库自带的 Agent 技能</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="integrations/codex"><span><strong>Codex 集成</strong><small>在编程代理中调用 CLI</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="guides/agent-harness"><span><strong>在 Agent Harness 中使用</strong><small>输入、输出与数据边界</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="architecture"><span><strong>架构设计</strong><small>模块划分与背后的取舍</small></span><span aria-hidden="true">↗</span></a></li>
+      </ul>
+    </section>
+  </main>
+  <footer class="site-footer wrap">
+    <a class="wordmark" href="./" aria-label="Sniper 首页">Sniper<span class="brand-dot" aria-hidden="true">.</span></a><p>面向 Web 安全测试的拦截代理。</p>
+    <div class="footer-langs" aria-label="语言"><a href="../" hreflang="en" lang="en">English</a><a href="../ko/" hreflang="ko" lang="ko">한국어</a><a href="../ja/" hreflang="ja" lang="ja">日本語</a><span aria-current="page">简体中文</span><a href="../es/" hreflang="es" lang="es">Español</a></div>
+    <div><a href="https://github.com/sm1ee/Sniper/blob/main/LICENSE">MIT 许可</a><a href="https://github.com/sm1ee/Sniper/issues">提交问题 <span aria-hidden="true">↗</span></a></div>
+  </footer>
+</body>
+</html>

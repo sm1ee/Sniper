@@ -1,5 +1,7 @@
 # Using Sniper from Claude Code
 
+**English** · [한국어](../ko/integrations/claude-code.md) · [日本語](../ja/integrations/claude-code.md) · [简体中文](../zh-cn/integrations/claude-code.md) · [Español](../es/integrations/claude-code.md)
+
 Claude Code drives Sniper through [`sniper-cli`](../guides/cli.md), not the
 UI. A bundled skill teaches it the commands, that writes need `--dry-run` before
 `--yes`, and that captures carry real credentials.

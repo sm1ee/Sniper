@@ -1,5 +1,7 @@
 # Debugging HTTP with Sniper
 
+**English** · [한국어](../ko/guides/http-debugging.md) · [日本語](../ja/guides/http-debugging.md) · [简体中文](../zh-cn/guides/http-debugging.md) · [Español](../es/guides/http-debugging.md)
+
 Sniper is an intercepting proxy. This guide shows how to see what a client sent
 through it, what came back, and what happens when you change a request. The
 desktop UI and `sniper-cli` drive the same running process.

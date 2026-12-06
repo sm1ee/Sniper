@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e8dfca">
+  <title>Sniper — Webセキュリティテスト向けインターセプトプロキシ</title>
+  <meta name="description" content="macOS・Windows・Linux向けのオープンソースデスクトップWebプロキシ。HTTP・HTTPS・WebSocketトラフィックを検査・リプレイし、作業をローカルセッションに保存します。">
+  <meta property="og:title" content="Sniper — Webセキュリティテスト向けインターセプトプロキシ">
+  <meta property="og:description" content="オープンソースのデスクトップWebプロキシ。ネイティブアプリとJSONファーストのCLIでキャプチャ・検査・リプレイを行います。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://smlee.io/Sniper/ja/">
+  <meta property="og:image" content="https://smlee.io/Sniper/assets/sniper-logo-wide.png">
+  <meta property="og:image:alt" content="Sniperのクマのマスコットとワードマーク">
+  <link rel="canonical" href="https://smlee.io/Sniper/ja/">
+  <link rel="alternate" hreflang="en" href="https://smlee.io/Sniper/">
+  <link rel="alternate" hreflang="ko" href="https://smlee.io/Sniper/ko/">
+  <link rel="alternate" hreflang="ja" href="https://smlee.io/Sniper/ja/">
+  <link rel="alternate" hreflang="zh-CN" href="https://smlee.io/Sniper/zh-cn/">
+  <link rel="alternate" hreflang="es" href="https://smlee.io/Sniper/es/">
+  <link rel="alternate" hreflang="x-default" href="https://smlee.io/Sniper/">
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/site.css?v=39e44aeec03b">
+</head>
+<body>
+  <a class="skip-link" href="#main">本文へスキップ</a>
+  <header class="site-header wrap">
+    <a class="wordmark" href="./" aria-label="Sniperホーム">Sniper<span class="brand-dot" aria-hidden="true">.</span></a>
+    <nav aria-label="メインナビゲーション">
+      <a href="#workflow">手順</a><a href="#ai-workflow">AI連携</a><a href="#download">ダウンロード</a><a href="#docs">ドキュメント</a>
+      <a class="nav-source" href="https://github.com/sm1ee/Sniper">GitHub <span aria-hidden="true">↗</span></a>
+      <details class="lang-menu">
+        <summary aria-label="言語">JA</summary>
+        <div class="lang-menu-list" role="menu">
+          <a href="../" hreflang="en" lang="en">English</a>
+          <a href="../ko/" hreflang="ko" lang="ko">한국어</a>
+          <span aria-current="page">日本語</span>
+          <a href="../zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a>
+          <a href="../es/" hreflang="es" lang="es">Español</a>
+        </div>
+      </details>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="small-rule" aria-hidden="true"></span> オープンソースWebプロキシ</p>
+        <h1 id="hero-title">Webテストのための<br>インターセプトプロキシ</h1>
+        <p class="hero-description">Sniperはテスト対象アプリのHTTP・HTTPS・WebSocketトラフィックをキャプチャし、保留・編集・リプレイできます。</p>
+        <div class="hero-actions"><a class="button" href="#download">Sniperを入手 <span aria-hidden="true">↓</span></a><a class="text-link" href="guides/http-debugging">ガイドを読む <span aria-hidden="true">↗</span></a></div>
+        <p class="platform-note">macOS · Windows · Linux &nbsp; / &nbsp; Rust製 · MITライセンス</p>
+      </div>
+      <aside class="hero-brand" aria-label="Sniperについて">
+        <img src="../assets/sniper-logo-wide.png" alt="Sniperのクマのマスコットとワードマーク" width="600" height="333" fetchpriority="high">
+        <div class="brand-note"><span>単一のRustバイナリ、<br>UI内蔵</span><span class="brand-index" aria-hidden="true">HTTP<br>HTTPS<br>WS</span></div>
+      </aside>
+    </section>
+    <div class="principles wrap" aria-label="概要">
+      <p><span>01</span> ネイティブデスクトップアプリ</p><p><span>02</span> セッションをローカル保存</p><p><span>03</span> スクリプト可能なCLI</p>
+    </div>
+    <figure class="product-preview wrap">
+      <a class="preview-image" href="../assets/sniper-v0.4.0-http.jpg" aria-label="Sniper v0.4.0 HTTP履歴のフルサイズ画像を表示">
+        <img src="../assets/sniper-v0.4.0-http.jpg" alt="example.comの合成トラフィックを表示したSniper v0.4.0。ピン留めセッションと2つのグループを持つセッション一覧、CaptureとHTTPの選択状態、タグ付けされたPOST /v1/cartリクエスト、下部にリクエストとレスポンスのインスペクタを表示。" width="1152" height="720" loading="lazy">
+      </a>
+      <figcaption><span>ワークスペース</span><span>v0.4.0 · example.comの合成トラフィック · <a href="../assets/sniper-v0.4.0-http.jpg">フル画像を表示 ↗</a></span></figcaption>
+    </figure>
+    <figure class="product-preview wrap">
+      <a class="preview-image" href="../assets/sniper-v0.4.0-map.jpg" aria-label="Sniper v0.4.0 Service Mapのフルサイズ画像を表示">
+        <img src="../assets/sniper-v0.4.0-map.jpg" alt="同じトラフィックのMapツール。ブラウザとcurlクライアント、ショップのページ・API・サインイン・CDNオリジンと各サーバー・フレームワーク・サインイン情報、インスペクタに表示されたwww.example.comのエンドポイント。" width="1152" height="720" loading="lazy">
+      </a>
+      <figcaption><span>マップ</span><span>v0.4.0 · 同じトラフィックのService Map · <a href="../assets/sniper-v0.4.0-map.jpg">フル画像を表示 ↗</a></span></figcaption>
+    </figure>
+    <section class="tour wrap section-space" id="tour" aria-labelledby="tour-title">
+      <div class="section-intro"><p class="eyebrow">スクリーンショット</p><h2 id="tour-title">各ツールの画面</h2><p>Sniper v0.4.0でexample.comの合成トラフィックをキャプチャした画面です。</p></div>
+      <div class="tour-grid">
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-session.jpg"><img src="../assets/sniper-v0.4.0-session.jpg" alt="セッション一覧の横に表示されたSession画面。開いているセッションのリクエスト数、Findings、最終キャプチャ、サイズ、スコープ、主要ホスト、ピン留めされたReplayタブ、Replaceルール、手動スキャン、重要度別Findingsを表示。一覧にはピン留めセッション、2つのグループ、Default、各セッションの受信ポートを表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Session</strong>開く前に各セッションの内容を確認：サイズ、リクエスト、Findings、スコープ、ピン、ルール、スキャン。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-replay.jpg"><img src="../assets/sniper-v0.4.0-replay.jpg" alt="Cart total checkという名前のピン留めタブを開いたReplay画面。左にPOST /v1/cartリクエスト、右に201 JSONレスポンスを表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Replay</strong>キャプチャしたリクエストを編集して再送し、隣でレスポンスを確認。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-scan.jpg"><img src="../assets/sniper-v0.4.0-scan.jpg" alt="Scan ▸ Active Scan画面。ライブラリ内の14,224件のNucleiテンプレート、admin.example.comに対する完了済み手動スキャンと3件の一致、一致した/actuator/healthのリクエストとレスポンスを表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Scan ▸ Active Scan</strong>指定ターゲットへNucleiテンプレートを実行し、一致項目では根拠となる通信を表示。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-intercept.jpg"><img src="../assets/sniper-v0.4.0-intercept.jpg" alt="セッション一覧を閉じたIntercept画面。リクエストキューでPOST /v1/cartリクエストを保留し、ヘッダーとJSONボディを編集中で、DropボタンとForwardボタンを表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Intercept</strong>送信前のリクエストを保留して編集し、転送または破棄。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-fuzzer.jpg"><img src="../assets/sniper-v0.4.0-fuzzer.jpg" alt="pageパラメータをマークしたFuzzer画面とステータス順に並べた結果。クォート系ペイロードは500、その他は400を返却。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Fuzzer</strong>マーク位置にペイロードリストを送信し、ステータス・長さ・応答時間を比較。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-findings.jpg"><img src="../assets/sniper-v0.4.0-findings.jpg" alt="パッシブ検査とテンプレート一致のFindings画面。Spring Bootのヘルスエンドポイントを選択し、レスポンス内の一致語句をハイライト表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Findings</strong>パッシブ検査とテンプレート一致の結果を根拠ハイライト付きで表示。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-flow.jpg"><img src="../assets/sniper-v0.4.0-flow.jpg" alt="Map ▸ Flow画面。クライアント、www.example.com、api.example.com、auth.example.orgをレーンとして配置し、ページ読み込みごとのリクエストとリダイレクトを時系列で描画。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Map ▸ Flow</strong>1つのオリジンのリクエストをページ読み込み単位で時系列表示。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-tools.jpg"><img src="../assets/sniper-v0.4.0-tools.jpg" alt="JWTを貼り付けたTools画面。JWTツールが自動で開き、デコード済みのヘッダー・クレームとalg noneバリアントを表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Tools</strong>JWTを貼り付けるとJWTツールが自動で開き、ヘッダーとクレームをデコードして <code>alg: none</code> バリアントを用意。</figcaption></figure>
+      </div>
+    </section>
+    <section class="workflow wrap section-space" id="workflow" aria-labelledby="workflow-title">
+      <div class="section-intro">
+        <p class="eyebrow">はじめに</p><h2 id="workflow-title">最初のキャプチャまで<br>3ステップ</h2>
+        <p>Sniperのブラウザランチャーは、分離されたテスト用プロファイルに対してプロキシ接続と証明書の信頼を自動設定します。</p>
+        <a class="text-link" href="guides/http-debugging#or-open-a-browser-that-is-already-wired">設定済みブラウザについて <span aria-hidden="true">↗</span></a>
+      </div>
+      <ol class="steps">
+        <li><span class="step-number" aria-hidden="true">01</span><div><h3>Sniperをインストールして起動</h3><p>macOSアプリ、Windowsパッケージ、Debianパッケージから選択します。デスクトップのワークスペースと同梱のCLIは同じローカルインスタンスに接続します。</p></div></li>
+        <li><span class="step-number" aria-hidden="true">02</span><div><h3>「Open browser」をクリック</h3><p>インストール済みの対応ブラウザを専用のテスト用プロファイルで開きます。メニューから別ブラウザを選んで既定に設定できます。Sniper自体はブラウザをインストールしません。</p></div></li>
+        <li><span class="step-number" aria-hidden="true">03</span><div><h3>リクエストを追う</h3><p>自身が所有する、またはテスト許可を得たアプリを操作します。リクエストとレスポンスを確認し、スコープを絞って必要なトラフィックをセッションに保存します。</p></div></li>
+      </ol>
+    </section>
+    <section class="tools-section" aria-labelledby="tools-title">
+      <div class="wrap section-space">
+        <div class="tools-heading"><p class="eyebrow">ツール</p><h2 id="tools-title">各ツールの役割</h2><p>以下のツールはすべて同じキャプチャ済みトラフィックに対して動作します。</p></div>
+        <dl class="tool-list">
+          <div><dt>キャプチャと検査</dt><dd>HTTP・HTTPS履歴をWebSocketトラフィックと並べて確認します。スコープフィルタとサイトマップで対象を絞れます。</dd></div>
+          <div><dt>InterceptとReplay</dt><dd>リクエストを一時停止して編集・転送します。記録済みリクエストを再送し、アプリの応答を比較できます。</dd></div>
+          <div><dt>コンテキストの分離</dt><dd>記録・スコープ・状態をセッション単位で分け、ローカルマシンに保存します。</dd></div>
+          <div><dt>Findingsの確認</dt><dd>パッシブ検査が、機密データやセキュリティヘッダーの設定不備など潜在的な問題を検出します。</dd></div>
+          <div><dt>デコードと変換</dt><dd>アプリ内でデコード、エンコード、ハッシュ計算、JWT検査を行えます。ペイロード送信にはFuzzerを使います。</dd></div>
+          <div><dt>ターミナルからの操作</dt><dd>同梱の <code>sniper-cli</code> がスクリプトやコーディングエージェント向けのJSONインターフェースを提供します。<a href="#ai-workflow">AIエージェントからの使い方を見る。</a></dd></div>
+        </dl>
+        <div class="source-note"><span>MITライセンス。</span><a href="https://github.com/sm1ee/Sniper">ソースコードを読む <span aria-hidden="true">↗</span></a></div>
+      </div>
+    </section>
+    <section class="ai-section wrap section-space" id="ai-workflow" aria-labelledby="ai-title">
+      <div class="ai-workflow">
+        <div class="section-intro">
+          <p class="eyebrow">コーディングエージェント連携</p><h2 id="ai-title">キャプチャしたトラフィックを<br>Claude CodeやCodexで扱う</h2>
+          <p>Claude CodeやCodexはSniperのキャプチャ済みリクエストをコンテキストとして参照できます。エージェントは別プロセスで動作し、同梱の <code>sniper-cli</code> 経由で構造化JSONとしてローカルセッションを読み取ります。</p>
+          <div class="integration-links"><a class="text-link" href="integrations/claude-code">Claude Codeの設定 <span aria-hidden="true">↗</span></a><a class="text-link" href="integrations/codex">Codexの設定 <span aria-hidden="true">↗</span></a></div>
+        </div>
+        <ol class="steps">
+          <li><span class="step-number" aria-hidden="true">01</span><div><h3>テストトラフィックをキャプチャ</h3><p>Sniperを開き、所有または許可されたアプリを操作します。エージェントがセッション内の記録を読めるよう、Sniperを起動したままにします。</p></div></li>
+          <li><span class="step-number" aria-hidden="true">02</span><div><h3>Sniperスキルを追加（任意）</h3><p>Claude CodeまたはCodexを別途セットアップしてサインインします。ターミナルから <code>sniper-cli</code> を実行できる状態にし、連携ガイドに沿って <code>sniper-operator</code> を導入します。スキルは操作手順を追加するだけで、AIアプリのインストールやサインインは行いません。</p></div></li>
+          <li><span class="step-number" aria-hidden="true">03</span><div><h3>キャプチャ済みリクエストについて尋ねる</h3><p>例：「このセッションで失敗したリクエストを要約し、私が選んだレスポンスの挙動を説明して」。エージェントはCLIで一覧と指定の詳細を読み取り、挙動の説明やデバッグメモ作成を手伝います。</p></div></li>
+        </ol>
+      </div>
+      <aside class="ai-data-note" aria-labelledby="ai-data-title"><h3 id="ai-data-title">エージェントに見えるデータ</h3><p>セッションはローカルに保存されますが、外部エージェントが読み取ったレコードはそのコンテキストに入り、モデル提供元やトランスクリプトへ送られる可能性があります。キャプチャにはCookie・トークン・個人情報が含まれることがあり、Sniperは自動でマスクしません。共有しても問題ないテストデータ用の専用セッションを使ってください。</p></aside>
+    </section>
+    <section class="download-section wrap section-space" id="download" aria-labelledby="download-title">
+      <div class="section-heading"><div><p class="eyebrow">ダウンロード</p><h2 id="download-title">Sniperをダウンロード</h2></div><p>利用環境を選んでください。リリースファイルとSHA-256チェックサムはGitHubで公開しています。</p></div>
+      <div class="downloads">
+        <article class="download-option" aria-labelledby="mac-title">
+          <div class="download-title"><h3 id="mac-title">macOS</h3><span>Apple Silicon + Intel</span></div>
+          <p>Homebrewでインストールします。同梱の <code>sniper-cli</code> もPATHに追加されます。</p>
+          <pre tabindex="0" aria-label="Homebrewインストールコマンド"><code>brew install --cask sm1ee/tap/sniper</code></pre>
+          <p class="install-alternative">または最新リリースからユニバーサル <strong>.dmg</strong> をダウンロードし、Sniperをアプリケーションフォルダへドラッグします。</p>
+          <a class="button button-outline" href="https://github.com/sm1ee/Sniper/releases/latest">macOSリリースファイル <span aria-hidden="true">↗</span></a>
+          <p class="install-note">アプリはアドホック署名のみで公証されていません。macOSでは「システム設定 → プライバシーとセキュリティ → このまま開く」での許可が必要になる場合があります。</p>
+        </article>
+        <article class="download-option" aria-labelledby="windows-title">
+          <div class="download-title"><h3 id="windows-title">Windows</h3><span>Windows 10 / 11 · x64</span></div>
+          <p>ユーザー単位でインストールする <strong>-setup.exe</strong> を選ぶか、ポータブル版 <strong>.zip</strong> をすべて展開して <code>sniper-desktop.exe</code> を開きます。</p>
+          <p class="windows-runtime">デスクトップアプリには <a href="https://developer.microsoft.com/en-us/microsoft-edge/webview2/">WebView2 Evergreen Runtime</a> と <a href="https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist">Microsoft Visual C++ v14 再頒布可能パッケージ</a> が必要です。これらは同梱されていません。</p>
+          <a class="button button-outline" href="https://github.com/sm1ee/Sniper/releases/latest">Windowsリリースファイル <span aria-hidden="true">↗</span></a>
+          <p class="install-note">Windowsリリースは未署名です。実行前に付属の .sha256 ファイルで照合してください。<a href="https://github.com/sm1ee/Sniper/blob/main/packaging/windows/README.md">Windowsセットアップノート <span aria-hidden="true">↗</span></a></p>
+        </article>
+      </div>
+      <div class="release-note"><span>Linux · Debian 13 x86_64（X11）：<strong>.deb</strong> とポータブル版 <strong>.tar.gz</strong>、および各チェックサムをリリースページで配布しています。</span><a href="https://github.com/sm1ee/Sniper/blob/main/packaging/linux/README.md">Linuxインストールノート <span aria-hidden="true">↗</span></a></div>
+      <div class="release-note"><span>すでにインストール済みですか？更新前にリリースノートを確認してください。</span><a href="https://github.com/sm1ee/Sniper/releases">すべてのリリース <span aria-hidden="true">↗</span></a></div>
+    </section>
+    <section class="docs-section wrap section-space" id="docs" aria-labelledby="docs-title">
+      <div class="section-intro"><p class="eyebrow">ドキュメント</p><h2 id="docs-title">ドキュメント</h2><p>プロキシの基本手順から始め、CLI、エージェント連携、アーキテクチャへと進めます。</p></div>
+      <ul class="docs-list">
+        <li><a href="guides/http-debugging"><span><strong>HTTPデバッグ</strong><small>キャプチャ、スコープ、検査、リプレイ</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="guides/cli"><span><strong>sniper-cliの使い方</strong><small>PATH設定、JSONコマンド、セッションポート、スキル</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="integrations/claude-code"><span><strong>Claude Code連携</strong><small>リポジトリのエージェントスキルを導入</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="integrations/codex"><span><strong>Codex連携</strong><small>コーディングエージェントからCLIを実行</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="guides/agent-harness"><span><strong>エージェントハーネスでの利用</strong><small>入出力とデータ境界</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="architecture"><span><strong>アーキテクチャ</strong><small>構成要素と設計判断</small></span><span aria-hidden="true">↗</span></a></li>
+      </ul>
+    </section>
+  </main>
+  <footer class="site-footer wrap">
+    <a class="wordmark" href="./" aria-label="Sniperホーム">Sniper<span class="brand-dot" aria-hidden="true">.</span></a><p>Webセキュリティテスト向けインターセプトプロキシ。</p>
+    <div class="footer-langs" aria-label="言語"><a href="../" hreflang="en" lang="en">English</a><a href="../ko/" hreflang="ko" lang="ko">한국어</a><span aria-current="page">日本語</span><a href="../zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a><a href="../es/" hreflang="es" lang="es">Español</a></div>
+    <div><a href="https://github.com/sm1ee/Sniper/blob/main/LICENSE">MITライセンス</a><a href="https://github.com/sm1ee/Sniper/issues">Issueを報告 <span aria-hidden="true">↗</span></a></div>
+  </footer>
+</body>
+</html>

@@ -13,8 +13,14 @@
   <meta property="og:image" content="https://smlee.io/Sniper/assets/sniper-logo-wide.png">
   <meta property="og:image:alt" content="Sniper's bear mascot and wordmark">
   <link rel="canonical" href="https://smlee.io/Sniper/">
+  <link rel="alternate" hreflang="en" href="https://smlee.io/Sniper/">
+  <link rel="alternate" hreflang="ko" href="https://smlee.io/Sniper/ko/">
+  <link rel="alternate" hreflang="ja" href="https://smlee.io/Sniper/ja/">
+  <link rel="alternate" hreflang="zh-CN" href="https://smlee.io/Sniper/zh-cn/">
+  <link rel="alternate" hreflang="es" href="https://smlee.io/Sniper/es/">
+  <link rel="alternate" hreflang="x-default" href="https://smlee.io/Sniper/">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="assets/site.css?v=1c3892c09c64">
+  <link rel="stylesheet" href="assets/site.css?v=39e44aeec03b">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -23,6 +29,16 @@
     <nav aria-label="Main navigation">
       <a href="#workflow">The workflow</a><a href="#ai-workflow">With AI</a><a href="#download">Download</a><a href="#docs">Docs</a>
       <a class="nav-source" href="https://github.com/sm1ee/Sniper">GitHub <span aria-hidden="true">↗</span></a>
+      <details class="lang-menu">
+        <summary aria-label="Language">EN</summary>
+        <div class="lang-menu-list" role="menu">
+          <span aria-current="page">English</span>
+          <a href="ko/" hreflang="ko" lang="ko">한국어</a>
+          <a href="ja/" hreflang="ja" lang="ja">日本語</a>
+          <a href="zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a>
+          <a href="es/" hreflang="es" lang="es">Español</a>
+        </div>
+      </details>
     </nav>
   </header>
   <main id="main">
@@ -124,7 +140,7 @@
           <p>Choose the <strong>-setup.exe</strong> installer for a per-user installation, or extract the entire portable <strong>.zip</strong> and open <code>sniper-desktop.exe</code>.</p>
           <p class="windows-runtime">The desktop app requires <a href="https://developer.microsoft.com/en-us/microsoft-edge/webview2/">WebView2 Evergreen Runtime</a> and the <a href="https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist">Microsoft Visual C++ v14 Redistributable</a>. These are not bundled.</p>
           <a class="button button-outline" href="https://github.com/sm1ee/Sniper/releases/latest">Windows release files <span aria-hidden="true">↗</span></a>
-          <p class="install-note">Windows releases are unsigned. Check the matching .sha256 file before running. <a href="https://github.com/sm1ee/Sniper/blob/v0.2.12/packaging/windows/README.md">Windows setup notes <span aria-hidden="true">↗</span></a></p>
+          <p class="install-note">Windows releases are unsigned. Check the matching .sha256 file before running. <a href="https://github.com/sm1ee/Sniper/blob/main/packaging/windows/README.md">Windows setup notes <span aria-hidden="true">↗</span></a></p>
         </article>
       </div>
       <div class="release-note"><span>Linux · Debian 13 x86_64 on X11: a <strong>.deb</strong> and a portable <strong>.tar.gz</strong>, with their checksums, on the release page.</span><a href="https://github.com/sm1ee/Sniper/blob/main/packaging/linux/README.md">Linux install notes <span aria-hidden="true">↗</span></a></div>
@@ -134,6 +150,7 @@
       <div class="section-intro"><p class="eyebrow">Docs</p><h2 id="docs-title">Documentation</h2><p>Start with the proxy workflow, then the CLI, the integrations and the architecture.</p></div>
       <ul class="docs-list">
         <li><a href="guides/http-debugging"><span><strong>Debugging HTTP</strong><small>Capture, scope, inspect and replay</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="guides/cli"><span><strong>Using sniper-cli</strong><small>PATH setup, JSON commands, session ports and skills</small></span><span aria-hidden="true">↗</span></a></li>
         <li><a href="integrations/claude-code"><span><strong>Claude Code integration</strong><small>Set up the repository’s agent skill</small></span><span aria-hidden="true">↗</span></a></li>
         <li><a href="integrations/codex"><span><strong>Codex integration</strong><small>Use the CLI from a coding agent</small></span><span aria-hidden="true">↗</span></a></li>
         <li><a href="guides/agent-harness"><span><strong>Inside an agent harness</strong><small>Inputs, outputs and data boundaries</small></span><span aria-hidden="true">↗</span></a></li>
@@ -143,6 +160,7 @@
   </main>
   <footer class="site-footer wrap">
     <a class="wordmark" href="./" aria-label="Sniper home">Sniper<span class="brand-dot" aria-hidden="true">.</span></a><p>Intercepting proxy for web security testing.</p>
+    <div class="footer-langs" aria-label="Languages"><span aria-current="page">English</span><a href="ko/" hreflang="ko" lang="ko">한국어</a><a href="ja/" hreflang="ja" lang="ja">日本語</a><a href="zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a><a href="es/" hreflang="es" lang="es">Español</a></div>
     <div><a href="https://github.com/sm1ee/Sniper/blob/main/LICENSE">MIT license</a><a href="https://github.com/sm1ee/Sniper/issues">Report an issue <span aria-hidden="true">↗</span></a></div>
   </footer>
 </body>

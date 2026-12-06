@@ -17,6 +17,14 @@
 </p>
 
 <p align="center">
+  <strong>English</strong> ·
+  <a href="docs/readme/README.ko.md">한국어</a> ·
+  <a href="docs/readme/README.ja.md">日本語</a> ·
+  <a href="docs/readme/README.zh-CN.md">简体中文</a> ·
+  <a href="docs/readme/README.es.md">Español</a>
+</p>
+
+<p align="center">
   <img src="web/screenshot.png" width="800" alt="Sniper's HTTP history with synthetic example.com traffic: the session list with a pinned session and two groups, a tagged POST /v1/cart request, and its request and response" />
 </p>
 
