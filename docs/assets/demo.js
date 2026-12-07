@@ -38,35 +38,35 @@
       },
     },
     ko: {
-      liveLabel: "직접 써보기",
-      hint: "설치 없이 탭을 눌러 보고, 요청 수정·인터셉트·퍼징·JWT 디코딩을 브라우저에서 바로 체험해 보세요.",
+      liveLabel: "Live demo",
+      hint: "설치 없이 브라우저에서 바로 눌러 볼 수 있습니다. Intercept, Replay, Fuzzer, JWT 디코딩까지 동작합니다.",
       presets: [
-        { id: "http", label: "HTTP 기록" },
-        { id: "intercept", label: "요청 인터셉트" },
-        { id: "replay", label: "수정 후 Replay" },
+        { id: "http", label: "HTTP" },
+        { id: "intercept", label: "Intercept" },
+        { id: "replay", label: "Replay" },
         { id: "map", label: "Service Map" },
-        { id: "fuzzer", label: "Fuzzer 실행" },
+        { id: "fuzzer", label: "Fuzzer" },
         { id: "scan", label: "Active Scan" },
-        { id: "tools", label: "JWT 디코드" },
+        { id: "tools", label: "JWT" },
       ],
-      reset: "초기화",
-      captionLeft: "라이브 데모",
-      captionRight: "v0.4.6 · 합성 example.com 트래픽 · 모든 동작은 브라우저 안에서만 실행됩니다",
+      reset: "Reset",
+      captionLeft: "LIVE DEMO",
+      captionRight: "v0.4.6 · 더미 example.com 트래픽 · 브라우저 안에서만 동작",
       toasts: {
-        reset: "데모 워크스페이스를 초기 상태로 되돌렸습니다.",
-        browserCaptured: "시뮬레이션 브라우저 요청을 HTTP 기록에 캡처했습니다.",
+        reset: "데모를 초기 상태로 되돌렸습니다.",
+        browserCaptured: "브라우저 요청을 HTTP 히스토리에 캡처했습니다.",
         browserIntercepted: "Intercept가 켜져 있어 새 요청이 대기열에 잡혔습니다.",
-        browserPaused: "Capturing이 꺼져 있어 기록에 저장되지 않았습니다.",
-        forwarded: "수정한 요청을 전달하고 HTTP 기록에 반영했습니다.",
-        dropped: "대기 중이던 요청을 드롭했습니다.",
+        browserPaused: "Capturing이 꺼져 있어 히스토리에 저장되지 않았습니다.",
+        forwarded: "수정한 요청을 Forward하고 HTTP 히스토리에 기록했습니다.",
+        dropped: "대기 중이던 요청을 Drop했습니다.",
         copied: "클립보드에 복사했습니다.",
-        sentReplay: "Replay 탭에 요청을 올렸습니다.",
-        sentFuzzer: "Fuzzer에 요청을 올렸습니다.",
+        sentReplay: "Replay 탭으로 보냈습니다.",
+        sentFuzzer: "Fuzzer로 보냈습니다.",
         sentJwt: "JWT를 Tools ▸ JWT로 보냈습니다.",
-        scanDone: "Active Scan 완료: 3개 템플릿이 일치했습니다.",
-        fuzzDone: "Fuzzer 실행 완료: 따옴표 payload에서 500 응답이 발생했습니다.",
+        scanDone: "Active Scan 완료: 3개 템플릿이 매칭되었습니다.",
+        fuzzDone: "Fuzzer 완료: 따옴표 payload에서 500 응답이 반환되었습니다.",
         sessionCreated: "새 데모 세션을 만들었습니다.",
-        rescanDone: "패시브 재스캔이 완료되었습니다.",
+        rescanDone: "Passive 재스캔이 완료되었습니다.",
       },
     },
     ja: {
@@ -1093,7 +1093,7 @@
     return {
       sessions,
       activeSessionId: "shop-checkout",
-      sidebarCollapsed: window.innerWidth <= 1020,
+      sidebarCollapsed: window.innerWidth <= 860,
       topTab: "capture", // scope | capture | map | scan | replay | fuzzer | tools | session
       captureSub: "http", // intercept | http | replace | findings
       mapSub: "origins", // origins | flow
@@ -1831,6 +1831,7 @@
         <aside class="sd-sidebar" aria-label="Sessions">
           <div class="sd-sidebar-actions">
             <button type="button" class="sd-side-action" data-act="new-session">+ New session</button>
+            <button type="button" class="sd-sidebar-close" data-act="close-sidebar" title="Close sessions sidebar" aria-label="Close sessions sidebar">×</button>
           </div>
           <div class="sd-side-list-head">
             <span>List</span>
@@ -2956,6 +2957,11 @@
         <div class="sd-app${state.sidebarCollapsed ? " is-sidebar-collapsed" : ""}" role="region" aria-label="Interactive Sniper workspace">
           <div class="sd-body">
             ${renderSidebar(sess)}
+            ${
+              !state.sidebarCollapsed
+                ? '<button type="button" class="sd-sidebar-backdrop" data-act="close-sidebar" aria-label="Close sessions sidebar" tabindex="-1"></button>'
+                : ""
+            }
             <div class="sd-main">
               <div class="sd-topbar">
                 <div class="sd-nav-left" role="tablist">
@@ -3034,8 +3040,15 @@
           state.sidebarCollapsed = !state.sidebarCollapsed;
           render();
           break;
+        case "close-sidebar":
+          state.sidebarCollapsed = true;
+          render();
+          break;
         case "top-tab":
           state.topTab = target.getAttribute("data-tab");
+          if (window.innerWidth <= 860 && target.closest(".sd-sidebar")) {
+            state.sidebarCollapsed = true;
+          }
           render();
           break;
         case "capture-sub":
@@ -3047,6 +3060,9 @@
           const nextSess = activeSession();
           state.selectedTxId = nextSess.transactions[nextSess.transactions.length - 1]?.id || null;
           state.selectedFindingId = nextSess.findings[0]?.id || null;
+          if (window.innerWidth <= 860) {
+            state.sidebarCollapsed = true;
+          }
           pushEvent("SESSION", `Switched to session "${nextSess.name}"`);
           render();
           break;
@@ -3068,6 +3084,9 @@
           });
           state.activeSessionId = id;
           state.selectedTxId = null;
+          if (window.innerWidth <= 860) {
+            state.sidebarCollapsed = true;
+          }
           pushEvent("SESSION", `Created session "Session ${idx}"`);
           render();
           showToast(t.toasts.sessionCreated);
@@ -3627,6 +3646,11 @@
     });
 
     root.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !state.sidebarCollapsed && window.innerWidth <= 860) {
+        state.sidebarCollapsed = true;
+        render();
+        return;
+      }
       if (state.topTab !== "capture" || state.captureSub !== "http") return;
       if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
       if (ev.target && /INPUT|TEXTAREA|SELECT/.test(ev.target.tagName)) return;
@@ -3637,6 +3661,16 @@
       if (next !== idx) {
         ev.preventDefault();
         state.selectedTxId = rows[next].id;
+        render();
+      }
+    });
+
+    let lastDrawerMode = window.innerWidth <= 860;
+    window.addEventListener("resize", () => {
+      const nextDrawerMode = window.innerWidth <= 860;
+      if (nextDrawerMode !== lastDrawerMode) {
+        lastDrawerMode = nextDrawerMode;
+        state.sidebarCollapsed = nextDrawerMode;
         render();
       }
     });
