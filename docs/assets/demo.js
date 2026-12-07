@@ -1189,6 +1189,9 @@
       ],
       activeReplayTabId: "rt-1",
       replayResMode: "pretty",
+      replayReqMode: "pretty",
+      replayReqSearch: "",
+      replayResSearch: "",
       // Fuzzer state
       fuzzScheme: "HTTPS",
       fuzzHost: "api.example.com",
@@ -1776,26 +1779,35 @@
     // View Renderers
     // -------------------------------------------------------------------------
     function renderSidebar(sess) {
-      const groups = ["Pinned", "Shop", "Bank", "Default"];
-      let listHtml = "";
-      for (const g of groups) {
-        const items = state.sessions.filter((s) => s.group === g);
-        if (!items.length) continue;
-        listHtml += `<div class="sd-group-label"><span>${esc(g)}</span></div>`;
-        for (const s of items) {
-          const isAct = s.id === sess.id;
-          const dot = s.cli
-            ? `<span class="sd-sess-dot is-cli" title="Created by CLI">✳</span>`
-            : `<span class="sd-sess-dot${s.active ? "" : " is-idle"}"></span>`;
-          const sub = s.scope.include.join(", ") || "all hosts";
-          listHtml += `
+      const folderIcon =
+        '<svg class="sd-folder-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.75 3.5h4.1l1.4 1.5h7v7.75a.75.75 0 0 1-.75.75H2.5a.75.75 0 0 1-.75-.75z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M1.75 7h12.5" stroke="currentColor" stroke-width="1.2"/></svg>';
+      const sessionRow = (s) => {
+        const isAct = s.id === sess.id;
+        const dot = s.cli
+          ? `<span class="sd-sess-dot is-cli" title="Created by CLI">✳</span>`
+          : `<span class="sd-sess-dot${s.active ? "" : " is-idle"}"></span>`;
+        const sub = s.scope.include.join(", ") || "all hosts";
+        return `
             <button type="button" class="sd-session-row${isAct ? " is-active" : ""}" data-act="select-session" data-id="${esc(s.id)}">
               ${dot}
               <span class="sd-sess-name">${esc(s.name)}</span>
               <span class="sd-sess-port">${s.port ? ":" + s.port : ""}</span>
               <span class="sd-sess-sub">${esc(sub)}</span>
             </button>`;
-        }
+      };
+      // Laid out as the app's list is: pinned sessions on top, then a Sessions
+      // section whose groups are folders with their own + and Default last.
+      let listHtml = "";
+      const pinned = state.sessions.filter((s) => s.group === "Pinned");
+      if (pinned.length) {
+        listHtml += `<div class="sd-section-label">Pinned <span aria-hidden="true">▾</span></div>`;
+        listHtml += pinned.map(sessionRow).join("");
+      }
+      listHtml += `<div class="sd-section-label">Sessions <span aria-hidden="true">▾</span></div>`;
+      for (const g of ["Shop", "Bank", "Default"]) {
+        const items = state.sessions.filter((s) => s.group === g);
+        listHtml += `<div class="sd-group-label">${folderIcon}<span class="sd-group-name">${esc(g)}</span><button type="button" class="sd-group-add" data-act="new-session" data-group="${esc(g)}" title="New session in ${esc(g)}" aria-label="New session in ${esc(g)}">+</button></div>`;
+        listHtml += `<div class="sd-group-items">${items.map(sessionRow).join("")}</div>`;
       }
       return `
         <aside class="sd-sidebar" aria-label="Sessions">
@@ -2470,6 +2482,21 @@
         </div>`;
     }
 
+    function newReplayTab() {
+      return {
+        id: "rt-" + Date.now(),
+        name: `Tab ${state.replayTabs.length + 1}`,
+        pinned: false,
+        scheme: "HTTPS",
+        host: "api.example.com",
+        port: 443,
+        version: "HTTP/1.1",
+        rawReq: `GET /v1/me HTTP/1.1\nhost: api.example.com\nauthorization: Bearer ${SAMPLE_JWT}`,
+        history: [],
+        historyIdx: -1,
+      };
+    }
+
     function renderReplay() {
       const tab = state.replayTabs.find((x) => x.id === state.activeReplayTabId) || state.replayTabs[0];
       state.activeReplayTabId = tab.id;
@@ -2478,28 +2505,47 @@
         ? formatRawHttp(false, Object.assign({}, cur.res, { body: state.replayResMode === "pretty" ? prettyBody(cur.res.body, cur.res.headers) : cur.res.body }))
         : "";
 
+      const reqMode = state.replayReqMode;
+      const reqLines = tab.rawReq.split("\n").length;
+      // Pretty and Raw stay editable, as in the app: the textarea sits over the
+      // highlighted lines with its own text transparent, so the caret and the
+      // selection are the browser's and the colours are the demo's.
+      const reqBody =
+        reqMode === "hex"
+          ? `<div class="sd-code-box">${renderCodeLines(tab.rawReq, { mode: "hex", search: state.replayReqSearch })}</div>`
+          : `<div class="sd-editor">
+              <div class="sd-editor-inner">
+                <div class="sd-editor-hl" data-hl="replay-req" aria-hidden="true">${renderCodeLines(tab.rawReq, { mode: reqMode, isReq: true, search: state.replayReqSearch })}</div>
+                <textarea class="sd-editor-input" spellcheck="false" data-input="replay-req" aria-label="Request">${esc(tab.rawReq)}</textarea>
+              </div>
+            </div>`;
+
       return `
         <div class="sd-replay-tabs">
-          ${state.replayTabs
-            .map(
-              (rt) => `<button type="button" class="sd-replay-tab${rt.id === tab.id ? " is-active" : ""}" data-act="select-replay-tab" data-id="${esc(rt.id)}">
-                <span>${rt.pinned ? '<span style="color:var(--sd-point);margin-right:4px" aria-hidden="true">◆</span>' : ""}${esc(rt.name)}</span>
-                ${state.replayTabs.length > 1 ? `<span data-act="close-replay-tab" data-id="${esc(rt.id)}" style="opacity:.6">×</span>` : ""}
-              </button>`
-            )
-            .join("")}
-          <button type="button" class="sd-mini-btn" style="margin-bottom:4px" data-act="new-replay-tab" title="New Replay tab">+</button>
+          <div class="sd-replay-tab-list">
+            ${state.replayTabs
+              .map(
+                (rt) => `<div class="sd-replay-tab${rt.id === tab.id ? " is-active" : ""}${rt.pinned ? " is-pinned" : ""}">
+                  <button type="button" class="sd-replay-tab-name" data-act="select-replay-tab" data-id="${esc(rt.id)}">${rt.pinned ? '<span class="sd-replay-tab-pin" aria-hidden="true">\uD83D\uDCCC</span>' : ""}${esc(rt.name)}</button>
+                  <button type="button" class="sd-replay-tab-close" data-act="close-replay-tab" data-id="${esc(rt.id)}" aria-label="Close ${esc(rt.name)}">×</button>
+                </div>`
+              )
+              .join("")}
+          </div>
+          <button type="button" class="sd-icon-btn" data-act="new-replay-tab" title="New Replay tab" aria-label="New Replay tab">+</button>
         </div>
         <div class="sd-toolbar">
-          <button type="button" class="sd-btn is-primary" data-act="replay-send">Send</button>
-          <button type="button" class="sd-btn" data-act="replay-prev"${tab.historyIdx <= 0 ? " disabled" : ""} title="Previous response">‹</button>
-          <button type="button" class="sd-btn" data-act="replay-next"${tab.historyIdx >= tab.history.length - 1 ? " disabled" : ""} title="Next response">›</button>
+          <button type="button" class="sd-btn is-primary" data-act="replay-send" title="Edit quantity or coupon (VIP25 / ADMIN50), then Send">Send</button>
+          <button type="button" class="sd-btn" disabled>Cancel</button>
+          <button type="button" class="sd-btn" data-act="replay-prev"${tab.historyIdx <= 0 ? " disabled" : ""} title="Previous response">&lt;</button>
+          <button type="button" class="sd-btn" data-act="replay-next"${tab.historyIdx >= tab.history.length - 1 ? " disabled" : ""} title="Next response">&gt;</button>
+          <span style="flex:1"></span>
           <select class="sd-select" data-change="replay-scheme">
             <option value="HTTPS"${tab.scheme === "HTTPS" ? " selected" : ""}>HTTPS</option>
             <option value="HTTP"${tab.scheme === "HTTP" ? " selected" : ""}>HTTP</option>
           </select>
-          <input class="sd-input sd-grow" value="${esc(tab.host)}" data-input="replay-host" aria-label="Target host">
-          <input class="sd-input" style="width:66px" value="${esc(tab.port)}" data-input="replay-port" aria-label="Target port">
+          <input class="sd-input sd-replay-host" value="${esc(tab.host)}" data-input="replay-host" aria-label="Target host">
+          <input class="sd-input" style="width:58px;text-align:center" value="${esc(tab.port)}" data-input="replay-port" aria-label="Target port">
           <select class="sd-select" data-change="replay-version">
             <option value="HTTP/1.1"${tab.version === "HTTP/1.1" ? " selected" : ""}>HTTP/1.1</option>
             <option value="HTTP/2"${tab.version === "HTTP/2" ? " selected" : ""}>HTTP/2</option>
@@ -2509,27 +2555,31 @@
           <div class="sd-pane">
             <div class="sd-pane-head">
               <span class="sd-pane-title">Request</span>
-              <span class="sd-meta-text">Try editing <code>quantity</code> or <code>coupon</code> (VIP25 / ADMIN50) and click Send</span>
+              <div class="sd-mode-tabs">
+                ${["pretty", "raw", "hex"]
+                  .map((m) => `<button type="button" class="sd-mode-tab${reqMode === m ? " is-active" : ""}" data-act="replay-req-mode" data-mode="${m}">${m[0].toUpperCase() + m.slice(1)}</button>`)
+                  .join("")}
+              </div>
             </div>
-            <textarea class="sd-textarea" style="border:0;border-radius:0;flex:1" data-input="replay-req">${esc(tab.rawReq)}</textarea>
+            ${reqBody}
             <div class="sd-pane-foot">
-              <span class="sd-meta-text">${tab.rawReq.split("\n").length} lines</span>
-              <span class="sd-meta-text">History ${tab.historyIdx + 1}/${tab.history.length}</span>
+              <input type="search" placeholder="Search request" value="${esc(state.replayReqSearch)}" data-input="replay-req-search">
+              <span class="sd-meta-text" data-meta="replay-req-lines">${reqLines} lines</span>
             </div>
           </div>
           <div class="sd-pane">
             <div class="sd-pane-head">
-              <span class="sd-pane-title">Response ${cur ? `· HTTP ${cur.status}` : ""}</span>
+              <span class="sd-pane-title">Response</span>
               <div class="sd-mode-tabs">
                 ${["pretty", "raw", "hex"]
                   .map((m) => `<button type="button" class="sd-mode-tab${state.replayResMode === m ? " is-active" : ""}" data-act="replay-res-mode" data-mode="${m}">${m[0].toUpperCase() + m.slice(1)}</button>`)
                   .join("")}
               </div>
             </div>
-            <div class="sd-code-box">${renderCodeLines(resText, { mode: state.replayResMode, isReq: false })}</div>
+            <div class="sd-code-box">${renderCodeLines(resText, { mode: state.replayResMode, isReq: false, search: state.replayResSearch })}</div>
             <div class="sd-pane-foot">
+              <input type="search" placeholder="Search response" value="${esc(state.replayResSearch)}" data-input="replay-res-search">
               <span class="sd-meta-text">${cur ? `${resText.split("\n").length} lines · ${cur.durationMs} ms` : "Not sent yet"}</span>
-              ${cur ? `<button type="button" class="sd-mini-btn" data-act="copy-replay-res">Copy response</button>` : ""}
             </div>
           </div>
         </div>`;
@@ -3042,7 +3092,7 @@
           state.sessions.push({
             id,
             name: `Session ${idx}`,
-            group: "Default",
+            group: target.getAttribute("data-group") || "Default",
             port: 18960 + idx,
             active: true,
             cli: false,
@@ -3342,34 +3392,23 @@
           break;
         // Replay
         case "select-replay-tab":
-          if (ev.target.getAttribute("data-act") === "close-replay-tab") break;
           state.activeReplayTabId = target.getAttribute("data-id");
           render();
           break;
         case "close-replay-tab": {
           const cid = target.getAttribute("data-id");
-          if (state.replayTabs.length > 1) {
-            state.replayTabs = state.replayTabs.filter((x) => x.id !== cid);
-            if (state.activeReplayTabId === cid) state.activeReplayTabId = state.replayTabs[0].id;
-            render();
-          }
+          state.replayTabs = state.replayTabs.filter((x) => x.id !== cid);
+          // The app always shows a tab's ×; closing the last one leaves a fresh
+          // tab rather than an empty strip the demo has no screen for.
+          if (!state.replayTabs.length) state.replayTabs.push(newReplayTab());
+          if (state.activeReplayTabId === cid) state.activeReplayTabId = state.replayTabs[0].id;
+          render();
           break;
         }
         case "new-replay-tab": {
-          const nid = "rt-" + Date.now();
-          state.replayTabs.push({
-            id: nid,
-            name: `Tab ${state.replayTabs.length + 1}`,
-            pinned: false,
-            scheme: "HTTPS",
-            host: "api.example.com",
-            port: 443,
-            version: "HTTP/1.1",
-            rawReq: `GET /v1/me HTTP/1.1\nhost: api.example.com\nauthorization: Bearer ${SAMPLE_JWT}`,
-            history: [],
-            historyIdx: -1,
-          });
-          state.activeReplayTabId = nid;
+          const nt = newReplayTab();
+          state.replayTabs.push(nt);
+          state.activeReplayTabId = nt.id;
           render();
           break;
         }
@@ -3406,12 +3445,10 @@
           state.replayResMode = target.getAttribute("data-mode");
           render();
           break;
-        case "copy-replay-res": {
-          const tab = state.replayTabs.find((x) => x.id === state.activeReplayTabId);
-          const cur = tab && tab.history[tab.historyIdx];
-          if (cur) copyText(formatRawHttp(false, cur.res));
+        case "replay-req-mode":
+          state.replayReqMode = target.getAttribute("data-mode");
+          render();
           break;
-        }
         // Fuzzer
         case "fuzz-add-marker": {
           const ta = root.querySelector('[data-input="fuzz-req"]');
@@ -3531,9 +3568,25 @@
         }
         case "replay-req": {
           const tab = state.replayTabs.find((x) => x.id === state.activeReplayTabId);
-          if (tab) tab.rawReq = val;
+          if (tab) {
+            tab.rawReq = val;
+            // Repaint only the layer under the textarea: a full render would
+            // rebuild the textarea on every keystroke.
+            const hl = root.querySelector('[data-hl="replay-req"]');
+            if (hl) hl.innerHTML = renderCodeLines(val, { mode: state.replayReqMode, isReq: true, search: state.replayReqSearch });
+            const meta = root.querySelector('[data-meta="replay-req-lines"]');
+            if (meta) meta.textContent = `${val.split("\n").length} lines`;
+          }
           break;
         }
+        case "replay-req-search":
+          state.replayReqSearch = val;
+          render();
+          break;
+        case "replay-res-search":
+          state.replayResSearch = val;
+          render();
+          break;
         case "fuzz-req":
           state.fuzzRawReq = val;
           break;

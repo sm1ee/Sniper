@@ -185,7 +185,9 @@
   --sd-sev-low: #8cc8a0;
   --sd-sev-info: #8a9bab;
   --sd-sev-high: #e8b88a;
-  --sd-mono: "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  /* The app's own --mono stack (web/styles.css), so code reads in the same face
+     as the screenshots on the same machine. */
+  --sd-mono: "JetBrains Mono", "D2Coding", "Nanum Gothic Coding", "Noto Sans Mono CJK KR", "Apple SD Gothic Neo", "Malgun Gothic", "SF Mono", Menlo, monospace;
   --sd-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
 
   background: var(--sd-bg);
@@ -341,14 +343,61 @@
   padding: 4px 8px 10px;
 }
 
-.sd-group-label {
-  font-size: 10.5px;
+.sd-section-label {
+  font-size: 11px;
   color: var(--sd-dim);
-  padding: 8px 6px 4px;
+  padding: 9px 6px 4px;
+  user-select: none;
+}
+
+.sd-section-label span {
+  font-size: 9px;
+  margin-left: 2px;
+}
+
+.sd-group-label {
+  font-size: 11.5px;
+  color: var(--sd-soft-text);
+  padding: 6px 2px 3px 6px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 7px;
   user-select: none;
+}
+
+.sd-folder-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--sd-dim);
+}
+
+.sd-group-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.sd-group-add {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--sd-dim);
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.sd-group-add:hover {
+  color: var(--sd-text);
+  background: rgba(255, 255, 255, .06);
+}
+
+/* A group's sessions sit under its name, past the folder icon. */
+.sd-group-items {
+  padding-left: 12px;
 }
 
 .sd-session-row {
@@ -386,9 +435,9 @@
   justify-self: center;
 }
 
+/* The app marks a session that is not receiving with nothing at all. */
 .sd-sess-dot.is-idle {
   background: transparent;
-  border: 1px solid #444;
 }
 
 .sd-sess-dot.is-cli {
@@ -973,7 +1022,7 @@
 .sd-code-line {
   display: flex;
   padding: 0 10px 0 0;
-  min-height: 17px;
+  min-height: 1.5em;
 }
 
 .sd-code-line.is-highlight {
@@ -1422,25 +1471,34 @@
 .sd-replay-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 6px 10px 0;
+  gap: 8px;
+  padding: 5px 10px;
   background: var(--sd-shell);
   border-bottom: 1px solid var(--sd-line);
   flex-shrink: 0;
 }
 
+.sd-replay-tab-list {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+/* Matches the app's tab: a rounded pill whose × is a button of its own, red
+   when pinned the way web/styles.css paints .replay-tab.pinned. */
 .sd-replay-tab {
-  appearance: none;
-  border: 1px solid var(--sd-line);
-  border-bottom: 0;
-  background: var(--sd-panel);
-  color: var(--sd-soft-text);
-  padding: 5px 10px;
-  border-radius: 6px 6px 0 0;
-  cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  flex-shrink: 0;
+  height: 26px;
+  border: 1px solid var(--sd-line-strong);
+  border-radius: 7px;
+  background: var(--sd-panel);
+  color: var(--sd-soft-text);
   font-size: 11.5px;
 }
 
@@ -1448,6 +1506,135 @@
   background: #231e18;
   border-color: var(--sd-point-border);
   color: var(--sd-text);
+}
+
+.sd-replay-tab.is-pinned {
+  border-color: rgba(180, 80, 80, 0.25);
+  background: rgba(180, 80, 80, 0.06);
+  color: #a08080;
+}
+
+.sd-replay-tab.is-pinned.is-active {
+  border-color: rgba(200, 90, 90, 0.5);
+  background: rgba(200, 90, 90, 0.18);
+  color: var(--sd-text);
+}
+
+.sd-replay-tab-name,
+.sd-replay-tab-close {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  height: 100%;
+  font: inherit;
+}
+
+.sd-replay-tab-name {
+  padding: 0 9px;
+  white-space: nowrap;
+}
+
+.sd-replay-tab-pin {
+  margin-right: 5px;
+  font-size: 10px;
+}
+
+.sd-replay-tab-close {
+  width: 24px;
+  border-left: 1px solid rgba(255, 255, 255, 0.05);
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0.75;
+}
+
+.sd-replay-tab-close:hover {
+  opacity: 1;
+  border-radius: 0 6px 6px 0;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.sd-icon-btn {
+  appearance: none;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--sd-line-strong);
+  border-radius: 6px;
+  background: var(--sd-panel);
+  color: var(--sd-soft-text);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.sd-icon-btn:hover {
+  color: var(--sd-text);
+}
+
+.sd-replay-host {
+  flex: 0 1 300px;
+  min-width: 120px;
+}
+
+/* The request editor: highlighted lines with a transparent textarea laid over
+   them. Both use the code box's font, line height and gutter so a wrapped line
+   breaks at the same column in each. */
+.sd-editor {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--sd-code);
+}
+
+.sd-editor-inner {
+  position: relative;
+  min-height: 100%;
+  font-family: var(--sd-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.sd-editor-hl {
+  padding: 6px 0;
+  pointer-events: none;
+}
+
+/* A search hit's padding, or a bolder weight in a proportional face, would
+   push the rest of its line past the caret. */
+.sd-editor-hl .sd-tok-hit {
+  padding: 0;
+}
+
+.sd-editor-hl * {
+  font-weight: inherit;
+}
+
+/* Scoped under .sd-app to outrank its textarea rule, whose 12px font and
+   visible colour would put a second copy of the text beside the first. */
+.sd-app .sd-editor-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 6px 10px 6px 34px;
+  border: 0;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: transparent;
+  caret-color: #e6e8ec;
+  font: inherit;
+  outline-offset: -2px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.sd-editor-input::selection {
+  background: rgba(201, 169, 110, 0.32);
 }
 
 .sd-replay-split {
@@ -1799,6 +1986,9 @@
   }
   .sd-pane-foot input {
     max-width: none;
+  }
+  .sd-replay-host {
+    flex: 1 1 100%;
   }
   .sd-split-cols,
   .sd-replay-split,
