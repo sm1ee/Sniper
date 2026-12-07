@@ -25,6 +25,11 @@
 </p>
 
 <p align="center">
+  <a href="https://smlee.io/Sniper/ja/#sniper-demo"><strong>▶ Live demo を試す</strong></a><br/>
+  <sub>インストール不要で、ブラウザ上で Intercept、Replay、Fuzzer などを操作できます。モックデータで動作するため、実際のアプリと異なる場合があります。</sub>
+</p>
+
+<p align="center">
   <img src="../../web/screenshot.png" width="800" alt="example.comの合成トラフィックを表示したSniperのHTTP履歴。ピン留めセッションと2つのグループを持つセッション一覧、タグ付けされたPOST /v1/cartリクエスト、およびそのリクエストとレスポンスを表示" />
 </p>
 

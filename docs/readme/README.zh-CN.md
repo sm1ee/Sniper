@@ -25,6 +25,11 @@
 </p>
 
 <p align="center">
+  <a href="https://smlee.io/Sniper/zh-cn/#sniper-demo"><strong>▶ 试用 Live demo</strong></a><br/>
+  <sub>无需安装，直接在浏览器中体验 Intercept、Replay、Fuzzer 等功能。演示使用模拟数据，可能与实际应用有所不同。</sub>
+</p>
+
+<p align="center">
   <img src="../../web/screenshot.png" width="800" alt="Sniper 使用合成 example.com 流量的 HTTP 历史视图：含一个置顶会话和两个分组的会话列表、一条带标记的 POST /v1/cart 请求及其请求与响应详情" />
 </p>
 

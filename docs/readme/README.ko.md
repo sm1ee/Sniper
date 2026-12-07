@@ -25,6 +25,11 @@
 </p>
 
 <p align="center">
+  <a href="https://smlee.io/Sniper/ko/#sniper-demo"><strong>▶ Live demo 열기</strong></a><br/>
+  <sub>설치 없이 브라우저에서 Intercept, Replay, Fuzzer 등을 직접 눌러 볼 수 있습니다. mock 데이터로 동작하므로 실제 앱과 다를 수 있습니다.</sub>
+</p>
+
+<p align="center">
   <img src="../../web/screenshot.png" width="800" alt="example.com 테스트 트래픽이 담긴 Sniper HTTP 기록 화면: 고정 세션과 그룹이 있는 세션 목록, 태그가 붙은 POST /v1/cart 요청, 아래 요청·응답 상세 패널" />
 </p>
 

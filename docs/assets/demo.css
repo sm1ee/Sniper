@@ -167,10 +167,10 @@
   --sd-elevated: #202020;
   --sd-soft: #262626;
   --sd-code: #101010;
-  --sd-line: #2d2d2d;
+  --sd-line: #303030;
   --sd-line-strong: #3b3b3b;
   --sd-text: #f1f1f1;
-  --sd-soft-text: #c8c8c8;
+  --sd-soft-text: #cacaca;
   --sd-dim: #888888;
   --sd-point: #c9a96e;
   --sd-point-soft: rgba(201, 169, 110, .15);
@@ -185,10 +185,10 @@
   --sd-sev-low: #8cc8a0;
   --sd-sev-info: #8a9bab;
   --sd-sev-high: #e8b88a;
-  /* The app's own --mono stack (web/styles.css), so code reads in the same face
-     as the screenshots on the same machine. */
+  /* The app's own --mono and --sans stacks (web/styles.css), so text reads in
+     the same face as the screenshots on the same machine. */
   --sd-mono: "JetBrains Mono", "D2Coding", "Nanum Gothic Coding", "Noto Sans Mono CJK KR", "Apple SD Gothic Neo", "Malgun Gothic", "SF Mono", Menlo, monospace;
-  --sd-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --sd-sans: "IBM Plex Sans", "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Noto Sans KR", "Nanum Gothic", "Malgun Gothic", "Segoe UI", sans-serif;
 
   background: var(--sd-bg);
   color: var(--sd-text);
@@ -889,9 +889,12 @@
   background: rgba(255, 255, 255, .035);
 }
 
+/* The app outlines the selected row in the point colour over its tint. */
 .sd-table tbody tr.is-selected {
   background: rgba(201, 169, 110, .2);
   color: var(--sd-text);
+  outline: 1px solid var(--sd-point-border);
+  outline-offset: -1px;
 }
 
 .sd-table tbody tr.is-selected td {
@@ -914,15 +917,28 @@
   background: rgba(80, 165, 220, .13);
 }
 
-.sd-m-get { color: var(--sd-method); font-weight: 600; }
-.sd-m-post { color: var(--sd-post); font-weight: 600; }
-.sd-m-opt { color: var(--sd-dim); font-weight: 600; }
-.sd-m-put, .sd-m-del { color: #d88f9a; font-weight: 600; }
+/* Method and status colours are the app's .method-pill and .status-pill-row
+   (web/styles.css). Scoped as deep as the selected row's rule so neither the
+   cell's own colour nor the selection's wins. */
+.sd-table tbody tr td.sd-m-get,
+.sd-m-get { color: #eceff3; font-weight: 600; }
+.sd-table tbody tr td.sd-m-post,
+.sd-m-post { color: #c7a275; font-weight: 600; }
+.sd-table tbody tr td.sd-m-opt,
+.sd-m-opt { color: #eceff3; font-weight: 600; }
+.sd-table tbody tr td.sd-m-put,
+.sd-m-put { color: #9db3cb; font-weight: 600; }
+.sd-table tbody tr td.sd-m-del,
+.sd-m-del { color: #c9979f; font-weight: 600; }
 
-.sd-st-2xx { color: #9fd3b0; }
-.sd-st-3xx { color: #9bc3e2; }
-.sd-st-4xx { color: #e2be84; }
-.sd-st-5xx { color: #e89aa2; font-weight: 600; }
+.sd-table tbody tr td.sd-st-2xx,
+.sd-st-2xx { color: #b0bac6; font-weight: 600; }
+.sd-table tbody tr td.sd-st-3xx,
+.sd-st-3xx { color: #9db3cb; font-weight: 600; }
+.sd-table tbody tr td.sd-st-4xx,
+.sd-st-4xx { color: #c7a275; font-weight: 600; }
+.sd-table tbody tr td.sd-st-5xx,
+.sd-st-5xx { color: #c9979f; font-weight: 600; }
 
 .sd-mod-pill {
   display: inline-block;
@@ -1043,17 +1059,18 @@
   min-width: 0;
   white-space: pre-wrap;
   word-break: break-all;
-  color: #dadde2;
+  color: #cdd2da;
 }
 
-.sd-tok-method { color: #73c991; font-weight: 600; }
+/* Token colours are the app's (--token-* and .token-json-* in web/styles.css). */
+.sd-tok-method { color: #73c991; }
 .sd-tok-ver { color: #808898; }
 .sd-tok-hdr { color: #c9a96e; }
 .sd-tok-url { color: #6cb6d9; }
 .sd-tok-key { color: #c9a96e; }
-.sd-tok-str { color: #a7d4a5; }
-.sd-tok-num { color: #86bde0; }
-.sd-tok-hit { background: rgba(216, 184, 111, .35); color: #fff; border-radius: 2px; padding: 0 2px; }
+.sd-tok-str { color: #e8e8e8; }
+.sd-tok-num { color: #c7a275; }
+.sd-tok-hit { background: rgba(132, 151, 173, .42); box-shadow: inset 0 0 0 1px rgba(170, 190, 214, .72); color: #f5f8fb; border-radius: 4px; padding: 0 1px; }
 
 .sd-pane-foot {
   height: 28px;
@@ -2016,4 +2033,33 @@
     border-top: 1px solid var(--sd-line);
     max-height: 220px;
   }
+}
+
+/* The app sets the response side's code a shade lighter than the request's. */
+.sd-pane + .sd-pane .sd-code-box {
+  background: #141414;
+}
+
+.sd-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  color: var(--sd-dim);
+  text-align: center;
+}
+
+.sd-empty-state strong {
+  color: var(--sd-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.demo-notice {
+  margin: -6px 0 12px;
+  color: var(--muted);
+  font-size: .76rem;
 }

@@ -25,6 +25,11 @@
 </p>
 
 <p align="center">
+  <a href="https://smlee.io/Sniper/es/#sniper-demo"><strong>▶ Prueba la Live demo</strong></a><br/>
+  <sub>Usa Intercept, Replay, Fuzzer y más desde tu navegador, sin instalar nada. Funciona con datos simulados, así que puede diferir de la app real.</sub>
+</p>
+
+<p align="center">
   <img src="../../web/screenshot.png" width="800" alt="Historial HTTP de Sniper con tráfico sintético de example.com: la lista de sesiones con una sesión fijada y dos grupos, una petición POST /v1/cart etiquetada y los paneles de petición y respuesta" />
 </p>
 

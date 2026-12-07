@@ -19,6 +19,8 @@
       liveLabel: "Live demo",
       hint: "Click any tab, edit a request, intercept traffic, fuzz payloads, or decode a JWT — all in your browser.",
       presets: SHARED_PRESETS,
+      notice: "The demo runs on mock data, so its screens and behavior may differ from the real app.",
+      notSimulated: "Not simulated in this demo. Available in the desktop app.",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
       captionRight: "v0.4.6 · sample example.com traffic · runs entirely in your browser",
@@ -43,6 +45,8 @@
       liveLabel: "Live demo",
       hint: "설치 없이 브라우저에서 바로 눌러 볼 수 있습니다. Intercept, Replay, Fuzzer, JWT 디코딩까지 동작합니다.",
       presets: SHARED_PRESETS,
+      notice: "데모는 mock 데이터로 동작하므로 화면과 동작이 실제 앱과 다를 수 있습니다.",
+      notSimulated: "이 데모에서는 동작하지 않습니다. 데스크톱 앱에서 사용할 수 있습니다.",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
       captionRight: "v0.4.6 · 더미 example.com 트래픽 · 브라우저 안에서만 동작",
@@ -67,6 +71,8 @@
       liveLabel: "Live demo",
       hint: "インストール不要でブラウザ上で直接操作できます。Intercept、Replay、Fuzzer、JWTデコードまで動作します。",
       presets: SHARED_PRESETS,
+      notice: "デモはモックデータで動作しているため、画面や動作が実際のアプリと異なる場合があります。",
+      notSimulated: "このデモでは動作しません。デスクトップアプリで利用できます。",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
       captionRight: "v0.4.6 · サンプル example.com トラフィック · ブラウザ内のみで動作",
@@ -91,6 +97,8 @@
       liveLabel: "Live demo",
       hint: "无需安装，直接在浏览器里点击标签体验 Intercept、Replay、Fuzzer 和 JWT 解码。",
       presets: SHARED_PRESETS,
+      notice: "演示使用模拟数据，界面和行为可能与实际应用有所不同。",
+      notSimulated: "此演示未模拟该功能，请在桌面应用中使用。",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
       captionRight: "v0.4.6 · 示例 example.com 流量 · 全部在浏览器本地运行",
@@ -115,6 +123,8 @@
       liveLabel: "Live demo",
       hint: "Pruébalo en tu navegador sin instalar nada: inspecciona peticiones, usa Intercept, Replay, Fuzzer y decodifica JWT.",
       presets: SHARED_PRESETS,
+      notice: "La demo usa datos simulados, así que sus pantallas y su comportamiento pueden diferir de la app real.",
+      notSimulated: "No se simula en esta demo. Disponible en la app de escritorio.",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
       captionRight: "v0.4.6 · tráfico de ejemplo de example.com · todo corre en tu navegador",
@@ -1839,6 +1849,8 @@
                   ? "sd-m-post"
                   : tx.method === "OPTIONS"
                   ? "sd-m-opt"
+                  : tx.method === "DELETE"
+                  ? "sd-m-del"
                   : "sd-m-put";
               const sClass =
                 tx.status >= 500
@@ -2932,6 +2944,12 @@
       if (state.topTab === "fuzzer") return `<div class="sd-view">${renderFuzzer()}</div>`;
       if (state.topTab === "tools") return `<div class="sd-view">${renderTools()}</div>`;
       if (state.topTab === "scope") return `<div class="sd-view">${renderScope(sess)}</div>`;
+      // The app has these tabs; the demo shows them so its bar reads the same,
+      // and says plainly that it does not simulate them.
+      if (state.topTab === "sequence" || state.topTab === "logger") {
+        const name = state.topTab === "sequence" ? "Sequence" : "Logger";
+        return `<div class="sd-view"><div class="sd-empty-state"><strong>${name}</strong><span>${esc(t.notSimulated)}</span></div></div>`;
+      }
       return `<div class="sd-view">${renderSessionOverview(sess)}</div>`;
     }
 
@@ -2959,8 +2977,9 @@
         ["scan", "Scan"],
         ["replay", "Replay"],
         ["fuzzer", "Fuzzer"],
+        ["sequence", "Sequence"],
         ["tools", "Tools"],
-        ["session", "Session"],
+        ["logger", "Logger"],
       ];
 
       root.innerHTML = `
@@ -2974,6 +2993,7 @@
             <button type="button" class="demo-preset-btn demo-reset-btn" data-act="reset-demo">${esc(t.reset)}</button>
           </div>
         </div>
+        <p class="demo-notice">${esc(t.notice)}</p>
         <div class="sd-app${state.sidebarCollapsed ? " is-sidebar-collapsed" : ""}" role="region" aria-label="Interactive Sniper workspace">
           <div class="sd-body">
             ${renderSidebar(sess)}

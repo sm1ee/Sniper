@@ -25,6 +25,11 @@
 </p>
 
 <p align="center">
+  <a href="https://smlee.io/Sniper/#sniper-demo"><strong>▶ Try the live demo</strong></a><br/>
+  <sub>Click through Intercept, Replay, Fuzzer and more in your browser without installing anything. It runs on mock data, so it may differ from the real app.</sub>
+</p>
+
+<p align="center">
   <img src="web/screenshot.png" width="800" alt="Sniper's HTTP history with synthetic example.com traffic: the session list with a pinned session and two groups, a tagged POST /v1/cart request, and its request and response" />
 </p>
 
