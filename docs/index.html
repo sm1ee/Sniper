@@ -21,13 +21,14 @@
   <link rel="alternate" hreflang="x-default" href="https://smlee.io/Sniper/">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/site.css?v=39e44aeec03b">
+  <link rel="stylesheet" href="assets/demo.css?v=1">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header wrap">
     <a class="wordmark" href="./" aria-label="Sniper home">Sniper<span class="brand-dot" aria-hidden="true">.</span></a>
     <nav aria-label="Main navigation">
-      <a href="#workflow">The workflow</a><a href="#ai-workflow">With AI</a><a href="#download">Download</a><a href="#docs">Docs</a>
+      <a href="#sniper-demo">Live demo</a><a href="#workflow">The workflow</a><a href="#ai-workflow">With AI</a><a href="#download">Download</a><a href="#docs">Docs</a>
       <a class="nav-source" href="https://github.com/sm1ee/Sniper">GitHub <span aria-hidden="true">↗</span></a>
       <details class="lang-menu">
         <summary aria-label="Language">EN</summary>
@@ -58,29 +59,27 @@
     <div class="principles wrap" aria-label="At a glance">
       <p><span>01</span> A native desktop app</p><p><span>02</span> Sessions saved locally</p><p><span>03</span> A scriptable CLI</p>
     </div>
-    <figure class="product-preview wrap">
-      <a class="preview-image" href="assets/sniper-v0.4.0-http.jpg" aria-label="View the full Sniper v0.4.0 HTTP history screenshot">
-        <img src="assets/sniper-v0.4.0-http.jpg" alt="Sniper v0.4.0 with synthetic example.com traffic: the session list with a pinned session and two groups, Capture and HTTP selected, a tagged POST /v1/cart request, and the request and response inspectors below." width="1152" height="720" loading="lazy">
-      </a>
-      <figcaption><span>THE WORKSPACE</span><span>v0.4.0 · synthetic example.com traffic · <a href="assets/sniper-v0.4.0-http.jpg">View full image ↗</a></span></figcaption>
-    </figure>
-    <figure class="product-preview wrap">
-      <a class="preview-image" href="assets/sniper-v0.4.0-map.jpg" aria-label="View the full Sniper v0.4.0 Service Map screenshot">
-        <img src="assets/sniper-v0.4.0-map.jpg" alt="The Map tool on the same traffic: the browser and curl clients, the shop's page, API, sign-in and CDN origins with the servers, frameworks and sign-in each one shows, and www.example.com's endpoints in the inspector." width="1152" height="720" loading="lazy">
-      </a>
-      <figcaption><span>THE MAP</span><span>v0.4.0 · the same traffic as a Service Map · <a href="assets/sniper-v0.4.0-map.jpg">View full image ↗</a></span></figcaption>
-    </figure>
+    <section id="sniper-demo" class="demo-section wrap" aria-label="Interactive Sniper workspace">
+      <noscript>
+        <figure class="product-preview">
+          <a class="preview-image" href="assets/sniper-v0.4.0-http.jpg" aria-label="View the full Sniper v0.4.0 HTTP history screenshot">
+            <img src="assets/sniper-v0.4.0-http.jpg" alt="Sniper v0.4.0 with synthetic example.com traffic." width="1152" height="720" loading="lazy">
+          </a>
+          <figcaption><span>THE WORKSPACE</span><span>Enable JavaScript to use the interactive Sniper workspace · <a href="assets/sniper-v0.4.0-http.jpg">View full image ↗</a></span></figcaption>
+        </figure>
+      </noscript>
+    </section>
     <section class="tour wrap section-space" id="tour" aria-labelledby="tour-title">
-      <div class="section-intro"><p class="eyebrow">Screenshots</p><h2 id="tour-title">Each tool</h2><p>Captured from Sniper v0.4.0 with synthetic example.com traffic.</p></div>
+      <div class="section-intro"><p class="eyebrow">Screenshots</p><h2 id="tour-title">Each tool</h2><p>Captured from Sniper v0.4.0 with synthetic example.com traffic — click “Try live” on any card to open it in the interactive workspace above.</p></div>
       <div class="tour-grid">
-        <figure><a class="preview-image" href="assets/sniper-v0.4.0-session.jpg"><img src="assets/sniper-v0.4.0-session.jpg" alt="The session page beside the session list: the open session's requests, findings, last capture and size, its scope, busiest hosts, pinned Replay tab, Replace rule, manual scan and findings by severity. The list has a pinned session, two groups and Default, and shows which sessions receive on which port." width="1152" height="720" loading="lazy"></a><figcaption><strong>Session</strong>What every session holds before you open it: size, requests, findings, scope, pins, rules and scans.</figcaption></figure>
-        <figure><a class="preview-image" href="assets/sniper-v0.4.0-replay.jpg"><img src="assets/sniper-v0.4.0-replay.jpg" alt="Replay with a pinned tab named Cart total check: a POST /v1/cart request on the left and its 201 JSON response on the right." width="1152" height="720" loading="lazy"></a><figcaption><strong>Replay</strong>Edit a captured request, send it again and read the answer beside it.</figcaption></figure>
-        <figure><a class="preview-image" href="assets/sniper-v0.4.0-scan.jpg"><img src="assets/sniper-v0.4.0-scan.jpg" alt="Scan, Active Scan: 14,224 Nuclei templates in the library, a finished manual scan of admin.example.com with three matches, and the matched /actuator/health request and response." width="1152" height="720" loading="lazy"></a><figcaption><strong>Scan ▸ Active Scan</strong>Run Nuclei templates against targets you name; a match opens with the exchange that proved it.</figcaption></figure>
-        <figure><a class="preview-image" href="assets/sniper-v0.4.0-intercept.jpg"><img src="assets/sniper-v0.4.0-intercept.jpg" alt="Intercept, with the session list put away, holding a POST /v1/cart request in the request queue, with its headers and JSON body open for editing and Drop and Forward buttons." width="1152" height="720" loading="lazy"></a><figcaption><strong>Intercept</strong>Hold a request on its way out, edit it, then forward or drop it.</figcaption></figure>
-        <figure><a class="preview-image" href="assets/sniper-v0.4.0-fuzzer.jpg"><img src="assets/sniper-v0.4.0-fuzzer.jpg" alt="The Fuzzer with a marked page parameter and its results sorted by status: quote payloads answered 500, others 400." width="1152" height="720" loading="lazy"></a><figcaption><strong>Fuzzer</strong>Send payload lists at marked positions and compare status, length and timing.</figcaption></figure>
-        <figure><a class="preview-image" href="assets/sniper-v0.4.0-findings.jpg"><img src="assets/sniper-v0.4.0-findings.jpg" alt="Findings from passive checks and template matches, with a Spring Boot health endpoint selected and the matched words highlighted in its response." width="1152" height="720" loading="lazy"></a><figcaption><strong>Findings</strong>Passive checks and template matches, each with its evidence highlighted.</figcaption></figure>
-        <figure><a class="preview-image" href="assets/sniper-v0.4.0-flow.jpg"><img src="assets/sniper-v0.4.0-flow.jpg" alt="Map, Flow: the client, www.example.com, api.example.com and auth.example.org as lanes, with each page load's requests and redirects drawn in time order." width="1152" height="720" loading="lazy"></a><figcaption><strong>Map ▸ Flow</strong>One origin's requests in time order, page load by page load.</figcaption></figure>
-        <figure><a class="preview-image" href="assets/sniper-v0.4.0-tools.jpg"><img src="assets/sniper-v0.4.0-tools.jpg" alt="Tools with a JWT pasted in: the JWT tool opened by itself, with the decoded header and claims and alg none variants." width="1152" height="720" loading="lazy"></a><figcaption><strong>Tools</strong>A pasted JWT opens the JWT tool: header and claims decoded, <code>alg: none</code> variants ready.</figcaption></figure>
+        <figure><a class="preview-image" href="assets/sniper-v0.4.0-session.jpg"><img src="assets/sniper-v0.4.0-session.jpg" alt="The session page beside the session list: the open session's requests, findings, last capture and size, its scope, busiest hosts, pinned Replay tab, Replace rule, manual scan and findings by severity. The list has a pinned session, two groups and Default, and shows which sessions receive on which port." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Session</strong><button type="button" class="tour-try-btn" data-demo-jump="session">Try live ↑</button></div>What every session holds before you open it: size, requests, findings, scope, pins, rules and scans.</figcaption></figure>
+        <figure><a class="preview-image" href="assets/sniper-v0.4.0-replay.jpg"><img src="assets/sniper-v0.4.0-replay.jpg" alt="Replay with a pinned tab named Cart total check: a POST /v1/cart request on the left and its 201 JSON response on the right." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Replay</strong><button type="button" class="tour-try-btn" data-demo-jump="replay">Try live ↑</button></div>Edit a captured request, send it again and read the answer beside it.</figcaption></figure>
+        <figure><a class="preview-image" href="assets/sniper-v0.4.0-scan.jpg"><img src="assets/sniper-v0.4.0-scan.jpg" alt="Scan, Active Scan: 14,224 Nuclei templates in the library, a finished manual scan of admin.example.com with three matches, and the matched /actuator/health request and response." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Scan ▸ Active Scan</strong><button type="button" class="tour-try-btn" data-demo-jump="scan">Try live ↑</button></div>Run Nuclei templates against targets you name; a match opens with the exchange that proved it.</figcaption></figure>
+        <figure><a class="preview-image" href="assets/sniper-v0.4.0-intercept.jpg"><img src="assets/sniper-v0.4.0-intercept.jpg" alt="Intercept, with the session list put away, holding a POST /v1/cart request in the request queue, with its headers and JSON body open for editing and Drop and Forward buttons." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Intercept</strong><button type="button" class="tour-try-btn" data-demo-jump="intercept">Try live ↑</button></div>Hold a request on its way out, edit it, then forward or drop it.</figcaption></figure>
+        <figure><a class="preview-image" href="assets/sniper-v0.4.0-fuzzer.jpg"><img src="assets/sniper-v0.4.0-fuzzer.jpg" alt="The Fuzzer with a marked page parameter and its results sorted by status: quote payloads answered 500, others 400." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Fuzzer</strong><button type="button" class="tour-try-btn" data-demo-jump="fuzzer">Try live ↑</button></div>Send payload lists at marked positions and compare status, length and timing.</figcaption></figure>
+        <figure><a class="preview-image" href="assets/sniper-v0.4.0-findings.jpg"><img src="assets/sniper-v0.4.0-findings.jpg" alt="Findings from passive checks and template matches, with a Spring Boot health endpoint selected and the matched words highlighted in its response." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Findings</strong><button type="button" class="tour-try-btn" data-demo-jump="findings">Try live ↑</button></div>Passive checks and template matches, each with its evidence highlighted.</figcaption></figure>
+        <figure><a class="preview-image" href="assets/sniper-v0.4.0-flow.jpg"><img src="assets/sniper-v0.4.0-flow.jpg" alt="Map, Flow: the client, www.example.com, api.example.com and auth.example.org as lanes, with each page load's requests and redirects drawn in time order." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Map ▸ Flow</strong><button type="button" class="tour-try-btn" data-demo-jump="flow">Try live ↑</button></div>One origin's requests in time order, page load by page load.</figcaption></figure>
+        <figure><a class="preview-image" href="assets/sniper-v0.4.0-tools.jpg"><img src="assets/sniper-v0.4.0-tools.jpg" alt="Tools with a JWT pasted in: the JWT tool opened by itself, with the decoded header and claims and alg none variants." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Tools</strong><button type="button" class="tour-try-btn" data-demo-jump="tools">Try live ↑</button></div>A pasted JWT opens the JWT tool: header and claims decoded, <code>alg: none</code> variants ready.</figcaption></figure>
       </div>
     </section>
     <section class="workflow wrap section-space" id="workflow" aria-labelledby="workflow-title">
@@ -163,5 +162,6 @@
     <div class="footer-langs" aria-label="Languages"><span aria-current="page">English</span><a href="ko/" hreflang="ko" lang="ko">한국어</a><a href="ja/" hreflang="ja" lang="ja">日本語</a><a href="zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a><a href="es/" hreflang="es" lang="es">Español</a></div>
     <div><a href="https://github.com/sm1ee/Sniper/blob/main/LICENSE">MIT license</a><a href="https://github.com/sm1ee/Sniper/issues">Report an issue <span aria-hidden="true">↗</span></a></div>
   </footer>
+  <script src="assets/demo.js?v=1" defer></script>
 </body>
 </html>

@@ -21,13 +21,14 @@
   <link rel="alternate" hreflang="x-default" href="https://smlee.io/Sniper/">
   <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/site.css?v=39e44aeec03b">
+  <link rel="stylesheet" href="../assets/demo.css?v=1">
 </head>
 <body>
   <a class="skip-link" href="#main">跳至正文</a>
   <header class="site-header wrap">
     <a class="wordmark" href="./" aria-label="Sniper 首页">Sniper<span class="brand-dot" aria-hidden="true">.</span></a>
     <nav aria-label="主导航">
-      <a href="#workflow">使用流程</a><a href="#ai-workflow">搭配 AI</a><a href="#download">下载</a><a href="#docs">文档</a>
+      <a href="#sniper-demo">在线体验</a><a href="#workflow">使用流程</a><a href="#ai-workflow">搭配 AI</a><a href="#download">下载</a><a href="#docs">文档</a>
       <a class="nav-source" href="https://github.com/sm1ee/Sniper">GitHub <span aria-hidden="true">↗</span></a>
       <details class="lang-menu">
         <summary aria-label="语言">中文</summary>
@@ -58,29 +59,27 @@
     <div class="principles wrap" aria-label="概览">
       <p><span>01</span> 原生桌面应用</p><p><span>02</span> 会话存于本地</p><p><span>03</span> 可脚本化 CLI</p>
     </div>
-    <figure class="product-preview wrap">
-      <a class="preview-image" href="../assets/sniper-v0.4.0-http.jpg" aria-label="查看 Sniper v0.4.0 HTTP 历史记录原图">
-        <img src="../assets/sniper-v0.4.0-http.jpg" alt="Sniper v0.4.0 使用合成 example.com 流量的界面：含一个置顶会话与两个分组的会话列表、已选中 Capture 与 HTTP、一条带标记的 POST /v1/cart 请求，以及下方的请求与响应检查器。" width="1152" height="720" loading="lazy">
-      </a>
-      <figcaption><span>工作区</span><span>v0.4.0 · 合成 example.com 流量 · <a href="../assets/sniper-v0.4.0-http.jpg">查看原图 ↗</a></span></figcaption>
-    </figure>
-    <figure class="product-preview wrap">
-      <a class="preview-image" href="../assets/sniper-v0.4.0-map.jpg" aria-label="查看 Sniper v0.4.0 Service Map 原图">
-        <img src="../assets/sniper-v0.4.0-map.jpg" alt="同一流量下的 Map 工具：浏览器和 curl 客户端，商店页面、API、登录和 CDN 源站及各自的服务端、框架与登录信息，以及检查器中 www.example.com 的端点列表。" width="1152" height="720" loading="lazy">
-      </a>
-      <figcaption><span>Service Map</span><span>v0.4.0 · 同一流量的 Service Map 视图 · <a href="../assets/sniper-v0.4.0-map.jpg">查看原图 ↗</a></span></figcaption>
-    </figure>
+    <section id="sniper-demo" class="demo-section wrap" aria-label="Sniper 交互式工作区">
+      <noscript>
+        <figure class="product-preview">
+          <a class="preview-image" href="../assets/sniper-v0.4.0-http.jpg" aria-label="查看 Sniper v0.4.0 HTTP 历史记录原图">
+            <img src="../assets/sniper-v0.4.0-http.jpg" alt="Sniper v0.4.0 使用合成 example.com 流量的界面。" width="1152" height="720" loading="lazy">
+          </a>
+          <figcaption><span>工作区</span><span>启用 JavaScript 即可在浏览器中直接体验 Sniper · <a href="../assets/sniper-v0.4.0-http.jpg">查看原图 ↗</a></span></figcaption>
+        </figure>
+      </noscript>
+    </section>
     <section class="tour wrap section-space" id="tour" aria-labelledby="tour-title">
-      <div class="section-intro"><p class="eyebrow">截图</p><h2 id="tour-title">各工具一览</h2><p>采自 Sniper v0.4.0，使用合成的 example.com 流量。</p></div>
+      <div class="section-intro"><p class="eyebrow">截图</p><h2 id="tour-title">各工具一览</h2><p>采自 Sniper v0.4.0，使用合成的 example.com 流量。点击任意卡片上的“在线体验”，即可在上方工作区直接操作对应功能。</p></div>
       <div class="tour-grid">
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-session.jpg"><img src="../assets/sniper-v0.4.0-session.jpg" alt="会话列表旁的 Session 页面：当前打开会话的请求数、发现项、最后捕获时间与体积、Scope、最活跃主机、置顶的 Replay 标签页、Replace 规则、手动扫描以及按严重级别分类的发现项。左侧列表有一个置顶会话、两个分组和 Default，并标明各会话接收流量的端口。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Session</strong>打开前即可查看会话摘要：体积、请求数、发现项、Scope、置顶项、规则与扫描任务。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-replay.jpg"><img src="../assets/sniper-v0.4.0-replay.jpg" alt="Replay 中名为 Cart total check 的置顶标签页：左侧为 POST /v1/cart 请求，右侧为 201 JSON 响应。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Replay</strong>编辑已捕获请求、再次发送，在右侧对照查看响应。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-scan.jpg"><img src="../assets/sniper-v0.4.0-scan.jpg" alt="Scan ▸ Active Scan：模板库含 14,224 个 Nuclei 模板，针对 admin.example.com 的手动扫描已完成并有 3 条命中，展示命中的 /actuator/health 请求与响应。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Scan ▸ Active Scan</strong>对指定目标运行 Nuclei 模板；命中项连同验证依据的完整请求与响应一并打开。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-intercept.jpg"><img src="../assets/sniper-v0.4.0-intercept.jpg" alt="收起会话列表后的 Intercept 界面：请求队列中拦下一条 POST /v1/cart 请求，请求头与 JSON 正文可编辑，配有 Drop 和 Forward 按钮。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Intercept</strong>在请求发出前拦下并编辑，随后选择放行或丢弃。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-fuzzer.jpg"><img src="../assets/sniper-v0.4.0-fuzzer.jpg" alt="Fuzzer 中标记了 page 参数，结果按状态码排序：引号类 payload 返回 500，其他返回 400。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Fuzzer</strong>向标记位置批量发送 payload，比较状态码、长度与耗时。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-findings.jpg"><img src="../assets/sniper-v0.4.0-findings.jpg" alt="来自被动检测与模板命中的 Findings 列表：当前选中 Spring Boot 健康检查端点，响应中高亮了匹配词。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Findings</strong>被动检测与模板扫描的命中结果，逐条高亮证据。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-flow.jpg"><img src="../assets/sniper-v0.4.0-flow.jpg" alt="Map ▸ Flow：客户端、www.example.com、api.example.com 和 auth.example.org 分为四条泳道，按时间顺序绘制每次页面加载的请求与重定向。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Map ▸ Flow</strong>按页面加载批次、依时间顺序查看单个源站的请求。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-tools.jpg"><img src="../assets/sniper-v0.4.0-tools.jpg" alt="粘贴 JWT 后的 Tools 界面：自动打开 JWT 工具，展示解码后的 header、claims 和 alg none 变体。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Tools</strong>粘贴 JWT 即自动打开 JWT 工具：解码 header 与 claims，备好 <code>alg: none</code> 变体。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-session.jpg"><img src="../assets/sniper-v0.4.0-session.jpg" alt="会话列表旁的 Session 页面：当前打开会话的请求数、发现项、最后捕获时间与体积、Scope、最活跃主机、置顶的 Replay 标签页、Replace 规则、手动扫描以及按严重级别分类的发现项。左侧列表有一个置顶会话、两个分组和 Default，并标明各会话接收流量的端口。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Session</strong><button type="button" class="tour-try-btn" data-demo-jump="session">在线体验 ↑</button></div>打开前即可查看会话摘要：体积、请求数、发现项、Scope、置顶项、规则与扫描任务。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-replay.jpg"><img src="../assets/sniper-v0.4.0-replay.jpg" alt="Replay 中名为 Cart total check 的置顶标签页：左侧为 POST /v1/cart 请求，右侧为 201 JSON 响应。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Replay</strong><button type="button" class="tour-try-btn" data-demo-jump="replay">在线体验 ↑</button></div>编辑已捕获请求、再次发送，在右侧对照查看响应。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-scan.jpg"><img src="../assets/sniper-v0.4.0-scan.jpg" alt="Scan ▸ Active Scan：模板库含 14,224 个 Nuclei 模板，针对 admin.example.com 的手动扫描已完成并有 3 条命中，展示命中的 /actuator/health 请求与响应。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Scan ▸ Active Scan</strong><button type="button" class="tour-try-btn" data-demo-jump="scan">在线体验 ↑</button></div>对指定目标运行 Nuclei 模板；命中项连同验证依据的完整请求与响应一并打开。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-intercept.jpg"><img src="../assets/sniper-v0.4.0-intercept.jpg" alt="收起会话列表后的 Intercept 界面：请求队列中拦下一条 POST /v1/cart 请求，请求头与 JSON 正文可编辑，配有 Drop 和 Forward 按钮。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Intercept</strong><button type="button" class="tour-try-btn" data-demo-jump="intercept">在线体验 ↑</button></div>在请求发出前拦下并编辑，随后选择放行或丢弃。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-fuzzer.jpg"><img src="../assets/sniper-v0.4.0-fuzzer.jpg" alt="Fuzzer 中标记了 page 参数，结果按状态码排序：引号类 payload 返回 500，其他返回 400。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Fuzzer</strong><button type="button" class="tour-try-btn" data-demo-jump="fuzzer">在线体验 ↑</button></div>向标记位置批量发送 payload，比较状态码、长度与耗时。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-findings.jpg"><img src="../assets/sniper-v0.4.0-findings.jpg" alt="来自被动检测与模板命中的 Findings 列表：当前选中 Spring Boot 健康检查端点，响应中高亮了匹配词。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Findings</strong><button type="button" class="tour-try-btn" data-demo-jump="findings">在线体验 ↑</button></div>被动检测与模板扫描的命中结果，逐条高亮证据。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-flow.jpg"><img src="../assets/sniper-v0.4.0-flow.jpg" alt="Map ▸ Flow：客户端、www.example.com、api.example.com 和 auth.example.org 分为四条泳道，按时间顺序绘制每次页面加载的请求与重定向。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Map ▸ Flow</strong><button type="button" class="tour-try-btn" data-demo-jump="flow">在线体验 ↑</button></div>按页面加载批次、依时间顺序查看单个源站的请求。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-tools.jpg"><img src="../assets/sniper-v0.4.0-tools.jpg" alt="粘贴 JWT 后的 Tools 界面：自动打开 JWT 工具，展示解码后的 header、claims 和 alg none 变体。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Tools</strong><button type="button" class="tour-try-btn" data-demo-jump="tools">在线体验 ↑</button></div>粘贴 JWT 即自动打开 JWT 工具：解码 header 与 claims，备好 <code>alg: none</code> 变体。</figcaption></figure>
       </div>
     </section>
     <section class="workflow wrap section-space" id="workflow" aria-labelledby="workflow-title">
@@ -163,5 +162,6 @@
     <div class="footer-langs" aria-label="语言"><a href="../" hreflang="en" lang="en">English</a><a href="../ko/" hreflang="ko" lang="ko">한국어</a><a href="../ja/" hreflang="ja" lang="ja">日本語</a><span aria-current="page">简体中文</span><a href="../es/" hreflang="es" lang="es">Español</a></div>
     <div><a href="https://github.com/sm1ee/Sniper/blob/main/LICENSE">MIT 许可</a><a href="https://github.com/sm1ee/Sniper/issues">提交问题 <span aria-hidden="true">↗</span></a></div>
   </footer>
+  <script src="../assets/demo.js?v=1" defer></script>
 </body>
 </html>

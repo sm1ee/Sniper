@@ -21,13 +21,14 @@
   <link rel="alternate" hreflang="x-default" href="https://smlee.io/Sniper/">
   <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/site.css?v=39e44aeec03b">
+  <link rel="stylesheet" href="../assets/demo.css?v=1">
 </head>
 <body>
   <a class="skip-link" href="#main">本文へスキップ</a>
   <header class="site-header wrap">
     <a class="wordmark" href="./" aria-label="Sniperホーム">Sniper<span class="brand-dot" aria-hidden="true">.</span></a>
     <nav aria-label="メインナビゲーション">
-      <a href="#workflow">手順</a><a href="#ai-workflow">AI連携</a><a href="#download">ダウンロード</a><a href="#docs">ドキュメント</a>
+      <a href="#sniper-demo">デモ</a><a href="#workflow">手順</a><a href="#ai-workflow">AI連携</a><a href="#download">ダウンロード</a><a href="#docs">ドキュメント</a>
       <a class="nav-source" href="https://github.com/sm1ee/Sniper">GitHub <span aria-hidden="true">↗</span></a>
       <details class="lang-menu">
         <summary aria-label="言語">JA</summary>
@@ -58,29 +59,27 @@
     <div class="principles wrap" aria-label="概要">
       <p><span>01</span> ネイティブデスクトップアプリ</p><p><span>02</span> セッションをローカル保存</p><p><span>03</span> スクリプト可能なCLI</p>
     </div>
-    <figure class="product-preview wrap">
-      <a class="preview-image" href="../assets/sniper-v0.4.0-http.jpg" aria-label="Sniper v0.4.0 HTTP履歴のフルサイズ画像を表示">
-        <img src="../assets/sniper-v0.4.0-http.jpg" alt="example.comの合成トラフィックを表示したSniper v0.4.0。ピン留めセッションと2つのグループを持つセッション一覧、CaptureとHTTPの選択状態、タグ付けされたPOST /v1/cartリクエスト、下部にリクエストとレスポンスのインスペクタを表示。" width="1152" height="720" loading="lazy">
-      </a>
-      <figcaption><span>ワークスペース</span><span>v0.4.0 · example.comの合成トラフィック · <a href="../assets/sniper-v0.4.0-http.jpg">フル画像を表示 ↗</a></span></figcaption>
-    </figure>
-    <figure class="product-preview wrap">
-      <a class="preview-image" href="../assets/sniper-v0.4.0-map.jpg" aria-label="Sniper v0.4.0 Service Mapのフルサイズ画像を表示">
-        <img src="../assets/sniper-v0.4.0-map.jpg" alt="同じトラフィックのMapツール。ブラウザとcurlクライアント、ショップのページ・API・サインイン・CDNオリジンと各サーバー・フレームワーク・サインイン情報、インスペクタに表示されたwww.example.comのエンドポイント。" width="1152" height="720" loading="lazy">
-      </a>
-      <figcaption><span>マップ</span><span>v0.4.0 · 同じトラフィックのService Map · <a href="../assets/sniper-v0.4.0-map.jpg">フル画像を表示 ↗</a></span></figcaption>
-    </figure>
+    <section id="sniper-demo" class="demo-section wrap" aria-label="インタラクティブ Sniper ワークスペース">
+      <noscript>
+        <figure class="product-preview">
+          <a class="preview-image" href="../assets/sniper-v0.4.0-http.jpg" aria-label="Sniper v0.4.0 HTTP履歴のフルサイズ画像を表示">
+            <img src="../assets/sniper-v0.4.0-http.jpg" alt="example.comの合成トラフィックを表示したSniper v0.4.0。" width="1152" height="720" loading="lazy">
+          </a>
+          <figcaption><span>ワークスペース</span><span>JavaScriptを有効にするとブラウザ上でSniperを操作できます · <a href="../assets/sniper-v0.4.0-http.jpg">フル画像を表示 ↗</a></span></figcaption>
+        </figure>
+      </noscript>
+    </section>
     <section class="tour wrap section-space" id="tour" aria-labelledby="tour-title">
-      <div class="section-intro"><p class="eyebrow">スクリーンショット</p><h2 id="tour-title">各ツールの画面</h2><p>Sniper v0.4.0でexample.comの合成トラフィックをキャプチャした画面です。</p></div>
+      <div class="section-intro"><p class="eyebrow">スクリーンショット</p><h2 id="tour-title">各ツールの画面</h2><p>Sniper v0.4.0でexample.comの合成トラフィックをキャプチャした画面です。各カードの「デモで試す」から上のワークスペースで直接操作できます。</p></div>
       <div class="tour-grid">
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-session.jpg"><img src="../assets/sniper-v0.4.0-session.jpg" alt="セッション一覧の横に表示されたSession画面。開いているセッションのリクエスト数、Findings、最終キャプチャ、サイズ、スコープ、主要ホスト、ピン留めされたReplayタブ、Replaceルール、手動スキャン、重要度別Findingsを表示。一覧にはピン留めセッション、2つのグループ、Default、各セッションの受信ポートを表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Session</strong>開く前に各セッションの内容を確認：サイズ、リクエスト、Findings、スコープ、ピン、ルール、スキャン。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-replay.jpg"><img src="../assets/sniper-v0.4.0-replay.jpg" alt="Cart total checkという名前のピン留めタブを開いたReplay画面。左にPOST /v1/cartリクエスト、右に201 JSONレスポンスを表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Replay</strong>キャプチャしたリクエストを編集して再送し、隣でレスポンスを確認。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-scan.jpg"><img src="../assets/sniper-v0.4.0-scan.jpg" alt="Scan ▸ Active Scan画面。ライブラリ内の14,224件のNucleiテンプレート、admin.example.comに対する完了済み手動スキャンと3件の一致、一致した/actuator/healthのリクエストとレスポンスを表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Scan ▸ Active Scan</strong>指定ターゲットへNucleiテンプレートを実行し、一致項目では根拠となる通信を表示。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-intercept.jpg"><img src="../assets/sniper-v0.4.0-intercept.jpg" alt="セッション一覧を閉じたIntercept画面。リクエストキューでPOST /v1/cartリクエストを保留し、ヘッダーとJSONボディを編集中で、DropボタンとForwardボタンを表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Intercept</strong>送信前のリクエストを保留して編集し、転送または破棄。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-fuzzer.jpg"><img src="../assets/sniper-v0.4.0-fuzzer.jpg" alt="pageパラメータをマークしたFuzzer画面とステータス順に並べた結果。クォート系ペイロードは500、その他は400を返却。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Fuzzer</strong>マーク位置にペイロードリストを送信し、ステータス・長さ・応答時間を比較。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-findings.jpg"><img src="../assets/sniper-v0.4.0-findings.jpg" alt="パッシブ検査とテンプレート一致のFindings画面。Spring Bootのヘルスエンドポイントを選択し、レスポンス内の一致語句をハイライト表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Findings</strong>パッシブ検査とテンプレート一致の結果を根拠ハイライト付きで表示。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-flow.jpg"><img src="../assets/sniper-v0.4.0-flow.jpg" alt="Map ▸ Flow画面。クライアント、www.example.com、api.example.com、auth.example.orgをレーンとして配置し、ページ読み込みごとのリクエストとリダイレクトを時系列で描画。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Map ▸ Flow</strong>1つのオリジンのリクエストをページ読み込み単位で時系列表示。</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-tools.jpg"><img src="../assets/sniper-v0.4.0-tools.jpg" alt="JWTを貼り付けたTools画面。JWTツールが自動で開き、デコード済みのヘッダー・クレームとalg noneバリアントを表示。" width="1152" height="720" loading="lazy"></a><figcaption><strong>Tools</strong>JWTを貼り付けるとJWTツールが自動で開き、ヘッダーとクレームをデコードして <code>alg: none</code> バリアントを用意。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-session.jpg"><img src="../assets/sniper-v0.4.0-session.jpg" alt="セッション一覧の横に表示されたSession画面。開いているセッションのリクエスト数、Findings、最終キャプチャ、サイズ、スコープ、主要ホスト、ピン留めされたReplayタブ、Replaceルール、手動スキャン、重要度別Findingsを表示。一覧にはピン留めセッション、2つのグループ、Default、各セッションの受信ポートを表示。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Session</strong><button type="button" class="tour-try-btn" data-demo-jump="session">デモで試す ↑</button></div>開く前に各セッションの内容を確認：サイズ、リクエスト、Findings、スコープ、ピン、ルール、スキャン。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-replay.jpg"><img src="../assets/sniper-v0.4.0-replay.jpg" alt="Cart total checkという名前のピン留めタブを開いたReplay画面。左にPOST /v1/cartリクエスト、右に201 JSONレスポンスを表示。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Replay</strong><button type="button" class="tour-try-btn" data-demo-jump="replay">デモで試す ↑</button></div>キャプチャしたリクエストを編集して再送し、隣でレスポンスを確認。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-scan.jpg"><img src="../assets/sniper-v0.4.0-scan.jpg" alt="Scan ▸ Active Scan画面。ライブラリ内の14,224件のNucleiテンプレート、admin.example.comに対する完了済み手動スキャンと3件の一致、一致した/actuator/healthのリクエストとレスポンスを表示。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Scan ▸ Active Scan</strong><button type="button" class="tour-try-btn" data-demo-jump="scan">デモで試す ↑</button></div>指定ターゲットへNucleiテンプレートを実行し、一致項目では根拠となる通信を表示。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-intercept.jpg"><img src="../assets/sniper-v0.4.0-intercept.jpg" alt="セッション一覧を閉じたIntercept画面。リクエストキューでPOST /v1/cartリクエストを保留し、ヘッダーとJSONボディを編集中で、DropボタンとForwardボタンを表示。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Intercept</strong><button type="button" class="tour-try-btn" data-demo-jump="intercept">デモで試す ↑</button></div>送信前のリクエストを保留して編集し、転送または破棄。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-fuzzer.jpg"><img src="../assets/sniper-v0.4.0-fuzzer.jpg" alt="pageパラメータをマークしたFuzzer画面とステータス順に並べた結果。クォート系ペイロードは500、その他は400を返却。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Fuzzer</strong><button type="button" class="tour-try-btn" data-demo-jump="fuzzer">デモで試す ↑</button></div>マーク位置にペイロードリストを送信し、ステータス・長さ・応答時間を比較。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-findings.jpg"><img src="../assets/sniper-v0.4.0-findings.jpg" alt="パッシブ検査とテンプレート一致のFindings画面。Spring Bootのヘルスエンドポイントを選択し、レスポンス内の一致語句をハイライト表示。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Findings</strong><button type="button" class="tour-try-btn" data-demo-jump="findings">デモで試す ↑</button></div>パッシブ検査とテンプレート一致の結果を根拠ハイライト付きで表示。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-flow.jpg"><img src="../assets/sniper-v0.4.0-flow.jpg" alt="Map ▸ Flow画面。クライアント、www.example.com、api.example.com、auth.example.orgをレーンとして配置し、ページ読み込みごとのリクエストとリダイレクトを時系列で描画。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Map ▸ Flow</strong><button type="button" class="tour-try-btn" data-demo-jump="flow">デモで試す ↑</button></div>1つのオリジンのリクエストをページ読み込み単位で時系列表示。</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-tools.jpg"><img src="../assets/sniper-v0.4.0-tools.jpg" alt="JWTを貼り付けたTools画面。JWTツールが自動で開き、デコード済みのヘッダー・クレームとalg noneバリアントを表示。" width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Tools</strong><button type="button" class="tour-try-btn" data-demo-jump="tools">デモで試す ↑</button></div>JWTを貼り付けるとJWTツールが自動で開き、ヘッダーとクレームをデコードして <code>alg: none</code> バリアントを用意。</figcaption></figure>
       </div>
     </section>
     <section class="workflow wrap section-space" id="workflow" aria-labelledby="workflow-title">
@@ -163,5 +162,6 @@
     <div class="footer-langs" aria-label="言語"><a href="../" hreflang="en" lang="en">English</a><a href="../ko/" hreflang="ko" lang="ko">한국어</a><span aria-current="page">日本語</span><a href="../zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a><a href="../es/" hreflang="es" lang="es">Español</a></div>
     <div><a href="https://github.com/sm1ee/Sniper/blob/main/LICENSE">MITライセンス</a><a href="https://github.com/sm1ee/Sniper/issues">Issueを報告 <span aria-hidden="true">↗</span></a></div>
   </footer>
+  <script src="../assets/demo.js?v=1" defer></script>
 </body>
 </html>

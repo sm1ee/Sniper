@@ -21,13 +21,14 @@
   <link rel="alternate" hreflang="x-default" href="https://smlee.io/Sniper/">
   <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../assets/site.css?v=39e44aeec03b">
+  <link rel="stylesheet" href="../assets/demo.css?v=1">
 </head>
 <body>
   <a class="skip-link" href="#main">본문으로 건너뛰기</a>
   <header class="site-header wrap">
     <a class="wordmark" href="./" aria-label="Sniper 홈">Sniper<span class="brand-dot" aria-hidden="true">.</span></a>
     <nav aria-label="주 메뉴">
-      <a href="#workflow">사용 흐름</a><a href="#ai-workflow">AI 연동</a><a href="#download">다운로드</a><a href="#docs">문서</a>
+      <a href="#sniper-demo">체험</a><a href="#workflow">사용 흐름</a><a href="#ai-workflow">AI 연동</a><a href="#download">다운로드</a><a href="#docs">문서</a>
       <a class="nav-source" href="https://github.com/sm1ee/Sniper">GitHub <span aria-hidden="true">↗</span></a>
       <details class="lang-menu">
         <summary aria-label="언어 선택">KO</summary>
@@ -58,29 +59,27 @@
     <div class="principles wrap" aria-label="핵심 특징">
       <p><span>01</span> 네이티브 데스크톱 앱</p><p><span>02</span> 로컬 세션 저장</p><p><span>03</span> 스크립트용 CLI</p>
     </div>
-    <figure class="product-preview wrap">
-      <a class="preview-image" href="../assets/sniper-v0.4.0-http.jpg" aria-label="Sniper v0.4.0 HTTP 기록 전체 스크린샷 보기">
-        <img src="../assets/sniper-v0.4.0-http.jpg" alt="합성 example.com 트래픽이 담긴 Sniper v0.4.0 화면: 고정 세션과 그룹 두 개가 있는 세션 목록, Capture HTTP 탭, 태그가 붙은 POST /v1/cart 요청과 아래 요청·응답 패널." width="1152" height="720" loading="lazy">
-      </a>
-      <figcaption><span>WORKSPACE</span><span>v0.4.0 · 합성 example.com 트래픽 · <a href="../assets/sniper-v0.4.0-http.jpg">원본 이미지 ↗</a></span></figcaption>
-    </figure>
-    <figure class="product-preview wrap">
-      <a class="preview-image" href="../assets/sniper-v0.4.0-map.jpg" aria-label="Sniper v0.4.0 Service Map 전체 스크린샷 보기">
-        <img src="../assets/sniper-v0.4.0-map.jpg" alt="같은 트래픽의 Map 화면: 브라우저·curl 클라이언트, 쇼핑몰 페이지·API·로그인·CDN 오리진의 서버·프레임워크·로그인 방식, 오른쪽 인스펙터의 www.example.com 엔드포인트." width="1152" height="720" loading="lazy">
-      </a>
-      <figcaption><span>SERVICE MAP</span><span>v0.4.0 · 같은 트래픽을 Service Map으로 본 화면 · <a href="../assets/sniper-v0.4.0-map.jpg">원본 이미지 ↗</a></span></figcaption>
-    </figure>
+    <section id="sniper-demo" class="demo-section wrap" aria-label="Sniper 인터랙티브 워크스페이스">
+      <noscript>
+        <figure class="product-preview">
+          <a class="preview-image" href="../assets/sniper-v0.4.0-http.jpg" aria-label="Sniper v0.4.0 HTTP 기록 전체 스크린샷 보기">
+            <img src="../assets/sniper-v0.4.0-http.jpg" alt="합성 example.com 트래픽이 담긴 Sniper v0.4.0 화면." width="1152" height="720" loading="lazy">
+          </a>
+          <figcaption><span>WORKSPACE</span><span>JavaScript를 켜면 브라우저에서 바로 Sniper를 조작해 볼 수 있습니다 · <a href="../assets/sniper-v0.4.0-http.jpg">원본 이미지 ↗</a></span></figcaption>
+        </figure>
+      </noscript>
+    </section>
     <section class="tour wrap section-space" id="tour" aria-labelledby="tour-title">
-      <div class="section-intro"><p class="eyebrow">스크린샷</p><h2 id="tour-title">도구별 화면</h2><p>Sniper v0.4.0에서 합성 example.com 트래픽으로 찍은 화면이다.</p></div>
+      <div class="section-intro"><p class="eyebrow">스크린샷</p><h2 id="tour-title">도구별 화면</h2><p>Sniper v0.4.0에서 합성 example.com 트래픽으로 찍은 화면입니다. 각 카드의 “직접 써보기”를 누르면 위 워크스페이스에서 바로 열립니다.</p></div>
       <div class="tour-grid">
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-session.jpg"><img src="../assets/sniper-v0.4.0-session.jpg" alt="세션 목록 옆 Session 화면: 요청 수, Finding, 마지막 캡처, 크기, 스코프, 상위 호스트, 고정 Replay 탭, Replace 규칙, 수동 스캔, 심각도별 Finding." width="1152" height="720" loading="lazy"></a><figcaption><strong>Session</strong>세션을 열기 전에 크기, 요청 수, Finding, 스코프, 고정 탭, 규칙, 스캔 현황을 한눈에 본다.</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-replay.jpg"><img src="../assets/sniper-v0.4.0-replay.jpg" alt="Cart total check 고정 탭이 열린 Replay 화면: 왼쪽 POST /v1/cart 요청과 오른쪽 201 JSON 응답." width="1152" height="720" loading="lazy"></a><figcaption><strong>Replay</strong>잡힌 요청을 고쳐 다시 보내고 응답을 나란히 읽는다.</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-scan.jpg"><img src="../assets/sniper-v0.4.0-scan.jpg" alt="Scan Active Scan 화면: 14,224개 Nuclei 템플릿 라이브러리, admin.example.com 수동 스캔 일치 3건과 /actuator/health 요청·응답." width="1152" height="720" loading="lazy"></a><figcaption><strong>Scan ▸ Active Scan</strong>지정한 대상에 Nuclei 템플릿을 돌리고 일치 항목을 근거 요청·응답과 함께 연다.</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-intercept.jpg"><img src="../assets/sniper-v0.4.0-intercept.jpg" alt="Intercept 화면: POST /v1/cart 요청이 대기열에 잡혀 헤더·JSON 본문 편집창과 Drop·Forward 버튼이 열려 있다." width="1152" height="720" loading="lazy"></a><figcaption><strong>Intercept</strong>나가는 요청을 붙잡아 고친 뒤 내보내거나 버린다.</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-fuzzer.jpg"><img src="../assets/sniper-v0.4.0-fuzzer.jpg" alt="page 파라미터가 표시된 Fuzzer 화면과 상태 코드순 결과: 따옴표 payload는 500, 나머지는 400 응답." width="1152" height="720" loading="lazy"></a><figcaption><strong>Fuzzer</strong>지정한 위치에 payload 목록을 보내고 상태 코드, 길이, 응답 시간을 비교한다.</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-findings.jpg"><img src="../assets/sniper-v0.4.0-findings.jpg" alt="Findings 화면: Spring Boot health 엔드포인트 항목이 선택되고 응답 내 일치 문구가 강조되어 있다." width="1152" height="720" loading="lazy"></a><figcaption><strong>Findings</strong>패시브 점검과 템플릿 일치 결과를 근거 하이라이트와 함께 본다.</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-flow.jpg"><img src="../assets/sniper-v0.4.0-flow.jpg" alt="Map Flow 화면: 클라이언트, www.example.com, api.example.com, auth.example.org 레인에 페이지 로드별 요청과 리다이렉트가 시간순으로 그려져 있다." width="1152" height="720" loading="lazy"></a><figcaption><strong>Map ▸ Flow</strong>한 오리진의 요청을 페이지 로드 단위로 시간순 정리한다.</figcaption></figure>
-        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-tools.jpg"><img src="../assets/sniper-v0.4.0-tools.jpg" alt="Tools 화면: JWT가 붙여 넣어져 헤더·클레임 디코드 결과와 alg none 변형이 표시된다." width="1152" height="720" loading="lazy"></a><figcaption><strong>Tools</strong>JWT를 붙여 넣으면 JWT 도구가 바로 열려 헤더·클레임을 풀고 <code>alg: none</code> 변형을 만든다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-session.jpg"><img src="../assets/sniper-v0.4.0-session.jpg" alt="세션 목록 옆 Session 화면: 요청 수, Finding, 마지막 캡처, 크기, 스코프, 상위 호스트, 고정 Replay 탭, Replace 규칙, 수동 스캔, 심각도별 Finding." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Session</strong><button type="button" class="tour-try-btn" data-demo-jump="session">직접 써보기 ↑</button></div>세션을 열기 전에 크기, 요청 수, Finding, 스코프, 고정 탭, 규칙, 스캔 현황을 한눈에 본다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-replay.jpg"><img src="../assets/sniper-v0.4.0-replay.jpg" alt="Cart total check 고정 탭이 열린 Replay 화면: 왼쪽 POST /v1/cart 요청과 오른쪽 201 JSON 응답." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Replay</strong><button type="button" class="tour-try-btn" data-demo-jump="replay">직접 써보기 ↑</button></div>잡힌 요청을 고쳐 다시 보내고 응답을 나란히 읽는다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-scan.jpg"><img src="../assets/sniper-v0.4.0-scan.jpg" alt="Scan Active Scan 화면: 14,224개 Nuclei 템플릿 라이브러리, admin.example.com 수동 스캔 일치 3건과 /actuator/health 요청·응답." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Scan ▸ Active Scan</strong><button type="button" class="tour-try-btn" data-demo-jump="scan">직접 써보기 ↑</button></div>지정한 대상에 Nuclei 템플릿을 돌리고 일치 항목을 근거 요청·응답과 함께 연다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-intercept.jpg"><img src="../assets/sniper-v0.4.0-intercept.jpg" alt="Intercept 화면: POST /v1/cart 요청이 대기열에 잡혀 헤더·JSON 본문 편집창과 Drop·Forward 버튼이 열려 있다." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Intercept</strong><button type="button" class="tour-try-btn" data-demo-jump="intercept">직접 써보기 ↑</button></div>나가는 요청을 붙잡아 고친 뒤 내보내거나 버린다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-fuzzer.jpg"><img src="../assets/sniper-v0.4.0-fuzzer.jpg" alt="page 파라미터가 표시된 Fuzzer 화면과 상태 코드순 결과: 따옴표 payload는 500, 나머지는 400 응답." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Fuzzer</strong><button type="button" class="tour-try-btn" data-demo-jump="fuzzer">직접 써보기 ↑</button></div>지정한 위치에 payload 목록을 보내고 상태 코드, 길이, 응답 시간을 비교한다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-findings.jpg"><img src="../assets/sniper-v0.4.0-findings.jpg" alt="Findings 화면: Spring Boot health 엔드포인트 항목이 선택되고 응답 내 일치 문구가 강조되어 있다." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Findings</strong><button type="button" class="tour-try-btn" data-demo-jump="findings">직접 써보기 ↑</button></div>패시브 점검과 템플릿 일치 결과를 근거 하이라이트와 함께 본다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-flow.jpg"><img src="../assets/sniper-v0.4.0-flow.jpg" alt="Map Flow 화면: 클라이언트, www.example.com, api.example.com, auth.example.org 레인에 페이지 로드별 요청과 리다이렉트가 시간순으로 그려져 있다." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Map ▸ Flow</strong><button type="button" class="tour-try-btn" data-demo-jump="flow">직접 써보기 ↑</button></div>한 오리진의 요청을 페이지 로드 단위로 시간순 정리한다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-tools.jpg"><img src="../assets/sniper-v0.4.0-tools.jpg" alt="Tools 화면: JWT가 붙여 넣어져 헤더·클레임 디코드 결과와 alg none 변형이 표시된다." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Tools</strong><button type="button" class="tour-try-btn" data-demo-jump="tools">직접 써보기 ↑</button></div>JWT를 붙여 넣으면 JWT 도구가 바로 열려 헤더·클레임을 풀고 <code>alg: none</code> 변형을 만든다.</figcaption></figure>
       </div>
     </section>
     <section class="workflow wrap section-space" id="workflow" aria-labelledby="workflow-title">
@@ -163,5 +162,6 @@
     <div class="footer-langs" aria-label="언어"><a href="../" hreflang="en" lang="en">English</a><span aria-current="page">한국어</span><a href="../ja/" hreflang="ja" lang="ja">日本語</a><a href="../zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a><a href="../es/" hreflang="es" lang="es">Español</a></div>
     <div><a href="https://github.com/sm1ee/Sniper/blob/main/LICENSE">MIT 라이선스</a><a href="https://github.com/sm1ee/Sniper/issues">이슈 제보 <span aria-hidden="true">↗</span></a></div>
   </footer>
+  <script src="../assets/demo.js?v=1" defer></script>
 </body>
 </html>
