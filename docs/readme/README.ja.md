@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>macOS・Windows・Linux向けのオープンソースWebセキュリティテスト用インターセプトプロキシ</strong><br/>
-  UIを内蔵した単一のRustバイナリ。
+  <strong>macOS・Windows・Linux向けオープンソース Web セキュリティテスト用 Intercepting Proxy</strong><br/>
+  One Rust binary, UI built in.
 </p>
 
 <p align="center">

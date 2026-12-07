@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>macOS, Windows, Linux용 오픈소스 웹 보안 테스팅 프록시</strong><br/>
-  UI가 내장된 단일 Rust 바이너리.
+  <strong>macOS, Windows, Linux용 오픈소스 웹 보안 테스트용 Intercepting Proxy</strong><br/>
+  One Rust binary, UI built in.
 </p>
 
 <p align="center">

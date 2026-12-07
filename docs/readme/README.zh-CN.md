@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>面向 macOS、Windows 和 Linux 的开源 Web 安全测试拦截代理</strong><br/>
-  单个 Rust 二进制文件，内置界面。
+  <strong>面向 macOS、Windows 和 Linux 的开源 Web 安全测试 Intercepting Proxy</strong><br/>
+  One Rust binary, UI built in.
 </p>
 
 <p align="center">

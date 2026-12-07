@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>Proxy de interceptación de código abierto para pruebas de seguridad web en macOS, Windows y Linux</strong><br/>
-  Un solo binario en Rust con la interfaz integrada.
+  <strong>Intercepting Proxy de código abierto para pruebas de seguridad web en macOS, Windows y Linux</strong><br/>
+  One Rust binary, UI built in.
 </p>
 
 <p align="center">

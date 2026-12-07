@@ -149,8 +149,8 @@ pre { max-width: 100%; overflow-x: auto; padding: 16px 18px; margin: 22px 0; bor
 .footer-langs a { text-decoration: none; }
 .footer-langs a:hover { text-decoration: underline; color: var(--ink); }
 .footer-langs span[aria-current="page"] { color: var(--ink); font-weight: 600; }
-:lang(ko), :lang(ja), :lang(zh-CN) { font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Hiragino Sans", "PingFang SC", "Segoe UI", "Noto Sans KR", "Noto Sans JP", "Noto Sans SC", sans-serif; }
-:lang(ko) { word-break: keep-all; }
+html:lang(ko), html:lang(ja), html:lang(zh-CN) { font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Hiragino Sans", "PingFang SC", "Segoe UI", "Noto Sans KR", "Noto Sans JP", "Noto Sans SC", sans-serif; }
+html:lang(ko) { word-break: keep-all; }
 :lang(ko) h1, :lang(ko) h2, :lang(ja) h1, :lang(ja) h2, :lang(zh-CN) h1, :lang(zh-CN) h2 { letter-spacing: -.025em; line-height: 1.18; }
 :lang(ko) .eyebrow, :lang(ja) .eyebrow, :lang(zh-CN) .eyebrow { letter-spacing: .04em; text-transform: none; }
 @media (min-width: 1500px) { .hero { padding-block: 105px; } }
