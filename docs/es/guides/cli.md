@@ -1,0 +1,181 @@
+# Uso de sniper-cli
+
+[English](../../guides/cli.md) · [한국어](../../ko/guides/cli.md) · [日本語](../../ja/guides/cli.md) · [简体中文](../../zh-cn/guides/cli.md) · **Español**
+
+`sniper-cli` controla una instancia en ejecución de Sniper mediante su API HTTP
+local e imprime JSON. Scripts y agentes de programación como Claude Code y Codex
+lo usan para trabajar sobre el mismo tráfico capturado que la aplicación de
+escritorio.
+
+<a id="getting-it-on-path"></a>
+## Añadirlo al PATH
+
+`sniper-cli` viene incluido en la aplicación de macOS y en los paquetes de
+Windows, y Homebrew lo añade al `PATH`. Si no, usa **Add to PATH**, que aparece
+en el primer arranque y en **Settings ▸ Runtime ▸ Command line**, o en macOS
+arranca con `SNIPER_INSTALL_CLI_PATH=1 open -a Sniper`. En macOS, mueve primero
+`Sniper.app` a Aplicaciones; el registro añade una entrada a tu perfil de zsh y
+a un `~/.bash_profile` o `~/.bashrc` existente. En Windows añade la carpeta de
+la aplicación al PATH de usuario; antes de mover una carpeta portable, lee
+[propiedad del PATH en Windows](../../../packaging/windows/README.md#cli-and-headless-mode).
+Abre una terminal nueva después.
+
+## Comandos habituales
+
+```bash
+sniper-cli session list
+sniper-cli --output compact capture http list --limit 10
+sniper-cli --output compact capture http search --value access_token
+sniper-cli capture browser open --yes
+sniper-cli capture http replay --id <id> --dry-run
+sniper-cli capture http replay --id <id> --yes
+sniper-cli scope set-scope --pattern '*.example.com' --yes
+sniper-cli fuzzer run --yes
+sniper-cli findings list --limit 20
+sniper-cli findings get --id <finding-uuid>
+sniper-cli findings count
+sniper-cli event-log list --limit 20
+sniper-cli --output compact tcp list --contains PING
+```
+
+El relé TCP y UDP está en `sniper-cli tcp`; consulta la
+[guía de relé TCP y UDP](../../guides/tcp-relay.md).
+
+## Un puerto de proxy para cada sesión
+
+El listener del proxy registra tráfico en una sola sesión, la activa. Para
+capturar en varias sesiones a la vez —por ejemplo, una por agente o cuenta— dale
+a cada sesión su propio puerto.
+
+```bash
+sniper-cli session create --name 'agent-a' --no-activate --yes
+sniper-cli session port open --id <session-uuid> --yes
+curl -x http://127.0.0.1:18081 https://example.com/
+sniper-cli capture browser open --session-id <session-uuid> --agent --yes
+sniper-cli --output compact capture http list --session-id <session-uuid> --limit 10
+sniper-cli session port list
+sniper-cli session port close --id <session-uuid> --yes
+```
+
+- `--no-activate` crea la sesión sin cambiar dónde registra el listener del
+  proxy.
+- `session port open` imprime `proxy_addr`. Todo lo que pase por esa dirección
+  se registra en la sesión, sea cual sea la sesión activa.
+- Cada sesión conserva su número de puerto hasta que se elimina, y ninguna otra
+  sesión lo recibe. Los números empiezan en 18081. El puerto solo escucha en
+  `127.0.0.1`.
+- Al reiniciar Sniper ningún puerto queda abierto. Ábrelo de nuevo y mantendrá
+  el mismo número. Como máximo puede haber 16 abiertos a la vez.
+- La sesión activa usa el listener principal del proxy y no obtiene puerto
+  propio. No se puede cambiar a una sesión con un puerto abierto ni eliminarla:
+  cierra antes su puerto. `session switch` y `session delete` responden 409 en
+  ese caso, y la CLI solo informa ese estado, así que comprueba
+  `session port list`.
+- `capture browser open --session-id` abre un navegador para esa sesión:
+  conectado a su puerto —que abre si estaba cerrado— y con un perfil que no
+  comparte ninguna otra sesión. Aside no se abre así, porque su comando no puede
+  apuntar a una ventana concreta.
+- `session port list` indica para cada sesión si un navegador abierto por Sniper
+  sigue enviándole tráfico y continúa en ejecución (`browser`). Se refiere a un
+  navegador preconfigurado en el puerto por el que recibe la sesión: el del
+  listener principal para la sesión activa, o el puerto propio de la sesión. La
+  lista de sesiones de la UI lo muestra con un globo delante del puerto. Un
+  navegador apuntado al proxy manualmente no se detecta.
+- `session port list` también lista los listeners del relé TCP y UDP activos en
+  cada sesión (`tcp`): puerto local, destino y si están corriendo. Una sesión
+  ejecuta sus listeners mientras recibe tráfico.
+  `tcp listeners add --session-id <session-uuid>` abre el puerto de la sesión si
+  estaba cerrado, y cerrar el puerto detiene los listeners de esa sesión.
+- Indica la sesión en cada comando con `--session-id <session-uuid>`.
+- Se puede escribir en una sesión mientras hay trabajo en curso en ella. Un
+  Replay en vuelo ya no hace que una nota, un guardado del espacio de trabajo o
+  un segundo Replay en la misma sesión respondan 409, esté activa o no la
+  sesión.
+- `session switch` mueve el listener del proxy y nada más. Espera —o corta con
+  `--force`— el trabajo de la sesión que deja. El trabajo iniciado por la API en
+  la sesión a la que cambia sigue su curso.
+- La UI muestra una sesión sin cambiar a ella. Su opción «Record :8080 here»
+  equivale a `session switch`, y «Open a port» a `session port open`.
+- Cada sesión guarda quién la creó. La CLI indica el agente que la ejecuta
+  (Claude Code, Codex o `SNIPER_ACTOR`), y la lista de sesiones de la UI lo
+  muestra delante del nombre: un icono para Claude y Codex, o el nombre para
+  cualquier otro. Una sesión creada sin agente no muestra nada.
+- La lista de sesiones agrupa sesiones en grupos: desde el menú de la sesión
+  («Move to …», «New group…»), desde «New group» encima de la lista o
+  arrastrando una sesión a un grupo. El `+` de un grupo crea una sesión dentro
+  de él. Una sesión sin grupo aparece bajo «Default», que es el nombre visual de
+  la lista y no algo que fije la CLI. Para la CLI un grupo son las sesiones que
+  llevan ese nombre, así que al salir la última el grupo desaparece. La lista
+  conserva además un grupo creado o arrastrado allí mientras no tenga sesiones.
+- El orden de sesiones y grupos, las sesiones fijadas, el criterio de
+  ordenación, lo que muestra cada fila bajo el nombre y el ancho de la lista son
+  solo de la UI y la CLI no los lee.
+
+```bash
+sniper-cli session create --name 'agent-a' --no-activate --group 'example.com' --yes
+sniper-cli session group set --id <session-uuid> --name 'example.com' --yes
+sniper-cli session group clear --id <session-uuid> --yes
+sniper-cli session group rename --from 'example.com' --to 'example.com prod' --yes
+sniper-cli --output compact session group list
+```
+
+- `session group list` imprime `group` y `created_by` de cada sesión.
+  `session list` mantiene los campos que ya tenía.
+- `session group rename` mueve todas las sesiones del grupo en una sola
+  escritura. Si ya existe un grupo con el nuevo nombre, las absorbe.
+
+<a id="reads-writes-and-the-manifest"></a>
+## Lecturas, escrituras y el manifiesto
+
+Las operaciones marcadas con `side_effect: "write"` en `sniper-cli manifest`
+requieren `--dry-run` para previsualizar o `--yes` para aplicar. Los subcomandos
+imprimen el JSON en bruto de la API. `call` ejecuta cualquier operación del
+manifiesto por nombre y envuelve su resultado en un sobre JSON; el resultado
+está en `data`. `--output compact` imprime JSON en una sola línea.
+
+```bash
+sniper-cli manifest
+sniper-cli schema input replay.send
+sniper-cli examples capture.http.list
+sniper-cli --output compact call capture.http.list --input '{"limit":20,"page":true}'
+sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --dry-run
+sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --yes
+printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
+```
+
+## Hallazgos y registro de eventos
+
+Los comandos `findings` y `event-log` son de solo lectura y no necesitan
+`--yes`. Leen la sesión activa, u otra con `--session-id <uuid>` sin cambiar a
+ella; `call` devuelve el ID usado en `meta.session_id`. Las listas devuelven las
+100 entradas más recientes por defecto, `--limit` debe ser positivo y no hay
+paginación. `findings get` devuelve la evidencia tal como se capturó, sin
+redacción, así que revísala antes de pasarla a un agente o guardarla.
+
+## Skills de agente
+
+```bash
+sniper-cli skills install --all --dry-run
+sniper-cli skills install --all --yes
+```
+
+Esto instala la skill `sniper-operator` para Claude Code y Codex.
+`sniper-cli skills status --all` comprueba si las copias instaladas coinciden
+con esta compilación. Cada arranque de la aplicación de escritorio sobrescribe
+las copias en las carpetas por defecto (`~/.claude/skills` y `~/.codex/skills`,
+o `$CLAUDE_HOME/skills` y `$CODEX_HOME/skills` si están definidas), así que los
+cambios manuales allí no persisten. Una copia instalada con `--claude-dir` o
+`--codex-dir` no se toca. OpenCode lee la skill de Claude Code (ver la
+[guía de Claude Code](../integrations/claude-code.md#opencode)).
+
+## Contratos
+
+- [Descubrimiento de endpoints en Recon](../../integrations/recon.md): leer, iniciar y detener trabajos de descubrimiento, con consentimiento explícito por objetivo y servicio (en inglés).
+- [Plantillas de Nuclei](../../integrations/nuclei-templates.md): biblioteca de plantillas, plantillas pasivas, escaneos manuales y automáticos (en inglés).
+- [Service Map](../../integrations/service-map.md): mapa pasivo de orígenes capturados y qué devuelve `scope service-map` (en inglés).
+- [Configuración del escáner pasivo](../../integrations/passive-scanner.md): activar o desactivar comprobaciones integradas y gestionar reglas propias (en inglés).
+- [Edición de configuración guardada](../../integrations/saved-configuration-edits.md): cambiar una regla de interceptación guardada o la etiqueta de una pestaña de Replay (en inglés).
+- [Pestañas de Replay guardadas](../../integrations/saved-replay-tabs.md): cerrar, duplicar y fijar pestañas HTTP de Replay guardadas (en inglés).
+- [Saved data v1](../../integrations/saved-data-v1.md): operaciones opcionales `saved.v1.*` con recibos duraderos de mutación (en inglés).
+- [Retención del historial HTTP](../../integrations/http-history-retention.md): limpieza automática, desactivada por defecto; cuando está activa, elimina permanentemente las filas más antiguas sin protección (en inglés).
+- [Captura del peer de socket observado](../../integrations/observed-socket-peer.md): desactivada por defecto; cuando está activa, registra el peer de socket de futuras respuestas, que puede ser un proxy o CDN (en inglés).

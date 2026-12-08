@@ -1,5 +1,7 @@
 # Sniper in an agent harness
 
+**English** · [한국어](../ko/guides/agent-harness.md) · [日本語](../ja/guides/agent-harness.md) · [简体中文](../zh-cn/guides/agent-harness.md) · [Español](../es/guides/agent-harness.md)
+
 This page is for people deciding whether Sniper belongs in an agent harness.
 
 ## What Sniper is

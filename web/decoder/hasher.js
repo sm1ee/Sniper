@@ -122,1095 +122,248 @@ function parseDecoderTime(input) {
   return new Date(unix[1] === "-" ? -milliseconds : milliseconds);
 }
 
+function buildDecoderElements() {
+  var elements = {};
+  var add = function (key, tab, suffix, title, calculate, extra) {
+    var entry = { id: tab + suffix, tab: tab, title: title, calculate: calculate };
+    if (extra) {
+      for (var prop in extra) entry[prop] = extra[prop];
+    }
+    elements[key] = entry;
+  };
+  var addResult = function (key, tab, suffix, title, calculateResult, extra) {
+    var opts = { calculateResult: calculateResult };
+    if (extra) {
+      for (var prop in extra) opts[prop] = extra[prop];
+    }
+    add(key, tab, suffix, title, function (input, password) {
+      return elements[key].calculateResult(input, password).value;
+    }, opts);
+  };
+  var cipherDecrypt = function (cipher) {
+    return function (input, password) {
+      try {
+        return { value: CryptoJS.enc.Utf8.stringify(cipher.decrypt(input, password)), success: true };
+      } catch (err) {
+        return { value: "", success: false };
+      }
+    };
+  };
+  var netCalc = function (fn) {
+    return function (input) {
+      var ipcalc = hasher.ipcalc;
+      ipcalc.parse(input);
+      return fn(ipcalc);
+    };
+  };
+  var timeCalc = function (fn) {
+    return function (input) {
+      var date = parseDecoderTime(input);
+      return !isNaN(date.getTime()) ? fn(date) : "";
+    };
+  };
+  var pad2 = function (n) { return n < 10 ? "0" + n : n; };
+  var formatSqlDate = function (d, utc) {
+    var y = utc ? d.getUTCFullYear() : d.getFullYear();
+    var m = pad2((utc ? d.getUTCMonth() : d.getMonth()) + 1);
+    var day = pad2(utc ? d.getUTCDate() : d.getDate());
+    var h = pad2(utc ? d.getUTCHours() : d.getHours());
+    var i = pad2(utc ? d.getUTCMinutes() : d.getMinutes());
+    var s = pad2(utc ? d.getUTCSeconds() : d.getSeconds());
+    return y + "-" + m + "-" + day + " " + h + ":" + i + ":" + s;
+  };
+  var hexEncode = function (enc) {
+    return function (input) {
+      try {
+        return CryptoJS.enc.Hex.stringify(enc.parse(input));
+      } catch (err) {
+        return "Parse error";
+      }
+    };
+  };
+  var hexDecode = function (enc, mod) {
+    return function (input) {
+      if (input.length % mod !== 0 || /[^0-9a-f]/i.test(input)) return { value: "NaN", success: false };
+      try {
+        return { value: enc.stringify(CryptoJS.enc.Hex.parse(input)), success: true };
+      } catch (err) {
+        return { value: "Parse error", success: false };
+      }
+    };
+  };
+  var base64DecodeResult = function (enc, errValue) {
+    return function (input) {
+      try {
+        var words = parseDecoderBase64(input);
+        if (words === null) return { value: "Invalid Base64 input", success: false };
+        return { value: enc.stringify(words), success: true };
+      } catch (err) {
+        return { value: errValue, success: false };
+      }
+    };
+  };
+  var okResult = function (key) {
+    return { calculateResult: function (input) { return { value: elements[key].calculate(input), success: true }; } };
+  };
+
+  // Hash
+  [
+    ["h1", "md5", "MD5", function (s) { return CryptoJS.MD5(s); }],
+    ["h2", "sha1", "SHA-1", function (s) { return CryptoJS.SHA1(s); }],
+    ["h3", "sha224", "SHA-224", function (s) { return CryptoJS.SHA224(s); }],
+    ["h4", "sha256", "SHA-256", function (s) { return CryptoJS.SHA256(s); }],
+    ["h5", "sha384", "SHA-384", function (s) { return CryptoJS.SHA384(s); }],
+    ["h6", "sha512", "SHA-512", function (s) { return CryptoJS.SHA512(s); }],
+    ["h8", "ripemd160", "RIPEMD-160", function (s) { return hex_rmd160(s); }],
+    ["h7", "md4", "MD4", function (s) { return hex_md4(utf8StringToByteString(s)); }],
+    ["h9", "whirpool", "Whirlpool", function (s) { return Whirlpool(utf8StringToByteString(s)); }],
+  ].forEach(function (r) { add(r[0], tabs.hash, r[1], r[2], r[3]); });
+
+  // HMAC
+  [
+    ["hm1", "md5", "HMAC-MD5", function (s, p) { return CryptoJS.HmacMD5(s, p); }],
+    ["hm2", "sha1", "HMAC-SHA1", function (s, p) { return CryptoJS.HmacSHA1(s, p); }],
+    ["hm3", "sha224", "HMAC-SHA224", function (s, p) { return CryptoJS.HmacSHA224(s, p); }],
+    ["hm4", "sha256", "HMAC-SHA256", function (s, p) { return CryptoJS.HmacSHA256(s, p); }],
+    ["hm5", "sha384", "HMAC-SHA384", function (s, p) { return CryptoJS.HmacSHA384(s, p); }],
+    ["hm6", "sha512", "HMAC-SHA512", function (s, p) { return CryptoJS.HmacSHA512(s, p); }],
+    ["hm7", "ripemd160", "HMAC-RIPEMD160", function (s, p) { return hex_hmac_rmd160(p, s); }],
+    ["hm8", "md4", "HMAC-MD4", function (s, p) { return hex_hmac_md4(utf8StringToByteString(p), utf8StringToByteString(s)); }],
+  ].forEach(function (r) { add(r[0], tabs.hmac, r[1], r[2], r[3]); });
+
+  // CRC
+  [
+    ["c1", "crc8", "CRC-8", function (s) { return Hex8(Crc8Str(utf8StringToByteString(s))); }],
+    ["c2", "crc16", "CRC-16", function (s) { return Hex16(Crc16Str(utf8StringToByteString(s))); }],
+    ["c3", "fsc16", "FCS-16", function (s) { return Hex16(Fcs16Str(utf8StringToByteString(s))); }],
+    ["c4", "crc32b", "FCS/CRC-32", function (s) { return Hex32(Crc32Str(utf8StringToByteString(s))); }],
+  ].forEach(function (r) { add(r[0], tabs.crc, r[1], r[2], r[3]); });
+
+  // Cipher (encrypt + decrypt)
+  var ciphers = [
+    ["ci1", "ci7", "aes256", "AES-256", function () { return CryptoJS.AES; }],
+    ["ci2", "ci8", "des", "DES", function () { return CryptoJS.DES; }],
+    ["ci3", "ci9", "tripledes", "TripleDES", function () { return CryptoJS.TripleDES; }],
+    ["ci4", "ci10", "rabbit", "Rabbit", function () { return CryptoJS.Rabbit; }],
+    ["ci5", "ci11", "rc4", "RC4", function () { return CryptoJS.RC4; }],
+    ["ci6", "ci12", "rc4drop", "RC4Drop", function () { return CryptoJS.RC4Drop; }],
+  ];
+  ciphers.forEach(function (c) {
+    add(c[0], tabs.cipher, c[2], c[3], function (s, p) { return c[4]().encrypt(s, p); });
+  });
+  ciphers.forEach(function (c) {
+    addResult(c[1], tabs.cipher, c[2] + "-d", c[3] + " decrypt", function (s, p) { return cipherDecrypt(c[4]())(s, p); });
+  });
+
+  // Net
+  add("net1", tabs.net, "ip2dec", "IP to Dec", netCalc(function (c) { return c.getIp() != null ? c.getIp() : ""; }));
+  add("net2", tabs.net, "dec2ip", "Dec to IP", netCalc(function (c) { return c.getIp() != null ? c.intToOctetString(c.getIp()) : !c.isIpValid() ? "Invalid IP" : ""; }));
+  add("net3", tabs.net, "ip2bin", "IP to Bin", netCalc(function (c) { return c.getIp() != null ? c.getPaddedBinString(c.getIp()) : ""; }), { ruler: 1 });
+  add("net4", tabs.net, "ip2hex", "IP to Hex", netCalc(function (c) { return c.getIp() != null ? c.getIp().toString(16) : ""; }));
+  add("net5", tabs.net, "network", "Network / netmask", netCalc(function (c) { return c.getNetmask() != null ? c.intToOctetString(c.getNetwork()) + "/" + c.intToOctetString(c.getNetmask()) : !c.isNetmaskValid() ? "Invalid netmask" : ""; }));
+  add("net6", tabs.net, "hostmin", "Min host", netCalc(function (c) { return c.getNetmask() != null ? c.intToOctetString(c.gethHostMin()) : ""; }));
+  add("net7", tabs.net, "hostmax", "Max host", netCalc(function (c) { return c.getNetmask() != null ? c.intToOctetString(c.gethHostMax()) : ""; }));
+  add("net8", tabs.net, "broadcast", "Broadcast", netCalc(function (c) { return c.getNetmask() != null ? c.intToOctetString(c.getBroadcast()) : ""; }));
+  add("net9", tabs.net, "hostnum", "Hosts", netCalc(function (c) { return c.getNetmask() != null ? c.gethHostCount() : ""; }));
+
+  // Time
+  add("time1", tabs.time, "date2ts", "Unixtime", timeCalc(function (d) { return d.getTime() / 1000; }));
+  add("time2", tabs.time, "ts2date", "Local time", timeCalc(function (d) { return d.toLocaleString(); }));
+  add("time3", tabs.time, "date2sql", "DATETIME (local)", timeCalc(function (d) { return formatSqlDate(d, false); }));
+  add("time31", tabs.time, "date2sqlutc", "DATETIME (UTC)", timeCalc(function (d) { return formatSqlDate(d, true); }));
+  add("time4", tabs.time, "ts2RFC1123", "RFC-1123", timeCalc(function (d) { return d.toUTCString(); }));
+  add("time5", tabs.time, "date2iso", "ISO 8601", timeCalc(function (d) { return d.toISOString(); }));
+
+  // Numbers
+  add("n5", tabs.number, "i5", "Dec to Hex", function (s) { return numbers.decToHex(s); }, { ruler: 1 });
+  add("n6", tabs.number, "i6", "Hex to Dec", function (s) { return numbers.hexToDec(s); });
+  add("n7", tabs.number, "i7", "Dec to Bin", function (s) { return numbers.decToBin(s); }, { ruler: 1 });
+  add("n8", tabs.number, "i8", "Bin to Dec", function (s) { return numbers.binToDec(s); });
+  add("n9", tabs.number, "i3", "Dec to Roman", function (s) { return new RomanConverter().decToRoman(s); });
+  add("n10", tabs.number, "i4", "Roman to Dec", function (s) { return new RomanConverter().romanToDec(s); });
+
+  // Strings
+  add("s1", tabs.string, "i1", "ASCII to Hex", function (s) { return hexEncode(CryptoJS.enc.Latin1)(s); }, { ruler: 2 });
+  addResult("s2", tabs.string, "i2", "Hex to ASCII", function (s) { return hexDecode(CryptoJS.enc.Latin1, 2)(s); });
+  add("s3", tabs.string, "utf8-hex", "UTF-8 to Hex", function (s) { return hexEncode(CryptoJS.enc.Utf8)(s); }, { ruler: 2 });
+  addResult("s4", tabs.string, "hex-utf8", "Hex to UTF-8", function (s) { return hexDecode(CryptoJS.enc.Utf8, 2)(s); });
+  add("s5", tabs.string, "utf16-hex", "UTF-16 to Hex", function (s) { return hexEncode(CryptoJS.enc.Utf16)(s); }, { ruler: 2 });
+  addResult("s6", tabs.string, "hex-utf16", "Hex to UTF-16", function (s) { return hexDecode(CryptoJS.enc.Utf16, 4)(s); });
+
+  // Encode
+  add("e1", tabs.encode, "base64", "Base64", function (s) {
+    try { return CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(s)); } catch (err) { return "Parse error"; }
+  });
+  addResult("e2", tabs.encode, "base64-d", "Base64 decode", function (s) { return base64DecodeResult(CryptoJS.enc.Utf8, "")(s); });
+  addResult("e3", tabs.encode, "base64-d-h", "Base64 decode to Hex", function (s) { return base64DecodeResult(CryptoJS.enc.Hex, "Parse error")(s); }, { ruler: 2 });
+  add("e4", tabs.encode, "encodeURI", "encodeURI()", function (s) { return encodeURI(s); }, okResult("e4"));
+  add("e5", tabs.encode, "encodeURIComponent", "encodeURIComponent()", function (s) { return encodeURIComponent(s); }, okResult("e5"));
+  addResult("e5u", tabs.encode, "urlencode-all", "URL encode (all characters)", function (s) {
+    // Every UTF-8 byte, letters too, as Burp's Decoder encodes a URL:
+    // encodeURIComponent() leaves letters and digits as they are.
+    var bytes = new TextEncoder().encode(s), out = "";
+    for (var i = 0; i < bytes.length; i++) out += "%" + (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16).toUpperCase();
+    return { value: out, success: true };
+  });
+  add("e6", tabs.encode, "decodeURI", "decodeURI()", function (s) { return safeUriTransform(decodeURI, s); }, { calculateResult: function (s) { return safeUriTransformResult(decodeURI, s); } });
+  add("e7", tabs.encode, "decodeURIComponent", "decodeURIComponent()", function (s) { return safeUriTransform(decodeURIComponent, s); }, { calculateResult: function (s) { return safeUriTransformResult(decodeURIComponent, s); } });
+  add("e8", tabs.encode, "htmlspecialchars", "HTML special chars", function (s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+  }, okResult("e8"));
+  add("e9", tabs.encode, "htmlspecialchars-d", "HTML special chars decode", function (s) {
+    var entities = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#039;": "'" };
+    // A decoded ampersand must not start a second decode in the same pass.
+    return s.replace(/&(?:amp|lt|gt|quot|#039);/g, function (entity) { return entities[entity]; });
+  }, okResult("e9"));
+  add("e10", tabs.encode, "unicode-encode", "convertToUnicode()", function (s) { return convertToUnicode(s); });
+  add("e11", tabs.encode, "unicode-decode", "convertFromUnicode()", function (s) { return convertFromUnicode(s); }, okResult("e11"));
+  add("e12", tabs.encode, "rot13", "ROT13 encode/decode", function (s) { return new Rot13().encode(s); }, okResult("e12"));
+
+  // Morse, JWT, JSON, Password
+  add("morse1", tabs.morse, "morse-encode", "Morse encode", function (s) { return xmorse.encode(s, { space: " " }); });
+  add("morse2", tabs.morse, "morse-decode", "Morse decode", function (s) { return xmorse.decode(s, { space: " " }); });
+  [
+    ["jwt1", "jwt-encode", "Encode", function (s) { return customjwt.encode(s); }],
+    ["jwt2", "jwt-decode", "Decode", function (s) { return customjwt.decode(s); }],
+    ["jwt3", "jwt-none-1", "none Payload", function (s) { return customjwt.none(s); }],
+    ["jwt4", "jwt-none-2", "NonE Payload", function (s) { return customjwt.NonE(s); }],
+    ["jwt5", "jwt-none-3", "NONE Payload", function (s) { return customjwt.NONE(s); }],
+    ["jwt6", "jwt-jke", "JKU Payload", function (s) { return customjwt.JKU(s, $("#input-url").val()); }],
+    ["jwt7", "jwt-x5u", "X5U Payload", function (s) { return customjwt.X5U(s, $("#input-url").val()); }],
+    ["jwt8", "jwt-kid", "KID Payload", function (s) { return customjwt.KID(s, $("#input-url").val()); }],
+  ].forEach(function (r) { add(r[0], tabs.jwt, r[1], r[2], r[3]); });
+  add("json1", tabs.json, "json-beautifier", "JSON Beautifier", function (s) { return customJson.jsonBeautifier(s); });
+  add("json2", tabs.json, "json-dictBeautifier", "Dict Beautifier", function (s) { return customJson.dictBeautifier(s); });
+  add("p1", tabs.password, "password-strength", "Password Strength", function (s) {
+    var result = checkPasswordStrength(s);
+    return "Strength: " + result.strength + "\nScore: " + result.score + "/6\nEntropy: " +
+      result.entropy.bits + " bits (" + result.entropy.strength + ")\n\nSuggestions:\n" +
+      result.feedback.map(function (item) { return "- " + item; }).join("\n");
+  });
+
+  // Base32 / Base45 / Base58
+  add("e_base32_encode", tabs.encode, "base32-encode", "Base32 Encode", function (s) { return base32Encode(s); });
+  addResult("e_base32_decode", tabs.encode, "base32-decode", "Base32 Decode", function (s) {
+    try { return { value: base32Decode(s), success: true }; } catch (err) { return { value: "Invalid Base32 input", success: false }; }
+  });
+  add("e_base45_encode", tabs.encode, "base45-encode", "Base45 Encode", function (s) { return base45Encode(s); });
+  addResult("e_base45_decode", tabs.encode, "base45-decode", "Base45 Decode", function (s) {
+    try { return { value: base45Decode(s), success: true }; } catch (err) { return { value: "Invalid Base45 input", success: false }; }
+  });
+  add("e_base58_encode", tabs.encode, "base58-encode", "Base58 Encode", function (s) {
+    try { return base58Encode(stringToUint8Array(s)); } catch (err) { return "Error during Base58 encoding"; }
+  });
+  addResult("e_base58_decode", tabs.encode, "base58-decode", "Base58 Decode", function (s) {
+    try { return { value: bytesToUtf8String(base58Decode(s)), success: true }; } catch (err) { return { value: "Invalid Base58 input", success: false }; }
+  });
+  return elements;
+}
+
 var hasher = {
   ipcalc : new ipCalc(),
   tab : tabs.encode,
   copyGeneration : 0,
-  elements: {
-    h1 : {
-      id : tabs.hash+"md5",
-      tab : tabs.hash,
-      title : "MD5",
-      calculate : function (input) {
-        return CryptoJS.MD5(input);
-      }
-    },
-    h2 : {
-      id: tabs.hash+"sha1",
-      tab : tabs.hash,
-      title: "SHA-1",
-      calculate: function (input) {
-        return CryptoJS.SHA1(input);
-      }
-    },
-    h3 : {
-      id: tabs.hash+"sha224",
-      tab : tabs.hash,
-      title: "SHA-224",
-      calculate: function (input) {
-        return CryptoJS.SHA224(input);
-      }
-    },
-    h4 : {
-      id: tabs.hash+"sha256",
-      tab : tabs.hash,
-      title: "SHA-256",
-      calculate: function (input) {
-        return CryptoJS.SHA256(input);
-      }
-    },
-    h5 : {
-      id: tabs.hash+"sha384",
-      tab : tabs.hash,
-      title: "SHA-384",
-      calculate: function (input) {
-        return CryptoJS.SHA384(input);
-      }
-    },
-    h6 : {
-      id: tabs.hash+"sha512",
-      tab : tabs.hash,
-      title: "SHA-512",
-      calculate: function (input) {
-        return CryptoJS.SHA512(input);
-      }
-    },
-    h8 : {
-      id: tabs.hash+"ripemd160",
-      tab : tabs.hash,
-      title: "RIPEMD-160",
-      calculate: function (input) {
-        return hex_rmd160(input);
-      }
-    },
-    h7 : {
-      id: tabs.hash+"md4",
-      tab : tabs.hash,
-      title: "MD4",
-      calculate: function (input) {
-        return hex_md4(utf8StringToByteString(input));
-      }
-    },
-    h9 : {
-      id: tabs.hash+"whirpool",
-      tab : tabs.hash,
-      title: "Whirlpool",
-      calculate: function (input) {
-        return Whirlpool(utf8StringToByteString(input));
-      }
-    },
-
-    // HMAC
-    hm1 : {
-      id : tabs.hmac+"md5",
-      tab : tabs.hmac,
-      title : "HMAC-MD5",
-      calculate : function (input, password) {
-        return CryptoJS.HmacMD5(input, password);
-      }
-    },
-    hm2 : {
-      id : tabs.hmac+"sha1",
-      tab : tabs.hmac,
-      title : "HMAC-SHA1",
-      calculate : function (input, password) {
-        return CryptoJS.HmacSHA1(input, password);
-      }
-    },
-    hm3: {
-      id : tabs.hmac+"sha224",
-      tab : tabs.hmac,
-      title : "HMAC-SHA224",
-      calculate : function (input, password) {
-        return CryptoJS.HmacSHA224(input, password);
-      }
-    },
-    hm4: {
-      id : tabs.hmac+"sha256",
-      tab : tabs.hmac,
-      title : "HMAC-SHA256",
-      calculate : function (input, password) {
-        return CryptoJS.HmacSHA256(input, password);
-      }
-    },
-    hm5: {
-      id : tabs.hmac+"sha384",
-      tab : tabs.hmac,
-      title : "HMAC-SHA384",
-      calculate : function (input, password) {
-        return CryptoJS.HmacSHA384(input, password);
-      }
-    },
-    hm6: {
-      id : tabs.hmac+"sha512",
-      tab : tabs.hmac,
-      title : "HMAC-SHA512",
-      calculate : function (input, password) {
-        return CryptoJS.HmacSHA512(input, password);
-      }
-    },
-    hm7: {
-      id : tabs.hmac+"ripemd160",
-      tab : tabs.hmac,
-      title : "HMAC-RIPEMD160",
-      calculate : function (input, password) {
-        return hex_hmac_rmd160(password, input);
-      }
-    },
-    hm8: {
-      id : tabs.hmac+"md4",
-      tab : tabs.hmac,
-      title : "HMAC-MD4",
-      calculate : function (input, password) {
-        return hex_hmac_md4(utf8StringToByteString(password), utf8StringToByteString(input));
-      }
-    },
-
-    // CRC
-    c1 : {
-      id: tabs.crc+"crc8",
-      tab : tabs.crc,
-      title: "CRC-8",
-      calculate: function (input) {
-        return Hex8(Crc8Str(utf8StringToByteString(input)));
-      }
-    },
-    c2 : {
-      id: tabs.crc+"crc16",
-      tab : tabs.crc,
-      title: "CRC-16",
-      calculate: function (input) {
-        return Hex16(Crc16Str(utf8StringToByteString(input)));
-      }
-    },
-    c3 : {
-      id: tabs.crc+"fsc16",
-      tab : tabs.crc,
-      title: "FCS-16",
-      calculate: function (input) {
-        return Hex16(Fcs16Str(utf8StringToByteString(input)));
-      }
-    },
-    c4 : {
-      id: tabs.crc+"crc32b",
-      tab : tabs.crc,
-      title: "FCS/CRC-32",
-      calculate: function (input) {
-        return Hex32(Crc32Str(utf8StringToByteString(input)));
-      }
-    },
-
-
-    // Cipher
-    ci1: {
-      id : tabs.cipher+"aes256",
-      tab : tabs.cipher,
-      title : "AES-256",
-      calculate : function (input, password) {
-        return CryptoJS.AES.encrypt(input, password);
-      }
-    },
-    ci2: {
-      id : tabs.cipher+"des",
-      tab : tabs.cipher,
-      title : "DES",
-      calculate : function (input, password) {
-        return CryptoJS.DES.encrypt(input, password);
-      }
-    },
-    ci3: {
-      id : tabs.cipher+"tripledes",
-      tab : tabs.cipher,
-      title : "TripleDES",
-      calculate : function (input, password) {
-        return CryptoJS.TripleDES.encrypt(input, password);
-      }
-    },
-    ci4: {
-      id : tabs.cipher+"rabbit",
-      tab : tabs.cipher,
-      title : "Rabbit",
-      calculate : function (input, password) {
-        return CryptoJS.Rabbit.encrypt(input, password);
-      }
-    },
-    ci5: {
-      id : tabs.cipher+"rc4",
-      tab : tabs.cipher,
-      title : "RC4",
-      calculate : function (input, password) {
-        return CryptoJS.RC4.encrypt(input, password);
-      }
-    },
-    ci6: {
-      id : tabs.cipher+"rc4drop",
-      tab : tabs.cipher,
-      title : "RC4Drop",
-      calculate : function (input, password) {
-        return CryptoJS.RC4Drop.encrypt(input, password);
-      }
-    },
-    ci7: {
-      id : tabs.cipher+"aes256-d",
-      tab : tabs.cipher,
-      title : "AES-256 decrypt",
-      calculate : function (input, password) {
-        return hasher.elements.ci7.calculateResult(input, password).value;
-      },
-      calculateResult : function (input, password) {
-        try {
-          var words = CryptoJS.AES.decrypt(input, password);
-          return { value: CryptoJS.enc.Utf8.stringify(words), success: true };
-        } catch (err) {
-          return { value: "", success: false };
-        }
-      }
-    },
-    ci8: {
-      id : tabs.cipher+"des-d",
-      tab : tabs.cipher,
-      title : "DES decrypt",
-      calculate : function (input, password) {
-        return hasher.elements.ci8.calculateResult(input, password).value;
-      },
-      calculateResult : function (input, password) {
-        try {
-          var words = CryptoJS.DES.decrypt(input, password);
-          return { value: CryptoJS.enc.Utf8.stringify(words), success: true };
-        } catch (err) {
-          return { value: "", success: false };
-        }
-      }
-    },
-    ci9: {
-      id : tabs.cipher+"tripledes-d",
-      tab : tabs.cipher,
-      title : "TripleDES decrypt",
-      calculate : function (input, password) {
-        return hasher.elements.ci9.calculateResult(input, password).value;
-      },
-      calculateResult : function (input, password) {
-        try {
-          var words = CryptoJS.TripleDES.decrypt(input, password);
-          return { value: CryptoJS.enc.Utf8.stringify(words), success: true };
-        } catch (err) {
-          return { value: "", success: false };
-        }
-      }
-    },
-    ci10: {
-      id : tabs.cipher+"rabbit-d",
-      tab : tabs.cipher,
-      title : "Rabbit decrypt",
-      calculate : function (input, password) {
-        return hasher.elements.ci10.calculateResult(input, password).value;
-      },
-      calculateResult : function (input, password) {
-        try {
-          var words = CryptoJS.Rabbit.decrypt(input, password);
-          return { value: CryptoJS.enc.Utf8.stringify(words), success: true };
-        } catch (err) {
-          return { value: "", success: false };
-        }
-      }
-    },
-    ci11: {
-      id : tabs.cipher+"rc4-d",
-      tab : tabs.cipher,
-      title : "RC4 decrypt",
-      calculate : function (input, password) {
-        return hasher.elements.ci11.calculateResult(input, password).value;
-      },
-      calculateResult : function (input, password) {
-        try {
-          var words = CryptoJS.RC4.decrypt(input, password);
-          return { value: CryptoJS.enc.Utf8.stringify(words), success: true };
-        } catch (err) {
-          return { value: "", success: false };
-        }
-      }
-    },
-    ci12: {
-      id : tabs.cipher+"rc4drop-d",
-      tab : tabs.cipher,
-      title : "RC4Drop decrypt",
-      calculate : function (input, password) {
-        return hasher.elements.ci12.calculateResult(input, password).value;
-      },
-      calculateResult : function (input, password) {
-        try {
-          var words = CryptoJS.RC4Drop.decrypt(input, password);
-          return { value: CryptoJS.enc.Utf8.stringify(words), success: true };
-        } catch (err) {
-          return { value: "", success: false };
-        }
-      }
-    },
-
-    // Net
-    net1 : {
-      id: tabs.net+"ip2dec",
-      tab : tabs.net,
-      title: "IP to Dec",
-      calculate: function (input) {
-        var ipcalc = hasher.ipcalc;
-        ipcalc.parse(input);
-        if (ipcalc.getIp() != null) {
-          return ipcalc.getIp();
-        } else {
-          return "";
-        }
-      }
-    },
-    // Net
-    net2 : {
-      id: tabs.net+"dec2ip",
-      tab : tabs.net,
-      title: "Dec to IP",
-      calculate: function (input) {
-        var ipcalc = hasher.ipcalc;
-        ipcalc.parse(input);
-        if (ipcalc.getIp() != null) {
-          return ipcalc.intToOctetString(ipcalc.getIp());
-        } else if (!ipcalc.isIpValid()) {
-          return "Invalid IP";
-        } else {
-          return "";
-        }
-      }
-    },
-    net3 : {
-      id: tabs.net+"ip2bin",
-      tab : tabs.net,
-      title: "IP to Bin",
-      ruler: 1,
-      calculate: function (input) {
-        var ipcalc = hasher.ipcalc;
-        ipcalc.parse(input);
-        if (ipcalc.getIp() != null) {
-          return ipcalc.getPaddedBinString(ipcalc.getIp());
-        } else {
-          return "";
-        }
-      }
-    },
-    net4 : {
-      id: tabs.net+"ip2hex",
-      tab : tabs.net,
-      title: "IP to Hex",
-      calculate: function (input) {
-        var ipcalc = hasher.ipcalc;
-        ipcalc.parse(input);
-        if (ipcalc.getIp() != null) {
-          return ipcalc.getIp().toString(16);
-        } else {
-          return "";
-        }
-      }
-    },
-    net5 : {
-      id: tabs.net+"network",
-      tab : tabs.net,
-      title: "Network / netmask",
-      calculate: function (input) {
-        var ipcalc = hasher.ipcalc;
-        ipcalc.parse(input);
-        if (ipcalc.getNetmask() != null) {
-          return ipcalc.intToOctetString(ipcalc.getNetwork()) + "/" + ipcalc.intToOctetString(ipcalc.getNetmask());
-        } else if (!ipcalc.isNetmaskValid()) {
-          return "Invalid netmask";
-        } else {
-          return "";
-        }
-      }
-    },
-    net6 : {
-      id: tabs.net+"hostmin",
-      tab : tabs.net,
-      title: "Min host",
-      calculate: function (input) {
-        var ipcalc = hasher.ipcalc;
-        ipcalc.parse(input);
-        if (ipcalc.getNetmask() != null) {
-          return ipcalc.intToOctetString(ipcalc.gethHostMin());
-        } else {
-          return "";
-        }
-      }
-    },
-    net7 : {
-      id: tabs.net+"hostmax",
-      tab : tabs.net,
-      title: "Max host",
-      calculate: function (input) {
-        var ipcalc = hasher.ipcalc;
-        ipcalc.parse(input);
-        if (ipcalc.getNetmask() != null) {
-          return ipcalc.intToOctetString(ipcalc.gethHostMax());
-        } else {
-          return "";
-        }
-      }
-    },
-    net8 : {
-      id: tabs.net+"broadcast",
-      tab : tabs.net,
-      title: "Broadcast",
-      calculate: function (input) {
-        var ipcalc = hasher.ipcalc;
-        ipcalc.parse(input);
-        if (ipcalc.getNetmask() != null) {
-          return ipcalc.intToOctetString(ipcalc.getBroadcast());
-        } else {
-          return "";
-        }
-      }
-    },
-    net9 : {
-      id: tabs.net+"hostnum",
-      tab : tabs.net,
-      title: "Hosts",
-      calculate: function (input) {
-        var ipcalc = hasher.ipcalc;
-        ipcalc.parse(input);
-        if (ipcalc.getNetmask() != null) {
-          return ipcalc.gethHostCount();
-        } else {
-          return "";
-        }
-      }
-    },
-
-
-    // Time
-    time1 : {
-      id: tabs.time+"date2ts",
-      tab : tabs.time,
-      title: "Unixtime",
-      calculate: function (input) {
-        var date = parseDecoderTime(input);
-        if (!isNaN(date.getTime())) {
-          return date.getTime()/1000;
-        }
-        return "";
-      }
-    },
-    time2 : {
-      id: tabs.time+"ts2date",
-      tab : tabs.time,
-      title: "Local time",
-      calculate: function (input) {
-        var date = parseDecoderTime(input);
-        if (!isNaN(date.getTime())) {
-          return date.toLocaleString();
-        }
-        return "";
-      }
-    },
-    time3 : {
-      id: tabs.time+"date2sql",
-      tab : tabs.time,
-      title: "DATETIME (local)",
-      calculate: function (input) {
-        var ddd = parseDecoderTime(input);
-        if (!isNaN(ddd.getTime())) {
-          var y = ddd.getFullYear();
-          var m = ddd.getMonth() + 1;
-          var d = ddd.getDate();
-          var h = ddd.getHours();
-          var i = ddd.getMinutes();
-          var s = ddd.getSeconds();
-          
-          m = (m < 10) ? "0" + m : m;
-          d = (d < 10) ? "0" + d : d;
-          h = (h < 10) ? "0" + h : h;
-          i = (i < 10) ? "0" + i : i;
-          s = (s < 10) ? "0" + s : s;
-          
-          return y + "-" + m + "-" + d + " " + h + ":" + i + ":" + s;
-        }
-        return "";
-      }
-    },
-    time31 : {
-      id: tabs.time+"date2sqlutc",
-      tab : tabs.time,
-      title: "DATETIME (UTC)",
-      calculate: function (input) {
-        var ddd = parseDecoderTime(input);
-        if (!isNaN(ddd.getTime())) {
-          var y = ddd.getUTCFullYear();
-          var m = ddd.getUTCMonth() + 1;
-          var d = ddd.getUTCDate();
-          var h = ddd.getUTCHours();
-          var i = ddd.getUTCMinutes();
-          var s = ddd.getUTCSeconds();
-          
-          m = (m < 10) ? "0" + m : m;
-          d = (d < 10) ? "0" + d : d;
-          h = (h < 10) ? "0" + h : h;
-          i = (i < 10) ? "0" + i : i;
-          s = (s < 10) ? "0" + s : s;
-          
-          return y + "-" + m + "-" + d + " " + h + ":" + i + ":" + s;
-        }
-        return "";
-      }
-    },
-    time4 : {
-      id: tabs.time+"ts2RFC1123",
-      tab : tabs.time,
-      title: "RFC-1123",
-      calculate: function (input) {
-        var date = parseDecoderTime(input);
-        if (!isNaN(date.getTime())) {
-          return date.toUTCString();
-        }
-        return "";
-      }
-    },
-    time5 : {
-      id: tabs.time+"date2iso",
-      tab : tabs.time,
-      title: "ISO 8601",
-      calculate: function (input) {
-        var date = parseDecoderTime(input);
-        if (!isNaN(date.getTime())) {
-          return date.toISOString();
-        }
-        return "";
-      }
-    },
-
-
-    // Numbers
-    n5 : {
-      id: tabs.number+"i5",
-      tab : tabs.number,
-      title: "Dec to Hex",
-      ruler: 1,
-      calculate: function (input) {
-        return numbers.decToHex(input);
-      }
-    },
-    n6 : {
-      id: tabs.number+"i6",
-      tab : tabs.number,
-      title: "Hex to Dec",
-      calculate: function (input) {
-        return numbers.hexToDec(input);
-      }
-    },
-    n7 : {
-      id: tabs.number+"i7",
-      tab : tabs.number,
-      title: "Dec to Bin",
-      ruler: 1,
-      calculate: function (input) {
-        return numbers.decToBin(input);
-      }
-    },
-    n8 : {
-      id: tabs.number+"i8",
-      tab : tabs.number,
-      title: "Bin to Dec",
-      calculate: function (input) {
-        return numbers.binToDec(input);
-      }
-    },
-    n9 : {
-      id: tabs.number+"i3",
-      tab : tabs.number,
-      title: "Dec to Roman",
-      calculate: function (input) {
-        var rc = new RomanConverter();
-        return rc.decToRoman(input);
-      }
-    },
-    n10 : {
-      id: tabs.number+"i4",
-      tab : tabs.number,
-      title: "Roman to Dec",
-      calculate: function (input) {
-        var rc = new RomanConverter();
-        return rc.romanToDec(input);
-      }
-    },
-
-
-    // Strings
-    s1 : {
-      id: tabs.string+"i1",
-      tab : tabs.string,
-      title: "ASCII to Hex",
-      ruler: 2,
-      calculate: function (input) {
-        try {
-          var words = CryptoJS.enc.Latin1.parse(input);
-          return CryptoJS.enc.Hex.stringify(words);
-        } catch (err) {
-          return "Parse error";
-        }
-      }
-    },
-    s2 : {
-      id: tabs.string+"i2",
-      tab : tabs.string,
-      title: "Hex to ASCII",
-      calculate: function (input) {
-        return hasher.elements.s2.calculateResult(input).value;
-      },
-      calculateResult: function (input) {
-        if (input.length % 2 !== 0 || /[^0-9a-f]/i.test(input)) {
-          return { value: "NaN", success: false };
-        }
-        try {
-          var words = CryptoJS.enc.Hex.parse(input);
-          return { value: CryptoJS.enc.Latin1.stringify(words), success: true };
-        } catch (err) {
-          return { value: "Parse error", success: false };
-        }
-      }
-    },
-    s3 : {
-      id: tabs.string+"utf8-hex",
-      tab : tabs.string,
-      title: "UTF-8 to Hex",
-      ruler: 2,
-      calculate: function (input) {
-        try {
-          var words = CryptoJS.enc.Utf8.parse(input);
-          return CryptoJS.enc.Hex.stringify(words);
-        } catch (err) {
-          return "Parse error";
-        }
-      }
-    },
-    s4 : {
-      id: tabs.string+"hex-utf8",
-      tab : tabs.string,
-      title: "Hex to UTF-8",
-      calculate: function (input) {
-        return hasher.elements.s4.calculateResult(input).value;
-      },
-      calculateResult: function (input) {
-        if (input.length % 2 !== 0 || /[^0-9a-f]/i.test(input)) {
-          return { value: "NaN", success: false };
-        }
-        try {
-          var words = CryptoJS.enc.Hex.parse(input);
-          return { value: CryptoJS.enc.Utf8.stringify(words), success: true };
-        } catch (err) {
-          return { value: "Parse error", success: false };
-        }
-      }
-    },
-    s5 : {
-      id: tabs.string+"utf16-hex",
-      tab : tabs.string,
-      title: "UTF-16 to Hex",
-      ruler: 2,
-      calculate: function (input) {
-        try {
-          var words = CryptoJS.enc.Utf16.parse(input);
-          return CryptoJS.enc.Hex.stringify(words);
-        } catch (err) {
-          return "Parse error";
-        }
-      }
-    },
-    s6 : {
-      id: tabs.string+"hex-utf16",
-      tab : tabs.string,
-      title: "Hex to UTF-16",
-      calculate: function (input) {
-        return hasher.elements.s6.calculateResult(input).value;
-      },
-      calculateResult: function (input) {
-        if (input.length % 4 !== 0 || /[^0-9a-f]/i.test(input)) {
-          return { value: "NaN", success: false };
-        }
-        try {
-          var words = CryptoJS.enc.Hex.parse(input);
-          return { value: CryptoJS.enc.Utf16.stringify(words), success: true };
-        } catch (err) {
-          return { value: "Parse error", success: false };
-        }
-      }
-    },
-
-
-    // Encode
-    e1: {
-      id : tabs.encode+"base64",
-      tab : tabs.encode,
-      title : "Base64",
-      calculate : function (input) {
-        try {
-          var words = CryptoJS.enc.Utf8.parse(input);
-          return CryptoJS.enc.Base64.stringify(words);
-        } catch (err) {
-          return "Parse error";
-        }
-      }
-    },
-    e2: {
-      id : tabs.encode+"base64-d",
-      tab : tabs.encode,
-      title : "Base64 decode",
-      calculate : function (input) {
-        return hasher.elements.e2.calculateResult(input).value;
-      },
-      calculateResult : function (input) {
-        try {
-          var words = parseDecoderBase64(input);
-          if (words === null) return { value: "Invalid Base64 input", success: false };
-          return { value: CryptoJS.enc.Utf8.stringify(words), success: true };
-        } catch (err) {
-          return { value: "", success: false };
-        }
-      }
-    },
-    e3: {
-      id : tabs.encode+"base64-d-h",
-      tab : tabs.encode,
-      title : "Base64 decode to Hex",
-      ruler: 2,
-      calculate : function (input) {
-        return hasher.elements.e3.calculateResult(input).value;
-      },
-      calculateResult : function (input) {
-        try {
-          var words = parseDecoderBase64(input);
-          if (words === null) return { value: "Invalid Base64 input", success: false };
-          return { value: CryptoJS.enc.Hex.stringify(words), success: true };
-        } catch (err) {
-          return { value: "Parse error", success: false };
-        }
-      }
-    },
-    e4: {
-      id : tabs.encode+"encodeURI",
-      tab : tabs.encode,
-      title : "encodeURI()",
-      calculate : function (input) {
-        return encodeURI(input);
-      },
-      calculateResult : function (input) {
-        return { value: encodeURI(input), success: true };
-      }
-    },
-    e5: {
-      id : tabs.encode+"encodeURIComponent",
-      tab : tabs.encode,
-      title : "encodeURIComponent()",
-      calculate : function (input) {
-        return encodeURIComponent(input);
-      },
-      calculateResult : function (input) {
-        return { value: encodeURIComponent(input), success: true };
-      }
-    },
-    e5u: {
-      id : tabs.encode+"urlencode-all",
-      tab : tabs.encode,
-      title : "URL encode (all characters)",
-      calculate : function (input) {
-        return hasher.elements.e5u.calculateResult(input).value;
-      },
-      calculateResult : function (input) {
-        // Every UTF-8 byte, letters too, as Burp's Decoder encodes a URL:
-        // encodeURIComponent() leaves letters and digits as they are.
-        var bytes = new TextEncoder().encode(input), out = "";
-        for (var i = 0; i < bytes.length; i++) {
-          out += "%" + (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16).toUpperCase();
-        }
-        return { value: out, success: true };
-      }
-    },
-    e6: {
-      id : tabs.encode+"decodeURI",
-      tab : tabs.encode,
-      title : "decodeURI()",
-      calculate : function (input) {
-        return safeUriTransform(decodeURI, input);
-      },
-      calculateResult : function (input) {
-        return safeUriTransformResult(decodeURI, input);
-      }
-    },
-    e7: {
-      id : tabs.encode+"decodeURIComponent",
-      tab : tabs.encode,
-      title : "decodeURIComponent()",
-      calculate : function (input) {
-        return safeUriTransform(decodeURIComponent, input);
-      },
-      calculateResult : function (input) {
-        return safeUriTransformResult(decodeURIComponent, input);
-      }
-    },
-    e8: {
-      id : tabs.encode+"htmlspecialchars",
-      tab : tabs.encode,
-      title : "HTML special chars",
-      calculate : function (input) {
-        function escapeHtml(html) {
-          return html
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;")
-            .replace(/'/g, "&#039;");
-        }          
-
-        return escapeHtml(input);
-      },
-      calculateResult : function (input) {
-        return { value: hasher.elements.e8.calculate(input), success: true };
-      }
-    },
-    e9: {
-      id : tabs.encode+"htmlspecialchars-d",
-      tab : tabs.encode,
-      title : "HTML special chars decode",
-      calculate : function (input) {
-        function unescapeHtml(html) {
-          var entities = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#039;": "'" };
-          // A decoded ampersand must not start a second decode in the same pass.
-          return html.replace(/&(?:amp|lt|gt|quot|#039);/g, function (entity) {
-            return entities[entity];
-          });
-        }          
-
-        return unescapeHtml(input);
-      },
-      calculateResult : function (input) {
-        return { value: hasher.elements.e9.calculate(input), success: true };
-      }
-    },
-    // 유니코드 변환
-    e10: {
-      id: tabs.encode+"unicode-encode",
-      tab: tabs.encode,
-      title: "convertToUnicode()",
-      calculate: function (input) {
-        return convertToUnicode(input);
-      }
-    },
-    e11: {
-      id: tabs.encode+"unicode-decode",
-      tab: tabs.encode,
-      title: "convertFromUnicode()",
-      calculate: function (input) {
-        return convertFromUnicode(input);
-      },
-      calculateResult : function (input) {
-        return { value: hasher.elements.e11.calculate(input), success: true };
-      }
-    },
-    e12: {
-      id : tabs.encode+"rot13",
-      tab : tabs.encode,
-      title : "ROT13 encode/decode",
-      calculate : function (input) {
-        var renc = new Rot13();
-        return renc.encode(input);
-      },
-      calculateResult : function (input) {
-        return { value: hasher.elements.e12.calculate(input), success: true };
-      }
-    },
-    morse1: {
-      id: tabs.morse+"morse-encode",
-      tab: tabs.morse,
-      title: "Morse encode",
-      calculate : function (input) {
-        return xmorse.encode(input, { space: ' ' });
-      }
-    },
-    morse2: {
-      id: tabs.morse+"morse-decode",
-      tab: tabs.morse,
-      title: "Morse decode",
-      calculate : function (input) {
-        return xmorse.decode(input, { space: ' ' });
-      }
-    },
-    jwt1: {
-      id: tabs.jwt+"jwt-encode",
-      tab: tabs.jwt,
-      title: "Encode",
-      calculate : function (input) {
-        return customjwt.encode(input);
-      }
-    },
-    jwt2: {
-      id: tabs.jwt+"jwt-decode",
-      tab: tabs.jwt,
-      title: "Decode",
-      calculate : function (input) {
-        return customjwt.decode(input);
-      }
-    },
-    jwt3: {
-      id: tabs.jwt+"jwt-none-1",
-      tab: tabs.jwt,
-      title: "none Payload",
-      calculate : function (input) {
-        return customjwt.none(input);
-      }
-    },
-    jwt4: {
-      id: tabs.jwt+"jwt-none-2",
-      tab: tabs.jwt,
-      title: "NonE Payload",
-      calculate : function (input) {
-        return customjwt.NonE(input);
-      }
-    },
-    jwt5: {
-      id: tabs.jwt+"jwt-none-3",
-      tab: tabs.jwt,
-      title: "NONE Payload",
-      calculate : function (input) {
-        return customjwt.NONE(input);
-      }
-    },
-    jwt6: {
-      id: tabs.jwt+"jwt-jke",
-      tab: tabs.jwt,
-      title: "JKU Payload",
-      calculate : function (input) {
-        return customjwt.JKU(input, $("#input-url").val());
-      }
-    },
-    jwt7: {
-      id: tabs.jwt+"jwt-x5u",
-      tab: tabs.jwt,
-      title: "X5U Payload",
-      calculate : function (input) {
-        return customjwt.X5U(input, $("#input-url").val());
-      }
-    },
-    jwt8: {
-      id: tabs.jwt+"jwt-kid",
-      tab: tabs.jwt,
-      title: "KID Payload",
-      calculate : function (input) {
-        return customjwt.KID(input, $("#input-url").val());
-      }
-    },
-    json1: {
-      id: tabs.json+"json-beautifier",
-      tab: tabs.json,
-      title: "JSON Beautifier",
-      calculate : function (input) {
-        return customJson.jsonBeautifier(input);
-      }
-    },
-    json2: {
-      id: tabs.json+"json-dictBeautifier",
-      tab: tabs.json,
-      title: "Dict Beautifier",
-      calculate : function (input) {
-        return customJson.dictBeautifier(input);
-      }
-    },    
-    // Password strength
-    p1: {
-      id: tabs.password+"password-strength",
-      tab: tabs.password,
-      title: "Password Strength",
-      calculate: function (input) {
-        var result = checkPasswordStrength(input);
-        return "Strength: " + result.strength + "\nScore: " + result.score + "/6\nEntropy: " +
-               result.entropy.bits + " bits (" + result.entropy.strength + ")\n\nSuggestions:\n" +
-               result.feedback.map(function(item) { return "- " + item; }).join("\n");
-      }
-    },
-    // Base32 Encode
-    e_base32_encode: {
-      id : tabs.encode+"base32-encode",
-      tab : tabs.encode,
-      title : "Base32 Encode",
-      calculate : function (input) {
-        return base32Encode(input);
-      }
-    },
-    // Base32 Decode
-    e_base32_decode: {
-      id : tabs.encode+"base32-decode",
-      tab : tabs.encode,
-      title : "Base32 Decode",
-      calculate : function (input) {
-        return hasher.elements.e_base32_decode.calculateResult(input).value;
-      },
-      calculateResult : function (input) {
-        try {
-          return { value: base32Decode(input), success: true };
-        } catch (err) {
-          return { value: "Invalid Base32 input", success: false };
-        }
-      }
-    },
-    // Base45 Encode
-    e_base45_encode: {
-      id : tabs.encode+"base45-encode",
-      tab : tabs.encode,
-      title : "Base45 Encode",
-      calculate : function (input) {
-        return base45Encode(input);
-      }
-    },
-    // Base45 Decode
-    e_base45_decode: {
-      id : tabs.encode+"base45-decode",
-      tab : tabs.encode,
-      title : "Base45 Decode",
-      calculate : function (input) {
-        return hasher.elements.e_base45_decode.calculateResult(input).value;
-      },
-      calculateResult : function (input) {
-         try {
-          return { value: base45Decode(input), success: true };
-        } catch (err) {
-          return { value: "Invalid Base45 input", success: false };
-        }
-      }
-    },
-    // Base58 Encode
-    e_base58_encode: {
-      id : tabs.encode+"base58-encode",
-      tab : tabs.encode,
-      title : "Base58 Encode",
-      calculate : function (input) {
-        try {
-          const inputBytes = stringToUint8Array(input);
-          return base58Encode(inputBytes);
-        } catch (err) {
-          return "Error during Base58 encoding";
-        }
-      }
-    },
-    // Base58 Decode
-    e_base58_decode: {
-      id : tabs.encode+"base58-decode",
-      tab : tabs.encode,
-      title : "Base58 Decode",
-      calculate : function (input) {
-        return hasher.elements.e_base58_decode.calculateResult(input).value;
-      },
-      calculateResult : function (input) {
-        try {
-          const decodedBytes = base58Decode(input);
-          return { value: bytesToUtf8String(decodedBytes), success: true };
-        } catch (err) {
-          return { value: "Invalid Base58 input", success: false };
-        }
-      }
-    }
-  },
+  elements: buildDecoderElements(),
   getElementById : function (id) {
     for (var i in this.elements) {
       if (this.elements[i].id == id) {

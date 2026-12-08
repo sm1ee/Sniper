@@ -723,421 +723,107 @@ let _interceptToggleInFlight = false;
 const els = {
   scanShell: document.getElementById("scanShell"),
   scanTabs: Array.from(document.querySelectorAll("[data-scan-tool]")),
-  reconShell: document.getElementById("reconShell"),
-  templatesShell: document.getElementById("templatesShell"),
-  dashboardShell: document.getElementById("dashboardShell"),
-  dashboardCurrentSessionPath: document.getElementById("dashboardCurrentSessionPath"),
-  dashboardCurrentSessionStorage: document.getElementById("dashboardCurrentSessionStorage"),
-  dashboardTiles: document.getElementById("dashboardTiles"),
-  dashboardDetail: document.getElementById("dashboardDetail"),
-  dashboardOpenStorageBtn: document.getElementById("dashboardOpenStorageBtn"),
-  sessionPageButton: document.getElementById("sessionPageButton"),
   sessionPageTabs: Array.from(document.querySelectorAll("[data-session-view]")),
-  sessionOverviewPanel: document.getElementById("sessionOverviewPanel"),
-  sessionAllPanel: document.getElementById("sessionAllPanel"),
-  sessionOverviewName: document.getElementById("sessionOverviewName"),
-  sessionOverviewStorage: document.getElementById("sessionOverviewStorage"),
-  sessionOverviewPath: document.getElementById("sessionOverviewPath"),
-  sessionOverviewOpenStorageBtn: document.getElementById("sessionOverviewOpenStorageBtn"),
-  sessionOverviewMoreButton: document.getElementById("sessionOverviewMoreButton"),
-  sessionOverviewTiles: document.getElementById("sessionOverviewTiles"),
-  sessionOverviewDetail: document.getElementById("sessionOverviewDetail"),
-  dashboardSessionsMore: document.getElementById("dashboardSessionsMore"),
-  dashboardReloadSessionsButton: document.getElementById("dashboardReloadSessionsButton"),
-  dashboardSessionsBody: document.getElementById("dashboardSessionsBody"),
-  sessionSidebar: document.getElementById("sessionSidebar"),
-  sessionSidebarToggle: document.getElementById("sessionSidebarToggle"),
-  sessionSidebarList: document.getElementById("sessionSidebarList"),
-  sessionSidebarResizer: document.getElementById("sessionSidebarResizer"),
-  sessionSidebarNewButton: document.getElementById("sessionSidebarNewButton"),
-  sessionSidebarNewGroupButton: document.getElementById("sessionSidebarNewGroupButton"),
-  sessionSortButton: document.getElementById("sessionSortButton"),
-  sessionSidebarCreate: document.getElementById("sessionSidebarCreate"),
-  sessionSidebarCreateName: document.getElementById("sessionSidebarCreateName"),
-  sessionSidebarGroup: document.getElementById("sessionSidebarGroup"),
-  sessionSidebarGroupName: document.getElementById("sessionSidebarGroupName"),
-  proxyStatusIndicator: document.getElementById("proxyStatusIndicator"),
-  proxyStatusLabel: document.getElementById("proxyStatusLabel"),
-  remoteUiIndicator: document.getElementById("remoteUiIndicator"),
-  appVersionLabel: document.getElementById("appVersionLabel"),
-  openUpdateButton: document.getElementById("openUpdateButton"),
-  proxyAddr: document.getElementById("proxyAddr"),
-  uiAddr: document.getElementById("uiAddr"),
-  liveStatus: document.getElementById("liveStatus"),
-  historyMeta: document.getElementById("historyMeta"),
-  historyTable: document.getElementById("historyTable"),
-  historyTableBody: document.getElementById("historyTableBody"),
-  searchInput: document.getElementById("searchInput"),
-  methodFilter: document.getElementById("methodFilter"),
-  proxyShell: document.getElementById("proxyShell"),
-  replayShell: document.getElementById("replayShell"),
-  toolsShell: document.getElementById("toolsShell"),
   toolsLoadError: document.getElementById("toolsLoadError"),
-  toolsActiveToolTitle: document.getElementById("toolsActiveToolTitle"),
-  toolsOutputHint: document.getElementById("toolsOutputHint"),
-  replayTabStrip: document.getElementById("replayTabStrip"),
-  newReplayTabButton: document.getElementById("newReplayTabButton"),
-  replayTabSettings: document.getElementById("replayTabSettings"),
-  replayTabsWrapInput: document.getElementById("replayTabsWrapInput"),
-  replayEmptyState: document.getElementById("replayEmptyState"),
-  replayEmptyNewTabButton: document.getElementById("replayEmptyNewTabButton"),
-  replayEmptyImportCurlButton: document.getElementById("replayEmptyImportCurlButton"),
-  fuzzerShell: document.getElementById("fuzzerShell"),
-  sequenceShell: document.getElementById("sequenceShell"),
-  targetShell: document.getElementById("targetShell"),
-  mapShell: document.getElementById("mapShell"),
-  loggerShell: document.getElementById("loggerShell"),
-  filterBar: document.getElementById("filterBar"),
-  trafficRegion: document.getElementById("trafficRegion"),
-  historyWorkbenchResizer: document.getElementById("historyWorkbenchResizer"),
-  lowerWorkbench: document.getElementById("lowerWorkbench"),
-  requestColumn: document.getElementById("requestColumn"),
-  responseColumn: document.getElementById("responseColumn"),
   inspectorColumn: document.querySelector(".inspector-column"),
-  interceptPanel: document.getElementById("interceptPanel"),
-  websocketPanel: document.getElementById("websocketPanel"),
-  matchReplacePanel: document.getElementById("matchReplacePanel"),
-  findingsPanel: document.getElementById("findingsPanel"),
-  findingsBody: document.getElementById("findingsBody"),
-  findingsBadge: document.getElementById("findingsBadge"),
-  findingsDetailResizer: document.getElementById("findingsDetailResizer"),
-  findingsDetailPanel: document.getElementById("findingsDetailPanel"),
-  findingsDetailContent: document.getElementById("findingsDetailContent"),
-  findingsDetailPlaceholder: document.getElementById("findingsDetailPlaceholder"),
-  findingsDetailTitle: document.getElementById("findingsDetailTitle"),
-  findingsDetailSeverity: document.getElementById("findingsDetailSeverity"),
-  findingsDetailCategory: document.getElementById("findingsDetailCategory"),
-  findingsDetailDesc: document.getElementById("findingsDetailDesc"),
-  findingsDetailJump: document.getElementById("findingsDetailJump"),
-  findingsDetailClose: document.getElementById("findingsDetailClose"),
-  findingsReqView: document.getElementById("findingsReqView"),
-  findingsReqLines: document.getElementById("findingsReqLines"),
-  findingsResView: document.getElementById("findingsResView"),
-  findingsResLines: document.getElementById("findingsResLines"),
-  findingsReqSearchInput: document.getElementById("findingsReqSearchInput"),
-  findingsReqSearchMeta: document.getElementById("findingsReqSearchMeta"),
-  findingsResSearchInput: document.getElementById("findingsResSearchInput"),
-  findingsResSearchMeta: document.getElementById("findingsResSearchMeta"),
-  findingsClearButton: document.getElementById("findingsClearButton"),
-  findingsRescanButton: document.getElementById("findingsRescanButton"),
-  findingsSettingsButton: document.getElementById("findingsSettingsButton"),
-  findingsFilterSeverity: document.getElementById("findingsFilterSeverity"),
-  findingsFilterCategory: document.getElementById("findingsFilterCategory"),
-  findingsFilterSearch: document.getElementById("findingsFilterSearch"),
-  scannerSettingsBackdrop: document.getElementById("scannerSettingsBackdrop"),
-  scannerSettingsClose: document.getElementById("scannerSettingsClose"),
-  scannerSettingsCancel: document.getElementById("scannerSettingsCancel"),
-  scannerSettingsSave: document.getElementById("scannerSettingsSave"),
-  scannerEnabledToggle: document.getElementById("scannerEnabledToggle"),
-  scannerBuiltinRules: document.getElementById("scannerBuiltinRules"),
-  scannerCustomRules: document.getElementById("scannerCustomRules"),
-  scannerAddCustomRule: document.getElementById("scannerAddCustomRule"),
-  scannerQuickToggle: document.getElementById("scannerQuickToggle"),
-  findingsInScopeOnly: document.getElementById("findingsInScopeOnly"),
-  oastPanel: document.getElementById("oastPanel"),
-  oastTableBody: document.getElementById("oastTableBody"),
-  oastBadge: document.getElementById("oastBadge"),
-  oastGenerateButton: document.getElementById("oastGenerateButton"),
-  oastClearButton: document.getElementById("oastClearButton"),
-  oastPayloadDisplay: document.getElementById("oastPayloadDisplay"),
-  oastPayloadText: document.getElementById("oastPayloadText"),
-  oastCopyPayloadButton: document.getElementById("oastCopyPayloadButton"),
-  oastDetailTitle: document.getElementById("oastDetailTitle"),
-  oastDetailView: document.getElementById("oastDetailView"),
-  proxySettingsPanel: document.getElementById("proxySettingsPanel"),
-  upstreamPeerSection: document.getElementById("upstreamPeerSection"),
-  upstreamPeerEnabled: document.getElementById("upstreamPeerEnabled"),
-  upstreamPeerError: document.getElementById("upstreamPeerError"),
-  upstreamPeerStatus: document.getElementById("upstreamPeerStatus"),
-  upstreamPeerSave: document.getElementById("upstreamPeerSave"),
-  upstreamPeerCancel: document.getElementById("upstreamPeerCancel"),
-  upstreamPeerRefresh: document.getElementById("upstreamPeerRefresh"),
-  historyRetentionSection: document.getElementById("historyRetentionSection"),
-  historyRecoveredNotes: document.getElementById("historyRecoveredNotes"),
-  historyRecoveredNotesSummary: document.getElementById("historyRecoveredNotesSummary"),
-  historyRecoveredNotesList: document.getElementById("historyRecoveredNotesList"),
-  historyRetentionEnabled: document.getElementById("historyRetentionEnabled"),
-  historyRetentionPresetField: document.getElementById("historyRetentionPresetField"),
-  historyRetentionWarning: document.getElementById("historyRetentionWarning"),
-  historyRetentionPreset: document.getElementById("historyRetentionPreset"),
-  historyRetentionCustom: document.getElementById("historyRetentionCustom"),
-  historyRetentionCustomField: document.getElementById("historyRetentionCustomField"),
-  historyRetentionError: document.getElementById("historyRetentionError"),
-  historyRetentionStatus: document.getElementById("historyRetentionStatus"),
-  historyRetentionSave: document.getElementById("historyRetentionSave"),
-  historyRetentionCancel: document.getElementById("historyRetentionCancel"),
-  historyRetentionRefresh: document.getElementById("historyRetentionRefresh"),
-  requestView: document.getElementById("requestView"),
-  requestLines: document.getElementById("requestLines"),
-  responseView: document.getElementById("responseView"),
-  responseLines: document.getElementById("responseLines"),
-  requestViewCM: document.getElementById("requestViewCM"),
-  responseViewCM: document.getElementById("responseViewCM"),
-  responseRenderView: document.getElementById("responseRenderView"),
-  replayResponseRenderView: document.getElementById("replayResponseRenderView"),
-  requestSearchInput: document.getElementById("requestSearchInput"),
-  responseSearchInput: document.getElementById("responseSearchInput"),
-  requestSearchMeta: document.getElementById("requestSearchMeta"),
-  responseSearchMeta: document.getElementById("responseSearchMeta"),
-  requestMrToggle: document.getElementById("requestMrToggle"),
-  responseMrToggle: document.getElementById("responseMrToggle"),
-  requestResponseResizer: document.getElementById("requestResponseResizer"),
-  responseInspectorResizer: document.getElementById("responseInspectorResizer"),
-  detailTitle: document.getElementById("detailTitle"),
-  detailTags: document.getElementById("detailTags"),
-  protocolStrip: document.getElementById("protocolStrip"),
-  summaryList: document.getElementById("summaryList"),
-  attributesCount: document.getElementById("attributesCount"),
-  requestHeaderCount: document.getElementById("requestHeaderCount"),
-  responseHeaderCount: document.getElementById("responseHeaderCount"),
-  requestHeadersBody: document.getElementById("requestHeadersBody"),
-  responseHeadersBody: document.getElementById("responseHeadersBody"),
-  inspectorContent: document.getElementById("inspectorContent"),
-  notesPanel: document.getElementById("notesPanel"),
-  notesCard: document.getElementById("notesCard"),
-  openEventLogButton: document.getElementById("openEventLogButton"),
-  eventLogStatus: document.getElementById("eventLogStatus"),
-  displaySettingsModal: document.getElementById("displaySettingsModal"),
-  openDisplaySettingsButton: document.getElementById("openDisplaySettingsButton"),
-  closeDisplaySettingsButton: document.getElementById("closeDisplaySettingsButton"),
-  applyDisplaySettingsButton: document.getElementById("applyDisplaySettingsButton"),
-  resetDisplaySettingsButton: document.getElementById("resetDisplaySettingsButton"),
-  displaySettingsLoadStatus: document.getElementById("displaySettingsLoadStatus"),
-  retryDisplaySettingsButton: document.getElementById("retryDisplaySettingsButton"),
-  displayThemeSelect: document.getElementById("displayThemeSelect"),
-  displaySizeInput: document.getElementById("displaySizeInput"),
-  displayUiFontSelect: document.getElementById("displayUiFontSelect"),
-  displayMonoFontSelect: document.getElementById("displayMonoFontSelect"),
-  displayRenderResourcesInput: document.getElementById("displayRenderResourcesInput"),
-  displayFindingsColorSelect: document.getElementById("displayFindingsColorSelect"),
-  settingsSpecialHostHttp: document.getElementById("settingsSpecialHostHttp"),
-  certificateName: document.getElementById("certificateName"),
-  certificateExpiry: document.getElementById("certificateExpiry"),
-  certificatePemPath: document.getElementById("certificatePemPath"),
-  certificateDerPath: document.getElementById("certificateDerPath"),
-  specialHostHttps: document.getElementById("specialHostHttps"),
-  dataDir: document.getElementById("dataDir"),
-  certificateNote: document.getElementById("certificateNote"),
-  downloadPemButton: document.getElementById("downloadPemButton"),
-  downloadDerButton: document.getElementById("downloadDerButton"),
-  closeInspectorButton: document.getElementById("closeInspectorButton"),
-  interceptStatus: document.getElementById("interceptStatus"),
-  openFilterSettingsButton: document.getElementById("openFilterSettingsButton"),
-  filterModal: document.getElementById("filterModal"),
-  closeFilterModalButton: document.getElementById("closeFilterModalButton"),
-  applyFilterSettingsButton: document.getElementById("applyFilterSettingsButton"),
-  resetFilterSettingsButton: document.getElementById("resetFilterSettingsButton"),
-  filterInScopeOnly: document.getElementById("filterInScopeOnly"),
-  filterHideWithoutResponses: document.getElementById("filterHideWithoutResponses"),
-  filterOnlyParameterized: document.getElementById("filterOnlyParameterized"),
-  filterOnlyNotes: document.getElementById("filterOnlyNotes"),
-  filterSearchTerm: document.getElementById("filterSearchTerm"),
-  filterRegex: document.getElementById("filterRegex"),
-  filterCaseSensitive: document.getElementById("filterCaseSensitive"),
-  filterNegativeSearch: document.getElementById("filterNegativeSearch"),
-  filterMimeHtml: document.getElementById("filterMimeHtml"),
-  filterMimeScript: document.getElementById("filterMimeScript"),
-  filterMimeJson: document.getElementById("filterMimeJson"),
-  filterMimeCss: document.getElementById("filterMimeCss"),
-  filterMimeImage: document.getElementById("filterMimeImage"),
-  filterMimeWebsocket: document.getElementById("filterMimeWebsocket"),
-  filterMimeOther: document.getElementById("filterMimeOther"),
-  filterStatus2xx: document.getElementById("filterStatus2xx"),
-  filterStatus3xx: document.getElementById("filterStatus3xx"),
-  filterStatus4xx: document.getElementById("filterStatus4xx"),
-  filterStatus5xx: document.getElementById("filterStatus5xx"),
-  filterStatusOther: document.getElementById("filterStatusOther"),
-  filterHiddenExtensions: document.getElementById("filterHiddenExtensions"),
-  filterPort: document.getElementById("filterPort"),
-  colorTagFilter: document.getElementById("colorTagFilter"),
-  interceptQueueShell: document.getElementById("interceptQueueShell"),
-  interceptQueueSelectionStatus: document.getElementById("interceptQueueSelectionStatus"),
-  interceptTableBody: document.getElementById("interceptTableBody"),
-  interceptDetailTitle: document.getElementById("interceptDetailTitle"),
-  interceptDetailRetryButton: document.getElementById("interceptDetailRetryButton"),
-  interceptDetailStatus: document.getElementById("interceptDetailStatus"),
-  interceptRequestHighlight: document.getElementById("interceptRequestHighlight"),
-  interceptRequestEditor: document.getElementById("interceptRequestEditor"),
-  interceptMeta: document.getElementById("interceptMeta"),
-  interceptSearchInput: document.getElementById("interceptSearchInput"),
-  interceptSearchMeta: document.getElementById("interceptSearchMeta"),
-  forwardInterceptButton: document.getElementById("forwardInterceptButton"),
-  dropInterceptButton: document.getElementById("dropInterceptButton"),
-  interceptRequestTable: document.getElementById("interceptRequestTable"),
-  responseInterceptTable: document.getElementById("responseInterceptTable"),
-  responseInterceptTableBody: document.getElementById("responseInterceptTableBody"),
-  interceptRequestEditorPanel: document.getElementById("interceptRequestEditorPanel"),
-  interceptResponseEditorPanel: document.getElementById("interceptResponseEditorPanel"),
-  interceptResponseHighlight: document.getElementById("interceptResponseHighlight"),
-  interceptResponseEditor: document.getElementById("interceptResponseEditor"),
-  interceptRequestActions: document.getElementById("interceptRequestActions"),
-  responseInterceptActions: document.getElementById("responseInterceptActions"),
-  forwardResponseInterceptButton: document.getElementById("forwardResponseInterceptButton"),
-  dropResponseInterceptButton: document.getElementById("dropResponseInterceptButton"),
-  interceptQueueTabRequest: document.getElementById("interceptQueueTabRequest"),
-  interceptQueueTabResponse: document.getElementById("interceptQueueTabResponse"),
-  websocketMeta: document.getElementById("websocketMeta"),
-  websocketSearchInput: document.getElementById("websocketSearchInput"),
-  websocketTableBody: document.getElementById("websocketTableBody"),
-  websocketDetailTitle: document.getElementById("websocketDetailTitle"),
-  websocketRequestView: document.getElementById("websocketRequestView"),
-  websocketResponseView: document.getElementById("websocketResponseView"),
-  websocketFramesBody: document.getElementById("websocketFramesBody"),
-  frameDetailPanel: document.getElementById("frameDetailPanel"),
-  frameDetailResizer: document.getElementById("frameDetailResizer"),
-  frameDetailMeta: document.getElementById("frameDetailMeta"),
-  frameDetailBody: document.getElementById("frameDetailBody"),
-  frameDetailClose: document.getElementById("frameDetailClose"),
-  refreshWebsocketsButton: document.getElementById("refreshWebsocketsButton"),
-  websocketWorkbench: document.getElementById("websocketWorkbench"),
-  websocketHandshakeColumn: document.getElementById("websocketHandshakeColumn"),
-  websocketFramesColumn: document.getElementById("websocketFramesColumn"),
-  websocketSplitResizer: document.getElementById("websocketSplitResizer"),
-  websocketStackResizer: document.getElementById("websocketStackResizer"),
-  proxySettingIntercept: document.getElementById("proxySettingIntercept"),
-  proxySettingWebsocketCapture: document.getElementById("proxySettingWebsocketCapture"),
-  proxySettingUpstreamInsecure: document.getElementById("proxySettingUpstreamInsecure"),
-  proxySettingScopePatterns: document.getElementById("proxySettingScopePatterns"),
-  proxySettingPassthroughHosts: document.getElementById("proxySettingPassthroughHosts"),
-  proxyChainBypassHosts: document.getElementById("proxyChainBypassHosts"),
-  proxySettingOastClearToken: document.getElementById("proxySettingOastClearToken"),
-  proxySettingOastTokenHint: document.getElementById("proxySettingOastTokenHint"),
-  proxySettingBindHost: document.getElementById("proxySettingBindHost"),
-  proxySettingPort: document.getElementById("proxySettingPort"),
-  proxySettingListenerHelp: document.getElementById("proxySettingListenerHelp"),
-  saveProxySettingsButton: document.getElementById("saveProxySettingsButton"),
-  reloadProxySettingsButton: document.getElementById("reloadProxySettingsButton"),
-  openCertFolderButton: document.getElementById("openCertFolderButton"),
-  proxySettingsProxyAddr: document.getElementById("proxySettingsProxyAddr"),
-  proxySettingsNextProxyAddr: document.getElementById("proxySettingsNextProxyAddr"),
-  proxySettingsUiAddr: document.getElementById("proxySettingsUiAddr"),
-  proxySettingsCaptureCap: document.getElementById("proxySettingsCaptureCap"),
-  proxySettingsBootstrap: document.getElementById("proxySettingsBootstrap"),
-  proxySettingsDataDir: document.getElementById("proxySettingsDataDir"),
-  proxySettingsStartupPath: document.getElementById("proxySettingsStartupPath"),
-  proxySettingsCertificateName: document.getElementById("proxySettingsCertificateName"),
-  replaySchemeSelect: document.getElementById("replaySchemeSelect"),
-  replayHostInput: document.getElementById("replayHostInput"),
-  replayPortInput: document.getElementById("replayPortInput"),
-  replayHostError: document.getElementById("replayHostError"),
-  replayPortError: document.getElementById("replayPortError"),
-  replayRequestHighlight: document.getElementById("replayRequestHighlight"),
-  replayRequestEditor: document.getElementById("replayRequestEditor"),
-  replayRequestSearchInput: document.getElementById("replayRequestSearchInput"),
-  replayRequestSearchMeta: document.getElementById("replayRequestSearchMeta"),
-  replayResponseMeta: document.getElementById("replayResponseMeta"),
   replayResponseView: document.getElementById("replayResponseView"), // legacy, may be null
-  replayResponseCM: document.getElementById("replayResponseCM"),
-  replayResponseSearchInput: document.getElementById("replayResponseSearchInput"),
-  curlImportModal: document.getElementById("curlImportModal"),
-  compareModal: document.getElementById("compareModal"),
-  replayResponseSearchMeta: document.getElementById("replayResponseSearchMeta"),
-  sendReplayButton: document.getElementById("sendReplayButton"),
-  cancelReplayButton: document.getElementById("cancelReplayButton"),
-  replayBackButton: document.getElementById("replayBackButton"),
-  replayForwardButton: document.getElementById("replayForwardButton"),
-  replayFollowRedirectButton: document.getElementById("replayFollowRedirectButton"),
-  eventLogTableBody: document.getElementById("eventLogTableBody"),
-  clearEventLogButton: document.getElementById("clearEventLogButton"),
-  matchReplaceTableBody: document.getElementById("matchReplaceTableBody"),
-  matchReplaceEditorTitle: document.getElementById("matchReplaceEditorTitle"),
-  matchReplaceEditorHeader: document.getElementById("matchReplaceEditorHeader"),
-  matchReplaceForm: document.getElementById("matchReplaceForm"),
-  matchReplaceEmpty: document.getElementById("matchReplaceEmpty"),
-  matchReplaceDescription: document.getElementById("matchReplaceDescription"),
-  matchReplaceScope: document.getElementById("matchReplaceScope"),
-  matchReplaceTarget: document.getElementById("matchReplaceTarget"),
-  matchReplaceSearch: document.getElementById("matchReplaceSearch"),
-  matchReplaceReplace: document.getElementById("matchReplaceReplace"),
-  matchReplaceReplaceEnabled: document.getElementById("matchReplaceReplaceEnabled"),
-  matchReplaceAnnotationNote: document.getElementById("matchReplaceAnnotationNote"),
-  matchReplaceAnnotationColor: document.getElementById("matchReplaceAnnotationColor"),
-  matchReplaceAnnotation: document.getElementById("matchReplaceAnnotation"),
-  matchReplaceRegex: document.getElementById("matchReplaceRegex"),
-  matchReplaceCaseSensitive: document.getElementById("matchReplaceCaseSensitive"),
-  saveMatchReplaceRuleButton: document.getElementById("saveMatchReplaceRuleButton"),
-  addMatchReplaceRuleButton: document.getElementById("addMatchReplaceRuleButton"),
-  deleteMatchReplaceRuleButton: document.getElementById("deleteMatchReplaceRuleButton"),
-  targetScopeEditor: document.getElementById("targetScopeEditor"),
-  targetScopeExcludeEditor: document.getElementById("targetScopeExcludeEditor"),
-  saveTargetScopeButton: document.getElementById("saveTargetScopeButton"),
-  targetTree: document.getElementById("targetTree"),
-  fuzzerRequestHighlight: document.getElementById("fuzzerRequestHighlight"),
-  fuzzerRequestEditor: document.getElementById("fuzzerRequestEditor"),
-  fuzzerPayloadsEditor: document.getElementById("fuzzerPayloadsEditor"),
-  fuzzerMeta: document.getElementById("fuzzerMeta"),
-  fuzzerRetryWorkspaceButton: document.getElementById("fuzzerRetryWorkspaceButton"),
-  fuzzerResultStatus: document.getElementById("fuzzerResultStatus"),
-  fuzzerResultMinBytes: document.getElementById("fuzzerResultMinBytes"),
-  fuzzerResultMaxBytes: document.getElementById("fuzzerResultMaxBytes"),
-  fuzzerResultMinMs: document.getElementById("fuzzerResultMinMs"),
-  fuzzerResultMaxMs: document.getElementById("fuzzerResultMaxMs"),
-  fuzzerResultSort: document.getElementById("fuzzerResultSort"),
-  fuzzerResultDirection: document.getElementById("fuzzerResultDirection"),
-  fuzzerResultFilterCount: document.getElementById("fuzzerResultFilterCount"),
-  fuzzerResultFilterBadge: document.getElementById("fuzzerResultFilterBadge"),
-  fuzzerResultFilterSummary: document.getElementById("fuzzerResultFilterSummary"),
-  fuzzerClearResultFiltersButton: document.getElementById("fuzzerClearResultFiltersButton"),
-  fuzzerResultStatusRow: document.getElementById("fuzzerResultStatusRow"),
-  fuzzerCompareBaseButton: document.getElementById("fuzzerCompareBaseButton"),
-  fuzzerCompareButton: document.getElementById("fuzzerCompareButton"),
-  fuzzerSavedRunSelect: document.getElementById("fuzzerSavedRunSelect"),
-  fuzzerRefreshRunsButton: document.getElementById("fuzzerRefreshRunsButton"),
-  fuzzerViewRunButton: document.getElementById("fuzzerViewRunButton"),
-  fuzzerReuseRunButton: document.getElementById("fuzzerReuseRunButton"),
-  fuzzerSavedRunNotice: document.getElementById("fuzzerSavedRunNotice"),
-  fuzzerResultsBody: document.getElementById("fuzzerResultsBody"),
-  fuzzerResultsHead: document.getElementById("fuzzerResultsHead"),
-  fuzzerDetailPanel: document.getElementById("fuzzerDetailPanel"),
-  fuzzerDetailReqCM: document.getElementById("fuzzerDetailReqCM"),
-  fuzzerDetailResCM: document.getElementById("fuzzerDetailResCM"),
-  fuzzerDetailResRenderView: document.getElementById("fuzzerDetailResRenderView"),
-  fuzzerDetailResponseMeta: document.getElementById("fuzzerDetailResponseMeta"),
-  startFuzzerButton: document.getElementById("startFuzzerButton"),
-  stopFuzzerButton: document.getElementById("stopFuzzerButton"),
-  fuzzerStopStatus: document.getElementById("fuzzerStopStatus"),
-  resetFuzzerButton: document.getElementById("resetFuzzerButton"),
-  contextMenu: document.getElementById("contextMenu"),
-  interceptContextMenu: document.getElementById("interceptContextMenu"),
-  contextMenuNotes: document.getElementById("contextMenuNotes"),
-  contextMenuNotesSection: document.getElementById("contextMenuNotesSection"),
-  contextMenuNotesDivider: document.getElementById("contextMenuNotesDivider"),
-  wsFrameContextMenu: document.getElementById("wsFrameContextMenu"),
-  httpReplayToolbar: document.getElementById("httpReplayToolbar"),
-  httpReplayWorkbench: document.getElementById("httpReplayWorkbench"),
-  wsReplayPanel: document.getElementById("wsReplayPanel"),
-  wsSchemeSelect: document.getElementById("wsSchemeSelect"),
-  wsHostInput: document.getElementById("wsHostInput"),
-  wsPortInput: document.getElementById("wsPortInput"),
-  wsPathInput: document.getElementById("wsPathInput"),
-  wsConnectButton: document.getElementById("wsConnectButton"),
-  wsDisconnectButton: document.getElementById("wsDisconnectButton"),
-  wsStatusIndicator: document.getElementById("wsStatusIndicator"),
-  wsStatusText: document.getElementById("wsStatusText"),
-  wsMessageEditor: document.getElementById("wsMessageEditor"),
-  wsSendButton: document.getElementById("wsSendButton"),
-  wsMessageType: document.getElementById("wsMessageType"),
-  wsHandshakeHeaders: document.getElementById("wsHandshakeHeaders"),
-  wsFrameList: document.getElementById("wsFrameList"),
-  wsFrameCount: document.getElementById("wsFrameCount"),
-  wsFrameDetailPath: document.getElementById("wsFrameDetailPath"),
-  wsFrameDetailTitle: document.getElementById("wsFrameDetailTitle"),
-  wsFrameDetailView: document.getElementById("wsFrameDetailView"),
-  wsReplayPaneResizer: document.getElementById("wsReplayPaneResizer"),
-  wsReplayFrameResizer: document.getElementById("wsReplayFrameResizer"),
-  wsHandshakeLines: document.getElementById("wsHandshakeLines"),
-  wsHandshakeSearchInput: document.getElementById("wsHandshakeSearchInput"),
-  wsHandshakeSearchMeta: document.getElementById("wsHandshakeSearchMeta"),
-  wsMessageHighlight: document.getElementById("wsMessageHighlight"),
-  // CodeMirror containers
-  findingsReqCM: document.getElementById("findingsReqCM"),
-  findingsResCM: document.getElementById("findingsResCM"),
-  websocketHandshakeCM: document.getElementById("websocketHandshakeCM"),
-  interceptRequestCM: document.getElementById("interceptRequestCM"),
-  interceptResponseCM: document.getElementById("interceptResponseCM"),
-  replayRequestCM: document.getElementById("replayRequestCM"),
-  fuzzerRequestCM: document.getElementById("fuzzerRequestCM"),
 };
+for (const id of `
+  reconShell templatesShell dashboardShell dashboardCurrentSessionPath
+  dashboardCurrentSessionStorage dashboardTiles dashboardDetail dashboardOpenStorageBtn
+  sessionPageButton sessionOverviewPanel sessionAllPanel sessionOverviewName sessionOverviewStorage
+  sessionOverviewPath sessionOverviewOpenStorageBtn sessionOverviewMoreButton sessionOverviewTiles
+  sessionOverviewDetail dashboardSessionsMore dashboardReloadSessionsButton dashboardSessionsBody
+  sessionSidebar sessionSidebarToggle sessionSidebarList sessionSidebarResizer
+  sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
+  sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
+  proxyStatusLabel remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
+  historyMeta historyTable historyTableBody searchInput methodFilter proxyShell replayShell
+  toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
+  replayTabSettings replayTabsWrapInput replayEmptyState replayEmptyNewTabButton
+  replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
+  trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
+  websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
+  findingsDetailPanel findingsDetailContent findingsDetailPlaceholder findingsDetailTitle
+  findingsDetailSeverity findingsDetailCategory findingsDetailDesc findingsDetailJump
+  findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
+  findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
+  findingsClearButton findingsRescanButton findingsSettingsButton findingsFilterSeverity
+  findingsFilterCategory findingsFilterSearch scannerSettingsBackdrop scannerSettingsClose
+  scannerSettingsCancel scannerSettingsSave scannerEnabledToggle scannerBuiltinRules
+  scannerCustomRules scannerAddCustomRule scannerQuickToggle findingsInScopeOnly oastPanel
+  oastTableBody oastBadge oastGenerateButton oastClearButton oastPayloadDisplay oastPayloadText
+  oastCopyPayloadButton oastDetailTitle oastDetailView proxySettingsPanel upstreamPeerSection
+  upstreamPeerEnabled upstreamPeerError upstreamPeerStatus upstreamPeerSave upstreamPeerCancel
+  upstreamPeerRefresh historyRetentionSection historyRecoveredNotes historyRecoveredNotesSummary
+  historyRecoveredNotesList historyRetentionEnabled historyRetentionPresetField
+  historyRetentionWarning historyRetentionPreset historyRetentionCustom historyRetentionCustomField
+  historyRetentionError historyRetentionStatus historyRetentionSave historyRetentionCancel
+  historyRetentionRefresh requestView requestLines responseView responseLines requestViewCM
+  responseViewCM responseRenderView replayResponseRenderView requestSearchInput responseSearchInput
+  requestSearchMeta responseSearchMeta requestMrToggle responseMrToggle requestResponseResizer
+  responseInspectorResizer detailTitle detailTags protocolStrip summaryList attributesCount
+  requestHeaderCount responseHeaderCount requestHeadersBody responseHeadersBody inspectorContent
+  notesPanel notesCard openEventLogButton eventLogStatus displaySettingsModal
+  openDisplaySettingsButton closeDisplaySettingsButton applyDisplaySettingsButton
+  resetDisplaySettingsButton displaySettingsLoadStatus retryDisplaySettingsButton
+  displayThemeSelect displaySizeInput displayUiFontSelect displayMonoFontSelect
+  displayRenderResourcesInput displayFindingsColorSelect settingsSpecialHostHttp certificateName
+  certificateExpiry certificatePemPath certificateDerPath specialHostHttps dataDir certificateNote
+  downloadPemButton downloadDerButton closeInspectorButton interceptStatus openFilterSettingsButton
+  filterModal closeFilterModalButton applyFilterSettingsButton resetFilterSettingsButton
+  filterInScopeOnly filterHideWithoutResponses filterOnlyParameterized filterOnlyNotes
+  filterSearchTerm filterRegex filterCaseSensitive filterNegativeSearch filterMimeHtml
+  filterMimeScript filterMimeJson filterMimeCss filterMimeImage filterMimeWebsocket filterMimeOther
+  filterStatus2xx filterStatus3xx filterStatus4xx filterStatus5xx filterStatusOther
+  filterHiddenExtensions filterPort colorTagFilter interceptQueueShell
+  interceptQueueSelectionStatus interceptTableBody interceptDetailTitle interceptDetailRetryButton
+  interceptDetailStatus interceptRequestHighlight interceptRequestEditor interceptMeta
+  interceptSearchInput interceptSearchMeta forwardInterceptButton dropInterceptButton
+  interceptRequestTable responseInterceptTable responseInterceptTableBody
+  interceptRequestEditorPanel interceptResponseEditorPanel interceptResponseHighlight
+  interceptResponseEditor interceptRequestActions responseInterceptActions
+  forwardResponseInterceptButton dropResponseInterceptButton interceptQueueTabRequest
+  interceptQueueTabResponse websocketMeta websocketSearchInput websocketTableBody
+  websocketDetailTitle websocketRequestView websocketResponseView websocketFramesBody
+  frameDetailPanel frameDetailResizer frameDetailMeta frameDetailBody frameDetailClose
+  refreshWebsocketsButton websocketWorkbench websocketHandshakeColumn websocketFramesColumn
+  websocketSplitResizer websocketStackResizer proxySettingIntercept proxySettingWebsocketCapture
+  proxySettingUpstreamInsecure proxySettingScopePatterns proxySettingPassthroughHosts
+  proxyChainBypassHosts proxySettingOastClearToken proxySettingOastTokenHint proxySettingBindHost
+  proxySettingPort proxySettingListenerHelp saveProxySettingsButton reloadProxySettingsButton
+  openCertFolderButton proxySettingsProxyAddr proxySettingsNextProxyAddr proxySettingsUiAddr
+  proxySettingsCaptureCap proxySettingsBootstrap proxySettingsDataDir proxySettingsStartupPath
+  proxySettingsCertificateName replaySchemeSelect replayHostInput replayPortInput replayHostError
+  replayPortError replayRequestHighlight replayRequestEditor replayRequestSearchInput
+  replayRequestSearchMeta replayResponseMeta replayResponseCM replayResponseSearchInput
+  curlImportModal compareModal replayResponseSearchMeta sendReplayButton cancelReplayButton
+  replayBackButton replayForwardButton replayFollowRedirectButton eventLogTableBody
+  clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
+  matchReplaceForm matchReplaceEmpty matchReplaceDescription matchReplaceScope matchReplaceTarget
+  matchReplaceSearch matchReplaceReplace matchReplaceReplaceEnabled matchReplaceAnnotationNote
+  matchReplaceAnnotationColor matchReplaceAnnotation matchReplaceRegex matchReplaceCaseSensitive
+  saveMatchReplaceRuleButton addMatchReplaceRuleButton deleteMatchReplaceRuleButton
+  targetScopeEditor targetScopeExcludeEditor saveTargetScopeButton targetTree
+  fuzzerRequestHighlight fuzzerRequestEditor fuzzerPayloadsEditor fuzzerMeta
+  fuzzerRetryWorkspaceButton fuzzerResultStatus fuzzerResultMinBytes fuzzerResultMaxBytes
+  fuzzerResultMinMs fuzzerResultMaxMs fuzzerResultSort fuzzerResultDirection
+  fuzzerResultFilterCount fuzzerResultFilterBadge fuzzerResultFilterSummary
+  fuzzerClearResultFiltersButton fuzzerResultStatusRow fuzzerCompareBaseButton fuzzerCompareButton
+  fuzzerSavedRunSelect fuzzerRefreshRunsButton fuzzerViewRunButton fuzzerReuseRunButton
+  fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
+  fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
+  stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
+  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider wsFrameContextMenu
+  httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
+  wsPathInput wsConnectButton wsDisconnectButton wsStatusIndicator wsStatusText wsMessageEditor
+  wsSendButton wsMessageType wsHandshakeHeaders wsFrameList wsFrameCount wsFrameDetailPath
+  wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
+  wsHandshakeSearchInput wsHandshakeSearchMeta wsMessageHighlight findingsReqCM findingsResCM
+  websocketHandshakeCM interceptRequestCM interceptResponseCM replayRequestCM fuzzerRequestCM
+`.trim().split(/\s+/)) {
+  els[id] = document.getElementById(id);
+}
 
 const mainTabs = Array.from(document.querySelectorAll(".main-tab"));
 const proxyTabs = Array.from(document.querySelectorAll(".sub-tab[data-proxy-tab]"));
@@ -7206,22 +6892,70 @@ function reconcileInterceptQueueTab() {
   }
 }
 
-async function loadIntercepts(preserveSelection = true, { autoSwitch = true } = {}) {
+function interceptQueueSpec(kind) {
+  if (kind === "response") {
+    return {
+      kind: "response",
+      noun: "response",
+      plural: "responses",
+      basePath: "/api/response-intercepts",
+      otherTab: "request",
+      itemsKey: "responseIntercepts",
+      selectedIdKey: "selectedResponseInterceptId",
+      recordKey: "selectedResponseInterceptRecord",
+      seedKey: "responseInterceptEditorSeedId",
+      loadGenKey: "responseInterceptLoadGeneration",
+      acceptedGenKey: "responseInterceptAcceptedLoadGeneration",
+      detailGenKey: "responseInterceptDetailGeneration",
+      detailReadKey: "responseInterceptDetailRead",
+      draftKey: "responseInterceptDraftRecovery",
+      visible: () => getVisibleResponseInterceptSummaries(),
+      otherVisible: () => getVisibleRequestInterceptSummaries(),
+      render: () => renderResponseIntercepts(),
+      loadList: (preserve, opts) => loadResponseIntercepts(preserve, opts),
+      loadDetail: (id, opts) => loadResponseInterceptDetail(id, opts),
+    };
+  }
+  return {
+    kind: "request",
+    noun: "request",
+    plural: "requests",
+    basePath: "/api/intercepts",
+    otherTab: "response",
+    itemsKey: "intercepts",
+    selectedIdKey: "selectedInterceptId",
+    recordKey: "selectedInterceptRecord",
+    seedKey: "interceptEditorSeedId",
+    loadGenKey: "interceptLoadGeneration",
+    acceptedGenKey: "interceptAcceptedLoadGeneration",
+    detailGenKey: "interceptDetailGeneration",
+    detailReadKey: "interceptDetailRead",
+    draftKey: "interceptDraftRecovery",
+    visible: () => getVisibleRequestInterceptSummaries(),
+    otherVisible: () => getVisibleResponseInterceptSummaries(),
+    render: () => renderIntercepts(),
+    loadList: (preserve, opts) => loadIntercepts(preserve, opts),
+    loadDetail: (id, opts) => loadInterceptDetail(id, opts),
+  };
+}
+
+async function loadInterceptQueue(kind, preserveSelection = true, { autoSwitch = true } = {}) {
+  const q = interceptQueueSpec(kind);
   const sessionId = currentSessionId();
   const workspaceGeneration = workspaceStateGeneration;
   const draftOwners = captureInterceptDraftRecoveryOwners();
-  const generation = state.interceptLoadGeneration = (state.interceptLoadGeneration || 0) + 1;
+  const generation = state[q.loadGenKey] = (state[q.loadGenKey] || 0) + 1;
   const isCurrent = () => sessionId === currentSessionId()
-    && generation >= (state.interceptAcceptedLoadGeneration || 0);
-  let intercepts;
+    && generation >= (state[q.acceptedGenKey] || 0);
+  let items;
   try {
-    const response = await fetch(sessionQueryPath("/api/intercepts", sessionId));
+    const response = await fetch(sessionQueryPath(q.basePath, sessionId));
     if (!isCurrent()) return;
     if (!response.ok && workspaceGeneration === workspaceStateGeneration) {
-      handleInterceptDraftReadFailure("request", response.status, { owners: draftOwners });
+      handleInterceptDraftReadFailure(q.kind, response.status, { owners: draftOwners });
     }
-    await requireOkResponse(response, "Failed to load intercepted requests.");
-    intercepts = jsonArray(await response.json());
+    await requireOkResponse(response, `Failed to load intercepted ${q.plural}.`);
+    items = jsonArray(await response.json());
   } catch (error) {
     if (isCurrent()) throw error;
     return;
@@ -7229,75 +6963,117 @@ async function loadIntercepts(preserveSelection = true, { autoSwitch = true } = 
   if (!isCurrent()) return;
   // A pending or failed newer poll need not block a usable snapshot, but an
   // older snapshot must never resurrect a queue after a newer one was accepted.
-  state.interceptAcceptedLoadGeneration = generation;
-  state.intercepts = intercepts;
+  state[q.acceptedGenKey] = generation;
+  state[q.itemsKey] = items;
 
-  const visibleIntercepts = getVisibleRequestInterceptSummaries();
-  if (!preserveSelection || !visibleIntercepts.some((item) => item.id === state.selectedInterceptId)) {
-    state.interceptDraftRecovery = null;
-    state.selectedInterceptId = visibleIntercepts[0]?.id ?? null;
-    state.interceptDetailRead = null;
-    state.selectedInterceptRecord = null;
-    state.interceptEditorSeedId = null;
+  const visible = q.visible();
+  if (!preserveSelection || !visible.some((item) => item.id === state[q.selectedIdKey])) {
+    state[q.draftKey] = null;
+    state[q.selectedIdKey] = visible[0]?.id ?? null;
+    state[q.detailReadKey] = null;
+    state[q.recordKey] = null;
+    state[q.seedKey] = null;
   }
 
-  renderIntercepts();
+  q.render();
   updateInterceptQueueBadges();
-  // Auto-switch to Request Queue when requests arrive and Response Queue is empty
-  if (autoSwitch && visibleIntercepts.length > 0 && getVisibleResponseInterceptSummaries().length === 0 && state.interceptQueueTab === "response") {
-    switchInterceptQueueTab("request");
+  if (autoSwitch && visible.length > 0 && q.otherVisible().length === 0 && state.interceptQueueTab === q.otherTab) {
+    switchInterceptQueueTab(q.kind);
   }
-  if (state.selectedInterceptId) {
-    await loadInterceptDetail(state.selectedInterceptId);
+  if (state[q.selectedIdKey]) {
+    await q.loadDetail(state[q.selectedIdKey]);
   } else {
-    state.selectedInterceptRecord = null;
-    renderIntercepts();
+    state[q.recordKey] = null;
+    q.render();
   }
 }
 
-async function loadInterceptDetail(id, { explicit = false } = {}) {
-  const previousRead = getInterceptDetailRead("request");
+async function loadInterceptQueueDetail(kind, id, { explicit = false } = {}) {
+  const q = interceptQueueSpec(kind);
+  const previousRead = getInterceptDetailRead(q.kind);
   // Faster queue polling must not retire this owner's slow detail repeatedly.
   if (!explicit && previousRead?.id === id && previousRead.pending) return;
   const sessionId = currentSessionId();
   const workspaceGeneration = workspaceStateGeneration;
   const draftOwners = captureInterceptDraftRecoveryOwners();
-  const generation = state.interceptDetailGeneration = (state.interceptDetailGeneration || 0) + 1;
+  const generation = state[q.detailGenKey] = (state[q.detailGenKey] || 0) + 1;
   const isCurrent = () => sessionId === currentSessionId()
-    && state.selectedInterceptId === id && state.interceptDetailGeneration === generation;
-  const read = state.interceptDetailRead = { sessionId, id, generation, pending: true,
-    error: Boolean(previousRead?.error), showPending: explicit || !previousRead?.error };
-  renderIntercepts();
+    && state[q.selectedIdKey] === id && state[q.detailGenKey] === generation;
+  const read = state[q.detailReadKey] = {
+    sessionId, id, generation, pending: true,
+    error: Boolean(previousRead?.error), showPending: explicit || !previousRead?.error,
+  };
+  q.render();
   try {
-    const response = await fetch(sessionQueryPath(`/api/intercepts/${id}`, sessionId));
+    const response = await fetch(sessionQueryPath(`${q.basePath}/${id}`, sessionId));
     if (!isCurrent()) return;
     if (!response.ok) {
       read.pending = false;
       read.error = true;
       if (workspaceGeneration === workspaceStateGeneration) {
-        handleInterceptDraftReadFailure("request", response.status, { capture: true, owners: draftOwners });
+        handleInterceptDraftReadFailure(q.kind, response.status, { capture: true, owners: draftOwners });
       }
-      state.selectedInterceptRecord = null;
-      renderIntercepts();
+      state[q.recordKey] = null;
+      q.render();
       return;
     }
-
     const record = await response.json();
     if (!isCurrent()) return;
     read.pending = false;
     read.error = false;
-    state.selectedInterceptRecord = record;
-    const draft = getInterceptDraftRecovery("request");
-    if (draft?.id === record.id) state.interceptDraftRecovery = { ...draft, owner: {} };
-    renderIntercepts();
+    state[q.recordKey] = record;
+    const draft = getInterceptDraftRecovery(q.kind);
+    if (draft?.id === record.id) state[q.draftKey] = { ...draft, owner: {} };
+    q.render();
   } catch (error) {
     if (isCurrent()) {
       read.pending = false;
       read.error = true;
-      renderIntercepts();
-      throw new Error("Could not load request details.");
+      q.render();
+      throw new Error(`Could not load ${q.noun} details.`);
     }
   }
+}
+
+async function performSelectedInterceptAction(kind, action, bodyPayload) {
+  const q = interceptQueueSpec(kind);
+  const record = state[q.recordKey];
+  if (!record || record.id !== state[q.selectedIdKey]) return;
+  const sessionId = currentSessionId();
+  const id = record.id;
+
+  // Optimistic: remove from UI immediately
+  state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
+  state[q.recordKey] = null;
+  state[q.seedKey] = null;
+  state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
+  q.render();
+  updateInterceptQueueBadges();
+
+  const errorMessage = `Failed to ${action} intercepted ${q.noun}.`;
+  try {
+    const fetchOpts = bodyPayload !== undefined
+      ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(bodyPayload) }
+      : { method: "POST" };
+    const response = await fetch(sessionWritePath(`${q.basePath}/${id}/${action}`, sessionId), fetchOpts);
+    await requireOkResponse(response, errorMessage);
+    if (sessionId !== currentSessionId()) return;
+    await q.loadList(true);
+    scheduleRefresh();
+  } catch (e) {
+    if (sessionId !== currentSessionId()) return;
+    console.error(e);
+    showToast(e?.message || errorMessage, "error");
+    await q.loadList(false).catch(console.error);
+  }
+}
+
+async function loadIntercepts(preserveSelection = true, options = {}) {
+  return loadInterceptQueue("request", preserveSelection, options);
+}
+
+async function loadInterceptDetail(id, options = {}) {
+  return loadInterceptQueueDetail("request", id, options);
 }
 
 /* ─── Intercept Rules ─── */
@@ -7835,10 +7611,6 @@ function scheduleWebsocketPageRefresh(options = {}) {
       loadWebsocketsPageRefresh(true).catch((error) => console.error(error));
     }
   }, refreshDelay);
-}
-
-function scheduleFilteredWebsocketReload() {
-  scheduleWebsocketPageRefresh();
 }
 
 function clearWebsocketQueryBackfill() {
@@ -9485,6 +9257,11 @@ function replaceHistoryItemsForGap(items, { live = false } = {}) {
 
   state.items = freshItems;
   state._connectCount = connectCount;
+  if (state.historyPaging) {
+    // Replacing from server offset 0 re-anchors the loaded window at the newest
+    // row, so any previously trimmed head rows no longer precede state.items[0].
+    state.historyPaging.trimmedHeadCount = 0;
+  }
   rebuildHistoryItemIndex();
   state._itemsVersion += 1;
   invalidateVisibleEntriesCache();
@@ -10039,17 +9816,34 @@ function summaryMatchesAdvancedSearch(item, filters) {
   const headers = item.header_search_text || "";
   let matched = false;
   if (filters.regex) {
-    try {
-      const regex = new RegExp(term, filters.caseSensitive ? "" : "i");
-      matched = regex.test(haystack) || (headers.length > 0 && regex.test(headers));
-    } catch (_) {
-      return !filters.negativeSearch;
+    const flags = filters.caseSensitive ? "" : "i";
+    const cacheKey = `${flags}\0${term}`;
+    let regex;
+    if (summaryMatchesAdvancedSearch._lastKey === cacheKey) {
+      if (summaryMatchesAdvancedSearch._lastInvalid) {
+        return !filters.negativeSearch;
+      }
+      regex = summaryMatchesAdvancedSearch._lastRegex;
+    } else {
+      try {
+        regex = new RegExp(term, flags);
+        summaryMatchesAdvancedSearch._lastKey = cacheKey;
+        summaryMatchesAdvancedSearch._lastRegex = regex;
+        summaryMatchesAdvancedSearch._lastInvalid = false;
+      } catch (_) {
+        summaryMatchesAdvancedSearch._lastKey = cacheKey;
+        summaryMatchesAdvancedSearch._lastRegex = null;
+        summaryMatchesAdvancedSearch._lastInvalid = true;
+        return !filters.negativeSearch;
+      }
     }
+    matched = regex.test(haystack) || (headers.length > 0 && regex.test(headers));
+  } else if (filters.caseSensitive) {
+    matched = haystack.includes(term) || (headers.length > 0 && headers.includes(term));
   } else {
-    matched = filters.caseSensitive
-      ? haystack.includes(term) || headers.includes(term)
-      : haystack.toLowerCase().includes(term.toLowerCase())
-        || foldHeaderSearchText(headers).includes(foldHeaderSearchText(term));
+    const termLower = term.toLowerCase();
+    matched = haystack.toLowerCase().includes(termLower)
+      || (headers.length > 0 && foldHeaderSearchText(headers).includes(foldHeaderSearchText(term)));
   }
   return filters.negativeSearch ? !matched : matched;
 }
@@ -10144,6 +9938,9 @@ function scheduleIncrementalRefresh() {
         && canUseSequenceCursorForHistoryPaging();
       if (state.historyPaging) {
         state.historyPaging._trimmedTailOnLastMerge = false;
+        // Incremental refresh fetches from server offset 0 (the newest edge),
+        // so once merged/replaced the loaded window starts at offset 0 again.
+        state.historyPaging.trimmedHeadCount = 0;
       }
       const added = hasGapBeforeLoadedWindow
         ? replaceHistoryItemsForGap(recent, { live: true })
@@ -10438,35 +10235,6 @@ function clearToolsInputs() {
   if (state.toolsReady && window.hasher) {
     window.hasher.update();
     syncDecoderToolMeta();
-  }
-}
-
-async function pasteIntoDecoder() {
-  const input = document.getElementById("input-value");
-  if (!input) {
-    return;
-  }
-  try {
-    if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
-      throw new Error("Clipboard API unavailable");
-    }
-    const text = await navigator.clipboard.readText();
-    input.value = text;
-    input.focus();
-    if (typeof window.resizeTextarea === "function") {
-      window.resizeTextarea(input);
-    }
-
-    if (state.toolsReady && window.hasher) {
-      if (!followDecoderInput(text)) window.hasher.update();
-      syncDecoderToolMeta();
-    }
-  } catch (error) {
-    console.error(error);
-    input.focus();
-    if (typeof showToast === "function") {
-      showToast("Clipboard paste unavailable here — press ⌘V / Ctrl+V in the input field.", "warning");
-    }
   }
 }
 
@@ -12279,49 +12047,68 @@ function getFilteredFindings() {
   const catFilter = els.findingsFilterCategory ? els.findingsFilterCategory.value : "";
   const searchTerm = els.findingsFilterSearch ? els.findingsFilterSearch.value.toLowerCase().trim() : "";
   const inScopeOnly = els.findingsInScopeOnly ? els.findingsInScopeOnly.classList.contains("active") : false;
+  const sevThreshold = sevFilter ? (SEVERITY_ORDER[sevFilter] ?? 5) : 5;
+  const scopeCache = inScopeOnly ? new Map() : null;
 
-  let filtered = findingsData.filter((f) => {
-    if (inScopeOnly && !isInScopeHost(f.host)) return false;
-    if (sevFilter) {
-      const threshold = SEVERITY_ORDER[sevFilter] ?? 5;
-      const fLevel = SEVERITY_ORDER[f.severity] ?? 5;
-      if (fLevel > threshold) return false;
+  const filtered = findingsData.slice(0, 0);
+  for (let i = 0; i < findingsData.length; i += 1) {
+    const f = findingsData[i];
+    if (inScopeOnly) {
+      const hostKey = f.host || "";
+      let allowed = scopeCache.get(hostKey);
+      if (allowed === undefined) {
+        allowed = isInScopeHost(f.host);
+        scopeCache.set(hostKey, allowed);
+      }
+      if (!allowed) continue;
     }
-    if (catFilter && f.category !== catFilter) return false;
+    if (sevFilter) {
+      const fLevel = SEVERITY_ORDER[f.severity] ?? 5;
+      if (fLevel > sevThreshold) continue;
+    }
+    if (catFilter && f.category !== catFilter) continue;
     if (searchTerm) {
       const haystack = `${f.title} ${f.host} ${f.path} ${f.category}`.toLowerCase();
-      if (!haystack.includes(searchTerm)) return false;
+      if (!haystack.includes(searchTerm)) continue;
     }
-    return true;
-  });
+    filtered.push(f);
+  }
 
-  // Sort
+  // Sort using a Schwarzian transform so sort keys (especially timestamp
+  // normalization and lowercasing) are computed O(N) times instead of O(N log N).
   const dir = findingsSortDir === "asc" ? 1 : -1;
+  const TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{3}(?:\d{3}){0,2}))?Z$/;
   const timestampSortKey = (value) => {
     const text = value || "";
-    const match = typeof text === "string"
-      && text.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{3}(?:\d{3}){0,2}))?Z$/);
+    const match = typeof text === "string" && TIMESTAMP_RE.exec(text);
     // Chrono varies fractional precision; padding keeps Z from reversing prefix timestamps.
     return match ? `${match[1]}.${(match[2] || "").padEnd(9, "0")}Z` : text;
   };
-  filtered.sort((a, b) => {
-    let va, vb;
-    if (findingsSortKey === "severity") {
-      // By how severe, so descending (↓) puts critical on top, as newest-first
-      // is descending elsewhere. SEVERITY_ORDER ranks critical as 0.
-      va = -(SEVERITY_ORDER[a.severity] ?? 5);
-      vb = -(SEVERITY_ORDER[b.severity] ?? 5);
-    } else if (findingsSortKey === "found_at") {
-      va = timestampSortKey(a.found_at);
-      vb = timestampSortKey(b.found_at);
-    } else {
-      va = (a[findingsSortKey] || "").toLowerCase();
-      vb = (b[findingsSortKey] || "").toLowerCase();
+  const n = filtered.length;
+  const decorated = new Array(n);
+  if (findingsSortKey === "severity") {
+    // By how severe, so descending (↓) puts critical on top, as newest-first
+    // is descending elsewhere. SEVERITY_ORDER ranks critical as 0.
+    for (let i = 0; i < n; i += 1) {
+      decorated[i] = { item: filtered[i], key: -(SEVERITY_ORDER[filtered[i].severity] ?? 5) };
     }
-    if (va < vb) return -1 * dir;
-    if (va > vb) return 1 * dir;
+  } else if (findingsSortKey === "found_at") {
+    for (let i = 0; i < n; i += 1) {
+      decorated[i] = { item: filtered[i], key: timestampSortKey(filtered[i].found_at) };
+    }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      decorated[i] = { item: filtered[i], key: (filtered[i][findingsSortKey] || "").toLowerCase() };
+    }
+  }
+  decorated.sort((a, b) => {
+    if (a.key < b.key) return -1 * dir;
+    if (a.key > b.key) return 1 * dir;
     return 0;
   });
+  for (let i = 0; i < n; i += 1) {
+    filtered[i] = decorated[i].item;
+  }
 
   return filtered;
 }
@@ -12356,23 +12143,35 @@ function updateCategoryFilter() {
   // The capped list may no longer contain this category. Keep the active
   // filter, like built-in categories, rather than silently showing all rows.
   if (current && !BUILTIN_FINDING_CATEGORIES.has(current)) extraCats.add(current);
-  // Remove old custom options
+  // Remove old custom options and snapshot existing option values once so the
+  // per-finding loop is O(1) instead of rescanning the select DOM every row.
+  const existingOptions = new Set();
   Array.from(els.findingsFilterCategory.options).forEach((opt) => {
-    if (opt.dataset.custom) opt.remove();
+    if (opt.dataset.custom) {
+      opt.remove();
+    } else {
+      existingOptions.add(opt.value);
+    }
   });
 
   for (const f of findingsData) {
     const category = String(f.category || "").trim();
     if (!category) continue;
     if (BUILTIN_FINDING_CATEGORIES.has(category)) {
-      ensureFindingsCategoryOption(category);
+      if (!existingOptions.has(category)) {
+        ensureFindingsCategoryOption(category);
+        existingOptions.add(category);
+      }
     } else {
       extraCats.add(category);
     }
   }
 
   for (const cat of [...extraCats].sort((a, b) => a.localeCompare(b))) {
-    ensureFindingsCategoryOption(cat, { custom: true });
+    if (!existingOptions.has(cat)) {
+      ensureFindingsCategoryOption(cat, { custom: true });
+      existingOptions.add(cat);
+    }
   }
   els.findingsFilterCategory.value = current;
 }
@@ -12733,10 +12532,6 @@ function renderFindingsCodePane(viewEl, lineEl, text, evidence, target, finding)
 
   // Scroll sync
   viewEl.addEventListener("scroll", () => { lineEl.scrollTop = viewEl.scrollTop; });
-}
-
-function findingHighlightQuery(evidence, finding) {
-  return findingHighlightQueries(evidence, finding)[0] || "";
 }
 
 function findingHighlightQueries(evidence, finding) {
@@ -13957,40 +13752,18 @@ function bindFindingsColumnResizers() {
       const key = handle.dataset.findingsCol;
       const limits = FINDINGS_COL_RULES[key];
       if (!key || !limits) return;
-
       finishResize?.();
       event.preventDefault();
       event.stopPropagation();
-
-      const header = handle.closest("th");
-      const startWidth = header?.getBoundingClientRect().width ?? limits.default;
-      document.body.classList.add("pane-resizing-x");
-      handle.classList.add("active");
-
-      const onMove = (moveEvent) => {
-        if (moveEvent.buttons === 0) {
-          onUp();
-          return;
-        }
-        const delta = moveEvent.clientX - event.clientX;
-        findingsColWidths[key] = Math.max(limits.min, Math.min(Math.round(startWidth + delta), limits.max));
-        applyFindingsColumnWidths();
-      };
-
-      const onUp = () => {
-        if (finishResize !== onUp) return;
-        finishResize = null;
-        document.body.classList.remove("pane-resizing-x");
-        handle.classList.remove("active");
-        document.removeEventListener("mousemove", onMove);
-        document.removeEventListener("mouseup", onUp);
-        window.removeEventListener("blur", onUp);
-      };
-
-      finishResize = onUp;
-      document.addEventListener("mousemove", onMove);
-      document.addEventListener("mouseup", onUp);
-      window.addEventListener("blur", onUp);
+      const startWidth = handle.closest("th")?.getBoundingClientRect().width ?? limits.default;
+      finishResize = startDragResize(handle, {
+        axisClass: "pane-resizing-x",
+        onMove: (moveEvent) => {
+          findingsColWidths[key] = Math.max(limits.min, Math.min(Math.round(startWidth + moveEvent.clientX - event.clientX), limits.max));
+          applyFindingsColumnWidths();
+        },
+        onFinish: () => { finishResize = null; },
+      });
     });
   });
 }
@@ -13999,51 +13772,24 @@ function initFindingsResizer() {
   const resizer = els.findingsDetailResizer;
   if (!resizer) return;
   let finishResize = null;
-
   resizer.addEventListener("mousedown", (event) => {
-    if (!els.findingsPanel || !els.findingsDetailPanel || resizer.classList.contains("hidden")) {
-      return;
-    }
-
+    if (!els.findingsPanel || !els.findingsDetailPanel || resizer.classList.contains("hidden")) return;
     finishResize?.();
     event.preventDefault();
     const tableShell = els.findingsPanel.querySelector(".history-table-shell");
-    const start = {
-      table: tableShell.getBoundingClientRect().height,
-      detail: els.findingsDetailPanel.getBoundingClientRect().height,
-    };
-    const combinedHeight = start.table + start.detail;
-
-    document.body.classList.add("pane-resizing-y");
-    resizer.classList.add("active");
-
-    const onMove = (moveEvent) => {
-      if (moveEvent.buttons === 0) {
-        onUp();
-        return;
-      }
-      const delta = moveEvent.clientY - event.clientY;
-      const nextDetail = Math.max(120, Math.min(start.detail - delta, combinedHeight - 60));
-      // Only the detail height is user-sized. The table must still consume
-      // space when the window grows, and the detail must shrink with it.
-      tableShell.style.flex = "1 1 0px";
-      els.findingsDetailPanel.style.flex = "0 1 " + Math.round(nextDetail) + "px";
-    };
-
-    const onUp = () => {
-      if (finishResize !== onUp) return;
-      finishResize = null;
-      document.body.classList.remove("pane-resizing-y");
-      resizer.classList.remove("active");
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      window.removeEventListener("blur", onUp);
-    };
-
-    finishResize = onUp;
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-    window.addEventListener("blur", onUp);
+    const startDetail = els.findingsDetailPanel.getBoundingClientRect().height;
+    const combinedHeight = tableShell.getBoundingClientRect().height + startDetail;
+    finishResize = startDragResize(resizer, {
+      axisClass: "pane-resizing-y",
+      onMove: (moveEvent) => {
+        const nextDetail = Math.max(120, Math.min(startDetail - (moveEvent.clientY - event.clientY), combinedHeight - 60));
+        // Only the detail height is user-sized. The table must still consume
+        // space when the window grows, and the detail must shrink with it.
+        tableShell.style.flex = "1 1 0px";
+        els.findingsDetailPanel.style.flex = "0 1 " + Math.round(nextDetail) + "px";
+      },
+      onFinish: () => { finishResize = null; },
+    });
   });
 }
 
@@ -16042,36 +15788,20 @@ function scrollSelectedInterceptRowIntoView(queue) {
 }
 
 function reconcileRequestInterceptSelection(visibleIntercepts = getVisibleRequestInterceptSummaries()) {
-  const selectedIsVisible = visibleIntercepts.some((item) => item.id === state.selectedInterceptId);
-  if (!selectedIsVisible) {
-    state.interceptDraftRecovery = null;
+  if (!visibleIntercepts.some((item) => item.id === state.selectedInterceptId)) {
+    state.interceptDraftRecovery = state.interceptDetailRead = state.selectedInterceptRecord = state.interceptEditorSeedId = null;
     state.selectedInterceptId = visibleIntercepts[0]?.id ?? null;
-    state.interceptDetailRead = null;
-    state.selectedInterceptRecord = null;
-    state.interceptEditorSeedId = null;
-    return;
-  }
-  if (state.selectedInterceptRecord && state.selectedInterceptRecord.id !== state.selectedInterceptId) {
-    state.interceptDraftRecovery = null;
-    state.selectedInterceptRecord = null;
-    state.interceptEditorSeedId = null;
+  } else if (state.selectedInterceptRecord && state.selectedInterceptRecord.id !== state.selectedInterceptId) {
+    state.interceptDraftRecovery = state.selectedInterceptRecord = state.interceptEditorSeedId = null;
   }
 }
 
 function reconcileResponseInterceptSelection(visibleIntercepts = getVisibleResponseInterceptSummaries()) {
-  const selectedIsVisible = visibleIntercepts.some((item) => item.id === state.selectedResponseInterceptId);
-  if (!selectedIsVisible) {
-    state.responseInterceptDraftRecovery = null;
+  if (!visibleIntercepts.some((item) => item.id === state.selectedResponseInterceptId)) {
+    state.responseInterceptDraftRecovery = state.responseInterceptDetailRead = state.selectedResponseInterceptRecord = state.responseInterceptEditorSeedId = null;
     state.selectedResponseInterceptId = visibleIntercepts[0]?.id ?? null;
-    state.responseInterceptDetailRead = null;
-    state.selectedResponseInterceptRecord = null;
-    state.responseInterceptEditorSeedId = null;
-    return;
-  }
-  if (state.selectedResponseInterceptRecord && state.selectedResponseInterceptRecord.id !== state.selectedResponseInterceptId) {
-    state.responseInterceptDraftRecovery = null;
-    state.selectedResponseInterceptRecord = null;
-    state.responseInterceptEditorSeedId = null;
+  } else if (state.selectedResponseInterceptRecord && state.selectedResponseInterceptRecord.id !== state.selectedResponseInterceptId) {
+    state.responseInterceptDraftRecovery = state.selectedResponseInterceptRecord = state.responseInterceptEditorSeedId = null;
   }
 }
 
@@ -16520,22 +16250,6 @@ function buildWebsocketFilterSummary(visibleCount, loadedCount, filteredCount, h
   const label = `${count.toLocaleString()}${more ? "+" : ""} session${count === 1 && !more ? "" : "s"}`;
   // The list stops loading at a cap; past it, say how many it holds.
   return capReached ? `${label} · first ${loadedCount.toLocaleString()} listed` : label;
-}
-
-function centeredWindow(items, selectedPosition, maxItems) {
-  if (!Array.isArray(items) || items.length <= maxItems) {
-    return items || [];
-  }
-  const fallbackStart = 0;
-  const halfWindow = Math.floor(maxItems / 2);
-  const position = Number.isFinite(selectedPosition) && selectedPosition >= 0
-    ? selectedPosition
-    : fallbackStart;
-  const start = Math.max(
-    0,
-    Math.min(position - halfWindow, items.length - maxItems),
-  );
-  return items.slice(start, start + maxItems);
 }
 
 function websocketRenderedSessionWindow(entries) {
@@ -17817,10 +17531,6 @@ function clearReplayResponseForDraftChange(tab) {
   if (hadResponseState && state.activeTool === "replay" && state.activeReplayTabId === tab.id) {
     renderReplayEmptyResponse(tab);
   }
-}
-
-function syncReplayRequestHighlightScroll() {
-  // No longer needed — the contenteditable pre scrolls natively.
 }
 
 function renderInterceptRequestHighlight(text) {
@@ -20965,19 +20675,6 @@ function openFuzzerFromRecord(record) {
   renderToolPanels();
 }
 
-async function sendToSequenceFromSelection() {
-  const sessionId = currentSessionId();
-  const generation = typeof workspaceStateGeneration !== "undefined" ? workspaceStateGeneration : null;
-  const isCurrent = () => sessionId === currentSessionId()
-    && (generation === null || generation === workspaceStateGeneration);
-  const record = await loadSelectedTransactionRecord();
-  if (!isCurrent()) return;
-  if (!record) {
-    throw new Error("Selected transaction could not be loaded.");
-  }
-  await sendRecordToSequence(record, isCurrent);
-}
-
 async function sendRecordToSequence(record, isCurrent = null) {
   if (isCurrent && !isCurrent()) {
     return;
@@ -21039,89 +20736,40 @@ function initFuzzerResizers() {
   const topRow = document.querySelector(".fuzzer-top-row");
   const templateCard = document.querySelector(".fuzzer-template-card");
   const payloadsCard = document.querySelector(".fuzzer-payloads-card");
+  const begin = (handle, axisClass, onMove) => {
+    finishResize?.();
+    finishResize = startDragResize(handle, { axisClass, onMove, onFinish: () => { finishResize = null; } });
+  };
 
   // Column resizer: template ↔ payloads
   if (colHandle && topRow && templateCard && payloadsCard) {
     colHandle.addEventListener("mousedown", (e) => {
       finishResize?.();
       e.preventDefault();
-      const startX = e.clientX;
       const startTemplateW = templateCard.offsetWidth;
-      const startPayloadsW = payloadsCard.offsetWidth;
-      const totalW = startTemplateW + startPayloadsW;
+      const totalW = startTemplateW + payloadsCard.offsetWidth;
       if (totalW <= 0) return;
-      const minTemplateW = Math.min(240, totalW * 0.6);
-      const minPayloadsW = Math.min(160, totalW * 0.4);
-      document.body.classList.add("pane-resizing-x");
-      colHandle.classList.add("active");
-      const onMove = (me) => {
-        if (finishResize !== onUp) return;
-        if (me.buttons === 0) {
-          onUp();
-          return;
-        }
-        const delta = me.clientX - startX;
-        const newTemplateW = Math.max(minTemplateW, Math.min(totalW - minPayloadsW, startTemplateW + delta));
+      const minTemplateW = Math.min(240, totalW * 0.6), minPayloadsW = Math.min(160, totalW * 0.4);
+      begin(colHandle, "pane-resizing-x", (me) => {
+        const nextW = Math.max(minTemplateW, Math.min(totalW - minPayloadsW, startTemplateW + me.clientX - e.clientX));
         // Keep the split proportional when the window is resized later.
-        topRow.style.setProperty("--fuzzer-request-share", String(newTemplateW / totalW));
-      };
-      const onUp = () => {
-        if (finishResize !== onUp) return;
-        finishResize = null;
-        document.body.classList.remove("pane-resizing-x");
-        colHandle.classList.remove("active");
-        document.removeEventListener("mousemove", onMove);
-        document.removeEventListener("mouseup", onUp);
-        window.removeEventListener("blur", onUp);
-      };
-      finishResize = onUp;
-      document.addEventListener("mousemove", onMove);
-      document.addEventListener("mouseup", onUp);
-      window.addEventListener("blur", onUp);
+        topRow.style.setProperty("--fuzzer-request-share", String(nextW / totalW));
+      });
     });
-    colHandle.addEventListener("dblclick", () => {
-      topRow.style.removeProperty("--fuzzer-request-share");
-    });
+    colHandle.addEventListener("dblclick", () => topRow.style.removeProperty("--fuzzer-request-share"));
   }
 
   // Row resizer: top row ↔ results
   if (rowHandle && topRow) {
     rowHandle.addEventListener("mousedown", (e) => {
-      finishResize?.();
       e.preventDefault();
-      const startY = e.clientY;
       const startH = topRow.offsetHeight;
-      const layout = topRow.closest(".fuzzer-layout");
-      const layoutH = layout ? layout.offsetHeight : 800;
-      document.body.classList.add("pane-resizing-y");
-      rowHandle.classList.add("active");
-      const onMove = (me) => {
-        if (finishResize !== onUp) return;
-        if (me.buttons === 0) {
-          onUp();
-          return;
-        }
-        const delta = me.clientY - startY;
-        const newH = Math.max(180, Math.min(layoutH - 360, startH + delta));
-        topRow.style.height = `${newH}px`;
-      };
-      const onUp = () => {
-        if (finishResize !== onUp) return;
-        finishResize = null;
-        document.body.classList.remove("pane-resizing-y");
-        rowHandle.classList.remove("active");
-        document.removeEventListener("mousemove", onMove);
-        document.removeEventListener("mouseup", onUp);
-        window.removeEventListener("blur", onUp);
-      };
-      finishResize = onUp;
-      document.addEventListener("mousemove", onMove);
-      document.addEventListener("mouseup", onUp);
-      window.addEventListener("blur", onUp);
+      const layoutH = topRow.closest(".fuzzer-layout")?.offsetHeight || 800;
+      begin(rowHandle, "pane-resizing-y", (me) => {
+        topRow.style.height = `${Math.max(180, Math.min(layoutH - 360, startH + me.clientY - e.clientY))}px`;
+      });
     });
-    rowHandle.addEventListener("dblclick", () => {
-      topRow.style.height = "";
-    });
+    rowHandle.addEventListener("dblclick", () => { topRow.style.height = ""; });
   }
 
   // Detail resizer: results table ↔ detail panel
@@ -21129,45 +20777,17 @@ function initFuzzerResizers() {
   const detailPanel = els.fuzzerDetailPanel;
   if (detailHandle && detailPanel) {
     detailHandle.addEventListener("mousedown", (e) => {
-      finishResize?.();
       e.preventDefault();
-      const startY = e.clientY;
-      const startH = detailPanel.offsetHeight;
-      const parent = detailPanel.parentElement;
-      const parentH = parent.offsetHeight;
-      const chromeH = Array.from(parent.children).filter((node) => node !== detailPanel
-        && !node.classList.contains("history-table-shell") && node !== detailHandle)
+      const startH = detailPanel.offsetHeight, parent = detailPanel.parentElement;
+      const chromeH = Array.from(parent.children)
+        .filter((node) => node !== detailPanel && !node.classList.contains("history-table-shell") && node !== detailHandle)
         .reduce((height, node) => height + node.offsetHeight, 0);
-      const reservedH = chromeH + 132 + detailHandle.offsetHeight;
-      document.body.classList.add("pane-resizing-y");
-      detailHandle.classList.add("active");
-      const onMove = (me) => {
-        if (finishResize !== onUp) return;
-        if (me.buttons === 0) {
-          onUp();
-          return;
-        }
-        const delta = startY - me.clientY; // drag up = bigger detail
-        const newH = Math.max(140, Math.min(parentH - reservedH, startH + delta));
-        detailPanel.style.flex = `0 0 ${newH}px`;
-      };
-      const onUp = () => {
-        if (finishResize !== onUp) return;
-        finishResize = null;
-        document.body.classList.remove("pane-resizing-y");
-        detailHandle.classList.remove("active");
-        document.removeEventListener("mousemove", onMove);
-        document.removeEventListener("mouseup", onUp);
-        window.removeEventListener("blur", onUp);
-      };
-      finishResize = onUp;
-      document.addEventListener("mousemove", onMove);
-      document.addEventListener("mouseup", onUp);
-      window.addEventListener("blur", onUp);
+      const maxH = parent.offsetHeight - (chromeH + 132 + detailHandle.offsetHeight);
+      begin(detailHandle, "pane-resizing-y", (me) => {
+        detailPanel.style.flex = `0 0 ${Math.max(140, Math.min(maxH, startH + e.clientY - me.clientY))}px`;
+      });
     });
-    detailHandle.addEventListener("dblclick", () => {
-      detailPanel.style.flex = "";
-    });
+    detailHandle.addEventListener("dblclick", () => { detailPanel.style.flex = ""; });
   }
 }
 
@@ -22993,26 +22613,13 @@ function formatStructuredApiErrorMessage(payload) {
 }
 
 async function forwardSelectedIntercept() {
-  if (!state.selectedInterceptRecord || state.selectedInterceptRecord.id !== state.selectedInterceptId) {
-    return;
-  }
-
-  const sessionId = currentSessionId();
-  const id = state.selectedInterceptRecord.id;
+  if (!state.selectedInterceptRecord || state.selectedInterceptRecord.id !== state.selectedInterceptId) return;
   const view = getCMView("interceptReq");
   const interceptReqText = view ? view.getText() : (els.interceptRequestEditor ? els.interceptRequestEditor.value : "");
   // CM shows a binary body as bytes; a native textarea keeps it as Base64.
   const bytes = Boolean(view);
-  const request = parseEditableRawRequest(
-    interceptReqText,
-    state.selectedInterceptRecord.request,
-    true,
-    { bytes },
-  );
+  const request = parseEditableRawRequest(interceptReqText, state.selectedInterceptRecord.request, true, { bytes });
   // The editor is the only place that knows whether anything was actually typed.
-  // Comparing the parsed request against the held one on the server reports edits
-  // that never happened, because the round trip through text normalises headers
-  // and can rewrite Content-Length on its own.
   const originalReqText = buildEditableRawRequest(state.selectedInterceptRecord.request, true, { bytes });
   const edited = view?.preservesLineEndings
     ? interceptReqText !== originalReqText
@@ -23021,167 +22628,21 @@ async function forwardSelectedIntercept() {
     showToast("WebSocket upgrade requests must not include a request body.", "error");
     return;
   }
-
-  // Optimistic: remove from UI immediately
-  state.intercepts = state.intercepts.filter((i) => i.id !== id);
-  state.selectedInterceptRecord = null;
-  state.interceptEditorSeedId = null;
-  state.selectedInterceptId = getVisibleRequestInterceptSummaries()[0]?.id ?? null;
-  renderIntercepts();
-  updateInterceptQueueBadges();
-
-  try {
-    const response = await fetch(sessionWritePath(`/api/intercepts/${id}/forward`, sessionId), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ request, edited }),
-    });
-    await requireOkResponse(response, "Failed to forward intercepted request.");
-    if (sessionId !== currentSessionId()) {
-      return;
-    }
-    await loadIntercepts(true);
-    scheduleRefresh();
-  } catch (e) {
-    if (sessionId !== currentSessionId()) {
-      return;
-    }
-    console.error(e);
-    showToast(e?.message || "Failed to forward intercepted request.", "error");
-    await loadIntercepts(false).catch(console.error);
-  }
+  await performSelectedInterceptAction("request", "forward", { request, edited });
 }
 
 async function dropSelectedIntercept() {
-  if (!state.selectedInterceptRecord || state.selectedInterceptRecord.id !== state.selectedInterceptId) {
-    return;
-  }
-
-  const sessionId = currentSessionId();
-  const id = state.selectedInterceptRecord.id;
-
-  // Optimistic: remove from UI immediately
-  state.intercepts = state.intercepts.filter((i) => i.id !== id);
-  state.selectedInterceptRecord = null;
-  state.interceptEditorSeedId = null;
-  state.selectedInterceptId = getVisibleRequestInterceptSummaries()[0]?.id ?? null;
-  renderIntercepts();
-  updateInterceptQueueBadges();
-
-  try {
-    const response = await fetch(sessionWritePath(`/api/intercepts/${id}/drop`, sessionId), { method: "POST" });
-    await requireOkResponse(response, "Failed to drop intercepted request.");
-    if (sessionId !== currentSessionId()) {
-      return;
-    }
-    await loadIntercepts(true);
-    scheduleRefresh();
-  } catch (e) {
-    if (sessionId !== currentSessionId()) {
-      return;
-    }
-    console.error(e);
-    showToast(e?.message || "Failed to drop intercepted request.", "error");
-    await loadIntercepts(false).catch(console.error);
-  }
+  await performSelectedInterceptAction("request", "drop");
 }
 
 /* ─── Response Intercept ─── */
 
-async function loadResponseIntercepts(preserveSelection = true, { autoSwitch = true } = {}) {
-  const sessionId = currentSessionId();
-  const workspaceGeneration = workspaceStateGeneration;
-  const draftOwners = captureInterceptDraftRecoveryOwners();
-  const generation = state.responseInterceptLoadGeneration = (state.responseInterceptLoadGeneration || 0) + 1;
-  const isCurrent = () => sessionId === currentSessionId()
-    && generation >= (state.responseInterceptAcceptedLoadGeneration || 0);
-  let responseIntercepts;
-  try {
-    const response = await fetch(sessionQueryPath("/api/response-intercepts", sessionId));
-    if (!isCurrent()) return;
-    if (!response.ok && workspaceGeneration === workspaceStateGeneration) {
-      handleInterceptDraftReadFailure("response", response.status, { owners: draftOwners });
-    }
-    await requireOkResponse(response, "Failed to load intercepted responses.");
-    responseIntercepts = jsonArray(await response.json());
-  } catch (error) {
-    if (isCurrent()) throw error;
-    return;
-  }
-  if (!isCurrent()) return;
-  // A pending or failed newer poll need not block a usable snapshot, but an
-  // older snapshot must never resurrect a queue after a newer one was accepted.
-  state.responseInterceptAcceptedLoadGeneration = generation;
-  state.responseIntercepts = responseIntercepts;
-
-  const visibleResponseIntercepts = getVisibleResponseInterceptSummaries();
-  if (!preserveSelection || !visibleResponseIntercepts.some((item) => item.id === state.selectedResponseInterceptId)) {
-    state.responseInterceptDraftRecovery = null;
-    state.selectedResponseInterceptId = visibleResponseIntercepts[0]?.id ?? null;
-    state.responseInterceptDetailRead = null;
-    state.selectedResponseInterceptRecord = null;
-    state.responseInterceptEditorSeedId = null;
-  }
-
-  renderResponseIntercepts();
-  updateInterceptQueueBadges();
-  // Auto-switch to Response Queue when responses arrive and Request Queue is empty
-  if (autoSwitch && visibleResponseIntercepts.length > 0 && getVisibleRequestInterceptSummaries().length === 0 && state.interceptQueueTab === "request") {
-    switchInterceptQueueTab("response");
-  }
-  if (state.selectedResponseInterceptId) {
-    await loadResponseInterceptDetail(state.selectedResponseInterceptId);
-  } else {
-    state.selectedResponseInterceptRecord = null;
-    renderResponseIntercepts();
-  }
+async function loadResponseIntercepts(preserveSelection = true, options = {}) {
+  return loadInterceptQueue("response", preserveSelection, options);
 }
 
-async function loadResponseInterceptDetail(id, { explicit = false } = {}) {
-  const previousRead = getInterceptDetailRead("response");
-  // Faster queue polling must not retire this owner's slow detail repeatedly.
-  if (!explicit && previousRead?.id === id && previousRead.pending) return;
-  const sessionId = currentSessionId();
-  const workspaceGeneration = workspaceStateGeneration;
-  const draftOwners = captureInterceptDraftRecoveryOwners();
-  const generation = state.responseInterceptDetailGeneration = (state.responseInterceptDetailGeneration || 0) + 1;
-  const isCurrent = () => sessionId === currentSessionId()
-    && state.selectedResponseInterceptId === id && state.responseInterceptDetailGeneration === generation;
-  const read = state.responseInterceptDetailRead = { sessionId, id, generation, pending: true,
-    error: Boolean(previousRead?.error), showPending: explicit || !previousRead?.error };
-  renderResponseIntercepts();
-  try {
-    const response = await fetch(sessionQueryPath(`/api/response-intercepts/${id}`, sessionId));
-    if (!isCurrent()) return;
-    if (!response.ok) {
-      read.pending = false;
-      read.error = true;
-      if (workspaceGeneration === workspaceStateGeneration) {
-        handleInterceptDraftReadFailure("response", response.status, { capture: true, owners: draftOwners });
-      }
-      state.selectedResponseInterceptRecord = null;
-      renderResponseIntercepts();
-      return;
-    }
-
-    const record = await response.json();
-    if (!isCurrent()) return;
-    read.pending = false;
-    read.error = false;
-    state.selectedResponseInterceptRecord = record;
-    // The response may stay hidden until its normal seeding path runs. Renew
-    // the slot so an older read cannot retire text this fresh detail accepted.
-    const draft = getInterceptDraftRecovery("response");
-    if (draft?.id === record.id) state.responseInterceptDraftRecovery = { ...draft, owner: {} };
-    renderResponseIntercepts();
-  } catch (error) {
-    if (isCurrent()) {
-      read.pending = false;
-      read.error = true;
-      renderResponseIntercepts();
-      throw new Error("Could not load response details.");
-    }
-  }
+async function loadResponseInterceptDetail(id, options = {}) {
+  return loadInterceptQueueDetail("response", id, options);
 }
 
 function buildEditableRawResponse(resp, { bytes = false } = {}) {
@@ -23347,9 +22808,6 @@ function renderResponseIntercepts() {
 
 async function forwardSelectedResponseIntercept() {
   if (!state.selectedResponseInterceptRecord || state.selectedResponseInterceptRecord.id !== state.selectedResponseInterceptId) return;
-
-  const sessionId = currentSessionId();
-  const id = state.selectedResponseInterceptRecord.id;
   const view = getCMView("interceptRes");
   const interceptResText = view ? view.getText() : (els.interceptResponseEditor ? els.interceptResponseEditor.value : "");
   // CM shows a binary body as bytes; a native textarea keeps it as Base64.
@@ -23364,67 +22822,11 @@ async function forwardSelectedResponseIntercept() {
   const edited = view?.preservesLineEndings
     ? interceptResText !== originalResText
     : interceptResText.replace(/\r\n?/g, "\n") !== originalResText.replace(/\r\n?/g, "\n");
-
-  // Optimistic UI
-  state.responseIntercepts = state.responseIntercepts.filter((i) => i.id !== id);
-  state.selectedResponseInterceptRecord = null;
-  state.responseInterceptEditorSeedId = null;
-  state.selectedResponseInterceptId = getVisibleResponseInterceptSummaries()[0]?.id ?? null;
-  renderResponseIntercepts();
-  updateInterceptQueueBadges();
-
-  try {
-    const response = await fetch(sessionWritePath(`/api/response-intercepts/${id}/forward`, sessionId), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ response: editedResponse, edited }),
-    });
-    await requireOkResponse(response, "Failed to forward intercepted response.");
-    if (sessionId !== currentSessionId()) {
-      return;
-    }
-    await loadResponseIntercepts(true);
-    scheduleRefresh();
-  } catch (e) {
-    if (sessionId !== currentSessionId()) {
-      return;
-    }
-    console.error(e);
-    showToast(e?.message || "Failed to forward intercepted response.", "error");
-    await loadResponseIntercepts(false).catch(console.error);
-  }
+  await performSelectedInterceptAction("response", "forward", { response: editedResponse, edited });
 }
 
 async function dropSelectedResponseIntercept() {
-  if (!state.selectedResponseInterceptRecord || state.selectedResponseInterceptRecord.id !== state.selectedResponseInterceptId) return;
-
-  const sessionId = currentSessionId();
-  const id = state.selectedResponseInterceptRecord.id;
-
-  // Optimistic UI
-  state.responseIntercepts = state.responseIntercepts.filter((i) => i.id !== id);
-  state.selectedResponseInterceptRecord = null;
-  state.responseInterceptEditorSeedId = null;
-  state.selectedResponseInterceptId = getVisibleResponseInterceptSummaries()[0]?.id ?? null;
-  renderResponseIntercepts();
-  updateInterceptQueueBadges();
-
-  try {
-    const response = await fetch(sessionWritePath(`/api/response-intercepts/${id}/drop`, sessionId), { method: "POST" });
-    await requireOkResponse(response, "Failed to drop intercepted response.");
-    if (sessionId !== currentSessionId()) {
-      return;
-    }
-    await loadResponseIntercepts(true);
-    scheduleRefresh();
-  } catch (e) {
-    if (sessionId !== currentSessionId()) {
-      return;
-    }
-    console.error(e);
-    showToast(e?.message || "Failed to drop intercepted response.", "error");
-    await loadResponseIntercepts(false).catch(console.error);
-  }
+  await performSelectedInterceptAction("response", "drop");
 }
 
 function updateInterceptQueueBadges() {
@@ -23511,32 +22913,6 @@ async function openReplayFromSelection() {
   } catch (error) {
     if (isCurrent()) throw error;
   }
-}
-
-function resetReplay() {
-  const tab = getActiveReplayTab();
-  if (!tab || tab.type === "websocket") {
-    return;
-  }
-  if (isReplayTabSending(tab.id)) {
-    return;
-  }
-
-  const activeHistoryEntry = getActiveRepeaterHistoryEntry(tab);
-  if (activeHistoryEntry) {
-    restoreRepeaterHistoryEntry(tab, activeHistoryEntry);
-  } else {
-    const fallback = tab.baseRequest || createDefaultEditableRequest();
-    const target = authorityToTargetState(fallback.host, fallback.scheme);
-    tab.requestText = buildEditableRawRequest(fallback);
-    tab.targetScheme = target.scheme;
-    tab.targetHost = target.host;
-    tab.targetPort = target.port;
-    tab.notice = "";
-  }
-  tab.responseRecord = null;
-  scheduleWorkspaceStateSave();
-  renderReplay();
 }
 
 const _replaySendControllers = new Map();
@@ -25388,14 +24764,6 @@ function setReplayTargetInputValidity(validation) {
   }
 }
 
-function applyRepeaterTargetOverride(request, target) {
-  request.scheme = target.scheme || request.scheme;
-  const authority = joinAuthority(target.host, target.port);
-  if (authority) {
-    request.host = authority;
-  }
-}
-
 function getRepeaterTargetConfig(tab, request = null) {
   const fallback = request || deriveRepeaterRequest(tab);
   const derived = authorityToTargetState(fallback.host, fallback.scheme);
@@ -25949,15 +25317,6 @@ function recordRepeaterHistory(tab, snapshot) {
   tab.historyIndex = trimmedEntries.length - 1;
 }
 
-function getActiveRepeaterHistoryEntry(tab) {
-  if (!Array.isArray(tab.historyEntries) || !tab.historyEntries.length) {
-    return null;
-  }
-
-  const index = normalizeRepeaterHistoryIndex(tab.historyIndex, tab.historyEntries.length);
-  return index == null ? null : tab.historyEntries[index];
-}
-
 function restoreRepeaterHistoryEntry(tab, entry) {
   const fallbackTarget = authorityToTargetState(entry.request.host, entry.request.scheme);
   const normalizedTarget = normalizeRepeaterTargetInput(
@@ -26285,10 +25644,6 @@ function buildTruncatedBodyNotice(record, tool) {
 
 function isRequestPreviewTruncated(record) {
   return Boolean(record?.request?.preview_truncated);
-}
-
-function openCertificateModal() {
-  openDisplaySettingsModal();
 }
 
 function closeCertificateModal() {
@@ -27803,6 +27158,73 @@ function tableArrowStep(event) {
   return event.key === "ArrowDown" ? 1 : -1;
 }
 
+function startDragResize(handle, { axisClass = null, cursor = null, onMove, onFinish } = {}) {
+  let active = true;
+  const previousCursor = cursor ? document.body.style.cursor : "";
+  const previousUserSelect = cursor ? document.body.style.userSelect : "";
+  if (axisClass) {
+    document.body.classList.add(axisClass);
+    handle?.classList?.add("active");
+  }
+  if (cursor) {
+    document.body.style.cursor = cursor;
+    document.body.style.userSelect = "none";
+  }
+  const stop = (save = true) => {
+    if (!active) return;
+    active = false;
+    if (axisClass) {
+      document.body.classList.remove(axisClass);
+      handle?.classList?.remove("active");
+    }
+    if (cursor) {
+      document.body.style.cursor = previousCursor;
+      document.body.style.userSelect = previousUserSelect;
+    }
+    document.removeEventListener("mousemove", handleMove);
+    document.removeEventListener("mouseup", handleUp);
+    if (typeof window !== "undefined") window.removeEventListener?.("blur", handleUp);
+    onFinish?.(save);
+  };
+  const handleUp = () => stop(true);
+  const handleMove = (moveEvent) => {
+    if (!active) return;
+    if (moveEvent.buttons === 0) {
+      stop(true);
+      return;
+    }
+    onMove(moveEvent);
+  };
+  document.addEventListener("mousemove", handleMove);
+  document.addEventListener("mouseup", handleUp);
+  if (typeof window !== "undefined") window.addEventListener?.("blur", handleUp);
+  return stop;
+}
+
+function bindHorizontalWidthResizer(handle, { getWidth, setWidth, reset, sign = 1, canStart, persist } = {}) {
+  if (!handle) return;
+  handle.addEventListener("dblclick", () => {
+    reset();
+    if (persist) scheduleUiSettingsSave();
+  });
+  handle.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    setWidth(getWidth() + (event.key === "ArrowRight" ? 24 : -24) * sign);
+    if (persist) scheduleUiSettingsSave();
+  });
+  handle.addEventListener("mousedown", (event) => {
+    if (canStart && !canStart()) return;
+    event.preventDefault();
+    const startX = event.clientX, startWidth = getWidth();
+    startDragResize(handle, {
+      axisClass: "pane-resizing-x",
+      onMove: (moveEvent) => setWidth(startWidth + (moveEvent.clientX - startX) * sign),
+      onFinish: () => { if (persist) scheduleUiSettingsSave(); },
+    });
+  });
+}
+
 // Dragging a header's right edge sets its column's width, as in Findings. A
 // fixed-layout table grows past its box once its columns need the room.
 function bindTableColumnResizers(table) {
@@ -27816,62 +27238,30 @@ function bindTableColumnResizers(table) {
     event.preventDefault();
     event.stopPropagation();
     const startWidth = header.getBoundingClientRect().width;
-    document.body.classList.add("pane-resizing-x");
-    handle.classList.add("active");
-    const onMove = (moveEvent) => {
-      if (moveEvent.buttons === 0) {
-        onUp();
-        return;
-      }
-      header.style.width = `${clamp(Math.round(startWidth + moveEvent.clientX - event.clientX), 44, 1000)}px`;
-    };
-    const onUp = () => {
-      if (finishResize !== onUp) return;
-      finishResize = null;
-      document.body.classList.remove("pane-resizing-x");
-      handle.classList.remove("active");
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      window.removeEventListener("blur", onUp);
-    };
-    finishResize = onUp;
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-    window.addEventListener("blur", onUp);
+    finishResize = startDragResize(handle, {
+      axisClass: "pane-resizing-x",
+      onMove: (moveEvent) => {
+        header.style.width = `${clamp(Math.round(startWidth + moveEvent.clientX - event.clientX), 44, 1000)}px`;
+      },
+      onFinish: () => { finishResize = null; },
+    });
   });
 }
 
 // The divider between a list and its detail, as in the Map: drag it, or focus
 // it and press ←/→; a double-click puts it back.
 function bindListDetailResizer(handle) {
-  const results = handle?.parentElement;
-  const detail = handle?.nextElementSibling;
+  const results = handle?.parentElement, detail = handle?.nextElementSibling;
   if (!results || !detail) return;
-  const setWidth = (width) => {
-    // The list keeps room for its narrowest columns.
-    const room = results.getBoundingClientRect().width - 320;
-    results.style.setProperty("--list-detail-width", `${clamp(Math.round(width), 230, Math.max(230, room))}px`);
-  };
-  handle.addEventListener("dblclick", () => results.style.removeProperty("--list-detail-width"));
-  handle.addEventListener("keydown", (event) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    event.preventDefault();
-    setWidth(detail.getBoundingClientRect().width + (event.key === "ArrowLeft" ? 24 : -24));
-  });
-  handle.addEventListener("mousedown", (event) => {
-    event.preventDefault();
-    const startX = event.clientX, startWidth = detail.getBoundingClientRect().width;
-    document.body.classList.add("pane-resizing-x");
-    handle.classList.add("active");
-    const onMove = (moveEvent) => setWidth(startWidth - (moveEvent.clientX - startX));
-    const onUp = () => {
-      document.body.classList.remove("pane-resizing-x");
-      handle.classList.remove("active");
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-    };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+  bindHorizontalWidthResizer(handle, {
+    sign: -1,
+    getWidth: () => detail.getBoundingClientRect().width,
+    setWidth: (width) => {
+      // The list keeps room for its narrowest columns.
+      const room = results.getBoundingClientRect().width - 320;
+      results.style.setProperty("--list-detail-width", `${clamp(Math.round(width), 230, Math.max(230, room))}px`);
+    },
+    reset: () => results.style.removeProperty("--list-detail-width"),
   });
 }
 
@@ -27879,38 +27269,17 @@ function bindServiceMapResizer(handle) {
   if (!handle) return;
   const content = document.getElementById("serviceMapContent");
   const detail = document.getElementById("serviceMapDetail");
-  const setWidth = (width) => {
-    const room = (content?.getBoundingClientRect().width || 0) - SERVICE_MAP_GRAPH_MIN_WIDTH;
-    state.serviceMapDetailWidth = clamp(Math.round(width), SERVICE_MAP_DETAIL_MIN_WIDTH, Math.max(SERVICE_MAP_DETAIL_MIN_WIDTH, room));
-    applyServiceMapDetailWidth();
-  };
-  handle.addEventListener("dblclick", () => {
-    state.serviceMapDetailWidth = null;
-    applyServiceMapDetailWidth();
-    scheduleUiSettingsSave();
-  });
-  handle.addEventListener("keydown", (event) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    event.preventDefault();
-    setWidth((detail?.getBoundingClientRect().width || SERVICE_MAP_DETAIL_MIN_WIDTH) + (event.key === "ArrowLeft" ? 24 : -24));
-    scheduleUiSettingsSave();
-  });
-  handle.addEventListener("mousedown", (event) => {
-    if (!detail || window.matchMedia("(max-width: 720px)").matches) return;
-    event.preventDefault();
-    const startX = event.clientX, startWidth = detail.getBoundingClientRect().width;
-    document.body.classList.add("pane-resizing-x");
-    handle.classList.add("active");
-    const onMove = (moveEvent) => setWidth(startWidth - (moveEvent.clientX - startX));
-    const onUp = () => {
-      document.body.classList.remove("pane-resizing-x");
-      handle.classList.remove("active");
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      scheduleUiSettingsSave();
-    };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+  bindHorizontalWidthResizer(handle, {
+    sign: -1,
+    persist: true,
+    canStart: () => Boolean(detail && !window.matchMedia("(max-width: 720px)").matches),
+    getWidth: () => detail?.getBoundingClientRect().width || SERVICE_MAP_DETAIL_MIN_WIDTH,
+    setWidth: (width) => {
+      const room = (content?.getBoundingClientRect().width || 0) - SERVICE_MAP_GRAPH_MIN_WIDTH;
+      state.serviceMapDetailWidth = clamp(Math.round(width), SERVICE_MAP_DETAIL_MIN_WIDTH, Math.max(SERVICE_MAP_DETAIL_MIN_WIDTH, room));
+      applyServiceMapDetailWidth();
+    },
+    reset: () => { state.serviceMapDetailWidth = null; applyServiceMapDetailWidth(); },
   });
 }
 
@@ -27936,37 +27305,12 @@ function applySessionSidebarWidth() {
 // The list's trailing edge: drag it, or focus it and press ←/→; a
 // double-click puts the width back.
 function bindSessionSidebarResizer(handle) {
-  if (!handle) return;
-  const setWidth = (width) => {
-    state.sessionSidebarWidth = sanitizeSessionSidebarWidth(width);
-    applySessionSidebarWidth();
-  };
-  handle.addEventListener("dblclick", () => {
-    state.sessionSidebarWidth = null;
-    applySessionSidebarWidth();
-    scheduleUiSettingsSave();
-  });
-  handle.addEventListener("keydown", (event) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    event.preventDefault();
-    setWidth(els.sessionSidebar.getBoundingClientRect().width + (event.key === "ArrowRight" ? 24 : -24));
-    scheduleUiSettingsSave();
-  });
-  handle.addEventListener("mousedown", (event) => {
-    event.preventDefault();
-    const startX = event.clientX, startWidth = els.sessionSidebar.getBoundingClientRect().width;
-    document.body.classList.add("pane-resizing-x");
-    handle.classList.add("active");
-    const onMove = (moveEvent) => setWidth(startWidth + moveEvent.clientX - startX);
-    const onUp = () => {
-      document.body.classList.remove("pane-resizing-x");
-      handle.classList.remove("active");
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      scheduleUiSettingsSave();
-    };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+  bindHorizontalWidthResizer(handle, {
+    sign: 1,
+    persist: true,
+    getWidth: () => els.sessionSidebar.getBoundingClientRect().width,
+    setWidth: (width) => { state.sessionSidebarWidth = sanitizeSessionSidebarWidth(width); applySessionSidebarWidth(); },
+    reset: () => { state.sessionSidebarWidth = null; applySessionSidebarWidth(); },
   });
 }
 
@@ -28287,23 +27631,6 @@ function changedLineRanges(modifiedText, originalText) {
   }
   if (runStart >= 0) pushRange(runStart, bandLength - 1);
   return ranges;
-}
-
-function buildDiffPresentation(target, record) {
-  const originalField = target === "request" ? "original_request" : "original_response";
-  const original = record[originalField];
-  if (!original) {
-    return target === "request"
-      ? "No match-replace rules were applied to the request."
-      : "No match-replace rules were applied to the response.";
-  }
-
-  if (target !== "request") return buildRawResponse(originalResponseRecord(record));
-  const fakeOriginal = { ...record };
-  fakeOriginal.request = original;
-  fakeOriginal.method = record.original_method ?? record.method;
-  fakeOriginal.path = record.original_path ?? record.path;
-  return buildRawRequest(fakeOriginal);
 }
 
 function buildRawRequest(record) {
@@ -28869,21 +28196,6 @@ function prettyFormat(text, message, { jsonLines = true } = {}) {
   return documents > (events ? 0 : 1) ? `${head}${divider}${lines.join("\n")}` : text;
 }
 
-function compactFormat(text) {
-  const divider = "\n\n";
-  const boundary = text.indexOf(divider);
-  if (boundary === -1) return text;
-  const head = text.slice(0, boundary);
-  const body = text.slice(boundary + divider.length);
-  const trimmed = body.trimStart();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      return `${head}${divider}${JSON.stringify(JSON.parse(body))}`;
-    } catch (_) { /* not valid JSON */ }
-  }
-  return text;
-}
-
 function editableRequestFromRecord(record) {
   const request = record.request || {};
   let headers = normalizedHeaders(request.headers);
@@ -29232,49 +28544,21 @@ function initFrameDetailResizer() {
   const resizer = els.frameDetailResizer;
   if (!resizer) return;
   const container = resizer.parentElement;
-
-  let startY = 0;
-  let startHeight = 0;
-  let resizing = false;
-  let previousCursor = "";
-  let previousUserSelect = "";
-
+  let finishResize = null;
   resizer.addEventListener("mousedown", (e) => {
-    onMouseUp();
+    finishResize?.();
     e.preventDefault();
-    startY = e.clientY;
-    startHeight = els.frameDetailPanel.getBoundingClientRect().height;
-    previousCursor = document.body.style.cursor;
-    previousUserSelect = document.body.style.userSelect;
-    resizing = true;
-    document.addEventListener("mousemove", onMouseMove);
-    document.addEventListener("mouseup", onMouseUp);
-    window.addEventListener("blur", onMouseUp);
-    document.body.style.cursor = "row-resize";
-    document.body.style.userSelect = "none";
+    const startY = e.clientY;
+    const startHeight = els.frameDetailPanel.getBoundingClientRect().height;
+    finishResize = startDragResize(resizer, {
+      cursor: "row-resize",
+      onMove: (me) => {
+        const h = Math.min(Math.max(120, startHeight + startY - me.clientY), container.getBoundingClientRect().height * 0.8);
+        els.frameDetailPanel.style.flex = "0 0 " + h + "px";
+      },
+      onFinish: () => { finishResize = null; },
+    });
   });
-
-  function onMouseMove(e) {
-    if (e.buttons === 0) {
-      onMouseUp();
-      return;
-    }
-    const delta = startY - e.clientY;
-    const newHeight = Math.max(120, startHeight + delta);
-    const maxHeight = container.getBoundingClientRect().height * 0.8;
-    const h = Math.min(newHeight, maxHeight);
-    els.frameDetailPanel.style.flex = "0 0 " + h + "px";
-  }
-
-  function onMouseUp() {
-    if (!resizing) return;
-    resizing = false;
-    document.removeEventListener("mousemove", onMouseMove);
-    document.removeEventListener("mouseup", onMouseUp);
-    window.removeEventListener("blur", onMouseUp);
-    document.body.style.cursor = previousCursor;
-    document.body.style.userSelect = previousUserSelect;
-  }
 }
 
 function toHexDump(text) {
@@ -29590,8 +28874,7 @@ function applyWsColumnWidths() {
 
 function bindWsColumnResizers() {
   let finishResize = null;
-  const handles = document.querySelectorAll("#websocketTable .ws-col-resize-handle");
-  handles.forEach((handle) => {
+  document.querySelectorAll("#websocketTable .ws-col-resize-handle").forEach((handle) => {
     handle.addEventListener("dblclick", (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -29601,46 +28884,21 @@ function bindWsColumnResizers() {
       applyWsColumnWidths();
       scheduleUiSettingsSave();
     });
-
     handle.addEventListener("mousedown", (event) => {
-      const key = handle.dataset.wsColKey;
-      const limits = WS_COLUMN_RULES[key];
+      const key = handle.dataset.wsColKey, limits = WS_COLUMN_RULES[key];
       if (!key || !limits || limits.max === 0) return;
-
       finishResize?.();
       event.preventDefault();
       event.stopPropagation();
-
-      const header = handle.closest("th");
-      const startWidth = header?.getBoundingClientRect().width ?? limits.default;
-      document.body.classList.add("pane-resizing-x");
-      handle.classList.add("active");
-
-      const onMove = (moveEvent) => {
-        if (moveEvent.buttons === 0) {
-          onUp();
-          return;
-        }
-        const delta = moveEvent.clientX - event.clientX;
-        state.wsColumnWidths[key] = clamp(Math.round(startWidth + delta), limits.min, limits.max);
-        applyWsColumnWidths();
-      };
-
-      const onUp = () => {
-        if (finishResize !== onUp) return;
-        finishResize = null;
-        document.body.classList.remove("pane-resizing-x");
-        handle.classList.remove("active");
-        document.removeEventListener("mousemove", onMove);
-        document.removeEventListener("mouseup", onUp);
-        window.removeEventListener("blur", onUp);
-        scheduleUiSettingsSave();
-      };
-
-      finishResize = onUp;
-      document.addEventListener("mousemove", onMove);
-      document.addEventListener("mouseup", onUp);
-      window.addEventListener("blur", onUp);
+      const startWidth = handle.closest("th")?.getBoundingClientRect().width ?? limits.default;
+      finishResize = startDragResize(handle, {
+        axisClass: "pane-resizing-x",
+        onMove: (moveEvent) => {
+          state.wsColumnWidths[key] = clamp(Math.round(startWidth + moveEvent.clientX - event.clientX), limits.min, limits.max);
+          applyWsColumnWidths();
+        },
+        onFinish: () => { finishResize = null; scheduleUiSettingsSave(); },
+      });
     });
   });
 }
@@ -29656,13 +28914,9 @@ function bindHistoryColumnResizers() {
       if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
       // A focused column boundary must not send vertical arrows to History's
       // row-selection shortcuts; leave native scrolling available instead.
-      if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-        event.stopPropagation();
-        return;
-      }
+      if (event.key === "ArrowUp" || event.key === "ArrowDown") { event.stopPropagation(); return; }
       if (!["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)) return;
-      const key = handle.dataset.columnKey;
-      const limits = HISTORY_COLUMN_RULES[key];
+      const key = handle.dataset.columnKey, limits = HISTORY_COLUMN_RULES[key];
       if (!limits) return;
       event.preventDefault();
       event.stopPropagation();
@@ -29675,202 +28929,93 @@ function bindHistoryColumnResizers() {
       applyHistoryColumnWidths();
       saveHistoryColumnWidths();
     });
-
     handle.addEventListener("dblclick", (event) => {
       event.preventDefault();
       event.stopPropagation();
       const key = handle.dataset.columnKey;
-      if (!key || !HISTORY_COLUMN_RULES[key]) {
-        return;
-      }
+      if (!key || !HISTORY_COLUMN_RULES[key]) return;
       finishResize?.();
       if (state.historyColumnWidths[key] === HISTORY_COLUMN_RULES[key].default) return;
       state.historyColumnWidths[key] = HISTORY_COLUMN_RULES[key].default;
       applyHistoryColumnWidths();
       saveHistoryColumnWidths();
     });
-
     handle.addEventListener("mousedown", (event) => {
-      const key = handle.dataset.columnKey;
-      const limits = HISTORY_COLUMN_RULES[key];
-      if (!key || !limits) {
-        return;
-      }
-
+      const key = handle.dataset.columnKey, limits = HISTORY_COLUMN_RULES[key];
+      if (!key || !limits) return;
       finishResize?.();
       event.preventDefault();
       event.stopPropagation();
-
-      const header = handle.closest("th");
-      const startWidth = header?.getBoundingClientRect().width ?? limits.default;
-      document.body.classList.add("pane-resizing-x");
-      handle.classList.add("active");
-
-      const onMove = (moveEvent) => {
-        if (finishResize !== onUp) return;
-        if (moveEvent.buttons === 0) {
-          onUp();
-          return;
-        }
-        const delta = moveEvent.clientX - event.clientX;
-        state.historyColumnWidths[key] = clamp(
-          Math.round(startWidth + delta),
-          limits.min,
-          limits.max,
-        );
-        applyHistoryColumnWidths();
-      };
-
-      const finish = (save) => {
-        if (finishResize !== onUp) return;
-        finishResize = null;
-        if (table._cancelHistoryColumnResize === cancelResize) table._cancelHistoryColumnResize = null;
-        document.body.classList.remove("pane-resizing-x");
-        handle.classList.remove("active");
-        document.removeEventListener("mousemove", onMove);
-        document.removeEventListener("mouseup", onUp);
-        window.removeEventListener("blur", onUp);
-        if (save) saveHistoryColumnWidths();
-      };
-      const onUp = () => finish(true);
-      const cancelResize = () => finish(false);
-
-      finishResize = onUp;
+      const startWidth = handle.closest("th")?.getBoundingClientRect().width ?? limits.default;
+      const cancelResize = () => stop(false);
+      const stop = startDragResize(handle, {
+        axisClass: "pane-resizing-x",
+        onMove: (moveEvent) => {
+          state.historyColumnWidths[key] = clamp(Math.round(startWidth + moveEvent.clientX - event.clientX), limits.min, limits.max);
+          applyHistoryColumnWidths();
+        },
+        onFinish: (save) => {
+          finishResize = null;
+          if (table._cancelHistoryColumnResize === cancelResize) table._cancelHistoryColumnResize = null;
+          if (save) saveHistoryColumnWidths();
+        },
+      });
+      finishResize = stop;
       table._cancelHistoryColumnResize = cancelResize;
-      document.addEventListener("mousemove", onMove);
-      document.addEventListener("mouseup", onUp);
-      window.addEventListener("blur", onUp);
     });
   });
 }
 
 function bindWorkbenchStackResizer(handle) {
-  if (!handle) {
-    return;
-  }
+  if (!handle) return;
   let finishResize = null;
-
-  handle.addEventListener("dblclick", () => {
-    resetWorkbenchStackHeight();
-  });
-
+  handle.addEventListener("dblclick", () => resetWorkbenchStackHeight());
   handle.addEventListener("mousedown", (event) => {
-    if (!els.trafficRegion || !els.lowerWorkbench || els.historyWorkbenchResizer.classList.contains("hidden")) {
-      return;
-    }
-
+    if (!els.trafficRegion || !els.lowerWorkbench || els.historyWorkbenchResizer.classList.contains("hidden")) return;
     finishResize?.();
     event.preventDefault();
-    const start = {
-      history: els.trafficRegion.getBoundingClientRect().height,
-      messages: els.lowerWorkbench.getBoundingClientRect().height,
-    };
-    const combinedHeight = start.history + start.messages;
-
-    document.body.classList.add("pane-resizing-y");
-    handle.classList.add("active");
-
-    const onMove = (moveEvent) => {
-      if (moveEvent.buttons === 0) {
-        onUp();
-        return;
-      }
-      const delta = moveEvent.clientY - event.clientY;
-      const nextMessages = clamp(
-        start.messages - delta,
+    const startMessages = els.lowerWorkbench.getBoundingClientRect().height;
+    const combinedHeight = els.trafficRegion.getBoundingClientRect().height + startMessages;
+    finishResize = startDragResize(handle, {
+      axisClass: "pane-resizing-y",
+      onMove: (moveEvent) => applyWorkbenchStackHeight(clamp(
+        startMessages - (moveEvent.clientY - event.clientY),
         WORKBENCH_STACK_MIN_HEIGHTS.messages,
         combinedHeight - WORKBENCH_STACK_MIN_HEIGHTS.history,
-      );
-      applyWorkbenchStackHeight(nextMessages);
-    };
-
-    const onUp = () => {
-      if (finishResize !== onUp) return;
-      finishResize = null;
-      document.body.classList.remove("pane-resizing-y");
-      handle.classList.remove("active");
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      window.removeEventListener("blur", onUp);
-      normalizeWorkbenchStackHeight({ persist: true });
-    };
-
-    finishResize = onUp;
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-    window.addEventListener("blur", onUp);
+      )),
+      onFinish: () => { finishResize = null; normalizeWorkbenchStackHeight({ persist: true }); },
+    });
   });
 }
 
 function bindPaneResizer(handle, mode) {
-  if (!handle) {
-    return;
-  }
-
-  handle.addEventListener("dblclick", () => {
-    resetWorkbenchPaneWidths();
-    scheduleUiSettingsSave();
-  });
-
-  const stackBreakpoint = mode === "response-inspector"
-    ? INSPECTOR_STACK_BREAKPOINT
-    : WORKBENCH_STACK_BREAKPOINT;
-
+  if (!handle) return;
+  handle.addEventListener("dblclick", () => { resetWorkbenchPaneWidths(); scheduleUiSettingsSave(); });
+  const stackBreakpoint = mode === "response-inspector" ? INSPECTOR_STACK_BREAKPOINT : WORKBENCH_STACK_BREAKPOINT;
   handle.addEventListener("mousedown", (event) => {
-    if (window.matchMedia(stackBreakpoint).matches) {
-      return;
-    }
-
+    if (window.matchMedia(stackBreakpoint).matches) return;
     event.preventDefault();
     const start = getWorkbenchWidths();
-    if (!start) {
-      return;
-    }
-
-    document.body.classList.add("pane-resizing-x");
-    handle.classList.add("active");
-
-    const onMove = (moveEvent) => {
-      const delta = moveEvent.clientX - event.clientX;
-      if (mode === "request-response") {
-        const combinedWidth = start.request + start.response;
-        const nextRequest = clamp(
-          start.request + delta,
-          WORKBENCH_MIN_WIDTHS.request,
-          combinedWidth - WORKBENCH_MIN_WIDTHS.response,
-        );
-        applyWorkbenchPaneWidths(nextRequest, combinedWidth - nextRequest, start.total);
-        return;
-      }
-      if (mode === "response-inspector") {
-        const combinedWidth = start.response + start.inspector;
-        const nextResponse = clamp(
-          start.response + delta,
-          WORKBENCH_MIN_WIDTHS.response,
-          combinedWidth - WORKBENCH_MIN_WIDTHS.inspector,
-        );
-        applyWorkbenchPaneWidths(
-          start.request,
-          nextResponse,
-          start.total,
-          combinedWidth - nextResponse,
-        );
-      }
-    };
-
-    const onUp = () => {
-      document.body.classList.remove("pane-resizing-x");
-      handle.classList.remove("active");
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      if (mode === "request-response") {
-        normalizeWorkbenchPaneWidths({ updateState: true });
-      }
-      scheduleUiSettingsSave();
-    };
-
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+    if (!start) return;
+    startDragResize(handle, {
+      axisClass: "pane-resizing-x",
+      onMove: (moveEvent) => {
+        const delta = moveEvent.clientX - event.clientX;
+        if (mode === "request-response") {
+          const combined = start.request + start.response;
+          const nextReq = clamp(start.request + delta, WORKBENCH_MIN_WIDTHS.request, combined - WORKBENCH_MIN_WIDTHS.response);
+          applyWorkbenchPaneWidths(nextReq, combined - nextReq, start.total);
+        } else if (mode === "response-inspector") {
+          const combined = start.response + start.inspector;
+          const nextResp = clamp(start.response + delta, WORKBENCH_MIN_WIDTHS.response, combined - WORKBENCH_MIN_WIDTHS.inspector);
+          applyWorkbenchPaneWidths(start.request, nextResp, start.total, combined - nextResp);
+        }
+      },
+      onFinish: () => {
+        if (mode === "request-response") normalizeWorkbenchPaneWidths({ updateState: true });
+        scheduleUiSettingsSave();
+      },
+    });
   });
 }
 
@@ -30012,51 +29157,22 @@ function resetWorkbenchPaneWidths(clearState = true) {
 }
 
 function bindWebsocketPaneResizer(handle) {
-  if (!handle) {
-    return;
-  }
-
-  handle.addEventListener("dblclick", () => {
-    resetWebsocketPaneWidth();
-    scheduleUiSettingsSave();
-  });
-
+  if (!handle) return;
+  handle.addEventListener("dblclick", () => { resetWebsocketPaneWidth(); scheduleUiSettingsSave(); });
   handle.addEventListener("mousedown", (event) => {
-    if (window.matchMedia(WEBSOCKET_WORKBENCH_BREAKPOINT).matches) {
-      return;
-    }
-
+    if (window.matchMedia(WEBSOCKET_WORKBENCH_BREAKPOINT).matches) return;
     event.preventDefault();
     const start = getWebsocketWorkbenchWidths();
-    if (!start) {
-      return;
-    }
-
-    document.body.classList.add("pane-resizing-x");
-    handle.classList.add("active");
-
-    const onMove = (moveEvent) => {
-      const delta = moveEvent.clientX - event.clientX;
-      const combinedWidth = start.handshake + start.frames;
-      const nextHandshake = clamp(
-        start.left + delta,
+    if (!start) return;
+    startDragResize(handle, {
+      axisClass: "pane-resizing-x",
+      onMove: (moveEvent) => applyWebsocketPaneWidth(clamp(
+        start.left + moveEvent.clientX - event.clientX,
         WEBSOCKET_WORKBENCH_MIN_WIDTHS.handshake,
-        combinedWidth - WEBSOCKET_WORKBENCH_MIN_WIDTHS.frames,
-      );
-      applyWebsocketPaneWidth(nextHandshake);
-    };
-
-    const onUp = () => {
-      document.body.classList.remove("pane-resizing-x");
-      handle.classList.remove("active");
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      normalizeWebsocketPaneWidth({ updateState: true });
-      scheduleUiSettingsSave();
-    };
-
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+        start.handshake + start.frames - WEBSOCKET_WORKBENCH_MIN_WIDTHS.frames,
+      )),
+      onFinish: () => { normalizeWebsocketPaneWidth({ updateState: true }); scheduleUiSettingsSave(); },
+    });
   });
 }
 
@@ -30259,56 +29375,35 @@ function applySavedWsReplayLayout() {
 }
 
 function bindWebsocketStackResizer(handle) {
-  if (!handle) return;
-  const stackPanel = handle.parentElement;
+  const stackPanel = handle?.parentElement;
   if (!stackPanel) return;
-
   const sessionsCard = stackPanel.querySelector(".panel-card-top");
-
-  handle.addEventListener("dblclick", () => {
-    resetWebsocketStackHeight();
-    scheduleUiSettingsSave();
-  });
-
+  handle.addEventListener("dblclick", () => { resetWebsocketStackHeight(); scheduleUiSettingsSave(); });
   handle.addEventListener("mousedown", (event) => {
     event.preventDefault();
     const workbench = els.websocketWorkbench;
     if (!sessionsCard || !workbench) return;
-
-    const startY = event.clientY;
     const startSessions = sessionsCard.getBoundingClientRect().height;
     const combinedHeight = startSessions + workbench.getBoundingClientRect().height;
-    let nextSessionsHeight = Math.round(startSessions);
-    let moved = false;
-
-    document.body.classList.add("pane-resizing-y");
-    handle.classList.add("active");
-
-    const onMove = (moveEvent) => {
-      const delta = moveEvent.clientY - startY;
-      const nextSessions = clamp(
-        startSessions + delta,
-        WEBSOCKET_STACK_MIN_HEIGHTS.sessions,
-        combinedHeight - WEBSOCKET_STACK_MIN_HEIGHTS.workbench,
-      );
-      nextSessionsHeight = Math.round(nextSessions);
-      moved = true;
-      applyWebsocketStackHeight(nextSessionsHeight, { updateState: false });
-    };
-
-    const onUp = () => {
-      document.body.classList.remove("pane-resizing-y");
-      handle.classList.remove("active");
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      if (moved) {
-        state.websocketStackHeight = sanitizeWebsocketStackHeight(nextSessionsHeight);
-        scheduleUiSettingsSave();
-      }
-    };
-
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+    let nextSessionsHeight = Math.round(startSessions), moved = false;
+    startDragResize(handle, {
+      axisClass: "pane-resizing-y",
+      onMove: (moveEvent) => {
+        nextSessionsHeight = Math.round(clamp(
+          startSessions + moveEvent.clientY - event.clientY,
+          WEBSOCKET_STACK_MIN_HEIGHTS.sessions,
+          combinedHeight - WEBSOCKET_STACK_MIN_HEIGHTS.workbench,
+        ));
+        moved = true;
+        applyWebsocketStackHeight(nextSessionsHeight, { updateState: false });
+      },
+      onFinish: () => {
+        if (moved) {
+          state.websocketStackHeight = sanitizeWebsocketStackHeight(nextSessionsHeight);
+          scheduleUiSettingsSave();
+        }
+      },
+    });
   });
 }
 
@@ -31230,10 +30325,6 @@ function isTlsRecord(item) {
   return item.kind === "tunnel" || item.scheme === "https";
 }
 
-function getVisibleItems() {
-  return getVisibleEntries().map((entry) => entry.item);
-}
-
 function invalidateVisibleEntriesCache() {
   state._cachedVisibleEntries = null;
   state._cachedVisibleEntriesKey = "";
@@ -31300,7 +30391,9 @@ function hostMatchesScopePattern(hostname, pattern) {
 }
 
 function normalizeHostForMatching(host) {
-  let value = String(host || "").trim().toLowerCase();
+  // Match src/scope.rs: ASCII-only case folding so Unicode characters such as
+  // Kelvin sign (U+212A) or dotted I (U+0130) never diverge between Rust and UI.
+  let value = String(host || "").trim().replace(/[A-Z]/g, (ch) => ch.toLowerCase());
   const schemeIndex = value.indexOf("://");
   if (schemeIndex >= 0) {
     value = value.slice(schemeIndex + 3);
@@ -31308,7 +30401,9 @@ function normalizeHostForMatching(host) {
     value = value.slice(2);
   }
   const hostOnly = value.split(/[/?#]/, 1)[0].trim();
-  const normalized = hostWithoutPort(hostOnly).toLowerCase().replace(/\.$/, "");
+  const normalized = hostWithoutPort(hostOnly)
+    .replace(/[A-Z]/g, (ch) => ch.toLowerCase())
+    .replace(/\.$/, "");
   // Match src/scope.rs, which writes an IP literal as
   // IpAddr::to_canonical().to_string(): an IPv6 address in its short form
   // (0:0:0:0:0:0:0:1 -> ::1), and an IPv4-mapped one as the IPv4 address it
@@ -31334,9 +30429,9 @@ function hostWithoutPort(host) {
   const value = String(host || "").trim();
   if (value.startsWith("[")) {
     const end = value.indexOf("]");
-    if (end > 0) return value.slice(1, end);
+    if (end > 0) return value.slice(1, end).trim();
   }
-  return (value.match(/:/g) || []).length === 1 ? value.split(":")[0] : value;
+  return (value.match(/:/g) || []).length === 1 ? value.split(":")[0].trim() : value;
 }
 
 function extractHostPort(host) {
@@ -31437,21 +30532,6 @@ function countHiddenConnectItems() {
 
 function defaultSortDirection(key) {
   return ["index", "started_at", "status", "length", "notes", "tls", "edited"].includes(key) ? "desc" : "asc";
-}
-
-function compareSortValues(left, right) {
-  if (typeof left === "number" && typeof right === "number") {
-    return left - right;
-  }
-
-  const leftText = String(left);
-  const rightText = String(right);
-  if (leftText === rightText) return 0;
-  return HISTORY_SORT_COLLATOR.compare(leftText, rightText);
-}
-
-function formatKind(kind) {
-  return kind === "tunnel" ? "CONNECT tunnel" : "HTTP exchange";
 }
 
 function formatStatus(status) {
@@ -31578,10 +30658,6 @@ function getRawWsReplayFrames(tab) {
 function wsFrameIndexValue(frame, fallbackIndex = 0) {
   const index = Number(frame?.index);
   return Number.isFinite(index) ? index : fallbackIndex;
-}
-
-function wsReplayFrameIndexSet(tab) {
-  return rebuildWsReplayFrameTracking(tab);
 }
 
 function rebuildWsReplayFrameTracking(tab) {
@@ -35100,20 +34176,6 @@ function replayRequestToFormat(format, tab = getActiveReplayTab()) {
   return "";
 }
 
-function copySelectedTransactionUrl() {
-  const record = getCurrentSelectedRecord();
-  if (!record) return;
-  const url = transactionUrlFromSource(record);
-  copyTextToClipboard(url)
-    .then(() => showToast("Copied URL"))
-    .catch(() => showToast("Failed to copy", "error"));
-}
-
-function copyResponseContent(format) {
-  const record = getCurrentSelectedRecord();
-  copyResponseContentForRecord(record, format);
-}
-
 function copyResponseContentForRecord(record, format, { isCurrent = () => true } = {}) {
   if (!record?.response || !isCurrent()) return;
   let text = "";
@@ -35192,13 +34254,6 @@ async function historyRequestToFormat(transactionId, format) {
   const record = await response.json();
   if (currentSessionId() !== sessionId) return "";
   return recordToFormat(record, format);
-}
-
-function copyTransactionUrl(transactionId) {
-  const item = getHistoryItem(transactionId);
-  if (!item) return;
-  const url = transactionUrlFromSource(item);
-  copyTextToClipboard(url).then(() => showToast("Copied URL")).catch(() => {});
 }
 
 function copyReplayUrl(tab = getActiveReplayTab()) {

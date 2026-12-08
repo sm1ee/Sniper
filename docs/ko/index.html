@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e8dfca">
+  <title>Sniper — 웹 보안 테스트용 Intercepting Proxy</title>
+  <meta name="description" content="macOS, Windows, Linux용 오픈소스 데스크톱 웹 프록시. HTTP, HTTPS, WebSocket 트래픽을 캡처·수정·Replay하고 로컬 세션에 기록을 보관합니다.">
+  <meta property="og:title" content="Sniper — 웹 보안 테스트용 Intercepting Proxy">
+  <meta property="og:description" content="오픈소스 데스크톱 웹 프록시. 네이티브 앱과 JSON-first CLI로 트래픽을 캡처, 분석, Replay합니다.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://smlee.io/Sniper/ko/">
+  <meta property="og:image" content="https://smlee.io/Sniper/assets/sniper-logo-wide.png">
+  <meta property="og:image:alt" content="Sniper 곰 마스코트와 워드마크">
+  <link rel="canonical" href="https://smlee.io/Sniper/ko/">
+  <link rel="alternate" hreflang="en" href="https://smlee.io/Sniper/">
+  <link rel="alternate" hreflang="ko" href="https://smlee.io/Sniper/ko/">
+  <link rel="alternate" hreflang="ja" href="https://smlee.io/Sniper/ja/">
+  <link rel="alternate" hreflang="zh-CN" href="https://smlee.io/Sniper/zh-cn/">
+  <link rel="alternate" hreflang="es" href="https://smlee.io/Sniper/es/">
+  <link rel="alternate" hreflang="x-default" href="https://smlee.io/Sniper/">
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/site.css?v=2026046b">
+  <link rel="stylesheet" href="../assets/demo.css?v=2">
+</head>
+<body>
+  <a class="skip-link" href="#main">본문으로 건너뛰기</a>
+  <header class="site-header wrap">
+    <a class="wordmark" href="./" aria-label="Sniper 홈">Sniper<span class="brand-dot" aria-hidden="true">.</span></a>
+    <nav aria-label="주 메뉴">
+      <a href="#sniper-demo">Live demo</a><a href="#workflow">시작하기</a><a href="#ai-workflow">AI 연동</a><a href="#download">다운로드</a><a href="#docs">문서</a>
+      <a class="nav-source" href="https://github.com/sm1ee/Sniper">GitHub <span aria-hidden="true">↗</span></a>
+      <details class="lang-menu">
+        <summary aria-label="언어 선택">KO</summary>
+        <div class="lang-menu-list" role="menu">
+          <a href="../" hreflang="en" lang="en">English</a>
+          <span aria-current="page">한국어</span>
+          <a href="../ja/" hreflang="ja" lang="ja">日本語</a>
+          <a href="../zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a>
+          <a href="../es/" hreflang="es" lang="es">Español</a>
+        </div>
+      </details>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="small-rule" aria-hidden="true"></span> Open-source web proxy</p>
+        <h1 id="hero-title">웹 테스트용<br>Intercepting Proxy</h1>
+        <p class="hero-description">테스트 대상 앱의 HTTP, HTTPS, WebSocket 트래픽을 캡처하고, 필요할 때 Intercept, 수정, Replay할 수 있습니다.</p>
+        <div class="hero-actions"><a class="button" href="#download">Sniper 다운로드 <span aria-hidden="true">↓</span></a><a class="text-link" href="guides/http-debugging">가이드 보기 <span aria-hidden="true">↗</span></a></div>
+        <p class="platform-note">macOS · Windows · Linux &nbsp; / &nbsp; Rust · MIT License</p>
+      </div>
+      <aside class="hero-brand" aria-label="Sniper 소개">
+        <img src="../assets/sniper-logo-wide.png" alt="Sniper 곰 마스코트와 워드마크" width="600" height="333" fetchpriority="high">
+        <div class="brand-note"><span>One Rust binary,<br>UI built in</span><span class="brand-index" aria-hidden="true">HTTP<br>HTTPS<br>WS</span></div>
+      </aside>
+    </section>
+    <div class="principles wrap" aria-label="핵심 특징">
+      <p><span>01</span> 네이티브 데스크톱 앱</p><p><span>02</span> 로컬 세션 저장</p><p><span>03</span> JSON-first CLI</p>
+    </div>
+    <section id="sniper-demo" class="demo-section wrap" aria-label="Sniper 인터랙티브 워크스페이스">
+      <noscript>
+        <figure class="product-preview">
+          <a class="preview-image" href="../assets/sniper-v0.4.0-http.jpg" aria-label="Sniper v0.4.0 HTTP 히스토리 전체 스크린샷 보기">
+            <img src="../assets/sniper-v0.4.0-http.jpg" alt="더미 example.com 트래픽이 담긴 Sniper v0.4.0 화면." width="1152" height="720" loading="lazy">
+          </a>
+          <figcaption><span>WORKSPACE</span><span>JavaScript를 켜면 브라우저에서 바로 Sniper를 조작해 볼 수 있습니다 · <a href="../assets/sniper-v0.4.0-http.jpg">원본 이미지 ↗</a></span></figcaption>
+        </figure>
+      </noscript>
+    </section>
+    <section class="tour wrap section-space" id="tour" aria-labelledby="tour-title">
+      <div class="section-intro"><p class="eyebrow">Screenshots</p><h2 id="tour-title">주요 화면</h2><p>Sniper v0.4.0에서 더미 example.com 트래픽으로 캡처한 화면입니다. 각 카드의 “Try live”를 누르면 위 데모에서 바로 열립니다.</p></div>
+      <div class="tour-grid">
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-session.jpg"><img src="../assets/sniper-v0.4.0-session.jpg" alt="세션 목록 옆 Session 화면: 요청 수, Findings, 마지막 캡처, 크기, Scope, 상위 호스트, 고정 Replay 탭, Replace 규칙, 수동 스캔, 심각도별 Findings." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Session</strong><button type="button" class="tour-try-btn" data-demo-jump="session">Try live ↑</button></div>세션을 열기 전에 크기, 요청 수, Findings, Scope, 고정 탭, 규칙, 스캔 현황을 한눈에 확인합니다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-replay.jpg"><img src="../assets/sniper-v0.4.0-replay.jpg" alt="Cart total check 고정 탭이 열린 Replay 화면: 왼쪽 POST /v1/cart 요청과 오른쪽 201 JSON 응답." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Replay</strong><button type="button" class="tour-try-btn" data-demo-jump="replay">Try live ↑</button></div>캡처한 요청을 수정해 다시 보내고 응답을 나란히 비교합니다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-scan.jpg"><img src="../assets/sniper-v0.4.0-scan.jpg" alt="Scan Active Scan 화면: 14,224개 Nuclei 템플릿 라이브러리, admin.example.com 수동 스캔 매칭 3건과 /actuator/health 요청·응답." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Scan ▸ Active Scan</strong><button type="button" class="tour-try-btn" data-demo-jump="scan">Try live ↑</button></div>지정한 대상에 Nuclei 템플릿을 실행하고 매칭된 요청·응답 근거를 바로 확인합니다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-intercept.jpg"><img src="../assets/sniper-v0.4.0-intercept.jpg" alt="Intercept 화면: POST /v1/cart 요청이 대기열에 잡혀 헤더·JSON 본문 편집창과 Drop·Forward 버튼이 열려 있다." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Intercept</strong><button type="button" class="tour-try-btn" data-demo-jump="intercept">Try live ↑</button></div>전송 전 요청을 멈춰 수정한 뒤 Forward하거나 Drop할 수 있습니다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-fuzzer.jpg"><img src="../assets/sniper-v0.4.0-fuzzer.jpg" alt="page 파라미터가 표시된 Fuzzer 화면과 상태 코드순 결과: 따옴표 payload는 500, 나머지는 400 응답." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Fuzzer</strong><button type="button" class="tour-try-btn" data-demo-jump="fuzzer">Try live ↑</button></div>지정한 위치에 payload 목록을 보내고 상태 코드, 길이, 응답 시간을 비교합니다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-findings.jpg"><img src="../assets/sniper-v0.4.0-findings.jpg" alt="Findings 화면: Spring Boot health 엔드포인트 항목이 선택되고 응답 내 매칭 문구가 강조되어 있다." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Findings</strong><button type="button" class="tour-try-btn" data-demo-jump="findings">Try live ↑</button></div>Passive 점검과 템플릿 매칭 결과를 하이라이트된 근거와 함께 확인합니다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-flow.jpg"><img src="../assets/sniper-v0.4.0-flow.jpg" alt="Map Flow 화면: 클라이언트, www.example.com, api.example.com, auth.example.org 레인에 페이지 로드별 요청과 리다이렉트가 시간순으로 그려져 있다." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Map ▸ Flow</strong><button type="button" class="tour-try-btn" data-demo-jump="flow">Try live ↑</button></div>특정 origin의 요청과 리다이렉트를 페이지 로드 단위로 시간순 정리합니다.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-tools.jpg"><img src="../assets/sniper-v0.4.0-tools.jpg" alt="Tools 화면: JWT가 붙여 넣어져 헤더·클레임 디코드 결과와 alg none 변형이 표시된다." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Tools</strong><button type="button" class="tour-try-btn" data-demo-jump="tools">Try live ↑</button></div>JWT를 붙여 넣으면 헤더·클레임을 바로 디코딩하고 <code>alg: none</code> 변형까지 생성합니다.</figcaption></figure>
+      </div>
+    </section>
+    <section class="workflow wrap section-space" id="workflow" aria-labelledby="workflow-title">
+      <div class="section-intro">
+        <p class="eyebrow">Getting started</p><h2 id="workflow-title">첫 요청까지<br>세 단계</h2>
+        <p>Sniper 브라우저 런처가 테스트 전용 프로필에 프록시 설정과 인증서 신뢰를 자동으로 구성합니다.</p>
+        <a class="text-link" href="guides/http-debugging#or-open-a-browser-that-is-already-wired">브라우저 자동 연결 가이드 <span aria-hidden="true">↗</span></a>
+      </div>
+      <ol class="steps">
+        <li><span class="step-number" aria-hidden="true">01</span><div><h3>Sniper 설치 및 실행</h3><p>macOS 앱, Windows 패키지, Debian 패키지 중 환경에 맞는 버전을 실행합니다. 데스크톱 UI와 내장 CLI가 같은 로컬 인스턴스에 연결됩니다.</p></div></li>
+        <li><span class="step-number" aria-hidden="true">02</span><div><h3>“Open browser” 클릭</h3><p>설치된 지원 브라우저를 별도 테스트 프로필로 실행합니다. 메뉴에서 다른 브라우저를 선택하거나 기본값으로 저장할 수 있습니다.</p></div></li>
+        <li><span class="step-number" aria-hidden="true">03</span><div><h3>트래픽 분석</h3><p>직접 소유하거나 테스트 권한이 있는 앱을 탐색합니다. 요청과 응답을 확인하고 Scope를 좁혀 필요한 트래픽만 세션에 남깁니다.</p></div></li>
+      </ol>
+    </section>
+    <section class="tools-section" aria-labelledby="tools-title">
+      <div class="wrap section-space">
+        <div class="tools-heading"><p class="eyebrow">Tools</p><h2 id="tools-title">주요 도구</h2><p>모든 도구가 같은 캡처 트래픽 위에서 동작합니다.</p></div>
+        <dl class="tool-list">
+          <div><dt>Capture &amp; Inspect</dt><dd>HTTP·HTTPS 히스토리와 WebSocket 트래픽을 나란히 확인합니다. Scope 필터와 Service Map으로 대상을 빠르게 좁힐 수 있습니다.</dd></div>
+          <div><dt>Intercept &amp; Replay</dt><dd>요청을 멈춰 수정한 뒤 Forward하거나, 기록된 요청을 Replay해 앱 응답이 어떻게 달라지는지 비교합니다.</dd></div>
+          <div><dt>Local Sessions</dt><dd>작업별로 세션을 분리해 트래픽 기록, Scope, 상태를 로컬 머신에 독립적으로 저장합니다.</dd></div>
+          <div><dt>Findings</dt><dd>Passive 점검이 캡처된 트래픽에서 민감 정보 노출이나 보안 헤더 누락 같은 이슈를 자동으로 추려냅니다.</dd></div>
+          <div><dt>Tools &amp; Fuzzer</dt><dd>앱 안에서 바로 Decode, Encode, Hash, JWT 분석을 처리하고, payload 테스트는 Fuzzer에서 실행합니다.</dd></div>
+          <div><dt>sniper-cli</dt><dd>내장 <code>sniper-cli</code>가 스크립트와 코딩 에이전트를 위한 JSON-first 인터페이스를 제공합니다. <a href="#ai-workflow">AI 에이전트 연동 보기.</a></dd></div>
+        </dl>
+        <div class="source-note"><span>MIT License.</span><a href="https://github.com/sm1ee/Sniper">소스 코드 보기 <span aria-hidden="true">↗</span></a></div>
+      </div>
+    </section>
+    <section class="ai-section wrap section-space" id="ai-workflow" aria-labelledby="ai-title">
+      <div class="ai-workflow">
+        <div class="section-intro">
+          <p class="eyebrow">With coding agents</p><h2 id="ai-title">캡처한 트래픽을<br>Claude Code · Codex로</h2>
+          <p>Claude Code나 Codex가 Sniper에 캡처된 요청을 컨텍스트로 읽을 수 있습니다. 에이전트는 별도로 실행되며 내장 <code>sniper-cli</code>로 로컬 세션의 구조화된 JSON을 조회합니다.</p>
+          <div class="integration-links"><a class="text-link" href="integrations/claude-code">Claude Code 설정 <span aria-hidden="true">↗</span></a><a class="text-link" href="integrations/codex">Codex 설정 <span aria-hidden="true">↗</span></a></div>
+        </div>
+        <ol class="steps">
+          <li><span class="step-number" aria-hidden="true">01</span><div><h3>테스트 트래픽 캡처</h3><p>Sniper를 열고 권한이 있는 테스트 앱을 탐색합니다. 에이전트가 세션 기록을 읽을 수 있도록 Sniper를 실행해 둡니다.</p></div></li>
+          <li><span class="step-number" aria-hidden="true">02</span><div><h3>Sniper 스킬 추가 (선택)</h3><p>Claude Code나 Codex를 먼저 설치·로그인하고 터미널에서 <code>sniper-cli</code>를 쓸 수 있게 둔 뒤, 연동 가이드대로 <code>sniper-operator</code> 스킬을 추가합니다.</p></div></li>
+          <li><span class="step-number" aria-hidden="true">03</span><div><h3>캡처된 요청 질의</h3><p>“이 세션에서 실패한 요청을 추리고 선택한 응답 하나를 분석해 줘”처럼 묻습니다. 에이전트가 CLI로 목록과 상세 요청·응답을 읽어 동작을 정리하거나 디버깅 노트를 작성합니다.</p></div></li>
+        </ol>
+      </div>
+      <aside class="ai-data-note" aria-labelledby="ai-data-title"><h3 id="ai-data-title">에이전트가 접근하는 데이터</h3><p>세션은 로컬에 저장되지만 외부 에이전트가 읽은 기록은 해당 모델의 컨텍스트에 포함되어 제공자나 대화 로그에 남을 수 있습니다. 캡처에는 쿠키, 토큰, 개인정보가 그대로 들어가며 Sniper가 자동으로 마스킹하지 않으므로, 공유해도 안전한 테스트 데이터 전용 세션을 사용하세요.</p></aside>
+    </section>
+    <section class="download-section wrap section-space" id="download" aria-labelledby="download-title">
+      <div class="section-heading"><div><p class="eyebrow">Download</p><h2 id="download-title">Sniper 다운로드</h2></div><p>플랫폼에 맞는 패키지를 선택하세요. 릴리즈 파일과 SHA-256 체크섬은 GitHub Releases에서 제공합니다.</p></div>
+      <div class="downloads">
+        <article class="download-option" aria-labelledby="mac-title">
+          <div class="download-title"><h3 id="mac-title">macOS</h3><span>Apple Silicon + Intel</span></div>
+          <p>Homebrew로 설치할 수 있습니다. cask를 설치하면 내장 <code>sniper-cli</code>도 PATH에 추가됩니다.</p>
+          <pre tabindex="0" aria-label="Homebrew 설치 명령"><code>brew install --cask sm1ee/tap/sniper</code></pre>
+          <p class="install-alternative">또는 최신 릴리즈의 universal <strong>.dmg</strong>를 받아 Sniper를 Applications 폴더로 옮깁니다.</p>
+          <a class="button button-outline" href="https://github.com/sm1ee/Sniper/releases/latest">macOS 릴리즈 파일 <span aria-hidden="true">↗</span></a>
+          <p class="install-note">ad-hoc 서명 빌드라 공증(notarization)이 되어 있지 않습니다. 처음 실행할 때 시스템 설정 → 개인정보 보호 및 보안 → 확인 없이 열기가 필요할 수 있습니다.</p>
+        </article>
+        <article class="download-option" aria-labelledby="windows-title">
+          <div class="download-title"><h3 id="windows-title">Windows</h3><span>Windows 10 / 11 · x64</span></div>
+          <p>사용자 단위 설치는 <strong>-setup.exe</strong>를, 포터블 실행은 <strong>.zip</strong> 압축을 모두 푼 뒤 <code>sniper-desktop.exe</code>를 사용합니다.</p>
+          <p class="windows-runtime">데스크톱 앱 실행에는 <a href="https://developer.microsoft.com/en-us/microsoft-edge/webview2/">WebView2 Evergreen Runtime</a>과 <a href="https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist">Microsoft Visual C++ v14 재배포 가능 패키지</a>가 필요합니다(설치 파일 미포함).</p>
+          <a class="button button-outline" href="https://github.com/sm1ee/Sniper/releases/latest">Windows 릴리즈 파일 <span aria-hidden="true">↗</span></a>
+          <p class="install-note">Windows 빌드는 미서명 상태입니다. 실행 전 같은 이름의 .sha256 파일로 검증하세요. <a href="https://github.com/sm1ee/Sniper/blob/main/packaging/windows/README.md">Windows 설치 안내 <span aria-hidden="true">↗</span></a></p>
+        </article>
+      </div>
+      <div class="release-note"><span>Linux · Debian 13 x86_64 (X11): 릴리즈 페이지에 <strong>.deb</strong>와 포터블 <strong>.tar.gz</strong>, 각 체크섬이 있습니다.</span><a href="https://github.com/sm1ee/Sniper/blob/main/packaging/linux/README.md">Linux 설치 안내 <span aria-hidden="true">↗</span></a></div>
+      <div class="release-note"><span>이미 설치되어 있다면 업데이트 전에 릴리즈 노트를 확인하세요.</span><a href="https://github.com/sm1ee/Sniper/releases">전체 릴리즈 <span aria-hidden="true">↗</span></a></div>
+    </section>
+    <section class="docs-section wrap section-space" id="docs" aria-labelledby="docs-title">
+      <div class="section-intro"><p class="eyebrow">Docs</p><h2 id="docs-title">문서</h2><p>프록시 기본 워크플로부터 CLI, 에이전트 연동, 아키텍처 순으로 확인할 수 있습니다.</p></div>
+      <ul class="docs-list">
+        <li><a href="guides/http-debugging"><span><strong>HTTP 디버깅</strong><small>Capture, Scope, Inspect, Replay</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="guides/cli"><span><strong>sniper-cli 사용법</strong><small>PATH 설정, JSON 명령, 세션 포트, 스킬</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="integrations/claude-code"><span><strong>Claude Code 연동</strong><small>에이전트 스킬 설정</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="integrations/codex"><span><strong>Codex 연동</strong><small>코딩 에이전트에서 CLI 활용</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="guides/agent-harness"><span><strong>Agent Harness 안의 Sniper</strong><small>입출력 구조와 데이터 경계</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="architecture"><span><strong>아키텍처</strong><small>구성 요소와 설계 배경</small></span><span aria-hidden="true">↗</span></a></li>
+      </ul>
+    </section>
+  </main>
+  <footer class="site-footer wrap">
+    <a class="wordmark" href="./" aria-label="Sniper 홈">Sniper<span class="brand-dot" aria-hidden="true">.</span></a><p>웹 보안 테스트용 Intercepting Proxy.</p>
+    <div class="footer-langs" aria-label="언어"><a href="../" hreflang="en" lang="en">English</a><span aria-current="page">한국어</span><a href="../ja/" hreflang="ja" lang="ja">日本語</a><a href="../zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a><a href="../es/" hreflang="es" lang="es">Español</a></div>
+    <div><a href="https://github.com/sm1ee/Sniper/blob/main/LICENSE">MIT License</a><a href="https://github.com/sm1ee/Sniper/issues">이슈 제보 <span aria-hidden="true">↗</span></a></div>
+  </footer>
+  <script src="../assets/demo.js?v=3" defer></script>
+</body>
+</html>

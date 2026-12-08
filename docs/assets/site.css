@@ -47,6 +47,16 @@ code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; fo
 .site-header nav a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; }
 .site-header nav a:hover { text-decoration: underline; }
 .nav-source { border-left: 1px solid var(--rule); padding-left: 32px; }
+.lang-menu { position: relative; }
+.lang-menu summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; min-height: 44px; padding-left: 24px; border-left: 1px solid var(--rule); font-size: .8rem; font-weight: 600; color: var(--muted); user-select: none; }
+.lang-menu summary::-webkit-details-marker { display: none; }
+.lang-menu summary:hover, .lang-menu[open] summary { color: var(--ink); }
+.lang-menu summary::after { content: "▾"; font-size: .72em; opacity: .75; }
+.lang-menu summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 5px; }
+.lang-menu-list { position: absolute; right: 0; top: calc(100% - 4px); min-width: 132px; padding: 6px 0; background: var(--paper); border: 1px solid var(--rule); box-shadow: 0 8px 24px rgba(48, 37, 29, .12); z-index: 20; display: flex; flex-direction: column; }
+.lang-menu-list a, .lang-menu-list span { display: flex; align-items: center; justify-content: space-between; min-height: 34px; padding: 4px 14px; font-size: .82rem; text-decoration: none; white-space: nowrap; }
+.lang-menu-list a:hover { background: rgba(48, 37, 29, .06); text-decoration: none; }
+.lang-menu-list span[aria-current="page"] { font-weight: 650; color: var(--accent); }
 .hero { display: grid; grid-template-columns: 1.4fr 1fr; gap: 48px; align-items: center; padding-block: 91px 85px; }
 .hero h1 { font-size: clamp(3.6rem, 6.7vw, 6.1rem); margin-top: 26px; }
 .hero-description { max-width: 490px; margin-top: 28px; font-size: 1.08rem; color: var(--muted); line-height: 1.65; }
@@ -135,6 +145,14 @@ pre { max-width: 100%; overflow-x: auto; padding: 16px 18px; margin: 22px 0; bor
 .site-footer p { color: var(--muted); font-size: .8rem; }
 .site-footer > div a { padding-block: 10px; }
 .site-footer > div { display: flex; gap: 24px; font-size: .76rem; }
+.footer-langs { display: flex; flex-wrap: wrap; gap: 12px; font-size: .76rem; color: var(--muted); }
+.footer-langs a { text-decoration: none; }
+.footer-langs a:hover { text-decoration: underline; color: var(--ink); }
+.footer-langs span[aria-current="page"] { color: var(--ink); font-weight: 600; }
+html:lang(ko), html:lang(ja), html:lang(zh-CN) { font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Hiragino Sans", "PingFang SC", "Segoe UI", "Noto Sans KR", "Noto Sans JP", "Noto Sans SC", sans-serif; }
+html:lang(ko) { word-break: keep-all; }
+:lang(ko) h1, :lang(ko) h2, :lang(ja) h1, :lang(ja) h2, :lang(zh-CN) h1, :lang(zh-CN) h2 { letter-spacing: -.025em; line-height: 1.18; }
+:lang(ko) .eyebrow, :lang(ja) .eyebrow, :lang(zh-CN) .eyebrow { letter-spacing: .04em; text-transform: none; }
 @media (min-width: 1500px) { .hero { padding-block: 105px; } }
 @media (max-width: 1000px) {
   .wrap { width: calc(100% - 64px); }
@@ -157,6 +175,7 @@ pre { max-width: 100%; overflow-x: auto; padding: 16px 18px; margin: 22px 0; bor
   .site-header nav { font-size: .75rem; gap: 17px; }
   .site-header nav > a:first-child { display: none; }
   .nav-source { border: 0; padding: 0; }
+  .lang-menu summary { border: 0; padding: 0; font-size: .75rem; }
   .hero { grid-template-columns: 1fr; padding-block: 54px 42px; gap: 32px; }
   .hero h1 { font-size: clamp(3.3rem, 11vw, 4.8rem); }
   .hero-description { font-size: 1rem; max-width: 450px; margin-top: 22px; }

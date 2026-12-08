@@ -249,13 +249,13 @@ pub fn host_without_port(host: &str) -> &str {
     let trimmed = host.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some(end) = rest.find(']') {
-            return &rest[..end];
+            return rest[..end].trim();
         }
     }
     if trimmed.matches(':').count() == 1 {
         return trimmed
             .split_once(':')
-            .map(|(host, _)| host)
+            .map(|(host, _)| host.trim())
             .unwrap_or(trimmed);
     }
     trimmed

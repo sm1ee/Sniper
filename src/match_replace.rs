@@ -1,4 +1,8 @@
-use std::collections::HashSet;
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -165,20 +169,16 @@ impl AnnotationCollector {
     }
 }
 
-fn condition_matches(rule: &MatchReplaceRule, value: &str) -> bool {
+fn condition_matches_compiled(
+    rule: &MatchReplaceRule,
+    value: &str,
+    compiled: Option<&Regex>,
+) -> bool {
     if rule.search.is_empty() {
         return false;
     }
     if rule.regex || !rule.case_sensitive {
-        let pattern = if rule.regex {
-            rule.search.clone()
-        } else {
-            regex::escape(&rule.search)
-        };
-        RegexBuilder::new(&pattern)
-            .case_insensitive(!rule.case_sensitive)
-            .build()
-            .is_ok_and(|regex| regex.is_match(value))
+        compiled.is_some_and(|regex| regex.is_match(value))
     } else {
         value.contains(&rule.search)
     }
@@ -190,24 +190,25 @@ fn annotation_match(
     path: Option<&str>,
     host: Option<&str>,
     body: Option<&str>,
+    compiled: Option<&Regex>,
 ) -> (bool, bool) {
     if !rule.is_enabled() || !rule.has_annotation() || rule.search.is_empty() {
         return (false, false);
     }
     let any = matches!(rule.target, MatchReplaceTarget::Any);
     let matched = ((any || matches!(rule.target, MatchReplaceTarget::Path))
-        && path.is_some_and(|value| condition_matches(rule, value)))
+        && path.is_some_and(|value| condition_matches_compiled(rule, value, compiled)))
         || ((any || matches!(rule.target, MatchReplaceTarget::HeaderName))
             && headers
                 .iter()
-                .any(|header| condition_matches(rule, &header.name)))
+                .any(|header| condition_matches_compiled(rule, &header.name, compiled)))
         || ((any || matches!(rule.target, MatchReplaceTarget::HeaderValue))
-            && (host.is_some_and(|value| condition_matches(rule, value))
+            && (host.is_some_and(|value| condition_matches_compiled(rule, value, compiled))
                 || headers
                     .iter()
-                    .any(|header| condition_matches(rule, &header.value))))
+                    .any(|header| condition_matches_compiled(rule, &header.value, compiled))))
         || ((any || matches!(rule.target, MatchReplaceTarget::Body))
-            && body.is_some_and(|value| condition_matches(rule, value)));
+            && body.is_some_and(|value| condition_matches_compiled(rule, value, compiled)));
     (
         matched,
         !matched && (any || matches!(rule.target, MatchReplaceTarget::Body)) && body.is_none(),
@@ -231,6 +232,15 @@ pub(crate) fn annotate_streamed_response(
     max_preview: usize,
     known_bodyless: bool,
 ) -> RuleAnnotations {
+    let has_annotation_rule = rules.iter().any(|rule| {
+        rule.is_enabled()
+            && rule.has_annotation()
+            && !rule.search.is_empty()
+            && matches!(rule.scope, MatchReplaceScope::Response)
+    });
+    if !has_annotation_rule {
+        return RuleAnnotations::default();
+    }
     let headers = header_records(headers.clone());
     let needs_body = rules.iter().any(|rule| {
         rule.is_enabled()
@@ -263,7 +273,9 @@ pub(crate) fn annotate_streamed_response(
         .iter()
         .filter(|rule| matches!(rule.scope, MatchReplaceScope::Response))
     {
-        let (matched, unavailable) = annotation_match(rule, &headers, None, None, body);
+        let compiled = compile_rule_regex(rule);
+        let (matched, unavailable) =
+            annotation_match(rule, &headers, None, None, body, compiled.as_ref());
         collector.observe(rule, matched, unavailable);
     }
     collector.finish()
@@ -340,11 +352,6 @@ impl MatchReplaceStore {
     pub async fn apply_response(&self, headers: HeaderMap, body: Bytes) -> AppliedResponse {
         let rules = self.rules.read().await.clone();
         apply_response_rules(headers, body, rules)
-    }
-
-    pub async fn has_enabled_response_rules(&self) -> bool {
-        let rules = self.rules.read().await;
-        response_replacement_enabled(rules.as_slice())
     }
 }
 
@@ -438,6 +445,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
         .into_iter()
         .filter(|rule| rule.is_enabled() && matches!(rule.scope, MatchReplaceScope::Request))
     {
+        let compiled = compile_rule_regex(&rule);
         let body = if body_annotation_eligible {
             decoded_body_text_for_rules.as_deref().or_else(|| {
                 (!has_content_encoding(&request.headers)
@@ -453,6 +461,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             Some(&request.path),
             Some(&request.host),
             body,
+            compiled.as_ref(),
         );
         annotations.observe(&rule, annotation_matched, unavailable);
         if !rule.replacement_enabled() {
@@ -462,11 +471,10 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
 
         match rule.target {
             MatchReplaceTarget::Any | MatchReplaceTarget::Path => {
-                if let Ok((value, changed)) = replace_text(&request.path, &rule) {
-                    if changed {
-                        request.path = value;
-                        matched = true;
-                    }
+                if let Some(value) = replace_text_compiled(&request.path, &rule, compiled.as_ref())
+                {
+                    request.path = value;
+                    matched = true;
                 }
             }
             _ => {}
@@ -477,8 +485,8 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderName
         ) {
             for header in &mut request.headers {
-                if let Ok((value, changed)) = replace_text(&header.name, &rule) {
-                    if changed && valid_header_name(&value) {
+                if let Some(value) = replace_text_compiled(&header.name, &rule, compiled.as_ref()) {
+                    if valid_header_name(&value) {
                         // Legacy replacement keeps its frozen body representation.
                         // Do not annotate later bodies under changed encoding metadata.
                         if header.name.eq_ignore_ascii_case("content-encoding")
@@ -498,16 +506,15 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderValue
         ) {
-            if let Ok((value, changed)) = replace_text(&request.host, &rule) {
-                if changed {
-                    request.host = value;
-                    matched = true;
-                }
+            if let Some(value) = replace_text_compiled(&request.host, &rule, compiled.as_ref()) {
+                request.host = value;
+                matched = true;
             }
 
             for header in &mut request.headers {
-                if let Ok((value, changed)) = replace_text(&header.value, &rule) {
-                    if changed && valid_header_value(&value) {
+                if let Some(value) = replace_text_compiled(&header.value, &rule, compiled.as_ref())
+                {
+                    if valid_header_value(&value) {
                         if header.name.eq_ignore_ascii_case("content-encoding") {
                             body_annotation_eligible = false;
                         }
@@ -527,21 +534,18 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             MatchReplaceTarget::Any | MatchReplaceTarget::Body
         ) {
             if let Some(body_text) = decoded_body_text_for_rules.as_mut() {
-                if let Ok((value, changed)) = replace_text(body_text, &rule) {
-                    if changed {
-                        *body_text = value;
-                        matched = true;
-                        body_changed = true;
-                        decoded_body_changed = true;
-                    }
+                if let Some(value) = replace_text_compiled(body_text, &rule, compiled.as_ref()) {
+                    *body_text = value;
+                    matched = true;
+                    body_changed = true;
+                    decoded_body_changed = true;
                 }
             } else if matches!(request.body_encoding, BodyEncoding::Utf8) {
-                if let Ok((value, changed)) = replace_text(&request.body, &rule) {
-                    if changed {
-                        request.body = value;
-                        matched = true;
-                        body_changed = true;
-                    }
+                if let Some(value) = replace_text_compiled(&request.body, &rule, compiled.as_ref())
+                {
+                    request.body = value;
+                    matched = true;
+                    body_changed = true;
                 }
             }
         }
@@ -606,9 +610,14 @@ pub(crate) fn apply_response_rules_with_bodyless(
             annotations: RuleAnnotations::default(),
         };
     }
-    // Keep the original raw `HeaderMap` so non-matching or annotation-only
-    // response rules never corrupt raw non-UTF-8 (`obs-text`) header bytes.
+    // Keep the original raw `HeaderMap` and per-header raw `HeaderValue` bytes
+    // so non-matching rules and untouched headers never corrupt raw non-UTF-8
+    // (`obs-text`) bytes even when another header or Content-Length changes.
     let original_headers = headers.clone();
+    let mut raw_header_values: Vec<Option<http::header::HeaderValue>> = original_headers
+        .iter()
+        .map(|(_, value)| Some(value.clone()))
+        .collect();
     let mut headers = header_records(headers);
     let mut body = body;
     let needs_response_body = rules.iter().any(|rule| {
@@ -639,10 +648,12 @@ pub(crate) fn apply_response_rules_with_bodyless(
         .into_iter()
         .filter(|rule| rule.is_enabled() && matches!(rule.scope, MatchReplaceScope::Response))
     {
+        let compiled = compile_rule_regex(&rule);
         let text = body_annotation_eligible
             .then(|| std::str::from_utf8(body_for_rules.as_ref()).ok())
             .flatten();
-        let (annotation_matched, unavailable) = annotation_match(&rule, &headers, None, None, text);
+        let (annotation_matched, unavailable) =
+            annotation_match(&rule, &headers, None, None, text, compiled.as_ref());
         annotations.observe(&rule, annotation_matched, unavailable);
         if !rule.replacement_enabled() {
             continue;
@@ -654,8 +665,8 @@ pub(crate) fn apply_response_rules_with_bodyless(
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderName
         ) {
             for header in &mut headers {
-                if let Ok((value, changed)) = replace_text(&header.name, &rule) {
-                    if changed && valid_header_name(&value) {
+                if let Some(value) = replace_text_compiled(&header.name, &rule, compiled.as_ref()) {
+                    if valid_header_name(&value) {
                         // Legacy replacement keeps its frozen body representation.
                         // Do not annotate later bodies under changed encoding metadata.
                         if header.name.eq_ignore_ascii_case("content-encoding")
@@ -675,13 +686,17 @@ pub(crate) fn apply_response_rules_with_bodyless(
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderValue
         ) {
-            for header in &mut headers {
-                if let Ok((value, changed)) = replace_text(&header.value, &rule) {
-                    if changed && valid_header_value(&value) {
+            for (index, header) in headers.iter_mut().enumerate() {
+                if let Some(value) = replace_text_compiled(&header.value, &rule, compiled.as_ref())
+                {
+                    if valid_header_value(&value) {
                         if header.name.eq_ignore_ascii_case("content-encoding") {
                             body_annotation_eligible = false;
                         }
                         header.value = value;
+                        if let Some(raw) = raw_header_values.get_mut(index) {
+                            *raw = None;
+                        }
                         headers_changed = true;
                         matched = true;
                     }
@@ -689,17 +704,17 @@ pub(crate) fn apply_response_rules_with_bodyless(
             }
         }
 
-        if matches!(
-            rule.target,
-            MatchReplaceTarget::Any | MatchReplaceTarget::Body
-        ) {
+        if !known_bodyless
+            && matches!(
+                rule.target,
+                MatchReplaceTarget::Any | MatchReplaceTarget::Body
+            )
+        {
             if let Ok(text) = std::str::from_utf8(body_for_rules.as_ref()) {
-                if let Ok((value, changed)) = replace_text(text, &rule) {
-                    if changed {
-                        body_for_rules = Bytes::from(value);
-                        matched = true;
-                        body_changed = true;
-                    }
+                if let Some(value) = replace_text_compiled(text, &rule, compiled.as_ref()) {
+                    body_for_rules = Bytes::from(value);
+                    matched = true;
+                    body_changed = true;
                 }
             }
         }
@@ -715,7 +730,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
     if body_changed {
         body = body_for_rules;
         if decoded_body_for_rules.is_some() {
-            strip_content_encoding_records(&mut headers);
+            strip_content_encoding_records_with_raw(&mut headers, &mut raw_header_values);
         }
     }
 
@@ -723,7 +738,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
     // when only headers changed.
     let mut normalized_headers = false;
     if body_changed || (headers_changed && !known_bodyless) {
-        normalize_content_length_records(&mut headers, body.len());
+        normalize_content_length_records_with_raw(&mut headers, &mut raw_header_values, body.len());
         normalized_headers = true;
     }
 
@@ -733,7 +748,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
     {
         original_headers
     } else {
-        header_map(headers)
+        header_map_preserving_raw(headers, raw_header_values)
     };
 
     AppliedResponse {
@@ -751,6 +766,24 @@ fn decode_content_encoding_records(headers: &[HeaderRecord], body: &[u8]) -> Opt
 
 fn strip_content_encoding_records(headers: &mut Vec<HeaderRecord>) {
     headers.retain(|header| !header.name.eq_ignore_ascii_case("content-encoding"));
+}
+
+fn strip_content_encoding_records_with_raw(
+    headers: &mut Vec<HeaderRecord>,
+    raw_values: &mut Vec<Option<http::header::HeaderValue>>,
+) {
+    let mut write = 0;
+    for read in 0..headers.len() {
+        if !headers[read].name.eq_ignore_ascii_case("content-encoding") {
+            if write != read {
+                headers.swap(write, read);
+                raw_values.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    headers.truncate(write);
+    raw_values.truncate(write);
 }
 
 fn normalize_content_length_records(headers: &mut Vec<HeaderRecord>, body_len: usize) {
@@ -771,6 +804,35 @@ fn normalize_content_length_records(headers: &mut Vec<HeaderRecord>, body_len: u
     }
 }
 
+fn normalize_content_length_records_with_raw(
+    headers: &mut Vec<HeaderRecord>,
+    raw_values: &mut Vec<Option<http::header::HeaderValue>>,
+    body_len: usize,
+) {
+    let mut had_content_length = false;
+    let mut write = 0;
+    for read in 0..headers.len() {
+        if headers[read].name.eq_ignore_ascii_case("content-length") {
+            had_content_length = true;
+        } else {
+            if write != read {
+                headers.swap(write, read);
+                raw_values.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    headers.truncate(write);
+    raw_values.truncate(write);
+    if had_content_length {
+        headers.push(HeaderRecord {
+            name: "Content-Length".to_string(),
+            value: body_len.to_string(),
+        });
+        raw_values.push(None);
+    }
+}
+
 fn valid_header_name(value: &str) -> bool {
     http::HeaderName::from_bytes(value.as_bytes()).is_ok()
 }
@@ -779,39 +841,103 @@ fn valid_header_value(value: &str) -> bool {
     http::HeaderValue::from_str(value).is_ok()
 }
 
-fn replace_text(value: &str, rule: &MatchReplaceRule) -> Result<(String, bool)> {
+const REGEX_CACHE_CAP: usize = 128;
+const REGEX_CACHE_MAX_SINGLE_PATTERN_BYTES: usize = 16 * 1024;
+const REGEX_CACHE_MAX_TOTAL_PATTERN_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct BoundedRegexCache {
+    entries: HashMap<(String, bool, bool), Regex>,
+    total_pattern_bytes: usize,
+}
+
+thread_local! {
+    // Thread-local cache bounded by both entry count and pattern byte budget
+    // eliminates regex recompilation and mutex contention without letting
+    // oversized user patterns accumulate per worker thread.
+    static LOCAL_REGEX_CACHE: RefCell<BoundedRegexCache> =
+        RefCell::new(BoundedRegexCache::default());
+}
+
+fn compile_rule_regex(rule: &MatchReplaceRule) -> Option<Regex> {
+    if rule.search.is_empty() || (!rule.regex && rule.case_sensitive) {
+        return None;
+    }
+    cached_regex(&rule.search, rule.regex, rule.case_sensitive).ok()
+}
+
+fn cached_regex(search: &str, is_regex: bool, case_sensitive: bool) -> Result<Regex> {
+    if search.len() <= REGEX_CACHE_MAX_SINGLE_PATTERN_BYTES {
+        if let Some(regex) = LOCAL_REGEX_CACHE.with(|cell| {
+            cell.borrow()
+                .entries
+                .get(&(search.to_string(), is_regex, case_sensitive))
+                .cloned()
+        }) {
+            return Ok(regex);
+        }
+    }
+    let pattern = if is_regex {
+        Cow::Borrowed(search)
+    } else {
+        Cow::Owned(regex::escape(search))
+    };
+    let compiled = RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .build()?;
+    if search.len() <= REGEX_CACHE_MAX_SINGLE_PATTERN_BYTES {
+        LOCAL_REGEX_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.entries.len() >= REGEX_CACHE_CAP
+                || cache.total_pattern_bytes.saturating_add(search.len())
+                    > REGEX_CACHE_MAX_TOTAL_PATTERN_BYTES
+            {
+                cache.entries.clear();
+                cache.total_pattern_bytes = 0;
+            }
+            if cache
+                .entries
+                .insert(
+                    (search.to_string(), is_regex, case_sensitive),
+                    compiled.clone(),
+                )
+                .is_none()
+            {
+                cache.total_pattern_bytes = cache.total_pattern_bytes.saturating_add(search.len());
+            }
+        });
+    }
+    Ok(compiled)
+}
+
+fn replace_text_compiled(
+    value: &str,
+    rule: &MatchReplaceRule,
+    compiled: Option<&Regex>,
+) -> Option<String> {
     if rule.search.is_empty() {
-        return Ok((value.to_string(), false));
+        return None;
     }
 
     if rule.regex {
-        let regex = build_regex(rule)?;
-        let replaced = regex.replace_all(value, rule.replace.as_str()).into_owned();
-        let changed = replaced != value;
-        Ok((replaced, changed))
+        let regex = compiled?;
+        match regex.replace_all(value, rule.replace.as_str()) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(replaced) => (replaced != value).then_some(replaced),
+        }
     } else if rule.case_sensitive {
+        if !value.contains(&rule.search) {
+            return None;
+        }
         let replaced = value.replace(&rule.search, &rule.replace);
-        let changed = replaced != value;
-        Ok((replaced, changed))
+        (replaced != value).then_some(replaced)
     } else {
-        replace_case_insensitive(value, &rule.search, &rule.replace)
+        let regex = compiled?;
+        match regex.replace_all(value, regex::NoExpand(rule.replace.as_str())) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(replaced) => (replaced != value).then_some(replaced),
+        }
     }
-}
-
-fn replace_case_insensitive(value: &str, search: &str, replace: &str) -> Result<(String, bool)> {
-    let escaped = regex::escape(search);
-    let regex = RegexBuilder::new(&escaped).case_insensitive(true).build()?;
-    let replaced = regex
-        .replace_all(value, regex::NoExpand(replace))
-        .into_owned();
-    let changed = replaced != value;
-    Ok((replaced, changed))
-}
-
-fn build_regex(rule: &MatchReplaceRule) -> Result<Regex> {
-    Ok(RegexBuilder::new(&rule.search)
-        .case_insensitive(!rule.case_sensitive)
-        .build()?)
 }
 
 fn header_records(headers: HeaderMap) -> Vec<HeaderRecord> {
@@ -833,6 +959,27 @@ fn header_map(headers: Vec<HeaderRecord>) -> HeaderMap {
         ) {
             map.append(name, value);
         }
+    }
+    map
+}
+
+fn header_map_preserving_raw(
+    headers: Vec<HeaderRecord>,
+    raw_values: Vec<Option<http::header::HeaderValue>>,
+) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (header, raw) in headers.into_iter().zip(raw_values.into_iter()) {
+        let Ok(name) = http::HeaderName::from_bytes(header.name.as_bytes()) else {
+            continue;
+        };
+        let value = match raw {
+            Some(raw_value) => raw_value,
+            None => match http::HeaderValue::from_str(&header.value) {
+                Ok(parsed) => parsed,
+                Err(_) => continue,
+            },
+        };
+        map.append(name, value);
     }
     map
 }
@@ -1903,5 +2050,57 @@ mod tests {
         );
         assert!(!applied.traffic_changed);
         assert_eq!(applied.annotations.color.as_deref(), Some("blue"));
+    }
+
+    #[test]
+    fn prop_bodyless_response_never_fabricates_body_and_preserves_representation_cl_and_obs_text() {
+        for byte in 0x80u8..=0xfe {
+            let raw_obs = vec![b'v', b'-', byte, b'-', b'x'];
+            let mut headers = HeaderMap::new();
+            headers.insert("x-obs", http::HeaderValue::from_bytes(&raw_obs).unwrap());
+            headers.insert("x-edit", http::HeaderValue::from_static("before"));
+            headers.insert("content-length", http::HeaderValue::from_static("999"));
+            let rules = vec![
+                MatchReplaceRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    description: "edit header".into(),
+                    scope: MatchReplaceScope::Response,
+                    target: MatchReplaceTarget::HeaderValue,
+                    search: "before".into(),
+                    replace: "after".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    annotation_only_enabled: None,
+                    annotation_note: None,
+                    annotation_color: None,
+                },
+                MatchReplaceRule {
+                    id: Uuid::new_v4(),
+                    enabled: true,
+                    description: "empty regex body edit".into(),
+                    scope: MatchReplaceScope::Response,
+                    target: MatchReplaceTarget::Body,
+                    search: "^$".into(),
+                    replace: "FABRICATED".into(),
+                    regex: true,
+                    case_sensitive: true,
+                    annotation_only_enabled: None,
+                    annotation_note: None,
+                    annotation_color: None,
+                },
+            ];
+            let applied = apply_response_rules_with_bodyless(headers, Bytes::new(), rules, true);
+            assert!(applied.body.is_empty());
+            assert_eq!(
+                applied.headers.get("x-obs").unwrap().as_bytes(),
+                raw_obs.as_slice()
+            );
+            assert_eq!(
+                applied.headers.get("content-length").unwrap().as_bytes(),
+                b"999"
+            );
+            assert_eq!(applied.headers.get("x-edit").unwrap().as_bytes(), b"after");
+        }
     }
 }

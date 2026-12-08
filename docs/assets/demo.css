@@ -1,0 +1,2065 @@
+/* Interactive Sniper Workspace Demo — scoped strictly under .demo-section / .sd-*
+   Uses Sniper's real desktop dark palette (#131313 / #171717 / #1b1b1b / #c9a96e)
+   so visitors can experience Capture, Intercept, Map, Scan, Replay, Fuzzer, Scope,
+   Tools and Session Overview right in the browser without downloading. */
+
+.demo-section {
+  margin-block: 42px 0;
+}
+
+.demo-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  margin-bottom: 14px;
+}
+
+.demo-bar-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px 14px;
+}
+
+.demo-bar-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: .68rem;
+  font-weight: 700;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+.demo-bar-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #2f8f54;
+  flex-shrink: 0;
+}
+
+.demo-bar-hint {
+  font-size: .82rem;
+  color: var(--muted);
+}
+
+.demo-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.demo-preset-btn {
+  appearance: none;
+  border: 1px solid var(--rule);
+  background: rgba(48, 37, 29, .04);
+  color: var(--ink);
+  font: inherit;
+  font-size: .75rem;
+  font-weight: 550;
+  line-height: 1.2;
+  padding: 6px 11px;
+  cursor: pointer;
+  transition: background .12s ease, border-color .12s ease, color .12s ease;
+}
+
+.demo-preset-btn:hover {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+
+.demo-preset-btn.is-active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+
+.demo-preset-btn.demo-reset-btn {
+  border-style: dashed;
+  color: var(--muted);
+}
+
+.demo-preset-btn.demo-reset-btn:hover {
+  color: var(--paper);
+  border-style: solid;
+}
+
+.demo-preset-btn:focus-visible,
+.sd-app button:focus-visible,
+.sd-app input:focus-visible,
+.sd-app select:focus-visible,
+.sd-app textarea:focus-visible {
+  outline: 2px solid #c9a96e;
+  outline-offset: 1px;
+}
+
+.demo-caption {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 18px;
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: .72rem;
+}
+
+.demo-caption > span:first-child {
+  font-size: .64rem;
+  letter-spacing: .11em;
+  font-weight: 650;
+  text-transform: uppercase;
+}
+
+/* Tour card "Try live" link beside caption */
+.tour-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 3px;
+}
+
+.tour-card-head strong {
+  display: inline;
+  margin-bottom: 0;
+}
+
+.tour-try-btn {
+  appearance: none;
+  border: 1px solid var(--rule);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: .74rem;
+  font-weight: 650;
+  padding: 2px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background .12s ease, color .12s ease, border-color .12s ease;
+}
+
+.tour-try-btn:hover {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+}
+
+.tour-try-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* =========================================================================
+   Sniper Desktop App Shell (.sd-app)
+   ========================================================================= */
+
+.sd-app {
+  --sd-bg: #131313;
+  --sd-shell: #171717;
+  --sd-panel: #1b1b1b;
+  --sd-elevated: #202020;
+  --sd-soft: #262626;
+  --sd-code: #101010;
+  --sd-line: #303030;
+  --sd-line-strong: #3b3b3b;
+  --sd-text: #f1f1f1;
+  --sd-soft-text: #cacaca;
+  --sd-dim: #888888;
+  --sd-point: #c9a96e;
+  --sd-point-soft: rgba(201, 169, 110, .15);
+  --sd-point-border: rgba(201, 169, 110, .42);
+  --sd-toggle-on: #50b4dc;
+  --sd-toggle-run: #50c878;
+  --sd-toggle-warn: #e0a53f;
+  --sd-method: #73c991;
+  --sd-post: #d8a66c;
+  --sd-url: #6cb6d9;
+  --sd-sev-med: #d4c87a;
+  --sd-sev-low: #8cc8a0;
+  --sd-sev-info: #8a9bab;
+  --sd-sev-high: #e8b88a;
+  /* The app's own --mono and --sans stacks (web/styles.css), so text reads in
+     the same face as the screenshots on the same machine. */
+  --sd-mono: "JetBrains Mono", "D2Coding", "Nanum Gothic Coding", "Noto Sans Mono CJK KR", "Apple SD Gothic Neo", "Malgun Gothic", "SF Mono", Menlo, monospace;
+  --sd-sans: "IBM Plex Sans", "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Noto Sans KR", "Nanum Gothic", "Malgun Gothic", "Segoe UI", sans-serif;
+
+  background: var(--sd-bg);
+  color: var(--sd-text);
+  border: 1px solid #4e473c;
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 22px 48px rgba(30, 23, 17, .24);
+  font-family: var(--sd-sans);
+  font-size: 12px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  height: 700px;
+  text-align: left;
+  position: relative;
+}
+
+.sd-app *,
+.sd-app *::before,
+.sd-app *::after {
+  box-sizing: border-box;
+}
+
+.sd-app button,
+.sd-app input,
+.sd-app select,
+.sd-app textarea {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--sd-text);
+}
+
+.sd-app code {
+  font-family: var(--sd-mono);
+  font-size: 11px;
+}
+
+/* Shell grid: sidebar + main workspace */
+.sd-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+}
+
+/* Left Session Sidebar */
+.sd-sidebar {
+  width: 204px;
+  flex-shrink: 0;
+  background: var(--sd-shell);
+  border-right: 1px solid var(--sd-line);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: width .16s ease;
+}
+
+.sd-app.is-sidebar-collapsed .sd-sidebar {
+  width: 0;
+  border-right-width: 0;
+  box-shadow: none;
+  pointer-events: none;
+}
+
+.sd-sidebar-backdrop {
+  display: none;
+}
+
+.sd-sidebar-actions {
+  padding: 8px 10px 6px;
+  border-bottom: 1px solid var(--sd-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sd-sidebar-close {
+  display: none;
+  appearance: none;
+  border: 1px solid var(--sd-line-strong);
+  background: var(--sd-panel);
+  color: var(--sd-soft-text);
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  cursor: pointer;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.sd-sidebar-close:hover {
+  border-color: var(--sd-point-border);
+  color: var(--sd-text);
+}
+
+.sd-side-action {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--sd-soft-text);
+  text-align: left;
+  padding: 5px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.sd-side-action:hover {
+  background: rgba(255, 255, 255, .05);
+  color: var(--sd-text);
+}
+
+.sd-side-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 12px 4px;
+  color: var(--sd-dim);
+  font-size: 11px;
+}
+
+.sd-side-icon-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--sd-dim);
+  border-radius: 5px;
+  padding: 2px 5px;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.sd-side-icon-btn:hover,
+.sd-side-icon-btn.is-active {
+  color: var(--sd-point);
+  border-color: var(--sd-point-border);
+  background: var(--sd-point-soft);
+}
+
+.sd-sessions-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 8px 10px;
+}
+
+.sd-section-label {
+  font-size: 11px;
+  color: var(--sd-dim);
+  padding: 9px 6px 4px;
+  user-select: none;
+}
+
+.sd-section-label span {
+  font-size: 9px;
+  margin-left: 2px;
+}
+
+.sd-group-label {
+  font-size: 11.5px;
+  color: var(--sd-soft-text);
+  padding: 6px 2px 3px 6px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  user-select: none;
+}
+
+.sd-folder-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--sd-dim);
+}
+
+.sd-group-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.sd-group-add {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--sd-dim);
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.sd-group-add:hover {
+  color: var(--sd-text);
+  background: rgba(255, 255, 255, .06);
+}
+
+/* A group's sessions sit under its name, past the folder icon. */
+.sd-group-items {
+  padding-left: 12px;
+}
+
+.sd-session-row {
+  width: 100%;
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--sd-soft-text);
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin-bottom: 2px;
+  cursor: pointer;
+  display: grid;
+  grid-template-columns: 12px 1fr auto;
+  gap: 0 7px;
+  align-items: center;
+  text-align: left;
+}
+
+.sd-session-row:hover {
+  background: rgba(255, 255, 255, .04);
+}
+
+.sd-session-row.is-active {
+  background: #23221d;
+  border-color: rgba(201, 169, 110, .35);
+  color: var(--sd-text);
+}
+
+.sd-sess-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sd-toggle-run);
+  justify-self: center;
+}
+
+/* The app marks a session that is not receiving with nothing at all. */
+.sd-sess-dot.is-idle {
+  background: transparent;
+}
+
+.sd-sess-dot.is-cli {
+  width: auto;
+  height: auto;
+  background: none;
+  color: var(--sd-point);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.sd-sess-name {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sd-sess-sub {
+  grid-column: 2;
+  font-size: 10.5px;
+  color: var(--sd-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sd-sess-port {
+  grid-row: 1 / span 2;
+  grid-column: 3;
+  font-family: var(--sd-mono);
+  font-size: 10px;
+  color: var(--sd-dim);
+}
+
+/* Main right area */
+.sd-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Top Navigation Bar */
+.sd-topbar {
+  height: 38px;
+  flex-shrink: 0;
+  background: linear-gradient(180deg, #202020, #171717);
+  border-bottom: 1px solid var(--sd-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 8px;
+  gap: 8px;
+}
+
+.sd-nav-left {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sd-nav-left::-webkit-scrollbar {
+  display: none;
+}
+
+.sd-sidebar-toggle {
+  appearance: none;
+  border: 1px solid var(--sd-line-strong);
+  background: var(--sd-panel);
+  color: var(--sd-soft-text);
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 6px;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+.sd-sidebar-toggle:hover {
+  border-color: var(--sd-point-border);
+  color: var(--sd-text);
+}
+
+.sd-top-tab {
+  appearance: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--sd-soft-text);
+  height: 38px;
+  padding: 0 10px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sd-top-tab:hover {
+  color: var(--sd-text);
+}
+
+.sd-top-tab.is-active {
+  color: var(--sd-point);
+  border-bottom-color: var(--sd-point);
+}
+
+.sd-top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  height: 100%;
+}
+
+.sd-proxy-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--sd-mono);
+  font-size: 10.5px;
+  color: var(--sd-toggle-run);
+  white-space: nowrap;
+}
+
+.sd-proxy-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sd-toggle-run);
+}
+
+.sd-ver-tag {
+  font-family: var(--sd-mono);
+  font-size: 10.5px;
+  color: var(--sd-dim);
+}
+
+.sd-browser-btn {
+  appearance: none;
+  border: 1px solid var(--sd-line-strong);
+  background: var(--sd-elevated);
+  color: var(--sd-text);
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sd-browser-btn:hover {
+  border-color: var(--sd-point);
+  color: var(--sd-point);
+}
+
+.sd-brand-ribbon {
+  height: 100%;
+  background: #d8b86f;
+  color: #1a1610;
+  font-family: Bungee, Impact, sans-serif;
+  font-size: 11.5px;
+  letter-spacing: .12em;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 16px 0 22px;
+  clip-path: polygon(16% 0, 100% 0, 100% 100%, 0 100%);
+  user-select: none;
+}
+
+/* Sub-tab bar */
+.sd-subbar {
+  height: 33px;
+  flex-shrink: 0;
+  background: var(--sd-shell);
+  border-bottom: 1px solid var(--sd-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  gap: 12px;
+}
+
+.sd-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sd-subtabs::-webkit-scrollbar {
+  display: none;
+}
+
+.sd-subtab {
+  appearance: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--sd-soft-text);
+  height: 33px;
+  padding: 0 10px;
+  cursor: pointer;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.sd-subtab:hover {
+  color: var(--sd-text);
+}
+
+.sd-subtab.is-active {
+  color: var(--sd-point);
+  border-bottom-color: var(--sd-point);
+}
+
+.sd-badge-count {
+  background: #6b2b2f;
+  color: #f4c7cb;
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.sd-badge-count.is-gold {
+  background: rgba(201, 169, 110, .2);
+  color: var(--sd-point);
+}
+
+/* Workspace view container */
+.sd-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--sd-bg);
+}
+
+/* Shared Toolbar controls */
+.sd-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  background: var(--sd-panel);
+  border-bottom: 1px solid var(--sd-line);
+  flex-shrink: 0;
+}
+
+.sd-meta-text {
+  color: var(--sd-dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.sd-input,
+.sd-select {
+  height: 26px;
+  background: var(--sd-code);
+  border: 1px solid var(--sd-line-strong);
+  border-radius: 5px;
+  padding: 0 9px;
+  color: var(--sd-text);
+  min-width: 0;
+}
+
+.sd-input::placeholder {
+  color: #666;
+}
+
+.sd-input.sd-grow {
+  flex: 1;
+  min-width: 110px;
+}
+
+.sd-btn {
+  appearance: none;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid var(--sd-line-strong);
+  background: var(--sd-elevated);
+  color: var(--sd-soft-text);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.sd-btn:hover {
+  background: var(--sd-soft);
+  color: var(--sd-text);
+}
+
+.sd-btn:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+.sd-btn.is-primary {
+  background: rgba(201, 169, 110, .18);
+  border-color: var(--sd-point);
+  color: var(--sd-point);
+  font-weight: 600;
+}
+
+.sd-btn.is-primary:hover {
+  background: rgba(201, 169, 110, .28);
+  color: #f3dfb5;
+}
+
+.sd-btn.is-on {
+  border-color: var(--sd-toggle-on);
+  color: var(--sd-toggle-on);
+  background: rgba(80, 180, 220, .08);
+}
+
+.sd-btn.is-run {
+  border-color: var(--sd-toggle-run);
+  color: var(--sd-toggle-run);
+  background: rgba(80, 200, 120, .08);
+}
+
+.sd-btn.is-danger {
+  border-color: #7c454d;
+  color: #e2a4ad;
+}
+
+.sd-btn.is-danger:hover {
+  background: rgba(201, 100, 115, .18);
+}
+
+.sd-switch {
+  appearance: none;
+  width: 34px;
+  height: 18px;
+  border-radius: 999px;
+  background: #333;
+  border: 1px solid #484848;
+  position: relative;
+  cursor: pointer;
+  transition: background .15s ease;
+  flex-shrink: 0;
+}
+
+.sd-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #bbb;
+  transition: transform .15s ease, background .15s ease;
+}
+
+.sd-switch.is-checked {
+  background: var(--sd-point);
+  border-color: var(--sd-point);
+}
+
+.sd-switch.is-checked::after {
+  transform: translateX(16px);
+  background: #171717;
+}
+
+/* Tables */
+.sd-table-wrap {
+  flex: 1;
+  min-height: 120px;
+  overflow: auto;
+  background: var(--sd-bg);
+}
+
+.sd-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.sd-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: linear-gradient(180deg, #242424, #1d1d1d);
+  color: var(--sd-dim);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  text-align: left;
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--sd-line);
+  border-right: 1px solid #262626;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.sd-table th.is-sortable {
+  cursor: pointer;
+}
+
+.sd-table th.is-sortable:hover {
+  color: var(--sd-point);
+}
+
+.sd-table td {
+  padding: 5px 9px;
+  border-bottom: 1px solid #1f1f1f;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--sd-soft-text);
+}
+
+.sd-table tbody tr {
+  cursor: pointer;
+}
+
+.sd-table tbody tr:hover {
+  background: rgba(255, 255, 255, .035);
+}
+
+/* The app outlines the selected row in the point colour over its tint. */
+.sd-table tbody tr.is-selected {
+  background: rgba(201, 169, 110, .2);
+  color: var(--sd-text);
+  outline: 1px solid var(--sd-point-border);
+  outline-offset: -1px;
+}
+
+.sd-table tbody tr.is-selected td {
+  color: var(--sd-text);
+}
+
+.sd-table tbody tr.tag-amber {
+  background: rgba(201, 150, 70, .14);
+}
+.sd-table tbody tr.tag-amber.is-selected {
+  background: rgba(201, 150, 70, .28);
+}
+.sd-table tbody tr.tag-red {
+  background: rgba(205, 85, 95, .14);
+}
+.sd-table tbody tr.tag-green {
+  background: rgba(80, 190, 120, .12);
+}
+.sd-table tbody tr.tag-blue {
+  background: rgba(80, 165, 220, .13);
+}
+
+/* Method and status colours are the app's .method-pill and .status-pill-row
+   (web/styles.css). Scoped as deep as the selected row's rule so neither the
+   cell's own colour nor the selection's wins. */
+.sd-table tbody tr td.sd-m-get,
+.sd-m-get { color: #eceff3; font-weight: 600; }
+.sd-table tbody tr td.sd-m-post,
+.sd-m-post { color: #c7a275; font-weight: 600; }
+.sd-table tbody tr td.sd-m-opt,
+.sd-m-opt { color: #eceff3; font-weight: 600; }
+.sd-table tbody tr td.sd-m-put,
+.sd-m-put { color: #9db3cb; font-weight: 600; }
+.sd-table tbody tr td.sd-m-del,
+.sd-m-del { color: #c9979f; font-weight: 600; }
+
+.sd-table tbody tr td.sd-st-2xx,
+.sd-st-2xx { color: #b0bac6; font-weight: 600; }
+.sd-table tbody tr td.sd-st-3xx,
+.sd-st-3xx { color: #9db3cb; font-weight: 600; }
+.sd-table tbody tr td.sd-st-4xx,
+.sd-st-4xx { color: #c7a275; font-weight: 600; }
+.sd-table tbody tr td.sd-st-5xx,
+.sd-st-5xx { color: #c9979f; font-weight: 600; }
+
+.sd-mod-pill {
+  display: inline-block;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--sd-point-soft);
+  border: 1px solid var(--sd-point-border);
+  color: var(--sd-point);
+}
+
+/* Split Request / Response Inspector */
+.sd-split-pane {
+  height: 270px;
+  flex-shrink: 0;
+  border-top: 1px solid var(--sd-line-strong);
+  display: flex;
+  min-height: 0;
+  background: var(--sd-panel);
+}
+
+.sd-split-cols {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.sd-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--sd-line);
+}
+
+.sd-pane:last-child {
+  border-right: 0;
+}
+
+.sd-pane-head {
+  height: 30px;
+  flex-shrink: 0;
+  padding: 0 10px;
+  background: var(--sd-panel);
+  border-bottom: 1px solid var(--sd-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sd-pane-title {
+  font-weight: 600;
+  color: var(--sd-text);
+  font-size: 11.5px;
+}
+
+.sd-mode-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sd-mode-tab {
+  appearance: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--sd-dim);
+  height: 30px;
+  padding: 0 7px;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.sd-mode-tab:hover {
+  color: var(--sd-text);
+}
+
+.sd-mode-tab.is-active {
+  color: var(--sd-point);
+  border-bottom-color: var(--sd-point);
+}
+
+.sd-code-box {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--sd-code);
+  font-family: var(--sd-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  padding: 6px 0;
+}
+
+.sd-code-line {
+  display: flex;
+  padding: 0 10px 0 0;
+  min-height: 1.5em;
+}
+
+.sd-code-line.is-highlight {
+  background: rgba(201, 169, 110, .22);
+}
+
+.sd-ln {
+  width: 34px;
+  flex-shrink: 0;
+  text-align: right;
+  padding-right: 10px;
+  color: rgba(255, 255, 255, .26);
+  user-select: none;
+}
+
+.sd-lc {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: #cdd2da;
+}
+
+/* Token colours are the app's (--token-* and .token-json-* in web/styles.css). */
+.sd-tok-method { color: #73c991; }
+.sd-tok-ver { color: #808898; }
+.sd-tok-hdr { color: #c9a96e; }
+.sd-tok-url { color: #6cb6d9; }
+.sd-tok-key { color: #c9a96e; }
+.sd-tok-str { color: #e8e8e8; }
+.sd-tok-num { color: #c7a275; }
+.sd-tok-hit { background: rgba(132, 151, 173, .42); box-shadow: inset 0 0 0 1px rgba(170, 190, 214, .72); color: #f5f8fb; border-radius: 4px; padding: 0 1px; }
+
+.sd-pane-foot {
+  height: 28px;
+  flex-shrink: 0;
+  padding: 0 8px;
+  background: var(--sd-panel);
+  border-top: 1px solid var(--sd-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sd-pane-foot input {
+  height: 21px;
+  flex: 1;
+  min-width: 68px;
+  max-width: 165px;
+  background: var(--sd-code);
+  border: 1px solid var(--sd-line);
+  border-radius: 4px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.sd-pane-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sd-mini-btn {
+  appearance: none;
+  border: 1px solid var(--sd-line-strong);
+  background: var(--sd-elevated);
+  color: var(--sd-soft-text);
+  border-radius: 4px;
+  height: 21px;
+  padding: 0 7px;
+  cursor: pointer;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.sd-mini-btn:hover {
+  border-color: var(--sd-point);
+  color: var(--sd-point);
+}
+
+/* Right vertical Inspector/Notes strip */
+.sd-notes-rail {
+  width: 28px;
+  flex-shrink: 0;
+  background: var(--sd-shell);
+  border-left: 1px solid var(--sd-line);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 8px;
+  gap: 10px;
+}
+
+.sd-rail-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--sd-dim);
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  cursor: pointer;
+  font-size: 10.5px;
+  padding: 6px 2px;
+  letter-spacing: .04em;
+}
+
+.sd-rail-btn.is-active,
+.sd-rail-btn:hover {
+  color: var(--sd-point);
+}
+
+.sd-notes-drawer {
+  width: 210px;
+  flex-shrink: 0;
+  background: var(--sd-panel);
+  border-left: 1px solid var(--sd-line);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.sd-color-row {
+  display: flex;
+  gap: 6px;
+}
+
+.sd-color-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+
+.sd-color-dot.is-active {
+  border-color: #fff;
+}
+
+.sd-textarea {
+  width: 100%;
+  flex: 1;
+  min-height: 90px;
+  background: var(--sd-code);
+  border: 1px solid var(--sd-line-strong);
+  border-radius: 5px;
+  padding: 8px 10px;
+  font-family: var(--sd-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  resize: none;
+  color: #e6e8ec;
+}
+
+/* =========================================================================
+   Intercept View
+   ========================================================================= */
+
+.sd-intercept-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 340px 1fr;
+  gap: 10px;
+  padding: 10px;
+  overflow: hidden;
+}
+
+.sd-card {
+  background: var(--sd-panel);
+  border: 1px solid var(--sd-line);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sd-card-head {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--sd-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sd-card-body {
+  flex: 1;
+  min-height: 0;
+  padding: 10px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* =========================================================================
+   Service Map & Flow View
+   ========================================================================= */
+
+.sd-map-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 295px;
+  overflow: hidden;
+}
+
+.sd-map-canvas-wrap {
+  position: relative;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 1px 1px, rgba(255, 255, 255, .04) 1px, transparent 0) 0 0 / 22px 22px,
+    var(--sd-bg);
+  display: flex;
+  flex-direction: column;
+}
+
+.sd-map-stage {
+  flex: 1;
+  position: relative;
+  overflow: auto;
+  min-height: 0;
+}
+
+.sd-map-world {
+  position: relative;
+  width: 680px;
+  height: 410px;
+  margin: 18px auto;
+  transform-origin: top center;
+  transition: transform .15s ease;
+}
+
+.sd-map-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.sd-map-node {
+  position: absolute;
+  width: 174px;
+  padding: 9px 11px;
+  background: var(--sd-panel);
+  border: 1px solid var(--sd-line-strong);
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color .12s ease, box-shadow .12s ease;
+}
+
+.sd-map-node:hover {
+  border-color: rgba(201, 169, 110, .65);
+}
+
+.sd-map-node.is-selected {
+  border-color: var(--sd-point);
+  box-shadow: 0 0 0 1px rgba(201, 169, 110, .4), 0 8px 22px rgba(0, 0, 0, .45);
+  background: #211f19;
+}
+
+.sd-map-node.is-client {
+  width: 148px;
+  background: #171717;
+}
+
+.sd-node-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sd-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sd-node-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.sd-tag {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid #383838;
+  background: #242424;
+  color: var(--sd-soft-text);
+}
+
+.sd-tag.is-auth { border-color: #355469; color: #8bc5e8; background: rgba(80, 180, 220, .09); }
+.sd-tag.is-warn { border-color: #6b434b; color: #e2a4ad; background: rgba(205, 95, 110, .1); }
+
+.sd-node-sub {
+  margin-top: 5px;
+  font-size: 10px;
+  color: var(--sd-dim);
+}
+
+.sd-map-legend {
+  padding: 7px 12px;
+  border-top: 1px solid var(--sd-line);
+  background: var(--sd-shell);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--sd-dim);
+}
+
+.sd-map-inspector {
+  border-left: 1px solid var(--sd-line);
+  background: var(--sd-panel);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sd-map-ins-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sd-ep-row {
+  width: 100%;
+  appearance: none;
+  border: 1px solid var(--sd-line);
+  background: var(--sd-shell);
+  border-radius: 5px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  margin-bottom: 4px;
+}
+
+.sd-ep-row:hover {
+  border-color: var(--sd-point-border);
+}
+
+/* Flow Sequence Diagram */
+.sd-flow-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 16px;
+}
+
+.sd-flow-lanes {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.sd-flow-lane-head {
+  background: var(--sd-panel);
+  border: 1px solid var(--sd-line-strong);
+  border-radius: 6px;
+  padding: 7px 8px;
+  text-align: center;
+}
+
+.sd-flow-lane-head.is-focus {
+  border-color: var(--sd-point);
+  background: #211f19;
+}
+
+.sd-flow-group {
+  border: 1px solid var(--sd-line);
+  border-left: 2px solid var(--sd-point);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .015);
+  padding: 8px 10px;
+  margin-bottom: 10px;
+}
+
+.sd-flow-group-title {
+  font-size: 10px;
+  font-family: var(--sd-mono);
+  color: var(--sd-dim);
+  margin-bottom: 6px;
+  text-transform: uppercase;
+}
+
+.sd-flow-step {
+  width: 100%;
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 4px 6px;
+  border-radius: 4px;
+  display: grid;
+  grid-template-columns: 44px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.sd-flow-step:hover {
+  background: rgba(201, 169, 110, .12);
+  border-color: var(--sd-point-border);
+}
+
+.sd-flow-arrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--sd-mono);
+  font-size: 11px;
+}
+
+.sd-flow-line {
+  flex: 1;
+  height: 1px;
+  background: #4e6c82;
+  position: relative;
+}
+
+.sd-flow-line.is-redirect {
+  background: repeating-linear-gradient(90deg, #c9a96e 0 5px, transparent 5px 9px);
+}
+
+/* =========================================================================
+   Replay, Fuzzer, Active Scan, Findings, Tools, Scope, Session Overview
+   ========================================================================= */
+
+.sd-replay-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--sd-shell);
+  border-bottom: 1px solid var(--sd-line);
+  flex-shrink: 0;
+}
+
+.sd-replay-tab-list {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+/* Matches the app's tab: a rounded pill whose × is a button of its own, red
+   when pinned the way web/styles.css paints .replay-tab.pinned. */
+.sd-replay-tab {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 26px;
+  border: 1px solid var(--sd-line-strong);
+  border-radius: 7px;
+  background: var(--sd-panel);
+  color: var(--sd-soft-text);
+  font-size: 11.5px;
+}
+
+.sd-replay-tab.is-active {
+  background: #231e18;
+  border-color: var(--sd-point-border);
+  color: var(--sd-text);
+}
+
+.sd-replay-tab.is-pinned {
+  border-color: rgba(180, 80, 80, 0.25);
+  background: rgba(180, 80, 80, 0.06);
+  color: #a08080;
+}
+
+.sd-replay-tab.is-pinned.is-active {
+  border-color: rgba(200, 90, 90, 0.5);
+  background: rgba(200, 90, 90, 0.18);
+  color: var(--sd-text);
+}
+
+.sd-replay-tab-name,
+.sd-replay-tab-close {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  height: 100%;
+  font: inherit;
+}
+
+.sd-replay-tab-name {
+  padding: 0 9px;
+  white-space: nowrap;
+}
+
+.sd-replay-tab-pin {
+  margin-right: 5px;
+  font-size: 10px;
+}
+
+.sd-replay-tab-close {
+  width: 24px;
+  border-left: 1px solid rgba(255, 255, 255, 0.05);
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0.75;
+}
+
+.sd-replay-tab-close:hover {
+  opacity: 1;
+  border-radius: 0 6px 6px 0;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.sd-icon-btn {
+  appearance: none;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--sd-line-strong);
+  border-radius: 6px;
+  background: var(--sd-panel);
+  color: var(--sd-soft-text);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.sd-icon-btn:hover {
+  color: var(--sd-text);
+}
+
+.sd-replay-host {
+  flex: 0 1 300px;
+  min-width: 120px;
+}
+
+/* The request editor: highlighted lines with a transparent textarea laid over
+   them. Both use the code box's font, line height and gutter so a wrapped line
+   breaks at the same column in each. */
+.sd-editor {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--sd-code);
+}
+
+.sd-editor-inner {
+  position: relative;
+  min-height: 100%;
+  font-family: var(--sd-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.sd-editor-hl {
+  padding: 6px 0;
+  pointer-events: none;
+}
+
+/* A search hit's padding, or a bolder weight in a proportional face, would
+   push the rest of its line past the caret. */
+.sd-editor-hl .sd-tok-hit {
+  padding: 0;
+}
+
+.sd-editor-hl * {
+  font-weight: inherit;
+}
+
+/* Scoped under .sd-app to outrank its textarea rule, whose 12px font and
+   visible colour would put a second copy of the text beside the first. */
+.sd-app .sd-editor-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 6px 10px 6px 34px;
+  border: 0;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: transparent;
+  caret-color: #e6e8ec;
+  font: inherit;
+  outline-offset: -2px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.sd-editor-input::selection {
+  background: rgba(201, 169, 110, 0.32);
+}
+
+.sd-replay-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.sd-fuzzer-top {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 10px;
+  padding: 10px 10px 0;
+  height: 225px;
+  flex-shrink: 0;
+}
+
+.sd-scan-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 270px 1fr 295px;
+  gap: 10px;
+  padding: 10px;
+  overflow: hidden;
+}
+
+.sd-tools-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 1.25fr;
+  gap: 10px;
+  padding: 10px;
+  overflow: hidden;
+}
+
+.sd-tool-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sd-tool-pill {
+  appearance: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--sd-dim);
+  padding: 4px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.sd-tool-pill:hover {
+  color: var(--sd-text);
+}
+
+.sd-tool-pill.is-active {
+  color: var(--sd-point);
+  border-bottom-color: var(--sd-point);
+}
+
+.sd-kv-row {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px solid #242424;
+  align-items: start;
+}
+
+.sd-kv-row:last-child {
+  border-bottom: 0;
+}
+
+.sd-kv-label {
+  color: var(--sd-dim);
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sd-kv-val {
+  font-family: var(--sd-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: #e4e6ea;
+}
+
+/* Findings badges */
+.sd-sev {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid;
+  letter-spacing: .04em;
+}
+.sd-sev.sev-high { color: var(--sd-sev-high); border-color: rgba(232, 184, 138, .45); background: rgba(232, 184, 138, .12); }
+.sd-sev.sev-medium { color: var(--sd-sev-med); border-color: rgba(212, 200, 122, .45); background: rgba(212, 200, 122, .12); }
+.sd-sev.sev-low { color: var(--sd-sev-low); border-color: rgba(140, 200, 160, .45); background: rgba(140, 200, 160, .12); }
+.sd-sev.sev-info { color: var(--sd-sev-info); border-color: rgba(138, 155, 171, .45); background: rgba(138, 155, 171, .12); }
+
+.sd-evidence-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: #171612;
+  border-top: 1px solid var(--sd-line);
+  border-bottom: 1px solid var(--sd-line);
+  font-size: 11.5px;
+  color: var(--sd-soft-text);
+  flex-shrink: 0;
+}
+
+.sd-evidence-pill {
+  border: 1px solid var(--sd-point-border);
+  background: var(--sd-point-soft);
+  color: var(--sd-point);
+  border-radius: 4px;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+/* Session Overview & Scope */
+.sd-overview-wrap {
+  flex: 1;
+  overflow: auto;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.sd-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+}
+
+.sd-kpi {
+  background: var(--sd-panel);
+  border: 1px solid var(--sd-line);
+  border-radius: 8px;
+  padding: 13px 15px;
+}
+
+.sd-kpi-val {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--sd-text);
+  letter-spacing: -.02em;
+}
+
+.sd-kpi-sub {
+  font-size: 11px;
+  color: var(--sd-dim);
+  margin-top: 2px;
+}
+
+.sd-overview-cols {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 18px;
+}
+
+.sd-section-h {
+  font-size: 11.5px;
+  color: var(--sd-dim);
+  margin-bottom: 8px;
+  font-weight: 500;
+}
+
+.sd-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--sd-line-strong);
+  background: var(--sd-panel);
+  color: var(--sd-text);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-family: var(--sd-mono);
+  font-size: 11px;
+  margin: 0 6px 6px 0;
+}
+
+.sd-chip button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--sd-dim);
+  cursor: pointer;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.sd-chip button:hover {
+  color: #e89aa2;
+}
+
+/* Bottom Event Log Drawer */
+.sd-eventbar {
+  flex-shrink: 0;
+  background: var(--sd-shell);
+  border-top: 1px solid var(--sd-line);
+}
+
+.sd-eventbar-toggle {
+  width: 100%;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--sd-soft-text);
+  height: 28px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.sd-eventbar-toggle:hover {
+  background: rgba(255, 255, 255, .03);
+}
+
+.sd-eventbar-list {
+  max-height: 112px;
+  overflow-y: auto;
+  border-top: 1px solid var(--sd-line);
+  padding: 6px 12px;
+  font-family: var(--sd-mono);
+  font-size: 10.5px;
+  color: var(--sd-dim);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sd-event-entry strong {
+  color: var(--sd-point);
+  font-weight: 600;
+}
+
+/* Toast notification inside app */
+.sd-toast {
+  position: absolute;
+  bottom: 38px;
+  right: 16px;
+  z-index: 20;
+  background: #24211b;
+  border: 1px solid var(--sd-point);
+  color: var(--sd-text);
+  padding: 7px 12px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .5);
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+  transition: opacity .16s ease, transform .16s ease;
+}
+
+.sd-toast.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Responsive adjustments */
+@media (max-width: 1120px) {
+  .sd-sidebar {
+    width: 178px;
+  }
+  .sd-top-tab {
+    padding: 0 8px;
+  }
+  .sd-ver-tag {
+    display: none;
+  }
+  .sd-scan-grid {
+    grid-template-columns: 230px 1fr;
+  }
+  .sd-scan-grid > :last-child {
+    display: none;
+  }
+}
+
+@media (max-width: 980px) {
+  .sd-proxy-pill {
+    display: none;
+  }
+  .sd-brand-ribbon {
+    padding: 0 12px 0 17px;
+    font-size: 10.5px;
+  }
+}
+
+@media (max-width: 860px) {
+  .sd-app {
+    height: 760px;
+  }
+  .sd-sidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 224px;
+    max-width: 82%;
+    z-index: 15;
+    box-shadow: 10px 0 30px rgba(0, 0, 0, .55);
+  }
+  .sd-sidebar-close {
+    display: inline-flex;
+  }
+  .sd-sidebar-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 14;
+    background: rgba(0, 0, 0, .48);
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+  }
+}
+
+@media (max-width: 760px) {
+  .sd-app {
+    height: 800px;
+  }
+  .sd-brand-ribbon {
+    display: none;
+  }
+  .sd-browser-btn {
+    padding: 0 7px;
+    font-size: 10.5px;
+  }
+  .sd-table {
+    min-width: 560px;
+  }
+  .sd-pane-foot input {
+    max-width: none;
+  }
+  .sd-replay-host {
+    flex: 1 1 100%;
+  }
+  .sd-split-cols,
+  .sd-replay-split,
+  .sd-intercept-grid,
+  .sd-fuzzer-top,
+  .sd-tools-grid,
+  .sd-map-grid,
+  .sd-scan-grid {
+    grid-template-columns: 1fr;
+  }
+  .sd-fuzzer-top {
+    height: auto;
+  }
+  .sd-split-pane {
+    height: 330px;
+  }
+  .sd-kpi-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .sd-overview-cols {
+    grid-template-columns: 1fr;
+  }
+  .sd-map-inspector {
+    border-left: 0;
+    border-top: 1px solid var(--sd-line);
+    max-height: 220px;
+  }
+}
+
+/* The app sets the response side's code a shade lighter than the request's. */
+.sd-pane + .sd-pane .sd-code-box {
+  background: #141414;
+}
+
+.sd-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  color: var(--sd-dim);
+  text-align: center;
+}
+
+.sd-empty-state strong {
+  color: var(--sd-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.demo-notice {
+  margin: -6px 0 12px;
+  color: var(--muted);
+  font-size: .76rem;
+}

@@ -4075,9 +4075,6 @@
     function relationshipSourceMarkup(source, result, kind) {
       return `<p class="service-map-overlay-source">${escape(source.method)} ${escape(source.origin)}${escape(source.path)}</p><p class="service-map-muted">Sequence ${escape(source.sequence)} · Captured ${escape(source.startedAt)} · ${kind === "link" ? "Response Link headers" : "Body URL references"} · ${result.complete ? "Complete" : "Partial"} inspection</p>`;
     }
-    function relationshipsMarkup() {
-      return `<section class="service-map-body-references service-map-retained-relationships" aria-label="Retained relationships"><h4>Retained relationships</h4><label class="service-map-relationship-kind">Inspect source<select data-service-relationship-kind="select" data-service-focus="relationships:kind" aria-label="Retained relationship source"><option value="body" ${state.relationshipKind === "body" ? "selected" : ""}>Body URL references</option><option value="link" ${state.relationshipKind === "link" ? "selected" : ""}>Response Link headers</option></select></label>${state.relationshipKind === "link" ? linkDeclarationsMarkup() : bodyReferencesMarkup()}</section>`;
-    }
     function linkObservationsMarkup(observations) {
       return `<ul class="service-map-body-reference-list" aria-label="Retained Link declarations">${observations.map((item) => `<li><span class="service-map-body-reference-origin">${escape(item.target_origin)}</span><span>${escape(LINK_RELATIONS[item.relation].label)}</span></li>`).join("")}</ul>`;
     }
@@ -4127,19 +4124,6 @@
       replace(els.overlayStatus, `${state.relationLayers.length ? `<details class="service-map-collection"><summary data-service-focus="relations:collection">Shown inspections · ${state.relationLayers.length} / ${MAX_RELATION_LAYERS}</summary>${state.relationLayers.map((layer) => `<section class="service-map-collection-entry"><strong>${layer.kind === "peer" ? "Recorded address observations" : layer.kind === "link" ? "Response Link declarations" : "Literal body URL references"}</strong>${overlayProvenanceMarkup(layer)}<div class="service-map-overlay-actions"><button class="secondary-action" type="button" ${layer.kind === "peer" ? `data-service-peer-origin="${escape(layer.source.origin)}" data-service-peer-evidence="${escape(layer.source.evidenceId)}"` : `data-service-relation-origin="${escape(layer.source.origin)}" data-service-relation-evidence="${escape(layer.source.evidenceId)}"`} data-service-focus="source:${escape(layerKey(layer))}">View inspected source</button><button class="secondary-action" type="button" data-service-remove-inspection="${escape(layerKey(layer))}" data-service-focus="remove:${escape(layerKey(layer))}">Remove inspection</button></div></section>`).join("")}<button class="secondary-action" type="button" data-service-clear-body-references="clear" data-service-focus="relations:clear">Clear all inspections</button></details>` : ""}${state.bodyOverlayNotice ? `<p role="status">${escape(state.bodyOverlayNotice)}</p>` : ""}`);
       const details = els.overlayStatus.querySelector?.(".service-map-collection");
       if (details && open !== undefined) details.open = open;
-    }
-    function socketPeerMarkup() {
-      const peer = state.socketPeer;
-      if (!peer || peer.status === "not_recorded" || peer.status === "unsupported") return "";
-      const heading = '<h4>Upstream socket peer</h4>';
-      let content;
-      if (peer.status === "invalid") content = '<p class="service-map-error">Socket peer details could not be verified for this read.</p>';
-      else {
-        const route = { direct: "Direct", http_proxy: "HTTP proxy", socks_proxy: "SOCKS proxy", unknown: "Unknown" }[peer.route];
-        const address = peer.status === "observed" ? `${peer.ip.includes(":") ? `[${peer.ip}]` : peer.ip}:${peer.port}` : "Unavailable at response headers";
-        content = `<dl><dt>Observed socket peer</dt><dd>${escape(address)}</dd><dt>Route used</dt><dd>${escape(route)}</dd><dt>Response headers observed at</dt><dd>${escape(peer.observedAt)}</dd></dl>`;
-      }
-      return `<section class="service-map-socket-peer" aria-label="Upstream socket peer">${heading}${content}</section>${usableSocketPeer(peer) || state.peerMatches ? peerMatchesMarkup() : ""}`;
     }
     function technologyMarkup(items, origin = null, sourceRow = null) {
       if (!items.length) return "";

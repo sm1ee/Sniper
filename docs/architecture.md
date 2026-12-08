@@ -1,5 +1,7 @@
 # Sniper Architecture
 
+**English** · [한국어](ko/architecture.md) · [日本語](ja/architecture.md) · [简体中文](zh-cn/architecture.md) · [Español](es/architecture.md)
+
 ## Design
 
 Sniper is a local traffic proxy built around direct capture:

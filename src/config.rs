@@ -326,13 +326,8 @@ fn persist_startup_settings(path: &Path, snapshot: &StartupSettingsSnapshot) -> 
     }
     crate::platform::rename(&tmp_path, path)
         .with_context(|| format!("failed to replace startup settings {}", path.display()))?;
-    sync_directory(parent, "startup settings directory")?;
+    crate::platform::sync_directory_with_context(parent, "startup settings directory")?;
     Ok(())
-}
-
-fn sync_directory(path: &Path, label: &str) -> Result<()> {
-    crate::platform::sync_directory(path)
-        .with_context(|| format!("failed to sync {label} {}", path.display()))
 }
 
 fn parse_bind_socket_addr(bind_host: &str, port: u16) -> Result<SocketAddr> {
