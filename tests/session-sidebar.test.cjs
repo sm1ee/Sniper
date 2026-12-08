@@ -138,10 +138,27 @@ test("a session that an agent moves to another group, into one or out of one is 
 test("a hidden sidebar draws nothing and its button offers to show it", () => {
   const f = fixture({ sessions: [session("a", "01")], activeId: "a", hidden: true });
   f.context.renderSessionSidebar();
-  assert.equal(f.els.sessionSidebar.classList.contains("hidden"), true);
+  // Slid out of sight, not taken out of the page: that would end it in one frame.
+  assert.equal(f.els.sessionSidebar.classList.contains("is-collapsed"), true);
+  assert.equal(f.els.sessionSidebar.classList.contains("hidden"), false);
   assert.equal(f.els.sessionSidebarList.innerHTML, "");
   assert.equal(f.els.sessionSidebarToggle.getAttribute("aria-expanded"), "false");
   assert.equal(f.els.sessionSidebarToggle.getAttribute("aria-label"), "Show sessions");
+  f.state.sessionSidebarHidden = false;
+  f.context.renderSessionSidebar();
+  assert.equal(f.els.sessionSidebar.classList.contains("is-collapsed"), false);
+});
+
+// Before the saved settings arrive the list is drawn as shown. Had it been on
+// screen then, it would slide away each time the window opened.
+test("the session list first shows in its saved state", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  assert.match(html, /<nav class="session-sidebar hidden" id="sessionSidebar"/);
+  const init = appSource.match(/^async function init\(\) \{[^]*?^\}/m)[0];
+  const loaded = init.indexOf("await loadUiSettings();");
+  const shown = init.indexOf('els.sessionSidebar.classList.remove("hidden");');
+  assert.ok(loaded >= 0 && shown > loaded, "shown once the saved settings are applied");
+  assert.ok(init.lastIndexOf("renderSessionSidebar();", shown) > loaded, "and in the state they say");
 });
 
 test("a rename started while a row has focus leaves the focus in the name field", () => {

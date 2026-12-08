@@ -960,6 +960,10 @@ async function init() {
   const aclInit = document.getElementById("proxySettingAutoContentLength");
   if (aclInit) aclInit.checked = localStorage.getItem("sniper_auto_content_length") !== "false";
   await loadUiSettings();
+  // The list was drawn as shown before the saved settings arrived. Revealed
+  // only now, it starts in their state instead of sliding there.
+  renderSessionSidebar();
+  els.sessionSidebar.classList.remove("hidden");
   if (!isModalVisible(els.displaySettingsModal)) {
     hydrateDisplaySettingsForm();
   }
@@ -10603,7 +10607,7 @@ function renderSessionSidebar() {
   const list = els.sessionSidebarList;
   if (!list) return;
   const hidden = state.sessionSidebarHidden === true;
-  els.sessionSidebar.classList.toggle("hidden", hidden);
+  els.sessionSidebar.classList.toggle("is-collapsed", hidden);
   const label = hidden ? "Show sessions" : "Hide sessions";
   els.sessionSidebarToggle.setAttribute("aria-expanded", String(!hidden));
   els.sessionSidebarToggle.setAttribute("aria-label", label);

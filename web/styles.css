@@ -722,7 +722,7 @@ code {
 
 .app-shell {
   display: grid;
-  /* The session sidebar's column is empty, and takes no width, while it is put away. */
+  /* The session sidebar's column closes as the sidebar slides out past the window's edge. */
   grid-template-columns: auto minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   min-height: 100svh;
@@ -1150,6 +1150,16 @@ summary {
   min-height: 0;
   border-right: 1px solid var(--line);
   background: var(--shell);
+  transition: margin-left 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Its column is as wide as what is left of it in the window. Hidden once it is
+   out of sight, so nothing in it takes the focus; shown at once when it opens,
+   so a field it opens with can. */
+.session-sidebar.is-collapsed {
+  margin-left: calc(-1 * min(var(--session-sidebar-width, 208px), 45vw));
+  visibility: hidden;
+  transition: margin-left 200ms cubic-bezier(0.2, 0, 0, 1), visibility 0s 200ms;
 }
 
 /* The list's trailing edge: drag it, or focus it and press ←/→. It lies over
@@ -1708,6 +1718,11 @@ summary {
 @media (prefers-reduced-motion: reduce) {
   .session-sidebar-status.running::before {
     animation: none;
+  }
+
+  .session-sidebar,
+  .session-sidebar.is-collapsed {
+    transition: none;
   }
 }
 

@@ -56,6 +56,7 @@ function fixture() {
     assert.ok(markup, `Missing markup: ${name}`);
     els[name] = element(name, markup[0].match(/\bclass="([^"]*)"/)?.[1]);
   }
+  els.sessionSidebar = { classList: { remove() {} } };
   els.appVersionLabel.textContent = "v...";
   els.appVersionLabel.title = "Current version";
   els.openUpdateButton.textContent = "Update";
@@ -103,7 +104,7 @@ function fixture() {
     "renderReplay", "renderDashboard", "renderEventLog", "renderMatchReplaceRules", "renderTarget", "renderFuzzer",
     "normalizeWorkbenchStackHeight", "initCliPathOnboarding", "applyDisplaySettingsState", "renderShortcutReference",
     "mountBrowserLaunchers", "installBrowserMenuDismissal", "bindCliPathControls", "bindVulndataControls", "loadVulndataStatus",
-    "wireReplayHistorySwipe", "wireTabIndicator",
+    "wireReplayHistorySwipe", "wireTabIndicator", "renderSessionSidebar",
   ]) globals[name] = () => { calls.push(name); return Promise.resolve(); };
 
   const context = loadFunctions([
