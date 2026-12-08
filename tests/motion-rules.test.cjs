@@ -39,3 +39,19 @@ test("pointing at something is shown with the theme's colour, not with white", (
   assert.deepEqual(fixed, []);
   assert.match(declared(".history-row:hover"), /background: color-mix\(in srgb, var\(--text\) 4%, transparent\);/);
 });
+
+// The session list went in one frame, and the workspace jumped by its width.
+// It slides past the window's edge and its column closes with it. It is shown
+// at once when it opens, so a field it opens with can take the focus, and
+// hidden only once it is out of sight.
+test("the session list slides in and out, and holds still under reduced motion", () => {
+  const slide = "margin-left 200ms cubic-bezier(0.2, 0, 0, 1)";
+  assert.ok(declared(".session-sidebar").includes(`transition: ${slide};`), "it slides");
+  const collapsed = declared(".session-sidebar.is-collapsed");
+  assert.match(collapsed, /margin-left: calc\(-1 \* min\(var\(--session-sidebar-width, 208px\), 45vw\)\);/, "by its own width");
+  assert.match(collapsed, /visibility: hidden;/);
+  assert.ok(collapsed.includes(`transition: ${slide}, visibility 0s 200ms;`), "hidden after the slide");
+  const reduced = [...css.matchAll(/@media \(prefers-reduced-motion: reduce\) \{((?:[^{}]*\{[^{}]*\})*[^{}]*)\}/g)]
+    .map((match) => match[1]).join("\n");
+  assert.match(reduced, /\.session-sidebar,\s*\.session-sidebar\.is-collapsed \{\s*transition: none;\s*\}/);
+});

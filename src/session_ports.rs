@@ -432,6 +432,7 @@ impl SessionPorts {
         accept: JoinHandle<()>,
     ) -> u64 {
         let mut inner = self.inner();
+        inner.suspended.retain(|(s, _)| s.id() != session.id());
         inner.openings += 1;
         let opening = inner.openings;
         let replaced = inner.open.insert(
@@ -473,6 +474,7 @@ impl SessionPorts {
     pub(crate) async fn unregister(&self, session: Uuid) -> Option<SocketAddr> {
         let (port, _closing_guard) = {
             let mut inner = self.inner();
+            inner.suspended.retain(|(s, _)| s.id() != session);
             let port = inner.open.remove(&session)?;
             // Keep the address guarded until the accept task unwinds and drops
             // its TcpListener, preventing a remote client from pivoting into a
@@ -523,6 +525,11 @@ impl SessionPorts {
             .iter()
             .map(|(session, _)| session.clone())
             .collect()
+    }
+
+    /// Drops any suspended port record for `session` after an explicit close.
+    pub(crate) fn clear_suspended(&self, session: Uuid) {
+        self.inner().suspended.retain(|(s, _)| s.id() != session);
     }
 
     /// The ports a shutdown stopped, for opening them again.

@@ -302,6 +302,15 @@ async fn persist_bound_runtime_state(
     )
 }
 
+macro_rules! ok_or_return {
+    ($expr:expr) => {
+        match $expr {
+            Ok(value) => value,
+            Err(response) => return response,
+        }
+    };
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     let ui_addr = state.config.ui_addr;
     router_for_ui_addr(state, ui_addr)
@@ -999,7 +1008,7 @@ fn format_authority_for_origin(host: &str, port: u16, scheme: &str) -> String {
 fn authorities_equivalent_for_origin(left: &str, right: &str, scheme: &str) -> bool {
     let left = authority_to_origin_parts(left, scheme);
     let right = authority_to_origin_parts(right, scheme);
-    left == right
+    matches!((left, right), (Some(left), Some(right)) if left == right)
 }
 
 fn authority_to_origin_parts(authority: &str, scheme: &str) -> Option<(String, u16)> {
@@ -3379,10 +3388,7 @@ async fn activate_session(
     Path(id): Path<String>,
     Query(params): Query<ActivateSessionParams>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
 
     match state.activate_session_with_options(id, params.force).await {
         Ok(summary) => Json(summary).into_response(),
@@ -3416,10 +3422,7 @@ async fn close_session_port(
 }
 
 async fn delete_session(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
 
     match state.delete_session(id).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
@@ -3469,10 +3472,7 @@ async fn reveal_session_folder(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
 
     match state.session_storage_path(id) {
         Ok(path) => {
@@ -3497,10 +3497,8 @@ async fn get_runtime_settings(
     State(state): State<Arc<AppState>>,
     Query(query): Query<RuntimeQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(session.runtime.snapshot().await.redacted_for_read()).into_response()
 }
 
@@ -3508,10 +3506,8 @@ async fn get_workspace_state(
     State(state): State<Arc<AppState>>,
     Query(query): Query<WorkspaceStateQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let mut snapshot = session.workspace.snapshot().await;
     snapshot.session_id = Some(session.id());
     Json(snapshot).into_response()
@@ -3665,35 +3661,26 @@ async fn mutate_saved_replay_tab_inner(
     {
         return (StatusCode::BAD_REQUEST, "saved Replay tab id is invalid").into_response();
     }
-    if let Some(response) = expected_active_session_conflict_response(
+    ok_or_return!(check_expected_active_session(
         &state,
         payload.expected_active_session_id,
         Some(payload.session_id),
-    ) {
-        return response;
-    }
-    let session = match resolve_read_session_for_optional_id(&state, Some(payload.session_id)).await
-    {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        payload.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
-    if let Some(response) = expected_active_session_conflict_response(
+    ));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, Some(payload.session_id)).await);
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            payload.expected_active_session_id.is_some(),
+        )
+        .await
+    );
+    ok_or_return!(check_expected_active_session(
         &state,
         payload.expected_active_session_id,
         Some(payload.session_id),
-    ) {
-        return response;
-    }
+    ));
     if !state.is_current_session_context(&session).await {
         return (
             StatusCode::CONFLICT,
@@ -3786,27 +3773,12 @@ fn workspace_commit_uncertain_response() -> Response {
         .into_response()
 }
 
-async fn update_workspace_state(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(snapshot): Json<WorkspaceStateSnapshot>,
-) -> Response {
-    let mut snapshot = snapshot;
-    let Some(target_session_id) = snapshot.session_id else {
-        let active_session = state.session().await;
-        let mut current = active_session.workspace.snapshot().await;
-        current.session_id = Some(active_session.id());
-        return (StatusCode::CONFLICT, Json(current)).into_response();
-    };
-    let expected_active_session_id = snapshot.expected_active_session_id;
-    if let Some(response) = expected_active_session_conflict_response(
-        &state,
-        expected_active_session_id,
-        Some(target_session_id),
-    ) {
-        return response;
-    }
-    snapshot.expected_active_session_id = None;
+async fn acquire_workspace_update_session(
+    state: &Arc<AppState>,
+    target_session_id: Uuid,
+    expected_active_session_id: Option<Uuid>,
+) -> ApiResult<(Arc<SessionContext>, OwnedMutexGuard<()>)> {
+    check_expected_active_session(state, expected_active_session_id, Some(target_session_id))?;
     let active_session = state.session().await;
     // A save for a session that is gone gets no workspace back. The active
     // session's was sent here once, and a client can take that for its own.
@@ -3815,17 +3787,11 @@ async fn update_workspace_state(
         && proxy::pending_session_context(target_session_id).is_none()
         && !state.sessions.contains_session(target_session_id)
     {
-        return StatusCode::NOT_FOUND.into_response();
+        return Err(StatusCode::NOT_FOUND.into_response());
     }
     let workspace_update_lock = state.workspace_update_lock(target_session_id).await;
-    let _workspace_update_guard = workspace_update_lock.lock().await;
-    if let Some(response) = expected_active_session_conflict_response(
-        &state,
-        expected_active_session_id,
-        Some(target_session_id),
-    ) {
-        return response;
-    }
+    let workspace_update_guard = workspace_update_lock.lock_owned().await;
+    check_expected_active_session(state, expected_active_session_id, Some(target_session_id))?;
     let active_session = state.session().await;
     let session = if target_session_id == active_session.id() {
         active_session
@@ -3837,16 +3803,32 @@ async fn update_workspace_state(
     } else if let Some(session) = proxy::pending_session_context(target_session_id) {
         session
     } else if !state.sessions.contains_session(target_session_id) {
-        return StatusCode::NOT_FOUND.into_response();
+        return Err(StatusCode::NOT_FOUND.into_response());
     } else {
-        match state
+        state
             .session_context_for_id_operation_locked(target_session_id)
             .await
-        {
-            Ok(session) => session,
-            Err(error) => return session_load_failure_response(target_session_id, error),
-        }
+            .map_err(|error| session_load_failure_response(target_session_id, error))?
     };
+    Ok((session, workspace_update_guard))
+}
+
+async fn update_workspace_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(mut snapshot): Json<WorkspaceStateSnapshot>,
+) -> Response {
+    let Some(target_session_id) = snapshot.session_id else {
+        let active_session = state.session().await;
+        let mut current = active_session.workspace.snapshot().await;
+        current.session_id = Some(active_session.id());
+        return (StatusCode::CONFLICT, Json(current)).into_response();
+    };
+    let expected_active_session_id = snapshot.expected_active_session_id.take();
+    let (session, _workspace_update_guard) = ok_or_return!(
+        acquire_workspace_update_session(&state, target_session_id, expected_active_session_id)
+            .await
+    );
     snapshot.fuzzer.migrate_attack_record_to_id();
     let mut current = session.workspace.snapshot().await;
     current.session_id = Some(session.id());
@@ -3889,67 +3871,22 @@ async fn update_workspace_state_keepalive(
     State(state): State<Arc<AppState>>,
     Json(update): Json<WorkspaceKeepaliveUpdate>,
 ) -> Response {
-    let mut snapshot = update.snapshot;
-    let keepalive = update.keepalive;
-    let Some(target_session_id) = snapshot.session_id else {
+    let mut incoming = update.snapshot;
+    let Some(target_session_id) = incoming.session_id else {
         return StatusCode::CONFLICT.into_response();
     };
-    let expected_active_session_id = snapshot.expected_active_session_id;
-    if let Some(response) = expected_active_session_conflict_response(
-        &state,
-        expected_active_session_id,
-        Some(target_session_id),
-    ) {
-        return response;
-    }
-    snapshot.expected_active_session_id = None;
-    let active_session = state.session().await;
-    if target_session_id != active_session.id()
-        && proxy::live_websocket_session_context(target_session_id).is_none()
-        && proxy::pending_session_context(target_session_id).is_none()
-        && !state.sessions.contains_session(target_session_id)
-    {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let workspace_update_lock = state.workspace_update_lock(target_session_id).await;
-    let _workspace_update_guard = workspace_update_lock.lock().await;
-    if let Some(response) = expected_active_session_conflict_response(
-        &state,
-        expected_active_session_id,
-        Some(target_session_id),
-    ) {
-        return response;
-    }
-    let active_session = state.session().await;
-    let session = if target_session_id == active_session.id() {
-        active_session
-    } else if let Some(session) = state.session_port_context(target_session_id) {
-        // The context its port records into, so the save never loads another.
-        session
-    } else if let Some(session) = proxy::live_websocket_session_context(target_session_id) {
-        session
-    } else if let Some(session) = proxy::pending_session_context(target_session_id) {
-        session
-    } else if !state.sessions.contains_session(target_session_id) {
-        return StatusCode::NOT_FOUND.into_response();
-    } else {
-        match state
-            .session_context_for_id_operation_locked(target_session_id)
+    let expected_active_session_id = incoming.expected_active_session_id.take();
+    let (session, _workspace_update_guard) = ok_or_return!(
+        acquire_workspace_update_session(&state, target_session_id, expected_active_session_id)
             .await
-        {
-            Ok(session) => session,
-            Err(error) => return session_load_failure_response(target_session_id, error),
-        }
-    };
-
-    let mut incoming = snapshot;
+    );
     incoming.fuzzer.migrate_attack_record_to_id();
     let mut current = session.workspace.snapshot().await;
     current.session_id = Some(session.id());
     if !can_replace_snapshot(&incoming, &current) {
         return StatusCode::CONFLICT.into_response();
     }
-    let mut merged = merge_workspace_keepalive_snapshot(current, incoming, keepalive);
+    let mut merged = merge_workspace_keepalive_snapshot(current, incoming, update.keepalive);
     merged.session_id = Some(session.id());
     if let Err(error) = validate_workspace_state(&merged) {
         return (StatusCode::BAD_REQUEST, error).into_response();
@@ -4436,6 +4373,58 @@ pub(crate) async fn resolve_read_session_for_optional_id(
         .map_err(|error| session_load_failure_response(target_session_id, error))
 }
 
+type ApiResult<T = Response> = std::result::Result<T, Response>;
+
+fn flatten_api_result(result: ApiResult) -> Response {
+    result.unwrap_or_else(|response| response)
+}
+
+fn parse_uuid_param(id: &str) -> ApiResult<Uuid> {
+    Uuid::parse_str(id).map_err(|_| StatusCode::BAD_REQUEST.into_response())
+}
+
+fn check_expected_active_session(
+    state: &AppState,
+    expected_active_session_id: Option<Uuid>,
+    target_session_id: Option<Uuid>,
+) -> ApiResult<()> {
+    match expected_active_session_conflict_response(
+        state,
+        expected_active_session_id,
+        target_session_id,
+    ) {
+        Some(response) => Err(response),
+        None => Ok(()),
+    }
+}
+
+async fn resolve_write_session(
+    state: &Arc<AppState>,
+    query: &SessionWriteQuery,
+    payload_session_id: Option<Uuid>,
+) -> ApiResult<(Arc<SessionContext>, bool)> {
+    let (target_session_id, session_id_is_explicit) =
+        reconcile_write_session_id(query.session_id, payload_session_id)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())?;
+    check_expected_active_session(state, query.expected_active_session_id, target_session_id)?;
+    let session = resolve_session_for_optional_id(state, target_session_id).await?;
+    Ok((
+        session,
+        !session_id_is_explicit || query.expected_active_session_id.is_some(),
+    ))
+}
+
+async fn acquire_write_session(
+    state: &Arc<AppState>,
+    query: &SessionWriteQuery,
+    payload_session_id: Option<Uuid>,
+) -> ApiResult<(Arc<SessionContext>, OwnedMutexGuard<()>)> {
+    let (session, require_still_active) =
+        resolve_write_session(state, query, payload_session_id).await?;
+    let guard = guard_session_write_operation(state, &session, require_still_active).await?;
+    Ok((session, guard))
+}
+
 pub(crate) async fn guard_session_write_operation(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
@@ -4582,17 +4571,12 @@ async fn update_runtime_settings(
     }
     let target_session_id = update.session_id;
     let expected_active_session_id = update.expected_active_session_id;
-    if let Some(response) = expected_active_session_conflict_response(
+    ok_or_return!(check_expected_active_session(
         &state,
         expected_active_session_id,
         target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    ));
+    let session = ok_or_return!(resolve_session_for_optional_id(&state, target_session_id).await);
     let require_still_active = target_session_id.is_none() || expected_active_session_id.is_some();
     let _operation_guard =
         match guard_session_write_operation(&state, &session, require_still_active).await {
@@ -4726,10 +4710,8 @@ async fn get_render_resource(
         }
         _ => return (StatusCode::BAD_REQUEST, "Not an http(s) URL").into_response(),
     };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let authority = match (url.host_str(), url.port()) {
         (Some(host), Some(port)) => format!("{host}:{port}"),
         (Some(host), None) => host.to_string(),
@@ -4892,10 +4874,8 @@ async fn list_event_log(
     if let Err(error) = validate_optional_limit(query.limit) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(session.event_log.list(query.limit).await).into_response()
 }
 
@@ -4903,27 +4883,20 @@ async fn clear_event_log(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionWriteQuery>,
 ) -> Response {
-    if let Some(response) = expected_active_session_conflict_response(
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         query.session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        query.session_id.is_none() || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    ));
+    let session = ok_or_return!(resolve_session_for_optional_id(&state, query.session_id).await);
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            query.session_id.is_none() || query.expected_active_session_id.is_some(),
+        )
+        .await
+    );
     let _mutation_guard = session.mutation_guard().await;
     let previous = session
         .event_log
@@ -5040,10 +5013,8 @@ async fn list_findings(
     if let Err(error) = validate_optional_limit(query.limit) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(session.scanner.list(query.limit).await).into_response()
 }
 
@@ -5051,10 +5022,8 @@ async fn count_findings(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionScopedQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(FindingsCountResponse {
         count: session.scanner.count().await,
     })
@@ -5066,14 +5035,9 @@ async fn get_finding(
     Path(id): Path<String>,
     Query(query): Query<SessionScopedQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.scanner.get(id).await {
         Some(mut finding) => {
             if finding
@@ -5093,27 +5057,20 @@ async fn clear_findings(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionWriteQuery>,
 ) -> Response {
-    if let Some(response) = expected_active_session_conflict_response(
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         query.session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        query.session_id.is_none() || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    ));
+    let session = ok_or_return!(resolve_session_for_optional_id(&state, query.session_id).await);
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            query.session_id.is_none() || query.expected_active_session_id.is_some(),
+        )
+        .await
+    );
     let _mutation_guard = session.mutation_guard().await;
     let previous = session
         .scanner
@@ -5150,17 +5107,12 @@ async fn rescan_findings(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionWriteQuery>,
 ) -> Response {
-    if let Some(response) = expected_active_session_conflict_response(
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         query.session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    ));
+    let session = ok_or_return!(resolve_session_for_optional_id(&state, query.session_id).await);
     let require_still_active =
         query.session_id.is_none() || query.expected_active_session_id.is_some();
     let Some(_rescan_slot) = session.scanner.begin_rescan() else {
@@ -5349,10 +5301,7 @@ async fn get_upstream_peer_settings(
             "Invalid observed socket peer settings query.",
         );
     };
-    let session = match pin_upstream_peer_settings_session(&state, &query).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session = ok_or_return!(pin_upstream_peer_settings_session(&state, &query).await);
     let _operation_guard = state
         .session_operation_lock(session.id())
         .await
@@ -5385,10 +5334,7 @@ async fn update_upstream_peer_settings(
             "Invalid observed socket peer settings request.",
         );
     };
-    let session = match pin_upstream_peer_settings_session(&state, &query).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session = ok_or_return!(pin_upstream_peer_settings_session(&state, &query).await);
     // Once dispatched, finish the state-only transaction even if the caller
     // disconnects. A writer panic leaves the independent eligibility gate set.
     tokio::spawn(update_upstream_peer_settings_inner(state, session, query, payload))
@@ -5484,10 +5430,8 @@ async fn get_history_retention(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionScopedQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let _operation_guard = state
         .session_operation_lock(session.id())
         .await
@@ -5534,34 +5478,26 @@ async fn update_history_retention_inner(
             Ok(value) => value,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
         };
-    if let Some(response) = expected_active_session_conflict_response(
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_read_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !explicit || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
-    if let Some(response) = expected_active_session_conflict_response(
+    ));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, target_session_id).await);
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            !explicit || query.expected_active_session_id.is_some(),
+        )
+        .await
+    );
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         Some(session.id()),
-    ) {
-        return response;
-    }
+    ));
     if !state.is_current_session_context(&session).await {
         return (
             StatusCode::CONFLICT,
@@ -5648,10 +5584,8 @@ async fn get_scanner_config(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionScopedQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(ScannerConfigSnapshot::new(
         session.id(),
         session.scanner.get_config().await,
@@ -5682,42 +5616,34 @@ async fn update_scanner_config_inner(
     query: SessionWriteQuery,
     payload: ScannerConfigPayload,
 ) -> Response {
-    let (target_session_id, session_id_is_explicit) =
-        match reconcile_write_session_id(query.session_id, payload.session_id) {
-            Ok(value) => value,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-        };
-    if let Some(response) = expected_active_session_conflict_response(
+    let (target_session_id, session_id_is_explicit) = ok_or_return!(reconcile_write_session_id(
+        query.session_id,
+        payload.session_id
+    )
+    .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()));
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_read_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    ));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, target_session_id).await);
     if let Err(error) = validate_scanner_config(&payload.config) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !session_id_is_explicit || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
-    if let Some(response) = expected_active_session_conflict_response(
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            !session_id_is_explicit || query.expected_active_session_id.is_some(),
+        )
+        .await
+    );
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         Some(session.id()),
-    ) {
-        return response;
-    }
+    ));
     // Read-only hydration is essential here: loading a writable inactive
     // session can repair journals and findings even when this request is stale.
     // Reject a detached read context instead of upgrading an obsolete baseline.
@@ -5888,10 +5814,8 @@ async fn list_match_replace_rules(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionScopedQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(session.match_replace.snapshot().await).into_response()
 }
 
@@ -5900,35 +5824,28 @@ async fn update_match_replace_rules(
     Query(query): Query<SessionWriteQuery>,
     Json(payload): Json<MatchReplaceRulesPayload>,
 ) -> Response {
-    let (target_session_id, session_id_is_explicit) =
-        match reconcile_write_session_id(query.session_id, payload.session_id) {
-            Ok(value) => value,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-        };
-    if let Some(response) = expected_active_session_conflict_response(
+    let (target_session_id, session_id_is_explicit) = ok_or_return!(reconcile_write_session_id(
+        query.session_id,
+        payload.session_id
+    )
+    .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()));
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    ));
+    let session = ok_or_return!(resolve_session_for_optional_id(&state, target_session_id).await);
     if let Err(error) = validate_match_replace_rules(&payload.rules) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !session_id_is_explicit || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            !session_id_is_explicit || query.expected_active_session_id.is_some(),
+        )
+        .await
+    );
     let _mutation_guard = session.mutation_guard().await;
     let previous_rules = session.match_replace.snapshot().await;
     let previous_events = session
@@ -6168,10 +6085,8 @@ async fn get_target_service_map_impl(
         return ServiceMapReadError::Busy.into_response();
     };
     let implicit_session = query.session_id.is_none();
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let (include, exclude) = session.runtime.scope_lists().await;
     // New vulnerability data must not be answered from a map cached before it.
     let known = state.vulndata.index();
@@ -6340,10 +6255,8 @@ async fn get_target_service_map_evidence(
     if crate::service_map::EvidenceKey::parse(&query.evidence_id).is_none() {
         return (StatusCode::BAD_REQUEST, "invalid evidence_id").into_response();
     }
-    let session = match resolve_read_session_for_optional_id(&state, Some(query.session_id)).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, Some(query.session_id)).await);
     let mut evidence = session
         .store
         .service_map_evidence_for_catalog(
@@ -6611,10 +6524,8 @@ async fn get_target_service_map_flow(
         return ServiceMapReadError::Busy.into_response();
     };
     let implicit_session = query.session_id.is_none();
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let (include, exclude) = session.runtime.scope_lists().await;
     let row_filters = service_map_row_filters(&query);
     let in_scope_only = query.in_scope_only;
@@ -6973,10 +6884,8 @@ async fn get_target_site_map(
     State(state): State<Arc<AppState>>,
     Query(query): Query<TargetSiteMapQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let hosts = target_site_map_hosts(
         session.store.site_map_records().await,
         session.recon.site_map_endpoints(),
@@ -7172,10 +7081,8 @@ async fn list_transactions(
     if let Some(limit) = query.limit {
         query.limit = Some(limit.clamp(1, MAX_PAGE_LIMIT));
     }
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let runtime = session.runtime.snapshot().await;
     let finding_color = query.finding_color.clone();
     let mut filters = transaction_list_filters(
@@ -7204,10 +7111,8 @@ async fn list_transactions_page(
             .unwrap_or(DEFAULT_PAGE_LIMIT)
             .clamp(1, MAX_PAGE_LIMIT),
     );
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let runtime = session.runtime.snapshot().await;
     let finding_color = query.finding_color.clone();
     let mut filters = transaction_list_filters(
@@ -7291,10 +7196,8 @@ async fn search_transactions(
         Ok(request) => request,
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let runtime = session.runtime.snapshot().await;
     let finding_color = query.finding_color.clone();
     let mut filters = transaction_list_filters(
@@ -7524,10 +7427,7 @@ async fn launch_browser(
             return launch_error_response(error);
         }
     }
-    let target = match browser_launch_target(&state, payload.session_id).await {
-        Ok(target) => target,
-        Err(response) => return response,
-    };
+    let target = ok_or_return!(browser_launch_target(&state, payload.session_id).await);
     // The profiles of sessions deleted since: one a browser held at the time is
     // removed here, once that browser has quit.
     {
@@ -7575,14 +7475,9 @@ async fn get_transaction(
     Path(id): Path<String>,
     Query(query): Query<TransactionGetQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.store.get(id).await {
         Some(record) => Json(record).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -7595,36 +7490,26 @@ async fn update_transaction_annotations(
     Query(query): Query<TransactionWriteQuery>,
     Json(payload): Json<AnnotationsPayload>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let (target_session_id, session_id_is_explicit) =
-        match reconcile_write_session_id(query.session_id, payload.session_id) {
-            Ok(value) => value,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-        };
-    if let Some(response) = expected_active_session_conflict_response(
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let (target_session_id, session_id_is_explicit) = ok_or_return!(reconcile_write_session_id(
+        query.session_id,
+        payload.session_id
+    )
+    .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()));
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !session_id_is_explicit || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    ));
+    let session = ok_or_return!(resolve_session_for_optional_id(&state, target_session_id).await);
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            !session_id_is_explicit || query.expected_active_session_id.is_some(),
+        )
+        .await
+    );
     if let Err(message) = validate_annotations_payload(&payload) {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
@@ -7658,15 +7543,156 @@ async fn update_transaction_annotations(
     }
 }
 
+#[derive(Clone, Copy)]
+enum InterceptQueueKind {
+    Request,
+    Response,
+}
+
+async fn list_intercept_queue(
+    state: Arc<AppState>,
+    query: SessionScopedQuery,
+    kind: InterceptQueueKind,
+) -> ApiResult {
+    let session = resolve_read_session_for_optional_id(&state, query.session_id).await?;
+    Ok(match kind {
+        InterceptQueueKind::Request => Json(session.intercepts.list().await).into_response(),
+        InterceptQueueKind::Response => {
+            Json(session.response_intercepts.list().await).into_response()
+        }
+    })
+}
+
+async fn get_intercept_queue_item(
+    state: Arc<AppState>,
+    id: String,
+    query: SessionScopedQuery,
+    kind: InterceptQueueKind,
+) -> ApiResult {
+    let id = parse_uuid_param(&id)?;
+    let session = resolve_read_session_for_optional_id(&state, query.session_id).await?;
+    Ok(match kind {
+        InterceptQueueKind::Request => match session.intercepts.get(id).await {
+            Some(record) => Json(record).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        InterceptQueueKind::Response => match session.response_intercepts.get(id).await {
+            Some(record) => Json(record).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+    })
+}
+
+async fn drop_intercept_queue_item(
+    state: Arc<AppState>,
+    id: String,
+    query: SessionWriteQuery,
+    payload: Option<Json<SessionActionPayload>>,
+    kind: InterceptQueueKind,
+) -> ApiResult {
+    let id = parse_uuid_param(&id)?;
+    let payload_session_id = payload.and_then(|Json(p)| p.session_id);
+    let (session, require_active) =
+        resolve_write_session(&state, &query, payload_session_id).await?;
+    let exists = match kind {
+        InterceptQueueKind::Request => session.intercepts.get(id).await.is_some(),
+        InterceptQueueKind::Response => session.response_intercepts.get(id).await.is_some(),
+    };
+    if !exists {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let _operation_guard = guard_session_write_operation(&state, &session, require_active).await?;
+    let _mutation_guard = session.mutation_guard().await;
+    let previous_events = session
+        .event_log
+        .snapshot(Some(state.config.max_entries))
+        .await;
+    let (title, detail, action_label) = match kind {
+        InterceptQueueKind::Request => {
+            if let Err(error) = session.intercepts.drop_request(id).await {
+                return Ok(intercept_action_error_status(&error).into_response());
+            }
+            (
+                "Request dropped",
+                format!("Intercept item {id} dropped"),
+                "request intercept drop",
+            )
+        }
+        InterceptQueueKind::Response => {
+            if let Err(error) = session.response_intercepts.drop_response(id).await {
+                return Ok(intercept_action_error_status(&error).into_response());
+            }
+            (
+                "Response dropped",
+                format!("Response intercept item {id} dropped"),
+                "response intercept drop",
+            )
+        }
+    };
+    session
+        .event_log
+        .push(EventLevel::Warn, "intercept", title, detail)
+        .await;
+    persist_nonrollbackable_event_log_mutation(&state, &session, previous_events, action_label)
+        .await;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn forward_all_intercept_queue(
+    state: Arc<AppState>,
+    query: SessionWriteQuery,
+    payload: Option<Json<SessionActionPayload>>,
+    kind: InterceptQueueKind,
+) -> ApiResult {
+    let payload_session_id = payload.and_then(|Json(p)| p.session_id);
+    let (session, _operation_guard) =
+        acquire_write_session(&state, &query, payload_session_id).await?;
+    let _mutation_guard = session.mutation_guard().await;
+    let previous_events = session
+        .event_log
+        .snapshot(Some(state.config.max_entries))
+        .await;
+    let (count, title, detail, action_label) = match kind {
+        InterceptQueueKind::Request => {
+            let count = session.intercepts.forward_all().await;
+            (
+                count,
+                "All requests forwarded",
+                format!("{count} intercepted request(s) forwarded"),
+                "request intercept forward all",
+            )
+        }
+        InterceptQueueKind::Response => {
+            let count = session.response_intercepts.forward_all().await;
+            (
+                count,
+                "All responses forwarded",
+                format!("{count} intercepted response(s) forwarded"),
+                "response intercept forward all",
+            )
+        }
+    };
+    if count > 0 {
+        session
+            .event_log
+            .push(EventLevel::Info, "intercept", title, detail)
+            .await;
+        persist_nonrollbackable_event_log_mutation(&state, &session, previous_events, action_label)
+            .await;
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "action": "forward-all",
+        "forwarded": count,
+    }))
+    .into_response())
+}
+
 async fn list_intercepts(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionScopedQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    Json(session.intercepts.list().await).into_response()
+    flatten_api_result(list_intercept_queue(state, query, InterceptQueueKind::Request).await)
 }
 
 async fn get_intercept(
@@ -7674,18 +7700,9 @@ async fn get_intercept(
     Path(id): Path<String>,
     Query(query): Query<SessionScopedQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    match session.intercepts.get(id).await {
-        Some(record) => Json(record).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    flatten_api_result(
+        get_intercept_queue_item(state, id, query, InterceptQueueKind::Request).await,
+    )
 }
 
 async fn forward_intercept(
@@ -7694,53 +7711,26 @@ async fn forward_intercept(
     Query(query): Query<SessionWriteQuery>,
     Json(payload): Json<InterceptForwardPayload>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let (target_session_id, session_id_is_explicit) =
-        match reconcile_write_session_id(query.session_id, payload.session_id) {
-            Ok(value) => value,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-        };
-    if let Some(response) = expected_active_session_conflict_response(
-        &state,
-        query.expected_active_session_id,
-        target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let (session, require_active) =
+        ok_or_return!(resolve_write_session(&state, &query, payload.session_id).await);
     let Some(intercept_record) = session.intercepts.get(id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let payload_edited = payload
         .edited
         .unwrap_or_else(|| payload.request != intercept_record.request);
-    let request = if payload_edited {
-        match canonicalize_intercept_forward_request(payload.request) {
-            Ok(request) => request,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-        }
-    } else {
-        // Forwarding untouched preserves the original raw request on the proxy
-        // path; avoid rejecting non-editable headers/framing on unedited forwards.
-        intercept_record.request
-    };
-
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !session_id_is_explicit || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    let request =
+        if payload_edited {
+            ok_or_return!(canonicalize_intercept_forward_request(payload.request)
+                .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()))
+        } else {
+            // Forwarding untouched preserves the original raw request on the proxy
+            // path; avoid rejecting non-editable headers/framing on unedited forwards.
+            intercept_record.request
+        };
+    let _operation_guard =
+        ok_or_return!(guard_session_write_operation(&state, &session, require_active).await);
     let _mutation_guard = session.mutation_guard().await;
     let previous_events = session
         .event_log
@@ -7778,69 +7768,9 @@ async fn drop_intercept(
     Query(query): Query<SessionWriteQuery>,
     payload: Option<Json<SessionActionPayload>>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let (target_session_id, session_id_is_explicit) = match reconcile_write_session_id(
-        query.session_id,
-        payload
-            .map(|Json(payload)| payload.session_id)
-            .unwrap_or(None),
-    ) {
-        Ok(value) => value,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-    };
-    if let Some(response) = expected_active_session_conflict_response(
-        &state,
-        query.expected_active_session_id,
-        target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    if session.intercepts.get(id).await.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !session_id_is_explicit || query.expected_active_session_id.is_some(),
+    flatten_api_result(
+        drop_intercept_queue_item(state, id, query, payload, InterceptQueueKind::Request).await,
     )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
-    let _mutation_guard = session.mutation_guard().await;
-    let previous_events = session
-        .event_log
-        .snapshot(Some(state.config.max_entries))
-        .await;
-    if let Err(error) = session.intercepts.drop_request(id).await {
-        return intercept_action_error_status(&error).into_response();
-    }
-    session
-        .event_log
-        .push(
-            EventLevel::Warn,
-            "intercept",
-            "Request dropped",
-            format!("Intercept item {id} dropped"),
-        )
-        .await;
-    persist_nonrollbackable_event_log_mutation(
-        &state,
-        &session,
-        previous_events,
-        "request intercept drop",
-    )
-    .await;
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn forward_all_intercepts(
@@ -7848,66 +7778,9 @@ async fn forward_all_intercepts(
     Query(query): Query<SessionWriteQuery>,
     payload: Option<Json<SessionActionPayload>>,
 ) -> Response {
-    let (target_session_id, session_id_is_explicit) = match reconcile_write_session_id(
-        query.session_id,
-        payload
-            .map(|Json(payload)| payload.session_id)
-            .unwrap_or(None),
-    ) {
-        Ok(value) => value,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-    };
-    if let Some(response) = expected_active_session_conflict_response(
-        &state,
-        query.expected_active_session_id,
-        target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !session_id_is_explicit || query.expected_active_session_id.is_some(),
+    flatten_api_result(
+        forward_all_intercept_queue(state, query, payload, InterceptQueueKind::Request).await,
     )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
-    let _mutation_guard = session.mutation_guard().await;
-    let previous_events = session
-        .event_log
-        .snapshot(Some(state.config.max_entries))
-        .await;
-    let count = session.intercepts.forward_all().await;
-    if count > 0 {
-        session
-            .event_log
-            .push(
-                EventLevel::Info,
-                "intercept",
-                "All requests forwarded",
-                format!("{count} intercepted request(s) forwarded"),
-            )
-            .await;
-        persist_nonrollbackable_event_log_mutation(
-            &state,
-            &session,
-            previous_events,
-            "request intercept forward all",
-        )
-        .await;
-    }
-    Json(serde_json::json!({
-        "ok": true,
-        "action": "forward-all",
-        "forwarded": count,
-    }))
-    .into_response()
 }
 
 async fn select_transactions(
@@ -7917,11 +7790,8 @@ async fn select_transactions(
     if let Err(error) = payload.validate(false) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    let session = match resolve_read_session_for_optional_id(&state, Some(payload.session_id)).await
-    {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, Some(payload.session_id)).await);
     match payload.resolve(&session.store).await {
         Ok(rows) => Json(serde_json::json!({
             "session_id": payload.session_id,
@@ -7944,14 +7814,8 @@ async fn delete_selected_transactions(
     // Once a durable deletion starts, finish the journal/memory update even if
     // its HTTP caller disconnects. Dropping a JoinHandle does not cancel it.
     tokio::spawn(async move {
-        let session = match resolve_session_for_optional_id(&state, Some(payload.session_id)).await {
-            Ok(session) => session,
-            Err(response) => return response,
-        };
-        let _operation_guard = match guard_session_write_operation(&state, &session, false).await {
-            Ok(guard) => guard,
-            Err(response) => return response,
-        };
+        let session = ok_or_return!(resolve_session_for_optional_id(&state, Some(payload.session_id)).await);
+        let _operation_guard = ok_or_return!(guard_session_write_operation(&state, &session, false).await);
         let _mutation_guard = session.mutation_guard().await;
         match session.store.delete_selection(&payload).await {
             Ok((removed, ids)) => {
@@ -8016,38 +7880,30 @@ async fn clear_transactions(
             Err(_) => return (StatusCode::BAD_REQUEST, "clear accepts only an optional session_id body; use selected deletion for IDs or filters").into_response(),
         }
     };
-    let (target_session_id, session_id_is_explicit) = match reconcile_write_session_id(
+    let (target_session_id, session_id_is_explicit) = ok_or_return!(reconcile_write_session_id(
         query.session_id,
         payload.and_then(|payload| payload.session_id),
-    ) {
-        Ok(value) => value,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-    };
+    )
+    .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()));
     // An expected-only request must remain pinned while waiting for the
     // operation lock; resolving an implicit target later could select a new session.
     let target_session_id = target_session_id.or(query.expected_active_session_id);
-    if let Some(response) = expected_active_session_conflict_response(
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         target_session_id,
-    ) {
-        return response;
-    }
+    ));
     tokio::spawn(async move {
-        let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-            Ok(session) => session,
-            Err(response) => return response,
-        };
-        let _operation_guard = match guard_session_write_operation(
-            &state,
-            &session,
-            !session_id_is_explicit || query.expected_active_session_id.is_some(),
-        )
-        .await
-        {
-            Ok(guard) => guard,
-            Err(response) => return response,
-        };
+        let session =
+            ok_or_return!(resolve_session_for_optional_id(&state, target_session_id).await);
+        let _operation_guard = ok_or_return!(
+            guard_session_write_operation(
+                &state,
+                &session,
+                !session_id_is_explicit || query.expected_active_session_id.is_some(),
+            )
+            .await
+        );
         let _mutation_guard = session.mutation_guard().await;
 
         let removed = match session.store.delete_all().await {
@@ -8092,10 +7948,8 @@ async fn list_intercept_rules(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionScopedQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(session.intercept_rules.list().await).into_response()
 }
 
@@ -8104,32 +7958,25 @@ async fn upsert_intercept_rule(
     Query(query): Query<SessionWriteQuery>,
     Json(payload): Json<InterceptRulePayload>,
 ) -> Response {
-    let (target_session_id, session_id_is_explicit) =
-        match reconcile_write_session_id(query.session_id, payload.session_id) {
-            Ok(value) => value,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-        };
-    if let Some(response) = expected_active_session_conflict_response(
+    let (target_session_id, session_id_is_explicit) = ok_or_return!(reconcile_write_session_id(
+        query.session_id,
+        payload.session_id
+    )
+    .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()));
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !session_id_is_explicit || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    ));
+    let session = ok_or_return!(resolve_session_for_optional_id(&state, target_session_id).await);
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            !session_id_is_explicit || query.expected_active_session_id.is_some(),
+        )
+        .await
+    );
     let _mutation_guard = session.mutation_guard().await;
     let previous = session.intercept_rules.snapshot().await;
     session.intercept_rules.upsert(payload.rule).await;
@@ -8155,39 +8002,33 @@ async fn update_intercept_rule(
     }
     // Keep persistence and rollback inside the owned transaction if the caller disconnects.
     tokio::spawn(async move {
-        let (target_session_id, session_id_is_explicit) =
-            match reconcile_write_session_id(query.session_id, payload.session_id) {
-                Ok(value) => value,
-                Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-            };
-        if let Some(response) = expected_active_session_conflict_response(
+        let (target_session_id, session_id_is_explicit) = ok_or_return!(
+            reconcile_write_session_id(query.session_id, payload.session_id).map_err(|error| (
+                StatusCode::BAD_REQUEST,
+                error
+            )
+                .into_response())
+        );
+        ok_or_return!(check_expected_active_session(
             &state,
             query.expected_active_session_id,
             target_session_id,
-        ) {
-            return response;
-        }
-        let session = match resolve_read_session_for_optional_id(&state, target_session_id).await {
-            Ok(session) => session,
-            Err(response) => return response,
-        };
-        let _operation_guard = match guard_session_write_operation(
-            &state,
-            &session,
-            !session_id_is_explicit || query.expected_active_session_id.is_some(),
-        )
-        .await
-        {
-            Ok(guard) => guard,
-            Err(response) => return response,
-        };
-        if let Some(response) = expected_active_session_conflict_response(
+        ));
+        let session =
+            ok_or_return!(resolve_read_session_for_optional_id(&state, target_session_id).await);
+        let _operation_guard = ok_or_return!(
+            guard_session_write_operation(
+                &state,
+                &session,
+                !session_id_is_explicit || query.expected_active_session_id.is_some(),
+            )
+            .await
+        );
+        ok_or_return!(check_expected_active_session(
             &state,
             query.expected_active_session_id,
             Some(session.id()),
-        ) {
-            return response;
-        }
+        ));
         if !state.is_current_session_context(&session).await {
             return (
                 StatusCode::CONFLICT,
@@ -8251,31 +8092,21 @@ async fn delete_intercept_rule(
     Path(id): Path<String>,
     Query(query): Query<SessionWriteQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    if let Some(response) = expected_active_session_conflict_response(
+    let id = ok_or_return!(parse_uuid_param(&id));
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         query.session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        query.session_id.is_none() || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    ));
+    let session = ok_or_return!(resolve_session_for_optional_id(&state, query.session_id).await);
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            query.session_id.is_none() || query.expected_active_session_id.is_some(),
+        )
+        .await
+    );
     let _mutation_guard = session.mutation_guard().await;
     let previous = session.intercept_rules.snapshot().await;
     if session.intercept_rules.delete(id).await {
@@ -8296,11 +8127,7 @@ async fn list_response_intercepts(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionScopedQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    Json(session.response_intercepts.list().await).into_response()
+    flatten_api_result(list_intercept_queue(state, query, InterceptQueueKind::Response).await)
 }
 
 async fn get_response_intercept(
@@ -8308,18 +8135,9 @@ async fn get_response_intercept(
     Path(id): Path<String>,
     Query(query): Query<SessionScopedQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    match session.response_intercepts.get(id).await {
-        Some(record) => Json(record).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    flatten_api_result(
+        get_intercept_queue_item(state, id, query, InterceptQueueKind::Response).await,
+    )
 }
 
 async fn forward_response_intercept(
@@ -8328,26 +8146,9 @@ async fn forward_response_intercept(
     Query(query): Query<SessionWriteQuery>,
     Json(payload): Json<ResponseInterceptForwardPayload>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let (target_session_id, session_id_is_explicit) =
-        match reconcile_write_session_id(query.session_id, payload.session_id) {
-            Ok(value) => value,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-        };
-    if let Some(response) = expected_active_session_conflict_response(
-        &state,
-        query.expected_active_session_id,
-        target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let (session, require_active) =
+        ok_or_return!(resolve_write_session(&state, &query, payload.session_id).await);
     let Some(intercept_record) = session.response_intercepts.get(id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -8355,26 +8156,18 @@ async fn forward_response_intercept(
         .edited
         .unwrap_or_else(|| payload.response != intercept_record.response);
     let response_payload = if payload_edited {
-        match canonicalize_intercept_forward_response(payload.response, &intercept_record.method) {
-            Ok(response) => response,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-        }
+        ok_or_return!(canonicalize_intercept_forward_response(
+            payload.response,
+            &intercept_record.method
+        )
+        .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()))
     } else {
         // Forwarding untouched uses the original raw response bytes on the
         // proxy path (PassThrough), so bypass editable canonicalization.
         intercept_record.response
     };
-
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !session_id_is_explicit || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    let _operation_guard =
+        ok_or_return!(guard_session_write_operation(&state, &session, require_active).await);
     let _mutation_guard = session.mutation_guard().await;
     let previous_events = session
         .event_log
@@ -8412,69 +8205,9 @@ async fn drop_response_intercept(
     Query(query): Query<SessionWriteQuery>,
     payload: Option<Json<SessionActionPayload>>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let (target_session_id, session_id_is_explicit) = match reconcile_write_session_id(
-        query.session_id,
-        payload
-            .map(|Json(payload)| payload.session_id)
-            .unwrap_or(None),
-    ) {
-        Ok(value) => value,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-    };
-    if let Some(response) = expected_active_session_conflict_response(
-        &state,
-        query.expected_active_session_id,
-        target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    if session.response_intercepts.get(id).await.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !session_id_is_explicit || query.expected_active_session_id.is_some(),
+    flatten_api_result(
+        drop_intercept_queue_item(state, id, query, payload, InterceptQueueKind::Response).await,
     )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
-    let _mutation_guard = session.mutation_guard().await;
-    let previous_events = session
-        .event_log
-        .snapshot(Some(state.config.max_entries))
-        .await;
-    if let Err(error) = session.response_intercepts.drop_response(id).await {
-        return intercept_action_error_status(&error).into_response();
-    }
-    session
-        .event_log
-        .push(
-            EventLevel::Warn,
-            "intercept",
-            "Response dropped",
-            format!("Response intercept item {id} dropped"),
-        )
-        .await;
-    persist_nonrollbackable_event_log_mutation(
-        &state,
-        &session,
-        previous_events,
-        "response intercept drop",
-    )
-    .await;
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn forward_all_response_intercepts(
@@ -8482,66 +8215,9 @@ async fn forward_all_response_intercepts(
     Query(query): Query<SessionWriteQuery>,
     payload: Option<Json<SessionActionPayload>>,
 ) -> Response {
-    let (target_session_id, session_id_is_explicit) = match reconcile_write_session_id(
-        query.session_id,
-        payload
-            .map(|Json(payload)| payload.session_id)
-            .unwrap_or(None),
-    ) {
-        Ok(value) => value,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-    };
-    if let Some(response) = expected_active_session_conflict_response(
-        &state,
-        query.expected_active_session_id,
-        target_session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, target_session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        !session_id_is_explicit || query.expected_active_session_id.is_some(),
+    flatten_api_result(
+        forward_all_intercept_queue(state, query, payload, InterceptQueueKind::Response).await,
     )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
-    let _mutation_guard = session.mutation_guard().await;
-    let previous_events = session
-        .event_log
-        .snapshot(Some(state.config.max_entries))
-        .await;
-    let count = session.response_intercepts.forward_all().await;
-    if count > 0 {
-        session
-            .event_log
-            .push(
-                EventLevel::Info,
-                "intercept",
-                "All responses forwarded",
-                format!("{count} intercepted response(s) forwarded"),
-            )
-            .await;
-        persist_nonrollbackable_event_log_mutation(
-            &state,
-            &session,
-            previous_events,
-            "response intercept forward all",
-        )
-        .await;
-    }
-    Json(serde_json::json!({
-        "ok": true,
-        "action": "forward-all",
-        "forwarded": count,
-    }))
-    .into_response()
 }
 
 // ── Sequences ──
@@ -8578,10 +8254,8 @@ async fn list_sequences(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SequenceSessionQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(session.sequence.list_definitions().await).into_response()
 }
 
@@ -8590,14 +8264,9 @@ async fn get_sequence(
     Path(id): Path<String>,
     Query(query): Query<SequenceSessionQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.sequence.get_definition(id).await {
         Some(definition) => Json(definition).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -8608,31 +8277,24 @@ async fn upsert_sequence(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<SequenceUpsertPayload>,
 ) -> Response {
-    let session = match resolve_session_for_required_id(&state, payload.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    if let Some(response) = expected_active_session_conflict_response(
+    let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
+    ok_or_return!(check_expected_active_session(
         &state,
         payload.expected_active_session_id,
         Some(session.id()),
-    ) {
-        return response;
-    }
+    ));
     let definition = payload.definition;
     if let Err(error) = validate_sequence_definition(&definition) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        payload.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            payload.expected_active_session_id.is_some(),
+        )
+        .await
+    );
     let _mutation_guard = session.mutation_guard().await;
     let previous = session.sequence.snapshot_definitions().await;
     session.sequence.upsert_definition(definition).await;
@@ -8649,31 +8311,20 @@ async fn delete_sequence(
     Path(id): Path<String>,
     Query(query): Query<SequenceSessionQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let session = match resolve_session_for_required_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    if let Some(response) = expected_active_session_conflict_response(
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let session = ok_or_return!(resolve_session_for_required_id(&state, query.session_id).await);
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         Some(session.id()),
-    ) {
-        return response;
-    }
-    let _operation_guard = match guard_session_write_operation(
+    ));
+    let _operation_guard = ok_or_return!(guard_session_write_operation(
         &state,
         &session,
         query.expected_active_session_id.is_some(),
     )
     .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+   );
     let _mutation_guard = session.mutation_guard().await;
     let previous = session.sequence.snapshot_definitions().await;
     if session.sequence.delete_definition(id).await {
@@ -8697,28 +8348,16 @@ async fn run_sequence(
         Ok(id) => id,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid sequence ID").into_response(),
     };
-    let session = match resolve_session_for_required_id(&state, payload.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    if let Some(response) = expected_active_session_conflict_response(
+    let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
+    ok_or_return!(check_expected_active_session(
         &state,
         payload.expected_active_session_id,
         Some(session.id()),
-    ) {
-        return response;
-    }
-    let _session_owner = match begin_session_proxy_operation(
-        &state,
-        &session,
-        payload.expected_active_session_id,
-        None,
-    )
-    .await
-    {
-        Ok(owner) => owner,
-        Err(response) => return response,
-    };
+    ));
+    let _session_owner = ok_or_return!(
+        begin_session_proxy_operation(&state, &session, payload.expected_active_session_id, None,)
+            .await
+    );
     let definition = match session.sequence.get_definition(id).await {
         Some(def) => def,
         None => return (StatusCode::NOT_FOUND, "Sequence not found").into_response(),
@@ -8739,10 +8378,8 @@ async fn list_sequence_runs(
     if let Err(error) = validate_optional_limit(query.limit) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(session.sequence.list_runs(query.limit).await).into_response()
 }
 
@@ -8751,14 +8388,9 @@ async fn get_sequence_run(
     Path(id): Path<String>,
     Query(query): Query<SequenceSessionQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.sequence.get_run(id).await {
         Some(run) => Json(run).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -8769,17 +8401,12 @@ async fn send_replay(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<ReplaySendPayload>,
 ) -> Response {
-    let session = match resolve_session_for_required_id(&state, payload.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    if let Some(response) = expected_active_session_conflict_response(
+    let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
+    ok_or_return!(check_expected_active_session(
         &state,
         payload.expected_active_session_id,
         Some(session.id()),
-    ) {
-        return response;
-    }
+    ));
     if let Some(response) =
         expected_workspace_revision_conflict_response(&session, payload.expected_workspace_revision)
             .await
@@ -8860,10 +8487,8 @@ async fn list_fuzzer_attacks(
     if let Err(error) = validate_optional_limit(query.limit) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(session.fuzzer.list(query.limit).await).into_response()
 }
 
@@ -8872,14 +8497,9 @@ async fn get_fuzzer_attack(
     Path(id): Path<String>,
     Query(query): Query<FuzzerQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.fuzzer.get(id).await {
         Some(record) => Json(record).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -8890,17 +8510,12 @@ async fn run_fuzzer_attack(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<FuzzerAttackPayload>,
 ) -> Response {
-    let session = match resolve_session_for_required_id(&state, payload.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    if let Some(response) = expected_active_session_conflict_response(
+    let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
+    ok_or_return!(check_expected_active_session(
         &state,
         payload.expected_active_session_id,
         Some(session.id()),
-    ) {
-        return response;
-    }
+    ));
     if let Some(response) =
         expected_workspace_revision_conflict_response(&session, payload.expected_workspace_revision)
             .await
@@ -8916,17 +8531,15 @@ async fn run_fuzzer_attack(
             return (StatusCode::BAD_REQUEST, error).into_response();
         }
     }
-    let session_owner = match begin_session_proxy_operation(
-        &state,
-        &session,
-        payload.expected_active_session_id,
-        payload.expected_workspace_revision,
-    )
-    .await
-    {
-        Ok(owner) => owner,
-        Err(response) => return response,
-    };
+    let session_owner = ok_or_return!(
+        begin_session_proxy_operation(
+            &state,
+            &session,
+            payload.expected_active_session_id,
+            payload.expected_workspace_revision,
+        )
+        .await
+    );
     let started = fuzzer::start_attack(
         state,
         session,
@@ -8972,10 +8585,8 @@ async fn stop_fuzzer_attack(
     let Ok(id) = Uuid::parse_str(&id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let session = match resolve_read_session_for_optional_id(&state, payload.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, payload.session_id).await);
     let operation_lock = state.session_operation_lock(session.id()).await;
     let _operation_guard = operation_lock.lock().await;
     // Not under the mutation guard: storing an exchange persists the session,
@@ -9002,10 +8613,8 @@ async fn list_websockets(
     if let Some(limit) = query.limit {
         query.limit = Some(limit.clamp(1, MAX_PAGE_LIMIT));
     }
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let runtime = session.runtime.snapshot().await;
     let filters = websocket_list_filters(
         &query,
@@ -9028,10 +8637,8 @@ async fn list_websockets_page(
     if let Some(limit) = query.limit {
         query.limit = Some(limit.clamp(1, MAX_PAGE_LIMIT));
     }
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let runtime = session.runtime.snapshot().await;
     let filters = websocket_list_filters(
         &query,
@@ -9055,14 +8662,9 @@ async fn get_websocket(
     Path(id): Path<String>,
     Query(query): Query<WebSocketQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let frame_limit = Some(websocket_detail_frame_limit(query.frame_limit));
     match session
         .websockets
@@ -9102,33 +8704,26 @@ async fn ws_replay_connect(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<WsReplayConnectPayload>,
 ) -> Response {
-    if let Some(response) = expected_active_session_conflict_response(
+    ok_or_return!(check_expected_active_session(
         &state,
         payload.expected_active_session_id,
         payload.session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_required_id(&state, payload.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    ));
+    let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
     if let Some(response) =
         expected_workspace_revision_conflict_response(&session, payload.expected_workspace_revision)
             .await
     {
         return response;
     }
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        payload.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            payload.expected_active_session_id.is_some(),
+        )
+        .await
+    );
     if let Some(response) =
         expected_workspace_revision_conflict_response(&session, payload.expected_workspace_revision)
             .await
@@ -9415,28 +9010,23 @@ async fn ws_replay_send(
     let Some(session_id) = payload.session_id else {
         return active_session_conflict_response(&state);
     };
-    let session = match resolve_session_for_required_id(&state, Some(session_id)).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session = ok_or_return!(resolve_session_for_required_id(&state, Some(session_id)).await);
     if let Some(response) =
         expected_workspace_revision_conflict_response(&session, payload.expected_workspace_revision)
             .await
     {
         return response;
     }
-    let _operation_guard = match guard_ws_replay_connection_owner_operation(
-        &state,
-        payload.id,
-        &session,
-        payload.expected_active_session_id,
-        payload.expected_workspace_revision,
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    let _operation_guard = ok_or_return!(
+        guard_ws_replay_connection_owner_operation(
+            &state,
+            payload.id,
+            &session,
+            payload.expected_active_session_id,
+            payload.expected_workspace_revision,
+        )
+        .await
+    );
     let kind = payload.kind.unwrap_or(if payload.binary {
         WsReplaySendKind::Binary
     } else {
@@ -9527,28 +9117,23 @@ async fn ws_replay_disconnect(
     let Some(session_id) = payload.session_id else {
         return active_session_conflict_response(&state);
     };
-    let session = match resolve_session_for_required_id(&state, Some(session_id)).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session = ok_or_return!(resolve_session_for_required_id(&state, Some(session_id)).await);
     if let Some(response) =
         expected_workspace_revision_conflict_response(&session, payload.expected_workspace_revision)
             .await
     {
         return response;
     }
-    let _operation_guard = match guard_ws_replay_connection_owner_operation(
-        &state,
-        payload.id,
-        &session,
-        payload.expected_active_session_id,
-        payload.expected_workspace_revision,
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    let _operation_guard = ok_or_return!(
+        guard_ws_replay_connection_owner_operation(
+            &state,
+            payload.id,
+            &session,
+            payload.expected_active_session_id,
+            payload.expected_workspace_revision,
+        )
+        .await
+    );
     let result = if payload.remove {
         state.ws_replay.remove(payload.id).await;
         Ok(())
@@ -9573,18 +9158,12 @@ async fn ws_replay_snapshot(
     Path(id): Path<String>,
     Query(query): Query<WsFramesSinceQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
     let Some(session_id) = query.session_id else {
         return active_session_conflict_response(&state);
     };
-    let _operation_guard = match guard_ws_replay_connection_owner_read(&state, id, session_id).await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    let _operation_guard =
+        ok_or_return!(guard_ws_replay_connection_owner_read(&state, id, session_id).await);
     match state.ws_replay.snapshot(id).await {
         Some(snapshot) => Json(snapshot).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -9596,18 +9175,12 @@ async fn ws_replay_frames(
     Path(id): Path<String>,
     Query(query): Query<WsFramesSinceQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
     let Some(session_id) = query.session_id else {
         return active_session_conflict_response(&state);
     };
-    let _operation_guard = match guard_ws_replay_connection_owner_read(&state, id, session_id).await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    let _operation_guard =
+        ok_or_return!(guard_ws_replay_connection_owner_read(&state, id, session_id).await);
     match state.ws_replay.frames_since(id, query.since).await {
         Some(frames) => Json(frames).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -9620,10 +9193,8 @@ async fn events(
     headers: HeaderMap,
 ) -> Response {
     let explicit_event_session = query.session_id.is_some();
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let last_event_sequence = headers
         .get("last-event-id")
         .and_then(|value| value.to_str().ok())
@@ -10179,10 +9750,8 @@ async fn list_oast_callbacks(
     if let Err(error) = validate_optional_limit(query.limit) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     Json(session.oast.list(query.limit).await).into_response()
 }
 
@@ -10191,14 +9760,9 @@ async fn get_oast_callback(
     Path(id): Path<String>,
     Query(query): Query<OastQuery>,
 ) -> Response {
-    let id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.oast.get(id).await {
         Some(callback) => Json(callback).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -10209,27 +9773,20 @@ async fn clear_oast_callbacks(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionWriteQuery>,
 ) -> Response {
-    if let Some(response) = expected_active_session_conflict_response(
+    ok_or_return!(check_expected_active_session(
         &state,
         query.expected_active_session_id,
         query.session_id,
-    ) {
-        return response;
-    }
-    let session = match resolve_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
-    let _operation_guard = match guard_session_write_operation(
-        &state,
-        &session,
-        query.session_id.is_none() || query.expected_active_session_id.is_some(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(response) => return response,
-    };
+    ));
+    let session = ok_or_return!(resolve_session_for_optional_id(&state, query.session_id).await);
+    let _operation_guard = ok_or_return!(
+        guard_session_write_operation(
+            &state,
+            &session,
+            query.session_id.is_none() || query.expected_active_session_id.is_some(),
+        )
+        .await
+    );
     let _mutation_guard = session.mutation_guard().await;
     let previous = session.oast.snapshot().await;
     let previous_cleared_keys = session.oast.snapshot_cleared_keys().await;
@@ -10261,10 +9818,8 @@ async fn generate_oast_payload(
     State(state): State<Arc<AppState>>,
     Query(query): Query<OastQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     // Try provider-aware generation first (uses registered Interactsh state)
     if let Some((cid, payload)) = crate::oast::generate_payload(&session.oast).await {
         return Json(OastPayloadResponse {
@@ -10321,10 +9876,8 @@ async fn oast_status(
     State(state): State<Arc<AppState>>,
     Query(query): Query<OastQuery>,
 ) -> Response {
-    let session = match resolve_read_session_for_optional_id(&state, query.session_id).await {
-        Ok(session) => session,
-        Err(response) => return response,
-    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let config = session.oast.get_config().await;
     let provider = format!("{}", config.provider);
     let reg = session.oast.get_registration_info().await;

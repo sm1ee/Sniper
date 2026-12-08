@@ -378,7 +378,7 @@
   }
   // Known advisories for a product's versions: a count, and KEV when CISA
   // lists one as exploited. A lead from the version string alone. The
-  // sentence shows on hover, as ⚠'s does: the desktop app shows no title.
+  // sentence shows on hover, as an exposure's does: the desktop app shows no title.
   const advisories = (count) => `${count} known advisor${count === 1 ? "y" : "ies"}`;
   const advisorySentence = (item) => `${advisories(item.count)} for ${item.name} ${item.version}, ${item.kev_count} exploited (CISA KEV). Tentative: version match only.`;
   // A card's row has room for the count alone; the inspector names it.
@@ -389,7 +389,7 @@
     const more = escape(known.map(advisorySentence).join("\n"));
     return `<span class="service-map-advisories" aria-label="${advisories(total)}" data-more="${more}" title="">${compact ? total : `${total} advisor${total === 1 ? "y" : "ies"}`}</span>${exploited ? `<span class="service-map-kev" data-more="${more}" title="">KEV</span>` : ""}`;
   }
-  // A chip's list (+N, ⚠, the lock, an advisory badge) opens in one popup on
+  // A chip's list (+N, an exposure, the lock, an advisory badge) opens in one popup on
   // the page: the map's layer clips anything past its edge, which left a
   // one-row map's list a line tall. Below the chip, or above it near the
   // window's bottom, and unscaled by the zoom.
@@ -531,7 +531,7 @@
       const visible = lines.slice(0, MORE_POPUP_LIMITS.exposures);
       for (const line of visible) {
         const row = el("li", "service-map-more-exposure-item");
-        row.appendChild(el("span", "service-map-more-dot is-danger", "⚠"));
+        row.appendChild(el("span", "service-map-more-dot is-danger"));
         row.appendChild(el("span", "service-map-more-label", line));
         list.appendChild(row);
       }
@@ -697,7 +697,7 @@
   const authWord = (item) => item.kind === "scheme" && item.name ? item.name : AUTH_LABELS[item.kind][0];
   const authName = (item) => item.kind === "scheme" && item.name ? `${item.name} scheme` : AUTH_LABELS[item.kind][1];
   const LOCK_ICON = '<svg class="service-map-product-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-1V7a5 5 0 0 0-5-5Zm-3 8V7a3 3 0 0 1 6 0v3H9Z"/></svg>';
-  // What a card's ⚠ chip calls each exposure: short enough to leave a product
+  // What a card's exposure chip calls each exposure: short enough to leave a product
   // beside it. The inspector keeps the full name.
   const EXPOSURE_LABELS = { django_debug: "Debug page", werkzeug_debugger: "Debugger", laravel_debug: "Debug page",
     symfony_debug: "Debug page", symfony_profiler: "Profiler", rails_debug: "Debug page", aspnet_error: "Error detail",
@@ -723,7 +723,7 @@
     // Exposures lead: a debug page or a stack trace is the first thing to see.
     // An exposure says what it is: a bare count read as nothing. Hovering it
     // lists them all, as +N does.
-    const warning = exposures.length ? `<span class="service-map-exposure" aria-label="Exposures: ${escape(exposures.map((item) => item.name).join(", "))}" data-more="${escape(exposures.map((item) => item.name).join("\n"))}" title="">⚠ ${escape(EXPOSURE_LABELS[exposures[0].product_id] || exposures[0].name)}${exposures.length > 1 ? ` +${exposures.length - 1}` : ""}</span>` : "";
+    const warning = exposures.length ? `<span class="service-map-exposure" aria-label="Exposures: ${escape(exposures.map((item) => item.name).join(", "))}" data-more="${escape(exposures.map((item) => item.name).join("\n"))}" title="">${escape(EXPOSURE_LABELS[exposures[0].product_id] || exposures[0].name)}${exposures.length > 1 ? ` +${exposures.length - 1}` : ""}</span>` : "";
     // A credential leads a sign-in flow, the busiest first, as the server sorts them.
     const primary = methods.find((item) => !AUTH_FLOWS.includes(item.kind)) || methods[0];
     const lock = primary ? `<span class="service-map-auth" aria-label="Authentication: ${escape(methods.map(authName).join(", "))}" data-more="${escape(methods.map((item) => `${authName(item)}${item.name && item.kind !== "scheme" ? ` (${item.name})` : ""}`).join("\n"))}" title="">${LOCK_ICON}${escape(authWord(primary))}${methods.length > 1 ? ` +${methods.length - 1}` : ""}</span>` : "";
@@ -1657,9 +1657,10 @@
       + `<rect class="service-map-flow-phase-accent" x="8" y="${band.y + 8}" width="3" height="${band.height - 16}" rx="1.5"></rect>`);
     // A card's title sits on a patch of its own colour so the lifelines pass behind it.
     const titles = layout.bands.map((band) => {
-      const kicker = band.page ? "PAGE LOAD" : "BEFORE THE FIRST PAGE LOAD";
+      // Each label's width at 10px semibold, as the browser measures it.
+      const [kicker, kickerWidth] = band.page ? ["Page load", 42] : ["Before the first page load", 109];
       const place = band.page ? flowFit(`${hostOf(band.page.origin)}${band.page.path}`, right - 120) : "";
-      const width = 16 + kicker.length * 6.6 + (place ? 8 + place.length * 7.2 : 0);
+      const width = 16 + kickerWidth + (place ? 8 + place.length * 7.2 : 0);
       return `<g class="service-map-flow-phase-title"><rect x="18" y="${band.y + 6}" width="${width}" height="20" rx="4"></rect>`
         + `<text x="26" y="${band.y + 16}" dominant-baseline="central"><tspan class="service-map-flow-kicker">${kicker}</tspan>${place ? `<tspan class="service-map-flow-place" dx="8">${escape(place)}</tspan>` : ""}</text></g>`;
     });
@@ -4075,9 +4076,6 @@
     function relationshipSourceMarkup(source, result, kind) {
       return `<p class="service-map-overlay-source">${escape(source.method)} ${escape(source.origin)}${escape(source.path)}</p><p class="service-map-muted">Sequence ${escape(source.sequence)} · Captured ${escape(source.startedAt)} · ${kind === "link" ? "Response Link headers" : "Body URL references"} · ${result.complete ? "Complete" : "Partial"} inspection</p>`;
     }
-    function relationshipsMarkup() {
-      return `<section class="service-map-body-references service-map-retained-relationships" aria-label="Retained relationships"><h4>Retained relationships</h4><label class="service-map-relationship-kind">Inspect source<select data-service-relationship-kind="select" data-service-focus="relationships:kind" aria-label="Retained relationship source"><option value="body" ${state.relationshipKind === "body" ? "selected" : ""}>Body URL references</option><option value="link" ${state.relationshipKind === "link" ? "selected" : ""}>Response Link headers</option></select></label>${state.relationshipKind === "link" ? linkDeclarationsMarkup() : bodyReferencesMarkup()}</section>`;
-    }
     function linkObservationsMarkup(observations) {
       return `<ul class="service-map-body-reference-list" aria-label="Retained Link declarations">${observations.map((item) => `<li><span class="service-map-body-reference-origin">${escape(item.target_origin)}</span><span>${escape(LINK_RELATIONS[item.relation].label)}</span></li>`).join("")}</ul>`;
     }
@@ -4127,19 +4125,6 @@
       replace(els.overlayStatus, `${state.relationLayers.length ? `<details class="service-map-collection"><summary data-service-focus="relations:collection">Shown inspections · ${state.relationLayers.length} / ${MAX_RELATION_LAYERS}</summary>${state.relationLayers.map((layer) => `<section class="service-map-collection-entry"><strong>${layer.kind === "peer" ? "Recorded address observations" : layer.kind === "link" ? "Response Link declarations" : "Literal body URL references"}</strong>${overlayProvenanceMarkup(layer)}<div class="service-map-overlay-actions"><button class="secondary-action" type="button" ${layer.kind === "peer" ? `data-service-peer-origin="${escape(layer.source.origin)}" data-service-peer-evidence="${escape(layer.source.evidenceId)}"` : `data-service-relation-origin="${escape(layer.source.origin)}" data-service-relation-evidence="${escape(layer.source.evidenceId)}"`} data-service-focus="source:${escape(layerKey(layer))}">View inspected source</button><button class="secondary-action" type="button" data-service-remove-inspection="${escape(layerKey(layer))}" data-service-focus="remove:${escape(layerKey(layer))}">Remove inspection</button></div></section>`).join("")}<button class="secondary-action" type="button" data-service-clear-body-references="clear" data-service-focus="relations:clear">Clear all inspections</button></details>` : ""}${state.bodyOverlayNotice ? `<p role="status">${escape(state.bodyOverlayNotice)}</p>` : ""}`);
       const details = els.overlayStatus.querySelector?.(".service-map-collection");
       if (details && open !== undefined) details.open = open;
-    }
-    function socketPeerMarkup() {
-      const peer = state.socketPeer;
-      if (!peer || peer.status === "not_recorded" || peer.status === "unsupported") return "";
-      const heading = '<h4>Upstream socket peer</h4>';
-      let content;
-      if (peer.status === "invalid") content = '<p class="service-map-error">Socket peer details could not be verified for this read.</p>';
-      else {
-        const route = { direct: "Direct", http_proxy: "HTTP proxy", socks_proxy: "SOCKS proxy", unknown: "Unknown" }[peer.route];
-        const address = peer.status === "observed" ? `${peer.ip.includes(":") ? `[${peer.ip}]` : peer.ip}:${peer.port}` : "Unavailable at response headers";
-        content = `<dl><dt>Observed socket peer</dt><dd>${escape(address)}</dd><dt>Route used</dt><dd>${escape(route)}</dd><dt>Response headers observed at</dt><dd>${escape(peer.observedAt)}</dd></dl>`;
-      }
-      return `<section class="service-map-socket-peer" aria-label="Upstream socket peer">${heading}${content}</section>${usableSocketPeer(peer) || state.peerMatches ? peerMatchesMarkup() : ""}`;
     }
     function technologyMarkup(items, origin = null, sourceRow = null) {
       if (!items.length) return "";

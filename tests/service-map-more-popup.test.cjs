@@ -160,4 +160,16 @@ test("rich popup renders structured DOM via textContent only (never innerHTML) f
     expNodes.filter((n) => n.className === "service-map-more-label").map((n) => n.textContent),
     ["Java stack trace", "Spring Boot Actuator"],
   );
+  // The stylesheet draws each mark: a font's ⚠ glyph drew as an emoji.
+  const marks = expNodes.filter((n) => n.className === "service-map-more-dot is-danger");
+  assert.equal(marks.length, 2);
+  assert.ok(marks.every((n) => n.textContent === ""));
+});
+
+test("an exposure is marked by one line icon, on its card's chip and in its list", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  const rule = css.match(/\.service-map-exposure::before,\s*\.service-map-more-dot\.is-danger::before\s*\{([^}]+)\}/);
+  assert.ok(rule, "one rule draws both marks");
+  assert.match(rule[1], /background: currentColor;/);
+  assert.match(rule[1], /\bmask: url\("data:image\/svg\+xml,[^"]*fill='none' stroke='black'/);
 });

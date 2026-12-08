@@ -452,8 +452,11 @@ impl WorkspaceStateStore {
         if !can_replace_snapshot(&snapshot, &current) {
             return Err(current.clone());
         }
+        let Some(next_revision) = current.revision.checked_add(1) else {
+            return Err(current.clone());
+        };
         let mut snapshot = snapshot;
-        snapshot.revision = current.revision.saturating_add(1);
+        snapshot.revision = next_revision;
         *current = snapshot;
         let committed = current.clone();
         drop(current);
@@ -474,8 +477,11 @@ impl WorkspaceStateStore {
         if !can_replace_snapshot(&snapshot, &current) {
             return Err(WorkspaceReplaceError::Conflict(Box::new(current.clone())));
         }
+        let Some(next_revision) = current.revision.checked_add(1) else {
+            return Err(WorkspaceReplaceError::Conflict(Box::new(current.clone())));
+        };
         let mut next = snapshot;
-        next.revision = current.revision.saturating_add(1);
+        next.revision = next_revision;
 
         let persist_result = persist(next.clone())
             .await
@@ -542,20 +548,46 @@ impl WorkspaceStateStore {
 ///
 /// Closing tabs by hand does not look like this: the sequence only ever counts
 /// up, so a deliberate "close everything" still carries the sequence it reached.
+fn fuzzer_has_state(fuzzer: &FuzzerWorkspaceState) -> bool {
+    fuzzer.base_request.is_some()
+        || !fuzzer.request_text.is_empty()
+        || !fuzzer.payloads_text.is_empty()
+        || fuzzer.attack_record_id.is_some()
+        || fuzzer.attack_record.is_some()
+}
+
 fn discards_stored_replay_tabs(
     snapshot: &WorkspaceStateSnapshot,
     current: &WorkspaceStateSnapshot,
 ) -> bool {
-    !current.replay.tabs.is_empty()
+    if current.replay.tabs.is_empty() || !snapshot.replay.tabs.is_empty() {
+        return false;
+    }
+    // An unloaded client resets `tab_sequence` to 0. Reject it whenever the
+    // stored workspace already had `tab_sequence > 0` or the revision is stale,
+    // while allowing both a deliberate close-all by a loaded client
+    // (`tab_sequence > 0`, including same-client in-flight keepalive saves) and
+    // a matching-revision close-all on a legacy snapshot with `tab_sequence == 0`.
+    snapshot.replay.tab_sequence == 0
+        && (current.replay.tab_sequence > 0 || snapshot.revision != current.revision)
+}
+
+fn discards_stored_fuzzer(
+    snapshot: &WorkspaceStateSnapshot,
+    current: &WorkspaceStateSnapshot,
+) -> bool {
+    fuzzer_has_state(&current.fuzzer)
+        && !fuzzer_has_state(&snapshot.fuzzer)
         && snapshot.replay.tabs.is_empty()
         && snapshot.replay.tab_sequence == 0
+        && snapshot.revision != current.revision
 }
 
 pub fn can_replace_snapshot(
     snapshot: &WorkspaceStateSnapshot,
     current: &WorkspaceStateSnapshot,
 ) -> bool {
-    if discards_stored_replay_tabs(snapshot, current) {
+    if discards_stored_replay_tabs(snapshot, current) || discards_stored_fuzzer(snapshot, current) {
         return false;
     }
     if snapshot.revision == current.revision {
@@ -1531,5 +1563,43 @@ mod saved_http_tab_tests {
             assert_eq!(value(&store.snapshot().await), value(&current));
             assert!(events.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn same_client_keepalive_close_all_succeeds_and_u64_max_replace_does_not_panic() {
+        let mut current = fixture();
+        current.revision = 10;
+        current.client_id = Some("tab-client".into());
+        current.client_version = 4;
+        current.replay.tab_sequence = 3;
+
+        // Loaded client closing all tabs during an in-flight save (stale revision,
+        // same client_id, higher client_version, non-zero tab_sequence) must succeed.
+        let mut keepalive_close_all = current.clone();
+        keepalive_close_all.revision = 9;
+        keepalive_close_all.client_version = 5;
+        keepalive_close_all.replay.tabs.clear();
+        assert!(
+            super::can_replace_snapshot(&keepalive_close_all, &current),
+            "same-client loaded keepalive close-all must not be rejected with 409"
+        );
+
+        // Unloaded client reset (tab_sequence == 0) must still be rejected even with
+        // matching client_id and higher client_version.
+        let mut unloaded_reset = keepalive_close_all.clone();
+        unloaded_reset.replay.tab_sequence = 0;
+        assert!(
+            !super::can_replace_snapshot(&unloaded_reset, &current),
+            "unloaded reset with tab_sequence == 0 must still be blocked"
+        );
+
+        // Direct unchecked replace_snapshot at u64::MAX must saturate instead of panicking,
+        // while replace_snapshot_checked still refuses revision exhaustion.
+        let mut maxed = WorkspaceStateSnapshot::default();
+        maxed.revision = u64::MAX;
+        let store = WorkspaceStateStore::from_snapshot(maxed.clone());
+        assert!(store.replace_snapshot_checked(maxed.clone()).await.is_err());
+        let replaced = store.replace_snapshot(maxed).await;
+        assert_eq!(replaced.revision, u64::MAX);
     }
 }

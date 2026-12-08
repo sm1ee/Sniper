@@ -21,6 +21,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Regex, RegexSet};
 
 use crate::service_map_libraries::Detection;
@@ -1197,16 +1198,437 @@ const PRIVATE_IP: &str = r"(?:^|[^0-9A-Za-z.])(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2
 
 const VERSION: &str = r"([0-9][0-9A-Za-z.+-]{0,39})";
 
+/// Advances past a regex character class starting at `bytes[start] == b'['`.
+/// Returns `None` (bail out to unanchored fallback) on nested classes (`[[:digit:]]`,
+/// `[a-z&&[^b]]`), multi-byte escapes (`\x`, `\u`, `\p`), or unclosed classes.
+fn skip_safe_char_class(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'^') {
+        i += 1;
+    }
+    // A `]` immediately after `[` or `[^` is a literal character inside the class.
+    if bytes.get(i) == Some(&b']') {
+        i += 1;
+    }
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                let &esc = bytes.get(i + 1)?;
+                if is_single_char_regex_escape(esc) {
+                    i += 2;
+                } else {
+                    return None;
+                }
+            }
+            // Reject POSIX classes (`[:digit:]`) and nested set operations (`[a&&[b]]`).
+            b'[' => return None,
+            b']' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn is_single_char_regex_escape(esc: u8) -> bool {
+    matches!(
+        esc,
+        b'n' | b'r'
+            | b't'
+            | b'v'
+            | b'f'
+            | b'a'
+            | b'd'
+            | b'D'
+            | b'w'
+            | b'W'
+            | b's'
+            | b'S'
+            | b'b'
+            | b'B'
+            | b'A'
+            | b'z'
+            | b'.'
+            | b'/'
+            | b'-'
+            | b'+'
+            | b'*'
+            | b'?'
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'^'
+            | b'$'
+            | b'|'
+            | b'\\'
+            | b':'
+            | b'='
+            | b'<'
+            | b'>'
+            | b'"'
+            | b'\''
+            | b'_'
+            | b' '
+    )
+}
+
+/// Extracts a sound disjunction of required ASCII literal substrings (len >= 3)
+/// from a regex pattern: every match of `pattern` is guaranteed to contain at
+/// least one returned literal. Returns `(literals, case_insensitive, has_unicode_ci_fold)`
+/// where `has_unicode_ci_fold` is true if `case_insensitive` and any literal
+/// contains ASCII `k`/`s` (which Unicode `(?i)` folds with U+212A / U+017F).
+///
+/// Strictly allowlist-based: any regex construct outside the proven-safe subset
+/// (`\x`, `\u`, `\p`, `\Q`, POSIX/nested character classes, inline flag toggles)
+/// returns `None` so the rule falls back to full regex matching.
+pub(crate) fn extract_required_ascii_literals(pattern: &str) -> Option<(Vec<String>, bool, bool)> {
+    let mut rest = pattern;
+    let mut case_insensitive = false;
+    if let Some(after) = rest.strip_prefix("(?") {
+        if let Some(close) = after.find(')') {
+            let flags = &after[..close];
+            if !flags.is_empty()
+                && flags
+                    .bytes()
+                    .all(|b| matches!(b, b'i' | b'm' | b's' | b'u' | b'-'))
+                && !flags.contains('-')
+            {
+                case_insensitive = flags.contains('i');
+                rest = &after[close + 1..];
+            }
+        }
+    }
+    // Conservatively decline patterns with inline flag toggles inside the body.
+    let bytes = rest.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\' {
+            let &esc = bytes.get(idx + 1)?;
+            if !is_single_char_regex_escape(esc) {
+                return None;
+            }
+            idx += 2;
+            continue;
+        }
+        if bytes[idx] == b'[' {
+            idx = skip_safe_char_class(bytes, idx)?;
+            continue;
+        }
+        if idx + 2 < bytes.len()
+            && bytes[idx] == b'('
+            && bytes[idx + 1] == b'?'
+            && !matches!(bytes[idx + 2], b':' | b'P')
+        {
+            return None;
+        }
+        idx += 1;
+    }
+
+    // Split top-level `|` alternations (depth 0, outside `[...]`).
+    let mut branches = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        match b {
+            b'[' => {
+                i = skip_safe_char_class(bytes, i)?;
+                continue;
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                paren_depth = paren_depth.checked_sub(1)?;
+            }
+            b'|' if paren_depth == 0 => {
+                branches.push(&rest[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if paren_depth != 0 {
+        return None;
+    }
+    branches.push(&rest[start..]);
+
+    let mut result = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let best = longest_required_literal_in_branch(branch)?;
+        if best.len() < 3 {
+            return None;
+        }
+        result.push(best);
+    }
+    let has_unicode_ci_fold = case_insensitive
+        && result
+            .iter()
+            .any(|lit| lit.bytes().any(|b| matches!(b, b'k' | b'K' | b's' | b'S')));
+    Some((result, case_insensitive, has_unicode_ci_fold))
+}
+
+fn longest_required_literal_in_branch(branch: &str) -> Option<String> {
+    let bytes = branch.as_bytes();
+    let mut paren_depth = 0usize;
+    let mut cur = String::new();
+    let mut best = String::new();
+    let flush = |cur: &mut String, best: &mut String| {
+        if cur.len() > best.len() {
+            best.clear();
+            best.push_str(cur);
+        }
+        cur.clear();
+    };
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if paren_depth > 0 {
+            if b == b'\\' {
+                let &esc = bytes.get(i + 1)?;
+                if !is_single_char_regex_escape(esc) {
+                    return None;
+                }
+                i += 2;
+            } else {
+                match b {
+                    b'[' => {
+                        i = skip_safe_char_class(bytes, i)?;
+                        continue;
+                    }
+                    b'(' => paren_depth += 1,
+                    b')' => paren_depth = paren_depth.checked_sub(1)?,
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Top level (depth 0, outside character class):
+        let (lit_char, token_end) = if b == b'\\' {
+            let &esc = bytes.get(i + 1)?;
+            if !is_single_char_regex_escape(esc) {
+                return None;
+            }
+            let decoded = match esc {
+                b'n' => Some('\n'),
+                b'r' => Some('\r'),
+                b't' => Some('\t'),
+                b'.' | b'/' | b'-' | b'+' | b'*' | b'?' | b'(' | b')' | b'[' | b']' | b'{'
+                | b'}' | b'^' | b'$' | b'|' | b'\\' | b':' | b'=' | b'<' | b'>' | b'"' | b'\''
+                | b'_' | b' ' => Some(esc as char),
+                _ => None,
+            };
+            match decoded {
+                Some(ch) => (ch, i + 2),
+                None => {
+                    flush(&mut cur, &mut best);
+                    i += 2;
+                    continue;
+                }
+            }
+        } else {
+            match b {
+                b'[' => {
+                    flush(&mut cur, &mut best);
+                    i = skip_safe_char_class(bytes, i)?;
+                    continue;
+                }
+                b'(' => {
+                    flush(&mut cur, &mut best);
+                    paren_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                b'{' => {
+                    flush(&mut cur, &mut best);
+                    // Skip the `{m,n}` quantifier body so digits/commas inside
+                    // it are never misread as required literal text.
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'}' {
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        return None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                b'.' | b'^' | b'$' | b'*' | b'+' | b'?' | b'}' | b')' | b'|' => {
+                    flush(&mut cur, &mut best);
+                    i += 1;
+                    continue;
+                }
+                b if b < 0x80 => (b as char, i + 1),
+                _ => {
+                    flush(&mut cur, &mut best);
+                    i += 1;
+                    continue;
+                }
+            }
+        };
+
+        // Quantifier lookahead: `?`, `*`, `{...}` can match 0 occurrences.
+        match bytes.get(token_end).copied() {
+            Some(b'?') | Some(b'*') | Some(b'{') => {
+                flush(&mut cur, &mut best);
+                i = token_end;
+            }
+            Some(b'+') => {
+                cur.push(lit_char);
+                flush(&mut cur, &mut best);
+                i = token_end + 1;
+            }
+            _ => {
+                cur.push(lit_char);
+                i = token_end;
+            }
+        }
+    }
+    flush(&mut cur, &mut best);
+    (!best.is_empty()).then_some(best)
+}
+
+/// Fast Teddy-SIMD multi-literal prefilter for a set of regex rules.
+pub(crate) struct AnchorPrefilter {
+    exact: Option<(AhoCorasick, Vec<usize>)>,
+    folded: Option<(AhoCorasick, Vec<usize>)>,
+    /// Rules with no guaranteed >=3-byte literal (always verified via `fallback`).
+    unanchored: Vec<usize>,
+    /// Case-insensitive rules whose literal contains `k`/`s` (checked on non-ASCII
+    /// inputs to preserve Unicode `(?i)` Kelvin/long-s equivalence).
+    unicode_ci_fallback: Vec<usize>,
+    fallback_set: Option<RegexSet>,
+    rule_count: usize,
+}
+
+impl AnchorPrefilter {
+    pub(crate) fn build(patterns: &[String]) -> Self {
+        let mut exact_lits = Vec::new();
+        let mut exact_owners = Vec::new();
+        let mut folded_lits = Vec::new();
+        let mut folded_owners = Vec::new();
+        let mut unanchored = Vec::new();
+        let mut unicode_ci_fallback = Vec::new();
+
+        for (idx, pattern) in patterns.iter().enumerate() {
+            match extract_required_ascii_literals(pattern) {
+                Some((lits, false, _)) => {
+                    for lit in lits {
+                        exact_lits.push(lit);
+                        exact_owners.push(idx);
+                    }
+                }
+                Some((lits, true, unicode_fold)) => {
+                    for lit in lits {
+                        folded_lits.push(lit);
+                        folded_owners.push(idx);
+                    }
+                    if unicode_fold {
+                        unicode_ci_fallback.push(idx);
+                    }
+                }
+                None => unanchored.push(idx),
+            }
+        }
+        let exact = (!exact_lits.is_empty()).then(|| {
+            let ac = AhoCorasickBuilder::new()
+                .match_kind(MatchKind::Standard)
+                .build(&exact_lits)
+                .expect("valid exact anchor automaton");
+            (ac, exact_owners)
+        });
+        let folded = (!folded_lits.is_empty()).then(|| {
+            let ac = AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .match_kind(MatchKind::Standard)
+                .build(&folded_lits)
+                .expect("valid folded anchor automaton");
+            (ac, folded_owners)
+        });
+        let fallback_set = (!unanchored.is_empty()).then(|| {
+            let sub: Vec<&str> = unanchored
+                .iter()
+                .map(|&idx| patterns[idx].as_str())
+                .collect();
+            RegexSet::new(&sub).expect("valid unanchored fallback set")
+        });
+        Self {
+            exact,
+            folded,
+            unanchored,
+            unicode_ci_fallback,
+            fallback_set,
+            rule_count: patterns.len(),
+        }
+    }
+
+    pub(crate) fn candidate_indexes(&self, text: &str) -> Vec<usize> {
+        let mut hit = vec![false; self.rule_count];
+        if let Some((ac, owners)) = &self.exact {
+            if ac.is_match(text) {
+                for m in ac.find_overlapping_iter(text) {
+                    hit[owners[m.pattern().as_usize()]] = true;
+                }
+            }
+        }
+        if let Some((ac, owners)) = &self.folded {
+            if ac.is_match(text) {
+                for m in ac.find_overlapping_iter(text) {
+                    hit[owners[m.pattern().as_usize()]] = true;
+                }
+            }
+        }
+        if !text.is_ascii() && (text.contains('\u{017f}') || text.contains('\u{212a}')) {
+            for &idx in &self.unicode_ci_fallback {
+                hit[idx] = true;
+            }
+        }
+        if let Some(set) = &self.fallback_set {
+            for sub_idx in set.matches(text).iter() {
+                hit[self.unanchored[sub_idx]] = true;
+            }
+        }
+        hit.into_iter()
+            .enumerate()
+            .filter_map(|(idx, matched)| matched.then_some(idx))
+            .collect()
+    }
+}
+
 struct Rules {
+    /// Sound Teddy-SIMD multi-literal prefilter that skips non-matching bodies
+    /// in ~15 microseconds; matching candidates are verified with `each[index]`.
+    prefilter: AnchorPrefilter,
+    /// Kept for tests inspecting the combined set directly.
+    #[cfg_attr(not(test), allow(dead_code))]
     set: RegexSet,
     each: Vec<Regex>,
+}
+
+impl Rules {
+    fn matching_indexes<'a>(&'a self, text: &'a str) -> Vec<usize> {
+        self.prefilter
+            .candidate_indexes(text)
+            .into_iter()
+            .filter(|&index| self.each[index].is_match(text))
+            .collect()
+    }
 }
 
 fn compile<'a>(patterns: impl Iterator<Item = &'a str>) -> Rules {
     let patterns: Vec<String> = patterns
         .map(|pattern| pattern.replace('§', VERSION))
         .collect();
+    let prefilter = AnchorPrefilter::build(&patterns);
     Rules {
+        prefilter,
         set: RegexSet::new(&patterns).expect("valid server rules"),
         each: patterns
             .iter()
@@ -1500,7 +1922,7 @@ fn valued_header(name: &str, value: &str) -> Vec<Detection> {
     };
     if name == "set-cookie" {
         let cookie = value.split(['=', ';']).next().unwrap_or("").trim();
-        for index in COOKIES.set.matches(cookie).iter() {
+        for index in COOKIES.matching_indexes(cookie) {
             let id = COOKIE_RULES[index].1;
             add(known(id, None, "cookie"));
             if id == "f5_big_ip" && bigip_address(value) {
@@ -1521,7 +1943,7 @@ fn valued_header(name: &str, value: &str) -> Vec<Detection> {
         }
     }
     if let Some((rules, indexes)) = HEADERS.values.get(name) {
-        for matched in rules.set.matches(value).iter() {
+        for matched in rules.matching_indexes(value) {
             add(known(
                 HEADER_RULES[indexes[matched]].2,
                 version_of(&rules.each[matched], value),
@@ -1690,21 +2112,7 @@ pub(crate) fn detect_body(body: &str) -> Vec<Detection> {
 }
 
 fn detect_body_uncached(body: &str) -> Vec<Detection> {
-    if body.is_ascii() {
-        detect_body_matches(body, BODIES.set.matches(body))
-    } else {
-        // Unicode word boundaries can make the combined search expensive on
-        // multilingual text. Preserve every rule and its declaration order,
-        // while letting each precompiled regex use its own literal prefilter.
-        detect_body_matches(
-            body,
-            BODIES
-                .each
-                .iter()
-                .enumerate()
-                .filter_map(|(index, rule)| rule.is_match(body).then_some(index)),
-        )
-    }
+    detect_body_matches(body, BODIES.matching_indexes(body))
 }
 
 /// Where a body is, for what it may give away: a script's URLs, or any text
@@ -1721,8 +2129,7 @@ pub(crate) fn detect_exposures(body: &str, kind: Exposed) -> Vec<Detection> {
     let mut found = Vec::new();
     let page = matches!(kind, Exposed::Page);
     let ids = EXPOSURES
-        .set
-        .matches(body)
+        .matching_indexes(body)
         .into_iter()
         .map(|index| EXPOSURE_RULES[index].0)
         // A page's token is usually the visitor's own session; a script's or
@@ -2637,22 +3044,22 @@ mod tests {
     }
 
     fn assert_body_scan_equivalent(body: &str) {
-        let original = detect_body_matches(body, BODIES.set.matches(body));
-        assert_eq!(
-            detect_body(body),
-            original,
-            "server signature differential: {body:?}"
-        );
-        let combined: Vec<_> = BODIES.set.matches(body).into_iter().collect();
         let separate: Vec<_> = BODIES
             .each
             .iter()
             .enumerate()
             .filter_map(|(index, rule)| rule.is_match(body).then_some(index))
             .collect();
+        let combined: Vec<_> = BODIES.matching_indexes(body);
         assert_eq!(
             separate, combined,
             "server rule-index differential: {body:?}"
+        );
+        let original = detect_body_matches(body, separate);
+        assert_eq!(
+            detect_body(body),
+            original,
+            "server signature differential: {body:?}"
         );
     }
 
@@ -3123,5 +3530,48 @@ mod tests {
             remembered(),
             "a value that is new on every response must not empty the table"
         );
+    }
+
+    #[test]
+    fn anchor_prefilter_extractor_fails_closed_on_advanced_regex_syntax() {
+        let cases: &[(&str, &str)] = &[
+            (r"\x41BCDE", "ABCDE"),
+            (r"[[:digit:]]xyz12", "7xyz12"),
+            (r"a\pLbcde", "aZbcde"),
+            (r"[]a]bcdef", "]bcdef"),
+            (r"[^]a]bcdef", "Zbcdef"),
+            (r"\u0041bcde", "Abcde"),
+            (r"\u{41}bcde", "Abcde"),
+            (r"\P{ASCII}bcde", "한bcde"),
+            (r"[a-z--b]cdef", "acdef"),
+        ];
+        for (pattern, witness) in cases {
+            let exact = Regex::new(pattern).expect("pattern must compile");
+            assert!(
+                exact.is_match(witness),
+                "witness {witness:?} must match exact regex {pattern:?}"
+            );
+            let prefilter = AnchorPrefilter::build(&[pattern.to_string()]);
+            assert!(
+                prefilter.candidate_indexes(witness).contains(&0),
+                "AnchorPrefilter dropped exact match for {pattern:?} on {witness:?} (extracted={:?})",
+                extract_required_ascii_literals(pattern)
+            );
+        }
+    }
+
+    #[test]
+    fn anchor_prefilter_fallback_preserves_unicode_word_boundary() {
+        let pattern = r"(?i)\b[ab]\d\b";
+        let exact = Regex::new(pattern).unwrap();
+        let prefilter = AnchorPrefilter::build(&[pattern.to_string()]);
+        for sample in ["a1", " a1 ", "\u{17f}a1", "\u{212a}a1", "a1\u{17f}", "xa1"] {
+            let matched = exact.is_match(sample);
+            let offered = prefilter.candidate_indexes(sample).contains(&0);
+            assert_eq!(
+                offered, matched,
+                "fallback prefilter disagreed with exact regex on {sample:?}"
+            );
+        }
     }
 }

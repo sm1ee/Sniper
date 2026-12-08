@@ -821,10 +821,7 @@ fn move_corrupt_ui_settings_aside(data_dir: &Path, path: &Path) -> Result<()> {
     })
 }
 
-fn sync_directory(path: &Path, label: &str) -> Result<()> {
-    crate::platform::sync_directory(path)
-        .with_context(|| format!("failed to sync {label} {}", path.display()))
-}
+use crate::platform::sync_directory_with_context as sync_directory;
 
 fn sanitize_string(value: String, fallback: &str) -> String {
     let trimmed = value.trim();

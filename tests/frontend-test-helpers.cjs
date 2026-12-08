@@ -38,8 +38,9 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "fuzzerBodyIsBinary", "fuzzerShownText", "fuzzerStoredText", "fuzzerDraftShowsBytes",
       "fuzzerMarkerDraft", "fuzzerBaseRequestFor"])];
   }
-  // The Session table names a session as the sidebar does.
-  if (names.includes("renderDashboard")) names = [...new Set([...names, "sessionIdentity"])];
+  // The Session table names a session as the sidebar does, and a severity as
+  // the Findings table does.
+  if (names.includes("renderDashboard")) names = [...new Set([...names, "sessionIdentity", "severityLabel"])];
   // Whatever says where a session's traffic comes from asks these. A fixture
   // that supplies one of its own keeps it.
   const feedCallers = ["renderDashboard", "sessionSidebarRow", "syncHttpCapturePill", "emptySessionMessage",
@@ -75,6 +76,26 @@ function loadFunctions(names, globals = {}) {
   // The two Intercept queues say when each message was held.
   if (names.some(name => ["renderIntercepts", "renderResponseIntercepts"].includes(name)) && !("formatHeldTime" in globals)) {
     names = [...new Set([...names, "formatHeldTime"])];
+  }
+  // Pane and column resizers share one drag-session helper.
+  const dragResizers = [
+    "bindFindingsColumnResizers", "initFindingsResizer", "initFuzzerResizers",
+    "bindTableColumnResizers", "bindListDetailResizer", "bindServiceMapResizer",
+    "bindSessionSidebarResizer", "initFrameDetailResizer", "bindWsColumnResizers",
+    "bindHistoryColumnResizers", "bindWorkbenchStackResizer", "bindPaneResizer",
+    "bindWebsocketPaneResizer", "bindWebsocketStackResizer",
+  ];
+  if (names.some(name => dragResizers.includes(name))) {
+    names = [...new Set([...names, "startDragResize", "bindHorizontalWidthResizer"])];
+  }
+  // Request and response intercept queues share one queue loader/action helper.
+  const interceptQueueCallers = [
+    "loadIntercepts", "loadResponseIntercepts", "loadInterceptDetail", "loadResponseInterceptDetail",
+    "forwardSelectedIntercept", "dropSelectedIntercept",
+    "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept",
+  ];
+  if (names.some(name => interceptQueueCallers.includes(name))) {
+    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction"])];
   }
   for (const name of names) {
     assert.match(name, /^[A-Za-z_$][\w$]*$/);

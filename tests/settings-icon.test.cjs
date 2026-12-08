@@ -23,10 +23,10 @@ test("Settings uses a self-contained theme-colored SVG instead of a font glyph",
   const svg = button[1].match(/^\s*<svg\b([^>]*)>([^]*?)<\/svg>\s*$/);
   assert.ok(svg, "Settings must contain only an inline SVG");
   for (const attribute of [
-    'width="18"', 'height="18"', 'viewBox="0 0 24 24"',
-    'fill="currentColor"', 'aria-hidden="true"', 'focusable="false"',
+    'width="16"', 'height="16"', 'viewBox="0 0 24 24"', 'fill="none"',
+    'stroke="currentColor"', 'stroke-width="1.5"', 'aria-hidden="true"', 'focusable="false"',
   ]) assert.ok(svg[1].includes(attribute), `Missing SVG ${attribute}`);
-  assert.match(svg[2], /<path\b[^>]*\bfill-rule="evenodd"[^>]*\bd="[^"]+"\s*\/>/);
+  assert.match(svg[2], /<path\b[^>]*\bd="[^"]+"\s*\/>/);
   assert.doesNotMatch(button[1], /[\u2699\ufe0f]|&#(?:9881|x2699);/i);
   assert.doesNotMatch(svg[0], /<(?:text|image|use|foreignObject|script)\b|\b(?:href|src|tabindex|on\w+)\s*=/i);
   assert.doesNotMatch(svg[2], /\b(?:fill|stroke)="(?!currentColor")/);
@@ -58,8 +58,8 @@ test("Detection Rules uses the same monochrome gear geometry without an OS emoji
   const svg = findingsButton[1].match(/^\s*<svg\b([^>]*)>([^]*?)<\/svg>\s*$/);
   assert.ok(svg, "Detection Rules must contain only an inline SVG");
   for (const attribute of [
-    'width="16"', 'height="16"', 'viewBox="0 0 24 24"',
-    'fill="currentColor"', 'aria-hidden="true"', 'focusable="false"',
+    'width="16"', 'height="16"', 'viewBox="0 0 24 24"', 'fill="none"',
+    'stroke="currentColor"', 'stroke-width="1.5"', 'aria-hidden="true"', 'focusable="false"',
   ]) assert.ok(svg[1].includes(attribute), `Missing SVG ${attribute}`);
   assert.equal(svg[2].trim(), button[1].match(/<svg\b[^>]*>([^]*?)<\/svg>/)[1].trim());
   assert.doesNotMatch(html, /\u2699|&#(?:9881|x2699);/i);
@@ -76,4 +76,16 @@ test("Detection Rules SVG avoids an inline baseline without overriding toolbar d
   assert.match(toolbar[1], /min-height:\s*var\(--control-h\);/);
   assert.match(toolbar[1], /padding:\s*4px 12px;/);
   assert.match(css, /\.modal-close,\s*\.secondary-action\s*\{[^}]*color:\s*var\(--text\);/);
+});
+
+// Icons came in four sizes and three line weights, and the gears were solid
+// beside outlined icons.
+test("every inline icon is one size and one line weight", () => {
+  const icons = [...html.matchAll(/<svg\b([^>]*)>/g)].map((match) => match[1]);
+  assert.ok(icons.length >= 8);
+  for (const attributes of icons) {
+    for (const attribute of ['width="16"', 'height="16"', 'viewBox="0 0 24 24"', 'fill="none"', 'stroke="currentColor"', 'stroke-width="1.5"']) {
+      assert.ok(attributes.includes(attribute), `${attribute} in <svg${attributes}>`);
+    }
+  }
 });

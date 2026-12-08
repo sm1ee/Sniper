@@ -1,0 +1,111 @@
+# 使用 sniper-cli
+
+[English](../../guides/cli.md) · [한국어](../../ko/guides/cli.md) · [日本語](../../ja/guides/cli.md) · **简体中文** · [Español](../../es/guides/cli.md)
+
+`sniper-cli` 通过本地 HTTP API 驱动运行中的 Sniper 并输出 JSON。脚本以及 Claude Code、Codex 等编程代理都可以用它访问与桌面应用相同的捕获流量。
+
+<a id="getting-it-on-path"></a>
+## 加入 PATH
+
+macOS 应用包和 Windows 安装包均自带 `sniper-cli`，通过 Homebrew 安装时会自动加入 `PATH`。否则可使用首次启动弹窗或 **Settings ▸ Runtime ▸ Command line** 中的 **Add to PATH**；macOS 上也可用 `SNIPER_INSTALL_CLI_PATH=1 open -a Sniper` 启动。在 macOS 上请先把 `Sniper.app` 移到 Applications 目录再注册，注册会在你的 zsh 配置文件以及已存在的 `~/.bash_profile` 或 `~/.bashrc` 中写入一条记录。在 Windows 上它会将应用目录添加到用户 PATH；移动便携版目录前，请先阅读 [Windows PATH 归属说明](../../../packaging/windows/README.md#cli-and-headless-mode)。完成后重开一个终端。
+
+## 常用命令
+
+```bash
+sniper-cli session list
+sniper-cli --output compact capture http list --limit 10
+sniper-cli --output compact capture http search --value access_token
+sniper-cli capture browser open --yes
+sniper-cli capture http replay --id <id> --dry-run
+sniper-cli capture http replay --id <id> --yes
+sniper-cli scope set-scope --pattern '*.example.com' --yes
+sniper-cli fuzzer run --yes
+sniper-cli findings list --limit 20
+sniper-cli findings get --id <finding-uuid>
+sniper-cli findings count
+sniper-cli event-log list --limit 20
+sniper-cli --output compact tcp list --contains PING
+```
+
+TCP 与 UDP 中继位于 `sniper-cli tcp` 子命令下，详见 [TCP 与 UDP 中继指南](../../guides/tcp-relay.md)。
+
+## 为每个会话分配独立代理端口
+
+默认代理监听器只向当前活动会话写入记录。要同时向多个会话抓包（例如按 Agent 或按账号隔离），可以为每个会话开启独立端口。
+
+```bash
+sniper-cli session create --name 'agent-a' --no-activate --yes
+sniper-cli session port open --id <session-uuid> --yes
+curl -x http://127.0.0.1:18081 https://example.com/
+sniper-cli capture browser open --session-id <session-uuid> --agent --yes
+sniper-cli --output compact capture http list --session-id <session-uuid> --limit 10
+sniper-cli session port list
+sniper-cli session port close --id <session-uuid> --yes
+```
+
+- `--no-activate` 创建会话但不切走主代理监听器的记录目标。
+- `session port open` 打印 `proxy_addr`。无论当前活动会话是谁，发往该地址的所有流量都会记入该会话。
+- 会话在删除前一直保留其端口号，不会分配给其他会话。端口号从 18081 起分配，且仅监听在 `127.0.0.1`。
+- Sniper 重启后所有会话端口默认关闭。重新开启会拿到原端口号。同一时间最多开启 16 个端口。
+- 活动会话直接使用主代理监听器，不会另开端口。已有开启端口的会话不能被切换为活动会话或删除，需先关闭端口。否则 `session switch` 和 `session delete` 会返回 409，而 CLI 仅报告该状态码，可用 `session port list` 排查。
+- `capture browser open --session-id` 会为该会话打开浏览器：自动走其专属端口（若未开则先开启），并使用不与其他会话共享的独立浏览器配置文件。Aside 不支持该方式，因为它的命令无法指定单个窗口。
+- `session port list` 会标明每个会话当前是否仍有 Sniper 启动的浏览器在向它发流量（`browser`），即接入该会话接收端口（活动会话为主代理端口，其余为会话独立端口）的浏览器。UI 的会话列表会在端口号前显示一个地球图标。手动配置代理的浏览器不在此列。
+- `session port list` 还会列出每个会话配置的 TCP 与 UDP 中继监听器（`tcp`）：本地端口、目标地址及运行状态。会话仅在处于接收状态时运行其监听器。`tcp listeners add --session-id <session-uuid>` 在会话端口关闭时会自动开启该端口，关闭端口则会停止该会话的监听器。
+- 在每条命令中用 `--session-id <session-uuid>` 指定目标会话。
+- 会话中有任务运行时依然允许写入。无论会话是否处于活动状态，正在执行 Replay 时都不会再让同一会话中的备注修改、工作区保存或另一条 Replay 返回 409。
+- `session switch` 只切换主代理监听器，不做其他改动。它会等待原活动会话的任务结束（传入 `--force` 则中止），而切入会话中由 API 启动的任务继续运行。
+- UI 可以直接查看任意会话而不切换活动会话。菜单中的 **Record :8080 here** 对应 `session switch`，**Open a port** 对应 `session port open`。
+- 会话记录创建者。CLI 会标记调用它的 Agent（Claude Code、Codex 或 `SNIPER_ACTOR`），UI 会话列表在会话名前显示对应标识：Claude 和 Codex 显示图标，其余显示名称；非 Agent 创建的会话不显示标识。
+- 会话列表支持将各会话归入分组：可通过会话菜单（**Move to …**、**New group…**）、列表上方的 **New group**，或把会话拖到分组上操作。分组旁的 `+` 在该分组内新建会话。未分组的会话列在 **Default** 下，这只是列表对无分组的称呼，CLI 并不设置它。对 CLI 而言，分组仅由带有该名称的会话构成，最后一个会话移出后分组即消失；UI 列表则会保留手动创建或拖放排列过的空分组。
+- 会话与分组的排列顺序、置顶状态、列表排序、行名称下方展示字段以及列表宽度均为 UI 私有配置，CLI 不读取这些信息。
+
+```bash
+sniper-cli session create --name 'agent-a' --no-activate --group 'example.com' --yes
+sniper-cli session group set --id <session-uuid> --name 'example.com' --yes
+sniper-cli session group clear --id <session-uuid> --yes
+sniper-cli session group rename --from 'example.com' --to 'example.com prod' --yes
+sniper-cli --output compact session group list
+```
+
+- `session group list` 输出每个会话的 `group` 和 `created_by`。`session list` 保持原有字段不变。
+- `session group rename` 在一次写入中迁移该分组下的所有会话。若目标名称已存在，则并入已有分组。
+
+<a id="reads-writes-and-the-manifest"></a>
+## 读写规则与 manifest
+
+在 `sniper-cli manifest` 中标为 `side_effect: "write"` 的操作必须带 `--dry-run` 预览或 `--yes` 执行。子命令直接输出 API 的原始 JSON。`call` 可按名称调用 manifest 中的任意操作，并将结果包装在统一信封结构中，实际结果位于 `data` 字段。`--output compact` 输出单行紧凑 JSON。
+
+```bash
+sniper-cli manifest
+sniper-cli schema input replay.send
+sniper-cli examples capture.http.list
+sniper-cli --output compact call capture.http.list --input '{"limit":20,"page":true}'
+sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --dry-run
+sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --yes
+printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
+```
+
+## Findings 与事件日志
+
+`findings` 和 `event-log` 均为只读命令，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
+
+## Agent 技能
+
+```bash
+sniper-cli skills install --all --dry-run
+sniper-cli skills install --all --yes
+```
+
+该命令为 Claude Code 和 Codex 安装 `sniper-operator` 技能。`sniper-cli skills status --all` 可检查已安装副本是否与当前版本匹配。桌面应用每次启动都会覆盖默认目录（`~/.claude/skills` 与 `~/.codex/skills`，若设置了 `$CLAUDE_HOME` 或 `$CODEX_HOME` 则为其下的 `skills` 目录）中的文件，因此直接编辑这些副本不会被保留。使用 `--claude-dir` 或 `--codex-dir` 安装的副本不会被覆盖。OpenCode 直接读取 Claude Code 技能，见 [Claude Code 指南](../integrations/claude-code.md#opencode)。
+
+## CLI 契约
+
+- [Recon 端点发现](../../integrations/recon.md)：查看、启动和停止发现任务，需明确确认目标与外部服务。
+- [Nuclei 模板](../../integrations/nuclei-templates.md)：模板库、被动模板、手动与自动扫描。
+- [Service Map](../../integrations/service-map.md)：基于已捕获源站被动生成的拓扑及 `scope service-map` 的返回结构。
+- [被动扫描器配置](../../integrations/passive-scanner.md)：开关内置检测项以及管理自定义规则。
+- [已保存配置编辑](../../integrations/saved-configuration-edits.md)：修改已保存的拦截规则或 Replay 标签页名称。
+- [已保存 Replay 标签页](../../integrations/saved-replay-tabs.md)：关闭、复制与置顶已保存的 HTTP Replay 标签页。
+- [Saved data v1](../../integrations/saved-data-v1.md)：需显式启用的 `saved.v1.*` 操作及持久化变更回执。
+- [HTTP 历史保留策略](../../integrations/http-history-retention.md)：自动清理，默认关闭；开启后会永久删除最旧的未保护记录。
+- [Socket 对端地址捕获](../../integrations/observed-socket-peer.md)：默认关闭；开启后记录后续响应的 socket 对端地址，可能是代理或 CDN。

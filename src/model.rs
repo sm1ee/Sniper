@@ -595,11 +595,6 @@ impl TransactionRecord {
         self
     }
 
-    pub fn with_http_version(mut self, version: http::Version) -> Self {
-        self.http_version = Some(format_http_version(version));
-        self
-    }
-
     pub fn response_http_version(&self) -> Option<&str> {
         self.response_http_version
             .as_deref()

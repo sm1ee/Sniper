@@ -1,5 +1,7 @@
 # Using Sniper from Codex
 
+**English** · [한국어](../ko/integrations/codex.md) · [日本語](../ja/integrations/codex.md) · [简体中文](../zh-cn/integrations/codex.md) · [Español](../es/integrations/codex.md)
+
 Sniper ships a Codex skill, `sniper-operator`, that teaches Codex to drive a
 running Sniper instance through `sniper-cli`, a JSON CLI, instead of the desktop
 UI. For Claude Code, see [claude-code.md](claude-code.md); the

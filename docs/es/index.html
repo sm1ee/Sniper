@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e8dfca">
+  <title>Sniper — Intercepting Proxy para pruebas de seguridad web</title>
+  <meta name="description" content="Proxy web de escritorio de código abierto para macOS, Windows y Linux. Captura tráfico HTTP, HTTPS y WebSocket, edita y haz Replay, y guarda tu trabajo en sesiones locales.">
+  <meta property="og:title" content="Sniper — Intercepting Proxy para pruebas de seguridad web">
+  <meta property="og:description" content="Proxy web de escritorio de código abierto. Captura, inspecciona y haz Replay con una app nativa y una CLI JSON-first.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://smlee.io/Sniper/es/">
+  <meta property="og:image" content="https://smlee.io/Sniper/assets/sniper-logo-wide.png">
+  <meta property="og:image:alt" content="Mascota oso y logotipo de Sniper">
+  <link rel="canonical" href="https://smlee.io/Sniper/es/">
+  <link rel="alternate" hreflang="en" href="https://smlee.io/Sniper/">
+  <link rel="alternate" hreflang="ko" href="https://smlee.io/Sniper/ko/">
+  <link rel="alternate" hreflang="ja" href="https://smlee.io/Sniper/ja/">
+  <link rel="alternate" hreflang="zh-CN" href="https://smlee.io/Sniper/zh-cn/">
+  <link rel="alternate" hreflang="es" href="https://smlee.io/Sniper/es/">
+  <link rel="alternate" hreflang="x-default" href="https://smlee.io/Sniper/">
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/site.css?v=2026046b">
+  <link rel="stylesheet" href="../assets/demo.css?v=2">
+</head>
+<body>
+  <a class="skip-link" href="#main">Ir al contenido</a>
+  <header class="site-header wrap">
+    <a class="wordmark" href="./" aria-label="Inicio de Sniper">Sniper<span class="brand-dot" aria-hidden="true">.</span></a>
+    <nav aria-label="Navegación principal">
+      <a href="#sniper-demo">Live demo</a><a href="#workflow">Inicio</a><a href="#ai-workflow">Con IA</a><a href="#download">Descarga</a><a href="#docs">Docs</a>
+      <a class="nav-source" href="https://github.com/sm1ee/Sniper">GitHub <span aria-hidden="true">↗</span></a>
+      <details class="lang-menu">
+        <summary aria-label="Idioma">ES</summary>
+        <div class="lang-menu-list" role="menu">
+          <a href="../" hreflang="en" lang="en">English</a>
+          <a href="../ko/" hreflang="ko" lang="ko">한국어</a>
+          <a href="../ja/" hreflang="ja" lang="ja">日本語</a>
+          <a href="../zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a>
+          <span aria-current="page">Español</span>
+        </div>
+      </details>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="small-rule" aria-hidden="true"></span> Open-source web proxy</p>
+        <h1 id="hero-title">Intercepting Proxy<br>para pruebas web</h1>
+        <p class="hero-description">Captura el tráfico HTTP, HTTPS y WebSocket de las aplicaciones que pruebas, con soporte para Intercept, edición y Replay.</p>
+        <div class="hero-actions"><a class="button" href="#download">Descargar Sniper <span aria-hidden="true">↓</span></a><a class="text-link" href="guides/http-debugging">Leer la guía <span aria-hidden="true">↗</span></a></div>
+        <p class="platform-note">macOS · Windows · Linux &nbsp; / &nbsp; Rust · MIT License</p>
+      </div>
+      <aside class="hero-brand" aria-label="Sobre Sniper">
+        <img src="../assets/sniper-logo-wide.png" alt="Mascota oso y logotipo de Sniper" width="600" height="333" fetchpriority="high">
+        <div class="brand-note"><span>One Rust binary,<br>UI built in</span><span class="brand-index" aria-hidden="true">HTTP<br>HTTPS<br>WS</span></div>
+      </aside>
+    </section>
+    <div class="principles wrap" aria-label="De un vistazo">
+      <p><span>01</span> App de escritorio nativa</p><p><span>02</span> Sesiones locales</p><p><span>03</span> JSON-first CLI</p>
+    </div>
+    <section id="sniper-demo" class="demo-section wrap" aria-label="Espacio de trabajo interactivo de Sniper">
+      <noscript>
+        <figure class="product-preview">
+          <a class="preview-image" href="../assets/sniper-v0.4.0-http.jpg" aria-label="Ver la captura completa del historial HTTP de Sniper v0.4.0">
+            <img src="../assets/sniper-v0.4.0-http.jpg" alt="Sniper v0.4.0 con tráfico de ejemplo de example.com." width="1152" height="720" loading="lazy">
+          </a>
+          <figcaption><span>WORKSPACE</span><span>Activa JavaScript para probar Sniper en vivo · <a href="../assets/sniper-v0.4.0-http.jpg">Ver imagen completa ↗</a></span></figcaption>
+        </figure>
+      </noscript>
+    </section>
+    <section class="tour wrap section-space" id="tour" aria-labelledby="tour-title">
+      <div class="section-intro"><p class="eyebrow">Screenshots</p><h2 id="tour-title">Cada herramienta</h2><p>Capturadas en Sniper v0.4.0 con tráfico de ejemplo de example.com — pulsa «Try live» en cualquier tarjeta para abrirla en la demo de arriba.</p></div>
+      <div class="tour-grid">
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-session.jpg"><img src="../assets/sniper-v0.4.0-session.jpg" alt="Página Session junto a la lista de sesiones: peticiones, Findings, última captura y tamaño de la sesión abierta, su Scope, hosts más activos, pestaña Replay fijada, regla Replace, escaneo manual y Findings por severidad." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Session</strong><button type="button" class="tour-try-btn" data-demo-jump="session">Try live ↑</button></div>Qué guarda cada sesión antes de abrirla: tamaño, peticiones, Findings, Scope, elementos fijados, reglas y escaneos.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-replay.jpg"><img src="../assets/sniper-v0.4.0-replay.jpg" alt="Replay con una pestaña fijada llamada Cart total check: petición POST /v1/cart a la izquierda y respuesta JSON 201 a la derecha." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Replay</strong><button type="button" class="tour-try-btn" data-demo-jump="replay">Try live ↑</button></div>Edita una petición capturada, vuelve a enviarla y compara la respuesta al lado.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-scan.jpg"><img src="../assets/sniper-v0.4.0-scan.jpg" alt="Scan, Active Scan: 14 224 plantillas de Nuclei en la biblioteca, un escaneo manual terminado de admin.example.com con tres coincidencias y la petición y respuesta coincidentes de /actuator/health." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Scan ▸ Active Scan</strong><button type="button" class="tour-try-btn" data-demo-jump="scan">Try live ↑</button></div>Ejecuta plantillas de Nuclei contra los destinos que indiques y abre cada coincidencia con su petición y respuesta.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-intercept.jpg"><img src="../assets/sniper-v0.4.0-intercept.jpg" alt="Intercept, con la lista de sesiones oculta, reteniendo una petición POST /v1/cart en la cola, con cabeceras y cuerpo JSON abiertos para edición y botones Drop y Forward." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Intercept</strong><button type="button" class="tour-try-btn" data-demo-jump="intercept">Try live ↑</button></div>Detén una petición antes de salir, edítala y luego haz Forward o Drop.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-fuzzer.jpg"><img src="../assets/sniper-v0.4.0-fuzzer.jpg" alt="Fuzzer con el parámetro page marcado y resultados ordenados por estado: los payloads con comillas devolvieron 500 y los demás 400." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Fuzzer</strong><button type="button" class="tour-try-btn" data-demo-jump="fuzzer">Try live ↑</button></div>Envía listas de payloads en posiciones marcadas y compara estado, longitud y tiempo.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-findings.jpg"><img src="../assets/sniper-v0.4.0-findings.jpg" alt="Findings de comprobaciones Passive y coincidencias de plantillas, con un endpoint de estado de Spring Boot seleccionado y las palabras coincidentes resaltadas en la respuesta." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Findings</strong><button type="button" class="tour-try-btn" data-demo-jump="findings">Try live ↑</button></div>Comprobaciones Passive y coincidencias de plantillas, cada una con su evidencia resaltada.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-flow.jpg"><img src="../assets/sniper-v0.4.0-flow.jpg" alt="Map, Flow: el cliente, www.example.com, api.example.com y auth.example.org en carriles, con peticiones y redirecciones de cada carga de página en orden temporal." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Map ▸ Flow</strong><button type="button" class="tour-try-btn" data-demo-jump="flow">Try live ↑</button></div>Las peticiones y redirecciones de un origen en orden temporal, carga a carga.</figcaption></figure>
+        <figure><a class="preview-image" href="../assets/sniper-v0.4.0-tools.jpg"><img src="../assets/sniper-v0.4.0-tools.jpg" alt="Tools con un JWT pegado: herramienta JWT abierta automáticamente, con cabecera y claims decodificados y variantes alg none." width="1152" height="720" loading="lazy"></a><figcaption><div class="tour-card-head"><strong>Tools</strong><button type="button" class="tour-try-btn" data-demo-jump="tools">Try live ↑</button></div>Pegar un JWT decodifica cabecera y claims al instante y prepara variantes <code>alg: none</code>.</figcaption></figure>
+      </div>
+    </section>
+    <section class="workflow wrap section-space" id="workflow" aria-labelledby="workflow-title">
+      <div class="section-intro">
+        <p class="eyebrow">Getting started</p><h2 id="workflow-title">Tres pasos<br>hasta la primera petición</h2>
+        <p>El lanzador de navegadores de Sniper configura automáticamente el proxy y la confianza en el certificado para su perfil de pruebas separado.</p>
+        <a class="text-link" href="guides/http-debugging#or-open-a-browser-that-is-already-wired">Sobre navegadores preconfigurados <span aria-hidden="true">↗</span></a>
+      </div>
+      <ol class="steps">
+        <li><span class="step-number" aria-hidden="true">01</span><div><h3>Instala y abre Sniper</h3><p>Elige la app de macOS, el paquete de Windows o el paquete de Debian. La UI de escritorio y la CLI incluida usan la misma instancia local.</p></div></li>
+        <li><span class="step-number" aria-hidden="true">02</span><div><h3>Pulsa «Open browser»</h3><p>Usa un navegador instalado y compatible con su propio perfil de pruebas. El menú permite elegir otro navegador y guardarlo por defecto.</p></div></li>
+        <li><span class="step-number" aria-hidden="true">03</span><div><h3>Inspecciona el tráfico</h3><p>Navega por una aplicación propia o que tengas permiso para probar. Inspecciona petición y respuesta, acota el Scope y conserva el tráfico útil en una sesión.</p></div></li>
+      </ol>
+    </section>
+    <section class="tools-section" aria-labelledby="tools-title">
+      <div class="wrap section-space">
+        <div class="tools-heading"><p class="eyebrow">Tools</p><h2 id="tools-title">Qué hace cada herramienta</h2><p>Todas trabajan sobre el mismo tráfico capturado.</p></div>
+        <dl class="tool-list">
+          <div><dt>Capture &amp; Inspect</dt><dd>Consulta el historial HTTP y HTTPS junto al tráfico WebSocket. Los filtros de Scope y Service Map ayudan a centrarse.</dd></div>
+          <div><dt>Intercept &amp; Replay</dt><dd>Detén una petición, edítala y haz Forward, o vuelve a enviar peticiones con Replay para comparar respuestas.</dd></div>
+          <div><dt>Local Sessions</dt><dd>Separa el trabajo en sesiones, cada una con sus registros, Scope y estado, guardadas en tu equipo.</dd></div>
+          <div><dt>Findings</dt><dd>Las comprobaciones Passive señalan posibles problemas en el tráfico capturado, como datos sensibles y cabeceras de seguridad.</dd></div>
+          <div><dt>Tools &amp; Fuzzer</dt><dd>Decodifica, codifica, calcula hashes e inspecciona JWT sin salir de la app, y prueba payloads en Fuzzer.</dd></div>
+          <div><dt>sniper-cli</dt><dd>La herramienta incluida <code>sniper-cli</code> ofrece acceso JSON-first para scripts y agentes de programación. <a href="#ai-workflow">Ver integración con agentes de IA.</a></dd></div>
+        </dl>
+        <div class="source-note"><span>MIT License.</span><a href="https://github.com/sm1ee/Sniper">Leer el código <span aria-hidden="true">↗</span></a></div>
+      </div>
+    </section>
+    <section class="ai-section wrap section-space" id="ai-workflow" aria-labelledby="ai-title">
+      <div class="ai-workflow">
+        <div class="section-intro">
+          <p class="eyebrow">With coding agents</p><h2 id="ai-title">Tráfico capturado<br>en Claude Code · Codex</h2>
+          <p>Claude Code o Codex pueden usar como contexto las peticiones capturadas por Sniper. El agente corre aparte y lee tu sesión local mediante la herramienta incluida <code>sniper-cli</code>, que devuelve JSON estructurado.</p>
+          <div class="integration-links"><a class="text-link" href="integrations/claude-code">Configurar Claude Code <span aria-hidden="true">↗</span></a><a class="text-link" href="integrations/codex">Configurar Codex <span aria-hidden="true">↗</span></a></div>
+        </div>
+        <ol class="steps">
+          <li><span class="step-number" aria-hidden="true">01</span><div><h3>Captura tu tráfico de pruebas</h3><p>Abre Sniper y navega por una aplicación propia o que tengas permiso para probar. Mantén Sniper abierto para que el agente pueda leer las peticiones de tu sesión.</p></div></li>
+          <li><span class="step-number" aria-hidden="true">02</span><div><h3>Añade la skill de Sniper (opcional)</h3><p>Configura Claude Code o Codex por separado, pon <code>sniper-cli</code> disponible en tu terminal y sigue la guía de integración para instalar <code>sniper-operator</code>.</p></div></li>
+          <li><span class="step-number" aria-hidden="true">03</span><div><h3>Pregunta por una petición capturada</h3><p>Prueba: «Resume las peticiones fallidas de esta sesión y explica la respuesta que te indique». El agente usa la CLI para listar capturas y leer los detalles seleccionados.</p></div></li>
+        </ol>
+      </div>
+      <aside class="ai-data-note" aria-labelledby="ai-data-title"><h3 id="ai-data-title">Qué puede ver un agente</h3><p>Las sesiones se guardan en tu equipo, pero los registros que lee un agente externo entran en su contexto y pueden llegar a su proveedor de modelos o quedar en transcripciones. Las capturas pueden incluir cookies, tokens y datos personales; Sniper no los oculta automáticamente. Usa una sesión dedicada con datos de prueba aptos para compartir.</p></aside>
+    </section>
+    <section class="download-section wrap section-space" id="download" aria-labelledby="download-title">
+      <div class="section-heading"><div><p class="eyebrow">Download</p><h2 id="download-title">Descargar Sniper</h2></div><p>Elige tu plataforma. Los archivos de lanzamiento y sus checksums SHA-256 están publicados en GitHub Releases.</p></div>
+      <div class="downloads">
+        <article class="download-option" aria-labelledby="mac-title">
+          <div class="download-title"><h3 id="mac-title">macOS</h3><span>Apple Silicon + Intel</span></div>
+          <p>Instala con Homebrew. El cask también añade <code>sniper-cli</code> a tu PATH.</p>
+          <pre tabindex="0" aria-label="Comando de instalación con Homebrew"><code>brew install --cask sm1ee/tap/sniper</code></pre>
+          <p class="install-alternative">O descarga el <strong>.dmg</strong> universal de la última versión y arrastra Sniper a Aplicaciones.</p>
+          <a class="button button-outline" href="https://github.com/sm1ee/Sniper/releases/latest">Archivos para macOS <span aria-hidden="true">↗</span></a>
+          <p class="install-note">La app tiene firma ad-hoc y no está notarizada. macOS puede pedir que la permitas en Ajustes del Sistema → Privacidad y seguridad → Abrir de todos modos.</p>
+        </article>
+        <article class="download-option" aria-labelledby="windows-title">
+          <div class="download-title"><h3 id="windows-title">Windows</h3><span>Windows 10 / 11 · x64</span></div>
+          <p>Usa el instalador <strong>-setup.exe</strong> para una instalación por usuario, o extrae todo el <strong>.zip</strong> portable y abre <code>sniper-desktop.exe</code>.</p>
+          <p class="windows-runtime">La app de escritorio requiere <a href="https://developer.microsoft.com/en-us/microsoft-edge/webview2/">WebView2 Evergreen Runtime</a> y <a href="https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist">Microsoft Visual C++ v14 Redistributable</a>. No vienen incluidos.</p>
+          <a class="button button-outline" href="https://github.com/sm1ee/Sniper/releases/latest">Archivos para Windows <span aria-hidden="true">↗</span></a>
+          <p class="install-note">Las versiones para Windows no están firmadas. Comprueba el archivo .sha256 correspondiente antes de ejecutar. <a href="https://github.com/sm1ee/Sniper/blob/main/packaging/windows/README.md">Notas para Windows <span aria-hidden="true">↗</span></a></p>
+        </article>
+      </div>
+      <div class="release-note"><span>Linux · Debian 13 x86_64 con X11: un <strong>.deb</strong> y un <strong>.tar.gz</strong> portable, con sus checksums, en la página de versiones.</span><a href="https://github.com/sm1ee/Sniper/blob/main/packaging/linux/README.md">Notas para Linux <span aria-hidden="true">↗</span></a></div>
+      <div class="release-note"><span>¿Ya lo tienes instalado? Revisa las notas de la versión antes de actualizar.</span><a href="https://github.com/sm1ee/Sniper/releases">Todas las versiones <span aria-hidden="true">↗</span></a></div>
+    </section>
+    <section class="docs-section wrap section-space" id="docs" aria-labelledby="docs-title">
+      <div class="section-intro"><p class="eyebrow">Docs</p><h2 id="docs-title">Documentación</h2><p>Empieza por el flujo del proxy y sigue con la CLI, las integraciones y la arquitectura.</p></div>
+      <ul class="docs-list">
+        <li><a href="guides/http-debugging"><span><strong>Depuración de HTTP</strong><small>Capture, Scope, Inspect, Replay</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="guides/cli"><span><strong>Uso de sniper-cli</strong><small>Configuración de PATH, comandos JSON, puertos de sesión y skills</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="integrations/claude-code"><span><strong>Integración con Claude Code</strong><small>Configurar la skill de agente del repositorio</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="integrations/codex"><span><strong>Integración con Codex</strong><small>Usar la CLI desde un agente de programación</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="guides/agent-harness"><span><strong>Sniper en un Agent Harness</strong><small>Entradas, salidas y límites de datos</small></span><span aria-hidden="true">↗</span></a></li>
+        <li><a href="architecture"><span><strong>Arquitectura</strong><small>Las piezas y las decisiones detrás de ellas</small></span><span aria-hidden="true">↗</span></a></li>
+      </ul>
+    </section>
+  </main>
+  <footer class="site-footer wrap">
+    <a class="wordmark" href="./" aria-label="Inicio de Sniper">Sniper<span class="brand-dot" aria-hidden="true">.</span></a><p>Intercepting Proxy para pruebas de seguridad web.</p>
+    <div class="footer-langs" aria-label="Idiomas"><a href="../" hreflang="en" lang="en">English</a><a href="../ko/" hreflang="ko" lang="ko">한국어</a><a href="../ja/" hreflang="ja" lang="ja">日本語</a><a href="../zh-cn/" hreflang="zh-CN" lang="zh-CN">简体中文</a><span aria-current="page">Español</span></div>
+    <div><a href="https://github.com/sm1ee/Sniper/blob/main/LICENSE">MIT License</a><a href="https://github.com/sm1ee/Sniper/issues">Reportar un problema <span aria-hidden="true">↗</span></a></div>
+  </footer>
+  <script src="../assets/demo.js?v=3" defer></script>
+</body>
+</html>

@@ -138,10 +138,27 @@ test("a session that an agent moves to another group, into one or out of one is 
 test("a hidden sidebar draws nothing and its button offers to show it", () => {
   const f = fixture({ sessions: [session("a", "01")], activeId: "a", hidden: true });
   f.context.renderSessionSidebar();
-  assert.equal(f.els.sessionSidebar.classList.contains("hidden"), true);
+  // Slid out of sight, not taken out of the page: that would end it in one frame.
+  assert.equal(f.els.sessionSidebar.classList.contains("is-collapsed"), true);
+  assert.equal(f.els.sessionSidebar.classList.contains("hidden"), false);
   assert.equal(f.els.sessionSidebarList.innerHTML, "");
   assert.equal(f.els.sessionSidebarToggle.getAttribute("aria-expanded"), "false");
   assert.equal(f.els.sessionSidebarToggle.getAttribute("aria-label"), "Show sessions");
+  f.state.sessionSidebarHidden = false;
+  f.context.renderSessionSidebar();
+  assert.equal(f.els.sessionSidebar.classList.contains("is-collapsed"), false);
+});
+
+// Before the saved settings arrive the list is drawn as shown. Had it been on
+// screen then, it would slide away each time the window opened.
+test("the session list first shows in its saved state", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  assert.match(html, /<nav class="session-sidebar hidden" id="sessionSidebar"/);
+  const init = appSource.match(/^async function init\(\) \{[^]*?^\}/m)[0];
+  const loaded = init.indexOf("await loadUiSettings();");
+  const shown = init.indexOf('els.sessionSidebar.classList.remove("hidden");');
+  assert.ok(loaded >= 0 && shown > loaded, "shown once the saved settings are applied");
+  assert.ok(init.lastIndexOf("renderSessionSidebar();", shown) > loaded, "and in the state they say");
 });
 
 test("a rename started while a row has focus leaves the focus in the name field", () => {
@@ -1201,14 +1218,21 @@ test("a row shows that a browser Sniper opened is sending to the session, before
   const rowsNow = () => Object.fromEntries(f.els.sessionSidebarList.innerHTML.split("</li>").filter(part => part.includes("data-id="))
     .map(part => [part.match(/data-id="([^"]+)"/)[1], part]));
   f.context.applySessionActivity([
-    { id: "a", name: "Session a", running: [], held: 0, active: true, browser: true },
+    { id: "a", name: "Session a", running: [], held: 0, active: true, browser: true, browser_color: "#917608" },
     { id: "b", name: "Session b", running: [], held: 0, active: false },
   ]);
   assert.equal(f.state.sessionActivity.get("a").browser, true);
   assert.equal(f.state.sessionActivity.get("b").browser, false, "nothing said is no browser");
-  assert.match(rowsNow().a, /<span class="session-sidebar-browser" title="A browser opened from Sniper sends its traffic here"><\/span><span class="session-sidebar-port"[^>]*>:8080<\/span>/);
+  // The globe wears the colour of the browser's window.
+  assert.match(rowsNow().a, /<span class="session-sidebar-browser" style="--browser-color: #917608" title="A browser opened from Sniper sends its traffic here"><\/span><span class="session-sidebar-port"[^>]*>:8080<\/span>/);
   assert.match(rowsNow().a, /aria-label="Session a, proxy :8080, browser open"/);
   assert.doesNotMatch(rowsNow().b, /session-sidebar-browser|browser open/);
+  // Only a colour written as the server writes one reaches the attribute.
+  f.context.applySessionActivity([
+    { id: "a", name: "Session a", running: [], held: 0, active: true, browser: true, browser_color: "red\" onclick=\"x" },
+    { id: "b", name: "Session b", running: [], held: 0, active: false },
+  ]);
+  assert.match(rowsNow().a, /<span class="session-sidebar-browser" title=/);
   // The browser quits: the next read takes the mark away.
   f.context.applySessionActivity([
     { id: "a", name: "Session a", running: [], held: 0, active: true, browser: false },
@@ -1216,7 +1240,7 @@ test("a row shows that a browser Sniper opened is sending to the session, before
   ]);
   assert.doesNotMatch(rowsNow().a, /session-sidebar-browser/);
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
-  assert.match(css, /^\.session-sidebar-browser \{[^}]*mask: url\("data:image\/svg\+xml,[^}]*background: var\(--text-dim\);/m);
+  assert.match(css, /^\.session-sidebar-browser \{[^}]*mask: url\("data:image\/svg\+xml,[^}]*background: var\(--browser-color, var\(--text-dim\)\);/m);
 });
 
 // ── the relay listeners a session runs ──

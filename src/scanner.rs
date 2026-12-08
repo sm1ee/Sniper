@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use aho_corasick::AhoCorasick;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -944,13 +945,13 @@ fn check_custom_rule(
         return; // invalid pattern — skip silently
     };
 
-    let targets: Vec<(String, Option<FindingLocation>)> = match rule.target.as_str() {
+    let targets: Vec<(&str, Option<FindingLocation>)> = match rule.target.as_str() {
         "response_body" => {
             if let Some(response) = &record.response {
                 if is_binary_body(response) {
                     vec![]
                 } else {
-                    vec![(response.body_preview.clone(), None)]
+                    vec![(response.body_preview.as_str(), None)]
                 }
             } else {
                 vec![]
@@ -969,7 +970,7 @@ fn check_custom_rule(
                     })
                     .map(|(index, header)| {
                         (
-                            header.value.clone(),
+                            header.value.as_str(),
                             Some(FindingLocation {
                                 side: "response".to_string(),
                                 section: "header".to_string(),
@@ -993,7 +994,7 @@ fn check_custom_rule(
             })
             .map(|(index, header)| {
                 (
-                    header.value.clone(),
+                    header.value.as_str(),
                     Some(FindingLocation {
                         side: "request".to_string(),
                         section: "header".to_string(),
@@ -1008,7 +1009,7 @@ fn check_custom_rule(
     };
 
     for (text, location) in targets {
-        if let Some(m) = re.find(&text) {
+        if let Some(m) = re.find(text) {
             let mut finding = make_finding(
                 record,
                 rule.severity.clone(),
@@ -1050,53 +1051,77 @@ fn make_finding(
     }
 }
 
+/// Zero-allocation ASCII case-insensitive byte search, semantically identical
+/// to `haystack.to_ascii_lowercase().find(&needle.to_ascii_lowercase())`.
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > haystack.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = haystack.len() - nlen;
+    let mut i = 0;
+    if first == first_upper {
+        while i <= end {
+            if haystack[i] == first
+                && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+    } else {
+        while i <= end {
+            let b = haystack[i];
+            if (b == first || b == first_upper)
+                && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    find_ascii_ci(haystack.as_bytes(), needle_lower.as_bytes()).is_some()
+}
+
 pub(crate) fn infer_finding_location(
     record: &TransactionRecord,
     finding: &ScannerFinding,
 ) -> Option<FindingLocation> {
-    let response_text = raw_response_text_for_finding(record);
-    let request_text = raw_request_text_for_finding(record);
     let prefer_request = finding.category == "auth"
-        || finding
-            .evidence
-            .to_ascii_lowercase()
-            .starts_with("authorization:");
+        || finding.evidence.len() >= 14
+            && finding.evidence.as_bytes()[..14].eq_ignore_ascii_case(b"authorization:");
 
-    let mut sides = if prefer_request {
-        vec![
-            ("request", Some(request_text.as_str())),
-            ("response", response_text.as_deref()),
-        ]
+    let side_order = if prefer_request {
+        ["request", "response"]
     } else {
-        vec![
-            ("response", response_text.as_deref()),
-            ("request", Some(request_text.as_str())),
-        ]
+        ["response", "request"]
     };
 
     if let Some(query) = finding_evidence_query(&finding.evidence, finding) {
-        for (side, text) in &sides {
-            let Some(text) = text else {
-                continue;
-            };
-            if let Some(line) = line_number_for_query(text, &query) {
+        for side in side_order {
+            if let Some(line) = line_number_for_record_side(record, side, &query) {
                 return Some(location_for_line(record, side, line));
             }
         }
     }
 
     for keyword in finding_location_keywords(finding) {
-        for (side, text) in &sides {
-            let Some(text) = text else {
-                continue;
-            };
-            if let Some(line) = line_number_for_query(text, keyword) {
+        for side in side_order {
+            if let Some(line) = line_number_for_record_side(record, side, keyword) {
                 return Some(location_for_line(record, side, line));
             }
         }
     }
 
-    sides.clear();
     if finding.title.starts_with("Missing ")
         && matches!(finding.category.as_str(), "header" | "misconfig")
     {
@@ -1108,6 +1133,118 @@ pub(crate) fn infer_finding_location(
     }
 
     None
+}
+
+/// Locates `query` on the given side (`"request"` or `"response"`) without
+/// assembling or lowercasing a full raw message string for single-line needles.
+fn line_number_for_record_side(
+    record: &TransactionRecord,
+    side: &str,
+    query: &str,
+) -> Option<usize> {
+    let needle = query.trim();
+    if needle.len() < 3 {
+        return None;
+    }
+    if needle.as_bytes().contains(&b'\n') {
+        let text = if side == "request" {
+            Some(raw_request_text_for_finding(record))
+        } else {
+            raw_response_text_for_finding(record)
+        };
+        return text
+            .as_deref()
+            .and_then(|t| line_number_for_query(t, needle));
+    }
+    let needle_lower = needle.to_ascii_lowercase();
+    let needle_bytes = needle_lower.as_bytes();
+    let mut scratch = String::new();
+
+    if side == "request" {
+        let version = record.http_version.as_deref().unwrap_or("HTTP/1.1");
+        if matches!(record.kind, crate::model::TrafficKind::Tunnel) {
+            scratch.push_str("CONNECT ");
+            scratch.push_str(&record.host);
+            scratch.push(' ');
+            scratch.push_str(version);
+        } else {
+            scratch.push_str(&record.method);
+            scratch.push(' ');
+            scratch.push_str(if record.path.is_empty() {
+                "/"
+            } else {
+                &record.path
+            });
+            scratch.push(' ');
+            scratch.push_str(version);
+        }
+        if find_ascii_ci(scratch.as_bytes(), needle_bytes).is_some() {
+            return Some(1);
+        }
+        let mut line = 2usize;
+        if request_finding_synthesizes_host(record) {
+            scratch.clear();
+            scratch.push_str("Host: ");
+            scratch.push_str(&record.host);
+            if find_ascii_ci(scratch.as_bytes(), needle_bytes).is_some() {
+                return Some(line);
+            }
+            line += 1;
+        }
+        for header in &record.request.headers {
+            scratch.clear();
+            scratch.push_str(&header.name);
+            scratch.push_str(": ");
+            scratch.push_str(&header.value);
+            if find_ascii_ci(scratch.as_bytes(), needle_bytes).is_some() {
+                return Some(line);
+            }
+            line += 1;
+        }
+        if !record.request.body_preview.is_empty() {
+            if let Some(idx) = find_ascii_ci(record.request.body_preview.as_bytes(), needle_bytes) {
+                let body_newlines = record.request.body_preview.as_bytes()[..idx]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                return Some(line + 1 + body_newlines);
+            }
+        }
+        None
+    } else {
+        let response = record.response.as_ref()?;
+        let version = record
+            .response_http_version
+            .as_deref()
+            .or(record.http_version.as_deref())
+            .unwrap_or("HTTP/1.1");
+        use std::fmt::Write as _;
+        let _ = write!(scratch, "{version} {}", record.status.unwrap_or(0));
+        if find_ascii_ci(scratch.as_bytes(), needle_bytes).is_some() {
+            return Some(1);
+        }
+        let mut line = 2usize;
+        for header in &response.headers {
+            scratch.clear();
+            scratch.push_str(&header.name);
+            scratch.push_str(": ");
+            scratch.push_str(&header.value);
+            if find_ascii_ci(scratch.as_bytes(), needle_bytes).is_some() {
+                return Some(line);
+            }
+            line += 1;
+        }
+        if !response.body_preview.is_empty() {
+            if let Some(idx) = find_ascii_ci(response.body_preview.as_bytes(), needle_bytes) {
+                let body_newlines = response.body_preview.as_bytes()[..idx]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                return Some(line + 1 + body_newlines);
+            }
+        }
+        None
+    }
 }
 
 fn raw_request_text_for_finding(record: &TransactionRecord) -> String {
@@ -2126,20 +2263,289 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         ),
     ];
 
-    // Compiling these for every record was most of the time a capture spent
-    // in the scanner.
+    // Sound multi-literal Teddy-SIMD prefilter over all 64 secret patterns +
+    // connection-string password + internal IP. Patterns whose required literal
+    // is not at depth 0 (Discord Bot Token, Visa, Mastercard, Password/API-Key/
+    // Connection-String/Internal-IP alternations) use exact fast byte/literal
+    // prechecks so clean 120KB bodies skip 66 full DFA scans in ~25 µs.
     static COMPILED: LazyLock<Vec<Option<Regex>>> = LazyLock::new(|| {
         PATTERNS
             .iter()
             .map(|&(pattern, _, _)| Regex::new(pattern).ok())
             .collect()
     });
+    struct SensitivePrefilter {
+        exact: (AhoCorasick, Vec<usize>),
+        folded: (AhoCorasick, Vec<usize>),
+        discord_idx: Option<usize>,
+        visa_idx: Option<usize>,
+        mastercard_idx: Option<usize>,
+        unanchored: Vec<usize>,
+        unicode_ci_fallback: Vec<usize>,
+        total: usize,
+    }
+    static SENSITIVE_PREFILTER: LazyLock<SensitivePrefilter> = LazyLock::new(|| {
+        let conn_idx = PATTERNS.len();
+        let ip_idx = PATTERNS.len() + 1;
+        let total = PATTERNS.len() + 2;
+        let mut exact_lits: Vec<String> = Vec::new();
+        let mut exact_owners: Vec<usize> = Vec::new();
+        let mut folded_lits: Vec<String> = Vec::new();
+        let mut folded_owners: Vec<usize> = Vec::new();
+        let mut unanchored: Vec<usize> = Vec::new();
+        let mut unicode_ci_fallback: Vec<usize> = Vec::new();
+        let mut discord_idx = None;
+        let mut visa_idx = None;
+        let mut mastercard_idx = None;
+
+        for (idx, &(pattern, label, _)) in PATTERNS.iter().enumerate() {
+            match label {
+                "Discord Bot Token" => {
+                    discord_idx = Some(idx);
+                    continue;
+                }
+                "Possible Visa card number" => {
+                    visa_idx = Some(idx);
+                    continue;
+                }
+                "Possible Mastercard number" => {
+                    mastercard_idx = Some(idx);
+                    continue;
+                }
+                "AWS Secret Access Key" => {
+                    for lit in ["aws_secret"] {
+                        folded_lits.push(lit.to_string());
+                        folded_owners.push(idx);
+                    }
+                    unicode_ci_fallback.push(idx);
+                    continue;
+                }
+                "GitLab Token" => {
+                    for lit in [
+                        "glrt-", "glrtr-", "gloas-", "gldt-", "glcbt-", "glptt-", "glft-",
+                        "glimt-", "glagent-", "glwt-", "glsoat-", "glffct-",
+                    ] {
+                        exact_lits.push(lit.to_string());
+                        exact_owners.push(idx);
+                    }
+                    continue;
+                }
+                "API Key/Secret pattern" => {
+                    for lit in [
+                        "api_key",
+                        "api-key",
+                        "apikey",
+                        "api_secret",
+                        "api-secret",
+                        "apisecret",
+                    ] {
+                        folded_lits.push(lit.to_string());
+                        folded_owners.push(idx);
+                    }
+                    unicode_ci_fallback.push(idx);
+                    continue;
+                }
+                "Password" => {
+                    for lit in ["password", "passwd", "pwd"] {
+                        folded_lits.push(lit.to_string());
+                        folded_owners.push(idx);
+                    }
+                    unicode_ci_fallback.push(idx);
+                    continue;
+                }
+                "Secret/Token pattern" => {
+                    for lit in [
+                        "secret_key",
+                        "secret-key",
+                        "secretkey",
+                        "client_secret",
+                        "client-secret",
+                        "clientsecret",
+                        "auth_token",
+                        "auth-token",
+                        "authtoken",
+                        "access_token",
+                        "access-token",
+                        "accesstoken",
+                    ] {
+                        folded_lits.push(lit.to_string());
+                        folded_owners.push(idx);
+                    }
+                    unicode_ci_fallback.push(idx);
+                    continue;
+                }
+                "Azure Storage/SAS Key" => {
+                    for lit in ["accountkey", "sharedaccesskey"] {
+                        folded_lits.push(lit.to_string());
+                        folded_owners.push(idx);
+                    }
+                    unicode_ci_fallback.push(idx);
+                    continue;
+                }
+                "Sensitive file path" => {
+                    for lit in [
+                        "/.env",
+                        "/.git",
+                        "/.svn",
+                        "/.htpasswd",
+                        "/.htaccess",
+                        "/.ds_store",
+                        "/.aws/credentials",
+                        "/.npmrc",
+                        "/.dockerenv",
+                    ] {
+                        folded_lits.push(lit.to_string());
+                        folded_owners.push(idx);
+                    }
+                    unicode_ci_fallback.push(idx);
+                    continue;
+                }
+                _ => {}
+            }
+            match crate::service_map_servers::extract_required_ascii_literals(pattern) {
+                Some((lits, false, _)) => {
+                    for lit in lits {
+                        exact_lits.push(lit);
+                        exact_owners.push(idx);
+                    }
+                }
+                Some((lits, true, unicode_fold)) => {
+                    for lit in lits {
+                        folded_lits.push(lit);
+                        folded_owners.push(idx);
+                    }
+                    if unicode_fold {
+                        unicode_ci_fallback.push(idx);
+                    }
+                }
+                None => unanchored.push(idx),
+            }
+        }
+        // Connection string password requires `password` or `pwd` (ASCII-CI) AND `;`.
+        for lit in ["password", "pwd"] {
+            folded_lits.push(lit.to_string());
+            folded_owners.push(conn_idx);
+        }
+        unicode_ci_fallback.push(conn_idx);
+        // Internal IP requires `10.`, `172.`, or `192.168.`.
+        for lit in ["10.", "172.", "192.168."] {
+            exact_lits.push(lit.to_string());
+            exact_owners.push(ip_idx);
+        }
+
+        let exact_ac = aho_corasick::AhoCorasickBuilder::new()
+            .match_kind(aho_corasick::MatchKind::Standard)
+            .build(&exact_lits)
+            .expect("valid sensitive exact anchor automaton");
+        let folded_ac = aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(aho_corasick::MatchKind::Standard)
+            .build(&folded_lits)
+            .expect("valid sensitive folded anchor automaton");
+        SensitivePrefilter {
+            exact: (exact_ac, exact_owners),
+            folded: (folded_ac, folded_owners),
+            discord_idx,
+            visa_idx,
+            mastercard_idx,
+            unanchored,
+            unicode_ci_fallback,
+            total,
+        }
+    });
+
+    let pf = &*SENSITIVE_PREFILTER;
+    let conn_idx = PATTERNS.len();
+    let ip_idx = PATTERNS.len() + 1;
+    let mut candidate = vec![false; pf.total];
+    if pf.exact.0.is_match(body) {
+        for m in pf.exact.0.find_overlapping_iter(body) {
+            candidate[pf.exact.1[m.pattern().as_usize()]] = true;
+        }
+    }
+    if pf.folded.0.is_match(body) {
+        for m in pf.folded.0.find_overlapping_iter(body) {
+            candidate[pf.folded.1[m.pattern().as_usize()]] = true;
+        }
+    }
+    // Unicode `(?i)` only folds two non-ASCII code points into ASCII letters:
+    // U+017F (`ſ` -> s) and U+212A (`K` -> k). Other non-ASCII text (Hangul,
+    // CJK, emoji, punctuation) never needs the Unicode case-fold fallback.
+    if !body.is_ascii() && (body.contains('\u{017f}') || body.contains('\u{212a}')) {
+        for &idx in &pf.unicode_ci_fallback {
+            candidate[idx] = true;
+        }
+    }
+    for &idx in &pf.unanchored {
+        candidate[idx] = true;
+    }
+    // Fast structural byte precheck for Discord Bot Token:
+    // `[MN][A-Za-z0-9]{23}\.[a-zA-Z0-9_-]{6}\.[a-zA-Z0-9_-]{27}`.
+    if let Some(d_idx) = pf.discord_idx {
+        let bytes = body.as_bytes();
+        if bytes.len() >= 59 {
+            let mut i = 24;
+            let limit = bytes.len() - 34;
+            while i < limit {
+                if bytes[i] == b'.' && bytes[i + 7] == b'.' && matches!(bytes[i - 24], b'M' | b'N')
+                {
+                    candidate[d_idx] = true;
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    // Fast 4-digit prefix precheck for Visa (4ddd) and Mastercard (5[1-5]dd),
+    // skipped entirely on scripts where card findings are suppressed anyway.
+    if !script && body.len() >= 16 {
+        let bytes = body.as_bytes();
+        let mut need_visa = pf.visa_idx.is_some();
+        let mut need_mc = pf.mastercard_idx.is_some();
+        let mut i = 0;
+        let limit = bytes.len().saturating_sub(15);
+        while i < limit && (need_visa || need_mc) {
+            let b = bytes[i];
+            if need_visa
+                && b == b'4'
+                && bytes[i + 1].is_ascii_digit()
+                && bytes[i + 2].is_ascii_digit()
+                && bytes[i + 3].is_ascii_digit()
+            {
+                if let Some(v_idx) = pf.visa_idx {
+                    candidate[v_idx] = true;
+                }
+                need_visa = false;
+            } else if need_mc
+                && b == b'5'
+                && matches!(bytes[i + 1], b'1'..=b'5')
+                && bytes[i + 2].is_ascii_digit()
+                && bytes[i + 3].is_ascii_digit()
+            {
+                if let Some(m_idx) = pf.mastercard_idx {
+                    candidate[m_idx] = true;
+                }
+                need_mc = false;
+            }
+            i += 1;
+        }
+    }
+
     let mut target_repetitions = None;
     let mut token_grant = None;
     // A connection string's password is reported with the string it opens.
-    let connection = connection_string_password_match(body);
-    for (&(_, label, ref severity), re) in PATTERNS.iter().zip(COMPILED.iter()) {
-        if let Some(re) = re {
+    let connection = (candidate[conn_idx] && body.as_bytes().contains(&b';'))
+        .then(|| connection_string_password_match(body))
+        .flatten();
+    for (idx, &is_cand) in candidate[..PATTERNS.len()].iter().enumerate() {
+        if !is_cand {
+            continue;
+        }
+        let &(_, label, ref severity) = &PATTERNS[idx];
+        if script && is_card_number_label(label) {
+            continue;
+        }
+        if let Some(re) = &COMPILED[idx] {
             if label == "Password" {
                 let excluded = connection.as_ref().map(|(range, _)| range);
                 if let Some(span) = password_response_match(body, script, re, excluded) {
@@ -2274,16 +2680,18 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             evidence,
         ));
     }
-    check_internal_ip_disclosure(record, body, findings);
+    if candidate[ip_idx] {
+        check_internal_ip_disclosure(record, body, findings);
+    }
 }
+
+const CONNECTION_STRING_PASSWORD_PATTERN: &str = r#"(?i)\b(?:data source|server|address|addr|network address|host)\s*=\s*[^;"'<>\r\n]{1,200};(?:[^"'<>\r\n;]{1,120};){0,12}\s*(?P<key>password|pwd)\s*=\s*(?P<value>[^;"'<>\s]{3,})"#;
 
 /// An ADO.NET or ODBC connection string with its password, as `web.config`
 /// and `appsettings.json` hold them: `Server=db;User ID=sa;Password=…`. The
 /// URI forms (`mysql://user:pass@host`) are the patterns above.
-static CONNECTION_STRING_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?:data source|server|address|addr|network address|host)\s*=\s*[^;"'<>\r\n]{1,200};(?:[^"'<>\r\n;]{1,120};){0,12}\s*(?P<key>password|pwd)\s*=\s*(?P<value>[^;"'<>\s]{3,})"#)
-        .unwrap()
-});
+static CONNECTION_STRING_PASSWORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(CONNECTION_STRING_PASSWORD_PATTERN).unwrap());
 
 /// The first connection string in `body` with a real password: where it is,
 /// and its evidence.
@@ -2333,14 +2741,15 @@ fn replicate_token_has_boundaries(body: &str, m: &regex::Match<'_>) -> bool {
         .any(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'-'))
 }
 
+const INTERNAL_IP_PATTERN: &str = r"\b(?:10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))\b";
+
 fn check_internal_ip_disclosure(
     record: &TransactionRecord,
     body: &str,
     findings: &mut Vec<ScannerFinding>,
 ) {
-    static INTERNAL_IP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))\b").unwrap()
-    });
+    static INTERNAL_IP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(INTERNAL_IP_PATTERN).unwrap());
     for m in INTERNAL_IP.find_iter(body) {
         if is_embedded_in_base64(body, &m) || !internal_ip_match_has_network_context(body, &m) {
             continue;
@@ -3337,7 +3746,23 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         ("x-debug-token", "Symfony debug token", Severity::Medium),
     ];
 
-    for &(pattern, label, ref severity) in ERROR_PATTERNS {
+    static ERROR_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        AhoCorasick::new(ERROR_PATTERNS.iter().map(|&(p, _, _)| p))
+            .expect("valid error-message automaton")
+    });
+    let mut first_pos = vec![usize::MAX; ERROR_PATTERNS.len()];
+    for m in ERROR_AC.find_overlapping_iter(&body_lower) {
+        let id = m.pattern().as_usize();
+        if first_pos[id] == usize::MAX {
+            first_pos[id] = m.start();
+        }
+    }
+
+    for (idx, &(pattern, label, ref severity)) in ERROR_PATTERNS.iter().enumerate() {
+        let pos = first_pos[idx];
+        if pos == usize::MAX {
+            continue;
+        }
         let matched = match pattern {
             "ora-" => {
                 oracle_error_code_match(&body_lower).map(|(index, length)| (index, length, None))
@@ -3346,10 +3771,11 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 .map(|(index, marker_start, marker_len)| {
                     (index, pattern.len(), Some((marker_start, marker_len)))
                 }),
-            _ => body_lower
-                .find(pattern)
-                .filter(|_| !error_pattern_is_too_generic(pattern, &body_lower))
-                .map(|index| (index, pattern.len(), None)),
+            _ => (!error_pattern_is_too_generic(pattern, &body_lower)).then_some((
+                pos,
+                pattern.len(),
+                None,
+            )),
         };
         if let Some((evidence_start, evidence_len, corroborator)) = matched {
             let evidence = error_match_evidence(body, evidence_start, evidence_len, corroborator);
@@ -3429,24 +3855,34 @@ fn check_success_error_signatures(
         finding.location = Some(location_for_line(record, "response", line));
         findings.push(finding);
     };
-    if let Some(captures) = PHP_HTML_ERROR.captures(body) {
-        let m = captures.get(0).expect("whole match");
-        let severity = match &captures[1] {
-            "Fatal error" | "Parse error" | "Catchable fatal error" => Severity::Medium,
-            _ => Severity::Low,
-        };
-        push(
-            severity,
-            "PHP error message in response",
-            m.start(),
-            m.len(),
-        );
-        return;
+    if body.contains("<b>") {
+        if let Some(captures) = PHP_HTML_ERROR.captures(body) {
+            let m = captures.get(0).expect("whole match");
+            let severity = match &captures[1] {
+                "Fatal error" | "Parse error" | "Catchable fatal error" => Severity::Medium,
+                _ => Severity::Low,
+            };
+            push(
+                severity,
+                "PHP error message in response",
+                m.start(),
+                m.len(),
+            );
+            return;
+        }
     }
     if is_html_page_response(response) {
         return;
     }
-    let java = JAVA_STACK_FRAME.find_iter(body).take(2).collect::<Vec<_>>();
+    let has_jvm_ext = body.contains(".java:")
+        || body.contains(".kt:")
+        || body.contains(".scala:")
+        || body.contains(".groovy:");
+    let java = if has_jvm_ext {
+        JAVA_STACK_FRAME.find_iter(body).take(2).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     if java.len() == 2 {
         push(
             Severity::Medium,
@@ -3454,20 +3890,35 @@ fn check_success_error_signatures(
             java[0].start(),
             java[0].len(),
         );
-    } else if let Some(m) = DOTNET_STACK_FRAME.find(body) {
-        push(
-            Severity::Medium,
-            ".NET stack trace in response",
-            m.start(),
-            m.len(),
-        );
-    } else if let Some(m) = PYTHON_TRACEBACK.find(body) {
-        push(
-            Severity::Medium,
-            "Python traceback in response",
-            m.start(),
-            m.len(),
-        );
+    } else if body.contains(":line ") {
+        if let Some(m) = DOTNET_STACK_FRAME.find(body) {
+            push(
+                Severity::Medium,
+                ".NET stack trace in response",
+                m.start(),
+                m.len(),
+            );
+            return;
+        }
+        if body.contains("Traceback (most recent call last):") {
+            if let Some(m) = PYTHON_TRACEBACK.find(body) {
+                push(
+                    Severity::Medium,
+                    "Python traceback in response",
+                    m.start(),
+                    m.len(),
+                );
+            }
+        }
+    } else if body.contains("Traceback (most recent call last):") {
+        if let Some(m) = PYTHON_TRACEBACK.find(body) {
+            push(
+                Severity::Medium,
+                "Python traceback in response",
+                m.start(),
+                m.len(),
+            );
+        }
     }
 }
 
@@ -4183,11 +4634,36 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
         return;
     }
 
-    let body_lower = body.to_ascii_lowercase();
+    // Single Teddy-SIMD ASCII-CI check for directory listing and WSDL markers.
+    static INFO_MARKERS: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build([
+                "index of /",
+                "directory listing for",
+                "<wsdl:definitions",
+                "<definitions",
+            ])
+            .expect("valid info-disclosure marker automaton")
+    });
+    let mut may_dir_listing = false;
+    let mut may_wsdl = false;
+    if INFO_MARKERS.is_match(body) {
+        for m in INFO_MARKERS.find_iter(body) {
+            if m.pattern().as_usize() < 2 {
+                may_dir_listing = true;
+            } else {
+                may_wsdl = true;
+            }
+            if may_dir_listing && may_wsdl {
+                break;
+            }
+        }
+    }
 
-    // Directory listing detection
-    if (body_lower.contains("index of /") || body_lower.contains("directory listing for"))
-        && (body_lower.contains("parent directory") || body_lower.contains("last modified"))
+    // Directory listing detection (zero-alloc ASCII-CI search)
+    if may_dir_listing
+        && (contains_ascii_ci(body, "parent directory") || contains_ascii_ci(body, "last modified"))
     {
         findings.push(make_finding(
             record,
@@ -4200,7 +4676,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     }
 
     // Source map references
-    if javascript_or_css_response(record, response) {
+    if javascript_or_css_response(record, response) && body.contains("sourceMappingURL") {
         static SOURCE_MAP: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?m)(?://[#@]|/\*[#@])\s*sourceMappingURL\s*=\s*[^\s*]+\.map\s*(?:\*/)?")
                 .unwrap()
@@ -4217,8 +4693,27 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
         }
     }
 
+    // Parse JSON at most once across all four JSON-based disclosure checks, and
+    // skip JSON parsing altogether when none of their required markers appear.
+    let trimmed = body.trim_start();
+    let looks_json = matches!(trimmed.as_bytes().first(), Some(b'{' | b'['));
+    let has_unicode_escape = looks_json && body.contains("\\u");
+    let maybe_graphql = looks_json && (has_unicode_escape || body.contains("__schema"));
+    let maybe_email = looks_json && (has_unicode_escape || body.as_bytes().contains(&b'@'));
+    let maybe_git = looks_json
+        && (has_unicode_escape || (body.contains("\"sha\"") && body.contains("\"commit\"")));
+    let maybe_openapi = looks_json
+        && (has_unicode_escape || body.contains("\"openapi\"") || body.contains("\"swagger\""));
+    let parsed_json = (maybe_graphql || maybe_email || maybe_git || maybe_openapi)
+        .then(|| serde_json::from_str::<serde_json::Value>(body).ok())
+        .flatten();
+
     // GraphQL Introspection enabled
-    if graphql_introspection_response_detected(body) {
+    if maybe_graphql
+        && parsed_json
+            .as_ref()
+            .is_some_and(graphql_introspection_value_detected)
+    {
         findings.push(make_finding(
             record,
             Severity::Medium,
@@ -4230,7 +4725,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     }
 
     // HTML comments with sensitive keywords
-    if response_can_contain_html_comments(record, response) {
+    if response_can_contain_html_comments(record, response) && body.contains("<!--") {
         static COMMENT: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"<!--[\s\S]{0,500}?-->").unwrap());
         for m in COMMENT.find_iter(body) {
@@ -4248,19 +4743,28 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
         }
     }
 
-    if let Some(email) = structured_email_disclosure(body) {
-        findings.push(make_finding(
-            record,
-            Severity::Low,
-            "info",
-            "Email address in response",
-            "Email address found in a structured response field. This may expose user or account data.",
-            truncate_evidence(&email, 80),
-        ));
+    if maybe_email {
+        if let Some(email) = parsed_json
+            .as_ref()
+            .and_then(structured_email_disclosure_in_value)
+        {
+            findings.push(make_finding(
+                record,
+                Severity::Low,
+                "info",
+                "Email address in response",
+                "Email address found in a structured response field. This may expose user or account data.",
+                truncate_evidence(&email, 80),
+            ));
+        }
     }
 
     // Version control metadata exposure
-    if git_commit_metadata_response_detected(body) {
+    if maybe_git
+        && parsed_json
+            .as_ref()
+            .is_some_and(git_commit_metadata_value_detected)
+    {
         findings.push(make_finding(
             record,
             Severity::Low,
@@ -4272,7 +4776,11 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     }
 
     // Swagger/OpenAPI exposure
-    if openapi_spec_response_detected(body) {
+    if maybe_openapi
+        && parsed_json
+            .as_ref()
+            .is_some_and(openapi_spec_value_detected)
+    {
         findings.push(make_finding(
             record,
             Severity::Low,
@@ -4283,8 +4791,8 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
         ));
     }
 
-    // WSDL exposure
-    if wsdl_definition_response_detected(&body_lower) {
+    // WSDL exposure (zero-alloc ASCII-CI search)
+    if may_wsdl && wsdl_definition_response_detected(body) {
         findings.push(make_finding(
             record,
             Severity::Low,
@@ -4296,10 +4804,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     }
 }
 
-fn graphql_introspection_response_detected(body: &str) -> bool {
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
+fn graphql_introspection_value_detected(json: &serde_json::Value) -> bool {
     json.pointer("/data/__schema/queryType")
         .is_some_and(|value| value.is_object())
 }
@@ -4333,13 +4838,10 @@ fn javascript_or_css_response(
         || clean_path.ends_with(".css")
 }
 
-fn git_commit_metadata_response_detected(body: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
+fn git_commit_metadata_value_detected(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Array(items) => items.iter().any(json_value_looks_like_git_commit),
-        ref item => json_value_looks_like_git_commit(item),
+        item => json_value_looks_like_git_commit(item),
     }
 }
 
@@ -4360,10 +4862,7 @@ fn json_value_looks_like_git_commit(value: &serde_json::Value) -> bool {
         && (object.get("author").is_some() || value.pointer("/commit/author").is_some())
 }
 
-fn openapi_spec_response_detected(body: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
+fn openapi_spec_value_detected(value: &serde_json::Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
@@ -4380,27 +4879,28 @@ fn openapi_spec_response_detected(body: &str) -> bool {
         && object.get("info").is_some_and(|value| value.is_object())
 }
 
-fn wsdl_definition_response_detected(body_lower: &str) -> bool {
-    (body_lower.contains("<wsdl:definitions") || body_lower.contains("<definitions"))
-        && body_lower.contains("xmlns")
-        && body_lower.contains("wsdl")
+fn wsdl_definition_response_detected(body: &str) -> bool {
+    (contains_ascii_ci(body, "<wsdl:definitions") || contains_ascii_ci(body, "<definitions"))
+        && contains_ascii_ci(body, "xmlns")
+        && contains_ascii_ci(body, "wsdl")
 }
 
-fn structured_email_disclosure(body: &str) -> Option<String> {
-    let json = serde_json::from_str::<serde_json::Value>(body).ok()?;
+fn structured_email_disclosure_in_value(json: &serde_json::Value) -> Option<String> {
     static EMAIL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap());
-    find_structured_email(&json, &mut Vec::new(), &EMAIL)
+    find_structured_email(json, None, &EMAIL)
 }
 
 fn find_structured_email(
     value: &serde_json::Value,
-    path: &mut Vec<String>,
+    parent_key: Option<&str>,
     email_re: &Regex,
 ) -> Option<String> {
     match value {
         serde_json::Value::String(text) => {
-            if !json_path_has_email_context(path) {
+            if !text.as_bytes().contains(&b'@')
+                || !parent_key.is_some_and(json_key_has_email_context)
+            {
                 return None;
             }
             email_re.find(text).and_then(|m| {
@@ -4410,7 +4910,7 @@ fn find_structured_email(
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                if let Some(email) = find_structured_email(item, path, email_re) {
+                if let Some(email) = find_structured_email(item, parent_key, email_re) {
                     return Some(email);
                 }
             }
@@ -4418,11 +4918,8 @@ fn find_structured_email(
         }
         serde_json::Value::Object(object) => {
             for (key, child) in object {
-                path.push(key.to_string());
-                let result = find_structured_email(child, path, email_re);
-                path.pop();
-                if result.is_some() {
-                    return result;
+                if let Some(email) = find_structured_email(child, Some(key.as_str()), email_re) {
+                    return Some(email);
                 }
             }
             None
@@ -4431,10 +4928,7 @@ fn find_structured_email(
     }
 }
 
-fn json_path_has_email_context(path: &[String]) -> bool {
-    let Some(key) = path.last() else {
-        return false;
-    };
+fn json_key_has_email_context(key: &str) -> bool {
     let normalized = key
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
@@ -4818,6 +5312,12 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
         finding.location = Some(location_for_line(record, "response", line));
         findings.push(finding);
     };
+    static SOURCE_CODE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(["<?", "<%", "<jsp:", "<cf"])
+            .expect("valid source-code prefilter")
+    });
     // What is not the server's own code. An editor in a page, such as a
     // CMS's theme editor, holds the code it edits in a textarea; inline
     // scripts and SSR JSON payloads carry code-like strings as client data.
@@ -4845,34 +5345,41 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
         });
         !sent.contains(code)
     };
-    for (language, pattern) in SOURCE_CODE.iter() {
-        let Some(m) = pattern
+    // Every SOURCE_CODE pattern starts with one of the prefilter's literals
+    // and every SERVER_SIDE_INCLUDE with `<!--`: a body without them skips
+    // the regexes.
+    if SOURCE_CODE_PREFILTER.is_match(body) {
+        for (language, pattern) in SOURCE_CODE.iter() {
+            let Some(m) = pattern
+                .find_iter(body)
+                .find(|m| is_the_servers(m.start(), m.as_str()))
+            else {
+                continue;
+            };
+            push(
+                findings,
+                Severity::Medium,
+                format!("{language} source code in response"),
+                "Server-side code was sent to the client instead of being run. It can show the application's logic, file paths, queries and credentials.",
+                m.start(),
+                m.len(),
+            );
+        }
+    }
+    if body.contains("<!--") {
+        if let Some(m) = SERVER_SIDE_INCLUDE
             .find_iter(body)
             .find(|m| is_the_servers(m.start(), m.as_str()))
-        else {
-            continue;
-        };
-        push(
-            findings,
-            Severity::Medium,
-            format!("{language} source code in response"),
-            "Server-side code was sent to the client instead of being run. It can show the application's logic, file paths, queries and credentials.",
-            m.start(),
-            m.len(),
-        );
-    }
-    if let Some(m) = SERVER_SIDE_INCLUDE
-        .find_iter(body)
-        .find(|m| is_the_servers(m.start(), m.as_str()))
-    {
-        push(
-            findings,
-            Severity::Low,
-            "Server-side include directive in response".to_string(),
-            "The page carries a server-side include the server did not process. It names the files or commands the page is built from.",
-            m.start(),
-            m.len(),
-        );
+        {
+            push(
+                findings,
+                Severity::Low,
+                "Server-side include directive in response".to_string(),
+                "The page carries a server-side include the server did not process. It names the files or commands the page is built from.",
+                m.start(),
+                m.len(),
+            );
+        }
     }
     if !response_can_contain_html_comments(record, response) {
         return;
@@ -5056,34 +5563,65 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
     // A page about databases or storage quotes a dump's header or bucket XML
     // in its text; the files and bucket listings themselves are served as data.
     if !is_html_page_response(response) {
-        if let Some(m) = DATABASE_DUMP
-            .find(head)
-            .filter(|_| anonymous && record.method.eq_ignore_ascii_case("GET"))
-        {
-            findings.push(make_finding(
-                record,
-                Severity::High,
-                "info",
-                "Database dump exposed",
-                "A database dump is served at this path. It can hold every table's rows, including users and their password hashes.",
-                truncate_evidence(evidence_window(head, m.start(), m.len(), 0, 60), 100),
-            ));
+        static DATA_FILE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+            AhoCorasick::new([
+                "--",
+                ":$",
+                ":{SHA}",
+                "<ListBucketResult",
+                "<EnumerationResults",
+                "storage#objects",
+            ])
+            .expect("valid data-file prefilter")
+        });
+        // Each regex below needs one of these literals: a dump header starts
+        // with `--`, a hash line holds `:$` or `:{SHA}`, and a listing names
+        // its format. A head with none of them skips that regex.
+        let mut may_dump = false;
+        let mut may_hash = false;
+        let mut may_bucket = false;
+        for m in DATA_FILE_PREFILTER.find_iter(head) {
+            match m.pattern().as_usize() {
+                0 => may_dump = true,
+                1 | 2 => may_hash = true,
+                _ => may_bucket = true,
+            }
         }
-        if let Some(m) = PASSWORD_HASH_LINE.find(head) {
-            findings.push(make_finding(
-                record,
-                Severity::High,
-                "info",
-                "Password hash file exposed",
-                "A file of users and their password hashes, such as .htpasswd or a shadow file, is served at this path. The hashes can be cracked offline.",
-                truncate_evidence(m.as_str().split(':').next().unwrap_or(""), 60),
-            ));
+        if may_dump {
+            if let Some(m) = DATABASE_DUMP
+                .find(head)
+                .filter(|_| anonymous && record.method.eq_ignore_ascii_case("GET"))
+            {
+                findings.push(make_finding(
+                    record,
+                    Severity::High,
+                    "info",
+                    "Database dump exposed",
+                    "A database dump is served at this path. It can hold every table's rows, including users and their password hashes.",
+                    truncate_evidence(evidence_window(head, m.start(), m.len(), 0, 60), 100),
+                ));
+            }
+        }
+        if may_hash {
+            if let Some(m) = PASSWORD_HASH_LINE.find(head) {
+                findings.push(make_finding(
+                    record,
+                    Severity::High,
+                    "info",
+                    "Password hash file exposed",
+                    "A file of users and their password hashes, such as .htpasswd or a shadow file, is served at this path. The hashes can be cracked offline.",
+                    truncate_evidence(m.as_str().split(':').next().unwrap_or(""), 60),
+                ));
+            }
         }
         // A log begins in the head, but its next entries may not: an entry
         // with a stack trace, as Laravel logs an exception, runs to some
-        // ten kilobytes.
+        // ten kilobytes. Every log line holds a `]`.
         let entries = &body[..previous_char_boundary(body, body.len().min(EXPOSURE_BODY_BYTES))];
-        if LOG_LINE.is_match(head) && LOG_LINE.find_iter(entries).take(3).count() == 3 {
+        if head.as_bytes().contains(&b']')
+            && LOG_LINE.is_match(head)
+            && LOG_LINE.find_iter(entries).take(3).count() == 3
+        {
             findings.push(make_finding(
                 record,
                 Severity::Medium,
@@ -5093,15 +5631,17 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
                 truncate_evidence(evidence_prefix(head, 120), 120),
             ));
         }
-        if let Some(m) = BUCKET_LISTING.find(head).filter(|_| anonymous) {
-            findings.push(make_finding(
-                record,
-                Severity::Medium,
-                "info",
-                "Storage bucket listing exposed",
-                "A storage bucket lists its objects to anyone who asks, so every file in it can be found and fetched.",
-                truncate_evidence(m.as_str(), 100),
-            ));
+        if may_bucket {
+            if let Some(m) = BUCKET_LISTING.find(head).filter(|_| anonymous) {
+                findings.push(make_finding(
+                    record,
+                    Severity::Medium,
+                    "info",
+                    "Storage bucket listing exposed",
+                    "A storage bucket lists its objects to anyone who asks, so every file in it can be found and fetched.",
+                    truncate_evidence(m.as_str(), 100),
+                ));
+            }
         }
     }
 }
@@ -5237,6 +5777,15 @@ fn check_password_form_transport(record: &TransactionRecord, findings: &mut Vec<
         return;
     }
     let body = &response.body_preview;
+    static PASSWORD_INPUT_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(["<input"])
+            .expect("valid password-input prefilter")
+    });
+    if !PASSWORD_INPUT_PREFILTER.is_match(body) {
+        return;
+    }
     let bytes = body.as_bytes();
     for input in PASSWORD_INPUT.find_iter(body) {
         if record.scheme == "http" {
@@ -13409,5 +13958,72 @@ mod tests {
             ]),
             [1, 2, 2]
         );
+    }
+
+    #[test]
+    fn sensitive_prefilter_and_gates_never_drop_synthetic_matches() {
+        // Synthetic responses exercising sensitive data patterns, Unicode
+        // case-folding (U+017F 'ſ', U+212A 'K'), error/stack/PHP/WSDL gates,
+        // credit card prefix gates, and Discord token structural precheck.
+        let discord_token = format!("M{}.{}.{}", "A".repeat(23), "abc123", "B".repeat(27));
+        let github_pat = concat!("ghp_", "0123456789abcdef0123456789abcdef0123");
+        let stripe_live = concat!("sk", "_live_0123456789abcdefghijklmnop");
+        let jwt = concat!(
+            "Bearer eyJhbGciOiJIUzI1NiJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        );
+        let pem = concat!(
+            "-----BEGIN RSA PRIVATE",
+            " KEY-----\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun"
+        );
+        let samples: &[(&str, &str, &str)] = &[
+            ("text/plain", github_pat, "GitHub Personal Access Token"),
+            ("text/plain", stripe_live, "Stripe"),
+            ("text/plain", jwt, "JWT"),
+            ("text/plain", pem, "Private Key"),
+            ("text/plain", &discord_token, "Discord"),
+            (
+                "text/plain",
+                "postgres://admin:supersecret@db.internal.example.com:5432/prod",
+                "Connection string",
+            ),
+            (
+                "text/plain",
+                // Unicode long-s ('ſ' -> s) and Kelvin ('K' -> k) fold under (?i)
+                "aw\u{017f}_\u{017f}ecret_acce\u{017f}\u{017f}_\u{212a}ey = \"0123456789abcdef0123456789abcdef01234567\"",
+                "AWS Secret Access Key",
+            ),
+            (
+                "text/html",
+                "<b>Fatal error</b>: Uncaught Error in <b>/var/www/index.php</b> on line <b>42</b>",
+                "PHP",
+            ),
+            (
+                "text/plain",
+                "Traceback (most recent call last):\n  File \"/app/main.py\", line 12, in <module>",
+                "Python traceback",
+            ),
+            (
+                "application/xml",
+                "<wsdl:definitions xmlns:wsdl=\"http://schemas.xmlsoap.org/wsdl/\"></wsdl:definitions>",
+                "WSDL",
+            ),
+        ];
+
+        let config = ScannerConfig::default();
+        for &(ct, body, expected_title_substr) in samples {
+            let record = make_record(vec![], vec![("content-type", ct)], body, 200);
+            let findings = scan_transaction(&record, &config);
+            if !expected_title_substr.is_empty() {
+                assert!(
+                    findings
+                        .iter()
+                        .any(|f| f.title.to_ascii_lowercase().contains(&expected_title_substr.to_ascii_lowercase())),
+                    "scanner prefilter/gate missed expected finding {expected_title_substr:?} for body {body:?}; got: {:?}",
+                    findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 }

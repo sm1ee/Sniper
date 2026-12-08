@@ -1,0 +1,221 @@
+<p align="center">
+  <img src="../../web/sniper-logo-wide.png" width="360" alt="Sniper — 面向 macOS 与 Windows 的开源 Web 代理" />
+</p>
+
+<p align="center">
+  <strong>面向 macOS、Windows 和 Linux 的开源 Web 安全测试 Intercepting Proxy</strong><br/>
+  One Rust binary, UI built in.
+</p>
+
+<p align="center">
+  <a href="https://github.com/sm1ee/Sniper/releases/latest"><img src="https://img.shields.io/badge/release-latest-d4a017?style=flat-square&labelColor=1c1c1c" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/lang-Rust-orange?style=flat-square&logo=rust" alt="Rust" />
+  <a href="https://github.com/sm1ee/Sniper/releases/latest"><img src="https://img.shields.io/badge/platform-macOS-blue?style=flat-square&logo=apple" alt="macOS" /></a>
+  <a href="https://github.com/sm1ee/Sniper/releases/latest"><img src="https://img.shields.io/badge/platform-Windows-blue?style=flat-square" alt="Windows" /></a>
+  <a href="https://github.com/sm1ee/Sniper/releases/latest"><img src="https://img.shields.io/badge/platform-Debian_13-blue?style=flat-square&logo=debian" alt="Debian 13" /></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" /></a>
+</p>
+
+<p align="center">
+  <a href="../../README.md">English</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.ja.md">日本語</a> ·
+  <strong>简体中文</strong> ·
+  <a href="README.es.md">Español</a>
+</p>
+
+<p align="center">
+  <a href="https://smlee.io/Sniper/zh-cn/#sniper-demo"><strong>▶ 试用 Live demo</strong></a><br/>
+  <sub>无需安装，直接在浏览器中体验 Intercept、Replay、Fuzzer 等功能。演示使用模拟数据，可能与实际应用有所不同。</sub>
+</p>
+
+<p align="center">
+  <img src="../../web/screenshot.png" width="800" alt="Sniper 使用合成 example.com 流量的 HTTP 历史视图：含一个置顶会话和两个分组的会话列表、一条带标记的 POST /v1/cart 请求及其请求与响应详情" />
+</p>
+
+<p align="center">
+  <img src="../../web/screenshot-map.png" width="800" alt="同一流量下的 Map 工具：浏览器与 curl 客户端、商店各源站及其显示的服务端、框架和登录方式，以及检查器中 www.example.com 的端点列表" />
+</p>
+
+<p align="center">
+  <img src="../../web/architecture.svg" width="800" alt="Sniper 各组件协作方式：浏览器、操作员和 AI Agent 分别经由支持按会话分配端口的 MITM 代理、桌面应用和 sniper-cli 访问同一个 Sniper 核心，核心并行记录多个会话并将每个会话写入磁盘" />
+</p>
+
+---
+
+## Sniper 是什么？
+
+Sniper 用于捕获、拦下、编辑和重放浏览器与测试目标站点之间的 HTTP 和 HTTPS 流量。它作为单个内置界面的 Rust 二进制文件运行在 macOS、Windows 和 Linux（Debian 13）上。`sniper-cli` 以 JSON 方式提供同样的操作，脚本以及 Claude Code、Codex 等编程代理都可以调用。
+
+## 安装
+
+### macOS
+
+用 Homebrew 安装，同时会把 `sniper-cli` 加入 `PATH`：
+
+```bash
+brew install --cask sm1ee/tap/sniper
+```
+
+也可以从 [Releases](https://github.com/sm1ee/Sniper/releases/latest) 下载最新的 `.dmg`，将 Sniper 拖进 Applications。发布包为临时签名（ad-hoc signed），未经公证，首次启动时可能需要在“系统设置 ▸ 隐私与安全性”里点击 **仍要打开（Open Anyway）**。
+
+### Windows
+
+从 [Releases](https://github.com/sm1ee/Sniper/releases/latest) 下载最新的 `-setup.exe` 并运行，或解压便携版 `.zip` 后打开 `sniper-desktop.exe`（Windows x64）。发布包未做代码签名，运行前先用 `Get-FileHash` 核对同级的 `.sha256` 文件。[Windows 安装说明](../../packaging/windows/README.md) 涵盖 WebView2 与运行库依赖、HTTPS 证书以及源码构建。
+
+### Linux
+
+自 v0.3.1 起支持 x86_64 + X11 下的 Debian 13 (trixie)。从 [最新发布页](https://github.com/sm1ee/Sniper/releases/latest) 下载 `.deb` 或便携版 `.tar.gz`，并核对对应的 `.sha256`。不支持 Ubuntu、其他发行版与其他 Debian 版本、ARM、原生 Wayland 及 XWayland。[Linux 安装说明](../../packaging/linux/README.md) 列出了 GTK 3 和 WebKitGTK 4.1 依赖以及源码构建方式。
+
+### 无界面模式
+
+无界面服务端不打开窗口，直接运行代理并在 `http://127.0.0.1:23001` 提供 UI：macOS 上为 `sniper-server`（位于应用包内，用 Homebrew 安装后会加入 `PATH`），Windows 和 Linux 上为 `sniper`。`sniper-cli` 通过数据目录发现它。进程默认在前台运行，需要后台驻留时自行放入后台：
+
+```bash
+nohup sniper-server > ~/sniper-server.log 2>&1 &
+```
+
+同一个数据目录同一时间只能运行一个实例。若要与桌面应用并行运行，请单独指定 `SNIPER_DATA_DIR`。
+
+### 从源码构建
+
+```bash
+cargo run --bin sniper-desktop   # 桌面应用
+cargo run --bin sniper           # 无界面代理 + UI 服务端
+cargo run --bin sniper-cli       # CLI
+cargo test                       # 测试
+node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试（Node.js 18+）
+./packaging/macos/release-macos.sh   # macOS .app + .dmg
+```
+
+## 快速上手
+
+1. 下载并打开 Sniper。
+2. 点击顶栏的 **Open browser**。打开的浏览器已将流量指向 Sniper 并信任 Sniper 的证书（[支持的浏览器列表](../zh-cn/guides/http-debugging.md#or-open-a-browser-that-is-already-wired)）。若使用自己的浏览器，请将其 HTTP 代理（非 SOCKS）设为 `127.0.0.1:8080`，然后访问 `https://sniper` 下载并信任根 CA。
+3. 正常浏览，请求就会出现在 HTTP 历史记录中。
+
+默认地址：代理监听 `127.0.0.1:8080`，无界面服务端的 UI 监听 `127.0.0.1:23001`。
+
+## 功能一览
+
+| 分类 | 功能说明 |
+|---|---|
+| **Proxy** | HTTP 转发、HTTPS MITM、带认证的上游 HTTP/SOCKS5 代理链、持久化根 CA、`https://sniper` 证书页面 |
+| **Browsers** | 一键启动已配置代理和 CA 的浏览器，也可交由 AI Agent 驱动 |
+| **Capture** | HTTP 历史记录、WebSocket 会话、拦截队列、匹配与替换规则，以及在沙盒中渲染 HTML 和图片响应 |
+| **TCP** | 非 HTTP 协议中继：指向目标的 TCP 或 UDP 监听器，支持 TLS 解密，开启后可接受其他设备接入，同时接管非 TLS、非 HTTP 的 CONNECT 隧道。每条连接可按 Hex 或 Text 以对话形式查看，支持分段与搜索；Intercept 可拦下、编辑、放行或丢弃读取内容，Replay 可重发对话（[指南](../guides/tcp-relay.md)） |
+| **Findings** | 针对敏感数据、CORS、缺失响应头、JWT 问题，以及 Service Map 识别出的管理端点与后端地址进行被动检测。每个主机、端点或值同类问题只记一条；**Rescan** 可重扫已捕获流量 |
+| **Scan ▸ Recon** | 按会话发现端点：支持限定作用域的爬虫、urlscan 和 Wayback，外部服务逐一授权确认，支持设置上限 |
+| **Scan ▸ Active Scan** | Nuclei 社区模板：已启用的模板直接检查已捕获的作用域内流量，不发出请求；手动扫描将所选模板发往指定目标 |
+| **Known vulnerabilities** | 前端库已知漏洞通告：每日拉取一次 retire.js、CISA KEV 和 FIRST EPSS 数据并在本地匹配检测到的版本，以 Info 发现项和 Service Map 标记呈现，作为待复核线索 |
+| **Replay** | 编辑并重发任意已捕获请求，覆盖目标主机与端口，渲染响应。**Fields** 无需 schema 即可解析 Protobuf、MessagePack、CBOR 和 gRPC 正文，并可直接编辑 Protobuf、MessagePack 和 CBOR 请求字段。文件上传等非文本正文采用单字符对应单字节方式编辑（与 Burp 的 Raw 视图一致），未改动的字节原样发送。**Import cURL** 支持解析 `-F` 表单 |
+| **Fuzzer** | 向标记位置批量发送 payload 列表（Sniper 或 Battering ram 模式），也支持文件上传等二进制正文内部位置；后台运行并显示进度，支持 **Stop**、请求间隔延迟和命中响应即停 |
+| **Tools** | 编解码、哈希、JWT 检查器及数据转换 |
+| **Sessions** | 独立工作区，各自保存记录、Scope 和状态，常驻各工具左侧：单击即可切换查看，行内显示流量来源、待处理拦截数以及运行中或已完成的任务。单个会话可启用独立代理端口，与其他会话并行抓包，并拥有独立的浏览器和 TCP 监听器。列表支持分组、置顶和排序，行名称下方可自选展示内容：域名、最后捕获时间、创建时间、请求数 |
+| **Scope** | 在已捕获主机与路径旁配置主机和通配符过滤规则 |
+| **Map** | 基于已捕获流量被动构建 Service Map，呈现各源站、关联关系与提供的 API |
+| **Themes** | 12 套主题：7 套深色，5 套浅色 |
+| **CLI** | `sniper-cli`，面向脚本的 JSON 优先命令行接口 |
+| **AI Skills** | 基于 `sniper-cli` 的 Claude Code 与 Codex 技能 |
+
+## 界面截图
+
+以下截图均采自 Sniper v0.4.0，使用合成的 `example.com` 流量。
+
+### Session
+
+单页汇总会话的体积、请求数、发现项、Scope、置顶标签、规则与扫描任务，旁边标签页列出所有会话总览。点击会话列表上方的齿轮图标即可打开。
+
+<p align="center">
+  <img src="../assets/sniper-v0.4.0-session.jpg" width="800" alt="会话列表旁的 Session 页面：展示当前打开会话的请求数、发现项、最后捕获时间与体积、Scope、最活跃主机、置顶的 Replay 标签页、Replace 规则、手动扫描及按严重级别统计的发现项。左侧列表包含一个置顶会话、两个分组和 Default，并标出各会话监听的端口" />
+</p>
+
+### Replay
+
+编辑已捕获的请求、再次发送，并在右侧对照查看响应。
+
+<p align="center">
+  <img src="../assets/sniper-v0.4.0-replay.jpg" width="800" alt="Replay 页面中名为 Cart total check 的置顶标签页：左侧为 POST /v1/cart 请求，右侧为 201 JSON 响应" />
+</p>
+
+### Scan ▸ Active Scan
+
+对指定目标运行 Nuclei 模板；命中项会连同验证该结果的完整请求与响应一并展开。
+
+<p align="center">
+  <img src="../assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan ▸ Active Scan：模板库包含 14,224 个 Nuclei 模板，针对 admin.example.com 的手动扫描已完成并命中 3 项，右侧展示命中的 /actuator/health 请求与响应" />
+</p>
+
+### Intercept
+
+在请求发出前将其拦下，编辑后选择放行或丢弃。
+
+<p align="center">
+  <img src="../assets/sniper-v0.4.0-intercept.jpg" width="800" alt="收起会话列表后的 Intercept 界面：请求队列中拦下一条 POST /v1/cart 请求，请求头与 JSON 正文处于可编辑状态，配有 Drop 和 Forward 按钮" />
+</p>
+
+### Fuzzer
+
+向标记位置发送 payload 列表，对照状态码、响应长度与耗时。
+[Fuzzer 快速上手（한국어）](../guides/fuzzer-assisted-workflow.ko.md) 演示了粘贴请求、标记参数位置以及发送前预览的流程。
+
+<p align="center">
+  <img src="../assets/sniper-v0.4.0-fuzzer.jpg" width="800" alt="Fuzzer 中已标记 page 参数，结果按状态码排序：引号类 payload 返回 500，其余返回 400" />
+</p>
+
+### Findings
+
+汇总被动检测与模板扫描的命中结果，并高亮对应的证据片段。
+
+<p align="center">
+  <img src="../assets/sniper-v0.4.0-findings.jpg" width="800" alt="来自被动检测与模板命中的 Findings 列表：当前选中一条 Spring Boot 健康检查端点，响应中高亮了匹配关键词" />
+</p>
+
+### Map ▸ Flow
+
+按页面加载批次、依时间顺序展示单个源站的请求流向。
+
+<p align="center">
+  <img src="../assets/sniper-v0.4.0-flow.jpg" width="800" alt="Map ▸ Flow：以客户端、www.example.com、api.example.com 和 auth.example.org 为泳道，按时间顺序绘制每次页面加载的请求与重定向" />
+</p>
+
+### Tools
+
+粘贴 JWT 即自动打开 JWT 工具：解码 header 与 claims，并生成现成的 <code>alg: none</code> 变体。
+
+<p align="center">
+  <img src="../assets/sniper-v0.4.0-tools.jpg" width="800" alt="粘贴 JWT 后的 Tools 界面：JWT 工具自动展开，展示解码后的 header、claims 及 alg none 变体" />
+</p>
+
+## CLI 与 AI Agent
+
+`sniper-cli` 对运行中的 Sniper 执行各项操作并输出 JSON。所有写操作必须带 `--dry-run` 预览或带 `--yes` 执行。
+
+```bash
+sniper-cli --output compact capture http list --limit 10
+sniper-cli capture http replay --id <id> --dry-run
+sniper-cli skills install --all --yes
+```
+
+最后一条命令会为 Claude Code 和 Codex 安装 `sniper-operator` 技能。[使用 sniper-cli](../zh-cn/guides/cli.md) 介绍了 PATH 配置、manifest 及各项 CLI 契约。
+
+## 文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [使用 Sniper 调试 HTTP](../zh-cn/guides/http-debugging.md) | 启动 Sniper、预设代理浏览器、跨机访问 UI、代理链、Render、Scope 与 Replay |
+| [使用 sniper-cli](../zh-cn/guides/cli.md) | PATH 配置、常用命令、读写规则、Agent 技能与 CLI 契约 |
+| [Service Map](../integrations/service-map.md) | 基于已捕获源站、客户端及 API 被动生成的服务拓扑 |
+| [Recon](../integrations/recon.md) | 端点发现、外部服务授权确认与限额设置 |
+| [Nuclei templates](../integrations/nuclei-templates.md) | 被动模板、手动与自动扫描，以及不会执行的操作 |
+| [Known vulnerabilities](../integrations/known-vulnerabilities.md) | 数据文件来源、拉取时机、版本匹配方式与发现项说明 |
+| [在 Agent Harness 中使用 Sniper](../zh-cn/guides/agent-harness.md) | Sniper 在 Agent Harness 中的定位以及数据边界 |
+| [在 Claude Code 中使用 Sniper](../zh-cn/integrations/claude-code.md) | 安装技能、验证生效以及常用提问方式 |
+| [在 Codex 中使用 Sniper](../zh-cn/integrations/codex.md) | 面向 Codex 的配置与用法 |
+| [解码值预览](../decoded-preview.md) | 无需离开编辑器直接查看编码后的 token |
+| [架构设计](../zh-cn/architecture.md) | 设计动机、技术栈与各模块职责 |
+| [参与贡献](../../AGENTS.md) | 构建、测试以及不能破坏的不变量 |
+
+## 许可证
+
+[MIT](../../LICENSE)

@@ -1,0 +1,34 @@
+{
+  "normalize": [
+    ["Example.COM", "example.com"],
+    ["Example.COM.", "example.com"],
+    ["Example.COM :8080", "example.com"],
+    ["HTTPS://API.Example.COM.:8443/v1/items?a=1#frag", "api.example.com"],
+    ["//cdn.Example.COM/assets/app.js", "cdn.example.com"],
+    ["[0:0:0:0:0:0:0:1]:443", "::1"],
+    ["[ ::1 ]:443", "::1"],
+    ["[::ffff:127.0.0.1]:8443", "127.0.0.1"],
+    ["0:0:0:0:0:ffff:7f00:0001", "127.0.0.1"],
+    ["0000:0000:0000:0000:0000:FFFF:c0a8:010a", "192.168.1.10"],
+    ["[\n]", ""],
+    ["  \t  ", ""],
+    ["\u212a.example.com", "\u212a.example.com"],
+    ["\u0130.example.com", "\u0130.example.com"],
+    ["*.Example.COM:443", "*.example.com"],
+    ["127.0.0.1:8080", "127.0.0.1"]
+  ],
+  "matches": [
+    ["api.example.com", "*.example.com", true],
+    ["a.b.example.com", "*.example.com", true],
+    ["example.com", "*.example.com", true],
+    ["notexample.com", "*.example.com", false],
+    ["HTTPS://API.Example.COM.:443/path", "*.example.com", true],
+    ["[::ffff:127.0.0.1]:8443", "0:0:0:0:0:ffff:7f00:0001", true],
+    ["[::ffff:127.0.0.1]:8443", "127.0.0.1", true],
+    ["0:0:0:0:0:0:0:1", "[::1]", true],
+    ["\u212a.example.com", "k.example.com", false],
+    ["\u0130.example.com", "i.example.com", false],
+    ["log-01.example.com", "log-*.example.com", true],
+    ["other.example.org", "*.example.com", false]
+  ]
+}

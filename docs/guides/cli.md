@@ -1,5 +1,7 @@
 # Using sniper-cli
 
+**English** · [한국어](../ko/guides/cli.md) · [日本語](../ja/guides/cli.md) · [简体中文](../zh-cn/guides/cli.md) · [Español](../es/guides/cli.md)
+
 `sniper-cli` drives a running Sniper over its local HTTP API and prints JSON.
 Scripts and coding agents such as Claude Code and Codex use it to work on the
 same captured traffic as the desktop app.
