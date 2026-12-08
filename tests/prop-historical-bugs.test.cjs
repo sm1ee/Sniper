@@ -122,32 +122,34 @@ test("prop: parseEditableRawRequest handles autoContentLength UTF-8 byte lengths
 // Family 11: shellQuote safety, cURL round-trip & flag-order invariance
 // ---------------------------------------------------------------------------
 
+// Reads a shell word the way a shell does: '...' pieces, $'...' pieces and
+// \-escaped characters, run together. A $'...' piece may hold only \xHH
+// escapes: a quote or a backslash inside one would let a shell that does not
+// know $'...' (dash) run what follows it.
 function decodeShellQuoted(quoted) {
-  if (quoted.startsWith("$'") && quoted.endsWith("'")) {
-    const inner = quoted.slice(2, -1);
-    let out = "";
-    for (let i = 0; i < inner.length; i++) {
-      if (inner[i] === "\\" && i + 1 < inner.length) {
-        const next = inner[++i];
-        if (next === "n") out += "\n";
-        else if (next === "r") out += "\r";
-        else if (next === "t") out += "\t";
-        else if (next === "\\") out += "\\";
-        else if (next === "'") out += "'";
-        else if (next === "x" && i + 2 < inner.length) {
-          out += String.fromCharCode(parseInt(inner.slice(i + 1, i + 3), 16));
-          i += 2;
-        } else {
-          out += next;
-        }
-      } else {
-        out += inner[i];
+  let out = "";
+  let i = 0;
+  while (i < quoted.length) {
+    if (quoted.startsWith("$'", i)) {
+      for (i += 2; quoted[i] !== "'"; i += 4) {
+        assert.ok(i < quoted.length, `unterminated $'...' in ${quoted}`);
+        assert.match(quoted.slice(i, i + 4), /^\\x[0-9a-f]{2}$/, `not \\xHH in ${quoted}`);
+        out += String.fromCharCode(parseInt(quoted.slice(i + 2, i + 4), 16));
       }
+      i += 1;
+    } else if (quoted[i] === "'") {
+      const end = quoted.indexOf("'", i + 1);
+      assert.ok(end > i, `unterminated '...' in ${quoted}`);
+      out += quoted.slice(i + 1, end);
+      i = end + 1;
+    } else if (quoted[i] === "\\" && i + 1 < quoted.length) {
+      out += quoted[i + 1];
+      i += 2;
+    } else {
+      assert.fail(`unquoted ${JSON.stringify(quoted[i])} in ${quoted}`);
     }
-    return out;
   }
-  assert.ok(quoted.startsWith("'") && quoted.endsWith("'"), `unexpected quoting: ${quoted}`);
-  return quoted.slice(1, -1).replace(/'\\''/g, "'");
+  return out;
 }
 
 test("prop: shellQuote safely quotes arbitrary strings and round-trips cleanly", () => {
@@ -364,7 +366,7 @@ test("prop: JS normalizeHostForMatching & hostMatchesScopePattern agree with sha
     const twice = c.normalizeHostForMatching(once);
     assert.equal(once, twice, `normalizeHostForMatching not idempotent on ${JSON.stringify(raw)}`);
 
-    // IPv4-mapped IPv6 dotted vs hex equivalence
+    // An IPv4-mapped address, dotted or hex, is read as its IPv4 address.
     const a = rng.int(256);
     const b = rng.int(256);
     const cOct = rng.int(256);
@@ -372,7 +374,7 @@ test("prop: JS normalizeHostForMatching & hostMatchesScopePattern agree with sha
     const port = 1 + rng.int(65535);
     const dotted = `[::ffff:${a}.${b}.${cOct}.${d}]:${port}`;
     const hex = `0000:0000:0000:0000:0000:FFFF:${((a << 8) | b).toString(16)}:${((cOct << 8) | d).toString(16)}`;
-    const expected = `::ffff:${a}.${b}.${cOct}.${d}`;
+    const expected = `${a}.${b}.${cOct}.${d}`;
     assert.equal(c.normalizeHostForMatching(dotted), expected);
     assert.equal(c.normalizeHostForMatching(hex), expected);
     assert.ok(c.hostMatchesScopePattern(c.normalizeHostForMatching(dotted), hex));
