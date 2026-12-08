@@ -17,7 +17,7 @@ test("the update button uses the browser launcher's control height in every stat
   assert.ok(sizing);
   assert.match(sizing, /\bheight:\s*max\(var\(--control-h\), calc\(var\(--font-xs\) \* 1\.45 \+ 10px\)\);/);
   assert.match(sizing, /min-height:\s*var\(--control-h\);/);
-  assert.match(sizing, /padding:\s*0 11px;/);
+  assert.match(sizing, /padding:\s*0 12px;/);
   assert.match(sizing, /font-size:\s*var\(--font-xs\);/);
   assert.match(css, /\.browser-launch-main,\s*\.browser-launch-caret\s*\{[^}]*min-height:\s*var\(--control-h\);/);
   assert.equal((css.match(/#openUpdateButton\s*\{/g) || []).length, 1);

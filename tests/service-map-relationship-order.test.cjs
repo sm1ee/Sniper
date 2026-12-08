@@ -964,7 +964,7 @@ test('server technologies show on the card after the backend, exposures first, a
   const normalized = f.state.snapshot.origins[0].server_technologies;
   assert.deepEqual(normalized.map(item => item.product_id), ['java_stack_trace', 'cloudflare', 'spring_boot', 'apache_tomcat'], 'unsafe entries are dropped');
   const card = f.els.canvas.innerHTML;
-  assert.match(card, /class="service-map-exposure" aria-label="Exposures: Java stack trace" data-more="Java stack trace" title="">⚠ Stack trace<\/span><span[^>]*>Spring Boot<\/span><span class="service-map-products-more"[^>]*data-more="Apache Tomcat 9\.0\.83\nCloudflare"[^>]*>\+2</,
+  assert.match(card, /class="service-map-exposure" aria-label="Exposures: Java stack trace" data-more="Java stack trace" title="">Stack trace<\/span><span[^>]*>Spring Boot<\/span><span class="service-map-products-more"[^>]*data-more="Apache Tomcat 9\.0\.83\nCloudflare"[^>]*>\+2</,
     'the exposure leads with a short name and takes a product place; the app server and the edge wait behind +N');
   assert.match(card, /service-map-mark[^>]*>S</, "the backend's mark replaces the role icon");
   f.controller.selectOrigin(api);

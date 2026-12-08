@@ -65,6 +65,13 @@ test("a row names a session by its scope, or by its hosts without one, with its 
   assert.match(second, /<td class="dashboard-findings[^"]*">0<\/td>/);
 });
 
+test("a session's findings name each severity as the Findings table does, not in capitals", () => {
+  const detail = render().dashboardDetail.innerHTML;
+  assert.match(detail, /<span class="severity-badge severity-high">High<\/span>1</);
+  assert.match(detail, /<span class="severity-badge severity-low">Low<\/span>5</);
+  assert.doesNotMatch(detail, />(?:HIGH|MEDIUM|LOW)</);
+});
+
 test("the selected session's detail says what was done in it, and leaves out what is empty", () => {
   const detail = render().dashboardDetail.innerHTML;
   for (const text of ["\\*\\.example\\.com", "static\\.example\\.com", "api\\.example\\.com", "4 marked",

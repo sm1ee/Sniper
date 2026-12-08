@@ -38,8 +38,9 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "fuzzerBodyIsBinary", "fuzzerShownText", "fuzzerStoredText", "fuzzerDraftShowsBytes",
       "fuzzerMarkerDraft", "fuzzerBaseRequestFor"])];
   }
-  // The Session table names a session as the sidebar does.
-  if (names.includes("renderDashboard")) names = [...new Set([...names, "sessionIdentity"])];
+  // The Session table names a session as the sidebar does, and a severity as
+  // the Findings table does.
+  if (names.includes("renderDashboard")) names = [...new Set([...names, "sessionIdentity", "severityLabel"])];
   // Whatever says where a session's traffic comes from asks these. A fixture
   // that supplies one of its own keeps it.
   const feedCallers = ["renderDashboard", "sessionSidebarRow", "syncHttpCapturePill", "emptySessionMessage",

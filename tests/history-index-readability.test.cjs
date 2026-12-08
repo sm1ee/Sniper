@@ -57,7 +57,7 @@ test("only semantic index data cells gain horizontal room; headers and row heigh
   const rule = css.match(/\.history-table td\.history-index-cell\s*\{([^}]+)\}/);
   assert.ok(rule, "Missing scoped index data-cell padding");
   assert.equal(rule[1].trim(), "padding-inline: 4px;");
-  assert.match(css, /\.history-table th,\s*\.history-table td\s*\{\s*padding: 5px 12px;/);
+  assert.match(css, /\.history-table th,\s*\.history-table td\s*\{\s*padding: 6px 12px;/);
   assert.equal((css.match(/history-index-cell/g) || []).length, 1);
 });
 

@@ -10413,7 +10413,7 @@ function renderDashboard() {
       escapeHtml(formatTimestamp(entry.started_at)),
     ].filter(Boolean).join(" · "));
     const findingBadges = SEVERITIES.filter((name) => overview.findings?.[name])
-      .map((name) => `<span class="dashboard-severity"><span class="severity-badge severity-${name}">${name.toUpperCase()}</span>${Number(overview.findings[name]).toLocaleString()}</span>`)
+      .map((name) => `<span class="dashboard-severity"><span class="severity-badge severity-${name}">${severityLabel(name)}</span>${Number(overview.findings[name]).toLocaleString()}</span>`)
       .join("");
     // Its TCP history is in Capture, once the session is the one on screen.
     const tcpWhere = session.id === state.activeSession?.id ? "Capture → TCP" : "Open this session, then Capture → TCP";
@@ -35336,11 +35336,11 @@ const sniperCMTheme = CM.EditorView.theme({
   ".tok-url":          { color: "var(--token-url-color, #6cb6d9)" },
   ".tok-version":      { color: "var(--token-version-color, #808898)" },
   ".tok-header":       { color: "var(--token-info-color, #c9a96e)" },
-  ".tok-status":       { color: "var(--token-info-color, #c9a96e)", fontWeight: "700" },
-  ".tok-status-ok":    { color: "var(--success, #73c991)", fontWeight: "700" },
-  ".tok-status-info":  { color: "var(--info, #6cb6d9)", fontWeight: "700" },
-  ".tok-status-warn":  { color: "var(--warning, #e0a050)", fontWeight: "700" },
-  ".tok-status-error": { color: "var(--danger, #f87171)", fontWeight: "700" },
+  ".tok-status":       { color: "var(--token-info-color, #c9a96e)", fontWeight: "600" },
+  ".tok-status-ok":    { color: "var(--success, #73c991)", fontWeight: "600" },
+  ".tok-status-info":  { color: "var(--info, #6cb6d9)", fontWeight: "600" },
+  ".tok-status-warn":  { color: "var(--warning, #e0a050)", fontWeight: "600" },
+  ".tok-status-error": { color: "var(--danger, #f87171)", fontWeight: "600" },
   ".tok-plain":        { color: "var(--token-plain-color, #cdd2da)" },
   ".tok-punct":        { color: "var(--token-plain-color, #cdd2da)" },
   ".tok-cookie-name":  { color: "var(--danger, #e06c88)" },
@@ -35373,7 +35373,7 @@ const sniperCMTheme = CM.EditorView.theme({
   /* ── Search highlight ── */
   ".tok-search-hit":   { background: "rgba(132, 151, 173, 0.42)", borderRadius: "4px", padding: "0 1px", boxShadow: "inset 0 0 0 1px rgba(170, 190, 214, 0.72)" },
   ".tok-search-active": { background: "rgba(201, 169, 110, 0.62)", borderRadius: "4px", padding: "0 1px", boxShadow: "inset 0 0 0 1px rgba(232, 201, 141, 0.9)" },
-  ".tok-finding-evidence-hit": { color: "var(--text, #f3e7cc)", background: "rgba(201, 169, 110, 0.24)", borderRadius: "3px", padding: "0 2px", fontWeight: "700", boxShadow: "0 0 0 1px rgba(201, 169, 110, 0.44), 0 0 0 1px rgba(0, 0, 0, 0.18)" },
+  ".tok-finding-evidence-hit": { color: "var(--text, #f3e7cc)", background: "rgba(201, 169, 110, 0.24)", borderRadius: "3px", padding: "0 2px", fontWeight: "600", boxShadow: "0 0 0 1px rgba(201, 169, 110, 0.44), 0 0 0 1px rgba(0, 0, 0, 0.18)" },
 }, { dark: true });
 
 // ─── HTTP decoration plugin ─────────────────────────────────────────────────

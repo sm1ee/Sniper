@@ -1678,6 +1678,12 @@ test('a flow draws method and status pills, each lane\'s requests and the time s
   assert.match(markup, /class="service-map-flow-head"/);
 });
 
+test('a flow names its phases in sentence case, as its Mermaid notes do', () => {
+  const markup = map.flowMarkup(map.flowLayout(map.normalizeFlow(flowPayload(), 'session-one', originA), []));
+  assert.match(markup, /class="service-map-flow-kicker">Page load</);
+  assert.doesNotMatch(markup, /PAGE LOAD/);
+});
+
 test('a flow draws its lane headers last, on a backdrop, so they can stay in view', () => {
   const markup = map.flowMarkup(map.flowLayout(map.normalizeFlow(flowPayload(), 'session-one', originA), []));
   const heads = markup.indexOf('class="service-map-flow-heads"');
