@@ -2304,19 +2304,8 @@ impl HistorySelectionArgs {
     }
 }
 
-const HISTORY_SORT_KEYS: [&str; 11] = [
-    "index",
-    "host",
-    "method",
-    "path",
-    "status",
-    "length",
-    "mime",
-    "notes",
-    "tls",
-    "edited",
-    "started_at",
-];
+const HISTORY_SORT_KEYS: [&str; 11] = sniper::api::TRANSACTION_SORT_KEYS;
+const WEBSOCKET_SORT_KEYS: [&str; 7] = sniper::api::WEBSOCKET_SORT_KEYS;
 
 #[derive(Args, Debug, Default, Serialize)]
 struct HistoryListArgs {
@@ -3276,7 +3265,7 @@ struct WebSocketListArgs {
     limit: Option<usize>,
     #[arg(long)]
     offset: Option<usize>,
-    #[arg(long, value_parser = ["index", "host", "path", "status", "frame_count", "duration_ms", "started_at"])]
+    #[arg(long, value_parser = WEBSOCKET_SORT_KEYS)]
     sort_key: Option<String>,
     #[arg(long, value_parser = ["asc", "desc"])]
     sort_direction: Option<String>,
@@ -19732,14 +19721,14 @@ fn skills_status(args: SkillsInstallArgs) -> Result<Value> {
             "codex",
             args.codex_dir,
             skills::default_codex_skills_dir as fn() -> Option<PathBuf>,
-            skills::CODEX_SKILL_TEMPLATE,
+            skills::SKILL_TEMPLATE,
         ),
         (
             args.all || args.claude,
             "claude",
             args.claude_dir,
             skills::default_claude_skills_dir as fn() -> Option<PathBuf>,
-            skills::CLAUDE_SKILL_TEMPLATE,
+            skills::SKILL_TEMPLATE,
         ),
     ] {
         if selected {
@@ -19783,16 +19772,14 @@ fn install_skills(args: SkillsInstallArgs) -> Result<skills::SkillsInstallResult
 
     let mut installed = Vec::new();
     if let Some(root) = codex_root {
-        let path =
-            skills::install_skill_folder(&root, skills::SKILL_NAME, skills::CODEX_SKILL_TEMPLATE)?;
+        let path = skills::install_skill_folder(&root, skills::SKILL_NAME, skills::SKILL_TEMPLATE)?;
         installed.push(skills::InstalledSkill {
             agent: "codex",
             path: path.display().to_string(),
         });
     }
     if let Some(root) = claude_root {
-        let path =
-            skills::install_skill_folder(&root, skills::SKILL_NAME, skills::CLAUDE_SKILL_TEMPLATE)?;
+        let path = skills::install_skill_folder(&root, skills::SKILL_NAME, skills::SKILL_TEMPLATE)?;
         installed.push(skills::InstalledSkill {
             agent: "claude",
             path: path.display().to_string(),

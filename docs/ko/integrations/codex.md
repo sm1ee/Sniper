@@ -15,6 +15,16 @@ sniper-cli skills install --codex --yes
 
 설치되는 파일은 바이너리에 내장된 템플릿의 사본이다. 데스크톱 앱은 켤 때마다 기본 폴더의 사본을 덮어쓰므로 Sniper 업데이트를 따라가지만 직접 고친 내용은 사라진다. `--codex-dir` 사본은 자동 갱신되지 않으니 업데이트 뒤 다시 설치한다. `SNIPER_INSTALL_AGENT_SKILLS`가 `1`, `true`, `yes`이면 데스크톱 앱이 빠진 위치에 스킬을 자동 설치한다.
 
+### Sniper 없이 설치: npx skills
+
+[skills](https://github.com/vercel-labs/skills) CLI로 Sniper 없이 이 저장소의 같은 파일을 설치할 수 있다.
+
+```bash
+npx skills add sm1ee/Sniper -g
+```
+
+스킬은 `~/.codex/skills`가 아니라 Codex가 읽는 `~/.agents/skills`에 설치되므로 `sniper-cli skills status --codex`에는 나오지 않는다. 업데이트는 `npx skills update -g`로 한다. 두 방법으로 모두 설치하면 Codex에 같은 이름의 스킬이 두 개 생기니 하나만 남긴다.
+
 ## 대상 인스턴스 지정
 
 `--api`나 `SNIPER_API_ADDR`이 없으면 `sniper-cli`는 기본 데이터 디렉터리(`~/.sniper`)에서 데스크톱 앱에 열려 있는 세션을 찾는다. 테스트 인스턴스를 가리키려면 주소를 지정한다.

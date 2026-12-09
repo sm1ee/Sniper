@@ -13,7 +13,17 @@ sniper-cli skills install --claude --yes
 
 `--dry-run` 只打印计划；`--yes` 写入技能文件并输出路径。技能默认安装到 `$CLAUDE_HOME/skills`，未设置 `CLAUDE_HOME` 时为 `~/.claude/skills`。`--claude-dir` 可指定其他目录，例如项目内的 `.claude/skills`。
 
-安装的文件是 [`packaging/skills/claude/sniper-operator/SKILL.md`](../../../packaging/skills/claude/sniper-operator/SKILL.md) 的副本。桌面应用每次启动都会覆盖默认目录中的副本，使其随 Sniper 更新，但本地修改会丢失。通过 `--claude-dir` 安装的副本不会被自动更新，升级 Sniper 后需手动重装。`skills install` 不依赖运行中的 Sniper，也不会修改 `PATH`（见 [CLI 指南](../guides/cli.md#getting-it-on-path)）。
+安装的文件是 [`skills/sniper-operator/SKILL.md`](../../../skills/sniper-operator/SKILL.md) 的副本。桌面应用每次启动都会覆盖默认目录中的副本，使其随 Sniper 更新，但本地修改会丢失。通过 `--claude-dir` 安装的副本不会被自动更新，升级 Sniper 后需手动重装。`skills install` 不依赖运行中的 Sniper，也不会修改 `PATH`（见 [CLI 指南](../guides/cli.md#getting-it-on-path)）。
+
+### 不装 Sniper：npx skills
+
+使用 [skills](https://github.com/vercel-labs/skills) CLI，无需安装 Sniper 即可从本仓库安装同一个文件：
+
+```bash
+npx skills add sm1ee/Sniper -g
+```
+
+技能会写入 `~/.agents/skills`，并链接到 `~/.claude/skills`。使用 `npx skills update -g` 更新。如果同一台机器上运行了桌面应用，由于链接指向同一个文件，应用启动时也会更新这份副本。
 
 ### OpenCode
 

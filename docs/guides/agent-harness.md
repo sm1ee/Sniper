@@ -152,5 +152,5 @@ clients on another host, which need the one-time token Sniper prints at startup.
   pins certificates fails instead of being captured.
 
 For the CLI surface an agent should use, see the shipped skill template at
-[`packaging/skills/claude/sniper-operator/SKILL.md`](../../packaging/skills/claude/sniper-operator/SKILL.md).
+[`skills/sniper-operator/SKILL.md`](../../skills/sniper-operator/SKILL.md).
 Before changing any of this, read [AGENTS.md](../../AGENTS.md).

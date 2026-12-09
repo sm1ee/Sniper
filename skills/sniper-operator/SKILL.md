@@ -1,6 +1,6 @@
 ---
 name: sniper-operator
-description: Inspect captured HTTP/HTTPS traffic and debug APIs through a local Sniper proxy with sniper-cli. Covers captured requests and responses, replay with changes, holding and editing live traffic, TCP and UDP relay connections, scope, authorized Recon endpoint discovery, fuzzer runs, WebSocket frames, match-replace rules, tags and notes, session switching, and opening a browser wired to Sniper (ego lite, Aside, BrowserOS neo, Chrome): open it here first, then drive it with ego-browser. Not for routing LLM API calls or hosting a reverse proxy.
+description: "Inspect captured HTTP/HTTPS traffic and debug APIs through a local Sniper proxy with sniper-cli. Covers captured requests and responses, replay with changes, holding and editing live traffic, TCP and UDP relay connections, scope, authorized Recon endpoint discovery, fuzzer runs, WebSocket frames, match-replace rules, tags and notes, session switching, and opening a browser wired to Sniper (ego lite, Aside, BrowserOS neo, Chrome): open it here first, then drive it with ego-browser. Not for routing LLM API calls or hosting a reverse proxy."
 ---
 
 # Sniper Operator
@@ -279,7 +279,7 @@ sniper-cli --output compact tcp status
 sniper-cli tcp listeners add --local-port 9000 --target-host db.example.com --target-port 5432 --dry-run
 sniper-cli --output compact tcp list --contains PING
 sniper-cli tcp replay --target-host db.example.com --target-port 5432 --message PING --dry-run
-sniper-cli skills install --codex --dry-run
+sniper-cli skills install --all --dry-run
 ```
 
 ## Skill maintenance

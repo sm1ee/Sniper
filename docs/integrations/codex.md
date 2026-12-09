@@ -24,6 +24,20 @@ updates and loses local edits. A `--codex-dir` copy is not updated; reinstall it
 after an update. When `SNIPER_INSTALL_AGENT_SKILLS` is `1`, `true` or `yes`, the
 desktop app also installs the skill where it is missing.
 
+### Without Sniper: npx skills
+
+The [skills](https://github.com/vercel-labs/skills) CLI installs the same file
+from this repository with no Sniper on the machine:
+
+```bash
+npx skills add sm1ee/Sniper -g
+```
+
+This puts the skill in `~/.agents/skills`, which Codex reads, rather than
+`~/.codex/skills`, so `sniper-cli skills status --codex` does not see it.
+`npx skills update -g` updates it. Installing both ways leaves Codex two skills
+with the same name; keep one.
+
 ## Point the CLI at the right instance
 
 Without `--api` or `SNIPER_API_ADDR`, `sniper-cli` finds an instance through its

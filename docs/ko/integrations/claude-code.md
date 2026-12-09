@@ -13,9 +13,19 @@ sniper-cli skills install --claude --yes
 
 `--dry-run`은 계획만 출력하고 `--yes`는 실제로 스킬을 쓴 뒤 경로를 출력한다. `CLAUDE_HOME`이 설정되어 있으면 `$CLAUDE_HOME/skills`, 없으면 `~/.claude/skills`에 설치된다. `--claude-dir`로 프로젝트의 `.claude/skills` 같은 다른 폴더를 지정할 수 있다.
 
-설치되는 파일은 [`packaging/skills/claude/sniper-operator/SKILL.md`](../../../packaging/skills/claude/sniper-operator/SKILL.md)의 사본이다. 데스크톱 앱은 켤 때마다 기본 폴더의 사본을 덮어쓰므로 Sniper 업데이트를 자동으로 따라가지만 직접 고친 내용은 사라진다. `--claude-dir`로 설치한 사본은 자동 갱신되지 않으니 업데이트 뒤 다시 설치한다. `skills install`은 Sniper가 켜져 있지 않아도 돌며 `PATH`는 건드리지 않는다([CLI 가이드](../guides/cli.md#getting-it-on-path)).
+설치되는 파일은 [`skills/sniper-operator/SKILL.md`](../../../skills/sniper-operator/SKILL.md)의 사본이다. 데스크톱 앱은 켤 때마다 기본 폴더의 사본을 덮어쓰므로 Sniper 업데이트를 자동으로 따라가지만 직접 고친 내용은 사라진다. `--claude-dir`로 설치한 사본은 자동 갱신되지 않으니 업데이트 뒤 다시 설치한다. `skills install`은 Sniper가 켜져 있지 않아도 돌며 `PATH`는 건드리지 않는다([CLI 가이드](../guides/cli.md#getting-it-on-path)).
 
 <a id="opencode"></a>
+### Sniper 없이 설치: npx skills
+
+[skills](https://github.com/vercel-labs/skills) CLI로 Sniper 없이 이 저장소의 같은 파일을 설치할 수 있다.
+
+```bash
+npx skills add sm1ee/Sniper -g
+```
+
+스킬은 `~/.agents/skills`에 설치되고 `~/.claude/skills`에 링크된다. 업데이트는 `npx skills update -g`로 한다. 같은 컴퓨터에서 데스크톱 앱을 실행하면, 링크가 같은 파일을 가리키므로 앱이 켤 때 이 사본도 함께 업데이트한다.
+
 ### OpenCode
 
 OpenCode도 같은 스킬을 읽으므로 위 설치만으로 바로 쓸 수 있다. [OpenCode 문서](https://opencode.ai/docs/skills/)에 따르면 `~/.claude/skills`, `~/.config/opencode/skills`, `~/.agents/skills`와 프로젝트의 `.claude/skills`, `.opencode/skills`, `.agents/skills`에서 `<name>/SKILL.md`를 찾는다. `~/.claude`를 건드리지 않고 OpenCode 전용 사본만 두려면 다음처럼 설치한다.

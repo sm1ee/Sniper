@@ -58,7 +58,8 @@ flowchart LR
 - `src/bin/sniper-cli.rs`: JSON 우선 CLI.
 - `src/platform.rs`: 데스크톱·서버·CLI가 공유하는 데이터 디렉터리 경로, Windows 파일 락, 프로세스 식별, 영속화 보조 함수.
 - `web/`: 프론트엔드 SPA. 창은 한 세션을 표시하며 기본 프록시가 기록 중인 세션과 달라도 된다. 모든 읽기·쓰기를 세션 ID 기준으로 보내므로 목록에서 세션을 눌러도 표시 대상만 바뀐다.
-- `packaging/macos/`, `packaging/skills/`: `.app`/`.dmg` 패키징 스크립트와 Claude·Codex 스킬 템플릿.
+- `packaging/macos/`: `.app`/`.dmg` 패키징 스크립트.
+- `skills/sniper-operator/`: Claude Code와 Codex가 함께 쓰는 스킬 하나. `npx skills add sm1ee/Sniper`가 찾는 위치라서 저장소 루트에 둔다.
 
 ## UI 접근 제어
 

@@ -161,5 +161,5 @@ solo uso que Sniper imprime al arrancar.
 
 Para la superficie de CLI que debe usar un agente, consulta la plantilla de
 skill incluida en
-[`packaging/skills/claude/sniper-operator/SKILL.md`](../../../packaging/skills/claude/sniper-operator/SKILL.md).
+[`skills/sniper-operator/SKILL.md`](../../../skills/sniper-operator/SKILL.md).
 Antes de modificar nada de esto, lee [AGENTS.md](../../../AGENTS.md).

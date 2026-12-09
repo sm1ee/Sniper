@@ -102,8 +102,9 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
 - `web/`: la SPA del frontend. Una ventana muestra una sesión, que no tiene por
   qué ser aquella donde registra el listener del proxy: lee y escribe por ID de
   sesión, y hacer clic en una sesión solo cambia lo que muestra la ventana.
-- `packaging/macos/`, `packaging/skills/`: scripts de empaquetado `.app` y
-  `.dmg`, y las plantillas de skills para Claude y Codex.
+- `packaging/macos/`: scripts de empaquetado `.app` y `.dmg`.
+- `skills/sniper-operator/`: la única skill que reciben Claude Code y Codex.
+  Está en la raíz porque ahí la busca `npx skills add sm1ee/Sniper`.
 
 ## Acceso a la interfaz
 

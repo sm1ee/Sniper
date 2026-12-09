@@ -99,4 +99,4 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 - スコープパターンはスキーム・ポート・パスを除いた裸のホスト名として保存されます（`--pattern '127.0.0.1:18937'` は `127.0.0.1`）。照合時もポート、大文字・小文字、末尾のDNSルートドットは無視されます。
 - HTTPSキャプチャにはクライアントがSniperのルートCAを信頼している必要があります。証明書ピンニングを行うクライアントはキャプチャされず失敗します。
 
-エージェントが使うべきCLIインターフェースは、同梱スキルテンプレート [`packaging/skills/claude/sniper-operator/SKILL.md`](../../../packaging/skills/claude/sniper-operator/SKILL.md) を参照してください。これらを変更する前には [AGENTS.md](../../../AGENTS.md) を読んでください。
+エージェントが使うべきCLIインターフェースは、同梱スキルテンプレート [`skills/sniper-operator/SKILL.md`](../../../skills/sniper-operator/SKILL.md) を参照してください。これらを変更する前には [AGENTS.md](../../../AGENTS.md) を読んでください。

@@ -15,6 +15,16 @@ sniper-cli skills install --codex --yes
 
 安装的文件来自二进制中内置的模板副本。桌面应用每次启动都会覆盖默认目录中的副本，使其随 Sniper 更新，但本地修改会丢失。用 `--codex-dir` 安装的副本不会被自动更新，升级 Sniper 后需手动重装。当 `SNIPER_INSTALL_AGENT_SKILLS` 为 `1`、`true` 或 `yes` 时，桌面应用也会在缺失时自动安装该技能。
 
+### 不装 Sniper：npx skills
+
+使用 [skills](https://github.com/vercel-labs/skills) CLI，无需安装 Sniper 即可从本仓库安装同一个文件：
+
+```bash
+npx skills add sm1ee/Sniper -g
+```
+
+技能会安装到 Codex 读取的 `~/.agents/skills`，而不是 `~/.codex/skills`，因此 `sniper-cli skills status --codex` 看不到它。使用 `npx skills update -g` 更新。两种方式都安装会让 Codex 出现两个同名技能，请只保留一个。
+
 ## 将 CLI 指向目标实例
 
 未指定 `--api` 或 `SNIPER_API_ADDR` 时，`sniper-cli` 通过数据目录（默认 `~/.sniper`）查找桌面应用打开的实例。若要驱动测试实例，显式设置地址：

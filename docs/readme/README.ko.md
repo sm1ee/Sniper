@@ -199,6 +199,14 @@ sniper-cli skills install --all --yes
 
 마지막 명령은 Claude Code와 Codex용 `sniper-operator` 스킬을 설치한다. `PATH` 설정, manifest, 전체 CLI 계약은 [sniper-cli 사용법](../ko/guides/cli.md)을 본다.
 
+Sniper 없이 스킬만 설치하려면 [skills](https://github.com/vercel-labs/skills) CLI를 쓴다. 현재 프로젝트가 아니라 사용자 폴더에 설치되도록 `-g`를 붙인다.
+
+```bash
+npx skills add sm1ee/Sniper -g
+```
+
+스킬이 실제로 동작하려면 `sniper-cli`와 실행 중인 Sniper가 있어야 한다. 업데이트는 `npx skills update -g`로 한다.
+
 ## 문서
 
 | 문서 | 다루는 내용 |

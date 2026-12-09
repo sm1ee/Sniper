@@ -15,6 +15,16 @@ sniper-cli skills install --codex --yes
 
 インストールされるファイルはバイナリに埋め込まれたテンプレートのコピーです。デスクトップアプリは起動のたびに既定フォルダのコピーを上書きするため、Sniperの更新に追従する代わりにローカル編集は消えます。`--codex-dir` のコピーは更新されないため、更新後に再インストールしてください。`SNIPER_INSTALL_AGENT_SKILLS` が `1`、`true`、`yes` のときは、デスクトップアプリが未配置のスキルも自動でインストールします。
 
+### Sniper なしでインストール: npx skills
+
+[skills](https://github.com/vercel-labs/skills) CLI を使うと、Sniper がなくてもこのリポジトリの同じファイルをインストールできます。
+
+```bash
+npx skills add sm1ee/Sniper -g
+```
+
+スキルは `~/.codex/skills` ではなく、Codex が読む `~/.agents/skills` に置かれるため、`sniper-cli skills status --codex` には表示されません。更新は `npx skills update -g` で行います。両方の方法でインストールすると Codex に同名のスキルが 2 つできるので、どちらか一方だけを残してください。
+
 ## 対象インスタンスを指定する
 
 `--api` や `SNIPER_API_ADDR` がない場合、`sniper-cli` はデータディレクトリ（既定は `~/.sniper`、デスクトップアプリが開いているセッション）経由でインスタンスを検出します。テスト用インスタンスを操作するにはアドレスを指定します。

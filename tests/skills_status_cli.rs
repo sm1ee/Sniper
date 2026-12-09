@@ -116,7 +116,7 @@ fn missing_current_different_and_call_match_without_writes() {
     assert_eq!(missing["entries"][0]["status"], "missing");
     assert!(missing["entries"][0]["installed_sha256"].is_null());
     assert!(!root.exists());
-    let path = f.put("codex", skills::CODEX_SKILL_TEMPLATE.as_bytes());
+    let path = f.put("codex", skills::SKILL_TEMPLATE.as_bytes());
     let before = fs::metadata(&path).unwrap().modified().unwrap();
     let current = f.direct(&root);
     assert_eq!(current["entries"][0]["status"], "current");
@@ -152,10 +152,7 @@ fn missing_current_different_and_call_match_without_writes() {
         current
     );
 
-    assert_eq!(
-        fs::read(&path).unwrap(),
-        skills::CODEX_SKILL_TEMPLATE.as_bytes()
-    );
+    assert_eq!(fs::read(&path).unwrap(), skills::SKILL_TEMPLATE.as_bytes());
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
     f.put(
         "codex",
@@ -168,7 +165,7 @@ fn missing_current_different_and_call_match_without_writes() {
         fs::read(&path).unwrap(),
         b"Synthetic different content; never print this text.\n"
     );
-    let claude_path = f.put("claude", skills::CLAUDE_SKILL_TEMPLATE.as_bytes());
+    let claude_path = f.put("claude", skills::SKILL_TEMPLATE.as_bytes());
     let all = f.cli(
         &[
             "skills",
@@ -186,7 +183,7 @@ fn missing_current_different_and_call_match_without_writes() {
     assert_eq!(all["entries"][1]["status"], "current");
     assert_eq!(
         fs::read(claude_path).unwrap(),
-        skills::CLAUDE_SKILL_TEMPLATE.as_bytes()
+        skills::SKILL_TEMPLATE.as_bytes()
     );
     let schema = f.cli(&["schema", "output", "skills.status"], true)["schema"].clone();
     for result in [&missing, &current, &changed, &all] {
@@ -281,7 +278,7 @@ fn oversized_and_non_regular_files_are_reported_without_changes() {
 fn symlink_is_not_followed_or_replaced() {
     let f = Fixture::new();
     let outside = f.root.join("synthetic-target");
-    fs::write(&outside, skills::CODEX_SKILL_TEMPLATE).unwrap();
+    fs::write(&outside, skills::SKILL_TEMPLATE).unwrap();
     let path = f.put("codex", b"");
     fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(&outside, &path).unwrap();
@@ -292,6 +289,6 @@ fn symlink_is_not_followed_or_replaced() {
     assert_eq!(fs::read_link(path).unwrap(), outside);
     assert_eq!(
         fs::read(outside).unwrap(),
-        skills::CODEX_SKILL_TEMPLATE.as_bytes()
+        skills::SKILL_TEMPLATE.as_bytes()
     );
 }

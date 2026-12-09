@@ -11,10 +11,10 @@ use serde::Serialize;
 
 pub const SKILL_NAME: &str = "sniper-operator";
 
-pub const CODEX_SKILL_TEMPLATE: &str =
-    include_str!("../packaging/skills/codex/sniper-operator/SKILL.md");
-pub const CLAUDE_SKILL_TEMPLATE: &str =
-    include_str!("../packaging/skills/claude/sniper-operator/SKILL.md");
+/// The one skill every agent gets. It lives at the repository root under
+/// `skills/` because that is where `npx skills add sm1ee/Sniper` looks, so the
+/// copy an agent installs without Sniper is this same file.
+pub const SKILL_TEMPLATE: &str = include_str!("../skills/sniper-operator/SKILL.md");
 
 #[derive(Debug, Serialize)]
 pub struct InstalledSkill {
@@ -231,7 +231,7 @@ fn auto_install_all_to(claude_root: PathBuf, codex_root: PathBuf) -> Vec<Install
     if let Ok((path, InstallOutcome::Created)) = install_skill_folder_if_missing_with(
         &claude_root,
         SKILL_NAME,
-        CLAUDE_SKILL_TEMPLATE,
+        SKILL_TEMPLATE,
         |temp, destination| fs::hard_link(temp, destination),
     ) {
         installed.push(InstalledSkill {
@@ -243,7 +243,7 @@ fn auto_install_all_to(claude_root: PathBuf, codex_root: PathBuf) -> Vec<Install
     if let Ok((path, InstallOutcome::Created)) = install_skill_folder_if_missing_with(
         &codex_root,
         SKILL_NAME,
-        CODEX_SKILL_TEMPLATE,
+        SKILL_TEMPLATE,
         |temp, destination| fs::hard_link(temp, destination),
     ) {
         installed.push(InstalledSkill {
@@ -273,8 +273,8 @@ fn update_installed_all_to(claude_root: PathBuf, codex_root: PathBuf) -> Vec<Ins
         return updated;
     }
     for (agent, root, skill_md) in [
-        ("claude", claude_root, CLAUDE_SKILL_TEMPLATE),
-        ("codex", codex_root, CODEX_SKILL_TEMPLATE),
+        ("claude", claude_root, SKILL_TEMPLATE),
+        ("codex", codex_root, SKILL_TEMPLATE),
     ] {
         let Ok(installed) = fs::read(root.join(SKILL_NAME).join("SKILL.md")) else {
             continue;
@@ -305,6 +305,44 @@ mod tests {
         }));
     }
 
+    /// `npx skills` parses the frontmatter as strict YAML and skips a skill it
+    /// cannot read, with no error an agent would see. A plain scalar holding
+    /// ": " is such a skill: the description once said "Chrome): open it", and
+    /// npx found no skill in the repository.
+    #[test]
+    fn packaged_skill_frontmatter_is_strict_yaml() {
+        let frontmatter = super::SKILL_TEMPLATE
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .expect("SKILL.md opens with a --- frontmatter block")
+            .0;
+        let mut keys = Vec::new();
+        for line in frontmatter.lines() {
+            let (key, value) = line
+                .split_once(": ")
+                .unwrap_or_else(|| panic!("frontmatter line is not `key: value`: {line}"));
+            keys.push(key);
+            if let Some(inner) = value.strip_prefix('"') {
+                let inner = inner.strip_suffix('"').expect("closed double quote");
+                assert!(!inner.contains('"'), "{key} holds an unescaped quote");
+                assert!(!inner.contains('\\'), "{key} holds an escape");
+            } else {
+                assert!(
+                    !value.contains(": ") && !value.contains(" #"),
+                    "{key} must be quoted: a plain scalar cannot hold \": \" or \" #\""
+                );
+                assert!(
+                    !value.starts_with(|c: char| "&*!|>'%@`[]{},#?-".contains(c)),
+                    "{key} starts with a YAML indicator and must be quoted"
+                );
+            }
+            if key == "name" {
+                assert_eq!(value, super::SKILL_NAME);
+            }
+        }
+        assert_eq!(keys, ["name", "description"]);
+    }
+
     #[test]
     fn packaged_service_map_guidance_keeps_supplementary_inspection_explicit() {
         let section = |template: &str| {
@@ -319,8 +357,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let guidance = section(super::CODEX_SKILL_TEMPLATE);
-        assert_eq!(guidance, section(super::CLAUDE_SKILL_TEMPLATE));
+        let guidance = section(super::SKILL_TEMPLATE);
         for term in [
             "`technology_observations`",
             "`reported_version`",
@@ -422,9 +459,8 @@ mod tests {
     }
 
     #[test]
-    fn packaged_saved_data_guidance_stays_in_sync_and_covers_the_contract() {
-        let section = saved_data_guidance(super::CODEX_SKILL_TEMPLATE);
-        assert_eq!(section, saved_data_guidance(super::CLAUDE_SKILL_TEMPLATE));
+    fn packaged_saved_data_guidance_covers_the_contract() {
+        let section = saved_data_guidance(super::SKILL_TEMPLATE);
         let configuration = section
             .split_once("### Existing intercept rules and saved labels")
             .expect("packaged skills must cover existing saved configuration edits")
@@ -468,7 +504,7 @@ mod tests {
     fn packaged_saved_data_examples_validate_without_running_operations() {
         let mut examples = 0;
         let mut mutation_examples = 0;
-        for line in saved_data_guidance(super::CODEX_SKILL_TEMPLATE).lines() {
+        for line in saved_data_guidance(super::SKILL_TEMPLATE).lines() {
             if !line.starts_with("sniper-cli ") {
                 continue;
             }
@@ -490,7 +526,7 @@ mod tests {
                 );
                 if line.contains("--yes") {
                     assert!(
-                        saved_data_guidance(super::CODEX_SKILL_TEMPLATE)
+                        saved_data_guidance(super::SKILL_TEMPLATE)
                             .contains(&line.replace("--yes", "--dry-run")),
                         "an apply example must have an identical preview example"
                     );
@@ -507,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn packaged_skill_maintenance_guidance_stays_in_sync() {
+    fn packaged_skill_maintenance_guidance_covers_updates() {
         fn maintenance(template: &str) -> String {
             template
                 .lines()
@@ -517,8 +553,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        let section = maintenance(super::CODEX_SKILL_TEMPLATE);
-        assert_eq!(section, maintenance(super::CLAUDE_SKILL_TEMPLATE));
+        let section = maintenance(super::SKILL_TEMPLATE);
         for term in [
             "every launch",
             "local edits do not last",
@@ -904,8 +939,8 @@ mod tests {
         assert_eq!(installed[0].agent, "claude");
         assert_eq!(installed[1].agent, "codex");
         for (skill_root, template) in [
-            (&claude_root, super::CLAUDE_SKILL_TEMPLATE),
-            (&codex_root, super::CODEX_SKILL_TEMPLATE),
+            (&claude_root, super::SKILL_TEMPLATE),
+            (&codex_root, super::SKILL_TEMPLATE),
         ] {
             let path = skill_root.join(super::SKILL_NAME);
             assert_eq!(
@@ -949,7 +984,7 @@ mod tests {
         assert_eq!(updated[0].agent, "codex");
         assert_eq!(
             std::fs::read_to_string(&codex_skill).unwrap(),
-            super::CODEX_SKILL_TEMPLATE
+            super::SKILL_TEMPLATE
         );
         assert!(!claude_root.join(super::SKILL_NAME).exists());
         assert!(super::update_installed_all_to(claude_root, codex_root).is_empty());

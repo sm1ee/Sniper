@@ -99,4 +99,4 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 - 스코프 패턴은 스킴, 포트, 경로를 떼고 호스트만 저장한다(`--pattern '127.0.0.1:18937'` → `127.0.0.1`). 매칭할 때도 포트, 대소문자, 끝점(`.`)은 무시한다.
 - HTTPS 캡처를 하려면 클라이언트가 Sniper 루트 CA를 신뢰해야 한다. 인증서 피닝을 쓰는 클라이언트는 캡처 대신 연결이 실패한다.
 
-에이전트가 쓸 CLI 규격은 내장 스킬 템플릿 [`packaging/skills/claude/sniper-operator/SKILL.md`](../../../packaging/skills/claude/sniper-operator/SKILL.md)에 있다. 코드를 고치기 전에는 [AGENTS.md](../../../AGENTS.md)를 먼저 읽는다.
+에이전트가 쓸 CLI 규격은 내장 스킬 템플릿 [`skills/sniper-operator/SKILL.md`](../../../skills/sniper-operator/SKILL.md)에 있다. 코드를 고치기 전에는 [AGENTS.md](../../../AGENTS.md)를 먼저 읽는다.

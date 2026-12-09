@@ -58,7 +58,8 @@ flowchart LR
 - `src/bin/sniper-cli.rs`：JSON 优先的命令行工具。
 - `src/platform.rs`：桌面端、服务端和 CLI 共用的数据目录定位，以及 Windows 文件锁、进程标识与持久化原语。
 - `web/`：前端 SPA。窗口展示某个指定会话，无需与代理监听器写入的活动会话一致：读写均按会话 ID 进行，点击会话只改变窗口显示内容，不做其他动作。
-- `packaging/macos/`、`packaging/skills/`：`.app` 与 `.dmg` 打包脚本，以及 Claude 和 Codex 技能模板。
+- `packaging/macos/`：`.app` 与 `.dmg` 打包脚本。
+- `skills/sniper-operator/`：Claude Code 与 Codex 共用的唯一技能。由于 `npx skills add sm1ee/Sniper` 会在这里查找，所以放在仓库根目录。
 
 ## UI 访问控制
 

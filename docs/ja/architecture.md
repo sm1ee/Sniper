@@ -58,7 +58,8 @@ flowchart LR
 - `src/bin/sniper-cli.rs`：JSONファーストのCLI。
 - `src/platform.rs`：デスクトップ・サーバー・CLIで共有するデータディレクトリ処理、Windowsファイルロック、プロセス識別、永続化操作。
 - `web/`：フロントエンドSPA。ウィンドウが表示するセッションはプロキシリスナーの記録先と一致する必要がありません。読み書きはすべてセッションID指定で行い、一覧でセッションをクリックしても表示対象が変わるだけです。
-- `packaging/macos/`、`packaging/skills/`：`.app` / `.dmg` パッケージングスクリプト、およびClaudeとCodex向けのスキルテンプレート。
+- `packaging/macos/`：`.app` / `.dmg` パッケージングスクリプト。
+- `skills/sniper-operator/`：Claude Code と Codex が共通で使う唯一のスキル。`npx skills add sm1ee/Sniper` が探す場所なのでリポジトリ直下に置いている。
 
 ## UIアクセス
 

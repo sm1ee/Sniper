@@ -19,11 +19,24 @@ The skill goes to `$CLAUDE_HOME/skills`, or `~/.claude/skills` when
 `.claude/skills`.
 
 The installed file is a copy of
-[`packaging/skills/claude/sniper-operator/SKILL.md`](../../packaging/skills/claude/sniper-operator/SKILL.md).
+[`skills/sniper-operator/SKILL.md`](../../skills/sniper-operator/SKILL.md).
 The desktop app overwrites the default-folder copy on every launch, so it
 tracks Sniper updates and loses local edits. A `--claude-dir` copy is not
 updated; reinstall it after an update. `skills install` needs no running Sniper
 and leaves `PATH` alone (see the [CLI guide](../guides/cli.md#getting-it-on-path)).
+
+### Without Sniper: npx skills
+
+The [skills](https://github.com/vercel-labs/skills) CLI installs the same file
+from this repository with no Sniper on the machine:
+
+```bash
+npx skills add sm1ee/Sniper -g
+```
+
+It writes the skill to `~/.agents/skills` and links it into `~/.claude/skills`.
+`npx skills update -g` updates it. If the desktop app runs on the same machine,
+it updates this copy on launch too, since the link leads to the same file.
 
 ### OpenCode
 

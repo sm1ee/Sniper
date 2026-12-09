@@ -13,7 +13,17 @@ sniper-cli skills install --claude --yes
 
 `--dry-run` は計画だけを表示し、`--yes` でスキルを書き込んでパスを出力します。配置先は `$CLAUDE_HOME/skills`、`CLAUDE_HOME` が未設定なら `~/.claude/skills` です。`--claude-dir` でプロジェクト配下の `.claude/skills` など別フォルダも指定できます。
 
-インストールされるファイルは [`packaging/skills/claude/sniper-operator/SKILL.md`](../../../packaging/skills/claude/sniper-operator/SKILL.md) のコピーです。デスクトップアプリは起動のたびに既定フォルダのコピーを上書きするため、Sniperの更新に追従する代わりにローカル編集は消えます。`--claude-dir` で配置したコピーは更新されないため、Sniper更新後に再インストールしてください。`skills install` の実行にSniperの起動は不要で、`PATH` も変更しません（[CLIガイド](../guides/cli.md#getting-it-on-path) を参照）。
+インストールされるファイルは [`skills/sniper-operator/SKILL.md`](../../../skills/sniper-operator/SKILL.md) のコピーです。デスクトップアプリは起動のたびに既定フォルダのコピーを上書きするため、Sniperの更新に追従する代わりにローカル編集は消えます。`--claude-dir` で配置したコピーは更新されないため、Sniper更新後に再インストールしてください。`skills install` の実行にSniperの起動は不要で、`PATH` も変更しません（[CLIガイド](../guides/cli.md#getting-it-on-path) を参照）。
+
+### Sniper なしでインストール: npx skills
+
+[skills](https://github.com/vercel-labs/skills) CLI を使うと、Sniper がなくてもこのリポジトリの同じファイルをインストールできます。
+
+```bash
+npx skills add sm1ee/Sniper -g
+```
+
+スキルは `~/.agents/skills` に置かれ、`~/.claude/skills` にリンクされます。更新は `npx skills update -g` で行います。同じマシンでデスクトップアプリを起動すると、リンク先が同じファイルなので、このコピーも起動時に更新されます。
 
 ### OpenCode
 

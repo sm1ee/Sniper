@@ -99,4 +99,4 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 - Scope 规则只保留纯主机名，去掉协议、端口与路径：`--pattern '127.0.0.1:18937'` 会保存为 `127.0.0.1`。匹配时同样忽略端口、大小写以及末尾的 DNS 根点。
 - HTTPS 抓包要求客户端信任 Sniper 的根 CA。启用证书固定的客户端会连接失败，无法被捕获。
 
-Agent 应当使用的 CLI 接口见随附技能模板 [`packaging/skills/claude/sniper-operator/SKILL.md`](../../../packaging/skills/claude/sniper-operator/SKILL.md)。修改这部分实现前，请先阅读 [AGENTS.md](../../../AGENTS.md)。
+Agent 应当使用的 CLI 接口见随附技能模板 [`skills/sniper-operator/SKILL.md`](../../../skills/sniper-operator/SKILL.md)。修改这部分实现前，请先阅读 [AGENTS.md](../../../AGENTS.md)。

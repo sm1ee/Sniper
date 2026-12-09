@@ -20,13 +20,27 @@ La skill se instala en `$CLAUDE_HOME/skills`, o en `~/.claude/skills` si
 `.claude/skills` dentro de un proyecto.
 
 El archivo instalado es una copia de
-[`packaging/skills/claude/sniper-operator/SKILL.md`](../../../packaging/skills/claude/sniper-operator/SKILL.md).
+[`skills/sniper-operator/SKILL.md`](../../../skills/sniper-operator/SKILL.md).
 La aplicación de escritorio sobrescribe la copia de la carpeta por defecto en
 cada arranque, así que sigue las actualizaciones de Sniper y pierde cambios
 locales. Una copia instalada con `--claude-dir` no se actualiza; vuelve a
 instalarla tras actualizar Sniper. `skills install` no necesita un Sniper en
 ejecución ni toca el `PATH` (ver la
 [guía de la CLI](../guides/cli.md#getting-it-on-path)).
+
+### Sin Sniper: npx skills
+
+La CLI [skills](https://github.com/vercel-labs/skills) instala el mismo archivo
+desde este repositorio sin tener Sniper en el equipo:
+
+```bash
+npx skills add sm1ee/Sniper -g
+```
+
+Escribe la skill en `~/.agents/skills` y la enlaza en `~/.claude/skills`.
+`npx skills update -g` la actualiza. Si la app de escritorio se ejecuta en el
+mismo equipo, también actualiza esta copia al arrancar, porque el enlace lleva
+al mismo archivo.
 
 ### OpenCode
 
