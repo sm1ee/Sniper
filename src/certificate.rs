@@ -33,6 +33,12 @@ const ROOT_KEY_PEM: &str = "sniper-root-ca.key";
 const ROOT_METADATA: &str = "sniper-root-ca.json";
 pub const SPECIAL_HOST: &str = "sniper";
 const MAX_HOST_TLS_CACHE_ENTRIES: usize = 1024;
+/// A leaf starts this many days back, so a device whose clock runs a little
+/// behind near UTC midnight does not take a fresh one as not yet valid.
+const LEAF_BACKDATE_DAYS: u64 = 2;
+/// iOS and macOS refuse a server leaf valid for longer than this from its
+/// start, even under a root the user installed.
+const LEAF_VALIDITY_DAYS: u64 = 825;
 
 pub struct CertificateAuthority {
     root_cert_pem: String,
@@ -543,7 +549,7 @@ fn leaf_expiration(root_expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Result
         bail!("root CA expires too soon to issue a fresh leaf certificate");
     }
     let desired_expires_at = now
-        .checked_add_days(Days::new(825))
+        .checked_add_days(Days::new(LEAF_VALIDITY_DAYS - LEAF_BACKDATE_DAYS))
         .map(|date| date.min(root_expires_at))
         .unwrap_or(root_expires_at);
     let not_after = rcgen::date_time_ymd(
@@ -555,7 +561,7 @@ fn leaf_expiration(root_expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Result
         .context("failed to convert leaf certificate expiration timestamp")
 }
 
-/// A server leaf for `name`, valid from today until `expires_at`. It names its
+/// A server leaf for `name`, valid from `LEAF_BACKDATE_DAYS` ago until `expires_at`. It names its
 /// issuer's key (Authority Key Identifier), taken from the root's own Subject
 /// Key Identifier: Python 3.13+ verifies in strict mode by default and refused
 /// every leaf without one ("Missing Authority Key Identifier").
@@ -565,9 +571,9 @@ fn leaf_params(
     expires_at: DateTime<Utc>,
 ) -> Result<CertificateParams> {
     let mut params = CertificateParams::new(vec![name.to_string()])?;
-    // Backdate not_before by 2 days so devices/VMs with mild clock skew near
-    // UTC midnight do not reject freshly minted leaf certs as not yet valid.
-    let valid_from = now.checked_sub_days(Days::new(2)).unwrap_or(now);
+    let valid_from = now
+        .checked_sub_days(Days::new(LEAF_BACKDATE_DAYS))
+        .unwrap_or(now);
     params.not_before = rcgen::date_time_ymd(
         valid_from.year(),
         valid_from.month() as u8,
@@ -1080,6 +1086,24 @@ mod tests {
         assert!(error
             .to_string()
             .contains("root CA expires too soon to issue a fresh leaf certificate"));
+    }
+
+    #[test]
+    fn leaves_are_valid_for_no_more_than_825_days_from_their_backdated_start() {
+        // iOS refuses a longer one even under a root the user installed:
+        // Chrome there shows NET::ERR_CERT_VALIDITY_TOO_LONG.
+        for time in ["2026-12-09T00:00:01Z", "2026-12-09T23:59:59Z"] {
+            let now: chrono::DateTime<Utc> = time.parse().unwrap();
+            let root_expires_at = now.checked_add_days(chrono::Days::new(3650)).unwrap();
+            let expires_at = super::leaf_expiration(root_expires_at, now).unwrap();
+            let params = leaf_params("www.example.com", now, expires_at).unwrap();
+            let seconds = params.not_after.unix_timestamp() - params.not_before.unix_timestamp();
+            assert!(
+                seconds <= 825 * 86_400,
+                "{time}: valid for {} days",
+                seconds / 86_400
+            );
+        }
     }
 
     #[test]
