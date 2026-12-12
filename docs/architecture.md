@@ -118,6 +118,24 @@ Rotation uses a separate writable handle because an append-only handle cannot
 truncate a file. Snapshot rewrites close their source reader before replacing
 the file.
 
+### Workspace and preference recovery
+
+The loader checks the workspace copies in descending revision order and uses
+the first valid one. At the same revision, `workspace.json` wins, followed by
+`state.json` and the copy in `snapshot.json`. A `state.json` older than
+`snapshot.json` stays excluded for compatibility with older builds. A valid
+newer workspace with no tabs keeps them closed.
+
+A writable load preserves a damaged standalone workspace as
+`.workspace.corrupt-<UUID>.json` before falling back. Read-only loads leave the
+files in place. An I/O error reading a session JSON file or a failed backup
+stops the load so a subsequent save cannot overwrite the only copy.
+
+For `ui-settings.json`, the writer owns the save through file replacement,
+in-memory publication and directory sync, even if the window disconnects.
+A directory sync failure is reported to the caller. Subsequent changes still
+use the revision already visible on disk.
+
 ### Interrupted session deletion
 
 Deleting a session moves its storage into a `.deleted-<session UUID>-<UUID>`
