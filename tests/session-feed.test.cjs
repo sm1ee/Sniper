@@ -176,7 +176,7 @@ test("the activity read says where the listener records and which ports are open
     { id: "agent", name: "Session agent", running: [], held: 0, active: false, proxy_port: 18081, proxy_port_open: false },
     { id: "idle", name: "Session idle", running: [], held: 0, active: true, proxy_port: 18082, proxy_port_open: false },
   ]);
-  assert.deepEqual(drawn, ["sidebar"]);
+  assert.deepEqual(drawn, [], "a quiet poll leaves the sidebar alone too");
 });
 
 test("the table of all sessions marks the session on screen and offers only what can be done", () => {

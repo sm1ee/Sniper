@@ -1301,3 +1301,111 @@ test("a row has a pin beside it that shows under the pointer, and says whether t
   // Under the pointer the pin takes the place of the mark.
   assert.match(css, /^\.session-sidebar-list li:hover > \.session-sidebar-row > \.session-sidebar-status \{\s*visibility: hidden;/m);
 });
+
+test("folded sections never format their rows and a hidden active row leaves a tab stop", () => {
+  const f = fixture({ sessions: [
+    session("open", "02", { group: "Hidden" }), session("visible", "01"), session("pin", "03"),
+  ], activeId: "open" });
+  f.state.sessionPinned = ["pin"];
+  f.state.sessionGroupsCollapsed = ["Hidden"];
+  f.state.sessionSectionsCollapsed = ["pinned"];
+  const formatted = [], format = f.context.sessionSidebarRow;
+  f.context.sessionSidebarRow = (...args) => { formatted.push(args[0].id); return format(...args); };
+  const first = { tabIndex: -1 };
+  f.els.sessionSidebarList.querySelector = selector => selector === ".session-sidebar-row" ? first : null;
+  f.context.renderSessionSidebar();
+  assert.deepEqual(formatted, ["visible"]);
+  assert.equal(first.tabIndex, 0);
+  f.state.sessionSectionsCollapsed.push("sessions");
+  f.context.renderSessionSidebar();
+  assert.deepEqual(formatted, ["visible"]);
+});
+
+test("a local search finds pinned and folded sessions in order without changing folders", () => {
+  const f = fixture({ sessions: [
+    session("one", "01", { group: "팀 <A>" }), session("two", "02", { group: "팀 <A>" }),
+    session("three", "03", { name: "팀 Notes" }), session("unrelated", "04"),
+  ], activeId: "unrelated" });
+  const { state, els, context } = f;
+  state.sessionPinned = ["one"];
+  state.sessionSectionsCollapsed = ["sessions", "pinned"];
+  state.sessionGroupsCollapsed = ["팀 <A>"];
+  els.sessionSidebarSearch = { value: "" };
+  context.renderSessionSidebar();
+  const initial = els.sessionSidebarList.innerHTML;
+  const search = value => {
+    els.sessionSidebarSearch.value = value;
+    context.renderSessionSidebar();
+    return els.sessionSidebarList.innerHTML;
+  };
+  const results = search("  팀 ");
+  assert.deepEqual(rows(results), ["one", "three", "two"]);
+  assert.doesNotMatch(results, /data-drag-|draggable|<A>/);
+  assert.match(results, /팀 &#60;A&#62;/);
+  assert.match(results, /data-pin="one"[^>]*aria-pressed="true"/);
+  assert.deepEqual(rows(search("nOtEs")), ["three"]);
+  assert.deepEqual(rows(search("<a>")), ["one", "two"]);
+  assert.match(search("absent"), /role="status">No matching sessions/);
+  assert.equal(search(""), initial);
+  assert.deepEqual(state.sessionSectionsCollapsed, ["sessions", "pinned"]);
+  assert.deepEqual(state.sessionGroupsCollapsed, ["팀 <A>"]);
+  assert.equal(f.reloads.length, 0);
+});
+
+test("search navigation handles composition, repeated Enter, keyboard focus and clearing", () => {
+  const f = fixture({ sessions: [session("a", "01")], activeId: "a", names: ["onSessionSearchKeydown"] });
+  const calls = [];
+  const results = [0, 1].map(id => ({ click: () => calls.push(["open", id]), focus: () => calls.push(["focus", id]) }));
+  const search = f.els.sessionSidebarSearch = { value: "세션" };
+  f.els.sessionSidebarList.querySelectorAll = () => results;
+  const press = (key, extra = {}) => f.context.onSessionSearchKeydown({ key, preventDefault() {}, ...extra });
+  press("Enter", { isComposing: true });
+  press("Enter", { keyCode: 229 });
+  press("Escape", { isComposing: true });
+  assert.equal(search.value, "세션");
+  press("Enter", { repeat: true });
+  press("ArrowDown", { ctrlKey: true });
+  assert.deepEqual(calls, []);
+  press("ArrowDown");
+  press("ArrowUp");
+  press("Enter");
+  press("Escape");
+  assert.equal(search.value, "");
+  press("Enter");
+  results.length = 0;
+  search.value = "none";
+  press("ArrowUp");
+  press("Enter");
+  assert.deepEqual(calls, [["focus", 0], ["focus", 1], ["open", 0]]);
+});
+
+test("unchanged activity skips formatting, but visible changes and failed list refreshes are not lost", () => {
+  const f = fixture({ sessions: [session("a", "01"), session("b", "02")], activeId: "a" });
+  let rowsDrawn = 0;
+  const render = f.context.renderSessionSidebar;
+  f.context.renderSessionSidebar = () => { rowsDrawn++; render(); };
+  const items = f.state.sessions.map(({ id, name }) => ({ id, name }));
+  const poll = () => f.context.applySessionActivity(items);
+  poll();
+  items.reverse();
+  poll();
+  assert.equal(rowsDrawn, 1);
+  const changes = [
+    { held: 1 }, { browser: true }, { browser_color: "#abcdef" }, { capture_paused: true },
+    { tcp: [{ local_port: 1234, target: "example.com", running: true }] },
+    { tcp: [{ local_port: 1234, target: "example.com", running: false }] },
+    { running: ["scan"] }, { running: [] },
+  ];
+  for (const change of changes) {
+    const before = rowsDrawn;
+    Object.assign(items[0], change);
+    poll();
+    poll();
+    assert.equal(rowsDrawn, before + 1);
+  }
+  items[0].name = "Updated";
+  poll();
+  f.context.sessionListRefresh = null;
+  poll();
+  assert.equal(f.reloads.length, 2, "a missing list update is retried even on a quiet poll");
+});

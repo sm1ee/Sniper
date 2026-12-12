@@ -734,7 +734,7 @@ for (const id of `
   sessionPageButton sessionOverviewPanel sessionAllPanel sessionOverviewName sessionOverviewStorage
   sessionOverviewPath sessionOverviewOpenStorageBtn sessionOverviewMoreButton sessionOverviewTiles
   sessionOverviewDetail dashboardSessionsMore dashboardReloadSessionsButton dashboardSessionsBody
-  sessionSidebar sessionSidebarToggle sessionSidebarList sessionSidebarResizer
+  sessionSidebar sessionSidebarToggle sessionSidebarSearch sessionSidebarList sessionSidebarResizer
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
   proxyStatusLabel remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
@@ -1778,6 +1778,11 @@ function bindEvents() {
   els.sessionSidebarGroupName.addEventListener("blur", () => {
     if (!els.sessionSidebarGroupName.value.trim()) closeSidebarGroupName();
   });
+  els.sessionSidebarSearch.addEventListener("input", () => {
+    renderSessionSidebar();
+    els.sessionSidebarList.scrollTop = 0;
+  });
+  els.sessionSidebarSearch.addEventListener("keydown", onSessionSearchKeydown);
   // On the list, which outlives the rows each render replaces.
   els.sessionSidebarList.addEventListener("click", (event) => {
     // A row's pin is beside the row, not in it: the session is not opened.
@@ -1858,13 +1863,21 @@ function bindEvents() {
   });
   els.sessionSidebarList.addEventListener("dragend", endSidebarDrag);
   els.sessionSidebarList.addEventListener("keydown", (event) => {
-    if ((event.key !== "ArrowUp" && event.key !== "ArrowDown")
-      || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey
+      || !event.target.classList.contains("session-sidebar-row")) return;
+    if (event.key === "Escape" && els.sessionSidebarSearch.value) {
+      event.preventDefault();
+      els.sessionSidebarSearch.focus();
+      return;
+    }
+    if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
     const rows = Array.from(els.sessionSidebarList.querySelectorAll(".session-sidebar-row"));
-    const index = rows.indexOf(document.activeElement);
+    const index = rows.indexOf(event.target);
     if (index === -1) return;
     event.preventDefault();
-    rows[Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)))].focus();
+    const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1
+      : clamp(index + (event.key === "ArrowDown" ? 1 : -1), 0, rows.length - 1);
+    rows[next].focus();
   });
   // The ⋯ menu closes once an item is chosen or the click lands elsewhere.
   els.dashboardSessionsMore.addEventListener("click", (event) => {
@@ -2900,7 +2913,7 @@ function bindEvents() {
       !event.shiftKey &&
       state.activeTool === "dashboard" &&
       state.sessionPageView === "all" &&
-      !isEditableTarget(event.target)
+      (!isEditableTarget(event.target) || event.target.classList?.contains("session-select-button"))
     ) {
       if (event.key === "ArrowUp") {
         event.preventDefault();
@@ -10328,7 +10341,12 @@ function sessionIdentity(overview) {
   return items.slice(0, 2).join(", ") + (total > shown ? ` +${total - shown}` : "");
 }
 
-function renderDashboard() {
+function renderDashboard({ selectedRow = null } = {}) {
+  // Opening the session page always renders it with the latest list.
+  if (state.activeTool && state.activeTool !== "dashboard") {
+    renderSessionSidebar();
+    return;
+  }
   // Replacing rows should not strand a keyboard user on the document body.
   // Capture only list controls, so a refresh never steals focus from elsewhere.
   const focusedControl = document.activeElement;
@@ -10350,14 +10368,6 @@ function renderDashboard() {
     state.selectedSessionId = activeSession.id;
   }
   const current = state.sessions.find((s) => s.id === state.selectedSessionId) || activeSession;
-  // Activation changes selection before its reload finishes. Keep folder opens
-  // bound to the path still on screen if that reload is delayed or fails.
-  state.dashboardStorageSessionId = current?.id || null;
-  els.dashboardCurrentSessionPath.textContent = current?.storage_path || "";
-  // The header names where the selected session is kept; with none there is
-  // nothing to name. Its counts are the row's own.
-  els.dashboardCurrentSessionStorage.hidden = !current;
-
   // What every session adds up to, and what the selected one holds: enough to
   // know a session and what was done in it without opening it.
   const SEVERITIES = ["critical", "high", "medium", "low", "info"];
@@ -10366,32 +10376,6 @@ function renderDashboard() {
   const more = (shown, total) => (total > shown ? ` +${total - shown}` : "");
   const tile = (label, value, note) => `<div class="dashboard-tile"><div class="dashboard-tile-value">${value}</div>`
     + `<div class="dashboard-tile-label">${label}</div>${note ? `<div class="dashboard-tile-note">${note}</div>` : ""}</div>`;
-  const totals = { bytes: 0, requests: 0, websockets: 0, tcp: 0, tcpUnknown: false, findings: {}, latest: null };
-  for (const session of state.sessions) {
-    totals.bytes += Number(session.storage_bytes) || 0;
-    totals.requests += Number(session.request_count) || 0;
-    totals.websockets += Number(session.websocket_count) || 0;
-    totals.tcp += Number(session.tcp_connection_count) || 0;
-    totals.tcpUnknown ||= session.tcp_connection_count === null;
-    for (const name of SEVERITIES) {
-      totals.findings[name] = (totals.findings[name] || 0) + (Number(session.overview?.findings?.[name]) || 0);
-    }
-    const at = session.overview?.last_captured_at;
-    if (at && (!totals.latest || new Date(at) > new Date(totals.latest.at))) totals.latest = { at, name: session.name };
-  }
-  const sessionCount = state.sessions.length;
-  const findingTotal = SEVERITIES.reduce((sum, name) => sum + totals.findings[name], 0);
-  els.dashboardTiles.innerHTML = sessionCount ? [
-    tile("On disk", formatSize(totals.bytes), `${sessionCount} session${sessionCount === 1 ? "" : "s"}`),
-    tile("Requests", totals.requests.toLocaleString(),
-      [totals.websockets ? `and ${totals.websockets.toLocaleString()} WebSocket session${totals.websockets === 1 ? "" : "s"}` : "",
-        totals.tcp || totals.tcpUnknown ? `${totals.tcp.toLocaleString()}${totals.tcpUnknown ? "+" : ""} TCP connections${totals.tcpUnknown ? " · some unavailable" : ""}` : ""].filter(Boolean).join(" · ")),
-    tile("Findings", findingTotal.toLocaleString(), severityLine(totals.findings)),
-    tile("Last HTTP capture", totals.latest ? escapeHtml(formatTimestamp(totals.latest.at)) : "None yet",
-      totals.latest ? escapeHtml(totals.latest.name) : ""),
-  ].join("") : "";
-  const largest = Math.max(1, ...state.sessions.map((session) => Number(session.storage_bytes) || 0));
-
   const section = (title, body) => (body ? `<section><h4>${title}</h4>${body}</section>` : "");
   const list = (items) => (items.length ? `<ul>${items.map((item) => `<li>${item}</li>`).join("")}</ul>` : "");
   const KINDS = { "manual scan": "Manual scan", "auto scan": "Auto scan", recon: "Recon" };
@@ -10433,34 +10417,84 @@ function renderDashboard() {
     ].join("");
     return sections ? `<div class="dashboard-detail-grid">${sections}</div>` : '<p class="dashboard-dim">Nothing recorded in this session yet.</p>';
   };
+  if (!selectedRow) renderSessionPageView();
+  if (state.sessionPageView === "overview") {
+    // The Overview: the session on screen, by itself. Its actions keep to the
+    // session drawn here, as the folder button above keeps to its path.
+    const shown = activeSession;
+    state.overviewSessionId = shown?.id || null;
+    const renamingTitle = Boolean(shown) && state.sessionRename?.place === "overview" && state.sessionRename.id === shown.id;
+    // The field being replaced is no longer the editor: its blur must not save.
+    if (renamingTitle) sessionRenameInput = null;
+    els.sessionOverviewName.innerHTML = !shown ? "No session"
+      : renamingTitle
+        ? `<input class="session-name-input" type="text" value="${escapeHtml(state.sessionRename.draft)}" aria-label="Rename session ${escapeHtml(shown.name)}" spellcheck="false" autocomplete="off" />`
+        : `${sessionMakerMark(shown)}${escapeHtml(shown.name)}`;
+    els.sessionOverviewPath.textContent = shown?.storage_path || "";
+    els.sessionOverviewStorage.hidden = !shown;
+    const websockets = Number(shown?.websocket_count) || 0;
+    const tcp = Number(shown?.tcp_connection_count) || 0;
+    els.sessionOverviewTiles.innerHTML = shown ? [
+      tile("Requests", formatCappedCount(shown.request_count),
+        [websockets ? `and ${websockets.toLocaleString()} WebSocket session${websockets === 1 ? "" : "s"}` : "",
+          tcp ? `${tcp.toLocaleString()} TCP connection${tcp === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")),
+      tile("Findings", sessionFindingCount(shown).toLocaleString(), severityLine(shown.overview?.findings)),
+      tile("Last HTTP capture", shown.overview?.last_captured_at ? escapeHtml(formatTimestamp(shown.overview.last_captured_at)) : "None yet"),
+      tile("On disk", formatSize(shown.storage_bytes)),
+    ].join("") : "";
+    els.sessionOverviewDetail.innerHTML = shown ? summary(shown) : "";
+    if (renamingTitle) wireSessionRenameInput(renameSelection, els.sessionOverviewName);
+    renderSessionSidebar();
+    return;
+  }
+
+  // Activation changes selection before its reload finishes. Keep folder opens
+  // bound to the path still on screen if that reload is delayed or fails.
+  state.dashboardStorageSessionId = current?.id || null;
+  els.dashboardCurrentSessionPath.textContent = current?.storage_path || "";
+  // The header names where the selected session is kept; with none there is
+  // nothing to name. Its counts are the row's own.
+  els.dashboardCurrentSessionStorage.hidden = !current;
+
   els.dashboardDetail.innerHTML = current ? `<h3>${escapeHtml(current.name)}</h3>${summary(current)}` : "";
 
-  // The Overview: the session on screen, by itself. Its actions keep to the
-  // session drawn here, as the folder button above keeps to its path.
-  const shown = activeSession;
-  state.overviewSessionId = shown?.id || null;
-  const renamingTitle = Boolean(shown) && state.sessionRename?.place === "overview" && state.sessionRename.id === shown.id;
-  // The field being replaced is no longer the editor: its blur must not save.
-  if (renamingTitle) sessionRenameInput = null;
-  els.sessionOverviewName.innerHTML = !shown ? "No session"
-    : renamingTitle
-      ? `<input class="session-name-input" type="text" value="${escapeHtml(state.sessionRename.draft)}" aria-label="Rename session ${escapeHtml(shown.name)}" spellcheck="false" autocomplete="off" />`
-      : `${sessionMakerMark(shown)}${escapeHtml(shown.name)}`;
-  els.sessionOverviewPath.textContent = shown?.storage_path || "";
-  els.sessionOverviewStorage.hidden = !shown;
-  const websockets = Number(shown?.websocket_count) || 0;
-  const tcp = Number(shown?.tcp_connection_count) || 0;
-  els.sessionOverviewTiles.innerHTML = shown ? [
-    tile("Requests", formatCappedCount(shown.request_count),
-      [websockets ? `and ${websockets.toLocaleString()} WebSocket session${websockets === 1 ? "" : "s"}` : "",
-        tcp ? `${tcp.toLocaleString()} TCP connection${tcp === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")),
-    tile("Findings", sessionFindingCount(shown).toLocaleString(), severityLine(shown.overview?.findings)),
-    tile("Last HTTP capture", shown.overview?.last_captured_at ? escapeHtml(formatTimestamp(shown.overview.last_captured_at)) : "None yet"),
-    tile("On disk", formatSize(shown.storage_bytes)),
+  // Keep the original button under the pointer for the second click of a
+  // double-click. Selection changes neither the sort nor the totals.
+  const body = els.dashboardSessionsBody;
+  if (selectedRow && selectedRow.dataset.id === current?.id && body.contains?.(selectedRow)) {
+    const previous = body.querySelector("tr.selected");
+    previous?.classList.remove("selected");
+    previous?.querySelector(".session-select-button")?.setAttribute("aria-pressed", "false");
+    selectedRow.classList.add("selected");
+    selectedRow.querySelector(".session-select-button")?.setAttribute("aria-pressed", "true");
+    return;
+  }
+
+  const totals = { bytes: 0, requests: 0, websockets: 0, tcp: 0, tcpUnknown: false, findings: {}, latest: null };
+  for (const session of state.sessions) {
+    totals.bytes += Number(session.storage_bytes) || 0;
+    totals.requests += Number(session.request_count) || 0;
+    totals.websockets += Number(session.websocket_count) || 0;
+    totals.tcp += Number(session.tcp_connection_count) || 0;
+    totals.tcpUnknown ||= session.tcp_connection_count === null;
+    for (const name of SEVERITIES) {
+      totals.findings[name] = (totals.findings[name] || 0) + (Number(session.overview?.findings?.[name]) || 0);
+    }
+    const at = session.overview?.last_captured_at;
+    if (at && (!totals.latest || new Date(at) > new Date(totals.latest.at))) totals.latest = { at, name: session.name };
+  }
+  const sessionCount = state.sessions.length;
+  const findingTotal = SEVERITIES.reduce((sum, name) => sum + totals.findings[name], 0);
+  els.dashboardTiles.innerHTML = sessionCount ? [
+    tile("On disk", formatSize(totals.bytes), `${sessionCount} session${sessionCount === 1 ? "" : "s"}`),
+    tile("Requests", totals.requests.toLocaleString(),
+      [totals.websockets ? `and ${totals.websockets.toLocaleString()} WebSocket session${totals.websockets === 1 ? "" : "s"}` : "",
+        totals.tcp || totals.tcpUnknown ? `${totals.tcp.toLocaleString()}${totals.tcpUnknown ? "+" : ""} TCP connections${totals.tcpUnknown ? " · some unavailable" : ""}` : ""].filter(Boolean).join(" · ")),
+    tile("Findings", findingTotal.toLocaleString(), severityLine(totals.findings)),
+    tile("Last HTTP capture", totals.latest ? escapeHtml(formatTimestamp(totals.latest.at)) : "None yet",
+      totals.latest ? escapeHtml(totals.latest.name) : ""),
   ].join("") : "";
-  els.sessionOverviewDetail.innerHTML = shown ? summary(shown) : "";
-  if (renamingTitle) wireSessionRenameInput(renameSelection, els.sessionOverviewName);
-  renderSessionPageView();
+  const largest = Math.max(1, ...state.sessions.map((session) => Number(session.storage_bytes) || 0));
 
   // Sort sessions
   const sortedSessions = getSortedSessions();
@@ -10490,7 +10524,7 @@ function renderDashboard() {
     ? sortedSessions
         .map((session) => {
           const shown = session.id === state.activeSession?.id;
-          const feed = sessionFeed(session.id);
+          const feed = sessionFeed(session.id, session);
           const port = feed.kind !== "none" && feed.port ? `:${feed.port}` : "";
           const portTitle = feed.kind === "main" ? "The proxy listener records into this session"
             : "This session records from its own port";
@@ -10527,11 +10561,9 @@ function renderDashboard() {
   Array.from(els.dashboardSessionsBody.querySelectorAll("tr[data-id]")).forEach((row) => {
     row.addEventListener("click", () => {
       const { id } = row.dataset;
-      // Clicking the selected row redraws nothing, so its second click is
-      // still on the name a double-click renames.
       if (!id || id === state.selectedSessionId) return;
       state.selectedSessionId = id;
-      renderDashboard();
+      renderDashboard({ selectedRow: row });
     });
   });
   if (renamingHere) wireSessionRenameInput(renameSelection);
@@ -10556,7 +10588,7 @@ function renderDashboard() {
       const { id } = row.dataset;
       if (!id) return;
       state.selectedSessionId = id;
-      renderDashboard();
+      renderDashboard({ selectedRow: row });
       showSessionContextMenu(event, id);
     });
   });
@@ -10603,6 +10635,27 @@ let sidebarDrag = null;
 // The element marked as where the drop would land.
 let sidebarDropMark = null;
 
+function onSessionSearchKeydown(event) {
+  if (event.isComposing || event.keyCode === 229 || event.defaultPrevented
+    || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  const search = els.sessionSidebarSearch;
+  if (event.key === "Escape" && search.value) {
+    event.preventDefault();
+    search.value = "";
+    renderSessionSidebar();
+    els.sessionSidebarList.querySelector(".session-sidebar-row.active")?.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  if (!["Enter", "ArrowDown", "ArrowUp"].includes(event.key)) return;
+  event.preventDefault();
+  const rows = els.sessionSidebarList.querySelectorAll(".session-sidebar-row");
+  if (event.key === "Enter") {
+    if (search.value.trim() && !event.repeat) rows[0]?.click();
+  } else {
+    rows[event.key === "ArrowDown" ? 0 : rows.length - 1]?.focus();
+  }
+}
+
 function renderSessionSidebar() {
   const list = els.sessionSidebarList;
   if (!list) return;
@@ -10625,15 +10678,21 @@ function renderSessionSidebar() {
   // The row under the pointer must stay while it is dragged. The drop, or the
   // end of the drag, draws the list again.
   if (sidebarDrag) return;
-  const rows = (sessions) => sessions
-    .map((session) => sessionSidebarRow(session, session.id === activeId, editing)).join("");
+  // Search all folders, including the folded ones, without saving a new
+  // order or allowing a drag into a list that shows only part of it.
+  const query = (els.sessionSidebarSearch?.value || "").trim().toLowerCase();
+  const matches = (session) => session.name.toLowerCase().includes(query)
+    || (session.group || "Default").toLowerCase().includes(query);
+  const layout = sessionSidebarLayout(query ? state.sessions.filter(matches) : state.sessions);
+  const grouped = new Map(layout.groups);
+  const rows = (sessions, pinned = false) => sessions
+    .map((session) => sessionSidebarRow(session, session.id === activeId, editing, pinned, Boolean(query))).join("");
   // The list has two sections, each under a name that folds. Pinned is
   // there when anything is pinned. Sessions holds all the others
   // in folders: Default, the sessions in no group, which is always there, and
   // each group. A + beside a folder makes a session in it. The sections and
   // Default are the list's own: no group has their name. The sections keep
   // their place, and Default is dragged among the groups as they are.
-  const layout = sessionSidebarLayout();
   const foldedGroups = new Set(state.sessionGroupsCollapsed);
   const foldedSections = new Set(state.sessionSectionsCollapsed);
   // One shape for everything that folds. `key` is the attribute that says
@@ -10643,10 +10702,9 @@ function renderSessionSidebar() {
     + `<div class="session-sidebar-group-head"><button class="session-sidebar-group-toggle" type="button" ${key} aria-expanded="${open}">`
     + `<span class="session-sidebar-group-name">${label}</span></button>`
     + `${group === null ? "" : `<button class="session-sidebar-group-add" type="button" data-add-to-group="${group}" aria-label="New session in ${label}" title="New session in ${label}">+</button>`}</div>`
-    + `${open ? body : ""}</li>`;
-  const listed = (sessions) => `<ul class="session-sidebar-group-list">${rows(sessions)}</ul>`;
-  const grouped = new Map(layout.groups);
-  const folders = sessionFolderOrder(layout.groups).map((name) => {
+    + `${open ? body() : ""}</li>`;
+  const listed = (sessions, pinned) => () => `<ul class="session-sidebar-group-list">${rows(sessions, pinned)}</ul>`;
+  const folders = () => sessionFolderOrder(layout.groups).map((name) => {
     if (name === null) {
       return block(' session-sidebar-default" draggable="true" data-drop-default', 'data-section="default"', "Default",
         !foldedSections.has("default"), "", listed(layout.loose));
@@ -10655,11 +10713,18 @@ function renderSessionSidebar() {
     return block(`" draggable="true" data-drag-group="${group}"`, `data-group="${group}"`, group,
       !foldedGroups.has(name), group, listed(grouped.get(name)));
   }).join("");
-  const markup = (layout.pinned.length
-    ? block(' session-sidebar-section session-sidebar-pinned" data-drop-pinned', 'data-section="pinned"', "Pinned",
-      !foldedSections.has("pinned"), null, listed(layout.pinned)) : "")
-    + block(' session-sidebar-section"', 'data-section="sessions"', "Sessions", !foldedSections.has("sessions"), null,
-      `<ul class="session-sidebar-folders">${folders}</ul>`);
+  let markup;
+  if (query) {
+    markup = rows(layout.pinned, true) + sessionFolderOrder(layout.groups)
+      .map((name) => rows(name === null ? layout.loose : grouped.get(name))).join("");
+    if (!markup) markup = '<li class="session-sidebar-empty" role="status">No matching sessions</li>';
+  } else {
+    markup = (layout.pinned.length
+      ? block(' session-sidebar-section session-sidebar-pinned" data-drop-pinned', 'data-section="pinned"', "Pinned",
+        !foldedSections.has("pinned"), null, listed(layout.pinned, true)) : "")
+      + block(' session-sidebar-section"', 'data-section="sessions"', "Sessions", !foldedSections.has("sessions"), null,
+        () => `<ul class="session-sidebar-folders">${folders()}</ul>`);
+  }
   if (markup === sessionSidebarMarkup) return;
   const focused = document.activeElement;
   const focusedId = focused?.classList?.contains("session-sidebar-row") ? focused.dataset.id : null;
@@ -10670,6 +10735,11 @@ function renderSessionSidebar() {
   // The field being replaced is no longer the editor: its blur must not save.
   if (editing) sessionRenameInput = null;
   list.innerHTML = markup;
+  // A folded folder or a filter can hide the usual tab stop.
+  if (!list.querySelector(".session-sidebar-row.active")) {
+    const first = list.querySelector(".session-sidebar-row");
+    if (first) first.tabIndex = 0;
+  }
   sessionSidebarMarkup = markup;
   sidebarRenameEdit = editing;
   if (focusedId) {
@@ -10688,7 +10758,7 @@ function renderSessionSidebar() {
   if (editing) wireSessionRenameInput(selection, list);
 }
 
-function sessionSidebarRow(session, active, editing) {
+function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinned || []).includes(session.id), searching = false) {
   const name = escapeHtml(session.name);
   if (editing?.id === session.id) {
     return `<li><input class="session-name-input session-sidebar-rename" type="text" value="${escapeHtml(editing.draft)}"`
@@ -10704,7 +10774,7 @@ function sessionSidebarRow(session, active, editing) {
     ? `${jobs(state.sessionsFinished.get(session.id))} finished` : "";
   const detail = sessionRowDetail(session);
   // Which port feeds the session, if any: the list is where that is read.
-  const feed = sessionFeed(session.id);
+  const feed = sessionFeed(session.id, session);
   const port = feed.kind !== "none" && feed.port ? `:${feed.port}` : "";
   const portTitle = feed.kind === "main" ? "The proxy listener records into this session"
     : "This session records from its own port";
@@ -10725,20 +10795,21 @@ function sessionSidebarRow(session, active, editing) {
   const relays = activity?.tcp || [];
   const relay = relays.find((listener) => listener.running) || relays[0];
   const relayLines = relays.map((listener) => `${listener.udp ? "UDP" : "TCP"} :${listener.port} → ${listener.target}${listener.running ? "" : ", not running"}`);
-  const label = [session.name, session.created_by && `made by ${session.created_by}`, ...detail.spoken, port && `proxy ${port}`,
+  const label = [session.name, searching && (session.group || "Default"), session.created_by && `made by ${session.created_by}`, ...detail.spoken, port && `proxy ${port}`,
     feed.kind !== "none" && capturePaused && "capture paused", ...relayLines, browser && "browser open", heldLabel, running, finished].filter(Boolean).join(", ");
-  const pinned = (state.sessionPinned || []).includes(session.id);
   // One mark before the name says what the session is doing. What needs a
   // look comes first: a job running, then one that ended unseen, then traffic
   // arriving (amber when paused, green when capturing). A session doing
   // nothing keeps the place, so the names line up.
   const [status, statusTitle] = running ? ["running", running] : finished ? ["finished", finished]
     : feed.kind !== "none" ? (capturePaused ? ["paused", pausedTitle] : ["receiving", portTitle]) : ["", ""];
-  return `<li draggable="true" data-drag-session="${escapeHtml(session.id)}"><button class="session-sidebar-row${active ? " active" : ""}" type="button" data-id="${escapeHtml(session.id)}"`
+  const item = searching ? 'class="session-sidebar-result"' : `draggable="true" data-drag-session="${escapeHtml(session.id)}"`;
+  return `<li ${item}><button class="session-sidebar-row${active ? " active" : ""}" type="button" data-id="${escapeHtml(session.id)}"`
     + `${active ? ' aria-current="true"' : ""} tabindex="${active ? 0 : -1}" aria-label="${escapeHtml(label)}">`
     + `<span class="session-sidebar-status${status ? ` ${status}` : ""}"${status ? ` title="${escapeHtml(statusTitle)}"` : ""}></span>`
     + `<span class="session-sidebar-text"><span class="session-sidebar-name">${sessionMakerMark(session)}${name}</span>`
-    + `${detail.text ? `<span class="session-sidebar-identity" title="${escapeHtml(detail.title)}">${escapeHtml(detail.text)}</span>` : ""}</span>`
+    + `${searching ? `<span class="session-sidebar-identity">${escapeHtml(session.group || "Default")}</span>`
+      : detail.text ? `<span class="session-sidebar-identity" title="${escapeHtml(detail.title)}">${escapeHtml(detail.text)}</span>` : ""}</span>`
     + `${relay ? `<span class="session-sidebar-tcp${relays.some((listener) => !listener.running) ? " failed" : ""}" title="${escapeHtml(relayLines.join("\n"))}">`
       + `${relay.udp ? "udp" : "tcp"}:${relay.port}${relays.length > 1 ? `+${relays.length - 1}` : ""}</span>` : ""}`
     + `${browser ? `<span class="session-sidebar-browser"${activity.browserColor ? ` style="--browser-color: ${activity.browserColor}"` : ""} title="${browser}"></span>` : ""}`
@@ -10763,8 +10834,12 @@ function sessionRowDetailChoices() {
 function sessionDay(value, now = new Date()) {
   const date = new Date(value ?? NaN);
   if (!Number.isFinite(date.getTime())) return "";
-  return date.toLocaleDateString("en-US", date.getFullYear() === now.getFullYear()
-    ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" });
+  // Constructing an Intl formatter for each date dominates long lists.
+  const formats = sessionDay.formats ??= {
+    short: new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }),
+    full: new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" }),
+  };
+  return (date.getFullYear() === now.getFullYear() ? formats.short : formats.full).format(date);
 }
 
 // What a row says under its name: the facts the list's menu chose. The days
@@ -10812,27 +10887,37 @@ function sessionSortOrder() {
 // With no sort, sessions are in the order a person dragged them into. One
 // never dragged is newest first and ahead of the dragged ones, so a new
 // session shows at the top.
-function sessionSidebarLayout() {
+function sessionSidebarLayout(sessions = state.sessions) {
   const rank = new Map((state.sessionOrder || []).map((id, index) => [id, index]));
-  const sessions = [...state.sessions].sort(sessionSortOrder() || ((a, b) => {
+  const compare = sessionSortOrder() || ((a, b) => {
     const [placeA, placeB] = [rank.get(a.id), rank.get(b.id)];
     if (placeA !== undefined && placeB !== undefined) return placeA - placeB;
     if (placeA !== placeB) return placeA === undefined ? -1 : 1;
     return (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
-  }));
-  const pins = state.sessionPinned || [];
-  const rest = sessions.filter((session) => !pins.includes(session.id));
-  const order = state.sessionGroupOrder || [];
+  });
+  // Partition before sorting. A pin keeps its own place, and each folder
+  // needs only its own rows in order.
+  const pinned = new Map((state.sessionPinned || []).map((id) => [id, null]));
+  const loose = [];
+  const order = [...new Set(state.sessionGroupOrder || [])];
   const groups = new Map(order.map((name) => [name, []]));
-  for (const session of rest) {
-    if (session.group) groups.set(session.group, [...(groups.get(session.group) || []), session]);
+  const extra = [];
+  for (const session of sessions) {
+    if (pinned.has(session.id)) pinned.set(session.id, session);
+    else if (!session.group) loose.push(session);
+    else {
+      if (!groups.has(session.group)) {
+        extra.push(session.group);
+        groups.set(session.group, []);
+      }
+      groups.get(session.group).push(session);
+    }
   }
-  const place = (name) => (order.includes(name) ? order.indexOf(name) : Infinity);
+  extra.sort((a, b) => a.localeCompare(b));
   return {
-    pinned: pins.map((id) => sessions.find((session) => session.id === id)).filter(Boolean),
-    loose: rest.filter((session) => !session.group),
-    // Two groups that were never dragged have no place to tell them apart.
-    groups: [...groups].sort(([a], [b]) => (place(a) - place(b)) || a.localeCompare(b)),
+    pinned: [...pinned.values()].filter(Boolean),
+    loose: loose.sort(compare),
+    groups: [...order, ...extra].map((name) => [name, groups.get(name).sort(compare)]),
   };
 }
 
@@ -10932,7 +11017,8 @@ async function dropSidebarSession(id, target) {
     // Beside a session, or first where it was dropped.
     const placed = beside ? reorderedIds(siblings, id, beside.id, target.after)
       : [id, ...siblings.filter((entry) => entry !== id)];
-    state.sessionOrder = [...others.filter((entry) => !placed.includes(entry)), ...placed];
+    const moved = new Set(placed);
+    state.sessionOrder = [...others.filter((entry) => !moved.has(entry)), ...placed];
   }
   scheduleUiSettingsSave();
   if ((session.group || null) !== group) await moveSessionToGroup(id, group);
@@ -11196,9 +11282,6 @@ async function loadSessionActivity({ fresh = false } = {}) {
 function applySessionActivity(entries) {
   if (!Array.isArray(entries)) return;
   const activeId = currentSessionId();
-  const feeds = (activity) => [...activity]
-    .map(([id, entry]) => `${id}:${entry.active ? "main" : entry.portOpen ? entry.port : ""}`).join(",");
-  const feedsBefore = feeds(state.sessionActivity);
   const next = new Map();
   for (const entry of entries) {
     if (typeof entry?.id !== "string" || typeof entry.name !== "string") continue;
@@ -11225,9 +11308,24 @@ function applySessionActivity(entries) {
         .map((listener) => ({ port: listener.local_port, target: listener.target, udp: listener.udp === true, running: listener.running === true })),
     });
   }
+  // Compare by id. The server can return the same activity in a different
+  // order, and a quiet poll should not format every row again.
+  const feed = (entry) => entry.active ? "main" : entry.portOpen ? entry.port : null;
+  let feedChanged = next.size !== state.sessionActivity.size;
+  let rowsChanged = state.sessionsFinished.has(activeId);
   for (const [id, before] of state.sessionActivity) {
     const after = next.get(id);
-    if (id === activeId || !after) continue;
+    if (!after || feed(before) !== feed(after)) feedChanged = true;
+    if (!after) continue;
+    const runningChanged = before.running.length !== after.running.length
+      || before.running.some((kind, i) => kind !== after.running[i]);
+    rowsChanged ||= runningChanged || before.held !== after.held || before.browser !== after.browser
+      || before.browserColor !== after.browserColor || before.capturePaused !== after.capturePaused
+      || before.tcp?.length !== after.tcp.length || after.tcp.some((item, i) => {
+        const old = before.tcp[i];
+        return old.port !== item.port || old.target !== item.target || old.udp !== item.udp || old.running !== item.running;
+      });
+    if (id === activeId || !runningChanged) continue;
     const ended = before.running.filter((kind) => !after.running.includes(kind));
     if (ended.length) state.sessionsFinished.set(id, [...new Set([...(state.sessionsFinished.get(id) || []), ...ended])]);
   }
@@ -11241,7 +11339,7 @@ function applySessionActivity(entries) {
     const activity = next.get(session.id);
     if (activity) session.active = activity.active;
   }
-  if (feeds(next) !== feedsBefore) {
+  if (feedChanged) {
     renderSessionFeed();
     // The Service Map keeps its inspections off once the server said that no
     // traffic reaches the session, and no reset follows a change of feed.
@@ -11249,17 +11347,16 @@ function applySessionActivity(entries) {
   }
   // sniper-cli and agents create, rename and delete sessions too, and move
   // them between groups.
-  const listed = new Map(state.sessions.map((session) => [session.id, session]));
-  const differs = ([id, entry]) => {
-    const session = listed.get(id);
-    return session?.name !== entry.name || (session.group || "") !== entry.group;
+  const differs = (session) => {
+    const entry = next.get(session.id);
+    return !entry || session.name !== entry.name || (session.group || "") !== entry.group;
   };
-  if (!sessionListRefresh && (listed.size !== next.size || [...next].some(differs))) {
+  if (!sessionListRefresh && (state.sessions.length !== next.size || state.sessions.some(differs))) {
     sessionListRefresh = loadSessions({ preserveWorkspaceOwner: true })
       .catch((error) => console.error(error))
       .finally(() => { sessionListRefresh = null; });
   }
-  renderSessionSidebar();
+  if (rowsChanged || feedChanged) renderSessionSidebar();
 }
 
 function toggleSessionSidebar() {
@@ -11550,19 +11647,19 @@ async function deleteSessionById(id) {
 }
 
 function moveSessionSelection(offset) {
-  const sortedSessions = getSortedSessions();
-  if (!sortedSessions.length) return;
-  const currentIndex = sortedSessions.findIndex((s) => s.id === state.selectedSessionId);
-  const fallbackIndex = offset > 0 ? 0 : sortedSessions.length - 1;
-  const nextIndex = clamp(
-    currentIndex === -1 ? fallbackIndex : currentIndex + offset,
-    0,
-    sortedSessions.length - 1,
-  );
-  state.selectedSessionId = sortedSessions[nextIndex].id;
-  renderDashboard();
-  const selectedRow = els.dashboardSessionsBody.querySelector(`tr[data-id="${state.selectedSessionId}"]`);
-  if (selectedRow) selectedRow.scrollIntoView({ block: "nearest" });
+  // Navigate the order on screen, without re-sorting the data on each key.
+  const body = els.dashboardSessionsBody;
+  const current = body.querySelector("tr.selected");
+  const selectedRow = current
+    ? (offset > 0 ? current.nextElementSibling : current.previousElementSibling) || current
+    : (offset > 0 ? body.firstElementChild : body.lastElementChild);
+  if (!selectedRow?.dataset.id) return;
+  state.selectedSessionId = selectedRow.dataset.id;
+  renderDashboard({ selectedRow });
+  if (document.activeElement?.classList.contains("session-select-button")) {
+    selectedRow.querySelector(".session-select-button")?.focus({ preventScroll: true });
+  }
+  selectedRow.scrollIntoView({ block: "nearest" });
 }
 
 // A session's findings, all severities together.
@@ -13901,10 +13998,10 @@ function updateRemoteUiIndicator(exposed) {
 // A session receives through the main proxy listener, through a port of its
 // own, or not at all. The top strip says which for the session on screen,
 // and each row of the session list for its own.
-function sessionFeed(sessionId) {
+function sessionFeed(sessionId, listedSession) {
   const activity = state.sessionActivity?.get(sessionId);
   // The activity rows are read every few seconds, the list only on a change.
-  const main = activity ? activity.active : state.sessions?.find((session) => session.id === sessionId)?.active;
+  const main = activity ? activity.active : (listedSession || state.sessions?.find((session) => session.id === sessionId))?.active;
   if (main) return { kind: "main", port: mainProxyPort() };
   if (activity?.portOpen && activity.port) return { kind: "port", port: activity.port };
   return { kind: "none", port: null };
