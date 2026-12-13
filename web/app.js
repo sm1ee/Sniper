@@ -1651,8 +1651,20 @@ function bindEvents() {
   els.closeDisplaySettingsButton.addEventListener("click", closeDisplaySettingsModal);
   bindCliPathControls();
   bindVulndataControls();
-  els.displaySettingsModal.querySelectorAll("[data-settings-tab]").forEach((tab) => {
+  els.displaySettingsModal.querySelectorAll("[data-settings-tab]").forEach((tab, index, tabs) => {
     tab.addEventListener("click", () => selectSettingsTab(tab.dataset.settingsTab));
+    tab.addEventListener("keydown", (event) => {
+      if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      let next;
+      if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") next = (index + tabs.length - 1) % tabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      selectSettingsTab(tabs[next].dataset.settingsTab);
+      tabs[next].focus();
+    });
   });
   wireReplayHistorySwipe();
   wireTabIndicator(document.querySelector(".main-tabs"));
@@ -25783,8 +25795,6 @@ function closeCertificateModal() {
   closeDisplaySettingsModal();
 }
 
-// Apply and Reset belong to the Display tab and nothing else, so they follow it
-// rather than sitting under Runtime looking like they might reset the proxy.
 // One highlight that slides between the tabs of a strip, instead of the pill and
 // underline blinking from one tab to the next. Driven by a MutationObserver on
 // the .active class rather than by the click handlers: these strips are
@@ -25840,21 +25850,15 @@ function selectSettingsTab(name) {
   const modal = els.displaySettingsModal;
   modal.querySelectorAll("[data-settings-tab]").forEach((tab) => {
     const on = tab.dataset.settingsTab === name;
+    tab.tabIndex = on ? 0 : -1;
     tab.classList.toggle("active", on);
     tab.setAttribute("aria-selected", on ? "true" : "false");
   });
-  // Not .hidden: the panels are stacked in one grid cell so the modal keeps the
-  // size of its tallest tab, and display:none would take the hidden ones out of
-  // that measurement.
+  // Keep the hidden panels and action row in the layout so the dialog stays the same size.
   modal.querySelectorAll("[data-settings-panel]").forEach((panel) => {
     panel.classList.toggle("settings-panel-off", panel.dataset.settingsPanel !== name);
   });
-  // Hidden, not removed: taking the row out of the flow made the modal 72px
-  // shorter on the tabs that do not use it, which is the resizing the tabs were
-  // meant to stop.
   modal.querySelector(".modal-actions")?.classList.toggle("settings-actions-off", name !== "display");
-
-  // The indicator follows the .active class on its own, via wireTabIndicator.
 }
 
 function openDisplaySettingsModal() {
@@ -26800,6 +26804,9 @@ function updateDisplaySettingsReadiness() {
   if (els.displaySettingsLoadStatus.textContent !== message) {
     els.displaySettingsLoadStatus.textContent = message;
   }
+  if (uiSettingsLoadState === "loading" && document.activeElement === els.retryDisplaySettingsButton) {
+    els.displayThemeSelect.focus();
+  }
   els.retryDisplaySettingsButton.disabled = uiSettingsLoadState !== "failed";
   els.retryDisplaySettingsButton.classList.toggle("hidden", uiSettingsLoadState === "loaded");
 }
@@ -26828,9 +26835,15 @@ function previewDisplaySettingsFromForm() {
 }
 
 function saveDisplaySettingsFromForm() {
-  if (!displaySettingsReady) return;
+  if (!displaySettingsReady || !els.displaySizeInput.reportValidity()) return;
+  const next = collectDisplaySettingsFormValues();
+  // A failed save leaves the draft applied locally. Apply must still retry it.
+  if (!uiSettingsDirty && Object.entries(next).every(([key, value]) => state.displaySettings[key] === value)) {
+    closeDisplaySettingsModal();
+    return;
+  }
   const { renderResources: renderResourcesBefore, findingsColor: findingsColorBefore } = state.displaySettings;
-  state.displaySettings = collectDisplaySettingsFormValues();
+  state.displaySettings = next;
   pendingDisplaySettingsApply = { ...state.displaySettings };
   applyDisplaySettingsState();
   if (state.displaySettings.renderResources !== renderResourcesBefore) {

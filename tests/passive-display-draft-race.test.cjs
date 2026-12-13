@@ -27,7 +27,7 @@ function fixture() {
   const els = {
     displaySettingsModal: modal(), filterModal: modal(),
     openDisplaySettingsButton: opener, closeDisplaySettingsButton: close,
-    displayThemeSelect: {}, displaySizeInput: {}, displayUiFontSelect: {}, displayMonoFontSelect: {},
+    displayThemeSelect: {}, displaySizeInput: { reportValidity: () => true }, displayUiFontSelect: {}, displayMonoFontSelect: {},
     displayRenderResourcesInput: {}, displayFindingsColorSelect: {},
     sessionSidebar: { classList: { remove() {} } },
   };

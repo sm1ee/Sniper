@@ -67,6 +67,7 @@ function fixture() {
   for (const name of ["openDisplaySettingsButton", "closeDisplaySettingsButton", "applyDisplaySettingsButton", "resetDisplaySettingsButton", "retryDisplaySettingsButton", "displaySettingsLoadStatus"]) els[name] = node();
   for (const name of ["displayThemeSelect", "displayUiFontSelect", "displayMonoFontSelect", "displayFindingsColorSelect"]) els[name] = node("SELECT");
   els.displaySizeInput = node("INPUT"); els.displaySizeInput.type = "number";
+  els.displaySizeInput.reportValidity = () => true;
   els.displayRenderResourcesInput = node("INPUT"); els.displayRenderResourcesInput.type = "checkbox";
   for (const name of ["displaySettingsModal", "filterModal", "curlImportModal"]) {
     els[name] = node("DIV"); els[name].classList.add("hidden");
@@ -230,6 +231,58 @@ test("Reset marks all Display fields without applying or loading resources", asy
   assert.equal(f.context.displaySettingsEditedControls.size, 0);
   assert.equal(f.document.body.dataset.theme, "paper");
   f.context.openDisplaySettingsModal(); assert.equal(f.els.displayRenderResourcesInput.checked, true);
+});
+
+for (const action of ["Apply", "Enter"]) {
+  test(`${action} leaves an invalid text size and the rest of the draft open for correction`, async () => {
+    const f = fixture();
+    await f.ready();
+    f.context.openDisplaySettingsModal();
+    f.edit("displayThemeSelect", "ivory");
+    f.edit("displaySizeInput", "", "input");
+    f.els.displaySizeInput.reportValidity = () => false;
+    if (action === "Enter") f.key("Enter");
+    else f.els.applyDisplaySettingsButton.click();
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), true);
+    assert.equal(f.els.displaySizeInput.value, "");
+    assert.equal(f.state.displaySettings.sizePx, 16);
+    assert.equal(f.state.displaySettings.theme, "paper");
+    assert.equal(f.document.body.dataset.theme, "ivory");
+    f.els.displaySizeInput.reportValidity = () => true;
+    f.edit("displaySizeInput", "14", "input");
+    f.key("Enter");
+    assert.deepEqual(f.payload(1).display_settings, { ...nondefault, theme: "ivory", size_px: 14 });
+    f.succeed(1);
+    await nextTurn();
+  });
+}
+
+test("applying an unchanged preview closes Settings without writing it again", async () => {
+  const f = fixture();
+  await f.ready();
+  f.context.openDisplaySettingsModal();
+  f.edit("displayThemeSelect", "ivory");
+  f.edit("displayThemeSelect", "paper");
+  f.els.applyDisplaySettingsButton.click();
+  assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), false);
+  assert.equal(f.document.activeElement, f.els.openDisplaySettingsButton);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.context.pendingDisplaySettingsApply, null);
+});
+
+test("Retry keeps keyboard focus in Settings without stealing it on completion", async () => {
+  const f = fixture(), first = f.context.loadUiSettings();
+  f.context.openDisplaySettingsModal();
+  f.requests[0].reject(new Error("offline"));
+  await first;
+  f.els.retryDisplaySettingsButton.focus();
+  f.els.retryDisplaySettingsButton.click();
+  assert.equal(f.document.activeElement, f.els.displayThemeSelect);
+  f.els.displaySizeInput.focus();
+  f.respond(1, snapshot(1));
+  await nextTurn();
+  assert.equal(f.document.activeElement, f.els.displaySizeInput);
 });
 
 test("size-only draft remains unpreviewed through hydration and redundant open", async () => {
@@ -451,6 +504,15 @@ test("ready Display still queues repeated Apply in order and preserves normal se
   f.respond(2, { ...snapshot(9, nondefault), client_id: "fixture-other", client_version: 4 }); await nextTurn();
   assert.equal(f.state.displaySettings.theme, "paper"); assert.equal(f.state.displaySettings.sizePx, 16);
   assert.equal(f.context.uiSettingsDirty, false); assert.equal(f.context.uiSettingsSavePromise, null);
+});
+
+test("Display requires a whole text size from 8 to 20 px", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  const input = html.match(/<input\b[^>]*id="displaySizeInput"[^>]*>/)?.[0];
+  assert.match(input, /\brequired\b/);
+  for (const attr of ['type="number"', 'min="8"', 'max="20"', 'step="1"']) {
+    assert.ok(input.includes(attr), attr);
+  }
 });
 
 test("Display loading and Retry are accessible, and Apply starts disabled in markup", () => {
