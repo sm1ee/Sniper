@@ -532,6 +532,10 @@ const state = {
   sessionSortDir: "desc",
   activeTool: "proxy",
   activeProxyTab: "http-history",
+  // Another window can change what opens next time without moving this one.
+  startupTool: null,
+  startupProxyTab: null,
+  pendingView: null,
   activeInspectorTab: "inspector",
   inspectorCollapsed: true,
   query: "",
@@ -1071,15 +1075,18 @@ function invalidateFindingNavigation() {
 
 function setActiveTool(tool, options = {}) {
   const next = sanitizeActiveTool(tool);
-  if (next !== state.activeTool) {
-    closeScannerSettings(false);
-    invalidateFindingNavigation();
-    // Returning to Fuzzer must not revive reads started before navigation.
-    state._fuzzerNavigationGeneration = (state._fuzzerNavigationGeneration || 0) + 1;
-    state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
-  }
+  if (next === state.activeTool) return next;
+  closeScannerSettings(false);
+  invalidateFindingNavigation();
+  // Returning to Fuzzer must not revive reads started before navigation.
+  state._fuzzerNavigationGeneration = (state._fuzzerNavigationGeneration || 0) + 1;
+  state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeTool = next;
-  if (options.persist !== false) {
+  if (options.persist === false) return next;
+  if (state.pendingView) {
+    state.pendingView.active_tool = next;
+  } else if (next !== state.startupTool) {
+    state.startupTool = next;
     scheduleUiSettingsSave(options.delay);
   }
   return state.activeTool;
@@ -1087,13 +1094,16 @@ function setActiveTool(tool, options = {}) {
 
 function setActiveProxyTab(tab, options = {}) {
   const next = sanitizeActiveProxyTab(tab);
-  if (next !== state.activeProxyTab) {
-    closeScannerSettings(false);
-    invalidateFindingNavigation();
-    state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
-  }
+  if (next === state.activeProxyTab) return next;
+  closeScannerSettings(false);
+  invalidateFindingNavigation();
+  state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeProxyTab = next;
-  if (options.persist !== false) {
+  if (options.persist === false) return next;
+  if (state.pendingView) {
+    state.pendingView.active_proxy_tab = next;
+  } else if (next !== state.startupProxyTab) {
+    state.startupProxyTab = next;
     scheduleUiSettingsSave(options.delay);
   }
   return state.activeProxyTab;
@@ -26861,6 +26871,9 @@ function isUiSettingsLoadSnapshot(snapshot) {
 async function loadUiSettings() {
   if (uiSettingsLoadPromise) return uiSettingsLoadPromise;
   if (uiSettingsLoadState === "loaded") return;
+  const firstLoad = uiSettingsLoadState === "loading";
+  // An early tab click must not post defaults while the saved settings are in flight.
+  const pendingView = state.pendingView ??= {};
   const postGeneration = uiSettingsInitialPostGeneration;
   uiSettingsLoadState = "loading";
   updateDisplaySettingsReadiness();
@@ -26890,9 +26903,14 @@ async function loadUiSettings() {
         || (snapshot.server_revision ?? 0) < uiSettingsInitialPostRevision) {
         throw new Error("Saved settings changed while loading. Please retry.");
       }
-      applyUiSettingsSnapshot(snapshot, { mergeFilterDraft: true });
+      const choices = Object.keys(pendingView);
+      applyUiSettingsSnapshot({ ...snapshot, ...pendingView }, {
+        mergeFilterDraft: true, restoreView: firstLoad && choices.length === 0,
+      });
       uiSettingsBaseline = { saved: snapshot };
       uiSettingsLoadState = "loaded";
+      state.pendingView = null;
+      if (choices.some((key) => pendingView[key] !== snapshot[key])) scheduleUiSettingsSave();
       updateDisplaySettingsReadiness();
     } catch (error) {
       uiSettingsLoadState = "failed";
@@ -26915,7 +26933,7 @@ function updateUiSettingsServerRevision(snapshot) {
   }
 }
 
-function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false } = {}) {
+function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreView = true } = {}) {
   updateUiSettingsServerRevision(snapshot);
   state.displaySettings = sanitizeDisplaySettings({
     sizePx: snapshot?.display_settings?.size_px,
@@ -26926,16 +26944,18 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false } = {}) {
     findingsColor: snapshot?.display_settings?.findings_color,
   });
   state.httpShowFindings = snapshot?.http_show_findings !== false;
-  const activeTool = sanitizeActiveTool(snapshot?.active_tool);
-  const activeProxyTab = sanitizeActiveProxyTab(snapshot?.active_proxy_tab);
-  if (activeTool !== state.activeTool || activeProxyTab !== state.activeProxyTab) {
-    invalidateFindingNavigation();
+  state.startupTool = sanitizeActiveTool(snapshot?.active_tool ?? state.startupTool);
+  state.startupProxyTab = sanitizeActiveProxyTab(snapshot?.active_proxy_tab ?? state.startupProxyTab);
+  if (restoreView) {
+    if (state.startupTool !== state.activeTool || state.startupProxyTab !== state.activeProxyTab) {
+      invalidateFindingNavigation();
+    }
+    if (state.startupTool !== state.activeTool) {
+      state._fuzzerNavigationGeneration = (state._fuzzerNavigationGeneration || 0) + 1;
+    }
+    state.activeTool = state.startupTool;
+    state.activeProxyTab = state.startupProxyTab;
   }
-  if (activeTool !== state.activeTool) {
-    state._fuzzerNavigationGeneration = (state._fuzzerNavigationGeneration || 0) + 1;
-  }
-  state.activeTool = activeTool;
-  state.activeProxyTab = activeProxyTab;
   state.historyColumnWidths = sanitizeHistoryColumnWidths(snapshot?.history_column_widths);
   state.historyColumnOrder = sanitizeHistoryColumnOrder(snapshot?.history_column_order);
   state.query = sanitizeHttpQuery(snapshot?.http_query);
@@ -27047,8 +27067,8 @@ function snapshotUiSettings() {
       render_resources: state.displaySettings.renderResources,
       findings_color: state.displaySettings.findingsColor,
     },
-    active_tool: sanitizeActiveTool(state.activeTool),
-    active_proxy_tab: sanitizeActiveProxyTab(state.activeProxyTab),
+    active_tool: sanitizeActiveTool(state.startupTool ?? state.activeTool),
+    active_proxy_tab: sanitizeActiveProxyTab(state.startupProxyTab ?? state.activeProxyTab),
     history_column_widths: { ...state.historyColumnWidths },
     history_column_order: [...state.historyColumnOrder],
     ws_column_widths: { ...state.wsColumnWidths },
@@ -27123,12 +27143,13 @@ function mergeWindowPreferences(saved) {
   if (!displaySettingsReady || !base || saved.server_revision <= (base.saved.server_revision ?? 0)) return null;
 
   const local = snapshotUiSettings();
-  const sidebar = Object.keys(local).filter((key) => key.startsWith("session_"));
+  const preferences = Object.keys(local).filter((key) => key.startsWith("session_"));
+  preferences.push("active_tool", "active_proxy_tab");
   // Leave network access to the saved setting.
   const display = ["theme", "size_px", "ui_font", "mono_font", "findings_color"];
   // A partial acknowledgement cannot distinguish an edit from a missing default.
   const complete = (snapshot) => isUiSettingsLoadSnapshot(snapshot)
-    && sidebar.every((key) => key in snapshot)
+    && preferences.every((key) => key in snapshot)
     && display.every((key) => key in snapshot.display_settings);
   if (!complete(base.saved) || !complete(saved)) return null;
 
@@ -27139,7 +27160,7 @@ function mergeWindowPreferences(saved) {
     && a.length === b.length && a.every((item, i) => item === b[i]));
   const changed = (key) => !same(saved[key], base.saved[key]);
   const folderMoved = changed("session_group_order") || changed("session_default_after");
-  for (const key of sidebar) {
+  for (const key of preferences) {
     if (folderMoved && (key === "session_group_order" || key === "session_default_after")) continue;
     if (!changed(key) && !same(local[key], before[key]) && !same(local[key], saved[key])) {
       edits[key] = local[key];
@@ -27224,7 +27245,7 @@ async function persistUiSettings() {
         const edits = mergeWindowPreferences(savedSnapshot);
         const merged = edits ? { ...savedSnapshot, ...edits } : savedSnapshot;
         uiSettingsBaseline = { saved: savedSnapshot };
-        applyUiSettingsSnapshot(merged);
+        applyUiSettingsSnapshot(merged, { restoreView: false });
         pendingDisplaySettingsApply = edits?.display_settings && pendingDisplaySettingsApply
           ? { ...state.displaySettings } : null;
         if (!edits) {

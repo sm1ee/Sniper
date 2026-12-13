@@ -78,7 +78,7 @@ function fixture() {
     historyColumnWidths: {}, historyColumnOrder: [], wsColumnWidths: {}, workbenchPaneWidths: {},
   };
   const globals = {
-    state, els, document, displaySettingsPreviewActive: false, compareLoadGeneration: 0, displaySettingsReturnFocus: null,
+    state, els, document, closeScannerSettings() {}, displaySettingsPreviewActive: false, compareLoadGeneration: 0, displaySettingsReturnFocus: null,
     displaySettingsEditedControls: new Set(), displaySettingsReady: false, pendingDisplaySettingsApply: null,
     uiSettingsLoadState: "loading", uiSettingsLoadPromise: null,
     uiSettingsInitialPostGeneration: 0, uiSettingsInitialPostRevision: 0,
@@ -126,6 +126,7 @@ function fixture() {
     "hydrateDisplaySettingsForm", "collectDisplaySettingsFormValues", "previewDisplaySettingsFromForm",
     "saveDisplaySettingsFromForm", "applyDisplaySettingsState", "retireFindingActionProgress", "invalidateFindingNavigation", "applyUiSettingsSnapshot", "loadUiSettings",
     "updateUiSettingsServerRevision", "isModalVisible", "getActiveModalAction", "persistUiSettings",
+    "setActiveTool", "setActiveProxyTab",
     "snapshotUiSettings", "nextUiSettingsSnapshot", "scheduleUiSettingsSave", "scheduleUiSettingsRetry",
   ];
   names.push("displaySettingsFormControls", "updateDisplaySettingsReadiness", "isUiSettingsLoadSnapshot");
@@ -780,4 +781,122 @@ test("the last acknowledged payload stays distinct from later edits and server l
   assert.equal(f.payload(3).session_sort, "name");
   f.succeed(3, 10);
   await saving;
+});
+
+test("saving the sidebar keeps this window on its page and the next window on the saved page", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.state.sessionSort = "name";
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.respond(1, windowSettings(8, { active_tool: "dashboard", active_proxy_tab: "proxy-settings" }));
+  await nextTurn();
+  assert.equal(f.state.activeTool, "proxy");
+  assert.equal(f.state.activeProxyTab, "http-history");
+  assert.equal(f.payload(2).active_tool, "dashboard");
+  assert.equal(f.payload(2).active_proxy_tab, "proxy-settings");
+  f.succeed(2, 9);
+  await saving;
+
+  applyDisplay(f);
+  assert.equal(f.payload(3).active_tool, "dashboard");
+  assert.equal(f.payload(3).active_proxy_tab, "proxy-settings");
+  f.succeed(3, 10);
+  await nextTurn();
+  f.context.setActiveTool("dashboard");
+  assert.equal(f.state.activeTool, "dashboard");
+  assert.equal(f.timers.size, 0);
+  f.context.setActiveTool("logger");
+  f.runTimers();
+  assert.equal(f.payload(4).active_tool, "logger");
+  f.succeed(4, 11);
+  await nextTurn();
+});
+
+test("navigation during a pending save survives a concurrent appearance change", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(2));
+  f.context.setActiveTool("dashboard");
+  f.runTimers();
+  f.context.setActiveTool("logger");
+  const remote = windowSettings(3, { display_settings: { ...defaults, theme: "paper" } });
+  f.respond(1, remote);
+  await nextTurn();
+  assert.equal(f.state.activeTool, "logger");
+  assert.equal(f.payload(2).active_tool, "logger");
+  assert.equal(f.payload(2).display_settings.theme, "paper");
+  f.succeed(2, 4);
+  await nextTurn();
+  f.runTimers();
+  assert.equal(f.requests.length, 3);
+});
+
+test("two windows choosing different pages keep their own page without a write loop", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(4));
+  f.context.setActiveTool("dashboard");
+  f.runTimers();
+  f.respond(1, windowSettings(5, { active_tool: "logger" }));
+  await nextTurn();
+  assert.equal(f.state.activeTool, "dashboard");
+  assert.equal(f.context.snapshotUiSettings().active_tool, "logger");
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.context.uiSettingsDirty, false);
+});
+
+test("reselecting the current page or tab schedules no writes", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(1));
+  f.context.setActiveTool("proxy");
+  f.context.setActiveProxyTab("http-history");
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.context.uiSettingsDirty, false);
+});
+
+test("retrying a failed settings read leaves the visible page alone", async () => {
+  const f = fixture();
+  f.state.activeTool = "dashboard";
+  const loading = f.context.loadUiSettings();
+  f.requests[0].reject(new Error("offline"));
+  await loading;
+  await f.ready(windowSettings(2, { active_tool: "logger" }));
+  assert.equal(f.state.activeTool, "dashboard");
+  assert.equal(f.context.snapshotUiSettings().active_tool, "logger");
+});
+
+test("a slow first read queues only the last navigation and saves it with the loaded preferences", async () => {
+  const f = fixture();
+  const loading = f.context.loadUiSettings();
+  f.context.setActiveTool("dashboard");
+  f.context.setActiveTool("logger");
+  f.runTimers();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.state.activeTool, "logger");
+  f.respond(0, windowSettings(15, { session_sidebar_width: 320 }));
+  await loading;
+  assert.equal(f.context.displaySettingsReady, true);
+  assert.equal(f.state.activeTool, "logger");
+  f.runTimers();
+  assert.equal(f.payload(1).server_revision, 15);
+  assert.equal(f.payload(1).session_sidebar_width, 320);
+  assert.equal(f.payload(1).active_tool, "logger");
+  f.succeed(1, 16);
+  await nextTurn();
+  assert.equal(f.requests.length, 2);
+});
+
+test("a tab chosen before a failed read survives Retry without a redundant save", async () => {
+  const f = fixture();
+  f.state.activeTool = "proxy";
+  const loading = f.context.loadUiSettings();
+  f.context.setActiveProxyTab("proxy-settings");
+  f.requests[0].reject(new Error("offline"));
+  await loading;
+  f.runTimers();
+  assert.equal(f.requests.length, 1);
+  await f.ready(windowSettings(7, { active_tool: "dashboard", active_proxy_tab: "proxy-settings" }));
+  assert.equal(f.state.activeTool, "proxy");
+  assert.equal(f.state.activeProxyTab, "proxy-settings");
+  assert.equal(f.context.snapshotUiSettings().active_tool, "dashboard");
+  assert.equal(f.timers.size, 0);
 });
