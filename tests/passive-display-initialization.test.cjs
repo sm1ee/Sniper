@@ -423,7 +423,9 @@ test("the valid POST revision floor survives failed reads and retries", async ()
 test("an unsafe POST revision cannot become an initialization revision floor", async () => {
   const f = fixture(), loading = f.context.loadUiSettings();
   f.context.uiSettingsDirty = true; const saving = f.context.persistUiSettings();
-  f.succeed(1, Number.MAX_SAFE_INTEGER + 1); await saving;
+  f.succeed(1, Number.MAX_SAFE_INTEGER + 1);
+  await assert.rejects(saving, /Invalid UI settings/);
+  assert.equal(f.context.uiSettingsServerRevision, 0);
   f.respond(0, snapshot(undefined)); await loading;
   assert.equal(f.context.uiSettingsLoadState, "failed");
   assert.equal(f.context.uiSettingsInitialPostRevision, 0);
@@ -459,7 +461,7 @@ test("Display loading and Retry are accessible, and Apply starts disabled in mar
 
 // Explicit Apply feedback must follow each acknowledged Display payload rather
 // than the whole settings loop, which can also contain unrelated layout saves.
-const displaySaveWarning = "Could not confirm saving display settings. Automatic retries will continue.";
+const displaySaveWarning = "Display settings not confirmed. Retrying…";
 function applyDisplay(f, theme = "ivory") {
   f.context.openDisplaySettingsModal();
   f.edit("displayThemeSelect", theme);
@@ -585,12 +587,13 @@ test("an older acknowledged payload cannot suppress a newer unacknowledged Displ
   assert.equal(f.document.body.dataset.theme, "charcoal");
 });
 
-test("identical newer Apply values are confirmed by the first acknowledgement", async () => {
+test("identical Apply values share one acknowledged write", async () => {
   const f = fixture(); await f.ready(); applyDisplay(f); applyDisplay(f);
   f.succeed(1); await nextTurn();
-  assert.equal(f.requests.length, 3);
-  failDisplaySave(f, 2); await nextTurn();
-  assert.equal(f.notices.length, 0, "The desired appearance was already acknowledged");
+  assert.equal(f.requests.length, 2, "One GET and one POST");
+  assert.equal(f.context.uiSettingsDirty, false);
+  assert.equal(f.context.pendingDisplaySettingsApply, null);
+  assert.equal(f.notices.length, 0);
 });
 
 test("Display Apply queued behind an unrelated request waits for its own values", async () => {
@@ -660,3 +663,121 @@ for (const [field, value, payloadField] of [
     failDisplaySave(f, 2); await nextTurn(); assertDisplayWarning(f);
   });
 }
+
+function windowSettings(revision, edits = {}) {
+  return {
+    ...snapshot(revision), client_id: "other", client_version: 1,
+    session_sidebar_width: null, session_sidebar_hidden: false, session_sort: "manual",
+    session_groups_collapsed: [], session_sections_collapsed: [], session_row_details: ["domains"],
+    session_order: [], session_group_order: [], session_default_after: "", session_pinned: [],
+    ...edits,
+  };
+}
+
+test("a sidebar save keeps the other window's width and edits made during the request", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(undefined));
+  f.state.sessionSort = "name";
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.state.sessionPinned = ["one"];
+  f.context.scheduleUiSettingsSave();
+  f.respond(1, windowSettings(1, { session_sidebar_width: 300, session_sections_collapsed: ["default"] }));
+  await nextTurn();
+  assert.equal(f.state.sessionSidebarWidth, 300);
+  assert.equal(f.state.sessionSort, "name");
+  assert.deepEqual(plain(f.state.sessionPinned), ["one"]);
+  assert.equal(f.payload(2).server_revision, 1);
+  assert.equal(f.payload(2).client_id, "fixture-local");
+  assert.equal(f.payload(2).client_version, 2);
+  assert.deepEqual(f.payload(2).session_sections_collapsed, ["default"]);
+  assert.deepEqual(f.payload(2).session_pinned, ["one"]);
+  assert.equal(f.payload(2).session_sort, "name");
+  f.succeed(2, 2);
+  await saving;
+  f.runTimers();
+  assert.equal(f.requests.length, 3);
+});
+
+test("a conflicting theme save preserves the other window's font and the new draft", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.context.openDisplaySettingsModal();
+  f.edit("displayThemeSelect", "ivory");
+  f.edit("displayRenderResourcesInput", true);
+  f.context.saveDisplaySettingsFromForm();
+  f.context.openDisplaySettingsModal();
+  f.edit("displayThemeSelect", "paper");
+  f.respond(1, windowSettings(8, { display_settings: { ...defaults, size_px: 16 } }));
+  await nextTurn();
+  assert.equal(f.state.displaySettings.theme, "ivory");
+  assert.equal(f.els.displayThemeSelect.value, "paper");
+  assert.equal(f.document.body.dataset.theme, "paper");
+  assert.equal(f.els.displaySizeInput.value, "16");
+  assert.deepEqual(f.payload(2).display_settings, { ...defaults, theme: "ivory", size_px: 16 });
+  failDisplaySave(f, 2);
+  await nextTurn();
+  assertDisplayWarning(f);
+  f.runTimers();
+  assert.deepEqual(f.payload(3).display_settings, f.payload(2).display_settings);
+  f.succeed(3, 9);
+  await nextTurn();
+});
+
+test("the server wins a changed sort and an identical width needs no second save", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.state.sessionSort = "name";
+  f.state.sessionSidebarWidth = 280;
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.respond(1, windowSettings(8, { session_sort: "created", session_sidebar_width: 280 }));
+  await saving;
+  assert.equal(f.state.sessionSort, "created");
+  assert.equal(f.state.sessionSidebarWidth, 280);
+  assert.equal(f.context.uiSettingsDirty, false);
+  assert.equal(f.requests.length, 2);
+});
+
+test("a second conflict backs off and retries only the remaining edits", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.state.sessionSort = "name";
+  f.state.sessionDefaultAfter = "A";
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.respond(1, windowSettings(8, { session_group_order: ["B"] }));
+  await nextTurn();
+  assert.equal(f.payload(2).session_default_after, "");
+  assert.deepEqual(f.payload(2).session_group_order, ["B"]);
+  f.respond(2, windowSettings(9, { session_group_order: ["B"], session_sidebar_width: 320 }));
+  await assert.rejects(saving, /Retrying/);
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.timers.size, 1);
+  f.runTimers();
+  assert.equal(f.payload(3).server_revision, 9);
+  assert.equal(f.payload(3).session_sort, "name");
+  assert.equal(f.payload(3).session_sidebar_width, 320);
+  f.succeed(3, 10);
+  await nextTurn();
+  assert.equal(f.context.uiSettingsDirty, false);
+});
+
+test("the last acknowledged payload stays distinct from later edits and server list order", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.state.sessionSectionsCollapsed = ["default", "pinned"];
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.state.sessionSort = "name";
+  f.context.scheduleUiSettingsSave();
+  f.respond(1, { ...f.payload(1), server_revision: 8, session_sections_collapsed: ["pinned", "default"] });
+  await nextTurn();
+  f.respond(2, windowSettings(9, { session_sections_collapsed: ["pinned", "default"], session_sidebar_hidden: true }));
+  await nextTurn();
+  assert.deepEqual(f.payload(3).session_sections_collapsed, ["pinned", "default"]);
+  assert.equal(f.payload(3).session_sidebar_hidden, true);
+  assert.equal(f.payload(3).session_sort, "name");
+  f.succeed(3, 10);
+  await saving;
+});

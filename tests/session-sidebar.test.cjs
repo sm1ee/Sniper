@@ -847,6 +847,14 @@ test("choosing an order sorts the list and saves the choice", () => {
   assert.deepEqual(f.calls, ["render", "save", "closed"]);
 });
 
+test("choosing the current order closes the menu without a redraw or write", () => {
+  const f = sortFixture("name");
+  f.context.showSessionViewMenu(f.anchor);
+  f.calls.length = 0;
+  f.choose({ sort: "name" });
+  assert.deepEqual(f.calls, ["closed"]);
+});
+
 // Under the orders, what a row says under its name: any of them, or none.
 test("the list's menu offers what a row shows under its name, and marks what it shows now", () => {
   const f = sortFixture();

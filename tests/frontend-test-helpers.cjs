@@ -11,6 +11,10 @@ const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8")
 // make API requests. Top-level functions in this file end at column zero.
 function loadFunctions(names, globals = {}) {
   const context = vm.createContext({ console, ...globals });
+  if (names.includes("persistUiSettings")) {
+    context.uiSettingsBaseline = null;
+    names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
+  }
   const hexCallers = ["replayRequestHexText", "renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "updateReplaySearchPane"];
   if (names.some(name => hexCallers.includes(name))) {
     names = [...new Set([...names, "replayHexTextSource", "replayHexPageText", "syncReplayHexPager"])];

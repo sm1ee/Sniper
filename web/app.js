@@ -880,6 +880,7 @@ let workspaceSaveConflictLatest = null;
 const uiSettingsClientId = createWorkspaceClientId();
 let uiSettingsSaveVersion = 0;
 let uiSettingsServerRevision = 0;
+let uiSettingsBaseline = null;
 const annotationClientId = createWorkspaceClientId();
 let annotationSaveVersion = 0;
 let uiSettingsSaveTimer = null;
@@ -11116,6 +11117,7 @@ function toggleSessionPin(sessionId) {
 }
 
 function setSessionSort(sort) {
+  if (sort === state.sessionSort) return;
   state.sessionSort = sort;
   renderSessionSidebar();
   scheduleUiSettingsSave();
@@ -26782,9 +26784,9 @@ function updateDisplaySettingsReadiness() {
   }
   els.applyDisplaySettingsButton.disabled = !displaySettingsReady;
   const message = displaySettingsReady ? "" : uiSettingsLoadState === "failed"
-    ? "Could not load saved display settings. Your draft is kept. Retry before applying."
-    : uiSettingsLoadState === "waiting" ? "Finishing an earlier settings save. You can keep editing."
-      : "Loading saved display settings. You can edit while they load.";
+    ? "Could not load settings. Retry before applying."
+    : uiSettingsLoadState === "waiting" ? "Saving settings…"
+      : "Loading settings…";
   if (els.displaySettingsLoadStatus.textContent !== message) {
     els.displaySettingsLoadStatus.textContent = message;
   }
@@ -26889,6 +26891,7 @@ async function loadUiSettings() {
         throw new Error("Saved settings changed while loading. Please retry.");
       }
       applyUiSettingsSnapshot(snapshot, { mergeFilterDraft: true });
+      uiSettingsBaseline = { saved: snapshot };
       uiSettingsLoadState = "loaded";
       updateDisplaySettingsReadiness();
     } catch (error) {
@@ -27009,9 +27012,7 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false } = {}) {
   document.getElementById("wsInScopeOnly")?.classList.toggle("active", state.websocketInScopeOnly);
   document.getElementById("wsHideClosed")?.classList.toggle("active", state.websocketLiveOnly);
   const displayOpen = isModalVisible(els.displaySettingsModal);
-  if (!displayOpen || !displaySettingsReady) {
-    hydrateDisplaySettingsForm({ preserveDraft: displayOpen });
-  }
+  hydrateDisplaySettingsForm({ preserveDraft: displayOpen });
   if (displayOpen && displaySettingsPreviewActive) {
     previewDisplaySettingsFromForm();
   } else {
@@ -27088,8 +27089,9 @@ function snapshotUiSettings() {
   };
 }
 
-function nextUiSettingsSnapshot() {
+function nextUiSettingsSnapshot(retry) {
   uiSettingsSaveVersion += 1;
+  if (retry) return { ...retry, client_id: uiSettingsClientId, client_version: uiSettingsSaveVersion };
   return snapshotUiSettings();
 }
 
@@ -27116,16 +27118,55 @@ function scheduleUiSettingsRetry(delay = 1000) {
   }, delay);
 }
 
+function mergeWindowPreferences(saved) {
+  const base = uiSettingsBaseline;
+  if (!displaySettingsReady || !base || saved.server_revision <= (base.saved.server_revision ?? 0)) return null;
+
+  const local = snapshotUiSettings();
+  const sidebar = Object.keys(local).filter((key) => key.startsWith("session_"));
+  // Leave network access to the saved setting.
+  const display = ["theme", "size_px", "ui_font", "mono_font", "findings_color"];
+  // A partial acknowledgement cannot distinguish an edit from a missing default.
+  const complete = (snapshot) => isUiSettingsLoadSnapshot(snapshot)
+    && sidebar.every((key) => key in snapshot)
+    && display.every((key) => key in snapshot.display_settings);
+  if (!complete(base.saved) || !complete(saved)) return null;
+
+  // Compare each side to its own copy. The server can reorder lists on save.
+  const before = base.payload ? JSON.parse(base.payload) : base.saved;
+  const edits = {};
+  const same = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b)
+    && a.length === b.length && a.every((item, i) => item === b[i]));
+  const changed = (key) => !same(saved[key], base.saved[key]);
+  const folderMoved = changed("session_group_order") || changed("session_default_after");
+  for (const key of sidebar) {
+    if (folderMoved && (key === "session_group_order" || key === "session_default_after")) continue;
+    if (!changed(key) && !same(local[key], before[key]) && !same(local[key], saved[key])) {
+      edits[key] = local[key];
+    }
+  }
+  for (const key of display) {
+    const value = local.display_settings[key];
+    if (saved.display_settings[key] === base.saved.display_settings[key]
+      && value !== before.display_settings[key] && value !== saved.display_settings[key]) {
+      edits.display_settings ??= { ...saved.display_settings };
+      edits.display_settings[key] = value;
+    }
+  }
+  return edits;
+}
+
 async function persistUiSettings() {
   if (uiSettingsSavePromise) {
     return uiSettingsSavePromise;
   }
   const savePromise = (async () => {
     uiSettingsInFlight = true;
+    let retry = null;
     try {
       while (uiSettingsDirty) {
         uiSettingsDirty = false;
-        const payloadSnapshot = nextUiSettingsSnapshot();
+        const payloadSnapshot = nextUiSettingsSnapshot(retry);
         const displaySettingsSnapshot = { ...state.displaySettings };
         const payload = JSON.stringify(payloadSnapshot);
         lastUiSettingsPayload = payload;
@@ -27143,10 +27184,10 @@ async function persistUiSettings() {
           }
           savedSnapshot = await response.json();
           if (!savedSnapshot || typeof savedSnapshot !== "object" || Array.isArray(savedSnapshot)
-            || !Number.isInteger(savedSnapshot.server_revision) || savedSnapshot.server_revision < 0
+            || !Number.isSafeInteger(savedSnapshot.server_revision) || savedSnapshot.server_revision < 0
             || (savedSnapshot.client_id !== undefined && typeof savedSnapshot.client_id !== "string")
             || (savedSnapshot.client_version !== undefined
-              && (!Number.isInteger(savedSnapshot.client_version) || savedSnapshot.client_version < 0))) {
+              && (!Number.isSafeInteger(savedSnapshot.client_version) || savedSnapshot.client_version < 0))) {
             throw new Error("Invalid UI settings response. Please try again.");
           }
         } catch (error) {
@@ -27156,30 +27197,46 @@ async function persistUiSettings() {
           scheduleUiSettingsRetry();
           if (pendingDisplaySettingsApply) {
             pendingDisplaySettingsApply = null;
-            showToast("Could not confirm saving display settings. Automatic retries will continue.", "warning", 6000);
+            showToast("Display settings not confirmed. Retrying…", "warning", 6000);
           }
           throw error;
         } finally {
           if (!displaySettingsReady) uiSettingsInitialPostGeneration += 1;
         }
-        if (savedSnapshot && typeof savedSnapshot === "object") {
-          if (!displaySettingsReady && Number.isSafeInteger(savedSnapshot.server_revision)) {
-            uiSettingsInitialPostRevision = Math.max(uiSettingsInitialPostRevision, savedSnapshot.server_revision);
-          }
-          updateUiSettingsServerRevision(savedSnapshot);
-          const savedClientId = String(savedSnapshot.client_id || "");
-          const savedClientVersion = Math.max(0, Number(savedSnapshot.client_version || 0) || 0);
-          if (savedClientId !== payloadSnapshot.client_id || savedClientVersion !== payloadSnapshot.client_version) {
-            // The server winner also replaces any pending local appearance.
-            pendingDisplaySettingsApply = null;
-            applyUiSettingsSnapshot(savedSnapshot);
-          } else if (pendingDisplaySettingsApply && Object.entries(pendingDisplaySettingsApply)
-            .every(([key, value]) => displaySettingsSnapshot[key] === value)) {
-            // Confirm the Display values here: a later unrelated save in this
-            // same loop may fail, while a newer Apply may still be pending.
-            pendingDisplaySettingsApply = null;
-          }
+        if (!displaySettingsReady) {
+          uiSettingsInitialPostRevision = Math.max(uiSettingsInitialPostRevision, savedSnapshot.server_revision);
         }
+        const accepted = savedSnapshot.client_id === payloadSnapshot.client_id
+          && savedSnapshot.client_version === payloadSnapshot.client_version;
+        // Compare before advancing the revision so an identical Apply costs one write.
+        if (accepted && uiSettingsDirty && JSON.stringify(snapshotUiSettings()) === payload) uiSettingsDirty = false;
+        updateUiSettingsServerRevision(savedSnapshot);
+        if (accepted) {
+          uiSettingsBaseline = { saved: savedSnapshot, payload };
+          retry = null;
+          if (pendingDisplaySettingsApply && Object.entries(pendingDisplaySettingsApply)
+            .every(([key, value]) => displaySettingsSnapshot[key] === value)) {
+            pendingDisplaySettingsApply = null;
+          }
+          continue;
+        }
+
+        const edits = mergeWindowPreferences(savedSnapshot);
+        const merged = edits ? { ...savedSnapshot, ...edits } : savedSnapshot;
+        uiSettingsBaseline = { saved: savedSnapshot };
+        applyUiSettingsSnapshot(merged);
+        pendingDisplaySettingsApply = edits?.display_settings && pendingDisplaySettingsApply
+          ? { ...state.displaySettings } : null;
+        if (!edits) {
+          retry = null;
+          continue;
+        }
+        uiSettingsDirty = Object.keys(edits).length > 0;
+        if (uiSettingsDirty && retry) {
+          scheduleUiSettingsRetry();
+          throw new Error("Settings changed again. Retrying…");
+        }
+        retry = uiSettingsDirty ? merged : null;
       }
     } finally {
       uiSettingsInFlight = false;
@@ -27197,7 +27254,7 @@ async function persistUiSettings() {
 }
 
 function flushUiSettingsOnUnload() {
-  if (!uiSettingsSaveTimer && !uiSettingsDirty && !uiSettingsInFlight) {
+  if (!uiSettingsDirty && !uiSettingsInFlight) {
     return;
   }
   window.clearTimeout(uiSettingsSaveTimer);
