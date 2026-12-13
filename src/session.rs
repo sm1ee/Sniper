@@ -138,7 +138,7 @@ pub struct SessionListing {
 }
 
 /// What a session is doing now, for the session list beside the workspace.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct SessionActivity {
     pub id: Uuid,
     pub name: String,
@@ -2196,35 +2196,50 @@ impl SessionRegistry {
         Ok((this, active_context))
     }
 
-    pub fn summaries(&self) -> Vec<SessionSummary> {
-        self.listings()
+    // Sort references so a poll never copies overviews or builds storage paths.
+    fn ordered_sessions<T>(&self, project: impl Fn(&SessionMetadata, bool) -> T) -> Vec<T> {
+        let registry = self.inner.read().expect("session registry lock poisoned");
+        let mut sessions = registry.sessions.iter().collect::<Vec<_>>();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.last_opened_at));
+        sessions
             .into_iter()
-            .map(|listing| listing.summary)
+            .map(|session| project(session, session.id == registry.active_session_id))
             .collect()
     }
 
-    /// Sessions newest opened first, each with the overview its last save kept.
-    pub fn listings(&self) -> Vec<SessionListing> {
+    fn summary_for(&self, metadata: &SessionMetadata, active: bool) -> SessionSummary {
+        session_summary(metadata, &session_dir(&self.root_dir, metadata.id), active)
+    }
+
+    pub(crate) fn summary(&self, id: Uuid) -> Option<SessionSummary> {
         let registry = self.inner.read().expect("session registry lock poisoned");
-        let active_id = registry.active_session_id;
-        let mut sessions = registry
-            .sessions
-            .iter()
-            .map(|metadata| SessionListing {
-                summary: session_summary(
-                    metadata,
-                    &session_dir(&self.root_dir, metadata.id),
-                    metadata.id == active_id,
-                ),
-                overview: metadata.overview.clone(),
-                storage_bytes: 0,
-                tcp_connection_count: None,
-                created_by: metadata.created_by.clone(),
-                group: metadata.group.clone(),
-            })
-            .collect::<Vec<_>>();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.summary.last_opened_at));
-        sessions
+        let metadata = registry.sessions.iter().find(|session| session.id == id)?;
+        Some(self.summary_for(metadata, id == registry.active_session_id))
+    }
+
+    pub fn summaries(&self) -> Vec<SessionSummary> {
+        self.ordered_sessions(|metadata, active| self.summary_for(metadata, active))
+    }
+
+    pub(crate) fn activity_rows(&self) -> Vec<SessionActivity> {
+        self.ordered_sessions(|metadata, active| SessionActivity {
+            id: metadata.id,
+            name: metadata.name.clone(),
+            group: metadata.group.clone(),
+            active,
+            ..Default::default()
+        })
+    }
+
+    pub fn listings(&self) -> Vec<SessionListing> {
+        self.ordered_sessions(|metadata, active| SessionListing {
+            summary: self.summary_for(metadata, active),
+            overview: metadata.overview.clone(),
+            storage_bytes: 0,
+            tcp_connection_count: None,
+            created_by: metadata.created_by.clone(),
+            group: metadata.group.clone(),
+        })
     }
 
     pub fn active_session_id(&self) -> Uuid {
@@ -7658,6 +7673,48 @@ mod tests {
         drop(active);
         drop(registry);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn registry_views_agree_on_order_identity_and_groups() {
+        let dir = std::env::temp_dir().join(format!("sniper-session-views-{}", Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&dir, 32, 32).unwrap();
+        let a = registry.create_session(Some("A".into())).unwrap();
+        let b = registry.create_session(Some("B".into())).unwrap();
+        registry.set_session_group(a.id, Some("Team")).unwrap();
+        {
+            let mut data = registry.inner.write().unwrap();
+            let now = Utc::now();
+            for row in &mut data.sessions {
+                row.last_opened_at = if row.id == active.id() {
+                    now - ChronoDuration::days(1)
+                } else {
+                    now
+                };
+            }
+        }
+        let listings = registry.listings();
+        let summaries = registry.summaries();
+        let activity = registry.activity_rows();
+        let expected = [a.id, b.id, active.id()];
+        assert_eq!(listings.len(), expected.len());
+        assert_eq!(summaries.len(), expected.len());
+        assert_eq!(activity.len(), expected.len());
+        for (i, id) in expected.into_iter().enumerate() {
+            let summary = registry.summary(id).unwrap();
+            assert_eq!(summary.id, id);
+            assert_eq!(summary.active, id == active.id());
+            let value = serde_json::to_value(&summary).unwrap();
+            assert_eq!(serde_json::to_value(&summaries[i]).unwrap(), value);
+            assert_eq!(serde_json::to_value(&listings[i].summary).unwrap(), value);
+            assert_eq!(activity[i].id, id);
+            assert_eq!(activity[i].active, summary.active);
+            assert_eq!(activity[i].name, summary.name);
+            assert_eq!(activity[i].group, listings[i].group);
+        }
+        assert_eq!(activity[0].group.as_deref(), Some("Team"));
+        assert!(registry.summary(Uuid::new_v4()).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // Who made a session and the group it is in belong to the registry, as
