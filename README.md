@@ -146,10 +146,9 @@ Defaults: the proxy on `127.0.0.1:8080`, the headless server's UI on `127.0.0.1:
 
 ### Finding a session
 
-Type a session or group name in the sidebar to search pinned sessions and folded
-folders together. Press Enter to open the first match, or use the arrow keys to
-choose a result. Escape returns focus to the search field. Press Escape there to
-clear the search and restore the list with its folders still folded.
+Press **⌘K** (Windows/Linux **Ctrl+K**) to find a session by name or group,
+including pinned and folded sessions. Use ↑/↓ to choose, Enter to open, and
+Escape in the search field to return to your previous scroll position.
 
 ## Screenshots
 

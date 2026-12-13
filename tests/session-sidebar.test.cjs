@@ -46,7 +46,7 @@ function fixture({ sessions, activeId, hidden = false, names = [], globals = {} 
     currentSessionId: () => state.activeSession?.id || null,
     escapeHtml: value => String(value).replace(/[&<>"]/g, char => `&#${char.charCodeAt(0)};`),
     wireSessionRenameInput() {},
-    renderSessionFeed() {},
+    renderSessionFeed() { context.renderSessionSidebar(); },
     loadSessions: options => { reloads.push(options); return new Promise(() => {}); },
     ...globals,
   });
@@ -1168,8 +1168,8 @@ test("a row begins with what the session is doing: a job running, one that ended
   // When HTTP capture is paused, a fed session shows the amber paused dot instead of green.
   f.state.sessionActivity.set("main", activity({ active: true, capturePaused: true }));
   f.state.sessionActivity.set("port", activity({ port: 18081, portOpen: true, capturePaused: true }));
-  assert.deepEqual(status("main"), [" paused", ' title="The proxy listener is pointed at this session, but HTTP capture is paused"']);
-  assert.deepEqual(status("port"), [" paused", ' title="This session\'s port is open, but HTTP capture is paused"']);
+  assert.deepEqual(status("main"), [" paused", ' title="Main proxy · Capture paused"']);
+  assert.deepEqual(status("port"), [" paused", ' title="Session port · Capture paused"']);
   // Running/finished jobs still take priority over paused capture.
   f.state.sessionActivity.set("busy", activity({ port: 18082, portOpen: true, running: ["fuzzer"], capturePaused: true }));
   assert.deepEqual(status("busy"), [" running", ' title="Running: Fuzzer"']);
@@ -1224,7 +1224,7 @@ test("a row shows that a browser Sniper opened is sending to the session, before
   assert.equal(f.state.sessionActivity.get("a").browser, true);
   assert.equal(f.state.sessionActivity.get("b").browser, false, "nothing said is no browser");
   // The globe wears the colour of the browser's window.
-  assert.match(rowsNow().a, /<span class="session-sidebar-browser" style="--browser-color: #917608" title="A browser opened from Sniper sends its traffic here"><\/span><span class="session-sidebar-port"[^>]*>:8080<\/span>/);
+  assert.match(rowsNow().a, /<span class="session-sidebar-browser" style="--browser-color: #917608" title="Sniper browser connected"><\/span><span class="session-sidebar-port"[^>]*>:8080<\/span>/);
   assert.match(rowsNow().a, /aria-label="Session a, proxy :8080, browser open"/);
   assert.doesNotMatch(rowsNow().b, /session-sidebar-browser|browser open/);
   // Only a colour written as the server writes one reaches the attribute.
@@ -1408,4 +1408,66 @@ test("unchanged activity skips formatting, but visible changes and failed list r
   f.context.sessionListRefresh = null;
   poll();
   assert.equal(f.reloads.length, 2, "a missing list update is retried even on a quiet poll");
+});
+
+test("a search remembers the scroll position until Escape or the native clear button", () => {
+  const f = fixture({ sessions: [session("a", "01"), session("b", "02")], activeId: "a", names: ["onSessionSearchKeydown"] });
+  const search = f.els.sessionSidebarSearch = { value: "" };
+  const list = f.els.sessionSidebarList;
+  f.context.renderSessionSidebar();
+  for (const escape of [true, false]) {
+    list.scrollTop = 625;
+    search.value = "a";
+    f.context.renderSessionSidebar();
+    list.scrollTop = 0;
+    search.value = "absent";
+    f.context.renderSessionSidebar();
+    if (escape) f.context.onSessionSearchKeydown({ key: "Escape", preventDefault() {} });
+    else {
+      search.value = "";
+      f.context.renderSessionSidebar();
+    }
+    assert.equal(list.scrollTop, 625);
+    assert.equal(f.state.sessionSidebarScrollTop, null);
+  }
+});
+
+test("activity updates only changed visible buttons and preserves a pending click", () => {
+  const f = fixture({ sessions: [session("a", "01"), session("b", "02"), session("c", "03")], activeId: "a" });
+  const entries = f.state.sessions.map(({ id, name }) => ({ id, name }));
+  f.context.applySessionActivity(entries);
+  const drawn = [];
+  const list = f.els.sessionSidebarList;
+  const buttons = ["a", "b"].map(id => ({
+    ...element(), dataset: { id }, disabled: id === "b",
+    replaceChildren(text) { drawn.push([id, text]); },
+  }));
+  list.childElementCount = 1;
+  list.querySelectorAll = () => buttons;
+  f.context.document.activeElement = buttons[1];
+  f.context.document.createElement = tag => {
+    assert.equal(tag, "template");
+    const template = { content: { querySelector: () => ({
+      childNodes: [template.innerHTML],
+      getAttribute: () => template.innerHTML.match(/aria-label="([^"]+)"/)[1],
+    }) } };
+    return template;
+  };
+  const full = list.innerHTML;
+  entries[1].held = 3;
+  entries[2].held = 5;
+  f.context.applySessionActivity(entries);
+  assert.equal(list.innerHTML, full);
+  assert.equal(f.context.document.activeElement, buttons[1]);
+  assert.equal(buttons[1].disabled, true);
+  assert.deepEqual(drawn.map(([id]) => id), ["b"]);
+  assert.match(buttons[1].getAttribute("aria-label"), /3 held/);
+  assert.match(drawn[0][1], /3 held/);
+  entries[0].held = 2;
+  entries[1].held = 0;
+  f.context.applySessionActivity(entries);
+  assert.deepEqual(drawn.map(([id]) => id), ["b", "a", "b"]);
+  assert.doesNotMatch(buttons[1].getAttribute("aria-label"), /held/);
+  f.context.renderSessionSidebar();
+  assert.match(list.innerHTML, /5 held/);
 });

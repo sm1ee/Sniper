@@ -255,3 +255,32 @@ for (const key of ["ArrowUp", "ArrowDown"]) {
     }
   });
 }
+
+test("the session shortcut opens a hidden sidebar and selects the query", () => {
+  const f = fixture();
+  const search = f.els.sessionSidebarSearch = f.node("INPUT");
+  let selected = 0, opened = 0;
+  search.select = () => selected++;
+  f.state.sessionSidebarHidden = true;
+  f.context.toggleSessionSidebar = () => { f.state.sessionSidebarHidden = false; opened++; };
+  assert.equal(f.key("k", f.node(), { metaKey: true }).defaultPrevented, true);
+  assert.equal(f.document.activeElement, search);
+  assert.equal(f.key("ㅏ", search, { ctrlKey: true, code: "KeyK" }).defaultPrevented, true);
+  assert.equal(opened, 1);
+  assert.equal(selected, 2);
+  assertUnchanged(f);
+});
+
+test("the session shortcut leaves editors, dialogs and IME composition alone", () => {
+  const f = fixture();
+  f.els.sessionSidebarSearch = { focus: assert.fail, select: assert.fail };
+  for (const target of [f.node("INPUT"), f.node("TEXTAREA"), Object.assign(f.node(), { isContentEditable: true })]) {
+    assert.equal(f.key("k", target, { ctrlKey: true }).defaultPrevented, false);
+  }
+  for (const modifiers of [{ isComposing: true }, { keyCode: 229 }, { altKey: true }, { shiftKey: true }]) {
+    assert.equal(f.key("k", f.node(), { ctrlKey: true, ...modifiers }).defaultPrevented, false);
+  }
+  f.context.activeConfirmDialog = { close: assert.fail };
+  assert.equal(f.key("k", f.node(), { metaKey: true }).defaultPrevented, false);
+  assertUnchanged(f);
+});

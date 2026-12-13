@@ -500,6 +500,7 @@ const state = {
   selectedSessionId: null,
   sessionRename: null,
   sessionSidebarHidden: false,
+  sessionSidebarScrollTop: null,
   // The width the session list was dragged to; null is the stylesheet's.
   sessionSidebarWidth: null,
   // The groups of the session list that are folded shut, by name, and the
@@ -1778,9 +1779,10 @@ function bindEvents() {
   els.sessionSidebarGroupName.addEventListener("blur", () => {
     if (!els.sessionSidebarGroupName.value.trim()) closeSidebarGroupName();
   });
+  els.sessionSidebarSearch.title = `Find session or group (${formatShortcut("mod+k")})`;
   els.sessionSidebarSearch.addEventListener("input", () => {
     renderSessionSidebar();
-    els.sessionSidebarList.scrollTop = 0;
+    if (els.sessionSidebarSearch.value.trim()) els.sessionSidebarList.scrollTop = 0;
   });
   els.sessionSidebarSearch.addEventListener("keydown", onSessionSearchKeydown);
   // On the list, which outlives the rows each render replaces.
@@ -2708,6 +2710,18 @@ function bindEvents() {
       closeDisplaySettingsModal();
       closeCertificateModal();
       closeFilterModal();
+    }
+
+    // Ctrl+K belongs to the text editor while typing.
+    if (!event.defaultPrevented && !event.isComposing && event.keyCode !== 229
+      && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
+      && (event.code === "KeyK" || event.key?.toLowerCase() === "k")
+      && (event.target === els.sessionSidebarSearch || event.target?.tagName === "BUTTON" || !isEditableTarget(event.target))) {
+      event.preventDefault();
+      if (state.sessionSidebarHidden) toggleSessionSidebar();
+      els.sessionSidebarSearch.focus();
+      els.sessionSidebarSearch.select();
+      return;
     }
 
     if (
@@ -6050,7 +6064,7 @@ async function createSession(nameInput = els.sessionSidebarCreateName, group = n
   const canContinuePreflight = () => {
     if (entrySessionId === currentSessionId() && entryWorkspaceGeneration === workspaceStateGeneration) return true;
     showToast(
-      "Session action stopped before its request was sent because the workspace changed. Review the current workspace before trying again.",
+      "Workspace changed. Check the session and try again.",
       "error",
       7000,
     );
@@ -6125,7 +6139,7 @@ async function viewSessionById(id) {
   const canContinuePreflight = () => {
     if (entrySessionId === currentSessionId() && entryWorkspaceGeneration === workspaceStateGeneration) return true;
     showToast(
-      "Session action stopped before its request was sent because the workspace changed. Review the current workspace before trying again.",
+      "Workspace changed. Check the session and try again.",
       "error",
       7000,
     );
@@ -10415,7 +10429,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       section("Scans", list(scans) + (overview.activity_count > scans.length ? `<p class="dashboard-dim">${more(scans.length, overview.activity_count).trim()} earlier</p>` : "")),
       section("Findings", findingBadges ? `<div class="dashboard-severities">${findingBadges}</div>` : ""),
     ].join("");
-    return sections ? `<div class="dashboard-detail-grid">${sections}</div>` : '<p class="dashboard-dim">Nothing recorded in this session yet.</p>';
+    return sections ? `<div class="dashboard-detail-grid">${sections}</div>` : '<p class="dashboard-dim">Nothing recorded yet.</p>';
   };
   if (!selectedRow) renderSessionPageView();
   if (state.sessionPageView === "overview") {
@@ -10553,7 +10567,7 @@ function renderDashboard({ selectedRow = null } = {}) {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="10">No sessions are available yet.</td>
+          <td colspan="10">No sessions yet.</td>
         </tr>
       `;
 
@@ -10614,10 +10628,6 @@ function renderDashboard({ selectedRow = null } = {}) {
 }
 
 // ── Session sidebar ──
-// Every session one click away, as Claude and Codex list their conversations.
-// A click shows the session, as Open does in the table of all sessions.
-// The rows last drawn: a read that changes nothing leaves focus, hover and a
-// click in progress alone.
 let sessionSidebarMarkup = "";
 // The rename whose field the rows last drawn hold.
 let sidebarRenameEdit = null;
@@ -10643,7 +10653,6 @@ function onSessionSearchKeydown(event) {
     event.preventDefault();
     search.value = "";
     renderSessionSidebar();
-    els.sessionSidebarList.querySelector(".session-sidebar-row.active")?.scrollIntoView({ block: "nearest" });
     return;
   }
   if (!["Enter", "ArrowDown", "ArrowUp"].includes(event.key)) return;
@@ -10656,7 +10665,7 @@ function onSessionSearchKeydown(event) {
   }
 }
 
-function renderSessionSidebar() {
+function renderSessionSidebar(changedIds = null) {
   const list = els.sessionSidebarList;
   if (!list) return;
   const hidden = state.sessionSidebarHidden === true;
@@ -10674,25 +10683,38 @@ function renderSessionSidebar() {
   const editing = state.sessionRename?.place === "sidebar" ? state.sessionRename : null;
   // A name being typed keeps its field: a new one would lose IME composition
   // and undo. The rows catch up when the rename ends.
-  if (editing && editing === sidebarRenameEdit && sessionRenameInput?.isConnected) return;
+  if (editing && editing === sidebarRenameEdit && sessionRenameInput?.isConnected
+    && document.activeElement !== els.sessionSidebarSearch) return;
   // The row under the pointer must stay while it is dragged. The drop, or the
   // end of the drag, draws the list again.
   if (sidebarDrag) return;
-  // Search all folders, including the folded ones, without saving a new
-  // order or allowing a drag into a list that shows only part of it.
   const query = (els.sessionSidebarSearch?.value || "").trim().toLowerCase();
-  const matches = (session) => session.name.toLowerCase().includes(query)
+  // An activity update cannot change the order. Keep the buttons themselves
+  // so a poll cannot cancel a click, focus or a pending action.
+  if (changedIds && list.childElementCount && !editing && !sidebarRenameEdit) {
+    const changed = new Map();
+    for (const session of state.sessions) {
+      if (changedIds.has(session.id)) changed.set(session.id, session);
+    }
+    const template = document.createElement("template");
+    for (const button of list.querySelectorAll(".session-sidebar-row")) {
+      const session = changed.get(button.dataset.id);
+      if (!session) continue;
+      template.innerHTML = sessionSidebarRow(session, session.id === activeId, null, false, Boolean(query));
+      const next = template.content.querySelector(".session-sidebar-row");
+      button.setAttribute("aria-label", next.getAttribute("aria-label"));
+      button.replaceChildren(...next.childNodes);
+      sessionSidebarMarkup = null;
+    }
+    return;
+  }
+  if (query && state.sessionSidebarScrollTop == null) state.sessionSidebarScrollTop = list.scrollTop;
+  const matches = (session) => session.id === editing?.id || session.name.toLowerCase().includes(query)
     || (session.group || "Default").toLowerCase().includes(query);
   const layout = sessionSidebarLayout(query ? state.sessions.filter(matches) : state.sessions);
   const grouped = new Map(layout.groups);
   const rows = (sessions, pinned = false) => sessions
     .map((session) => sessionSidebarRow(session, session.id === activeId, editing, pinned, Boolean(query))).join("");
-  // The list has two sections, each under a name that folds. Pinned is
-  // there when anything is pinned. Sessions holds all the others
-  // in folders: Default, the sessions in no group, which is always there, and
-  // each group. A + beside a folder makes a session in it. The sections and
-  // Default are the list's own: no group has their name. The sections keep
-  // their place, and Default is dragged among the groups as they are.
   const foldedGroups = new Set(state.sessionGroupsCollapsed);
   const foldedSections = new Set(state.sessionSectionsCollapsed);
   // One shape for everything that folds. `key` is the attribute that says
@@ -10732,9 +10754,12 @@ function renderSessionSidebar() {
   const focusedSection = focused?.classList?.contains("session-sidebar-group-toggle") ? focused.dataset.section : null;
   const selection = focused?.classList?.contains("session-sidebar-rename")
     ? [focused.selectionStart, focused.selectionEnd] : null;
-  // The field being replaced is no longer the editor: its blur must not save.
   if (editing) sessionRenameInput = null;
   list.innerHTML = markup;
+  if (!query && state.sessionSidebarScrollTop != null) {
+    list.scrollTop = state.sessionSidebarScrollTop;
+    state.sessionSidebarScrollTop = null;
+  }
   // A folded folder or a filter can hide the usual tab stop.
   if (!list.querySelector(".session-sidebar-row.active")) {
     const first = list.querySelector(".session-sidebar-row");
@@ -10746,7 +10771,7 @@ function renderSessionSidebar() {
     Array.from(list.querySelectorAll(".session-sidebar-row"))
       .find((row) => row.dataset.id === focusedId)?.focus({ preventScroll: true });
   }
-  // A group or section folded from the keyboard keeps the focus on its name.
+  // Keep focus on the toggle after folding.
   if (focusedGroup) {
     Array.from(list.querySelectorAll(".session-sidebar-group-toggle"))
       .find((toggle) => toggle.dataset.group === focusedGroup)?.focus({ preventScroll: true });
@@ -10783,24 +10808,16 @@ function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinn
     ? !state.runtime.http_capture_enabled
     : activity?.capturePaused === true;
   const pausedTitle = feed.kind === "main"
-    ? "The proxy listener is pointed at this session, but HTTP capture is paused"
-    : "This session's port is open, but HTTP capture is paused";
-  // A browser Sniper opened is sending to the session. One a person pointed
-  // at the proxy by hand is not known, so nothing is said of it.
-  const browser = activity?.browser ? "A browser opened from Sniper sends its traffic here" : "";
-  // The relay listeners the session has on, one to a line. A session keeps
-  // up to sixteen, so the row shows the first that runs and how many more
-  // there are, as one token: a bare "TCP" read as the name of the proxy port
-  // that follows it.
+    ? "Main proxy · Capture paused"
+    : "Session port · Capture paused";
+  const browser = activity?.browser ? "Sniper browser connected" : "";
+  // Show one port in the row and the full list in its tooltip.
   const relays = activity?.tcp || [];
   const relay = relays.find((listener) => listener.running) || relays[0];
   const relayLines = relays.map((listener) => `${listener.udp ? "UDP" : "TCP"} :${listener.port} → ${listener.target}${listener.running ? "" : ", not running"}`);
   const label = [session.name, searching && (session.group || "Default"), session.created_by && `made by ${session.created_by}`, ...detail.spoken, port && `proxy ${port}`,
     feed.kind !== "none" && capturePaused && "capture paused", ...relayLines, browser && "browser open", heldLabel, running, finished].filter(Boolean).join(", ");
-  // One mark before the name says what the session is doing. What needs a
-  // look comes first: a job running, then one that ended unseen, then traffic
-  // arriving (amber when paused, green when capturing). A session doing
-  // nothing keeps the place, so the names line up.
+  // Running and unseen finished jobs take precedence over the port status.
   const [status, statusTitle] = running ? ["running", running] : finished ? ["finished", finished]
     : feed.kind !== "none" ? (capturePaused ? ["paused", pausedTitle] : ["receiving", portTitle]) : ["", ""];
   const item = searching ? 'class="session-sidebar-result"' : `draggable="true" data-drag-session="${escapeHtml(session.id)}"`;
@@ -10816,9 +10833,7 @@ function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinn
     + `${port ? `<span class="session-sidebar-port" title="${portTitle}">${escapeHtml(port)}</span>` : ""}`
     + `${held ? `<span class="findings-badge session-sidebar-held" title="${heldLabel}">${held.toLocaleString()}</span>` : ""}`
     + "</button>"
-    // Beside the row, where the mark is: it shows under the pointer, and a
-    // click pins the session or lets it go. The row's menu does the same for
-    // the keyboard.
+    // Keep pin clicks separate from opening the session.
     + `<button class="session-sidebar-pin" type="button" data-pin="${escapeHtml(session.id)}" tabindex="-1" aria-pressed="${pinned}"`
     + ` aria-label="${pinned ? "Unpin" : "Pin"} ${name}" title="${pinned ? "Unpin" : "Pin"}"></button></li>`;
 }
@@ -11312,19 +11327,20 @@ function applySessionActivity(entries) {
   // order, and a quiet poll should not format every row again.
   const feed = (entry) => entry.active ? "main" : entry.portOpen ? entry.port : null;
   let feedChanged = next.size !== state.sessionActivity.size;
-  let rowsChanged = state.sessionsFinished.has(activeId);
+  const changed = new Set();
+  if (state.sessionsFinished.has(activeId)) changed.add(activeId);
   for (const [id, before] of state.sessionActivity) {
     const after = next.get(id);
     if (!after || feed(before) !== feed(after)) feedChanged = true;
     if (!after) continue;
     const runningChanged = before.running.length !== after.running.length
       || before.running.some((kind, i) => kind !== after.running[i]);
-    rowsChanged ||= runningChanged || before.held !== after.held || before.browser !== after.browser
+    if (runningChanged || before.held !== after.held || before.browser !== after.browser
       || before.browserColor !== after.browserColor || before.capturePaused !== after.capturePaused
       || before.tcp?.length !== after.tcp.length || after.tcp.some((item, i) => {
         const old = before.tcp[i];
         return old.port !== item.port || old.target !== item.target || old.udp !== item.udp || old.running !== item.running;
-      });
+      })) changed.add(id);
     if (id === activeId || !runningChanged) continue;
     const ended = before.running.filter((kind) => !after.running.includes(kind));
     if (ended.length) state.sessionsFinished.set(id, [...new Set([...(state.sessionsFinished.get(id) || []), ...ended])]);
@@ -11356,7 +11372,7 @@ function applySessionActivity(entries) {
       .catch((error) => console.error(error))
       .finally(() => { sessionListRefresh = null; });
   }
-  if (rowsChanged || feedChanged) renderSessionSidebar();
+  if (!feedChanged && changed.size) renderSessionSidebar(changed);
 }
 
 function toggleSessionSidebar() {
@@ -11431,6 +11447,7 @@ async function commitSessionRename({ refocus = false } = {}) {
     return;
   }
   edit.pending = true;
+  if (sessionRenameInput) sessionRenameInput.readOnly = true;
   try {
     const response = await fetch(`/api/sessions/${encodeURIComponent(edit.id)}`, {
       method: "PATCH",
@@ -11441,17 +11458,19 @@ async function commitSessionRename({ refocus = false } = {}) {
   } catch (error) {
     edit.pending = false;
     showToast(error?.message || "Failed to rename session.", "error");
-    // The field stays with what was typed, to fix and save again.
-    if (state.sessionRename === edit && refocus) {
-      edit.focus = true;
-      renderDashboard();
+    if (state.sessionRename === edit && sessionRenameInput) {
+      sessionRenameInput.readOnly = false;
     }
     return;
   }
-  session.name = name;
-  if (state.sessionRename === edit) state.sessionRename = null;
+  // A list refresh may have replaced the object while the save was pending.
+  const saved = state.sessions.find((entry) => entry.id === edit.id);
+  if (saved) saved.name = name;
+  const current = state.sessionRename === edit;
+  const restore = current && refocus && sessionRenameInput && document.activeElement === sessionRenameInput;
+  if (current) state.sessionRename = null;
   renderDashboard();
-  if (refocus) focusSessionNameButton(edit.id, edit.place);
+  if (restore) focusSessionNameButton(edit.id, edit.place);
   // The name also shows outside this list, for the session in use.
   loadSessions().catch((error) => console.error(error));
 }
@@ -11461,12 +11480,12 @@ function wireSessionRenameInput(selection, container = els.dashboardSessionsBody
   const edit = state.sessionRename;
   if (!input || !edit) return;
   sessionRenameInput = input;
+  input.readOnly = edit.pending;
   // A click in the field would select the row and redraw the table under it.
   for (const type of ["click", "dblclick"]) input.addEventListener(type, (event) => event.stopPropagation());
   input.addEventListener("input", () => { edit.draft = input.value; });
   input.addEventListener("keydown", (event) => {
-    // Enter during IME composition picks a candidate; it does not save.
-    if (event.isComposing) return;
+    if (event.isComposing || event.keyCode === 229 || edit.pending) return;
     if (event.key === "Enter") {
       event.preventDefault();
       commitSessionRename({ refocus: true });
@@ -11494,8 +11513,9 @@ function focusSessionNameButton(id, place = "dashboard") {
     return;
   }
   if (place === "sidebar") {
-    Array.from(els.sessionSidebarList.querySelectorAll(".session-sidebar-row"))
-      .find((row) => row.dataset.id === id)?.focus({ preventScroll: true });
+    const row = Array.from(els.sessionSidebarList.querySelectorAll(".session-sidebar-row"))
+      .find((row) => row.dataset.id === id);
+    (row || els.sessionSidebarSearch)?.focus({ preventScroll: true });
     return;
   }
   Array.from(els.dashboardSessionsBody.querySelectorAll("tr[data-id]"))
@@ -14110,7 +14130,7 @@ function showSessionFeedMenu(anchor) {
 // Everything that says where the session on screen receives from.
 function renderSessionFeed() {
   updateProxyStatusIndicator();
-  syncHttpCapturePill();
+  syncHttpCapturePill({ redrawSidebar: false });
   renderDashboard();
   // An empty history names the feed and offers what changes it.
   if (Array.isArray(state._historyEntries) && !state._historyEntries.length) renderHistory();
@@ -27433,7 +27453,7 @@ function syncHttpInScopePill() {
 
 // Paused is the state worth announcing: an empty history with capture off looks
 // exactly like an empty history with nothing happening.
-function syncHttpCapturePill({ confirmed = false } = {}) {
+function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   // Only explicit Capture success or an ownership-accepted runtime GET clears
   // this local warning. Other settings/workspace refreshes are conservative.
   if (confirmed) state.httpCaptureUnconfirmedSessions?.delete(currentSessionId());
@@ -27457,7 +27477,7 @@ function syncHttpCapturePill({ confirmed = false } = {}) {
       : "Not recording. Traffic still passes through. Click to resume.";
   const currentActivity = state.sessionActivity?.get?.(currentSessionId());
   if (currentActivity && !unconfirmed) currentActivity.capturePaused = !capturing;
-  if (typeof renderSessionSidebar === "function") renderSessionSidebar();
+  if (redrawSidebar && typeof renderSessionSidebar === "function") renderSessionSidebar();
 }
 
 function hydrateFilterForm({ preserveDraft = false } = {}) {
@@ -32841,6 +32861,7 @@ const SHORTCUT_REFERENCE = [
     ["mod+r", "Send the selected result to Replay"],
   ]],
   ["Anywhere", [
+    ["mod+k", "Find a session"],
     ["mod+shift+f", "Open the Fuzzer, with the selection if there is one"],
     ["mod+c", "Copy the selected text in a message pane"],
     ["esc", "Close the open dialog or menu"],
