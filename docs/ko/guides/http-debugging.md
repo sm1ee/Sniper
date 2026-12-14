@@ -96,7 +96,7 @@ CLI에서는 다음처럼 쓴다.
 
 `capture browser prefer --browser <name|auto> --yes`는 사용자별 기본 브라우저를 저장하고 `auto`(메뉴의 **Use auto**)는 초기화한다. `--browser` 값은 `chrome`, `edge`, `brave`, `chromium`, `ego`, `aside`, `browseros-neo` 중 하나다. 저장된 값이 없으면 ego, Aside, BrowserOS neo, Chrome, Edge, Brave, Chromium 순으로 처음 발견된 브라우저를 연다. 저장한 브라우저가 지워졌으면 같은 순서로 대체하고 `warnings`에 알린다.
 
-활성 세션이 아닌 세션에서 연 브라우저는 자기 프로필을 쓰므로 로그아웃된 상태로 시작한다. **Settings ▸ Runtime ▸ Browser ▸ Share sign-ins**(`capture browser share-sign-ins --enabled true --yes`)를 켜면 같은 종류인 활성 세션 브라우저의 쿠키를 가지고 시작한다. 복사는 브라우저가 시작할 때 디스크의 쿠키로 한다. Chromium은 쿠키를 약 30초마다 디스크에 쓴다. 그 뒤에 한 로그인은 그 창에만 남고, 로컬 스토리지는 복사하지 않는다. 기본값은 꺼짐이다. 두 사용자로 테스트하려면 브라우저를 분리해야 하기 때문이다. `capture browser open` 결과는 창 색(`color`, `color_name`)을 알려 주고, `session port list`는 세션마다 창 색(`browser_color`, `browser_color_name`)을 보여 준다.
+활성 세션이 아닌 세션에서 연 브라우저는 자기 프로필을 쓰므로 로그아웃된 상태로 시작한다. **Open browser** 메뉴의 **Share sign-ins**(`capture browser share-sign-ins --enabled true --yes`)를 켜면 같은 종류인 활성 세션 브라우저의 쿠키를 가지고 시작한다. 두 체크박스와 달리 이 스위치는 저장된다. 복사는 브라우저가 시작할 때 디스크의 쿠키로 한다. Chromium은 쿠키를 약 30초마다 디스크에 쓴다. 그 뒤에 한 로그인은 그 창에만 남고, 로컬 스토리지는 복사하지 않는다. 기본값은 꺼짐이다. 두 사용자로 테스트하려면 브라우저를 분리해야 하기 때문이다. `capture browser open` 결과는 창 색(`color`, `color_name`)을 알려 주고, `session port list`는 세션마다 창 색(`browser_color`, `browser_color_name`)을 보여 준다.
 
 | 브라우저 | 플랫폼 | 에이전트 제어 방식 |
 |---|---|---|

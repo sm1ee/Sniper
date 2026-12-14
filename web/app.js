@@ -1651,7 +1651,6 @@ function bindEvents() {
   els.closeDisplaySettingsButton.addEventListener("click", closeDisplaySettingsModal);
   bindCliPathControls();
   bindVulndataControls();
-  bindBrowserSettingsControls();
   els.displaySettingsModal.querySelectorAll("[data-settings-tab]").forEach((tab, index, tabs) => {
     tab.addEventListener("click", () => selectSettingsTab(tab.dataset.settingsTab));
     tab.addEventListener("keydown", (event) => {
@@ -22597,12 +22596,13 @@ async function toggleBrowserMenu(anchor) {
   // closes this menu instead of opening another one on top of it.
   const menu = { anchor, element: document.createElement("div") };
   browserMenu = menu;
-  const catalog = await fetchBrowserCatalog();
+  const [catalog, shareSignIns] = await Promise.all([fetchBrowserCatalog(), fetchShareSignIns()]);
   if (browserMenu !== menu) return;
   if (!catalog) {
     browserMenu = null;
     return;
   }
+  menu.shareSignIns = shareSignIns;
   anchor.setAttribute("aria-expanded", "true");
   // Tabbing out of the menu closes it; a click elsewhere is the handler above.
   menu.element.addEventListener("focusout", (event) => {
@@ -22667,10 +22667,19 @@ function browserMenuRowHtml(entry) {
 }
 
 function renderBrowserMenu(catalog) {
-  const { anchor, element } = browserMenu;
+  const menu = browserMenu;
+  const { anchor, element } = menu;
   // Checked boxes survive a re-render after "Make default".
   const wasChecked = (name) => element.querySelector(`[data-option="${name}"]`)?.checked ? "checked" : "";
   const rows = catalog.map(browserMenuRowHtml);
+  // Saved, unlike the two boxes above it, so it is a switch. Left out when it
+  // could not be read: a switch showing a guess would mislead.
+  const share = typeof menu.shareSignIns === "boolean" ? `
+    <div class="context-menu-divider"></div>
+    <label class="browser-menu-option browser-menu-share" title="Saved for every launch. A browser opened for another session starts with the cookies of the same browser in the active session. Turn it off to test as different users.">
+      Share sign-ins
+      <button class="switch" type="button" role="switch" aria-checked="${menu.shareSignIns}" aria-label="Share sign-ins" data-share-sign-ins></button>
+    </label>` : "";
   element.className = "context-menu browser-menu";
   element.setAttribute("role", "menu");
   element.innerHTML = `
@@ -22678,12 +22687,19 @@ function renderBrowserMenu(catalog) {
     <div class="context-menu-divider"></div>
     <label class="browser-menu-option"><input type="checkbox" data-option="agent" ${wasChecked("agent")}> Let an agent drive it</label>
     <label class="browser-menu-option" title="A new profile, deleted when the browser quits. Without this the browser's saved Sniper profile is used again. Your everyday browser profile is separate. Site data stays between launches; sites can still expire logins."><input type="checkbox" data-option="fresh" ${wasChecked("fresh")}> Throwaway profile</label>
+    ${share}
   `;
   element.onclick = async (event) => {
     const prefer = event.target.closest("[data-prefer]");
     const open = event.target.closest("[data-open]");
+    const shareSwitch = event.target.closest("[data-share-sign-ins]");
     if (prefer) {
       await setPreferredBrowser(prefer.dataset.prefer);
+    } else if (shareSwitch) {
+      const enabled = await saveShareSignIns(!menu.shareSignIns);
+      if (enabled === null) return;
+      menu.shareSignIns = enabled;
+      shareSwitch.setAttribute("aria-checked", String(enabled));
     } else if (open && !open.disabled) {
       const options = {
         browser: open.dataset.open,
@@ -22703,6 +22719,35 @@ function renderBrowserMenu(catalog) {
     const width = element.offsetWidth;
     element.style.top = `${box.bottom + 4}px`;
     element.style.left = `${Math.max(8, Math.min(box.right - width, window.innerWidth - width - 8))}px`;
+  }
+}
+
+// Whether a browser opened for another session starts with the active
+// session's sign-ins. The server keeps it and `sniper-cli` can change it, so the
+// menu asks each time it opens.
+async function fetchShareSignIns() {
+  try {
+    const response = await fetch("/api/browser/share-sign-ins");
+    if (!response.ok) return null;
+    const { enabled } = await response.json();
+    return typeof enabled === "boolean" ? enabled : null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveShareSignIns(enabled) {
+  try {
+    const response = await fetch("/api/browser/share-sign-ins", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    await requireOkResponse(response, "Could not save the sign-in setting.");
+    return Boolean((await response.json()).enabled);
+  } catch (error) {
+    showToast(error?.message || "Could not save the sign-in setting.", "error", 6000);
+    return null;
   }
 }
 
@@ -25876,41 +25921,6 @@ function openDisplaySettingsModal() {
   selectSettingsTab("runtime");
   els.closeDisplaySettingsButton.focus();
   loadVulndataStatus();
-  loadBrowserShareSignIns();
-}
-
-// Settings ▸ Runtime ▸ Browser: whether a browser opened for another session
-// starts with the cookies of the active session's browser. The server keeps it,
-// and `sniper-cli` can change it too, so the switch shows what the server says.
-function bindBrowserSettingsControls() {
-  document.getElementById("browserShareSignIns")?.addEventListener("click", toggleBrowserShareSignIns);
-}
-
-function loadBrowserShareSignIns() {
-  return browserShareSignInsRequest();
-}
-
-function toggleBrowserShareSignIns() {
-  const enabled = document.getElementById("browserShareSignIns")?.getAttribute("aria-checked") !== "true";
-  return browserShareSignInsRequest({
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),
-  });
-}
-
-async function browserShareSignInsRequest(init) {
-  const message = document.getElementById("browserSettingsMessage");
-  const failed = init ? "Could not save the sign-in setting." : "Could not read the sign-in setting.";
-  try {
-    const response = await fetch("/api/browser/share-sign-ins", init);
-    await requireOkResponse(response, failed);
-    const { enabled } = await response.json();
-    document.getElementById("browserShareSignIns")?.setAttribute("aria-checked", String(Boolean(enabled)));
-    if (message) message.textContent = "";
-    message?.classList.toggle("error", false);
-  } catch (error) {
-    if (message) message.textContent = error?.message || failed;
-    message?.classList.toggle("error", true);
-  }
 }
 
 // Settings ▸ Runtime ▸ Vulnerability data: the three files known-vulnerability

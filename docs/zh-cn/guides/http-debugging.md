@@ -96,7 +96,7 @@ Sniper 也可以直接启动一个配好代理和证书的浏览器：点击顶�
 
 `capture browser prefer --browser <name|auto> --yes` 按用户保存默认浏览器，`auto`（菜单中的 **Use auto**）用于清除偏好。`--browser` 支持 `chrome`、`edge`、`brave`、`chromium`、`ego`、`aside` 或 `browseros-neo`。未保存偏好时，Sniper 按 ego、Aside、BrowserOS neo、Chrome、Edge、Brave、Chromium 的顺序打开第一个已安装的浏览器。如果保存的浏览器已被卸载，则回退到该顺序，并在 `warnings` 中提示。
 
-为非活动会话打开的浏览器使用自己的配置文件，因此启动时处于未登录状态。开启 **Settings ▸ Runtime ▸ Browser ▸ Share sign-ins**（`capture browser share-sign-ins --enabled true --yes`）后，它会带着同类活动会话浏览器的 Cookie 启动。复制在浏览器启动时进行，来源是磁盘上的 Cookie；Chromium 大约每 30 秒写入一次。之后的登录只留在该窗口中，本地存储不会被复制。默认关闭，因为以两个用户身份测试需要把浏览器分开。`capture browser open` 的结果给出窗口的颜色（`color`、`color_name`），`session port list` 给出每个会话的窗口颜色（`browser_color`、`browser_color_name`）。
+为非活动会话打开的浏览器使用自己的配置文件，因此启动时处于未登录状态。开启 **Open browser** 菜单中的 **Share sign-ins**（`capture browser share-sign-ins --enabled true --yes`）后，它会带着同类活动会话浏览器的 Cookie 启动。与两个复选框不同，这个开关会被保存。复制在浏览器启动时进行，来源是磁盘上的 Cookie；Chromium 大约每 30 秒写入一次。之后的登录只留在该窗口中，本地存储不会被复制。默认关闭，因为以两个用户身份测试需要把浏览器分开。`capture browser open` 的结果给出窗口的颜色（`color`、`color_name`），`session port list` 给出每个会话的窗口颜色（`browser_color`、`browser_color_name`）。
 
 | 浏览器 | 平台 | Agent 驱动方式 |
 |---|---|---|

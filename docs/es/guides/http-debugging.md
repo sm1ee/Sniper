@@ -138,9 +138,10 @@ Aside, BrowserOS neo, Chrome, Edge, Brave y Chromium. Si el navegador guardado
 se desinstaló, recurre a ese orden y lo indica en `warnings`.
 
 Un navegador abierto para una sesión que no es la activa tiene un perfil
-propio, así que empieza sin sesión iniciada. **Settings ▸ Runtime ▸ Browser ▸
-Share sign-ins** (`capture browser share-sign-ins --enabled true --yes`) hace
+propio, así que empieza sin sesión iniciada. **Share sign-ins** en el menú de
+**Open browser** (`capture browser share-sign-ins --enabled true --yes`) hace
 que empiece con las cookies del navegador de la sesión activa del mismo tipo.
+A diferencia de las dos casillas, este interruptor se guarda.
 La copia se hace al arrancar el navegador, desde las cookies en disco, que
 Chromium escribe cada 30 segundos aproximadamente; un inicio de sesión
 posterior queda en su propia ventana, y el almacenamiento local no se copia.
