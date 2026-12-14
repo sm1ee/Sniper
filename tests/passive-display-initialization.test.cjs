@@ -67,6 +67,7 @@ function fixture() {
   for (const name of ["openDisplaySettingsButton", "closeDisplaySettingsButton", "applyDisplaySettingsButton", "resetDisplaySettingsButton", "retryDisplaySettingsButton", "displaySettingsLoadStatus"]) els[name] = node();
   for (const name of ["displayThemeSelect", "displayUiFontSelect", "displayMonoFontSelect", "displayFindingsColorSelect"]) els[name] = node("SELECT");
   els.displaySizeInput = node("INPUT"); els.displaySizeInput.type = "number";
+  els.displaySizeInput.reportValidity = () => true;
   els.displayRenderResourcesInput = node("INPUT"); els.displayRenderResourcesInput.type = "checkbox";
   for (const name of ["displaySettingsModal", "filterModal", "curlImportModal"]) {
     els[name] = node("DIV"); els[name].classList.add("hidden");
@@ -78,7 +79,7 @@ function fixture() {
     historyColumnWidths: {}, historyColumnOrder: [], wsColumnWidths: {}, workbenchPaneWidths: {},
   };
   const globals = {
-    state, els, document, displaySettingsPreviewActive: false, compareLoadGeneration: 0, displaySettingsReturnFocus: null,
+    state, els, document, closeScannerSettings() {}, displaySettingsPreviewActive: false, compareLoadGeneration: 0, displaySettingsReturnFocus: null,
     displaySettingsEditedControls: new Set(), displaySettingsReady: false, pendingDisplaySettingsApply: null,
     uiSettingsLoadState: "loading", uiSettingsLoadPromise: null,
     uiSettingsInitialPostGeneration: 0, uiSettingsInitialPostRevision: 0,
@@ -126,6 +127,7 @@ function fixture() {
     "hydrateDisplaySettingsForm", "collectDisplaySettingsFormValues", "previewDisplaySettingsFromForm",
     "saveDisplaySettingsFromForm", "applyDisplaySettingsState", "retireFindingActionProgress", "invalidateFindingNavigation", "applyUiSettingsSnapshot", "loadUiSettings",
     "updateUiSettingsServerRevision", "isModalVisible", "getActiveModalAction", "persistUiSettings",
+    "setActiveTool", "setActiveProxyTab",
     "snapshotUiSettings", "nextUiSettingsSnapshot", "scheduleUiSettingsSave", "scheduleUiSettingsRetry",
   ];
   names.push("displaySettingsFormControls", "updateDisplaySettingsReadiness", "isUiSettingsLoadSnapshot");
@@ -229,6 +231,58 @@ test("Reset marks all Display fields without applying or loading resources", asy
   assert.equal(f.context.displaySettingsEditedControls.size, 0);
   assert.equal(f.document.body.dataset.theme, "paper");
   f.context.openDisplaySettingsModal(); assert.equal(f.els.displayRenderResourcesInput.checked, true);
+});
+
+for (const action of ["Apply", "Enter"]) {
+  test(`${action} leaves an invalid text size and the rest of the draft open for correction`, async () => {
+    const f = fixture();
+    await f.ready();
+    f.context.openDisplaySettingsModal();
+    f.edit("displayThemeSelect", "ivory");
+    f.edit("displaySizeInput", "", "input");
+    f.els.displaySizeInput.reportValidity = () => false;
+    if (action === "Enter") f.key("Enter");
+    else f.els.applyDisplaySettingsButton.click();
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), true);
+    assert.equal(f.els.displaySizeInput.value, "");
+    assert.equal(f.state.displaySettings.sizePx, 16);
+    assert.equal(f.state.displaySettings.theme, "paper");
+    assert.equal(f.document.body.dataset.theme, "ivory");
+    f.els.displaySizeInput.reportValidity = () => true;
+    f.edit("displaySizeInput", "14", "input");
+    f.key("Enter");
+    assert.deepEqual(f.payload(1).display_settings, { ...nondefault, theme: "ivory", size_px: 14 });
+    f.succeed(1);
+    await nextTurn();
+  });
+}
+
+test("applying an unchanged preview closes Settings without writing it again", async () => {
+  const f = fixture();
+  await f.ready();
+  f.context.openDisplaySettingsModal();
+  f.edit("displayThemeSelect", "ivory");
+  f.edit("displayThemeSelect", "paper");
+  f.els.applyDisplaySettingsButton.click();
+  assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), false);
+  assert.equal(f.document.activeElement, f.els.openDisplaySettingsButton);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.context.pendingDisplaySettingsApply, null);
+});
+
+test("Retry keeps keyboard focus in Settings without stealing it on completion", async () => {
+  const f = fixture(), first = f.context.loadUiSettings();
+  f.context.openDisplaySettingsModal();
+  f.requests[0].reject(new Error("offline"));
+  await first;
+  f.els.retryDisplaySettingsButton.focus();
+  f.els.retryDisplaySettingsButton.click();
+  assert.equal(f.document.activeElement, f.els.displayThemeSelect);
+  f.els.displaySizeInput.focus();
+  f.respond(1, snapshot(1));
+  await nextTurn();
+  assert.equal(f.document.activeElement, f.els.displaySizeInput);
 });
 
 test("size-only draft remains unpreviewed through hydration and redundant open", async () => {
@@ -423,7 +477,9 @@ test("the valid POST revision floor survives failed reads and retries", async ()
 test("an unsafe POST revision cannot become an initialization revision floor", async () => {
   const f = fixture(), loading = f.context.loadUiSettings();
   f.context.uiSettingsDirty = true; const saving = f.context.persistUiSettings();
-  f.succeed(1, Number.MAX_SAFE_INTEGER + 1); await saving;
+  f.succeed(1, Number.MAX_SAFE_INTEGER + 1);
+  await assert.rejects(saving, /Invalid UI settings/);
+  assert.equal(f.context.uiSettingsServerRevision, 0);
   f.respond(0, snapshot(undefined)); await loading;
   assert.equal(f.context.uiSettingsLoadState, "failed");
   assert.equal(f.context.uiSettingsInitialPostRevision, 0);
@@ -450,6 +506,15 @@ test("ready Display still queues repeated Apply in order and preserves normal se
   assert.equal(f.context.uiSettingsDirty, false); assert.equal(f.context.uiSettingsSavePromise, null);
 });
 
+test("Display requires a whole text size from 8 to 20 px", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  const input = html.match(/<input\b[^>]*id="displaySizeInput"[^>]*>/)?.[0];
+  assert.match(input, /\brequired\b/);
+  for (const attr of ['type="number"', 'min="8"', 'max="20"', 'step="1"']) {
+    assert.ok(input.includes(attr), attr);
+  }
+});
+
 test("Display loading and Retry are accessible, and Apply starts disabled in markup", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
   assert.match(html, /<[^>]+id="displaySettingsLoadStatus"[^>]+role="status"/);
@@ -459,7 +524,7 @@ test("Display loading and Retry are accessible, and Apply starts disabled in mar
 
 // Explicit Apply feedback must follow each acknowledged Display payload rather
 // than the whole settings loop, which can also contain unrelated layout saves.
-const displaySaveWarning = "Could not confirm saving display settings. Automatic retries will continue.";
+const displaySaveWarning = "Display settings not confirmed. Retrying…";
 function applyDisplay(f, theme = "ivory") {
   f.context.openDisplaySettingsModal();
   f.edit("displayThemeSelect", theme);
@@ -585,12 +650,13 @@ test("an older acknowledged payload cannot suppress a newer unacknowledged Displ
   assert.equal(f.document.body.dataset.theme, "charcoal");
 });
 
-test("identical newer Apply values are confirmed by the first acknowledgement", async () => {
+test("identical Apply values share one acknowledged write", async () => {
   const f = fixture(); await f.ready(); applyDisplay(f); applyDisplay(f);
   f.succeed(1); await nextTurn();
-  assert.equal(f.requests.length, 3);
-  failDisplaySave(f, 2); await nextTurn();
-  assert.equal(f.notices.length, 0, "The desired appearance was already acknowledged");
+  assert.equal(f.requests.length, 2, "One GET and one POST");
+  assert.equal(f.context.uiSettingsDirty, false);
+  assert.equal(f.context.pendingDisplaySettingsApply, null);
+  assert.equal(f.notices.length, 0);
 });
 
 test("Display Apply queued behind an unrelated request waits for its own values", async () => {
@@ -660,3 +726,239 @@ for (const [field, value, payloadField] of [
     failDisplaySave(f, 2); await nextTurn(); assertDisplayWarning(f);
   });
 }
+
+function windowSettings(revision, edits = {}) {
+  return {
+    ...snapshot(revision), client_id: "other", client_version: 1,
+    session_sidebar_width: null, session_sidebar_hidden: false, session_sort: "manual",
+    session_groups_collapsed: [], session_sections_collapsed: [], session_row_details: ["domains"],
+    session_order: [], session_group_order: [], session_default_after: "", session_pinned: [],
+    ...edits,
+  };
+}
+
+test("a sidebar save keeps the other window's width and edits made during the request", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(undefined));
+  f.state.sessionSort = "name";
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.state.sessionPinned = ["one"];
+  f.context.scheduleUiSettingsSave();
+  f.respond(1, windowSettings(1, { session_sidebar_width: 300, session_sections_collapsed: ["default"] }));
+  await nextTurn();
+  assert.equal(f.state.sessionSidebarWidth, 300);
+  assert.equal(f.state.sessionSort, "name");
+  assert.deepEqual(plain(f.state.sessionPinned), ["one"]);
+  assert.equal(f.payload(2).server_revision, 1);
+  assert.equal(f.payload(2).client_id, "fixture-local");
+  assert.equal(f.payload(2).client_version, 2);
+  assert.deepEqual(f.payload(2).session_sections_collapsed, ["default"]);
+  assert.deepEqual(f.payload(2).session_pinned, ["one"]);
+  assert.equal(f.payload(2).session_sort, "name");
+  f.succeed(2, 2);
+  await saving;
+  f.runTimers();
+  assert.equal(f.requests.length, 3);
+});
+
+test("a conflicting theme save preserves the other window's font and the new draft", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.context.openDisplaySettingsModal();
+  f.edit("displayThemeSelect", "ivory");
+  f.edit("displayRenderResourcesInput", true);
+  f.context.saveDisplaySettingsFromForm();
+  f.context.openDisplaySettingsModal();
+  f.edit("displayThemeSelect", "paper");
+  f.respond(1, windowSettings(8, { display_settings: { ...defaults, size_px: 16 } }));
+  await nextTurn();
+  assert.equal(f.state.displaySettings.theme, "ivory");
+  assert.equal(f.els.displayThemeSelect.value, "paper");
+  assert.equal(f.document.body.dataset.theme, "paper");
+  assert.equal(f.els.displaySizeInput.value, "16");
+  assert.deepEqual(f.payload(2).display_settings, { ...defaults, theme: "ivory", size_px: 16 });
+  failDisplaySave(f, 2);
+  await nextTurn();
+  assertDisplayWarning(f);
+  f.runTimers();
+  assert.deepEqual(f.payload(3).display_settings, f.payload(2).display_settings);
+  f.succeed(3, 9);
+  await nextTurn();
+});
+
+test("the server wins a changed sort and an identical width needs no second save", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.state.sessionSort = "name";
+  f.state.sessionSidebarWidth = 280;
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.respond(1, windowSettings(8, { session_sort: "created", session_sidebar_width: 280 }));
+  await saving;
+  assert.equal(f.state.sessionSort, "created");
+  assert.equal(f.state.sessionSidebarWidth, 280);
+  assert.equal(f.context.uiSettingsDirty, false);
+  assert.equal(f.requests.length, 2);
+});
+
+test("a second conflict backs off and retries only the remaining edits", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.state.sessionSort = "name";
+  f.state.sessionDefaultAfter = "A";
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.respond(1, windowSettings(8, { session_group_order: ["B"] }));
+  await nextTurn();
+  assert.equal(f.payload(2).session_default_after, "");
+  assert.deepEqual(f.payload(2).session_group_order, ["B"]);
+  f.respond(2, windowSettings(9, { session_group_order: ["B"], session_sidebar_width: 320 }));
+  await assert.rejects(saving, /Retrying/);
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.timers.size, 1);
+  f.runTimers();
+  assert.equal(f.payload(3).server_revision, 9);
+  assert.equal(f.payload(3).session_sort, "name");
+  assert.equal(f.payload(3).session_sidebar_width, 320);
+  f.succeed(3, 10);
+  await nextTurn();
+  assert.equal(f.context.uiSettingsDirty, false);
+});
+
+test("the last acknowledged payload stays distinct from later edits and server list order", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.state.sessionSectionsCollapsed = ["default", "pinned"];
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.state.sessionSort = "name";
+  f.context.scheduleUiSettingsSave();
+  f.respond(1, { ...f.payload(1), server_revision: 8, session_sections_collapsed: ["pinned", "default"] });
+  await nextTurn();
+  f.respond(2, windowSettings(9, { session_sections_collapsed: ["pinned", "default"], session_sidebar_hidden: true }));
+  await nextTurn();
+  assert.deepEqual(f.payload(3).session_sections_collapsed, ["pinned", "default"]);
+  assert.equal(f.payload(3).session_sidebar_hidden, true);
+  assert.equal(f.payload(3).session_sort, "name");
+  f.succeed(3, 10);
+  await saving;
+});
+
+test("saving the sidebar keeps this window on its page and the next window on the saved page", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.state.sessionSort = "name";
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.respond(1, windowSettings(8, { active_tool: "dashboard", active_proxy_tab: "proxy-settings" }));
+  await nextTurn();
+  assert.equal(f.state.activeTool, "proxy");
+  assert.equal(f.state.activeProxyTab, "http-history");
+  assert.equal(f.payload(2).active_tool, "dashboard");
+  assert.equal(f.payload(2).active_proxy_tab, "proxy-settings");
+  f.succeed(2, 9);
+  await saving;
+
+  applyDisplay(f);
+  assert.equal(f.payload(3).active_tool, "dashboard");
+  assert.equal(f.payload(3).active_proxy_tab, "proxy-settings");
+  f.succeed(3, 10);
+  await nextTurn();
+  f.context.setActiveTool("dashboard");
+  assert.equal(f.state.activeTool, "dashboard");
+  assert.equal(f.timers.size, 0);
+  f.context.setActiveTool("logger");
+  f.runTimers();
+  assert.equal(f.payload(4).active_tool, "logger");
+  f.succeed(4, 11);
+  await nextTurn();
+});
+
+test("navigation during a pending save survives a concurrent appearance change", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(2));
+  f.context.setActiveTool("dashboard");
+  f.runTimers();
+  f.context.setActiveTool("logger");
+  const remote = windowSettings(3, { display_settings: { ...defaults, theme: "paper" } });
+  f.respond(1, remote);
+  await nextTurn();
+  assert.equal(f.state.activeTool, "logger");
+  assert.equal(f.payload(2).active_tool, "logger");
+  assert.equal(f.payload(2).display_settings.theme, "paper");
+  f.succeed(2, 4);
+  await nextTurn();
+  f.runTimers();
+  assert.equal(f.requests.length, 3);
+});
+
+test("two windows choosing different pages keep their own page without a write loop", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(4));
+  f.context.setActiveTool("dashboard");
+  f.runTimers();
+  f.respond(1, windowSettings(5, { active_tool: "logger" }));
+  await nextTurn();
+  assert.equal(f.state.activeTool, "dashboard");
+  assert.equal(f.context.snapshotUiSettings().active_tool, "logger");
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.context.uiSettingsDirty, false);
+});
+
+test("reselecting the current page or tab schedules no writes", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(1));
+  f.context.setActiveTool("proxy");
+  f.context.setActiveProxyTab("http-history");
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.context.uiSettingsDirty, false);
+});
+
+test("retrying a failed settings read leaves the visible page alone", async () => {
+  const f = fixture();
+  f.state.activeTool = "dashboard";
+  const loading = f.context.loadUiSettings();
+  f.requests[0].reject(new Error("offline"));
+  await loading;
+  await f.ready(windowSettings(2, { active_tool: "logger" }));
+  assert.equal(f.state.activeTool, "dashboard");
+  assert.equal(f.context.snapshotUiSettings().active_tool, "logger");
+});
+
+test("a slow first read queues only the last navigation and saves it with the loaded preferences", async () => {
+  const f = fixture();
+  const loading = f.context.loadUiSettings();
+  f.context.setActiveTool("dashboard");
+  f.context.setActiveTool("logger");
+  f.runTimers();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.state.activeTool, "logger");
+  f.respond(0, windowSettings(15, { session_sidebar_width: 320 }));
+  await loading;
+  assert.equal(f.context.displaySettingsReady, true);
+  assert.equal(f.state.activeTool, "logger");
+  f.runTimers();
+  assert.equal(f.payload(1).server_revision, 15);
+  assert.equal(f.payload(1).session_sidebar_width, 320);
+  assert.equal(f.payload(1).active_tool, "logger");
+  f.succeed(1, 16);
+  await nextTurn();
+  assert.equal(f.requests.length, 2);
+});
+
+test("a tab chosen before a failed read survives Retry without a redundant save", async () => {
+  const f = fixture();
+  f.state.activeTool = "proxy";
+  const loading = f.context.loadUiSettings();
+  f.context.setActiveProxyTab("proxy-settings");
+  f.requests[0].reject(new Error("offline"));
+  await loading;
+  f.runTimers();
+  assert.equal(f.requests.length, 1);
+  await f.ready(windowSettings(7, { active_tool: "dashboard", active_proxy_tab: "proxy-settings" }));
+  assert.equal(f.state.activeTool, "proxy");
+  assert.equal(f.state.activeProxyTab, "proxy-settings");
+  assert.equal(f.context.snapshotUiSettings().active_tool, "dashboard");
+  assert.equal(f.timers.size, 0);
+});

@@ -500,7 +500,7 @@ for (const operation of ['create', 'view']) test(`${operation}: a real post-disp
 // phase is held synthetically; the replacement uses production reset/hydration.
 const preflightPhases = ['flushTargetScopeDraft', 'flushMatchReplaceDraft', 'flushSequenceDraft',
   'flushAllPendingAnnotations', 'flushWorkspaceState', 'cleanupWsReplayTabsBeforeStateReset'];
-const stoppedPreflightMessage = 'Session action stopped before its request was sent because the workspace changed. Review the current workspace before trying again.';
+const stoppedPreflightMessage = 'Workspace changed. Check the session and try again.';
 function replacePreflightWorkspace(f, sameId = false) {
   const id = sameId ? 'session-a' : 'session-b';
   f.context.resetSessionScopedUiState(); f.state.activeSession = { id };

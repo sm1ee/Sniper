@@ -736,6 +736,10 @@ pub struct LaunchContext<'a> {
     /// session with its own port. It is the way in from another machine, so
     /// whether a driver port may be opened is read from it.
     pub main_proxy_addr: SocketAddr,
+    /// A browser for `session` starts with the cookies of the main profile of
+    /// the same browser, so one sign-in there serves every session. Off unless
+    /// the user chose it: testing as two users needs the browsers kept apart.
+    pub share_sign_ins: bool,
 }
 
 impl<'a> LaunchContext<'a> {
@@ -750,6 +754,7 @@ impl<'a> LaunchContext<'a> {
             preferred: None,
             session: None,
             main_proxy_addr: proxy_addr,
+            share_sign_ins: false,
         }
     }
 
@@ -781,6 +786,15 @@ pub struct LaunchedBrowser {
     /// window in it instead of starting a second one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reused: bool,
+    /// The colour the window wears, `#rrggbb`, and its name when Sniper gave it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_name: Option<&'static str>,
+    /// The browser started with the cookies of the main profile of the same
+    /// browser, as they were on disk then.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sign_ins_copied: bool,
     /// What an agent needs to drive it. Absent when the driver has nothing to offer
     /// unless asked (a DevTools port, BrowserOS neo's server) and was not, or when the
     /// browser ended or never reported its port (see `warnings` and `hint`). For ego
@@ -953,6 +967,9 @@ enum Started {
         pid: u32,
         exited: mpsc::Receiver<Exit>,
         own_port: Option<u16>,
+        /// The colour the profile was given, unless that failed.
+        color: Option<u32>,
+        sign_ins_copied: bool,
     },
     /// An already-running browser took the request.
     Reused(Owner),
@@ -1096,28 +1113,48 @@ async fn launch_at(
                     worn_color(&profile),
                     &live_browsers_in(ctx.data_dir, &live),
                 );
-                if let Err(error) = paint_profile(&profile, color) {
-                    warnings.push(format!("could not colour the browser: {error}"));
-                }
+                let color = match paint_profile(&profile, color) {
+                    Ok(()) => Some(color),
+                    Err(error) => {
+                        warnings.push(format!("could not colour the browser: {error}"));
+                        None
+                    }
+                };
+                // Here, once no browser holds the profile: one that runs has
+                // the files open, and the copy would be lost when it quits.
+                let sign_ins_copied =
+                    if ctx.share_sign_ins && ctx.session.is_some() && !request.fresh {
+                        copy_sign_ins(&profiles_root.join(kind.name()), &profile).unwrap_or_else(
+                            |error| {
+                                warnings.push(format!(
+                                    "could not copy the sign-ins of the main {} profile: {error}",
+                                    kind.name()
+                                ));
+                                false
+                            },
+                        )
+                    } else {
+                        false
+                    };
                 let own_port = driver.own_port();
                 // Guard `own_port` before spawning so remote proxy clients
                 // cannot reach it during the `read_port` wait window.
                 if let Some(port) = own_port {
                     remember_driver_ports(&profile, vec![port]);
                 }
-                let args = build_args(
-                    &profile,
-                    &proxy,
-                    &spki,
+                let mut driver_args = driver.launch_args(
+                    request.agent,
+                    server_name.as_deref(),
                     own_port,
-                    &driver.launch_args(
-                        request.agent,
-                        server_name.as_deref(),
-                        own_port,
-                        first_run_done,
-                    ),
-                    &url,
+                    first_run_done,
                 );
+                // Chromium deletes the cookies that end with the browser when it
+                // starts, unless it restores the last session. `copy_sign_ins`
+                // cleared the tabs that would come back with them.
+                if sign_ins_copied {
+                    driver_args.push("--restore-last-session".to_string());
+                }
+                let args = build_args(&profile, &proxy, &spki, own_port, &driver_args, &url);
                 let child = match spawn_browser(exe, &args, &profile, true) {
                     Ok(child) => child,
                     Err(error) => {
@@ -1162,17 +1199,21 @@ async fn launch_at(
                     pid,
                     exited,
                     own_port,
+                    color,
+                    sign_ins_copied,
                 }
             }
         }
     };
 
     let mut reused_has_port = false;
-    let (mut pid, mut reused, mut exited, own_port) = match started {
+    let (mut pid, mut reused, mut exited, own_port, color, sign_ins_copied) = match started {
         Started::New {
             pid,
             exited,
             own_port,
+            color,
+            sign_ins_copied,
         } => {
             info!(
                 browser = kind.name(),
@@ -1180,7 +1221,7 @@ async fn launch_at(
                 fresh = request.fresh,
                 "opened Sniper browser"
             );
-            (pid, false, Some(exited), own_port)
+            (pid, false, Some(exited), own_port, color, sign_ins_copied)
         }
         Started::Reused(owner) => {
             info!(
@@ -1189,7 +1230,7 @@ async fn launch_at(
                 "opened another window in the running Sniper browser"
             );
             reused_has_port = owner.devtools_port;
-            (owner.pid, true, None, None)
+            (owner.pid, true, None, None, worn_color(&profile), false)
         }
     };
 
@@ -1303,6 +1344,9 @@ async fn launch_at(
         url,
         driver,
         reused,
+        color: color.map(color_css),
+        color_name: color.and_then(color_name),
+        sign_ins_copied,
         control,
         hint,
         warnings,
@@ -1430,15 +1474,16 @@ fn prepare_profile(profile: &Path) -> io::Result<()> {
 /// The colours a browser's window wears, so the window says which session it
 /// sends to. Each reads on the dark and the light themes, and in this order
 /// a colour and the next are far apart on the colour wheel.
-const BROWSER_COLORS: [u32; 8] = [
-    0x307acd, // blue
-    0xb96215, // orange
-    0x288b39, // green
-    0xcc3f8a, // pink
-    0x917608, // yellow
-    0x9a5cd0, // purple
-    0x14858a, // teal
-    0xda413b, // red
+/// The name is what an agent tells the person: "the green window".
+const BROWSER_COLORS: [(u32, &str); 8] = [
+    (0x307acd, "blue"),
+    (0xb96215, "orange"),
+    (0x288b39, "green"),
+    (0xcc3f8a, "pink"),
+    (0x917608, "yellow"),
+    (0x9a5cd0, "purple"),
+    (0x14858a, "teal"),
+    (0xda413b, "red"),
 ];
 
 /// The colour a browser started for `port` wears. One already sending to
@@ -1452,12 +1497,12 @@ fn color_for(port: u16, own: Option<u32>, live: &[LiveBrowser]) -> u32 {
     }
     let worn: Vec<u32> = live.iter().filter_map(|browser| browser.color).collect();
     let start = usize::from(port) % BROWSER_COLORS.len();
-    let by_number =
-        (0..BROWSER_COLORS.len()).map(|step| BROWSER_COLORS[(start + step) % BROWSER_COLORS.len()]);
+    let by_number = (0..BROWSER_COLORS.len())
+        .map(|step| BROWSER_COLORS[(start + step) % BROWSER_COLORS.len()].0);
     own.into_iter()
         .chain(by_number)
         .find(|color| !worn.contains(color))
-        .unwrap_or(BROWSER_COLORS[start])
+        .unwrap_or(BROWSER_COLORS[start].0)
 }
 
 /// The colour the browsers sending to `port` wear, if one of them wears one.
@@ -1470,6 +1515,15 @@ pub fn port_color(live: &[LiveBrowser], port: u16) -> Option<u32> {
 /// A colour as the session list draws it.
 pub fn color_css(color: u32) -> String {
     format!("#{color:06x}")
+}
+
+/// The name of a colour Sniper gives. One picked in the browser's own menu has
+/// none.
+pub fn color_name(color: u32) -> Option<&'static str> {
+    BROWSER_COLORS
+        .iter()
+        .find(|(given, _)| *given == color)
+        .map(|(_, name)| *name)
 }
 
 /// The theme colour a profile's window wears, if it wears one: the one
@@ -1530,6 +1584,78 @@ fn paint_profile(profile: &Path, color: u32) -> io::Result<()> {
         serde_json::to_vec(&prefs).map_err(io::Error::other)?,
     )?;
     crate::platform::rename(&temporary, &path)
+}
+
+/// Gives a browser about to start on `profile` the sign-ins of `main`, the
+/// main profile of the same browser: its cookie store as it is on disk, and
+/// the key the store is encrypted with where the profile keeps one. Chromium
+/// writes cookies about every thirty seconds, so one set a moment ago may
+/// not be there. Whether `main` had a store to copy.
+fn copy_sign_ins(main: &Path, profile: &Path) -> io::Result<bool> {
+    let from = main.join("Default").join("Network");
+    let to = profile.join("Default").join("Network");
+    if !from.join("Cookies").is_file() {
+        return Ok(false);
+    }
+    fs::create_dir_all(&to)?;
+    // The journal or log of a store being written holds part of it, so it
+    // goes with it; one the profile kept from its own last run would be read
+    // against the copy. SQLite rebuilds the shared-memory index.
+    for name in ["Cookies", "Cookies-journal", "Cookies-wal", "Cookies-shm"] {
+        let source = from.join(name);
+        if name != "Cookies-shm" && source.is_file() {
+            let temporary = to.join(format!("{name}.sniper-tmp"));
+            fs::copy(&source, &temporary)?;
+            crate::platform::rename(&temporary, &to.join(name))?;
+        } else {
+            ignore_missing(fs::remove_file(to.join(name)))?;
+        }
+    }
+    copy_cookie_key(main, profile)?;
+    // The browser is started to restore its last session, which keeps the
+    // cookies; the tabs that session left would come back with them.
+    ignore_missing(fs::remove_dir_all(profile.join("Default").join("Sessions")))?;
+    Ok(true)
+}
+
+/// On Windows the key a profile's cookies are encrypted with is the
+/// profile's own, kept in `Local State`, and a copied store cannot be read
+/// without it. Elsewhere the key is the browser's and the file holds none.
+fn copy_cookie_key(main: &Path, profile: &Path) -> io::Result<()> {
+    fn read(path: &Path) -> io::Result<Option<serde_json::Value>> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    let Some(key) = read(&main.join("Local State"))?
+        .and_then(|mut state| state.get_mut("os_crypt").map(serde_json::Value::take))
+    else {
+        return Ok(());
+    };
+    let path = profile.join("Local State");
+    let mut state = read(&path)?.unwrap_or_else(|| serde_json::json!({}));
+    state
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unexpected Local State"))?
+        .insert("os_crypt".into(), key);
+    let temporary = profile.join("Local State.sniper-tmp");
+    fs::write(
+        &temporary,
+        serde_json::to_vec(&state).map_err(io::Error::other)?,
+    )?;
+    crate::platform::rename(&temporary, &path)
+}
+
+/// Removing what is not there is no failure.
+fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// The browser's stderr goes to a file in its profile, so a browser that cannot
@@ -3893,7 +4019,7 @@ mod tests {
             );
         }
         // The lightest dark ground and the darkest light ground of the themes.
-        for color in BROWSER_COLORS {
+        for (color, _) in BROWSER_COLORS {
             assert!(contrast(color, 0x1c2229) >= 3.0, "{color:06x} on dark");
             assert!(contrast(color, 0xe6e2da) >= 3.0, "{color:06x} on light");
         }
@@ -3943,7 +4069,7 @@ mod tests {
         let all: Vec<LiveBrowser> = BROWSER_COLORS
             .iter()
             .zip(18000..)
-            .map(|(color, port)| wearing(port, *color))
+            .map(|((color, _), port)| wearing(port, *color))
             .collect();
         assert_eq!(color_for(18097, None, &all), ORANGE);
     }
@@ -4005,6 +4131,109 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             fs::remove_dir_all(profile).unwrap();
         }
+    }
+
+    #[test]
+    fn only_the_colours_sniper_gives_have_names() {
+        assert_eq!(color_name(0x307acd), Some("blue"));
+        assert_eq!(color_name(TEAL), Some("teal"));
+        assert_eq!(
+            color_name(0x123456),
+            None,
+            "one picked in the browser's own menu"
+        );
+    }
+
+    /// A main profile whose cookie store is part-way through a write, with the
+    /// key it is encrypted with, and a session profile with leftovers of its own.
+    fn sign_in_profiles() -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4()));
+        let main = root.join("chrome");
+        let session = root.join("session-a").join("chrome");
+        let main_store = main.join("Default").join("Network");
+        let own_store = session.join("Default").join("Network");
+        fs::create_dir_all(&main_store).unwrap();
+        fs::write(main_store.join("Cookies"), "main store").unwrap();
+        fs::write(main_store.join("Cookies-journal"), "main journal").unwrap();
+        fs::write(
+            main.join("Local State"),
+            r#"{"os_crypt":{"encrypted_key":"main key"},"other":1}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(&own_store).unwrap();
+        fs::write(own_store.join("Cookies"), "own store").unwrap();
+        fs::write(own_store.join("Cookies-wal"), "own log").unwrap();
+        fs::write(
+            session.join("Local State"),
+            r#"{"os_crypt":{"encrypted_key":"own key"},"browser":{"kept":true}}"#,
+        )
+        .unwrap();
+        let tabs = session.join("Default").join("Sessions");
+        fs::create_dir_all(&tabs).unwrap();
+        fs::write(tabs.join("Session_1"), "tabs").unwrap();
+        (root, main, session)
+    }
+
+    #[test]
+    fn sharing_sign_ins_gives_a_profile_the_main_profiles_cookies_and_their_key() {
+        let (root, main, session) = sign_in_profiles();
+
+        assert!(copy_sign_ins(&main, &session).unwrap());
+
+        let store = session.join("Default").join("Network");
+        assert_eq!(
+            fs::read_to_string(store.join("Cookies")).unwrap(),
+            "main store"
+        );
+        assert_eq!(
+            fs::read_to_string(store.join("Cookies-journal")).unwrap(),
+            "main journal"
+        );
+        assert!(
+            !store.join("Cookies-wal").exists(),
+            "its own log would be read against the copy"
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(session.join("Local State")).unwrap()).unwrap();
+        assert_eq!(state["os_crypt"]["encrypted_key"], "main key");
+        assert_eq!(state["browser"]["kept"], true);
+        assert!(state.get("other").is_none(), "only the key is taken");
+        assert!(
+            !session.join("Default").join("Sessions").exists(),
+            "the browser is started to restore its last session, and its own tabs are not wanted"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_main_profile_with_no_cookies_yet_leaves_the_session_profile_alone() {
+        let (root, main, session) = sign_in_profiles();
+        fs::remove_dir_all(main.join("Default")).unwrap();
+
+        assert!(!copy_sign_ins(&main, &session).unwrap());
+
+        let store = session.join("Default").join("Network");
+        assert_eq!(
+            fs::read_to_string(store.join("Cookies")).unwrap(),
+            "own store"
+        );
+        assert!(store.join("Cookies-wal").exists());
+        assert!(session.join("Default").join("Sessions").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // On macOS the key is the browser's, in the keychain, and `Local State`
+    // holds none to copy.
+    #[test]
+    fn a_main_profile_that_keeps_no_key_leaves_the_session_profiles_local_state_alone() {
+        let (root, main, session) = sign_in_profiles();
+        fs::write(main.join("Local State"), r#"{"other":1}"#).unwrap();
+        let before = fs::read(session.join("Local State")).unwrap();
+
+        assert!(copy_sign_ins(&main, &session).unwrap());
+
+        assert_eq!(fs::read(session.join("Local State")).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -4082,6 +4311,7 @@ mod tests {
                     preferred: None,
                     session: None,
                     main_proxy_addr: proxy.parse().unwrap(),
+                    share_sign_ins: false,
                 }
             }
         }
@@ -5341,6 +5571,148 @@ mod tests {
                 fresh.profile_dir
             );
             assert_eq!(fresh.proxy, "127.0.0.1:18081");
+        }
+
+        /// The main Chrome profile, signed in somewhere.
+        fn sign_in_main_chrome(fixture: &Fixture) -> PathBuf {
+            let store = fixture.profile("chrome").join("Default").join("Network");
+            fs::create_dir_all(&store).unwrap();
+            fs::write(store.join("Cookies"), "main store").unwrap();
+            store.join("Cookies")
+        }
+
+        fn restores_last_session(argv: &str) -> bool {
+            argv.lines().any(|arg| arg == "--restore-last-session")
+        }
+
+        #[tokio::test]
+        async fn a_session_browser_starts_with_the_main_profiles_cookies_when_sign_ins_are_shared()
+        {
+            let fixture = Fixture::new();
+            let main_store = sign_in_main_chrome(&fixture);
+            let out = fixture.dir.join("argv.txt");
+            let exe = fixture.open_browser(&recording_script(&out));
+            let session = Uuid::new_v4();
+            let mut ctx = fixture
+                .build(
+                    "127.0.0.1:18081",
+                    Duration::from_secs(30),
+                    Duration::from_millis(50),
+                )
+                .for_session(session, PROXY.parse().unwrap());
+            ctx.share_sign_ins = true;
+
+            let launched = launch_at(&ctx, BrowserKind::Chrome, &exe, LaunchRequest::default())
+                .await
+                .unwrap();
+
+            let store = fixture
+                .profile(&format!("session-{session}"))
+                .join("chrome")
+                .join("Default")
+                .join("Network")
+                .join("Cookies");
+            let argv = wait_for(&out).await;
+            // Chromium drops the cookies that end with the browser when it
+            // starts, unless it restores the last session.
+            assert!(restores_last_session(&argv), "{argv}");
+            assert_eq!(fs::read_to_string(&store).unwrap(), "main store");
+            assert!(launched.sign_ins_copied);
+
+            // A window opened in the running browser copies nothing: the browser
+            // reads its cookies only when it starts, and they are in use now.
+            fs::write(&main_store, "newer store").unwrap();
+            fs::remove_file(&out).unwrap();
+            let again = launch_at(&ctx, BrowserKind::Chrome, &exe, LaunchRequest::default())
+                .await
+                .unwrap();
+            assert!(again.reused);
+            assert!(!again.sign_ins_copied);
+            assert!(!restores_last_session(&wait_for(&out).await));
+            assert_eq!(fs::read_to_string(&store).unwrap(), "main store");
+        }
+
+        // The main profile is where sign-ins come from, and a throwaway profile is
+        // clean on purpose.
+        #[tokio::test]
+        async fn sign_ins_are_copied_only_when_shared_and_only_into_a_session_profile() {
+            let fixture = Fixture::new();
+            sign_in_main_chrome(&fixture);
+            let out = fixture.dir.join("argv.txt");
+            let exe = fixture.open_browser(&recording_script(&out));
+            let main: SocketAddr = PROXY.parse().unwrap();
+            let for_session = |session| {
+                fixture
+                    .build(
+                        "127.0.0.1:18081",
+                        Duration::from_secs(30),
+                        Duration::from_millis(50),
+                    )
+                    .for_session(session, main)
+            };
+            let unshared = Uuid::new_v4();
+            let mut throwaway = for_session(Uuid::new_v4());
+            throwaway.share_sign_ins = true;
+            let mut main_ctx = fixture.ctx();
+            main_ctx.share_sign_ins = true;
+
+            for (ctx, fresh) in [
+                (for_session(unshared), false),
+                (throwaway, true),
+                (main_ctx, false),
+            ] {
+                let _ = fs::remove_file(&out);
+                let launched = launch_at(
+                    &ctx,
+                    BrowserKind::Chrome,
+                    &exe,
+                    LaunchRequest {
+                        fresh,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(!launched.reused, "{}", launched.profile_dir);
+                assert!(!launched.sign_ins_copied, "{}", launched.profile_dir);
+                assert!(!restores_last_session(&wait_for(&out).await));
+            }
+            assert!(!fixture
+                .profile(&format!("session-{unshared}"))
+                .join("chrome")
+                .join("Default")
+                .join("Network")
+                .exists());
+        }
+
+        // An agent tells the person which window to look at by its colour.
+        #[tokio::test]
+        async fn the_launch_says_which_colour_the_window_wears() {
+            let fixture = Fixture::new();
+            let exe = fixture.open_browser("");
+
+            let first = launch_at(
+                &fixture.ctx(),
+                BrowserKind::Ego,
+                &exe,
+                LaunchRequest::default(),
+            )
+            .await
+            .unwrap();
+            let again = launch_at(
+                &fixture.ctx(),
+                BrowserKind::Ego,
+                &exe,
+                LaunchRequest::default(),
+            )
+            .await
+            .unwrap();
+
+            assert!(again.reused);
+            for launched in [first, again] {
+                assert_eq!(launched.color.as_deref(), Some("#288b39"));
+                assert_eq!(launched.color_name, Some("green"));
+            }
         }
 
         // Aside's command drives whichever Aside runs and cannot be pointed at a

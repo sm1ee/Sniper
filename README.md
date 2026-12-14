@@ -144,6 +144,12 @@ Defaults: the proxy on `127.0.0.1:8080`, the headless server's UI on `127.0.0.1:
 | **CLI** | `sniper-cli`, JSON-first automation for scripts |
 | **AI Skills** | Claude Code and Codex skills built on `sniper-cli` |
 
+### Finding a session
+
+Press **⌘K** (Windows/Linux **Ctrl+K**) to find a session by name or group,
+including pinned and folded sessions. Use ↑/↓ to choose, Enter to open, and
+Escape in the search field to return to your previous scroll position.
+
 ## Screenshots
 
 All captured from Sniper v0.4.0 with synthetic example.com traffic.

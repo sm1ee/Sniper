@@ -25,6 +25,8 @@ For a browser that sends its traffic through Sniper, run `sniper-cli capture bro
 - Add `--agent` only if you will drive the browser yourself. It opens a DevTools port (Chromium family) or BrowserOS neo's MCP server that any local process can use, and it is refused while the proxy listens beyond loopback.
 - `capture browser list` shows installed browsers, what each driver offers, the browser that opens now (`default`) and the person's saved choice (`preferred`). For a missing browser, give the person its `install_url`; do not install it yourself.
 - Change the saved choice (`capture browser prefer --browser <name|auto>`) only when the person asks. It outlives this session.
+- Tell the person which window is yours by the colour in the result (`color_name`, such as `green`). `session port list` gives the colour of each session's browser (`browser_color_name`).
+- A browser for a session other than the active one starts signed out unless sign-ins are shared (`sign_ins_copied` in the result). Change that (`capture browser share-sign-ins --enabled <true|false>`) only when the person asks. It outlives this session.
 - Without `--browser`, the saved choice opens; with none saved, ego, Aside or BrowserOS neo if installed, else Chrome or another Chromium-family browser. Do not assume a DevTools endpoint; read `control` in the result:
   - `{"driver":"cdp","endpoint":…}`: attach a CDP client (Playwright `connectOverCDP`, chrome-devtools-mcp `--browserUrl`) to the endpoint.
   - `{"driver":"ego-cli","server_name":…}`: use the ego-browser skill and put `--ego-server-name=<server_name>` on **every** `ego-browser` command. Without it you drive the user's own logged-in ego and nothing is captured. `ego-browser` prints script output on stderr; read it with `2>&1`.

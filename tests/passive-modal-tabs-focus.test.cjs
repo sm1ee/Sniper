@@ -40,6 +40,11 @@ function tabFixture() {
         handlers.get(type).push(callback);
       },
       click() { handlers.get("click")?.forEach(callback => callback({ target: value })); },
+      key(key, options = {}) {
+        const event = { key, preventDefault() { this.defaultPrevented = true; }, ...options };
+        handlers.get("keydown")?.forEach(callback => callback(event));
+        return Boolean(event.defaultPrevented);
+      },
     };
     return value;
   }
@@ -106,12 +111,32 @@ function tabFixture() {
   const captureEnd = appSource.indexOf("\n  viewTabs.forEach", captureStart);
   assert.ok(captureStart >= 0 && captureEnd > captureStart);
   vm.runInContext(appSource.slice(captureStart, captureEnd), context);
-  const settingsStart = appSource.indexOf('  els.displaySettingsModal.querySelectorAll("[data-settings-tab]").forEach((tab) => {');
+  const settingsStart = appSource.indexOf('  els.displaySettingsModal.querySelectorAll("[data-settings-tab]").forEach(');
   const settingsEnd = appSource.indexOf("\n  wireReplayHistorySwipe();", settingsStart);
   assert.ok(settingsStart >= 0 && settingsEnd > settingsStart);
   vm.runInContext(appSource.slice(settingsStart, settingsEnd), context);
   return { context, document, els, state, saved, loads, tabs, settingsTabs, compareTabs, captureTabs, panels, actions };
 }
+
+test("Settings arrow keys, Home and End move selection and the single tab stop together", () => {
+  const f = tabFixture();
+  f.context.openDisplaySettingsModal();
+  const [runtime, display, shortcuts] = f.settingsTabs;
+  runtime.focus();
+  for (const [key, next] of [["ArrowLeft", shortcuts], ["ArrowRight", runtime],
+    ["ArrowRight", display], ["End", shortcuts], ["Home", runtime]]) {
+    assert.equal(f.document.activeElement.key(key), true);
+    assert.equal(f.document.activeElement, next);
+    assert.deepEqual(f.settingsTabs.filter(tab => tab.tabIndex === 0), [next]);
+    assert.equal(next.attrs.get("aria-selected"), "true");
+    assert.equal(f.actions.classList.contains("settings-actions-off"), next !== display);
+  }
+  assert.equal(runtime.key("ArrowRight", { metaKey: true }), false);
+  assert.equal(runtime.key("ArrowRight", { isComposing: true }), false);
+  assert.equal(runtime.key("Tab"), false);
+  assert.equal(f.document.activeElement, runtime);
+  assert.deepEqual(f.saved, []);
+});
 
 for (const name of ["runtime", "display", "shortcuts"]) {
   test(`Settings ${name} selection preserves the underlying Web Socket view and does not schedule a save`, () => {

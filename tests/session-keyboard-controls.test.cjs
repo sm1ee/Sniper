@@ -11,7 +11,11 @@ function fixture() {
   document.activeElement = document.body;
   let rows = [], markup = '', renders = 0;
   const body = {
-    contains: control => rows.some(row => Object.values(row.controls).includes(control)),
+    contains: control => rows.includes(control) || rows.some(row => Object.values(row.controls).includes(control)),
+    querySelector(selector) {
+      assert.equal(selector, 'tr.selected');
+      return rows.find(row => row.classes.has('selected'));
+    },
     querySelectorAll(selector) {
       if (selector === 'tr[data-id]') return rows;
       return rows.flatMap(row => row.controls[selector.slice(1)] || []);
@@ -24,11 +28,16 @@ function fixture() {
       markup = value; renders++;
       rows = [...value.matchAll(/<tr class="history-row[^]*?data-id="([^"]+)"[^]*?<\/tr>/g)].map(match => {
         const listeners = {};
-        const row = { dataset: { id: match[1] }, controls: {}, addEventListener: (type, fn) => listeners[type] = fn, querySelector: selector => row.controls[selector.slice(1)] };
+        const classes = new Set(match[0].match(/class="([^"]+)"/)[1].split(' '));
+        const row = { dataset: { id: match[1] }, controls: {}, classes,
+          classList: { add: key => classes.add(key), remove: key => classes.delete(key) },
+          addEventListener: (type, fn) => listeners[type] = fn, querySelector: selector => row.controls[selector.slice(1)] };
         for (const controlMatch of match[0].matchAll(/<button class="([^"]+)"([^>]*)>/g)) {
           const classes = controlMatch[1].split(' '), name = classes.find(c => /^session-.*-button$/.test(c));
           const handlers = {};
           const control = { classList: { contains: c => classes.includes(c) }, closest: () => row,
+            attributes: { 'aria-pressed': controlMatch[2].match(/aria-pressed="([^"]+)"/)?.[1] },
+            setAttribute(key, value) { control.attributes[key] = value; },
             addEventListener: (type, fn) => handlers[type] = fn,
             focus() { document.activeElement = control; },
             click() { const e = { stopped: false, stopPropagation() { this.stopped = true; } }; handlers.click?.(e); if (!e.stopped) listeners.click?.(e); },
@@ -53,18 +62,22 @@ function fixture() {
 for (const key of ['Enter', 'Space']) test(`${key}'s native button click selects once and retains focus`, () => {
   const f = fixture();
   const select = f.rows()[1].controls['session-select-button'];
+  assert.match(f.body.innerHTML, /session-select-button" type="button" title="Saved &quot;review&quot;" aria-pressed="false" aria-label="Select session Saved &quot;review&quot;"/);
   select.focus();
   const count = f.renders();
   // Native button keyboard activation produces click; actual key dispatch is browser QA.
   select.click();
-  assert.equal(f.renders(), count + 1, 'one bubbling row handler, no duplicate dispatch');
+  assert.equal(f.renders(), count, 'clicking a name keeps the same rows for a double-click');
+  assert.equal(select, f.rows()[1].controls['session-select-button']);
+  assert.equal(f.body.querySelector('tr.selected'), f.rows()[1]);
+  assert.equal(f.rows()[0].controls['session-select-button'].attributes['aria-pressed'], 'false');
+  assert.equal(select.attributes['aria-pressed'], 'true');
   assert.equal(f.state.selectedSessionId, 'b');
   assert.equal(f.document.activeElement, f.rows()[1].controls['session-select-button']);
-  assert.match(f.body.innerHTML, /session-select-button" type="button" title="Saved &quot;review&quot;" aria-pressed="true" aria-label="Select session Saved &quot;review&quot;"/);
   const open = f.rows()[1].controls['session-open-button'];
   open.focus(); open.click();
   assert.deepEqual(f.activated, ['b']);
-  assert.equal(f.renders(), count + 1, 'Open must not bubble into row selection');
+  assert.equal(f.renders(), count, 'Open must not bubble into row selection');
 });
 
 test('repeated renders restore the same list control, never outside focus', () => {

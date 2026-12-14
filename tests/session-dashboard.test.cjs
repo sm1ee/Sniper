@@ -427,3 +427,35 @@ test("Escape puts the name back", () => {
   assert.equal(f.state.sessionRename, null);
   assert.match(f.els.dashboardSessionsBody.innerHTML, /session-select-button[^>]*>Session fixture-stored</);
 });
+
+test("rename locks the submitted field, follows a refreshed list and respects moved focus", async () => {
+  const f = renameFixture();
+  let resolve;
+  f.context.fetch = () => new Promise(done => { resolve = done; });
+  f.context.startSessionRename("fixture-stored");
+  f.state.sessionRename.draft = "Saved";
+  const input = f.context.sessionRenameInput = {};
+  f.context.document.activeElement = input;
+  f.context.focusSessionNameButton = assert.fail;
+  const save = f.context.commitSessionRename({ refocus: true });
+  assert.equal(input.readOnly, true);
+  f.state.sessions = f.sessions.map(entry => ({ ...entry }));
+  f.context.document.activeElement = {};
+  resolve({ ok: true });
+  await save;
+  assert.equal(f.state.sessions[1].name, "Saved");
+  assert.equal(f.state.sessionRename, null);
+});
+
+test("a refused rename unlocks the replacement input for retry", async () => {
+  const f = renameFixture({ ok: false });
+  f.context.startSessionRename("fixture-stored");
+  f.state.sessionRename.draft = "Retry";
+  const save = f.context.commitSessionRename({ refocus: true });
+  const input = { addEventListener() {}, focus() {}, select() {} };
+  f.context.wireSessionRenameInput(null, { querySelector: () => input });
+  assert.equal(input.readOnly, true);
+  await save;
+  assert.equal(input.readOnly, false);
+  assert.equal(f.state.sessionRename.draft, "Retry");
+});

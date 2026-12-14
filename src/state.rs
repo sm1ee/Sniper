@@ -999,8 +999,8 @@ impl AppState {
     }
 
     pub async fn list_sessions(&self) -> Vec<SessionSummary> {
+        let loaded = self.loaded_sessions().await;
         let mut summaries = self.sessions.summaries();
-        let loaded = self.loaded_listed_sessions().await;
         for summary in &mut summaries {
             if let Some(session) = loaded.get(&summary.id) {
                 apply_live_session_counts(summary, session_live_counts(session).await);
@@ -1012,8 +1012,8 @@ impl AppState {
     /// Sessions as the Session screen lists them: a loaded session's counts
     /// and overview come from its live state, and every size from disk.
     pub async fn list_session_listings(&self) -> Vec<crate::session::SessionListing> {
+        let loaded = self.loaded_sessions().await;
         let mut listings = self.sessions.listings();
-        let loaded = self.loaded_listed_sessions().await;
         for listing in &mut listings {
             if let Some(session) = loaded.get(&listing.summary.id) {
                 apply_live_session_counts(&mut listing.summary, session_live_counts(session).await);
@@ -1064,7 +1064,6 @@ impl AppState {
     /// doing anything, and asking one takes a few locks, so the session list
     /// can ask every few seconds, unlike `list_session_listings`.
     pub async fn session_activity(&self) -> Vec<crate::session::SessionActivity> {
-        let loaded = self.loaded_listed_sessions().await;
         // Reads each profile's record and asks whether its process runs: off
         // the runtime, as the list asks every few seconds.
         let browsers = {
@@ -1075,68 +1074,36 @@ impl AppState {
         };
         let browser_ports: Vec<u16> = browsers.iter().map(|browser| browser.proxy_port).collect();
         let main_port = self.get_active_proxy_addr().await.port();
-        let mut activity = Vec::new();
-        for listing in self.sessions.listings() {
-            let summary = listing.summary;
-            let (running, held) = match loaded.get(&summary.id) {
-                Some(session) => session.activity().await,
-                None => (Vec::new(), 0),
-            };
-            let port = self.session_ports.status(summary.id);
-            let tcp = match loaded.get(&summary.id) {
-                Some(session) if summary.active || port.open => {
-                    session_tcp_listeners(session).await
+        let loaded = self.loaded_sessions().await;
+        let mut activity = self.sessions.activity_rows();
+        for row in &mut activity {
+            let port = self.session_ports.status(row.id);
+            if let Some(session) = loaded.get(&row.id) {
+                (row.running, row.held) = session.activity().await;
+                if row.active || port.open {
+                    row.tcp = session_tcp_listeners(session).await;
                 }
-                _ => Vec::new(),
-            };
-            let capture_paused = match loaded.get(&summary.id) {
-                Some(session) => !session.runtime.http_capture_enabled().await,
-                None => false,
-            };
-            let browser = browser_sends_to(summary.active, &port, main_port, &browser_ports);
-            activity.push(crate::session::SessionActivity {
-                id: summary.id,
-                name: summary.name,
-                active: summary.active,
-                running,
-                held,
-                browser: browser.is_some(),
-                browser_color: browser
-                    .and_then(|port| crate::browser::port_color(&browsers, port))
-                    .map(crate::browser::color_css),
-                proxy_port: port.proxy_port,
-                proxy_port_open: port.open,
-                tcp,
-                capture_paused,
-                group: listing.group,
-            });
+                row.capture_paused = !session.runtime.http_capture_enabled().await;
+            }
+            let browser = browser_sends_to(row.active, &port, main_port, &browser_ports);
+            row.browser = browser.is_some();
+            let color = browser.and_then(|port| crate::browser::port_color(&browsers, port));
+            row.browser_color = color.map(crate::browser::color_css);
+            row.browser_color_name = color.and_then(crate::browser::color_name);
+            row.proxy_port = port.proxy_port;
+            row.proxy_port_open = port.open;
         }
         activity
     }
 
-    /// The loaded context of each session the registry still lists: the
-    /// active one, else a writable one, and a read-only one only where the
-    /// session has neither.
-    async fn loaded_listed_sessions(&self) -> HashMap<uuid::Uuid, Arc<SessionContext>> {
+    // Callers iterate the registry and look up live counts here. Checking
+    // registry membership again for every context made this quadratic.
+    async fn loaded_sessions(&self) -> HashMap<uuid::Uuid, Arc<SessionContext>> {
         let active = self.session().await;
         let mut loaded = HashMap::from([(active.id(), active)]);
-        let writable: Vec<_> = self
-            .session_contexts
-            .lock()
-            .await
-            .values()
-            .cloned()
-            .collect();
-        let read_only: Vec<_> = self
-            .read_only_session_contexts
-            .lock()
-            .await
-            .values()
-            .cloned()
-            .collect();
-        for session in writable.into_iter().chain(read_only) {
-            if self.sessions.contains_session(session.id()) {
-                loaded.entry(session.id()).or_insert(session);
+        for contexts in [&self.session_contexts, &self.read_only_session_contexts] {
+            for (id, session) in contexts.lock().await.iter() {
+                loaded.entry(*id).or_insert_with(|| session.clone());
             }
         }
         loaded
@@ -1178,9 +1145,7 @@ impl AppState {
         .await
         .context("session create writer panicked")??;
         self.sessions
-            .summaries()
-            .into_iter()
-            .find(|session| session.id == metadata.id)
+            .summary(metadata.id)
             .ok_or_else(|| anyhow::anyhow!("session {} was not found", metadata.id))
     }
 
@@ -1717,9 +1682,7 @@ impl AppState {
 
             let mut summary = state
                 .sessions
-                .summaries()
-                .into_iter()
-                .find(|session| session.id == id)
+                .summary(id)
                 .ok_or_else(|| anyhow::anyhow!("session {id} was not found"))?;
             if let Some(context) = contexts.first() {
                 apply_live_session_counts(&mut summary, session_live_counts(context).await);
@@ -5051,6 +5014,15 @@ mod tests {
         };
         assert_eq!(color(&after, recording).as_deref(), Some("#9a5cd0"));
         assert_eq!(color(&after, other.id), None);
+        // Said by name too, for an agent to tell the person which window.
+        let named = |activity: &[crate::session::SessionActivity], id| {
+            activity
+                .iter()
+                .find(|entry| entry.id == id)
+                .unwrap()
+                .browser_color_name
+        };
+        assert_eq!(named(&after, recording), Some("purple"));
         // A browser opened before there were colours wears none.
         crate::browser::stand_in_for_a_running_browser(&data_dir, &main.to_string(), None);
         let unpainted = state.session_activity().await;

@@ -106,6 +106,7 @@
             </button>
           </span>
         </header>
+        <input class="session-sidebar-search" id="sessionSidebarSearch" type="search" aria-label="Search sessions by name or group" aria-controls="sessionSidebarList" aria-keyshortcuts="Meta+K Control+K" placeholder="Find session or group" autocomplete="off" spellcheck="false" />
         <ul class="session-sidebar-list" id="sessionSidebarList"></ul>
         <div class="session-sidebar-resizer" id="sessionSidebarResizer" role="separator" aria-orientation="vertical" aria-label="Resize session list" tabindex="0"></div>
       </nav>
@@ -2202,14 +2203,14 @@
         </header>
 
         <div class="modal-body">
-          <nav class="settings-tabs" role="tablist">
-            <button class="sub-tab active" data-settings-tab="runtime" type="button" role="tab" aria-selected="true">Runtime</button>
-            <button class="sub-tab" data-settings-tab="display" type="button" role="tab" aria-selected="false">Display</button>
-            <button class="sub-tab" data-settings-tab="shortcuts" type="button" role="tab" aria-selected="false">Shortcuts</button>
+          <nav class="settings-tabs" role="tablist" aria-labelledby="displaySettingsTitle">
+            <button class="sub-tab active" id="settingsRuntimeTab" data-settings-tab="runtime" type="button" role="tab" aria-controls="settingsRuntimePanel" aria-selected="true">Runtime</button>
+            <button class="sub-tab" id="settingsDisplayTab" data-settings-tab="display" type="button" role="tab" aria-controls="settingsDisplayPanel" tabindex="-1" aria-selected="false">Display</button>
+            <button class="sub-tab" id="settingsShortcutsTab" data-settings-tab="shortcuts" type="button" role="tab" aria-controls="settingsShortcutsPanel" tabindex="-1" aria-selected="false">Shortcuts</button>
           </nav>
 
           <div class="settings-panels">
-          <div class="display-settings-grid" data-settings-panel="runtime" role="tabpanel">
+          <div class="display-settings-grid" id="settingsRuntimePanel" data-settings-panel="runtime" role="tabpanel" aria-labelledby="settingsRuntimeTab">
             <section class="filter-group">
               <h3>Runtime</h3>
               <dl class="modal-list modal-list-compact">
@@ -2283,7 +2284,7 @@
               </dl>
             </section>
           </div>
-          <div class="display-settings-grid" data-settings-panel="display" role="tabpanel">
+          <div class="display-settings-grid" id="settingsDisplayPanel" data-settings-panel="display" role="tabpanel" aria-labelledby="settingsDisplayTab">
             <section class="filter-group">
               <h3>Appearance</h3>
               <label class="settings-field">
@@ -2305,9 +2306,9 @@
               </label>
 
               <label class="settings-field">
-                <span>Base text size (px)</span>
-                <input id="displaySizeInput" type="number" min="8" max="20" step="1" />
-                <small>Default: 12 px.</small>
+                <span>Text size (px)</span>
+                <input id="displaySizeInput" type="number" min="8" max="20" step="1" required aria-describedby="displaySizeHint" />
+                <small id="displaySizeHint">8–20 px (default 12)</small>
               </label>
 
               <p class="modal-copy" id="displaySettingsLoadStatus" role="status" aria-live="polite">Loading settings…</p>
@@ -2367,7 +2368,7 @@
               <p class="modal-copy">Highlights rows with passive findings unless manually tagged.</p>
             </section>
           </div>
-          <div class="settings-panel-plain" data-settings-panel="shortcuts" role="tabpanel">
+          <div class="settings-panel-plain" id="settingsShortcutsPanel" data-settings-panel="shortcuts" role="tabpanel" aria-labelledby="settingsShortcutsTab" tabindex="0">
             <section class="filter-group filter-group-wide">
               <div class="shortcut-reference" id="shortcutReference"></div>
             </section>

@@ -21,7 +21,7 @@ function fixture() {
     websocketPaneWidth: null, websocketStackHeight: null,
   };
   const context = loadFunctions([
-    "persistUiSettings", "snapshotUiSettings", "nextUiSettingsSnapshot",
+    "persistUiSettings", "snapshotUiSettings", "nextUiSettingsSnapshot", "flushUiSettingsOnUnload",
     "scheduleUiSettingsSave", "scheduleUiSettingsRetry", "updateUiSettingsServerRevision",
   ], {
     state, displaySettingsReady: true, pendingDisplaySettingsApply: null, uiSettingsClientId: "fixture-local", uiSettingsSaveVersion: 0,
@@ -96,6 +96,18 @@ test("valid preference acknowledgement clears dirty state and advances the revis
   assert.equal(f.appliedSnapshots.length, 0);
 });
 
+test("a leftover debounce timer cannot resend an acknowledged save on unload", async () => {
+  const f = fixture();
+  f.context.scheduleUiSettingsSave();
+  const saving = f.context.persistUiSettings();
+  f.succeed(0);
+  await saving;
+  assert.equal(f.timers.size, 1);
+  f.context.flushUiSettingsOnUnload();
+  f.runTimers();
+  assert.equal(f.requests.length, 1);
+});
+
 test("concurrent preference saves share one in-flight request", async () => {
   const f = fixture(), first = f.startSave(), second = f.context.persistUiSettings();
   assert.equal(f.requests.length, 1);
@@ -134,6 +146,8 @@ const invalidMetadata = [
   ["null revision", { server_revision: null }],
   ["string revision", { server_revision: "4" }],
   ["fractional revision", { server_revision: 4.5 }],
+  ["unsafe revision", { server_revision: Number.MAX_SAFE_INTEGER + 1 }],
+  ["unsafe client version", { server_revision: 4, client_version: Number.MAX_SAFE_INTEGER + 1 }],
   ["negative revision", { server_revision: -1 }],
   ["boolean revision", { server_revision: true }],
   ["null client ID", { server_revision: 4, client_id: null }],

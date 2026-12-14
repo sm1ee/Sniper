@@ -164,14 +164,18 @@ test("the Overview is the session on screen: its name, folder, numbers and what 
   assert.doesNotMatch(detail, /other\.example\.com/);
   // It is open: its TCP history is one tab away.
   assert.match(detail, /3 retained connections · Capture → TCP\./);
-  // The selected session keeps its own summary under the table.
+  // The table and its summary are built only when that view opens.
+  assert.equal(f.els.dashboardDetail.innerHTML, "");
+  assert.equal(f.els.dashboardSessionsBody.innerHTML, "");
+  f.state.sessionPageView = "all";
+  f.context.renderDashboard();
   assert.match(f.els.dashboardDetail.innerHTML, /<h3>Session other<\/h3>[^]*other\.example\.com/);
 });
 
 test("a session that recorded nothing says so, and no session shows nothing", () => {
   const empty = dashboardFixture([session("shown")]);
   empty.context.renderDashboard();
-  assert.equal(empty.els.sessionOverviewDetail.innerHTML, '<p class="dashboard-dim">Nothing recorded in this session yet.</p>');
+  assert.equal(empty.els.sessionOverviewDetail.innerHTML, '<p class="dashboard-dim">Nothing recorded yet.</p>');
   assert.match(empty.els.sessionOverviewTiles.innerHTML, /<div class="dashboard-tile-value">None yet<\/div><div class="dashboard-tile-label">Last HTTP capture<\/div>/);
   const none = dashboardFixture([], { shown: null });
   none.context.renderDashboard();
@@ -184,19 +188,21 @@ test("a session that recorded nothing says so, and no session shows nothing", ()
 
 test("a session not on screen is told to be opened for its TCP history", () => {
   const f = dashboardFixture([session("shown"), session("other", { tcp_connection_count: 1 })], { selected: "other" });
+  f.state.sessionPageView = "all";
   f.context.renderDashboard();
   assert.match(f.els.dashboardDetail.innerHTML, /1 retained connection · Open this session, then Capture → TCP\./);
 });
 
 test("the table names each session's group", () => {
   const f = dashboardFixture([session("shown", { group: "Shop <b" }), session("loose")]);
+  f.state.sessionPageView = "all";
   f.context.renderDashboard();
   const cells = [...f.els.dashboardSessionsBody.innerHTML.matchAll(/<td class="session-group-cell"([^>]*)>([^]*?)<\/td>/g)].map(match => match.slice(1, 3));
   // A long name is cut short in its cell and whole in its title.
   // A session in no group is in Default, as the list says.
   assert.deepEqual(cells, [[' title="Shop &lt;b"', "Shop &lt;b"], ["", '<span class="dashboard-dim">Default</span>']]);
   // The empty row spans the header, which has one column more.
-  assert.match(f.context.renderDashboard.toString(), /<td colspan="10">No sessions are available yet\.<\/td>/);
+  assert.match(f.context.renderDashboard.toString(), /<td colspan="10">No sessions yet\.<\/td>/);
 });
 
 test("renaming from the Overview edits the title, and the table row keeps its name", () => {
@@ -206,13 +212,17 @@ test("renaming from the Overview edits the title, and the table row keeps its na
   assert.equal(f.els.sessionOverviewName.innerHTML,
     '<input class="session-name-input" type="text" value="Typed &lt;so> far" aria-label="Rename session Session shown" spellcheck="false" autocomplete="off" />');
   assert.equal(f.context.wired, f.els.sessionOverviewName, "the field in the title is the editor");
+  f.state.sessionPageView = "all";
+  f.context.renderDashboard();
   assert.match(f.els.dashboardSessionsBody.innerHTML, /session-select-button[^>]*>Session shown</);
   assert.doesNotMatch(f.els.dashboardSessionsBody.innerHTML, /session-name-input/);
 });
 
 test("a rename in the table is not drawn in the title", () => {
   const f = dashboardFixture([session("shown")]);
+  f.context.renderDashboard();
   f.state.sessionRename = { id: "shown", draft: "Draft", pending: false, focus: true, place: "dashboard" };
+  f.state.sessionPageView = "all";
   f.context.renderDashboard();
   assert.equal(f.els.sessionOverviewName.innerHTML, "Session shown");
   assert.match(f.els.dashboardSessionsBody.innerHTML, /<input class="session-name-input"/);
@@ -322,4 +332,25 @@ test("the page keeps its tabs in place while a long list scrolls under them", ()
   assert.match(rule(".session-page > .sub-tabs"), /flex: 0 0 auto;/);
   assert.match(rule(".session-page > .dashboard-shell"), /flex: 1 1 auto;[^}]*height: auto;/);
   assert.match(css, /#sessionPageButton\[aria-pressed="true"\]\s*\{[^}]*color: var\(--point\);/);
+});
+
+test("background and Overview renders leave the table untouched until All sessions opens", () => {
+  const f = dashboardFixture([session("shown")]);
+  let sorts = 0, sidebars = 0;
+  f.context.getSortedSessions = () => { sorts++; return f.state.sessions; };
+  f.context.renderSessionSidebar = () => { sidebars++; };
+  f.state.activeTool = "proxy";
+  f.context.renderDashboard();
+  assert.equal(f.els.sessionOverviewName.innerHTML, "");
+  assert.equal(sidebars, 1);
+  f.state.activeTool = "dashboard";
+  f.context.renderDashboard();
+  assert.equal(f.els.sessionOverviewName.innerHTML, "Session shown");
+  assert.equal(sorts, 0);
+  f.state.sessions.push(session("latest"));
+  f.state.sessionPageView = "all";
+  f.context.renderDashboard();
+  assert.equal(sorts, 1);
+  assert.match(f.els.dashboardSessionsBody.innerHTML, /Session latest/);
+  assert.equal(sidebars, 3);
 });

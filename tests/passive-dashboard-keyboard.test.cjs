@@ -37,15 +37,33 @@ function fixture() {
     sessionPageView: "all",
   };
   const rendered = [], scrolled = [], actions = [];
+  function displayedRows() {
+    const items = state.sessionSortDir === "asc" ? state.sessions : [...state.sessions].reverse();
+    const rows = items.map(({ id }, i) => {
+      const button = node("BUTTON");
+      button.classes.add("session-select-button");
+      button.id = id;
+      return {
+        dataset: { id },
+        get previousElementSibling() { return rows[i - 1]; },
+        get nextElementSibling() { return rows[i + 1]; },
+        querySelector(selector) { assert.equal(selector, ".session-select-button"); return button; },
+        scrollIntoView(options) {
+          assert.equal(options.block, "nearest");
+          scrolled.push(id);
+        },
+      };
+    });
+    return rows;
+  }
   const els = {
     dashboardSessionsBody: {
       querySelector(selector) {
-        assert.equal(selector, `tr[data-id="${state.selectedSessionId}"]`);
-        return { scrollIntoView(options) {
-          assert.equal(options.block, "nearest");
-          scrolled.push(state.selectedSessionId);
-        } };
+        assert.equal(selector, "tr.selected");
+        return displayedRows().find(row => row.dataset.id === state.selectedSessionId);
       },
+      get firstElementChild() { return displayedRows()[0]; },
+      get lastElementChild() { return displayedRows().at(-1); },
     },
   };
   for (const key of ["displaySettingsModal", "filterModal", "curlImportModal"]) {
@@ -63,7 +81,7 @@ function fixture() {
   };
   const action = name => () => { actions.push(name); };
   const context = loadFunctions([
-    "getSortedSessions", "moveSessionSelection", "clamp", "isEditableTarget",
+    "moveSessionSelection", "isEditableTarget",
     "isModalVisible", "getActiveModalAction", "onBrowserMenuKeydown",
   ], {
     state, els, document, HTMLElement, activeConfirmDialog: null, browserMenu: null,
@@ -158,6 +176,15 @@ for (const key of ["ArrowUp", "ArrowDown"]) {
     }
   });
 
+  test(`${key} on a session name moves focus with selection`, () => {
+    const f = fixture();
+    const button = f.node("BUTTON");
+    button.classes.add("session-select-button");
+    assert.equal(f.key(key, button).defaultPrevented, true);
+    assert.equal(f.document.activeElement.id, f.sessions[key === "ArrowDown" ? 2 : 0].id);
+    assert.equal(f.state.selectedSessionId, f.document.activeElement.id);
+  });
+
   test(`${key} clamps at the Dashboard boundary without wrapping`, () => {
     const f = fixture();
     const expected = f.sessions[key === "ArrowDown" ? 2 : 0].id;
@@ -228,3 +255,32 @@ for (const key of ["ArrowUp", "ArrowDown"]) {
     }
   });
 }
+
+test("the session shortcut opens a hidden sidebar and selects the query", () => {
+  const f = fixture();
+  const search = f.els.sessionSidebarSearch = f.node("INPUT");
+  let selected = 0, opened = 0;
+  search.select = () => selected++;
+  f.state.sessionSidebarHidden = true;
+  f.context.toggleSessionSidebar = () => { f.state.sessionSidebarHidden = false; opened++; };
+  assert.equal(f.key("k", f.node(), { metaKey: true }).defaultPrevented, true);
+  assert.equal(f.document.activeElement, search);
+  assert.equal(f.key("ㅏ", search, { ctrlKey: true, code: "KeyK" }).defaultPrevented, true);
+  assert.equal(opened, 1);
+  assert.equal(selected, 2);
+  assertUnchanged(f);
+});
+
+test("the session shortcut leaves editors, dialogs and IME composition alone", () => {
+  const f = fixture();
+  f.els.sessionSidebarSearch = { focus: assert.fail, select: assert.fail };
+  for (const target of [f.node("INPUT"), f.node("TEXTAREA"), Object.assign(f.node(), { isContentEditable: true })]) {
+    assert.equal(f.key("k", target, { ctrlKey: true }).defaultPrevented, false);
+  }
+  for (const modifiers of [{ isComposing: true }, { keyCode: 229 }, { altKey: true }, { shiftKey: true }]) {
+    assert.equal(f.key("k", f.node(), { ctrlKey: true, ...modifiers }).defaultPrevented, false);
+  }
+  f.context.activeConfirmDialog = { close: assert.fail };
+  assert.equal(f.key("k", f.node(), { metaKey: true }).defaultPrevented, false);
+  assertUnchanged(f);
+});

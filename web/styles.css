@@ -1299,6 +1299,31 @@ summary {
   box-shadow: 0 0 0 1px var(--point-soft);
 }
 
+.session-sidebar-search {
+  flex: none;
+  min-width: 0;
+  width: auto;
+  margin: 2px 8px 4px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-code);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-sm);
+}
+
+.session-sidebar-search:focus {
+  border-color: var(--point-border);
+  outline: 1px solid var(--point-soft);
+}
+
+.session-sidebar-empty {
+  padding: 8px;
+  color: var(--text-dim);
+  font-size: var(--font-sm);
+}
+
 .session-sidebar-list {
   flex: 1 1 auto;
   min-height: 0;
@@ -1651,6 +1676,7 @@ summary {
 
 /* A pin beside the row, in the place of its mark. It shows under the
    pointer: a click pins the session, or lets a pinned one go. */
+.session-sidebar-result,
 .session-sidebar-list li[data-drag-session] {
   position: relative;
 }
@@ -2602,6 +2628,10 @@ summary {
   color: var(--text-soft);
   font-size: var(--font-xs);
   cursor: pointer;
+}
+
+.browser-menu-share .switch {
+  margin-left: auto;
 }
 
 .scope-pill:hover {

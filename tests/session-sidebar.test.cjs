@@ -46,7 +46,7 @@ function fixture({ sessions, activeId, hidden = false, names = [], globals = {} 
     currentSessionId: () => state.activeSession?.id || null,
     escapeHtml: value => String(value).replace(/[&<>"]/g, char => `&#${char.charCodeAt(0)};`),
     wireSessionRenameInput() {},
-    renderSessionFeed() {},
+    renderSessionFeed() { context.renderSessionSidebar(); },
     loadSessions: options => { reloads.push(options); return new Promise(() => {}); },
     ...globals,
   });
@@ -847,6 +847,14 @@ test("choosing an order sorts the list and saves the choice", () => {
   assert.deepEqual(f.calls, ["render", "save", "closed"]);
 });
 
+test("choosing the current order closes the menu without a redraw or write", () => {
+  const f = sortFixture("name");
+  f.context.showSessionViewMenu(f.anchor);
+  f.calls.length = 0;
+  f.choose({ sort: "name" });
+  assert.deepEqual(f.calls, ["closed"]);
+});
+
 // Under the orders, what a row says under its name: any of them, or none.
 test("the list's menu offers what a row shows under its name, and marks what it shows now", () => {
   const f = sortFixture();
@@ -1168,8 +1176,8 @@ test("a row begins with what the session is doing: a job running, one that ended
   // When HTTP capture is paused, a fed session shows the amber paused dot instead of green.
   f.state.sessionActivity.set("main", activity({ active: true, capturePaused: true }));
   f.state.sessionActivity.set("port", activity({ port: 18081, portOpen: true, capturePaused: true }));
-  assert.deepEqual(status("main"), [" paused", ' title="The proxy listener is pointed at this session, but HTTP capture is paused"']);
-  assert.deepEqual(status("port"), [" paused", ' title="This session\'s port is open, but HTTP capture is paused"']);
+  assert.deepEqual(status("main"), [" paused", ' title="Main proxy · Capture paused"']);
+  assert.deepEqual(status("port"), [" paused", ' title="Session port · Capture paused"']);
   // Running/finished jobs still take priority over paused capture.
   f.state.sessionActivity.set("busy", activity({ port: 18082, portOpen: true, running: ["fuzzer"], capturePaused: true }));
   assert.deepEqual(status("busy"), [" running", ' title="Running: Fuzzer"']);
@@ -1224,7 +1232,7 @@ test("a row shows that a browser Sniper opened is sending to the session, before
   assert.equal(f.state.sessionActivity.get("a").browser, true);
   assert.equal(f.state.sessionActivity.get("b").browser, false, "nothing said is no browser");
   // The globe wears the colour of the browser's window.
-  assert.match(rowsNow().a, /<span class="session-sidebar-browser" style="--browser-color: #917608" title="A browser opened from Sniper sends its traffic here"><\/span><span class="session-sidebar-port"[^>]*>:8080<\/span>/);
+  assert.match(rowsNow().a, /<span class="session-sidebar-browser" style="--browser-color: #917608" title="Sniper browser connected"><\/span><span class="session-sidebar-port"[^>]*>:8080<\/span>/);
   assert.match(rowsNow().a, /aria-label="Session a, proxy :8080, browser open"/);
   assert.doesNotMatch(rowsNow().b, /session-sidebar-browser|browser open/);
   // Only a colour written as the server writes one reaches the attribute.
@@ -1300,4 +1308,174 @@ test("a row has a pin beside it that shows under the pointer, and says whether t
   assert.match(css, /^\.session-sidebar-list li:hover > \.session-sidebar-pin,\n\.session-sidebar-pin:focus-visible \{\s*opacity: 1;/m);
   // Under the pointer the pin takes the place of the mark.
   assert.match(css, /^\.session-sidebar-list li:hover > \.session-sidebar-row > \.session-sidebar-status \{\s*visibility: hidden;/m);
+});
+
+test("folded sections never format their rows and a hidden active row leaves a tab stop", () => {
+  const f = fixture({ sessions: [
+    session("open", "02", { group: "Hidden" }), session("visible", "01"), session("pin", "03"),
+  ], activeId: "open" });
+  f.state.sessionPinned = ["pin"];
+  f.state.sessionGroupsCollapsed = ["Hidden"];
+  f.state.sessionSectionsCollapsed = ["pinned"];
+  const formatted = [], format = f.context.sessionSidebarRow;
+  f.context.sessionSidebarRow = (...args) => { formatted.push(args[0].id); return format(...args); };
+  const first = { tabIndex: -1 };
+  f.els.sessionSidebarList.querySelector = selector => selector === ".session-sidebar-row" ? first : null;
+  f.context.renderSessionSidebar();
+  assert.deepEqual(formatted, ["visible"]);
+  assert.equal(first.tabIndex, 0);
+  f.state.sessionSectionsCollapsed.push("sessions");
+  f.context.renderSessionSidebar();
+  assert.deepEqual(formatted, ["visible"]);
+});
+
+test("a local search finds pinned and folded sessions in order without changing folders", () => {
+  const f = fixture({ sessions: [
+    session("one", "01", { group: "팀 <A>" }), session("two", "02", { group: "팀 <A>" }),
+    session("three", "03", { name: "팀 Notes" }), session("unrelated", "04"),
+  ], activeId: "unrelated" });
+  const { state, els, context } = f;
+  state.sessionPinned = ["one"];
+  state.sessionSectionsCollapsed = ["sessions", "pinned"];
+  state.sessionGroupsCollapsed = ["팀 <A>"];
+  els.sessionSidebarSearch = { value: "" };
+  context.renderSessionSidebar();
+  const initial = els.sessionSidebarList.innerHTML;
+  const search = value => {
+    els.sessionSidebarSearch.value = value;
+    context.renderSessionSidebar();
+    return els.sessionSidebarList.innerHTML;
+  };
+  const results = search("  팀 ");
+  assert.deepEqual(rows(results), ["one", "three", "two"]);
+  assert.doesNotMatch(results, /data-drag-|draggable|<A>/);
+  assert.match(results, /팀 &#60;A&#62;/);
+  assert.match(results, /data-pin="one"[^>]*aria-pressed="true"/);
+  assert.deepEqual(rows(search("nOtEs")), ["three"]);
+  assert.deepEqual(rows(search("<a>")), ["one", "two"]);
+  assert.match(search("absent"), /role="status">No matching sessions/);
+  assert.equal(search(""), initial);
+  assert.deepEqual(state.sessionSectionsCollapsed, ["sessions", "pinned"]);
+  assert.deepEqual(state.sessionGroupsCollapsed, ["팀 <A>"]);
+  assert.equal(f.reloads.length, 0);
+});
+
+test("search navigation handles composition, repeated Enter, keyboard focus and clearing", () => {
+  const f = fixture({ sessions: [session("a", "01")], activeId: "a", names: ["onSessionSearchKeydown"] });
+  const calls = [];
+  const results = [0, 1].map(id => ({ click: () => calls.push(["open", id]), focus: () => calls.push(["focus", id]) }));
+  const search = f.els.sessionSidebarSearch = { value: "세션" };
+  f.els.sessionSidebarList.querySelectorAll = () => results;
+  const press = (key, extra = {}) => f.context.onSessionSearchKeydown({ key, preventDefault() {}, ...extra });
+  press("Enter", { isComposing: true });
+  press("Enter", { keyCode: 229 });
+  press("Escape", { isComposing: true });
+  assert.equal(search.value, "세션");
+  press("Enter", { repeat: true });
+  press("ArrowDown", { ctrlKey: true });
+  assert.deepEqual(calls, []);
+  press("ArrowDown");
+  press("ArrowUp");
+  press("Enter");
+  press("Escape");
+  assert.equal(search.value, "");
+  press("Enter");
+  results.length = 0;
+  search.value = "none";
+  press("ArrowUp");
+  press("Enter");
+  assert.deepEqual(calls, [["focus", 0], ["focus", 1], ["open", 0]]);
+});
+
+test("unchanged activity skips formatting, but visible changes and failed list refreshes are not lost", () => {
+  const f = fixture({ sessions: [session("a", "01"), session("b", "02")], activeId: "a" });
+  let rowsDrawn = 0;
+  const render = f.context.renderSessionSidebar;
+  f.context.renderSessionSidebar = () => { rowsDrawn++; render(); };
+  const items = f.state.sessions.map(({ id, name }) => ({ id, name }));
+  const poll = () => f.context.applySessionActivity(items);
+  poll();
+  items.reverse();
+  poll();
+  assert.equal(rowsDrawn, 1);
+  const changes = [
+    { held: 1 }, { browser: true }, { browser_color: "#abcdef" }, { capture_paused: true },
+    { tcp: [{ local_port: 1234, target: "example.com", running: true }] },
+    { tcp: [{ local_port: 1234, target: "example.com", running: false }] },
+    { running: ["scan"] }, { running: [] },
+  ];
+  for (const change of changes) {
+    const before = rowsDrawn;
+    Object.assign(items[0], change);
+    poll();
+    poll();
+    assert.equal(rowsDrawn, before + 1);
+  }
+  items[0].name = "Updated";
+  poll();
+  f.context.sessionListRefresh = null;
+  poll();
+  assert.equal(f.reloads.length, 2, "a missing list update is retried even on a quiet poll");
+});
+
+test("a search remembers the scroll position until Escape or the native clear button", () => {
+  const f = fixture({ sessions: [session("a", "01"), session("b", "02")], activeId: "a", names: ["onSessionSearchKeydown"] });
+  const search = f.els.sessionSidebarSearch = { value: "" };
+  const list = f.els.sessionSidebarList;
+  f.context.renderSessionSidebar();
+  for (const escape of [true, false]) {
+    list.scrollTop = 625;
+    search.value = "a";
+    f.context.renderSessionSidebar();
+    list.scrollTop = 0;
+    search.value = "absent";
+    f.context.renderSessionSidebar();
+    if (escape) f.context.onSessionSearchKeydown({ key: "Escape", preventDefault() {} });
+    else {
+      search.value = "";
+      f.context.renderSessionSidebar();
+    }
+    assert.equal(list.scrollTop, 625);
+    assert.equal(f.state.sessionSidebarScrollTop, null);
+  }
+});
+
+test("activity updates only changed visible buttons and preserves a pending click", () => {
+  const f = fixture({ sessions: [session("a", "01"), session("b", "02"), session("c", "03")], activeId: "a" });
+  const entries = f.state.sessions.map(({ id, name }) => ({ id, name }));
+  f.context.applySessionActivity(entries);
+  const drawn = [];
+  const list = f.els.sessionSidebarList;
+  const buttons = ["a", "b"].map(id => ({
+    ...element(), dataset: { id }, disabled: id === "b",
+    replaceChildren(text) { drawn.push([id, text]); },
+  }));
+  list.childElementCount = 1;
+  list.querySelectorAll = () => buttons;
+  f.context.document.activeElement = buttons[1];
+  f.context.document.createElement = tag => {
+    assert.equal(tag, "template");
+    const template = { content: { querySelector: () => ({
+      childNodes: [template.innerHTML],
+      getAttribute: () => template.innerHTML.match(/aria-label="([^"]+)"/)[1],
+    }) } };
+    return template;
+  };
+  const full = list.innerHTML;
+  entries[1].held = 3;
+  entries[2].held = 5;
+  f.context.applySessionActivity(entries);
+  assert.equal(list.innerHTML, full);
+  assert.equal(f.context.document.activeElement, buttons[1]);
+  assert.equal(buttons[1].disabled, true);
+  assert.deepEqual(drawn.map(([id]) => id), ["b"]);
+  assert.match(buttons[1].getAttribute("aria-label"), /3 held/);
+  assert.match(drawn[0][1], /3 held/);
+  entries[0].held = 2;
+  entries[1].held = 0;
+  f.context.applySessionActivity(entries);
+  assert.deepEqual(drawn.map(([id]) => id), ["b", "a", "b"]);
+  assert.doesNotMatch(buttons[1].getAttribute("aria-label"), /held/);
+  f.context.renderSessionSidebar();
+  assert.match(list.innerHTML, /5 held/);
 });

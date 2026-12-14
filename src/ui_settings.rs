@@ -3,11 +3,12 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -334,6 +335,10 @@ pub struct BrowserSettingsSnapshot {
     /// must be dropped, not fail the parse and discard every other setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preferred: Option<String>,
+    /// A session's own browser starts with the cookies of the main profile of
+    /// the same browser; see `LaunchContext::share_sign_ins`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub share_sign_ins: bool,
 }
 
 impl BrowserSettingsSnapshot {
@@ -343,11 +348,12 @@ impl BrowserSettingsSnapshot {
                 .preferred
                 .map(|name| name.trim().to_ascii_lowercase())
                 .filter(|name| crate::browser::BrowserKind::parse(name).is_some()),
+            share_sign_ins: self.share_sign_ins,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.preferred.is_none()
+        self.preferred.is_none() && !self.share_sign_ins
     }
 }
 
@@ -623,8 +629,8 @@ impl AppUiSettingsSnapshot {
 
 pub struct AppUiSettingsStore {
     path: PathBuf,
-    inner: RwLock<AppUiSettingsSnapshot>,
-    write_lock: tokio::sync::Mutex<()>,
+    inner: Arc<RwLock<AppUiSettingsSnapshot>>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl AppUiSettingsStore {
@@ -632,8 +638,8 @@ impl AppUiSettingsStore {
         let snapshot = load_ui_settings_snapshot(data_dir)?;
         Ok(Self {
             path: ui_settings_path(data_dir),
-            inner: RwLock::new(snapshot),
-            write_lock: tokio::sync::Mutex::new(()),
+            inner: Arc::new(RwLock::new(snapshot)),
+            write_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -645,31 +651,29 @@ impl AppUiSettingsStore {
         &self,
         snapshot: AppUiSettingsSnapshot,
     ) -> Result<AppUiSettingsSnapshot> {
-        let _write_guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let next = snapshot.sanitized();
         let next = {
             let current = self.inner.read().await;
             let same_client = !next.client_id.is_empty() && next.client_id == current.client_id;
-            if same_client {
-                if next.client_version <= current.client_version {
-                    return Ok(current.clone());
-                }
-            } else if next.server_revision < current.server_revision {
+            // Only a later edit from this same window can have an older
+            // baseline. No window could have loaded a future revision.
+            if next.server_revision > current.server_revision
+                || (same_client && next.client_version <= current.client_version)
+                || (!same_client && next.server_revision != current.server_revision)
+            {
                 return Ok(current.clone());
             }
             let mut next = next;
             // Whatever the client sent for a server-owned setting is ignored.
             next.browser = current.browser.clone();
-            next.server_revision = current.server_revision.saturating_add(1).max(1);
+            next.server_revision = current
+                .server_revision
+                .checked_add(1)
+                .context("UI settings revision is exhausted")?;
             next
         };
-        let path = self.path.clone();
-        let persisted = next.clone();
-        tokio::task::spawn_blocking(move || persist_ui_settings(&path, &persisted))
-            .await
-            .context("UI settings writer task failed")??;
-        *self.inner.write().await = next.clone();
-        Ok(next)
+        self.commit(next, write_guard).await
     }
 
     /// Change the preferred browser without going through a whole-snapshot replace,
@@ -681,17 +685,47 @@ impl AppUiSettingsStore {
     /// bumping it would make a UI that loaded a moment ago look stale: its next save,
     /// a column width or a filter, would be refused and replaced by the server copy.
     pub async fn set_browser_preferred(&self, preferred: Option<String>) -> Result<Option<String>> {
-        let _write_guard = self.write_lock.lock().await;
-        let preferred = BrowserSettingsSnapshot { preferred }.sanitized().preferred;
+        let write_guard = self.write_lock.clone().lock_owned().await;
+        let preferred = BrowserSettingsSnapshot {
+            preferred,
+            ..Default::default()
+        }
+        .sanitized()
+        .preferred;
         let mut next = self.inner.read().await.clone();
-        next.browser.preferred = preferred.clone();
+        next.browser.preferred = preferred;
+        Ok(self.commit(next, write_guard).await?.browser.preferred)
+    }
+
+    /// Turn sign-in sharing on or off, kept as the preferred browser is: a
+    /// whole-snapshot save from the UI cannot change it, and the revision stays.
+    pub async fn set_browser_share_sign_ins(&self, enabled: bool) -> Result<bool> {
+        let write_guard = self.write_lock.clone().lock_owned().await;
+        let mut next = self.inner.read().await.clone();
+        next.browser.share_sign_ins = enabled;
+        Ok(self.commit(next, write_guard).await?.browser.share_sign_ins)
+    }
+
+    async fn commit(
+        &self,
+        next: AppUiSettingsSnapshot,
+        write_guard: OwnedMutexGuard<()>,
+    ) -> Result<AppUiSettingsSnapshot> {
         let path = self.path.clone();
-        let persisted = next.clone();
-        tokio::task::spawn_blocking(move || persist_ui_settings(&path, &persisted))
-            .await
-            .context("UI settings writer task failed")??;
-        *self.inner.write().await = next;
-        Ok(preferred)
+        let inner = Arc::clone(&self.inner);
+        // A disconnected request drops only the waiter. The writer keeps
+        // exclusive ownership through rename, publication and directory sync.
+        tokio::task::spawn_blocking(move || {
+            let _write_guard = write_guard;
+            replace_ui_settings_file(&path, &next)?;
+            // Even if directory sync fails, the new revision is visible and
+            // the following edit must start from it.
+            *inner.blocking_write() = next.clone();
+            sync_ui_settings_directory(&path)?;
+            Ok(next)
+        })
+        .await
+        .context("UI settings writer task failed")?
     }
 }
 
@@ -719,7 +753,8 @@ fn load_ui_settings_snapshot(data_dir: &Path) -> Result<AppUiSettingsSnapshot> {
             })
             .or_else(|error| {
                 warn!(
-                    ?error,
+                    line = error.line(),
+                    column = error.column(),
                     path = %path.display(),
                     "discarding corrupt ui settings"
                 );
@@ -733,7 +768,7 @@ fn load_ui_settings_snapshot(data_dir: &Path) -> Result<AppUiSettingsSnapshot> {
             persist_ui_settings(&path, &snapshot)?;
             Ok(snapshot)
         }
-        Err(error) if path.exists() => {
+        Err(error) if path.is_dir() => {
             warn!(
                 ?error,
                 path = %path.display(),
@@ -751,6 +786,11 @@ fn load_ui_settings_snapshot(data_dir: &Path) -> Result<AppUiSettingsSnapshot> {
 }
 
 fn persist_ui_settings(path: &Path, snapshot: &AppUiSettingsSnapshot) -> Result<()> {
+    replace_ui_settings_file(path, snapshot)?;
+    sync_ui_settings_directory(path)
+}
+
+fn replace_ui_settings_file(path: &Path, snapshot: &AppUiSettingsSnapshot) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| {
             format!(
@@ -788,6 +828,10 @@ fn persist_ui_settings(path: &Path, snapshot: &AppUiSettingsSnapshot) -> Result<
         )
     })?;
     tmp_guard.0 = None;
+    Ok(())
+}
+
+fn sync_ui_settings_directory(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         sync_directory(parent, "ui settings directory")?;
     }
@@ -1180,6 +1224,151 @@ mod tests {
                     vec![super::UI_SETTINGS_FILE]
                 );
             }
+        }
+    }
+
+    async fn wait_for_first_replacement(path: &Path) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let bytes = std::fs::read(path).unwrap();
+                let disk: AppUiSettingsSnapshot = serde_json::from_slice(&bytes).unwrap();
+                if disk.browser.preferred.is_some() || disk.server_revision == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ui_settings_cancelled_waiter_cannot_undo_a_visible_save() {
+        for browser_change in [false, true] {
+            let dir = TestDataDir::new();
+            let store = std::sync::Arc::new(AppUiSettingsStore::load_or_create(&dir.0).unwrap());
+            let mut edit = store.snapshot().await;
+            edit.display_settings.theme = "paper".into();
+            let reader = store.inner.read().await;
+            let writer = tokio::spawn({
+                let store = store.clone();
+                async move {
+                    if browser_change {
+                        store
+                            .set_browser_preferred(Some("chrome".into()))
+                            .await
+                            .unwrap();
+                    } else {
+                        store.replace_snapshot(edit).await.unwrap();
+                    }
+                }
+            });
+            // Hold a reader past rename, then disconnect while publication waits.
+            wait_for_first_replacement(&store.path).await;
+            writer.abort();
+            assert!(writer.await.unwrap_err().is_cancelled());
+            drop(reader);
+            // A later edit must start from the committed copy, even across a restart.
+            if browser_change {
+                let mut later = AppUiSettingsSnapshot::default();
+                later.display_settings.theme = "paper".into();
+                store.replace_snapshot(later).await.unwrap();
+            } else {
+                store
+                    .set_browser_preferred(Some("chrome".into()))
+                    .await
+                    .unwrap();
+            }
+            let live = store.snapshot().await;
+            drop(store);
+            let restarted = AppUiSettingsStore::load_or_create(&dir.0).unwrap();
+            for saved in [live, restarted.snapshot().await] {
+                assert_eq!(saved.display_settings.theme, "paper");
+                assert_eq!(saved.browser.preferred.as_deref(), Some("chrome"));
+                assert_eq!(saved.server_revision, 1);
+            }
+        }
+    }
+
+    // A window that loaded before the switch was turned on saves its whole
+    // snapshot later; that save must not turn it off again.
+    #[tokio::test]
+    async fn sharing_sign_ins_is_off_until_set_and_a_ui_save_keeps_it() {
+        let dir = TestDataDir::new();
+        let store = AppUiSettingsStore::load_or_create(&dir.0).unwrap();
+        let mut loaded = store.snapshot().await;
+        assert!(!loaded.browser.share_sign_ins);
+
+        assert!(store.set_browser_share_sign_ins(true).await.unwrap());
+        loaded.display_settings.theme = "paper".into();
+        let saved = store.replace_snapshot(loaded).await.unwrap();
+
+        assert_eq!(saved.display_settings.theme, "paper");
+        assert!(saved.browser.share_sign_ins);
+        drop(store);
+        let restarted = AppUiSettingsStore::load_or_create(&dir.0).unwrap();
+        assert!(restarted.snapshot().await.browser.share_sign_ins);
+        assert!(!restarted.set_browser_share_sign_ins(false).await.unwrap());
+        assert!(!restarted.snapshot().await.browser.share_sign_ins);
+    }
+
+    #[tokio::test]
+    async fn ui_settings_failed_directory_sync_keeps_the_visible_revision() {
+        let root = TestDataDir::new();
+        let dir = root.0.join("settings");
+        let moved = root.0.join("moved");
+        let store = std::sync::Arc::new(AppUiSettingsStore::load_or_create(&dir).unwrap());
+        let mut edit = store.snapshot().await;
+        edit.display_settings.theme = "paper".into();
+        let reader = store.inner.read().await;
+        let writer = tokio::spawn({
+            let store = store.clone();
+            async move { store.replace_snapshot(edit).await }
+        });
+        wait_for_first_replacement(&store.path).await;
+        // The file is in place. Make the directory unavailable only for sync.
+        std::fs::rename(&dir, &moved).unwrap();
+        drop(reader);
+        let error = writer.await.unwrap().unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("failed to sync ui settings directory"));
+        std::fs::rename(moved, &dir).unwrap();
+        let stale = store
+            .replace_snapshot(AppUiSettingsSnapshot::default())
+            .await
+            .unwrap();
+        assert_eq!(stale.server_revision, 1);
+        assert_eq!(stale.display_settings.theme, "paper");
+        let restarted = AppUiSettingsStore::load_or_create(&dir).unwrap();
+        assert_eq!(
+            serde_json::to_value(restarted.snapshot().await).unwrap(),
+            serde_json::to_value(stale).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn ui_settings_never_accepts_a_future_revision_or_reuses_an_exhausted_one() {
+        for revision in [7, u64::MAX] {
+            let dir = TestDataDir::new();
+            let path = dir.0.join(super::UI_SETTINGS_FILE);
+            let original = saved_settings_fixture(serde_json::json!({"server_revision": revision}));
+            std::fs::write(&path, &original).unwrap();
+            let store = AppUiSettingsStore::load_or_create(&dir.0).unwrap();
+            let incoming = AppUiSettingsSnapshot {
+                client_id: "other-window".into(),
+                client_version: 1,
+                server_revision: u64::MAX,
+                ..Default::default()
+            };
+            let result = store.replace_snapshot(incoming).await;
+            if revision == u64::MAX {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().server_revision, revision);
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(store.snapshot().await.server_revision, revision);
         }
     }
 

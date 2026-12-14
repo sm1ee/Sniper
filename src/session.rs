@@ -138,7 +138,7 @@ pub struct SessionListing {
 }
 
 /// What a session is doing now, for the session list beside the workspace.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct SessionActivity {
     pub id: Uuid,
     pub name: String,
@@ -161,6 +161,9 @@ pub struct SessionActivity {
     /// wears none, such as a browser opened before Sniper gave colours.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_color: Option<String>,
+    /// Its name, such as `green`, when Sniper gave it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_color_name: Option<&'static str>,
     /// The session's TCP and UDP listeners that are on, in the order it
     /// keeps them. None of a session nothing reaches is listed: it runs none.
     pub tcp: Vec<SessionTcpListener>,
@@ -2069,7 +2072,7 @@ impl SessionRegistry {
                         path = %registry_path.display(),
                         "discarding corrupt session registry"
                     );
-                    move_corrupt_session_file_aside(&root_dir, &registry_path, "registry");
+                    move_corrupt_session_file_aside(&registry_path, "registry")?;
                     repair_registry = true;
                     rebuild_registry_from_session_dirs(
                         &root_dir,
@@ -2107,7 +2110,7 @@ impl SessionRegistry {
                     path = %registry_path.display(),
                     "discarding invalid session registry path"
                 );
-                move_corrupt_session_file_aside(&root_dir, &registry_path, "registry");
+                move_corrupt_session_file_aside(&registry_path, "registry")?;
                 repair_registry = true;
                 rebuild_registry_from_session_dirs(&root_dir, max_entries, max_transaction_entries)?
             }
@@ -2196,35 +2199,50 @@ impl SessionRegistry {
         Ok((this, active_context))
     }
 
-    pub fn summaries(&self) -> Vec<SessionSummary> {
-        self.listings()
+    // Sort references so a poll never copies overviews or builds storage paths.
+    fn ordered_sessions<T>(&self, project: impl Fn(&SessionMetadata, bool) -> T) -> Vec<T> {
+        let registry = self.inner.read().expect("session registry lock poisoned");
+        let mut sessions = registry.sessions.iter().collect::<Vec<_>>();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.last_opened_at));
+        sessions
             .into_iter()
-            .map(|listing| listing.summary)
+            .map(|session| project(session, session.id == registry.active_session_id))
             .collect()
     }
 
-    /// Sessions newest opened first, each with the overview its last save kept.
-    pub fn listings(&self) -> Vec<SessionListing> {
+    fn summary_for(&self, metadata: &SessionMetadata, active: bool) -> SessionSummary {
+        session_summary(metadata, &session_dir(&self.root_dir, metadata.id), active)
+    }
+
+    pub(crate) fn summary(&self, id: Uuid) -> Option<SessionSummary> {
         let registry = self.inner.read().expect("session registry lock poisoned");
-        let active_id = registry.active_session_id;
-        let mut sessions = registry
-            .sessions
-            .iter()
-            .map(|metadata| SessionListing {
-                summary: session_summary(
-                    metadata,
-                    &session_dir(&self.root_dir, metadata.id),
-                    metadata.id == active_id,
-                ),
-                overview: metadata.overview.clone(),
-                storage_bytes: 0,
-                tcp_connection_count: None,
-                created_by: metadata.created_by.clone(),
-                group: metadata.group.clone(),
-            })
-            .collect::<Vec<_>>();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.summary.last_opened_at));
-        sessions
+        let metadata = registry.sessions.iter().find(|session| session.id == id)?;
+        Some(self.summary_for(metadata, id == registry.active_session_id))
+    }
+
+    pub fn summaries(&self) -> Vec<SessionSummary> {
+        self.ordered_sessions(|metadata, active| self.summary_for(metadata, active))
+    }
+
+    pub(crate) fn activity_rows(&self) -> Vec<SessionActivity> {
+        self.ordered_sessions(|metadata, active| SessionActivity {
+            id: metadata.id,
+            name: metadata.name.clone(),
+            group: metadata.group.clone(),
+            active,
+            ..Default::default()
+        })
+    }
+
+    pub fn listings(&self) -> Vec<SessionListing> {
+        self.ordered_sessions(|metadata, active| SessionListing {
+            summary: self.summary_for(metadata, active),
+            overview: metadata.overview.clone(),
+            storage_bytes: 0,
+            tcp_connection_count: None,
+            created_by: metadata.created_by.clone(),
+            group: metadata.group.clone(),
+        })
     }
 
     pub fn active_session_id(&self) -> Uuid {
@@ -4143,88 +4161,99 @@ fn write_transactions_file(
     Ok(locators)
 }
 
-/// Reads the standalone state file, but only when it is at least as new as
-/// snapshot.json. Both are written by the same full persist (snapshot.json
-/// first), so state.json is normally the newer one; a build from before the split
-/// writes only snapshot.json, so after a downgrade the embedded copy is newer and
-/// has to win. Returns `None` when the file is absent, stale or unusable.
+/// A read failure is not proof of corruption. Falling back on an I/O error
+/// could replace a perfectly good file with defaults on the next save.
+fn read_session_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    mode: SessionSnapshotLoadMode,
+) -> Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) if path.is_dir() => None,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read session {label} {}", path.display()))
+        }
+    };
+    if let Some(bytes) = bytes {
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => return Ok(Some(value)),
+            Err(error) => warn!(
+                path = %path.display(), line = error.line(), column = error.column(),
+                "ignoring corrupt session JSON"
+            ),
+        }
+    } else {
+        warn!(path = %path.display(), "ignoring directory in place of session JSON");
+    }
+    if mode == SessionSnapshotLoadMode::Writable {
+        move_corrupt_session_file_aside(path, label)?;
+    }
+    Ok(None)
+}
+
+/// A full save writes snapshot.json first and state.json second. An older
+/// build writes only snapshot.json, so after a downgrade it may be newer.
 fn read_state_file(
     storage_dir: &Path,
     mode: SessionSnapshotLoadMode,
-) -> Option<StoredSessionSnapshot> {
+) -> Result<Option<StoredSessionSnapshot>> {
     let path = state_path(storage_dir);
-    let state_modified = fs::metadata(&path).ok()?.modified().ok();
-    let snapshot_modified = fs::metadata(snapshot_path(storage_dir))
-        .ok()
-        .and_then(|metadata| metadata.modified().ok());
-    if let (Some(state), Some(snapshot)) = (state_modified, snapshot_modified) {
-        if state < snapshot {
-            warn!(
-                path = %path.display(),
-                "ignoring state file older than the session snapshot"
-            );
-            return None;
-        }
+    let modified = |path: &Path| match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.modified()?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let Some(state) = modified(&path).context("failed to inspect session state")? else {
+        return Ok(None);
+    };
+    if modified(&snapshot_path(storage_dir))
+        .context("failed to inspect session snapshot")?
+        .is_some_and(|snapshot| state < snapshot)
+    {
+        warn!(path = %path.display(), "ignoring state file older than the session snapshot");
+        return Ok(None);
     }
-    match fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(state) => Some(state),
-            Err(error) => {
-                warn!(?error, path = %path.display(), "discarding corrupt state file");
-                if mode == SessionSnapshotLoadMode::Writable {
-                    move_corrupt_session_file_aside(storage_dir, &path, "state");
-                }
-                None
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            warn!(?error, path = %path.display(), "discarding unreadable state file");
-            if mode == SessionSnapshotLoadMode::Writable {
-                move_corrupt_session_file_aside(storage_dir, &path, "state");
-            }
-            None
-        }
-    }
+    read_session_json(&path, "state", mode)
 }
 
-/// Reads the standalone workspace file. Returns `None` when it is absent — the
-/// normal case for a session written before the split, and for a session that
-/// has not been edited since — so the caller keeps the copy embedded in
-/// snapshot.json as the fallback.
-fn read_workspace_file(
+/// An invalid edit in one file must not erase the usable copies in the others.
+/// Resolve ties in write order: standalone workspace, then state, then snapshot.
+/// Validate lazily since a large workspace is expensive to serialize.
+fn recover_workspace(
     storage_dir: &Path,
     mode: SessionSnapshotLoadMode,
-) -> Option<WorkspaceStateSnapshot> {
+    snapshot: WorkspaceStateSnapshot,
+    state: Option<WorkspaceStateSnapshot>,
+) -> Result<WorkspaceStateSnapshot> {
     let path = workspace_path(storage_dir);
-    match fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(workspace) => Some(workspace),
-            Err(error) => {
-                warn!(
-                    ?error,
-                    path = %path.display(),
-                    "discarding corrupt workspace file"
-                );
-                if mode == SessionSnapshotLoadMode::Writable {
-                    move_corrupt_session_file_aside(storage_dir, &path, "workspace");
-                }
-                None
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            warn!(
-                ?error,
-                path = %path.display(),
-                "discarding unreadable workspace file"
-            );
-            if mode == SessionSnapshotLoadMode::Writable {
-                move_corrupt_session_file_aside(storage_dir, &path, "workspace");
-            }
-            None
+    let mut copies = vec![(SNAPSHOT_FILE, snapshot)];
+    if let Some(state) = state {
+        copies.push((STATE_FILE, state));
+    }
+    if let Some(workspace) = read_session_json(&path, "workspace", mode)? {
+        copies.push((WORKSPACE_FILE, workspace));
+    }
+    copies.sort_by_key(|(_, workspace)| workspace.revision);
+    for (source, mut workspace) in copies.into_iter().rev() {
+        workspace.fuzzer.migrate_attack_record_to_id();
+        if validate_workspace_state(&workspace).is_ok() {
+            return Ok(workspace);
+        }
+        warn!(
+            source,
+            revision = workspace.revision,
+            "ignoring invalid stored workspace"
+        );
+        // A standalone file can be kept aside intact. Embedded copies share
+        // their files with unrelated, valid state that must stay in place.
+        if source == WORKSPACE_FILE && mode == SessionSnapshotLoadMode::Writable {
+            move_corrupt_session_file_aside(&path, "workspace")?;
         }
     }
+    Ok(WorkspaceStateSnapshot::default())
 }
 
 fn transaction_journal_path(storage_dir: &Path) -> PathBuf {
@@ -4401,39 +4430,8 @@ fn load_session_snapshot_with_mode(
             }
         }
     }
-    let path = snapshot_path(storage_dir);
-    let mut snapshot = match fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice::<StoredSessionSnapshot>(&bytes) {
-            Ok(snapshot) => Ok(snapshot),
-            Err(error) => {
-                warn!(
-                    ?error,
-                    path = %path.display(),
-                    "discarding corrupt session snapshot"
-                );
-                if mode == SessionSnapshotLoadMode::Writable {
-                    move_corrupt_session_file_aside(storage_dir, &path, "snapshot");
-                }
-                Ok(StoredSessionSnapshot::default())
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(StoredSessionSnapshot::default())
-        }
-        Err(error) if path.exists() => {
-            warn!(
-                ?error,
-                path = %path.display(),
-                "discarding unreadable session snapshot"
-            );
-            if mode == SessionSnapshotLoadMode::Writable {
-                move_corrupt_session_file_aside(storage_dir, &path, "snapshot");
-            }
-            Ok(StoredSessionSnapshot::default())
-        }
-        Err(error) => Err(error)
-            .with_context(|| format!("failed to read session snapshot {}", path.display())),
-    }?;
+    let mut snapshot: StoredSessionSnapshot =
+        read_session_json(&snapshot_path(storage_dir), "snapshot", mode)?.unwrap_or_default();
     if let Some((records, locators)) = prepared_transactions {
         snapshot.transactions = records;
         snapshot.transaction_locators = locators;
@@ -4442,7 +4440,10 @@ fn load_session_snapshot_with_mode(
     // two big journal-backed sections from snapshot.json. Using the state file as
     // the base means a component added later is read from the file that actually
     // writes it, rather than being silently dropped.
-    if let Some(mut state) = read_state_file(storage_dir, mode) {
+    let embedded_workspace = std::mem::take(&mut snapshot.workspace);
+    let mut state_workspace = None;
+    if let Some(mut state) = read_state_file(storage_dir, mode)? {
+        state_workspace = Some(std::mem::take(&mut state.workspace));
         state.transactions = std::mem::take(&mut snapshot.transactions);
         state.websockets = std::mem::take(&mut snapshot.websockets);
         state.transaction_event_sequence = snapshot.transaction_event_sequence;
@@ -4452,31 +4453,7 @@ fn load_session_snapshot_with_mode(
         state.transaction_locators = std::mem::take(&mut snapshot.transaction_locators);
         snapshot = state;
     }
-    // Prefer the standalone workspace file, but never over a newer copy inside
-    // snapshot.json. Revisions are monotonic per commit (see
-    // WorkspaceStateStore::replace_snapshot_checked), and a build from before the
-    // split writes the workspace only into snapshot.json — so after a downgrade
-    // and back, the embedded copy can be the newer of the two.
-    if let Some(workspace) = read_workspace_file(storage_dir, mode) {
-        if workspace.revision >= snapshot.workspace.revision {
-            snapshot.workspace = workspace;
-        } else {
-            warn!(
-                workspace_revision = workspace.revision,
-                snapshot_revision = snapshot.workspace.revision,
-                "keeping the newer workspace embedded in the session snapshot"
-            );
-        }
-    }
-    snapshot.workspace.fuzzer.migrate_attack_record_to_id();
-    if let Err(error) = validate_workspace_state(&snapshot.workspace) {
-        warn!(
-            ?error,
-            path = %path.display(),
-            "discarding invalid stored workspace state"
-        );
-        snapshot.workspace = WorkspaceStateSnapshot::default();
-    }
+    snapshot.workspace = recover_workspace(storage_dir, mode, embedded_workspace, state_workspace)?;
     // Captured traffic is not discarded any more, so replay keeps every record it
     // finds. Memory is bounded by dropping bodies in the store, not by dropping
     // records here.
@@ -4503,16 +4480,20 @@ fn load_session_snapshot_with_mode(
     Ok(snapshot)
 }
 
-fn move_corrupt_session_file_aside(parent_dir: &Path, path: &Path, label: &str) {
-    let corrupt_path = parent_dir.join(format!(".{label}.corrupt-{}.json", Uuid::new_v4()));
-    if let Err(rename_error) = crate::platform::rename(path, &corrupt_path) {
-        warn!(
-            ?rename_error,
-            path = %path.display(),
-            corrupt_path = %corrupt_path.display(),
-            "failed to move corrupt session file aside"
-        );
-    }
+fn move_corrupt_session_file_aside(path: &Path, label: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("session file has no parent directory")?;
+    let corrupt_path = parent.join(format!(".{label}.corrupt-{}.json", Uuid::new_v4()));
+    // A subsequent save can overwrite the only copy if recovery continues
+    // after a failed backup.
+    crate::platform::rename(path, &corrupt_path).with_context(|| {
+        format!(
+            "failed to preserve corrupt session {label} {}",
+            path.display()
+        )
+    })?;
+    sync_directory(parent, "session recovery directory")
 }
 
 /// Keeps the transactions file as it was before a rewrite drops a damaged line
@@ -6612,6 +6593,145 @@ mod tests {
     }
 
     #[test]
+    fn workspace_recovery_uses_the_newest_valid_copy_without_changing_read_only_files() {
+        for (state_revision, file_revision, expected) in
+            [(3, 4, "snapshot"), (8, 9, "state"), (8, 8, "state")]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("sniper-workspace-recovery-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let workspace = |revision: u64, id: &str| {
+                serde_json::json!({
+                    "revision": revision,
+                    "replay": { "tabs": [{ "id": id, "sequence": 1 }], "active_tab_id": id }
+                })
+            };
+            super::write_json(
+                &super::snapshot_path(&dir),
+                &serde_json::json!({
+                    "workspace": workspace(6, "snapshot"), "transaction_event_sequence": 42
+                }),
+            )
+            .unwrap();
+            super::write_json(
+                &super::state_path(&dir),
+                &serde_json::json!({
+                    "workspace": workspace(state_revision, "state")
+                }),
+            )
+            .unwrap();
+            let path = super::workspace_path(&dir);
+            let mut invalid = workspace(file_revision, "file");
+            invalid["replay"]["active_tab_id"] = "missing".into();
+            super::write_json(&path, &invalid).unwrap();
+            let original = std::fs::read(&path).unwrap();
+            let before = quarantine_fixture_tree(&dir);
+            let read_only = super::load_session_snapshot_read_only(&dir, 32, 32).unwrap();
+            assert_eq!(quarantine_fixture_tree(&dir), before);
+            for restored in [
+                read_only,
+                super::load_session_snapshot(&dir, 32, 32).unwrap(),
+                super::load_session_snapshot(&dir, 32, 32).unwrap(),
+            ] {
+                assert_eq!(
+                    restored.workspace.replay.active_tab_id.as_deref(),
+                    Some(expected)
+                );
+                assert_eq!(restored.workspace.revision, state_revision.max(6));
+                assert_eq!(restored.transaction_event_sequence, 42);
+            }
+            if file_revision >= state_revision.max(6) {
+                let backups: Vec<_> = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".workspace.corrupt-")
+                    })
+                    .collect();
+                assert_eq!(backups.len(), 1);
+                assert_eq!(std::fs::read(backups[0].path()).unwrap(), original);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn workspace_recovery_does_not_let_invalid_state_hide_other_copies() {
+        let dir = std::env::temp_dir().join(format!("sniper-workspace-state-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::write_json(
+            &super::snapshot_path(&dir),
+            &serde_json::json!({
+                "workspace": {"revision": 5, "replay": {"tabs": [{"id": "retained"}]}}
+            }),
+        )
+        .unwrap();
+        super::write_json(
+            &super::state_path(&dir),
+            &serde_json::json!({
+                "workspace": {"revision": 7, "replay": {"active_tab_id": "absent"}}
+            }),
+        )
+        .unwrap();
+        let loaded = super::load_session_snapshot(&dir, 32, 32).unwrap();
+        assert_eq!(loaded.workspace.revision, 5);
+        assert_eq!(loaded.workspace.replay.tabs[0].id, "retained");
+        // A deliberate close at a later revision must not resurrect the tab.
+        super::write_json(
+            &super::workspace_path(&dir),
+            &serde_json::json!({
+                "revision": 6, "replay": {"tabs": [], "tab_sequence": 1}
+            }),
+        )
+        .unwrap();
+        let loaded = super::load_session_snapshot(&dir, 32, 32).unwrap();
+        assert_eq!(loaded.workspace.revision, 6);
+        assert!(loaded.workspace.replay.tabs.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_recovery_does_not_treat_io_errors_as_missing_files() {
+        for name in [super::STATE_FILE, super::WORKSPACE_FILE] {
+            let dir = std::env::temp_dir().join(format!("sniper-workspace-io-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            // Make metadata/read fail reliably even under an elevated test account.
+            std::os::unix::fs::symlink(name, dir.join(name)).unwrap();
+            let before = quarantine_fixture_tree(&dir);
+            assert!(super::load_session_snapshot_read_only(&dir, 32, 32).is_err());
+            assert!(super::load_session_snapshot(&dir, 32, 32).is_err());
+            assert_eq!(quarantine_fixture_tree(&dir), before);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn workspace_recovery_stops_if_the_original_cannot_be_preserved() {
+        let dir = std::env::temp_dir().join(format!("sniper-workspace-backup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = super::workspace_path(&dir);
+        std::fs::write(&path, b"{incomplete").unwrap();
+        let before = quarantine_fixture_tree(&dir);
+        // A nonexistent parent in the backup name makes rename fail without
+        // relying on platform-specific file permissions or a global fault hook.
+        let result = super::read_session_json::<WorkspaceStateSnapshot>(
+            &path,
+            "missing/workspace",
+            super::SessionSnapshotLoadMode::Writable,
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("failed to preserve"));
+        assert_eq!(quarantine_fixture_tree(&dir), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn load_session_snapshot_discards_malformed_workspace_only() {
         let storage_dir = std::env::temp_dir().join(format!(
             "sniper-load-malformed-workspace-{}",
@@ -7556,6 +7676,48 @@ mod tests {
         drop(active);
         drop(registry);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn registry_views_agree_on_order_identity_and_groups() {
+        let dir = std::env::temp_dir().join(format!("sniper-session-views-{}", Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&dir, 32, 32).unwrap();
+        let a = registry.create_session(Some("A".into())).unwrap();
+        let b = registry.create_session(Some("B".into())).unwrap();
+        registry.set_session_group(a.id, Some("Team")).unwrap();
+        {
+            let mut data = registry.inner.write().unwrap();
+            let now = Utc::now();
+            for row in &mut data.sessions {
+                row.last_opened_at = if row.id == active.id() {
+                    now - ChronoDuration::days(1)
+                } else {
+                    now
+                };
+            }
+        }
+        let listings = registry.listings();
+        let summaries = registry.summaries();
+        let activity = registry.activity_rows();
+        let expected = [a.id, b.id, active.id()];
+        assert_eq!(listings.len(), expected.len());
+        assert_eq!(summaries.len(), expected.len());
+        assert_eq!(activity.len(), expected.len());
+        for (i, id) in expected.into_iter().enumerate() {
+            let summary = registry.summary(id).unwrap();
+            assert_eq!(summary.id, id);
+            assert_eq!(summary.active, id == active.id());
+            let value = serde_json::to_value(&summary).unwrap();
+            assert_eq!(serde_json::to_value(&summaries[i]).unwrap(), value);
+            assert_eq!(serde_json::to_value(&listings[i].summary).unwrap(), value);
+            assert_eq!(activity[i].id, id);
+            assert_eq!(activity[i].active, summary.active);
+            assert_eq!(activity[i].name, summary.name);
+            assert_eq!(activity[i].group, listings[i].group);
+        }
+        assert_eq!(activity[0].group.as_deref(), Some("Team"));
+        assert!(registry.summary(Uuid::new_v4()).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // Who made a session and the group it is in belong to the registry, as
