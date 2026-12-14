@@ -1087,9 +1087,9 @@ impl AppState {
             }
             let browser = browser_sends_to(row.active, &port, main_port, &browser_ports);
             row.browser = browser.is_some();
-            row.browser_color = browser
-                .and_then(|port| crate::browser::port_color(&browsers, port))
-                .map(crate::browser::color_css);
+            let color = browser.and_then(|port| crate::browser::port_color(&browsers, port));
+            row.browser_color = color.map(crate::browser::color_css);
+            row.browser_color_name = color.and_then(crate::browser::color_name);
             row.proxy_port = port.proxy_port;
             row.proxy_port_open = port.open;
         }
@@ -5014,6 +5014,15 @@ mod tests {
         };
         assert_eq!(color(&after, recording).as_deref(), Some("#9a5cd0"));
         assert_eq!(color(&after, other.id), None);
+        // Said by name too, for an agent to tell the person which window.
+        let named = |activity: &[crate::session::SessionActivity], id| {
+            activity
+                .iter()
+                .find(|entry| entry.id == id)
+                .unwrap()
+                .browser_color_name
+        };
+        assert_eq!(named(&after, recording), Some("purple"));
         // A browser opened before there were colours wears none.
         crate::browser::stand_in_for_a_running_browser(&data_dir, &main.to_string(), None);
         let unpainted = state.session_activity().await;

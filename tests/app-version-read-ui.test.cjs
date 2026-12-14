@@ -103,7 +103,7 @@ function fixture() {
     "renderViewTabs", "renderSortHeaders", "renderProxySettings", "renderIntercepts", "renderWebsocketSessions",
     "renderReplay", "renderDashboard", "renderEventLog", "renderMatchReplaceRules", "renderTarget", "renderFuzzer",
     "normalizeWorkbenchStackHeight", "initCliPathOnboarding", "applyDisplaySettingsState", "renderShortcutReference",
-    "mountBrowserLaunchers", "installBrowserMenuDismissal", "bindCliPathControls", "bindVulndataControls", "loadVulndataStatus",
+    "mountBrowserLaunchers", "installBrowserMenuDismissal", "bindCliPathControls", "bindVulndataControls", "loadVulndataStatus", "bindBrowserSettingsControls", "loadBrowserShareSignIns",
     "wireReplayHistorySwipe", "wireTabIndicator", "renderSessionSidebar",
   ]) globals[name] = () => { calls.push(name); return Promise.resolve(); };
 

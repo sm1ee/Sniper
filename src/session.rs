@@ -161,6 +161,9 @@ pub struct SessionActivity {
     /// wears none, such as a browser opened before Sniper gave colours.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_color: Option<String>,
+    /// Its name, such as `green`, when Sniper gave it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_color_name: Option<&'static str>,
     /// The session's TCP and UDP listeners that are on, in the order it
     /// keeps them. None of a session nothing reaches is listed: it runs none.
     pub tcp: Vec<SessionTcpListener>,

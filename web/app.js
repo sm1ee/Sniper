@@ -1651,6 +1651,7 @@ function bindEvents() {
   els.closeDisplaySettingsButton.addEventListener("click", closeDisplaySettingsModal);
   bindCliPathControls();
   bindVulndataControls();
+  bindBrowserSettingsControls();
   els.displaySettingsModal.querySelectorAll("[data-settings-tab]").forEach((tab, index, tabs) => {
     tab.addEventListener("click", () => selectSettingsTab(tab.dataset.settingsTab));
     tab.addEventListener("keydown", (event) => {
@@ -25875,6 +25876,41 @@ function openDisplaySettingsModal() {
   selectSettingsTab("runtime");
   els.closeDisplaySettingsButton.focus();
   loadVulndataStatus();
+  loadBrowserShareSignIns();
+}
+
+// Settings ▸ Runtime ▸ Browser: whether a browser opened for another session
+// starts with the cookies of the active session's browser. The server keeps it,
+// and `sniper-cli` can change it too, so the switch shows what the server says.
+function bindBrowserSettingsControls() {
+  document.getElementById("browserShareSignIns")?.addEventListener("click", toggleBrowserShareSignIns);
+}
+
+function loadBrowserShareSignIns() {
+  return browserShareSignInsRequest();
+}
+
+function toggleBrowserShareSignIns() {
+  const enabled = document.getElementById("browserShareSignIns")?.getAttribute("aria-checked") !== "true";
+  return browserShareSignInsRequest({
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),
+  });
+}
+
+async function browserShareSignInsRequest(init) {
+  const message = document.getElementById("browserSettingsMessage");
+  const failed = init ? "Could not save the sign-in setting." : "Could not read the sign-in setting.";
+  try {
+    const response = await fetch("/api/browser/share-sign-ins", init);
+    await requireOkResponse(response, failed);
+    const { enabled } = await response.json();
+    document.getElementById("browserShareSignIns")?.setAttribute("aria-checked", String(Boolean(enabled)));
+    if (message) message.textContent = "";
+    message?.classList.toggle("error", false);
+  } catch (error) {
+    if (message) message.textContent = error?.message || failed;
+    message?.classList.toggle("error", true);
+  }
 }
 
 // Settings ▸ Runtime ▸ Vulnerability data: the three files known-vulnerability

@@ -129,6 +129,17 @@ saved, Sniper opens the first installed of ego, Aside, BrowserOS neo, Chrome,
 Edge, Brave and Chromium. If the saved browser was uninstalled, it falls back to
 that order and says so in `warnings`.
 
+A browser opened for a session other than the active one has a profile of its
+own, so it starts signed out. **Settings ▸ Runtime ▸ Browser ▸ Share sign-ins**
+(`capture browser share-sign-ins --enabled true --yes`) makes it start with the
+cookies of the active session's browser of the same kind. The copy is made when
+the browser starts, from the cookies on disk, which Chromium writes about every
+30 seconds; a sign-in made later stays in its own window, and local storage is
+not copied. It is off by default: testing as two users needs the browsers apart.
+The result of `capture browser open` names the colour the window wears
+(`color`, `color_name`), and `session port list` gives each session's
+(`browser_color`, `browser_color_name`).
+
 | Browser | Platforms | An agent drives it through |
 |---|---|---|
 | Chrome, Edge, Brave, Chromium | macOS, Windows, Linux | the DevTools protocol (Playwright, chrome-devtools-mcp) |

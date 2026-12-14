@@ -137,6 +137,18 @@ preferencia guardada, Sniper abre el primero instalado en este orden: ego,
 Aside, BrowserOS neo, Chrome, Edge, Brave y Chromium. Si el navegador guardado
 se desinstaló, recurre a ese orden y lo indica en `warnings`.
 
+Un navegador abierto para una sesión que no es la activa tiene un perfil
+propio, así que empieza sin sesión iniciada. **Settings ▸ Runtime ▸ Browser ▸
+Share sign-ins** (`capture browser share-sign-ins --enabled true --yes`) hace
+que empiece con las cookies del navegador de la sesión activa del mismo tipo.
+La copia se hace al arrancar el navegador, desde las cookies en disco, que
+Chromium escribe cada 30 segundos aproximadamente; un inicio de sesión
+posterior queda en su propia ventana, y el almacenamiento local no se copia.
+Viene desactivado: probar como dos usuarios exige navegadores separados. El
+resultado de `capture browser open` indica el color de la ventana (`color`,
+`color_name`), y `session port list` el de cada sesión (`browser_color`,
+`browser_color_name`).
+
 | Navegador | Plataformas | Cómo lo controla un agente |
 |---|---|---|
 | Chrome, Edge, Brave, Chromium | macOS, Windows, Linux | el protocolo DevTools (Playwright, chrome-devtools-mcp) |

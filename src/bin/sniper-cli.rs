@@ -2036,6 +2036,9 @@ enum BrowserCommand {
     Open(BrowserOpenArgs),
     /// Choose which browser opens when none is named. `auto` clears the choice.
     Prefer(BrowserPreferArgs),
+    /// Whether a session's own browser starts with the cookies of the main
+    /// profile of the same browser, so a sign-in there serves every session.
+    ShareSignIns(EnabledArgs),
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -2077,6 +2080,7 @@ impl BrowserCommand {
             BrowserCommand::List => "capture.browser.list",
             BrowserCommand::Open(_) => "capture.browser.open",
             BrowserCommand::Prefer(_) => "capture.browser.prefer",
+            BrowserCommand::ShareSignIns(_) => "capture.browser.set_share_sign_ins",
         }
     }
 }
@@ -4471,7 +4475,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("session.reveal", "session reveal --id <uuid>", "Reveal a session folder in Finder.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("session.port.open", "session port open --id <uuid>", "Open the session's own proxy port on 127.0.0.1 and return its address. Traffic through it is recorded into that session whichever session is active, so several sessions capture at once. The session keeps its port number until it is deleted; asking again returns the open port. Refused for the active session, which the main proxy listener records into.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("session.port.close", "session port close --id <uuid>", "Close the session's own proxy port and end what it carried. The session keeps the port number. A session is closed this way before it is switched to or deleted.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
-        ("session.port.list", "session port list", "List each session's own proxy port, whether it is open, whether a browser Sniper opened is sending to the session, and the TCP and UDP relay listeners it has on. No port is open after Sniper restarts.", Read, false, &[], vec![json!({})]);
+        ("session.port.list", "session port list", "List each session's own proxy port, whether it is open, whether a browser Sniper opened is sending to the session and the colour its window wears (browser_color, browser_color_name), and the TCP and UDP relay listeners it has on. No port is open after Sniper restarts.", Read, false, &[], vec![json!({})]);
         ("session.group.set", "session group set --id <uuid> --name <group>", "Put a session in a group of the UI's session list. A group is the sessions that carry its name, so the first session in makes it. Changes nothing else of the session.", Write, false, &["id", "name"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","name":"acme"})]);
         ("session.group.clear", "session group clear --id <uuid>", "Take a session out of its group. The last session out ends the group.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("session.group.rename", "session group rename --from <group> --to <group>", "Rename a group for all its sessions at once. A group that has the new name already takes the sessions in.", Write, false, &["from", "to"], vec![json!({"from":"acme","to":"acme prod"})]);
@@ -4481,8 +4485,9 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("findings.count", "findings count", "Count findings currently retained in one session. Omitted session_id pins the active session.", Read, false, &[], vec![json!({})]);
         ("event_log.list", "event-log list", "List newest stored session event messages, which can contain sensitive metadata. Defaults to 100; limit-only, not cursor pagination. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.browser.list", "capture browser list", "List the browsers Sniper knows on this platform: whether each is installed, how an agent drives it, what that driver offers, and what is missing. `default` marks the one that opens when none is named; `preferred` marks the one the user saved; `install_url` is where to download one that is missing.", Read, false, &[], vec![json!({})]);
-        ("capture.browser.open", "capture browser open", "Open a browser already wired to this Sniper: proxy set, CA trusted, persistent Sniper profile. With no browser named it opens the saved default, else ego, Aside or BrowserOS neo when installed, else Chrome or another Chromium-family browser, so read `control` rather than assume a DevTools endpoint. Pass agent to get a `control` an agent can drive it with. Pass session_id to open it for a session of your own: it goes through that session's own port, opened if it is closed, and has a browser profile of its own; Aside is not opened that way.", Write, false, &[], vec![json!({"browser":"auto","agent":true})]);
+        ("capture.browser.open", "capture browser open", "Open a browser already wired to this Sniper: proxy set, CA trusted, persistent Sniper profile. With no browser named it opens the saved default, else ego, Aside or BrowserOS neo when installed, else Chrome or another Chromium-family browser, so read `control` rather than assume a DevTools endpoint. Pass agent to get a `control` an agent can drive it with. Pass session_id to open it for a session of your own: it goes through that session's own port, opened if it is closed, and has a browser profile of its own; Aside is not opened that way. `color` and `color_name` say the colour the window wears, so the person can be told which window it is; `sign_ins_copied` says it started with the main profile's cookies.", Write, false, &[], vec![json!({"browser":"auto","agent":true})]);
         ("capture.browser.prefer", "capture browser prefer --browser <name|auto>", "Choose which browser opens when none is named, saved for this user. `auto` clears it. Refused for a browser that is not installed.", Write, false, &["browser"], vec![json!({"browser":"chrome"})]);
+        ("capture.browser.set_share_sign_ins", "capture browser share-sign-ins --enabled <true|false>", "Turn sign-in sharing on or off, saved for this user; it starts off. While on, a browser opened for a session with its own port starts with the cookies of the main Sniper profile of the same browser as they are on disk, so a sign-in there serves every session. A sign-in made later, or in a browser already open, is not copied; local storage is not either.", Write, false, &["enabled"], vec![json!({"enabled":true}), json!({"enabled":false})]);
         ("templates.library.status", "templates library status", "Read the installed Nuclei template release (tag, SHA-256, whether the release's checksum verified it), template counts by what Sniper can run, the passive templates turned on, whether the daily update is on and when it last asked GitHub (checked_at, check_error), and any download or import in progress. Local; contacts nothing.", Read, false, &[], vec![json!({})]);
         ("templates.library.check", "templates library check", "Ask GitHub for the newest nuclei-templates release tag, or main's newest commit when main is installed: one request to api.github.com through the environment's proxy. Reports whether it differs from the installed one; installs nothing.", Read, false, &[], vec![json!({})]);
         ("templates.library.download", "templates library download [--main]", "Download the newest nuclei-templates release (MIT) from GitHub, verify it against the SHA-256 the release publishes, and install it for every session. With main, take main's newest commit instead: templates not released yet, with no checksum to verify. Waits until installed. Templates are data: code, javascript and headless templates are listed but never run.", Write, true, &[], vec![json!({}), json!({"main": true})]);
@@ -6893,6 +6898,15 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             "description":"The group the UI's session list shows the session under. Omitted or null: no group."
         }));
     }
+    if operation == "capture.browser.set_share_sign_ins" {
+        properties.insert(
+            "enabled".into(),
+            json!({
+                "type":"boolean",
+                "description":"Share sign-ins (true) or keep each session's browser apart (false)."
+            }),
+        );
+    }
     if operation == "session.group.set" {
         properties.insert("name".into(), json!({
             "type":"string",
@@ -7153,6 +7167,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
         "capture.browser.list" => &[],
         "capture.browser.open" => &["browser", "url", "fresh", "agent", "session_id"],
         "capture.browser.prefer" => &["browser"],
+        "capture.browser.set_share_sign_ins" => &["enabled"],
         "capture.http.get" => &["id", "session_id"],
         "capture.http.search" => &[
             "value",
@@ -7407,6 +7422,7 @@ fn command_input_preview(command: &Command) -> Value {
                 BrowserCommand::List => json!({}),
                 BrowserCommand::Open(args) => browser_open_body(args),
                 BrowserCommand::Prefer(args) => json_preview(args),
+                BrowserCommand::ShareSignIns(args) => json!({ "enabled": args.enabled }),
             },
         },
         Command::Recon { command } => recon_input_preview(command),
@@ -7830,6 +7846,11 @@ fn capture_api_preview(command: &CaptureCommand) -> Result<Value> {
                 "POST",
                 "/api/browser/preference",
                 Some(json!({ "browser": args.browser })),
+            ),
+            BrowserCommand::ShareSignIns(args) => api_preview(
+                "POST",
+                "/api/browser/share-sign-ins",
+                Some(json!({ "enabled": args.enabled })),
             ),
         }),
         CaptureCommand::Proxy(args) => Ok(if args.stdin {
@@ -8795,6 +8816,11 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                         &browser_choices(),
                     )?,
                 }),
+            },
+        },
+        "capture.browser.set_share_sign_ins" => Command::Capture {
+            command: CaptureCommand::Browser {
+                command: BrowserCommand::ShareSignIns(call_enabled(operation, input)?),
             },
         },
         "capture.browser.open" => Command::Capture {
@@ -11139,6 +11165,15 @@ async fn handle_browser(api: ApiClient, command: BrowserCommand) -> Result<()> {
                 .await?;
             print_json(&saved)
         }
+        BrowserCommand::ShareSignIns(args) => {
+            let saved: Value = api
+                .post_json(
+                    "/api/browser/share-sign-ins",
+                    &json!({ "enabled": args.enabled }),
+                )
+                .await?;
+            print_json(&saved)
+        }
     }
 }
 
@@ -11348,6 +11383,11 @@ struct SessionPortEntry {
     /// Whether a browser Sniper opened sends to the session and still runs.
     #[serde(default)]
     browser: bool,
+    /// The colour its window wears, `#rrggbb`, and its name when Sniper gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser_color_name: Option<String>,
     /// The relay listeners the session has on: `local_port`, `target`, `udp`
     /// and whether each is `running`. Printed as the server gives them.
     #[serde(default)]
@@ -22904,6 +22944,27 @@ mod tests {
         assert_eq!(printed[1]["proxy_port"], 18081);
     }
 
+    // An agent tells the person which window to look at by its colour.
+    #[test]
+    fn session_port_list_says_which_colour_each_sessions_browser_wears() {
+        let rows: Vec<super::SessionPortEntry> = serde_json::from_value(json!([
+            {"id": "00000000-0000-0000-0000-000000000001", "name": "a", "browser": true,
+             "browser_color": "#288b39", "browser_color_name": "green"},
+            // No browser, or one that wears no colour Sniper gave it.
+            {"id": "00000000-0000-0000-0000-000000000002", "name": "b"},
+        ]))
+        .unwrap();
+        let printed = serde_json::to_value(&rows).unwrap();
+        assert_eq!(printed[0]["browser_color"], "#288b39");
+        assert_eq!(printed[0]["browser_color_name"], "green");
+        assert!(printed[1].get("browser_color").is_none());
+        assert!(printed[1].get("browser_color_name").is_none());
+        for operation in ["session.port.list", "capture.browser.open"] {
+            let description = operation_spec(operation).unwrap().description;
+            assert!(description.contains("colour"), "{operation}: {description}");
+        }
+    }
+
     // Before it starts a relay listener in its session, an agent can see the
     // local ports the other sessions' listeners hold.
     #[test]
@@ -25512,6 +25573,51 @@ mod tests {
             assert_eq!(payload.code, "INVALID_INPUT", "{bad}: {error}");
         }
         assert!(Cli::try_parse_from(["sniper-cli", "capture", "browser", "prefer"]).is_err());
+    }
+
+    #[test]
+    fn capture_browser_share_sign_ins_sets_the_switch_and_nothing_else() {
+        let operation = "capture.browser.set_share_sign_ins";
+        assert_eq!(
+            operation_spec(operation).unwrap().side_effect,
+            CliSideEffect::Write
+        );
+        for bad in [
+            json!({}),
+            json!({"enabled": "yes"}),
+            json!({"enabled": true, "browser": "ego"}),
+        ] {
+            let error = command_from_operation_input(operation, &bad)
+                .expect_err("call must not accept this");
+            assert_eq!(
+                cli_error_payload(operation, &error).code,
+                "INVALID_INPUT",
+                "{bad}: {error}"
+            );
+        }
+        for enabled in [true, false] {
+            let direct = Cli::try_parse_from([
+                "sniper-cli",
+                "capture",
+                "browser",
+                "share-sign-ins",
+                "--enabled",
+                &enabled.to_string(),
+            ])
+            .unwrap()
+            .command;
+            let call =
+                command_from_operation_input(operation, &json!({ "enabled": enabled })).unwrap();
+            assert_eq!(command_input_preview(&direct), command_input_preview(&call));
+            let preview = super::command_api_preview(&direct).unwrap();
+            assert_eq!(preview["method"], "POST");
+            assert_eq!(preview["path"], "/api/browser/share-sign-ins");
+            assert_eq!(preview["body"], json!({ "enabled": enabled }));
+        }
+        assert!(
+            Cli::try_parse_from(["sniper-cli", "capture", "browser", "share-sign-ins"]).is_err(),
+            "the state is said, never toggled"
+        );
     }
 
     // The accepted names come from BrowserKind, so a browser added there must be

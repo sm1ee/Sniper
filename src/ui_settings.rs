@@ -335,6 +335,10 @@ pub struct BrowserSettingsSnapshot {
     /// must be dropped, not fail the parse and discard every other setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preferred: Option<String>,
+    /// A session's own browser starts with the cookies of the main profile of
+    /// the same browser; see `LaunchContext::share_sign_ins`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub share_sign_ins: bool,
 }
 
 impl BrowserSettingsSnapshot {
@@ -344,11 +348,12 @@ impl BrowserSettingsSnapshot {
                 .preferred
                 .map(|name| name.trim().to_ascii_lowercase())
                 .filter(|name| crate::browser::BrowserKind::parse(name).is_some()),
+            share_sign_ins: self.share_sign_ins,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.preferred.is_none()
+        self.preferred.is_none() && !self.share_sign_ins
     }
 }
 
@@ -681,10 +686,24 @@ impl AppUiSettingsStore {
     /// a column width or a filter, would be refused and replaced by the server copy.
     pub async fn set_browser_preferred(&self, preferred: Option<String>) -> Result<Option<String>> {
         let write_guard = self.write_lock.clone().lock_owned().await;
-        let preferred = BrowserSettingsSnapshot { preferred }.sanitized().preferred;
+        let preferred = BrowserSettingsSnapshot {
+            preferred,
+            ..Default::default()
+        }
+        .sanitized()
+        .preferred;
         let mut next = self.inner.read().await.clone();
         next.browser.preferred = preferred;
         Ok(self.commit(next, write_guard).await?.browser.preferred)
+    }
+
+    /// Turn sign-in sharing on or off, kept as the preferred browser is: a
+    /// whole-snapshot save from the UI cannot change it, and the revision stays.
+    pub async fn set_browser_share_sign_ins(&self, enabled: bool) -> Result<bool> {
+        let write_guard = self.write_lock.clone().lock_owned().await;
+        let mut next = self.inner.read().await.clone();
+        next.browser.share_sign_ins = enabled;
+        Ok(self.commit(next, write_guard).await?.browser.share_sign_ins)
     }
 
     async fn commit(
@@ -1269,6 +1288,28 @@ mod tests {
                 assert_eq!(saved.server_revision, 1);
             }
         }
+    }
+
+    // A window that loaded before the switch was turned on saves its whole
+    // snapshot later; that save must not turn it off again.
+    #[tokio::test]
+    async fn sharing_sign_ins_is_off_until_set_and_a_ui_save_keeps_it() {
+        let dir = TestDataDir::new();
+        let store = AppUiSettingsStore::load_or_create(&dir.0).unwrap();
+        let mut loaded = store.snapshot().await;
+        assert!(!loaded.browser.share_sign_ins);
+
+        assert!(store.set_browser_share_sign_ins(true).await.unwrap());
+        loaded.display_settings.theme = "paper".into();
+        let saved = store.replace_snapshot(loaded).await.unwrap();
+
+        assert_eq!(saved.display_settings.theme, "paper");
+        assert!(saved.browser.share_sign_ins);
+        drop(store);
+        let restarted = AppUiSettingsStore::load_or_create(&dir.0).unwrap();
+        assert!(restarted.snapshot().await.browser.share_sign_ins);
+        assert!(!restarted.set_browser_share_sign_ins(false).await.unwrap());
+        assert!(!restarted.snapshot().await.browser.share_sign_ins);
     }
 
     #[tokio::test]

@@ -575,6 +575,10 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/certificates/reveal", post(reveal_certificate_folder))
         .route("/api/browser/list", get(list_browsers))
         .route("/api/browser/preference", post(set_browser_preference))
+        .route(
+            "/api/browser/share-sign-ins",
+            get(get_browser_share_sign_ins).post(set_browser_share_sign_ins),
+        )
         .route("/api/browser/launch", post(launch_browser))
         .route(
             "/api/cli-path",
@@ -7364,6 +7368,33 @@ async fn set_browser_preference(
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserShareSignInsPayload {
+    enabled: bool,
+}
+
+/// Whether a session's own browser starts with the cookies of the main profile
+/// of the same browser.
+async fn get_browser_share_sign_ins(State(state): State<Arc<AppState>>) -> Response {
+    let enabled = state.ui_settings.snapshot().await.browser.share_sign_ins;
+    Json(serde_json::json!({ "enabled": enabled })).into_response()
+}
+
+async fn set_browser_share_sign_ins(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<BrowserShareSignInsPayload>,
+) -> Response {
+    match state
+        .ui_settings
+        .set_browser_share_sign_ins(payload.enabled)
+        .await
+    {
+        Ok(enabled) => Json(serde_json::json!({ "enabled": enabled })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
 /// Opens a browser wired to this instance. A write behind the same guards as every
 /// other `/api` write: loopback Host, no cross-site requests, and the session
 /// cookie when the UI is bound beyond loopback.
@@ -7446,6 +7477,7 @@ async fn launch_browser(
         ctx = ctx.for_session(session, target.main_proxy_addr);
     }
     ctx.preferred = preferred;
+    ctx.share_sign_ins = state.ui_settings.snapshot().await.browser.share_sign_ins;
     match browser::launch(&ctx, request).await {
         Ok(launched) => Json(launched).into_response(),
         Err(error) => {
@@ -11843,6 +11875,46 @@ mod tests {
                 "a saved, installed choice is what opens"
             );
         }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn sharing_sign_ins_is_off_until_turned_on_through_its_own_route() {
+        let (state, data_dir, addr, server) = serve_for_test("sniper-api-share-sign-ins").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let route = format!("http://{addr}/api/browser/share-sign-ins");
+        let read = || async {
+            let response = client.get(&route).send().await.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            response.json::<serde_json::Value>().await.unwrap()
+        };
+        assert_eq!(read().await, serde_json::json!({"enabled": false}));
+
+        let on = client
+            .post(&route)
+            .json(&serde_json::json!({"enabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(on.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            on.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({"enabled": true})
+        );
+        assert_eq!(read().await, serde_json::json!({"enabled": true}));
+        assert!(state.ui_settings.snapshot().await.browser.share_sign_ins);
+
+        // A misspelt field is refused, not read as "off".
+        let typo = client
+            .post(&route)
+            .json(&serde_json::json!({"enable": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(typo.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(read().await, serde_json::json!({"enabled": true}));
 
         server.abort();
         let _ = std::fs::remove_dir_all(data_dir);
