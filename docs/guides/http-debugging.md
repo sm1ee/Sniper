@@ -131,9 +131,10 @@ that order and says so in `warnings`.
 
 A browser opened for a session other than the active one has a profile of its
 own, so it starts signed out. **Share sign-ins** in the **Open browser** menu
-(`capture browser share-sign-ins --enabled true --yes`) makes it start with the
-cookies of the active session's browser of the same kind. Unlike the two
-checkboxes, the switch is saved. The copy is made when
+(`capture browser share-sign-ins --enabled true --yes`) makes a browser start
+with the newest cookies among Sniper's browsers of the same kind, so signing in
+once, in any of them, serves the next one opened. Unlike the two checkboxes,
+the switch is saved. The copy is made when
 the browser starts, from the cookies on disk, which Chromium writes about every
 30 seconds; a sign-in made later stays in its own window, and local storage is
 not copied. It is off by default: testing as two users needs the browsers apart.

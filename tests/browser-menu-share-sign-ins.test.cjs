@@ -44,7 +44,7 @@ test("the menu shows saved sharing as a switch, and leaves it out when it could 
   // Two words, like the choices above it; what it does is its tooltip.
   const row = on.element.innerHTML.match(/<label class="browser-menu-option browser-menu-share" title="([^"]*)">\s*Share sign-ins\s*<button class="switch" type="button" role="switch" aria-checked="true" aria-label="Share sign-ins" data-share-sign-ins><\/button>\s*<\/label>/);
   assert.ok(row, "a label and a switch");
-  assert.match(row[1], /another session/);
+  assert.match(row[1], /newest sign-ins/);
   assert.match(row[1], /^Saved/, "unlike the checkboxes, it outlives this opening");
   const unknown = menuFixture({ shareSignIns: null });
   unknown.render();

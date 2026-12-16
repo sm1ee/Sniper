@@ -7374,8 +7374,8 @@ struct BrowserShareSignInsPayload {
     enabled: bool,
 }
 
-/// Whether a session's own browser starts with the cookies of the main profile
-/// of the same browser.
+/// Whether a browser starts with the newest sign-ins among Sniper's browsers
+/// of the same kind.
 async fn get_browser_share_sign_ins(State(state): State<Arc<AppState>>) -> Response {
     let enabled = state.ui_settings.snapshot().await.browser.share_sign_ins;
     Json(serde_json::json!({ "enabled": enabled })).into_response()

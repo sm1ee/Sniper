@@ -22676,7 +22676,7 @@ function renderBrowserMenu(catalog) {
   // could not be read: a switch showing a guess would mislead.
   const share = typeof menu.shareSignIns === "boolean" ? `
     <div class="context-menu-divider"></div>
-    <label class="browser-menu-option browser-menu-share" title="Saved for every launch. A browser opened for another session starts with the cookies of the same browser in the active session. Turn it off to test as different users.">
+    <label class="browser-menu-option browser-menu-share" title="Saved for every launch. A browser starts with the newest sign-ins among Sniper's browsers of the same kind, so signing in once serves every session. Turn it off to test as different users.">
       Share sign-ins
       <button class="switch" type="button" role="switch" aria-checked="${menu.shareSignIns}" aria-label="Share sign-ins" data-share-sign-ins></button>
     </label>` : "";

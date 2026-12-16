@@ -96,7 +96,7 @@ CLIからの実行例：
 
 `capture browser prefer --browser <name|auto> --yes` はユーザー単位で既定ブラウザを保存し、`auto`（メニューの **Use auto**）で解除します。`--browser` には `chrome`、`edge`、`brave`、`chromium`、`ego`、`aside`、`browseros-neo` を指定できます。未設定時は ego、Aside、BrowserOS neo、Chrome、Edge、Brave、Chromium の順で最初にインストール済みのブラウザを開きます。保存したブラウザがアンインストールされている場合は同じ順でフォールバックし、`warnings` にその旨を出力します。
 
-アクティブでないセッション用に開いたブラウザは専用のプロファイルを使うため、ログアウトした状態で起動します。**Open browser** メニューの **Share sign-ins**（`capture browser share-sign-ins --enabled true --yes`）をオンにすると、同じ種類のアクティブセッション用ブラウザの Cookie を持って起動します。2 つのチェックボックスと違い、このスイッチは保存されます。コピーは起動時にディスク上の Cookie から行います。Chromium は約 30 秒ごとに Cookie をディスクに書き込みます。起動後のログインはそのウィンドウにだけ残り、ローカルストレージはコピーしません。既定はオフです。2 人のユーザーとしてテストするにはブラウザを分ける必要があるためです。`capture browser open` の結果はウィンドウの色（`color`、`color_name`）を示し、`session port list` はセッションごとの色（`browser_color`、`browser_color_name`）を示します。
+アクティブでないセッション用に開いたブラウザは専用のプロファイルを使うため、ログアウトした状態で起動します。**Open browser** メニューの **Share sign-ins**（`capture browser share-sign-ins --enabled true --yes`）をオンにすると、同じ種類の Sniper ブラウザのうち最新の Cookie を持って起動します。どれか 1 つでログインすれば、次に開くブラウザもログイン済みになります。2 つのチェックボックスと違い、このスイッチは保存されます。コピーは起動時にディスク上の Cookie から行います。Chromium は約 30 秒ごとに Cookie をディスクに書き込みます。起動後のログインはそのウィンドウにだけ残り、ローカルストレージはコピーしません。既定はオフです。2 人のユーザーとしてテストするにはブラウザを分ける必要があるためです。`capture browser open` の結果はウィンドウの色（`color`、`color_name`）を示し、`session port list` はセッションごとの色（`browser_color`、`browser_color_name`）を示します。
 
 | ブラウザ | プラットフォーム | エージェントからの操作手段 |
 |---|---|---|

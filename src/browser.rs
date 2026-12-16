@@ -736,9 +736,10 @@ pub struct LaunchContext<'a> {
     /// session with its own port. It is the way in from another machine, so
     /// whether a driver port may be opened is read from it.
     pub main_proxy_addr: SocketAddr,
-    /// A browser for `session` starts with the cookies of the main profile of
-    /// the same browser, so one sign-in there serves every session. Off unless
-    /// the user chose it: testing as two users needs the browsers kept apart.
+    /// A browser starts with the cookies of whichever of Sniper's browsers of
+    /// the same kind saved them last, so signing in once, in any of them,
+    /// serves every session. Off unless the user chose it: testing as two
+    /// users needs the browsers kept apart.
     pub share_sign_ins: bool,
 }
 
@@ -791,8 +792,8 @@ pub struct LaunchedBrowser {
     pub color: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color_name: Option<&'static str>,
-    /// The browser started with the cookies of the main profile of the same
-    /// browser, as they were on disk then.
+    /// The browser started with the newest cookies among Sniper's browsers of
+    /// the same kind, as they were on disk then.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sign_ins_copied: bool,
     /// What an agent needs to drive it. Absent when the driver has nothing to offer
@@ -1122,20 +1123,20 @@ async fn launch_at(
                 };
                 // Here, once no browser holds the profile: one that runs has
                 // the files open, and the copy would be lost when it quits.
-                let sign_ins_copied =
-                    if ctx.share_sign_ins && ctx.session.is_some() && !request.fresh {
-                        copy_sign_ins(&profiles_root.join(kind.name()), &profile).unwrap_or_else(
-                            |error| {
-                                warnings.push(format!(
-                                    "could not copy the sign-ins of the main {} profile: {error}",
-                                    kind.name()
-                                ));
-                                false
-                            },
-                        )
-                    } else {
+                let from = if ctx.share_sign_ins && !request.fresh {
+                    newest_sign_ins(&profiles_root, kind, &profile)
+                } else {
+                    None
+                };
+                let sign_ins_copied = from.is_some_and(|from| {
+                    copy_sign_ins(&from, &profile).unwrap_or_else(|error| {
+                        warnings.push(format!(
+                            "could not copy the sign-ins of another {} profile: {error}",
+                            kind.name()
+                        ));
                         false
-                    };
+                    })
+                });
                 let own_port = driver.own_port();
                 // Guard `own_port` before spawning so remote proxy clients
                 // cannot reach it during the `read_port` wait window.
@@ -1586,23 +1587,60 @@ fn paint_profile(profile: &Path, color: u32) -> io::Result<()> {
     crate::platform::rename(&temporary, &path)
 }
 
-/// Gives a browser about to start on `profile` the sign-ins of `main`, the
-/// main profile of the same browser: its cookie store as it is on disk, and
-/// the key the store is encrypted with where the profile keeps one. Chromium
+/// Where in a profile its cookies are kept: `Default/Network` on Windows,
+/// where Chromium moved them so its network service can run sandboxed, and
+/// `Default` elsewhere.
+fn cookie_store(profile: &Path) -> Option<PathBuf> {
+    let default = PathBuf::from("Default");
+    [default.join("Network"), default]
+        .into_iter()
+        .find(|dir| profile.join(dir).join("Cookies").is_file())
+}
+
+/// The profile whose sign-ins a browser about to start on `profile` takes:
+/// of the main and the session profiles of `kind`, the one whose browser
+/// saved its cookies last. None when that is `profile` itself. A throwaway
+/// profile is clean on purpose, so it is never one.
+fn newest_sign_ins(profiles_root: &Path, kind: BrowserKind, profile: &Path) -> Option<PathBuf> {
+    let saved = |profile: &Path| {
+        let store = profile.join(cookie_store(profile)?);
+        ["Cookies", "Cookies-journal", "Cookies-wal"]
+            .iter()
+            .filter_map(|name| fs::metadata(store.join(name)).ok()?.modified().ok())
+            .max()
+    };
+    let sessions = fs::read_dir(profiles_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("session-"))
+        .map(|entry| entry.path().join(kind.name()));
+    let (newest, from) = std::iter::once(profiles_root.join(kind.name()))
+        .chain(sessions)
+        .filter_map(|candidate| Some((saved(&candidate)?, candidate)))
+        .max_by_key(|(saved, _)| *saved)?;
+    saved(profile)
+        .is_none_or(|own| own < newest)
+        .then_some(from)
+}
+
+/// Gives a browser about to start on `profile` the sign-ins of `from`, a
+/// profile of the same browser: its cookie store as it is on disk, and the
+/// key the store is encrypted with where the profile keeps one. Chromium
 /// writes cookies about every thirty seconds, so one set a moment ago may
-/// not be there. Whether `main` had a store to copy.
-fn copy_sign_ins(main: &Path, profile: &Path) -> io::Result<bool> {
-    let from = main.join("Default").join("Network");
-    let to = profile.join("Default").join("Network");
-    if !from.join("Cookies").is_file() {
+/// not be there. Whether `from` had a store to copy.
+fn copy_sign_ins(from: &Path, profile: &Path) -> io::Result<bool> {
+    let Some(store) = cookie_store(from) else {
         return Ok(false);
-    }
+    };
+    // The same browser reads it where `from` has it.
+    let (to, store) = (profile.join(&store), from.join(store));
     fs::create_dir_all(&to)?;
     // The journal or log of a store being written holds part of it, so it
     // goes with it; one the profile kept from its own last run would be read
     // against the copy. SQLite rebuilds the shared-memory index.
     for name in ["Cookies", "Cookies-journal", "Cookies-wal", "Cookies-shm"] {
-        let source = from.join(name);
+        let source = store.join(name);
         if name != "Cookies-shm" && source.is_file() {
             let temporary = to.join(format!("{name}.sniper-tmp"));
             fs::copy(&source, &temporary)?;
@@ -1611,7 +1649,7 @@ fn copy_sign_ins(main: &Path, profile: &Path) -> io::Result<bool> {
             ignore_missing(fs::remove_file(to.join(name)))?;
         }
     }
-    copy_cookie_key(main, profile)?;
+    copy_cookie_key(from, profile)?;
     // The browser is started to restore its last session, which keeps the
     // cookies; the tabs that session left would come back with them.
     ignore_missing(fs::remove_dir_all(profile.join("Default").join("Sessions")))?;
@@ -1621,7 +1659,7 @@ fn copy_sign_ins(main: &Path, profile: &Path) -> io::Result<bool> {
 /// On Windows the key a profile's cookies are encrypted with is the
 /// profile's own, kept in `Local State`, and a copied store cannot be read
 /// without it. Elsewhere the key is the browser's and the file holds none.
-fn copy_cookie_key(main: &Path, profile: &Path) -> io::Result<()> {
+fn copy_cookie_key(from: &Path, profile: &Path) -> io::Result<()> {
     fn read(path: &Path) -> io::Result<Option<serde_json::Value>> {
         match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -1631,7 +1669,7 @@ fn copy_cookie_key(main: &Path, profile: &Path) -> io::Result<()> {
             Err(error) => Err(error),
         }
     }
-    let Some(key) = read(&main.join("Local State"))?
+    let Some(key) = read(&from.join("Local State"))?
         .and_then(|mut state| state.get_mut("os_crypt").map(serde_json::Value::take))
     else {
         return Ok(());
@@ -4236,6 +4274,85 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Writes a cookie store into `profile` where macOS and Linux keep it,
+    /// saved `age` seconds ago.
+    fn saved_sign_ins(profile: &Path, text: &str, age: u64) -> PathBuf {
+        let store = profile.join("Default");
+        fs::create_dir_all(&store).unwrap();
+        let path = store.join("Cookies");
+        fs::write(&path, text).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+        path
+    }
+
+    // Only Windows moved the store into `Default/Network`.
+    #[test]
+    fn sign_ins_kept_beside_the_profiles_settings_are_copied_there() {
+        let root = std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4()));
+        let (from, session) = (root.join("ego"), root.join("session-a").join("ego"));
+        saved_sign_ins(&from, "main store", 0);
+        fs::write(from.join("Default").join("Cookies-journal"), "main journal").unwrap();
+        saved_sign_ins(&session, "own store", 0);
+        fs::write(session.join("Default").join("Cookies-wal"), "own log").unwrap();
+
+        assert!(copy_sign_ins(&from, &session).unwrap());
+
+        let store = session.join("Default");
+        assert_eq!(
+            fs::read_to_string(store.join("Cookies")).unwrap(),
+            "main store"
+        );
+        assert_eq!(
+            fs::read_to_string(store.join("Cookies-journal")).unwrap(),
+            "main journal"
+        );
+        assert!(!store.join("Cookies-wal").exists());
+        assert!(!store.join("Network").exists(), "the browser reads it here");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Signing in once, in any of them, is what sharing is for.
+    #[test]
+    fn sign_ins_come_from_the_browser_of_the_kind_that_saved_them_last() {
+        let root = std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4()));
+        let main = root.join("ego");
+        let (a, b, c) = (
+            root.join("session-a").join("ego"),
+            root.join("session-b").join("ego"),
+            root.join("session-c").join("ego"),
+        );
+        saved_sign_ins(&main, "main", 300);
+        saved_sign_ins(&a, "a", 10);
+        saved_sign_ins(&b, "b", 100);
+        saved_sign_ins(&root.join("session-c").join("chrome"), "chrome", 1);
+        saved_sign_ins(&root.join(format!("fresh-{}", Uuid::new_v4())), "clean", 0);
+
+        assert_eq!(
+            newest_sign_ins(&root, BrowserKind::Ego, &b),
+            Some(a.clone())
+        );
+        assert_eq!(
+            newest_sign_ins(&root, BrowserKind::Ego, &c),
+            Some(a.clone())
+        );
+        assert_eq!(
+            newest_sign_ins(&root, BrowserKind::Ego, &main),
+            Some(a.clone())
+        );
+        assert_eq!(
+            newest_sign_ins(&root, BrowserKind::Ego, &a),
+            None,
+            "its own are the newest, so it keeps them"
+        );
+        assert_eq!(newest_sign_ins(&root, BrowserKind::Aside, &a), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     mod spawn {
         use super::*;
@@ -5573,23 +5690,19 @@ mod tests {
             assert_eq!(fresh.proxy, "127.0.0.1:18081");
         }
 
-        /// The main Chrome profile, signed in somewhere.
-        fn sign_in_main_chrome(fixture: &Fixture) -> PathBuf {
-            let store = fixture.profile("chrome").join("Default").join("Network");
-            fs::create_dir_all(&store).unwrap();
-            fs::write(store.join("Cookies"), "main store").unwrap();
-            store.join("Cookies")
-        }
-
         fn restores_last_session(argv: &str) -> bool {
             argv.lines().any(|arg| arg == "--restore-last-session")
         }
 
         #[tokio::test]
-        async fn a_session_browser_starts_with_the_main_profiles_cookies_when_sign_ins_are_shared()
-        {
+        async fn a_browser_starts_with_the_newest_sign_ins_of_its_kind_when_they_are_shared() {
             let fixture = Fixture::new();
-            let main_store = sign_in_main_chrome(&fixture);
+            saved_sign_ins(&fixture.profile("chrome"), "main store", 300);
+            let newest = saved_sign_ins(
+                &fixture.profile("session-a").join("chrome"),
+                "store of a",
+                10,
+            );
             let out = fixture.dir.join("argv.txt");
             let exe = fixture.open_browser(&recording_script(&out));
             let session = Uuid::new_v4();
@@ -5610,18 +5723,17 @@ mod tests {
                 .profile(&format!("session-{session}"))
                 .join("chrome")
                 .join("Default")
-                .join("Network")
                 .join("Cookies");
             let argv = wait_for(&out).await;
             // Chromium drops the cookies that end with the browser when it
             // starts, unless it restores the last session.
             assert!(restores_last_session(&argv), "{argv}");
-            assert_eq!(fs::read_to_string(&store).unwrap(), "main store");
+            assert_eq!(fs::read_to_string(&store).unwrap(), "store of a");
             assert!(launched.sign_ins_copied);
 
             // A window opened in the running browser copies nothing: the browser
             // reads its cookies only when it starts, and they are in use now.
-            fs::write(&main_store, "newer store").unwrap();
+            fs::write(&newest, "newer store").unwrap();
             fs::remove_file(&out).unwrap();
             let again = launch_at(&ctx, BrowserKind::Chrome, &exe, LaunchRequest::default())
                 .await
@@ -5629,15 +5741,43 @@ mod tests {
             assert!(again.reused);
             assert!(!again.sign_ins_copied);
             assert!(!restores_last_session(&wait_for(&out).await));
-            assert_eq!(fs::read_to_string(&store).unwrap(), "main store");
+            assert_eq!(fs::read_to_string(&store).unwrap(), "store of a");
         }
 
-        // The main profile is where sign-ins come from, and a throwaway profile is
-        // clean on purpose.
+        // The active session's browser is one of them.
         #[tokio::test]
-        async fn sign_ins_are_copied_only_when_shared_and_only_into_a_session_profile() {
+        async fn the_main_browser_takes_a_sessions_newer_sign_ins() {
             let fixture = Fixture::new();
-            sign_in_main_chrome(&fixture);
+            saved_sign_ins(&fixture.profile("chrome"), "main store", 300);
+            saved_sign_ins(
+                &fixture.profile("session-a").join("chrome"),
+                "store of a",
+                10,
+            );
+            let out = fixture.dir.join("argv.txt");
+            let exe = fixture.open_browser(&recording_script(&out));
+            let mut ctx = fixture.ctx();
+            ctx.share_sign_ins = true;
+
+            let launched = launch_at(&ctx, BrowserKind::Chrome, &exe, LaunchRequest::default())
+                .await
+                .unwrap();
+
+            assert!(launched.sign_ins_copied);
+            assert!(restores_last_session(&wait_for(&out).await));
+            assert_eq!(
+                fs::read_to_string(fixture.profile("chrome").join("Default").join("Cookies"))
+                    .unwrap(),
+                "store of a"
+            );
+        }
+
+        // A throwaway profile is clean on purpose, and a browser whose own
+        // sign-ins are the newest keeps them.
+        #[tokio::test]
+        async fn sign_ins_are_copied_only_when_shared_newer_and_not_into_a_throwaway() {
+            let fixture = Fixture::new();
+            saved_sign_ins(&fixture.profile("chrome"), "main store", 0);
             let out = fixture.dir.join("argv.txt");
             let exe = fixture.open_browser(&recording_script(&out));
             let main: SocketAddr = PROXY.parse().unwrap();
@@ -5681,7 +5821,7 @@ mod tests {
                 .profile(&format!("session-{unshared}"))
                 .join("chrome")
                 .join("Default")
-                .join("Network")
+                .join("Cookies")
                 .exists());
         }
 
