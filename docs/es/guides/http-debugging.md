@@ -150,7 +150,9 @@ posterior queda en su propia ventana, y el almacenamiento local no se copia.
 Viene desactivado: probar como dos usuarios exige navegadores separados. El
 resultado de `capture browser open` indica el color de la ventana (`color`,
 `color_name`), y `session port list` el de cada sesión (`browser_color`,
-`browser_color_name`).
+`browser_color_name`). ego lite 0.6.5 y posteriores no muestran el color en la
+ventana; un agente que maneja ego pone el nombre de la sesión en el nombre de su
+espacio de tareas.
 
 | Navegador | Plataformas | Cómo lo controla un agente |
 |---|---|---|

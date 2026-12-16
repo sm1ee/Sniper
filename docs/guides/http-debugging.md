@@ -140,7 +140,9 @@ the browser starts, from the cookies on disk, which Chromium writes about every
 not copied. It is off by default: testing as two users needs the browsers apart.
 The result of `capture browser open` names the colour the window wears
 (`color`, `color_name`), and `session port list` gives each session's
-(`browser_color`, `browser_color_name`).
+(`browser_color`, `browser_color_name`). ego lite 0.6.5 and later do not show
+the colour on the window; an agent driving ego names its task space after the
+session instead.
 
 | Browser | Platforms | An agent drives it through |
 |---|---|---|
