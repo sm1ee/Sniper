@@ -4879,57 +4879,38 @@ async fn forward_websocket_request(
         )
         .await;
 
-    let captured_websocket_id = capture_enabled.then(Uuid::new_v4);
-
-    if let Some(id) = captured_websocket_id {
-        if let Err(error) = session
-            .open_websocket_capture(WebSocketSessionRecord {
-                id,
-                sequence: 0,
-                started_at,
-                closed_at: None,
-                duration_ms: None,
-                scheme: forwarded_request.scheme.clone(),
-                host: forwarded_request.host.clone(),
-                path: request_path.clone(),
-                status: Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
-                request: request_capture,
-                response: Some(response_capture),
-                frames: Vec::new(),
-                notes: vec!["Live relay established.".to_string()],
-            })
-            .await
-        {
-            warn!(
-                ?error,
-                websocket_id = %id,
-                "failed to journal captured WebSocket open"
-            );
-            mark_session_persist_pending(&state, &session);
-        }
-    }
+    let recorder = capture_enabled.then(|| {
+        let id = Uuid::new_v4();
+        let recorder = WebSocketRecorder::start(&state, &session, id, started);
+        recorder.open(WebSocketSessionRecord {
+            id,
+            sequence: 0,
+            started_at,
+            closed_at: None,
+            duration_ms: None,
+            scheme: forwarded_request.scheme.clone(),
+            host: forwarded_request.host.clone(),
+            path: request_path.clone(),
+            status: Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
+            request: request_capture,
+            response: Some(response_capture),
+            frames: Vec::new(),
+            notes: vec!["Live relay established.".to_string()],
+        });
+        recorder
+    });
     persist_session_state_quiet(&session);
 
     let relay_id = Uuid::new_v4();
     let (relay_abort, relay_registration) = AbortHandle::new_pair();
-    remember_live_websocket_relay(
-        relay_id,
-        captured_websocket_id,
-        &session,
-        started,
-        relay_abort,
-    );
+    remember_live_websocket_relay(relay_id, recorder.clone(), &session, relay_abort);
 
     spawn_tracked_proxy_task(session.id(), PROXY_WORK_WEBSOCKET, async move {
-        let relay = relay_websocket_session(
-            on_upgrade,
-            response.websocket,
-            state.clone(),
-            session.clone(),
-            captured_websocket_id,
-            started,
-        );
-        match Abortable::new(relay, relay_registration).await {
+        let relay = relay_websocket_session(on_upgrade, response.websocket, recorder.clone());
+        // Both sockets are closed by now, before their end is recorded: that
+        // waits for the frames still to be written.
+        let ended = Abortable::new(relay, relay_registration).await;
+        match ended {
             Ok(Err(error)) => {
                 warn!(
                     %peer_addr,
@@ -4938,46 +4919,28 @@ async fn forward_websocket_request(
                     ?error,
                     "websocket relay failed"
                 );
-                if let Some(id) = captured_websocket_id {
-                    match session
-                        .close_websocket_capture(
-                            id,
-                            Utc::now(),
-                            started.elapsed().as_millis() as u64,
-                            Some(format!("Relay error: {error}")),
-                        )
-                        .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            warn!(
-                                websocket_id = %id,
-                                "captured WebSocket was missing before relay error close"
-                            );
-                        }
-                        Err(close_error) => {
-                            warn!(
-                                ?close_error,
-                                websocket_id = %id,
-                                "failed to journal relay error close for captured WebSocket"
-                            );
-                            mark_session_persist_pending(&state, &session);
-                        }
-                    }
+                if let Some(recorder) = &recorder {
+                    recorder.close(format!("Relay error: {error}")).await;
                 }
             }
             Err(_aborted) => {
                 close_aborted_live_websocket_relay(
-                    &state,
-                    &session,
                     relay_id,
-                    captured_websocket_id,
-                    started,
+                    recorder.as_ref(),
                     "Proxy shutdown closed the live WebSocket relay.",
                 )
                 .await;
             }
-            Ok(Ok(())) => {}
+            Ok(Ok(close_note)) => {
+                if let Some(recorder) = &recorder {
+                    recorder.close(close_note.clone()).await;
+                    session
+                        .event_log
+                        .push(EventLevel::Info, "websocket", "Session closed", close_note)
+                        .await;
+                    persist_session_state_quiet(&session);
+                }
+            }
         }
         forget_live_websocket_relay_unless_close_pending(relay_id);
     });
@@ -7884,8 +7847,7 @@ const PENDING_PERSIST_FLUSH_SWEEP_LIMIT: usize = 8;
 #[derive(Clone)]
 struct LiveWebSocketRelay {
     session: Arc<SessionContext>,
-    captured_websocket_id: Option<Uuid>,
-    started: Instant,
+    recorder: Option<WebSocketRecorder>,
     abort: AbortHandle,
     close_persist_pending: Arc<AtomicBool>,
 }
@@ -8250,9 +8212,8 @@ fn current_persist_generation(session_id: Uuid) -> Option<u64> {
 
 fn remember_live_websocket_relay(
     relay_id: Uuid,
-    captured_websocket_id: Option<Uuid>,
+    recorder: Option<WebSocketRecorder>,
     session: &Arc<SessionContext>,
-    started: Instant,
     abort: AbortHandle,
 ) {
     let mut relays = LIVE_WEBSOCKET_RELAYS
@@ -8262,8 +8223,7 @@ fn remember_live_websocket_relay(
         relay_id,
         LiveWebSocketRelay {
             session: Arc::clone(session),
-            captured_websocket_id,
-            started,
+            recorder,
             abort,
             close_persist_pending: Arc::new(AtomicBool::new(false)),
         },
@@ -8307,35 +8267,17 @@ fn claim_live_websocket_relay_close_persist(relay_id: Uuid) -> bool {
 }
 
 async fn close_aborted_live_websocket_relay(
-    state: &Arc<AppState>,
-    session: &Arc<SessionContext>,
     relay_id: Uuid,
-    captured_websocket_id: Option<Uuid>,
-    started: Instant,
+    recorder: Option<&WebSocketRecorder>,
     note: &'static str,
 ) {
-    let Some(websocket_id) = captured_websocket_id else {
+    let Some(recorder) = recorder else {
         return;
     };
     if !claim_live_websocket_relay_close_persist(relay_id) {
         return;
     }
-    if let Err(error) = session
-        .close_websocket_capture(
-            websocket_id,
-            Utc::now(),
-            started.elapsed().as_millis() as u64,
-            Some(note.to_string()),
-        )
-        .await
-    {
-        warn!(
-            ?error,
-            websocket_id = %websocket_id,
-            "failed to journal captured WebSocket abort close"
-        );
-        mark_session_persist_pending(state, session);
-    }
+    recorder.close(note.to_string()).await;
     forget_live_websocket_relay(relay_id);
 }
 
@@ -8701,24 +8643,9 @@ async fn close_live_websocket_relays_where(
             continue;
         }
         relay.abort.abort();
-        if let Some(websocket_id) = relay.captured_websocket_id {
+        if let Some(recorder) = &relay.recorder {
             relay.close_persist_pending.store(true, Ordering::Release);
-            if let Err(error) = relay
-                .session
-                .close_websocket_capture(
-                    websocket_id,
-                    Utc::now(),
-                    relay.started.elapsed().as_millis() as u64,
-                    Some(note.to_string()),
-                )
-                .await
-            {
-                warn!(
-                    ?error,
-                    websocket_id = %websocket_id,
-                    "failed to journal captured WebSocket shutdown close"
-                );
-            }
+            recorder.close(note.to_string()).await;
             let session_id = relay.session.id();
             sessions_to_persist.insert(session_id, Arc::clone(&relay.session));
             relay_ids_by_session
@@ -9119,13 +9046,165 @@ fn clear_trailing_persist_if_generation(session_id: Uuid, generation: u64) -> bo
     true
 }
 
-async fn append_captured_websocket_frame(
+/// How much of one WebSocket may wait to be recorded, in bytes.
+const WEBSOCKET_RECORDER_ROOM: usize = 8 * 1024 * 1024;
+
+enum WebSocketEvent {
+    Open(WebSocketSessionRecord),
+    Frame(WebSocketFrameRecord),
+    Close {
+        closed_at: chrono::DateTime<Utc>,
+        duration_ms: u64,
+        note: String,
+        recorded: tokio::sync::oneshot::Sender<()>,
+    },
+}
+
+/// Records a WebSocket in a task of its own, in the order things happened. A
+/// record waits for the disk, and for seconds while a large session is saved.
+/// The relay does not: a frame goes on at once.
+#[derive(Clone)]
+struct WebSocketRecorder {
+    events: tokio::sync::mpsc::UnboundedSender<WebSocketEvent>,
+    /// What is left of `WEBSOCKET_RECORDER_ROOM`.
+    room: Arc<tokio::sync::Semaphore>,
+    max_preview: usize,
+    started: Instant,
+}
+
+impl WebSocketRecorder {
+    fn start(
+        state: &Arc<AppState>,
+        session: &Arc<SessionContext>,
+        id: Uuid,
+        started: Instant,
+    ) -> Self {
+        let (events, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = Self {
+            events,
+            room: Arc::new(tokio::sync::Semaphore::new(WEBSOCKET_RECORDER_ROOM)),
+            max_preview: state.config.body_preview_bytes,
+            started,
+        };
+        let state = Arc::clone(state);
+        let session = Arc::clone(session);
+        let room = Arc::clone(&recorder.room);
+        // Not a tracked task: a forced switch cuts those, and the frames that
+        // wait here would go with it. Who ends a relay waits for `close`.
+        tokio::spawn(async move {
+            let mut next = None;
+            let mut frame_index = 0;
+            let mut closed = false;
+            while let Some(event) = match next.take() {
+                Some(event) => Some(event),
+                None => waiting.recv().await,
+            } {
+                match event {
+                    WebSocketEvent::Open(record) => {
+                        if let Err(error) = session.open_websocket_capture(record).await {
+                            warn!(
+                                ?error,
+                                websocket_id = %id,
+                                "failed to journal captured WebSocket open"
+                            );
+                            mark_session_persist_pending(&state, &session);
+                        }
+                    }
+                    WebSocketEvent::Frame(frame) => {
+                        // Those that wait are written together, so that a busy
+                        // socket and a quit do not wait for a write a frame.
+                        let mut frames = vec![frame];
+                        while let Ok(event) = waiting.try_recv() {
+                            match event {
+                                WebSocketEvent::Frame(frame) => frames.push(frame),
+                                event => {
+                                    next = Some(event);
+                                    break;
+                                }
+                            }
+                        }
+                        let mut size = 0;
+                        for frame in &mut frames {
+                            frame.index = frame_index;
+                            frame_index += 1;
+                            size += websocket_frame_size(frame);
+                        }
+                        append_captured_websocket_frames(&state, &session, id, frames).await;
+                        room.add_permits(size);
+                    }
+                    WebSocketEvent::Close {
+                        closed_at,
+                        duration_ms,
+                        note,
+                        recorded,
+                    } => {
+                        // The first one stands: a relay can be cut just as it
+                        // ends, and a close is asked for again when the save
+                        // after it failed.
+                        if !closed {
+                            closed = true;
+                            if let Err(error) = session
+                                .close_websocket_capture(id, closed_at, duration_ms, Some(note))
+                                .await
+                            {
+                                warn!(
+                                    ?error,
+                                    websocket_id = %id,
+                                    "failed to journal captured WebSocket close"
+                                );
+                                mark_session_persist_pending(&state, &session);
+                            }
+                        }
+                        let _ = recorded.send(());
+                    }
+                }
+            }
+        });
+        recorder
+    }
+
+    fn open(&self, record: WebSocketSessionRecord) {
+        let _ = self.events.send(WebSocketEvent::Open(record));
+    }
+
+    /// Waits only while there is no room: one frame each way can be over it.
+    async fn frame(&self, direction: WebSocketFrameDirection, message: &WebSocketMessage) {
+        // Numbered when it is recorded.
+        let Some(frame) = capture_websocket_frame(0, direction, message, self.max_preview) else {
+            return;
+        };
+        let size = websocket_frame_size(&frame);
+        if self.events.send(WebSocketEvent::Frame(frame)).is_ok() {
+            if let Ok(room) = self.room.acquire_many(size as u32).await {
+                room.forget();
+            }
+        }
+    }
+
+    /// Returns when the end is recorded, after every frame.
+    async fn close(&self, note: String) {
+        let (recorded, done) = tokio::sync::oneshot::channel();
+        let _ = self.events.send(WebSocketEvent::Close {
+            closed_at: Utc::now(),
+            duration_ms: self.started.elapsed().as_millis() as u64,
+            note,
+            recorded,
+        });
+        let _ = done.await;
+    }
+}
+
+fn websocket_frame_size(frame: &WebSocketFrameRecord) -> usize {
+    std::mem::size_of::<WebSocketFrameRecord>() + frame.body_preview.len()
+}
+
+async fn append_captured_websocket_frames(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
     id: Uuid,
-    frame: WebSocketFrameRecord,
+    frames: Vec<WebSocketFrameRecord>,
 ) {
-    match session.append_websocket_capture_frame(id, frame).await {
+    match session.append_websocket_capture_frames(id, frames).await {
         Ok(true) if journal_compaction_due(session) => {
             mark_session_persist_pending(state, session);
         }
@@ -9134,7 +9213,7 @@ async fn append_captured_websocket_frame(
             warn!(
                 ?error,
                 websocket_id = %id,
-                "failed to journal captured WebSocket frame"
+                "failed to journal captured WebSocket frames"
             );
             mark_session_persist_pending(state, session);
         }
@@ -9144,11 +9223,8 @@ async fn append_captured_websocket_frame(
 async fn relay_websocket_session(
     on_upgrade: hyper::upgrade::OnUpgrade,
     upstream_ws: UpstreamWebSocket,
-    state: Arc<AppState>,
-    session: Arc<SessionContext>,
-    session_id: Option<Uuid>,
-    started: Instant,
-) -> Result<()> {
+    recorder: Option<WebSocketRecorder>,
+) -> Result<String> {
     let upgraded = on_upgrade
         .await
         .context("client websocket upgrade did not complete")?;
@@ -9157,56 +9233,26 @@ async fn relay_websocket_session(
 
     let (mut client_sink, mut client_stream) = client_ws.split();
     let (mut upstream_sink, mut upstream_stream) = upstream_ws.split();
-    let mut frame_index = 0_usize;
-    let max_preview = state
-        .config
-        .body_preview_bytes
-        .min(WEBSOCKET_CAPTURE_PREVIEW_BYTES);
     let close_note = loop {
         tokio::select! {
             message = client_stream.next() => {
                 match message {
                     Some(Ok(message)) => {
                         if !should_relay_websocket_frame(&message) {
-                            if let Some(id) = session_id {
-                                if let Some(frame) = capture_websocket_frame(
-                                    frame_index,
-                                    WebSocketFrameDirection::ClientToServer,
-                                    &message,
-                                    max_preview,
-                                ) {
-                                    append_captured_websocket_frame(&state, &session, id, frame).await;
-                                    frame_index += 1;
-                                }
+                            if let Some(recorder) = &recorder {
+                                recorder.frame(WebSocketFrameDirection::ClientToServer, &message).await;
                             }
                             if let WebSocketMessage::Ping(payload) = &message {
                                 let reply = WebSocketMessage::Pong(payload.clone());
-                                if let Some(id) = session_id {
-                                    if let Some(frame) = capture_websocket_frame(
-                                        frame_index,
-                                        WebSocketFrameDirection::ServerToClient,
-                                        &reply,
-                                        max_preview,
-                                    ) {
-                                        append_captured_websocket_frame(&state, &session, id, frame).await;
-                                        frame_index += 1;
-                                    }
+                                if let Some(recorder) = &recorder {
+                                    recorder.frame(WebSocketFrameDirection::ServerToClient, &reply).await;
                                 }
                             }
                             continue;
                         }
                         let should_close = message.is_close();
-                        let captured_message = message.clone();
-                        if let Some(id) = session_id {
-                            if let Some(frame) = capture_websocket_frame(
-                                frame_index,
-                                WebSocketFrameDirection::ClientToServer,
-                                &captured_message,
-                                max_preview,
-                            ) {
-                                append_captured_websocket_frame(&state, &session, id, frame).await;
-                                frame_index += 1;
-                            }
+                        if let Some(recorder) = &recorder {
+                            recorder.frame(WebSocketFrameDirection::ClientToServer, &message).await;
                         }
                         upstream_sink
                             .send(message)
@@ -9219,14 +9265,14 @@ async fn relay_websocket_session(
                             if let Err(error) = upstream_sink.close().await {
                                 warn!(?error, "failed to flush upstream websocket close");
                             }
-                            break Some("Client initiated websocket close.".to_string());
+                            break "Client initiated websocket close.".to_string();
                         }
                     }
                     Some(Err(error)) => {
-                        break Some(format!("Client websocket stream error: {error}"));
+                        break format!("Client websocket stream error: {error}");
                     }
                     None => {
-                        break Some("Client websocket stream ended.".to_string());
+                        break "Client websocket stream ended.".to_string();
                     }
                 }
             }
@@ -9234,45 +9280,20 @@ async fn relay_websocket_session(
                 match message {
                     Some(Ok(message)) => {
                         if !should_relay_websocket_frame(&message) {
-                            if let Some(id) = session_id {
-                                if let Some(frame) = capture_websocket_frame(
-                                    frame_index,
-                                    WebSocketFrameDirection::ServerToClient,
-                                    &message,
-                                    max_preview,
-                                ) {
-                                    append_captured_websocket_frame(&state, &session, id, frame).await;
-                                    frame_index += 1;
-                                }
+                            if let Some(recorder) = &recorder {
+                                recorder.frame(WebSocketFrameDirection::ServerToClient, &message).await;
                             }
                             if let WebSocketMessage::Ping(payload) = &message {
                                 let reply = WebSocketMessage::Pong(payload.clone());
-                                if let Some(id) = session_id {
-                                    if let Some(frame) = capture_websocket_frame(
-                                        frame_index,
-                                        WebSocketFrameDirection::ClientToServer,
-                                        &reply,
-                                        max_preview,
-                                    ) {
-                                        append_captured_websocket_frame(&state, &session, id, frame).await;
-                                        frame_index += 1;
-                                    }
+                                if let Some(recorder) = &recorder {
+                                    recorder.frame(WebSocketFrameDirection::ClientToServer, &reply).await;
                                 }
                             }
                             continue;
                         }
                         let should_close = message.is_close();
-                        let captured_message = message.clone();
-                        if let Some(id) = session_id {
-                            if let Some(frame) = capture_websocket_frame(
-                                frame_index,
-                                WebSocketFrameDirection::ServerToClient,
-                                &captured_message,
-                                max_preview,
-                            ) {
-                                append_captured_websocket_frame(&state, &session, id, frame).await;
-                                frame_index += 1;
-                            }
+                        if let Some(recorder) = &recorder {
+                            recorder.frame(WebSocketFrameDirection::ServerToClient, &message).await;
                         }
                         client_sink
                             .send(message)
@@ -9285,50 +9306,21 @@ async fn relay_websocket_session(
                             if let Err(error) = client_sink.close().await {
                                 warn!(?error, "failed to flush client websocket close");
                             }
-                            break Some("Upstream websocket closed the connection.".to_string());
+                            break "Upstream websocket closed the connection.".to_string();
                         }
                     }
                     Some(Err(error)) => {
-                        break Some(format!("Upstream websocket stream error: {error}"));
+                        break format!("Upstream websocket stream error: {error}");
                     }
                     None => {
-                        break Some("Upstream websocket stream ended.".to_string());
+                        break "Upstream websocket stream ended.".to_string();
                     }
                 }
             }
         }
     };
 
-    if let Some(id) = session_id {
-        if let Err(error) = session
-            .close_websocket_capture(
-                id,
-                Utc::now(),
-                started.elapsed().as_millis() as u64,
-                close_note.clone(),
-            )
-            .await
-        {
-            warn!(
-                ?error,
-                websocket_id = %id,
-                "failed to journal captured WebSocket close"
-            );
-            mark_session_persist_pending(&state, &session);
-        }
-        session
-            .event_log
-            .push(
-                EventLevel::Info,
-                "websocket",
-                "Session closed",
-                close_note.unwrap_or_else(|| "WebSocket relay finished.".to_string()),
-            )
-            .await;
-        persist_session_state_quiet(&session);
-    }
-
-    Ok(())
+    Ok(close_note)
 }
 
 fn should_relay_websocket_frame(message: &WebSocketMessage) -> bool {
@@ -10559,7 +10551,8 @@ mod tests {
             .await
             .unwrap();
 
-        append_captured_websocket_frame(&state, &session, websocket_id, ws_text_frame(0)).await;
+        append_captured_websocket_frames(&state, &session, websocket_id, vec![ws_text_frame(0)])
+            .await;
         assert!(!session_has_pending_persist(session.id()));
 
         std::fs::File::options()
@@ -10568,7 +10561,8 @@ mod tests {
             .unwrap()
             .set_len(JOURNAL_COMPACT_BYTES)
             .unwrap();
-        append_captured_websocket_frame(&state, &session, websocket_id, ws_text_frame(1)).await;
+        append_captured_websocket_frames(&state, &session, websocket_id, vec![ws_text_frame(1)])
+            .await;
         assert!(session_has_pending_persist(session.id()));
         flush_pending_session_persists(state.as_ref())
             .await
@@ -10594,7 +10588,7 @@ mod tests {
         let journal = session.storage_dir().join("websockets.journal");
         let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
         full_disks().push(journal.clone());
-        append_captured_websocket_frame(&state, &session, id, ws_text_frame(0)).await;
+        append_captured_websocket_frames(&state, &session, id, vec![ws_text_frame(0)]).await;
         full_disks().retain(|full| *full != journal);
 
         assert!(session_has_pending_persist(session.id()));
@@ -10603,6 +10597,153 @@ mod tests {
             .unwrap();
         let reloaded = state.sessions.load_context(session.id()).unwrap();
         assert_eq!(reloaded.websockets.get(id).await.unwrap().frames.len(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// A WebSocket through the whole proxy to a server that echoes text.
+    async fn relayed_websocket(
+        state: &Arc<AppState>,
+    ) -> (
+        WebSocketStream<tokio::net::TcpStream>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (socket, _) = upstream.accept().await.unwrap();
+            let mut echo = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(Ok(message)) = echo.next().await {
+                if message.is_text() && echo.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut tunnel = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let state = state.clone();
+        let proxy = tokio::spawn(async move { serve_proxy(listener, state).await.unwrap() });
+        tunnel
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tunnel.read_u8().await.unwrap());
+        }
+        let (socket, _) = tokio_tungstenite::client_async(format!("ws://{target}/live"), tunnel)
+            .await
+            .unwrap();
+        (socket, proxy)
+    }
+
+    async fn closed_websocket(session: &SessionContext) -> WebSocketSessionRecord {
+        for _ in 0..400 {
+            if let Some(item) = session.websockets.list(None).await.first() {
+                if item.closed_at.is_some() {
+                    return session.websockets.get(item.id).await.unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the end of the WebSocket is not recorded");
+    }
+
+    // A full save holds this lock while it rewrites all captured traffic,
+    // seconds on a large session. A frame was recorded before it went on, so
+    // each WebSocket of the session stood still, and a new one did not open.
+    #[tokio::test]
+    async fn a_websocket_goes_on_while_the_session_is_saved() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-ws-during-save");
+        let session = state.session().await;
+        let saving = session.owned_persist_guard().await;
+
+        let within = Duration::from_secs(5);
+        let (mut socket, proxy) = tokio::time::timeout(within, relayed_websocket(&state))
+            .await
+            .expect("a WebSocket opens while the session is saved");
+        for index in 0..20 {
+            let text = WebSocketMessage::text(format!("frame-{index}"));
+            socket.send(text.clone()).await.unwrap();
+            let echo = tokio::time::timeout(within, socket.next())
+                .await
+                .expect("a frame passes while the session is saved");
+            assert_eq!(echo.unwrap().unwrap(), text);
+        }
+        socket.close(None).await.unwrap();
+        drop(saving);
+
+        let record = closed_websocket(&session).await;
+        let frames: Vec<_> = record
+            .frames
+            .iter()
+            .map(|frame| (frame.index, frame.body_preview.as_str()))
+            .collect();
+        let sent: Vec<_> = (0..20).map(|index| format!("frame-{index}")).collect();
+        let mut expected: Vec<_> = sent
+            .iter()
+            .flat_map(|text| [text.as_str(), text.as_str()])
+            .collect();
+        expected.push("close");
+        assert_eq!(frames, expected.into_iter().enumerate().collect::<Vec<_>>());
+        // A replay of the journal drops what is out of order.
+        let reloaded = state.sessions.load_context(session.id()).unwrap();
+        let durable = reloaded.websockets.get(record.id).await.unwrap();
+        assert_eq!(durable.frames.len(), record.frames.len());
+        assert_eq!(durable.notes, record.notes);
+        assert!(durable.closed_at.is_some());
+        proxy.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // What waits for the disk is bounded, and a relay that is cut loses none.
+    #[tokio::test]
+    async fn a_cut_websocket_keeps_the_frames_that_wait_to_be_recorded() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-ws-cut-during-save");
+        let session = state.session().await;
+        let saving = session.owned_persist_guard().await;
+        let id = Uuid::new_v4();
+        let recorder = WebSocketRecorder::start(&state, &session, id, Instant::now());
+        recorder.open(websocket_record(id));
+        let (abort, _registration) = AbortHandle::new_pair();
+        remember_live_websocket_relay(id, Some(recorder.clone()), &session, abort);
+
+        let message = WebSocketMessage::text("x".repeat(1024));
+        let mut passed = 0;
+        while tokio::time::timeout(
+            Duration::from_millis(200),
+            recorder.frame(WebSocketFrameDirection::ClientToServer, &message),
+        )
+        .await
+        .is_ok()
+        {
+            passed += 1;
+        }
+        let size = 1024 + std::mem::size_of::<WebSocketFrameRecord>();
+        assert_eq!(passed, WEBSOCKET_RECORDER_ROOM / size);
+
+        let closing = {
+            let (state, session_id) = (Arc::clone(&state), session.id());
+            tokio::spawn(async move {
+                close_session_websocket_relays(&state, session_id, "test cut the relay.").await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!closing.is_finished(), "the close waits for the frames");
+        drop(saving);
+        closing.await.unwrap().unwrap();
+
+        let reloaded = state.sessions.load_context(session.id()).unwrap();
+        for websockets in [&session.websockets, &reloaded.websockets] {
+            let record = websockets.get(id).await.unwrap();
+            assert!(record.closed_at.is_some());
+            // The one that found no room waits in the queue as well.
+            assert_eq!(record.frames.last().unwrap().index, passed);
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -11387,9 +11528,13 @@ mod tests {
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             websocket_id,
-            Some(websocket_id),
+            Some(WebSocketRecorder::start(
+                &state,
+                &session,
+                websocket_id,
+                Instant::now(),
+            )),
             &session,
-            Instant::now(),
             abort,
         );
 
@@ -11432,20 +11577,12 @@ mod tests {
             .unwrap();
         let relay_id = Uuid::new_v4();
         let (abort, _registration) = AbortHandle::new_pair();
-        remember_live_websocket_relay(
-            relay_id,
-            Some(websocket_id),
-            &session,
-            Instant::now(),
-            abort,
-        );
+        let recorder = WebSocketRecorder::start(&state, &session, websocket_id, Instant::now());
+        remember_live_websocket_relay(relay_id, Some(recorder.clone()), &session, abort);
 
         close_aborted_live_websocket_relay(
-            &state,
-            &session,
             relay_id,
-            Some(websocket_id),
-            Instant::now(),
+            Some(&recorder),
             "test abort closed the live WebSocket relay.",
         )
         .await;
@@ -11512,9 +11649,13 @@ mod tests {
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             relay_id,
-            Some(websocket_id),
+            Some(WebSocketRecorder::start(
+                &state,
+                &session,
+                websocket_id,
+                Instant::now(),
+            )),
             &session,
-            Instant::now(),
             abort,
         );
 
@@ -11573,9 +11714,13 @@ mod tests {
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             websocket_id,
-            Some(websocket_id),
+            Some(WebSocketRecorder::start(
+                &state,
+                &session,
+                websocket_id,
+                Instant::now(),
+            )),
             &session,
-            Instant::now(),
             abort,
         );
         let registry_path = data_dir
@@ -11635,9 +11780,13 @@ mod tests {
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             relay_id,
-            Some(Uuid::new_v4()),
+            Some(WebSocketRecorder::start(
+                &state,
+                &session,
+                Uuid::new_v4(),
+                Instant::now(),
+            )),
             &session,
-            Instant::now(),
             abort.clone(),
         );
         state
@@ -11787,9 +11936,13 @@ mod tests {
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             websocket_id,
-            Some(websocket_id),
+            Some(WebSocketRecorder::start(
+                &state,
+                &session,
+                websocket_id,
+                Instant::now(),
+            )),
             &session,
-            Instant::now(),
             abort,
         );
         let registry_path = data_dir
@@ -11837,9 +11990,13 @@ mod tests {
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             websocket_id,
-            Some(websocket_id),
+            Some(WebSocketRecorder::start(
+                &state,
+                &original,
+                websocket_id,
+                Instant::now(),
+            )),
             &original,
-            Instant::now(),
             abort,
         );
 
@@ -11881,7 +12038,7 @@ mod tests {
 
         let relay_id = Uuid::new_v4();
         let (abort, _registration) = AbortHandle::new_pair();
-        remember_live_websocket_relay(relay_id, None, &original, Instant::now(), abort);
+        remember_live_websocket_relay(relay_id, None, &original, abort);
 
         let error = state.delete_session(original_id).await.unwrap_err();
         assert!(error.to_string().contains("live captures are active"));
@@ -12477,7 +12634,7 @@ mod tests {
     }
 
     /// A WebSocket the session captured that a relay still carries.
-    async fn live_relay(session: &Arc<SessionContext>) -> Uuid {
+    async fn live_relay(state: &Arc<AppState>, session: &Arc<SessionContext>) -> Uuid {
         let websocket_id = Uuid::new_v4();
         session
             .websockets
@@ -12500,9 +12657,13 @@ mod tests {
         let (abort, registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             websocket_id,
-            Some(websocket_id),
+            Some(WebSocketRecorder::start(
+                state,
+                session,
+                websocket_id,
+                Instant::now(),
+            )),
             session,
-            Instant::now(),
             abort,
         );
         // The relay's task, as `handle_websocket_upgrade` runs it.
@@ -12526,7 +12687,7 @@ mod tests {
             .id;
         state.open_session_port(agent).await.unwrap();
         let session = state.session_port_context(agent).unwrap();
-        let websocket_id = live_relay(&session).await;
+        let websocket_id = live_relay(&state, &session).await;
         spawn_tracked_proxy_task(agent, PROXY_WORK_TUNNEL, std::future::pending());
         mark_session_persist_pending(&state, &session);
         assert!(session_has_live_websocket_relays(agent));
@@ -12615,7 +12776,7 @@ mod tests {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let (state, data_dir) = test_proxy_state("sniper-proxy-forced-switch-relay");
         let first = state.session().await;
-        let websocket_id = live_relay(&first).await;
+        let websocket_id = live_relay(&state, &first).await;
 
         state
             .create_inactive_session(Some("second".into()))

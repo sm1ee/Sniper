@@ -1315,31 +1315,36 @@ impl SessionContext {
     pub async fn open_websocket_capture(&self, record: WebSocketSessionRecord) -> Result<()> {
         let _persist_guard = self.persist_lock.lock().await;
         let journaled = self
-            .append_websocket_journal_entry(&WebSocketJournalEntry::Open {
+            .append_websocket_journal_entries(&[WebSocketJournalEntry::Open {
                 record: record.clone(),
-            })
+            }])
             .await;
         self.websockets.open(record).await;
         journaled
     }
 
-    pub async fn append_websocket_capture_frame(
+    /// In one write, however many they are.
+    pub async fn append_websocket_capture_frames(
         &self,
         id: Uuid,
-        frame: WebSocketFrameRecord,
+        frames: Vec<WebSocketFrameRecord>,
     ) -> Result<bool> {
         let _persist_guard = self.persist_lock.lock().await;
         if !self.websockets.contains(id).await {
             return Ok(false);
         }
-        let journaled = self
-            .append_websocket_journal_entry(&WebSocketJournalEntry::Frame {
+        let entries: Vec<_> = frames
+            .iter()
+            .map(|frame| WebSocketJournalEntry::Frame {
                 id,
                 frame: frame.clone(),
             })
-            .await;
-        let appended = self.websockets.append_frame(id, frame).await;
-        journaled.map(|()| appended)
+            .collect();
+        let journaled = self.append_websocket_journal_entries(&entries).await;
+        for frame in frames {
+            self.websockets.append_frame(id, frame).await;
+        }
+        journaled.map(|()| true)
     }
 
     pub async fn close_websocket_capture(
@@ -1354,12 +1359,12 @@ impl SessionContext {
             return Ok(false);
         }
         let journaled = self
-            .append_websocket_journal_entry(&WebSocketJournalEntry::Close {
+            .append_websocket_journal_entries(&[WebSocketJournalEntry::Close {
                 id,
                 closed_at,
                 duration_ms,
                 note: note.clone(),
-            })
+            }])
             .await;
         let closed = self
             .websockets
@@ -1368,13 +1373,19 @@ impl SessionContext {
         journaled.map(|()| closed)
     }
 
-    async fn append_websocket_journal_entry(&self, entry: &WebSocketJournalEntry) -> Result<()> {
-        let line = encode_websocket_journal_line(entry)?;
+    async fn append_websocket_journal_entries(
+        &self,
+        entries: &[WebSocketJournalEntry],
+    ) -> Result<()> {
+        let mut lines = Vec::new();
+        for entry in entries {
+            lines.extend(encode_websocket_journal_line(entry)?);
+        }
         let tx = self
             .websocket_journal_tx
             .as_ref()
             .ok_or_else(|| anyhow!("websocket journal writer is not available"))?;
-        append_websocket_journal(tx, line).await.with_context(|| {
+        append_websocket_journal(tx, lines).await.with_context(|| {
             format!(
                 "failed to append websocket journal for {}",
                 self.storage_dir.display()
@@ -7028,9 +7039,9 @@ mod tests {
             .await
             .unwrap();
         active
-            .append_websocket_capture_frame(
+            .append_websocket_capture_frames(
                 websocket_id,
-                WebSocketFrameRecord {
+                vec![WebSocketFrameRecord {
                     index: 0,
                     captured_at: Utc::now(),
                     direction: WebSocketFrameDirection::ClientToServer,
@@ -7039,7 +7050,7 @@ mod tests {
                     body_encoding: BodyEncoding::Utf8,
                     body_size: 5,
                     preview_truncated: false,
-                },
+                }],
             )
             .await
             .unwrap();
@@ -7113,12 +7124,12 @@ mod tests {
             .await
             .is_err());
         assert!(active
-            .append_websocket_capture_frame(id, frame(0))
+            .append_websocket_capture_frames(id, vec![frame(0)])
             .await
             .is_err());
         full_disks().retain(|full| *full != journal);
         assert!(active
-            .append_websocket_capture_frame(id, frame(1))
+            .append_websocket_capture_frames(id, vec![frame(1)])
             .await
             .unwrap());
         assert!(active
@@ -7149,9 +7160,9 @@ mod tests {
         let websocket_id = Uuid::new_v4();
 
         let appended = active
-            .append_websocket_capture_frame(
+            .append_websocket_capture_frames(
                 websocket_id,
-                WebSocketFrameRecord {
+                vec![WebSocketFrameRecord {
                     index: 0,
                     captured_at: Utc::now(),
                     direction: WebSocketFrameDirection::ClientToServer,
@@ -7160,7 +7171,7 @@ mod tests {
                     body_encoding: BodyEncoding::Utf8,
                     body_size: 4,
                     preview_truncated: false,
-                },
+                }],
             )
             .await
             .unwrap();
