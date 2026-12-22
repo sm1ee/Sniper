@@ -7542,12 +7542,12 @@ fn websocket_upgrade_transaction_note(capture_enabled: bool) -> &'static str {
     }
 }
 
-struct ConnectedWebSocket {
-    websocket: UpstreamWebSocket,
+pub(crate) struct ConnectedWebSocket {
+    pub(crate) websocket: UpstreamWebSocket,
     upstream_headers: HeaderMap,
 }
 
-enum UpstreamWebSocketConnectError {
+pub(crate) enum UpstreamWebSocketConnectError {
     Http {
         status: StatusCode,
         headers: HeaderMap,
@@ -7579,6 +7579,18 @@ async fn connect_upstream_websocket(
         }
     }
 
+    open_upstream_websocket(upstream_request, upstream_insecure, proxy).await
+}
+
+/// Connects and upgrades, for the relay and for a WebSocket Replay. Not by
+/// tungstenite's own handshake: that drops the connection of a refused upgrade
+/// with what is left of the body, and takes `Connection: Upgrade` alone. The
+/// request it writes is kept.
+pub(crate) async fn open_upstream_websocket(
+    upstream_request: http::Request<()>,
+    upstream_insecure: bool,
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
     let host = upstream_request
         .uri()
         .host()
@@ -7597,9 +7609,6 @@ async fn connect_upstream_websocket(
         .connect(&host, port)
         .await
         .map_err(UpstreamWebSocketConnectError::Other)?;
-    // Not tungstenite's own handshake. It drops the connection of a refused
-    // upgrade with what is left of the body, and takes `Connection: Upgrade`
-    // alone. The request it writes is kept.
     let handshake = async {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 

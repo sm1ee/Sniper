@@ -6,11 +6,6 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
     DigitallySignedStruct, Error as RustlsError, SignatureScheme,
 };
-use tokio_tungstenite::Connector;
-
-pub fn insecure_connector(accept_invalid: bool) -> Option<Connector> {
-    accept_invalid.then(|| Connector::Rustls(client_config(true)))
-}
 
 /// A TLS client for an upstream connection: certificates are checked against
 /// the public roots unless the session accepts invalid ones, as HTTP does.
