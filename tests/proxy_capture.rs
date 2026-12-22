@@ -1361,6 +1361,203 @@ async fn a_passthrough_tunnel_lands_in_tcp_history() {
     handle.abort();
 }
 
+const UPGRADE_HEADERS: &str = "Connection: keep-alive, Upgrade\r\n\
+     Upgrade: websocket\r\n\
+     User-Agent: test/1.0\r\n\
+     Sec-WebSocket-Version: 13\r\n\
+     Origin: http://example.com\r\n\
+     Cookie: a=1; b=2\r\n\
+     X-Two: one\r\n\
+     X-Two: two\r\n\
+     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+     Sec-WebSocket-Extensions: permessage-deflate\r\n\
+     Sec-WebSocket-Protocol: chat, superchat\r\n";
+
+/// Answers one upgrade through the proxy with `answer`, a piece at a time, and
+/// returns what the server was sent, the client's connection and the session.
+/// The server keeps its connection open where `closes` is false.
+async fn upgrade_answered_with(
+    name: &str,
+    answer: impl FnOnce(&str) -> Vec<Vec<u8>>,
+    closes: bool,
+) -> (
+    String,
+    TcpStream,
+    Arc<AppState>,
+    tokio::task::JoinHandle<()>,
+) {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = upstream.local_addr().unwrap();
+    let (state, proxy, handle) = start_proxy(name).await;
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET http://{target}/live?x=1 HTTP/1.1\r\nHost: {target}\r\n{UPGRADE_HEADERS}\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (mut server, _) = upstream.accept().await.unwrap();
+    let mut sent = Vec::new();
+    while !sent.ends_with(b"\r\n\r\n") {
+        sent.push(server.read_u8().await.unwrap());
+    }
+    let sent = String::from_utf8(sent).unwrap();
+    let key = sent
+        .lines()
+        .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+        .unwrap()
+        .to_string();
+    server.set_nodelay(true).unwrap();
+    for piece in answer(&key) {
+        // Refused where the proxy has stopped reading, which the caller sees.
+        let _ = server.write_all(&piece).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !closes {
+        tokio::spawn(async move {
+            let _ = server.read_u8().await;
+        });
+    }
+    let sent = sent
+        .replace(&key, "<key>")
+        .replace(&target.to_string(), "<host>");
+    (sent, client, state, handle)
+}
+
+async fn read_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(
+            tokio::time::timeout(Duration::from_secs(5), stream.read_u8())
+                .await
+                .expect("the answer arrives")
+                .unwrap(),
+        );
+    }
+    String::from_utf8(head).unwrap()
+}
+
+// Servers can read more than the values: the order of the headers and how a
+// name is written are part of what an upgrade looks like.
+#[tokio::test]
+async fn an_upgrade_is_sent_in_the_same_bytes() {
+    let (sent, _client, _state, handle) = upgrade_answered_with(
+        "websocket-wire",
+        |_| vec![b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec()],
+        true,
+    )
+    .await;
+    assert_eq!(
+        sent,
+        "GET /live?x=1 HTTP/1.1\r\n\
+         Host: <host>\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: <key>\r\n\
+         Origin: http://example.com\r\n\
+         x-two: one\r\n\
+         x-two: two\r\n\
+         user-agent: test/1.0\r\n\
+         Sec-WebSocket-Protocol: chat, superchat\r\n\
+         cookie: a=1; b=2\r\n\r\n"
+    );
+    handle.abort();
+}
+
+// The body was whatever had come along with the head: cut where it was long or
+// came in a later packet, and with the chunk sizes in it where it had chunks.
+#[tokio::test]
+async fn a_refused_upgrade_keeps_its_whole_body() {
+    let body = "refused ".repeat(2000);
+    let (first, second) = body.split_at(5000);
+    let head = "HTTP/1.1 403 Forbidden\r\nX-Reason: origin\r\n";
+    let chunk = |part: &str| format!("{:x};note=1\r\n{part}\r\n", part.len());
+    let answers = [
+        (
+            "length",
+            vec![
+                format!("{head}Content-Length: {}\r\n\r\n", body.len()),
+                first.to_string(),
+                second.to_string(),
+            ],
+            false,
+        ),
+        (
+            "chunked",
+            vec![
+                format!("{head}Transfer-Encoding: chunked\r\n\r\n{}", chunk(first)),
+                format!("{}0\r\n\r\n", chunk(second)),
+            ],
+            false,
+        ),
+        (
+            "close",
+            vec![format!("{head}\r\n{first}"), second.to_string()],
+            true,
+        ),
+    ];
+    for (framing, answer, closes) in answers {
+        let answer = answer.into_iter().map(String::into_bytes).collect();
+        let (_, mut client, state, handle) =
+            upgrade_answered_with("websocket-refused", |_| answer, closes).await;
+        let answered = read_head(&mut client).await;
+        assert!(answered.starts_with("HTTP/1.1 403 Forbidden"), "{answered}");
+        assert!(
+            answered
+                .to_lowercase()
+                .contains(&format!("content-length: {}\r\n", body.len())),
+            "{framing}: {answered}"
+        );
+        assert!(
+            read_exactly(&mut client, body.len()).await == body.as_bytes(),
+            "{framing}"
+        );
+        let session = state.session().await;
+        let row = session.store.list(&ListFilters::default()).await[0].id;
+        let row = session.store.get(row).await.unwrap();
+        assert_eq!(row.response.unwrap().body_size, body.len(), "{framing}");
+        assert_eq!(
+            row.notes,
+            ["Upstream WebSocket handshake returned HTTP 403 Forbidden"],
+            "{framing}"
+        );
+        handle.abort();
+    }
+}
+
+// RFC 6455 asks for an `Upgrade` token in Connection, not for that value alone.
+#[tokio::test]
+async fn a_websocket_opens_when_connection_names_keep_alive_too() {
+    const TEXT_FRAME: &[u8] = b"\x81\x05hello";
+    let (_, mut client, _state, handle) = upgrade_answered_with(
+        "websocket-keep-alive",
+        |key| {
+            let accept =
+                tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+            let head = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\n\
+                 Connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\
+                 Sec-WebSocket-Protocol: chat\r\n\r\n"
+            );
+            // The first message comes along with the head.
+            vec![[head.as_bytes(), TEXT_FRAME].concat()]
+        },
+        false,
+    )
+    .await;
+    let answered = read_head(&mut client).await;
+    assert!(answered.starts_with("HTTP/1.1 101 "), "{answered}");
+    assert_eq!(
+        read_exactly(&mut client, TEXT_FRAME.len()).await,
+        TEXT_FRAME
+    );
+    handle.abort();
+}
+
 // The server here writes each answer before it reads the next message, and the
 // client sends without waiting. One loop carried both ways: while it waited to
 // send to the server it read nothing from it, and the server waited for that.

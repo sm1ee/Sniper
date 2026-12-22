@@ -40,11 +40,14 @@ use reqwest::{redirect::Policy, Client};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{
-    client_async_tls_with_config,
     tungstenite::{
         client::IntoClientRequest,
         error::ProtocolError,
-        handshake::derive_accept_key,
+        handshake::{
+            client::{generate_request, Response as HandshakeResponse},
+            derive_accept_key,
+            machine::TryParse,
+        },
         protocol::{Message as WebSocketMessage, Role},
         Error as TungsteniteError,
     },
@@ -3454,6 +3457,7 @@ const TUNNEL_QUIET: Duration = Duration::from_millis(500);
 const TUNNEL_HEAD_BYTES: usize = 8 * 1024;
 const TLS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_WEBSOCKET_HANDSHAKE_HEAD_BYTES: usize = 64 * 1024;
 
 fn is_http_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
@@ -4722,7 +4726,12 @@ async fn forward_websocket_request(
             status,
             headers,
             body,
+            cut,
         }) => {
+            let mut notes = vec![format!(
+                "Upstream WebSocket handshake returned HTTP {status}"
+            )];
+            notes.extend(cut.map(|cut| format!("The response body is incomplete: {cut:#}")));
             let response_capture = MessageRecord::from_headers_and_body(
                 &headers,
                 body.as_ref(),
@@ -4731,12 +4740,7 @@ async fn forward_websocket_request(
             let record = ws_meta.into_record(
                 status,
                 Some(response_capture),
-                merge_notes(
-                    request_notes,
-                    vec![format!(
-                        "Upstream WebSocket handshake returned HTTP {status}"
-                    )],
-                ),
+                merge_notes(request_notes, notes),
                 None,
                 Version::HTTP_11,
                 None,
@@ -7548,6 +7552,8 @@ enum UpstreamWebSocketConnectError {
         status: StatusCode,
         headers: HeaderMap,
         body: Bytes,
+        /// Why the body did not come in full.
+        cut: Option<anyhow::Error>,
     },
     Other(anyhow::Error),
 }
@@ -7576,56 +7582,181 @@ async fn connect_upstream_websocket(
     let host = upstream_request
         .uri()
         .host()
-        .ok_or_else(|| UpstreamWebSocketConnectError::Other(anyhow!("Missing WebSocket host")))?;
-    let port = upstream_request.uri().port_u16().unwrap_or(
-        if upstream_request.uri().scheme_str() == Some("wss") {
-            443
-        } else {
-            80
-        },
-    );
+        .ok_or_else(|| UpstreamWebSocketConnectError::Other(anyhow!("Missing WebSocket host")))?
+        .to_string();
+    let secure = upstream_request.uri().scheme_str() == Some("wss");
+    let port = upstream_request
+        .uri()
+        .port_u16()
+        .unwrap_or(if secure { 443 } else { 80 });
+    let offered_protocols = upstream_request
+        .headers()
+        .get(SEC_WEBSOCKET_PROTOCOL)
+        .cloned();
     let stream = proxy
-        .connect(host, port)
+        .connect(&host, port)
         .await
         .map_err(UpstreamWebSocketConnectError::Other)?;
-    let (websocket, response) = match tokio::time::timeout(
-        WEBSOCKET_HANDSHAKE_TIMEOUT,
-        client_async_tls_with_config(
-            upstream_request,
-            stream,
-            None,
-            crate::ws_tls::insecure_connector(upstream_insecure),
-        ),
-    )
-    .await
-    {
-        Ok(Ok(response)) => response,
-        Ok(Err(TungsteniteError::Http(response))) => {
-            let status = response.status();
-            let headers = response.headers().clone();
-            let body = Bytes::from(response.into_body().unwrap_or_default());
-            return Err(UpstreamWebSocketConnectError::Http {
-                status,
-                headers,
-                body,
-            });
-        }
-        Ok(Err(error)) => {
-            return Err(UpstreamWebSocketConnectError::Other(
-                anyhow!(error).context("upstream WebSocket handshake failed"),
-            ));
-        }
-        Err(_) => {
-            return Err(UpstreamWebSocketConnectError::Other(anyhow!(
-                "upstream WebSocket handshake timed out"
-            )));
+    // Not tungstenite's own handshake. It drops the connection of a refused
+    // upgrade with what is left of the body, and takes `Connection: Upgrade`
+    // alone. The request it writes is kept.
+    let handshake = async {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (upstream_request, key) = generate_request(upstream_request)?;
+        let mut stream = if secure {
+            let name =
+                rustls::pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
+            let config = crate::ws_tls::client_config(upstream_insecure);
+            let connector = tokio_rustls::TlsConnector::from(config);
+            MaybeTlsStream::Rustls(connector.connect(name, stream).await?)
+        } else {
+            MaybeTlsStream::Plain(stream)
+        };
+        stream.write_all(&upstream_request).await?;
+        stream.flush().await?;
+        let mut read = BytesMut::new();
+        loop {
+            if stream.read_buf(&mut read).await? == 0 {
+                bail!("the server closed the connection");
+            }
+            if let Some((head, response)) = HandshakeResponse::try_parse(&read)? {
+                return Ok((stream, key, response, read.split_off(head)));
+            }
+            if read.len() > MAX_WEBSOCKET_HANDSHAKE_HEAD_BYTES {
+                bail!("the response head exceeds {MAX_WEBSOCKET_HANDSHAKE_HEAD_BYTES} bytes");
+            }
         }
     };
+    let failed = |error: anyhow::Error| {
+        UpstreamWebSocketConnectError::Other(error.context("upstream WebSocket handshake failed"))
+    };
+    let (stream, key, response, read) =
+        match tokio::time::timeout(WEBSOCKET_HANDSHAKE_TIMEOUT, handshake).await {
+            Ok(answered) => answered.map_err(failed)?,
+            Err(_) => {
+                return Err(UpstreamWebSocketConnectError::Other(anyhow!(
+                    "upstream WebSocket handshake timed out"
+                )))
+            }
+        };
+
+    let status = response.status();
+    let headers = response.headers().clone();
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        let (body, cut) = if response_must_not_include_body(status, "GET") {
+            (Bytes::new(), None)
+        } else {
+            read_refused_upgrade_body(
+                tokio::io::AsyncReadExt::chain(std::io::Cursor::new(read), stream),
+                &headers,
+                WEBSOCKET_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        };
+        return Err(UpstreamWebSocketConnectError::Http {
+            status,
+            headers,
+            body,
+            cut,
+        });
+    }
+    if let Some(error) = websocket_accept_error(&headers, &key, offered_protocols.as_ref()) {
+        return Err(failed(anyhow!(error)));
+    }
 
     Ok(ConnectedWebSocket {
-        websocket,
-        upstream_headers: response.headers().clone(),
+        websocket: WebSocketStream::from_partially_read(stream, read.into(), Role::Client, None)
+            .await,
+        upstream_headers: headers,
     })
+}
+
+/// What a client checks before it takes a 101 for its WebSocket (RFC 6455
+/// section 4.1).
+fn websocket_accept_error(
+    headers: &HeaderMap,
+    key: &str,
+    offered_protocols: Option<&HeaderValue>,
+) -> Option<&'static str> {
+    if !is_websocket_upgrade_headers(headers) {
+        return Some("missing WebSocket upgrade response headers");
+    }
+    let accept = derive_accept_key(key.as_bytes());
+    if !headers
+        .get(SEC_WEBSOCKET_ACCEPT)
+        .is_some_and(|value| *value == accept)
+    {
+        return Some("invalid Sec-WebSocket-Accept");
+    }
+    let chosen = headers.get(SEC_WEBSOCKET_PROTOCOL);
+    let agreed = match (offered_protocols, chosen) {
+        (None, None) => true,
+        (Some(offered), Some(chosen)) => offered
+            .to_str()
+            .is_ok_and(|offered| offered.split(',').any(|one| *chosen == *one.trim())),
+        _ => false,
+    };
+    (!agreed).then_some("Sec-WebSocket-Protocol does not match what was offered")
+}
+
+/// The body of a refused upgrade, by the framing its head gives. What came
+/// before a failure is kept: the status and the start of a body tell why the
+/// server refused.
+async fn read_refused_upgrade_body(
+    from: impl tokio::io::AsyncRead + Unpin,
+    headers: &HeaderMap,
+    timeout: Duration,
+) -> (Bytes, Option<anyhow::Error>) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+
+    async fn read_part(
+        from: impl tokio::io::AsyncRead + Unpin,
+        length: usize,
+        body: &mut Vec<u8>,
+    ) -> Result<()> {
+        if length > MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES - body.len() {
+            bail!("it exceeds {MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES} bytes");
+        }
+        if from.take(length as u64).read_to_end(body).await? < length {
+            bail!("the server closed the connection");
+        }
+        Ok(())
+    }
+
+    let mut from = tokio::io::BufReader::new(from);
+    let mut body = Vec::new();
+    let reading = async {
+        if header_values_contain_token(headers, TRANSFER_ENCODING, "chunked") {
+            loop {
+                let mut line = String::new();
+                (&mut from).take(1024).read_line(&mut line).await?;
+                let size = line.split(';').next().unwrap_or_default().trim();
+                let size = usize::from_str_radix(size, 16).context("invalid chunk size")?;
+                if size == 0 {
+                    return Ok(());
+                }
+                read_part(&mut from, size, &mut body).await?;
+                from.read_exact(&mut [0; 2]).await?;
+            }
+        }
+        if let Some(length) = headers.get(CONTENT_LENGTH) {
+            let length = length.to_str()?.parse().context("invalid Content-Length")?;
+            return read_part(&mut from, length, &mut body).await;
+        }
+        let limit = MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES;
+        match from.take(limit as u64).read_to_end(&mut body).await {
+            Ok(read) if read == limit => bail!("it exceeds {limit} bytes"),
+            // TLS that ends without its close_notify, as `is_unexpected_eof` says.
+            Err(error) if error.kind() != std::io::ErrorKind::UnexpectedEof => Err(error.into()),
+            _ => Ok(()),
+        }
+    };
+    let cut = match tokio::time::timeout(timeout, reading).await {
+        Ok(read) => read.err(),
+        Err(_) => Some(anyhow!("the server did not send the rest")),
+    };
+    (body.into(), cut)
 }
 
 pub(crate) fn websocket_forward_headers_from_records(records: &[HeaderRecord]) -> HeaderMap {
@@ -13538,6 +13669,89 @@ mod tests {
         assert!(!headers.contains_key("x-hop"));
         assert!(!headers.contains_key("proxy-authorization"));
         assert!(!headers.contains_key(SEC_WEBSOCKET_KEY));
+    }
+
+    #[tokio::test]
+    async fn a_refused_upgrade_keeps_what_came_of_a_body_that_was_cut() {
+        for (header, sent, closes, why) in [
+            (
+                ("content-length", "9"),
+                "part",
+                true,
+                "closed the connection",
+            ),
+            (
+                ("content-length", "9"),
+                "part",
+                false,
+                "did not send the rest",
+            ),
+            (("content-length", "x"), "", true, "invalid Content-Length"),
+            (
+                ("transfer-encoding", "chunked"),
+                "4\r\npart\r\nz\r\n",
+                true,
+                "chunk size",
+            ),
+            (("content-length", "99999999999"), "", true, "exceeds"),
+            (
+                ("connection", "close"),
+                "part",
+                false,
+                "did not send the rest",
+            ),
+        ] {
+            let (mut server, client) = tokio::io::duplex(1024);
+            tokio::io::AsyncWriteExt::write_all(&mut server, sent.as_bytes())
+                .await
+                .unwrap();
+            let _open = (!closes).then_some(server);
+            let headers = header_map_from_records(&[record(header.0, header.1)]);
+            let (body, cut) =
+                read_refused_upgrade_body(client, &headers, Duration::from_millis(100)).await;
+            let expected = if sent.is_empty() { "" } else { "part" };
+            assert_eq!(body, expected, "{why}");
+            let cut = format!("{:#}", cut.expect(why));
+            assert!(cut.contains(why), "{cut}");
+        }
+    }
+
+    // The certificate is checked unless the session accepts invalid ones.
+    #[tokio::test]
+    async fn an_upstream_websocket_opens_over_tls() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-ws-tls");
+        let acceptor = state
+            .certificates
+            .tls_acceptor_for_host("127.0.0.1")
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = EditableRequest {
+            headers: vec![record("Host", "example.com")],
+            ..editable_request(&listener.local_addr().unwrap().to_string())
+        };
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                websocket.send("over TLS".into()).await.unwrap();
+            }
+        });
+
+        let direct = Default::default();
+        assert!(matches!(
+            connect_upstream_websocket(&request, false, &direct).await,
+            Err(UpstreamWebSocketConnectError::Other(_))
+        ));
+        let Ok(mut connected) = connect_upstream_websocket(&request, true, &direct).await else {
+            panic!("the WebSocket does not open");
+        };
+        assert_eq!(
+            connected.websocket.next().await.unwrap().unwrap(),
+            WebSocketMessage::text("over TLS")
+        );
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]
