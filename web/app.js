@@ -587,6 +587,7 @@ const state = {
   intercepts: [],
   responseIntercepts: [],
   interceptRules: [],
+  newInterceptRule: null,
   interceptQueueTab: "request",
   interceptLoadGeneration: 0,
   interceptAcceptedLoadGeneration: 0,
@@ -1971,11 +1972,15 @@ function bindEvents() {
     if (ownsFocus) focusPaneCloseTarget(returnFocus);
   });
 
-  onClickWithProgress(document.getElementById("addInterceptRuleButton"), () =>
-    addInterceptRule().catch(handleInterceptRuleError));
+  document.getElementById("addInterceptRuleButton").addEventListener("click", addInterceptRule);
   document.getElementById("interceptRulesList").addEventListener("click", (event) => {
     const deleteBtn = event.target.closest("[data-rule-delete]");
-    if (deleteBtn) { deleteInterceptRule(deleteBtn.dataset.ruleDelete).catch(handleInterceptRuleError); return; }
+    if (deleteBtn) {
+      const row = deleteBtn.closest("[data-rule-id]");
+      if (row && row.dataset.ruleId === state.newInterceptRule?.id) closeInterceptRuleEdit(row);
+      else deleteInterceptRule(deleteBtn.dataset.ruleDelete).catch(handleInterceptRuleError);
+      return;
+    }
     const saveBtn = event.target.closest("[data-rule-save]");
     if (saveBtn) { saveInterceptRuleFromRow(saveBtn.dataset.ruleSave).catch(handleInterceptRuleError); return; }
     const editBtn = event.target.closest("[data-rule-edit]");
@@ -5930,6 +5935,7 @@ function resetSessionScopedUiState() {
   state.interceptDetailGeneration = (state.interceptDetailGeneration || 0) + 1;
   state.responseInterceptDetailGeneration = (state.responseInterceptDetailGeneration || 0) + 1;
   state.interceptRules = [];
+  state.newInterceptRule = null;
   state.interceptDetailRead = null;
   state.responseInterceptDetailRead = null;
   state.selectedInterceptId = null;
@@ -7298,7 +7304,7 @@ function handleInterceptRuleError(error) {
 function renderInterceptRules() {
   const container = document.getElementById("interceptRulesList");
   if (!container) return;
-  const rules = state.interceptRules || [];
+  const rules = listedInterceptRules();
   if (!rules.length) {
     container.innerHTML = `<div class="intercept-rules-empty">No rules, so both requests and responses are held.</div>`;
     return;
@@ -7331,37 +7337,32 @@ function renderInterceptRules() {
   }
 }
 
-async function addInterceptRule() {
-  const sessionId = currentSessionId();
-  const rule = {
-    id: generateUuid(),
-    enabled: false,
-    scope: "request",
-    host_pattern: "",
-    path_pattern: "",
-    method_filter: [],
-  };
-  const response = await fetch(sessionWritePath("/api/intercept-rules", sessionId), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(rule),
-  });
-  await requireOkResponse(response, "Failed to add intercept rule.");
-  if (sessionId !== currentSessionId()) {
-    return;
+// The session's rules, and the one being added. That one is only here until it
+// is saved: with a rule in the list Intercept holds what the rules match, so an
+// empty one saved at once would change what is held while it is typed.
+function listedInterceptRules() {
+  return [...(state.interceptRules || []), ...(state.newInterceptRule ? [state.newInterceptRule] : [])];
+}
+
+function addInterceptRule() {
+  if (!state.newInterceptRule) {
+    state.newInterceptRule = { id: generateUuid(), enabled: true, scope: "request" };
+    renderInterceptRules();
+    editInterceptRule(state.newInterceptRule.id);
   }
-  await loadInterceptRules();
-  editInterceptRule(rule.id);
+  document.getElementById("interceptRulesList")
+    .querySelector(`[data-rule-id="${state.newInterceptRule.id}"]`)?.querySelector('[data-field="scope"]')?.focus();
 }
 
 function editInterceptRule(ruleId, { focusScope = false } = {}) {
-  const rule = (state.interceptRules || []).find((r) => r.id === ruleId);
+  const rules = listedInterceptRules();
+  const rule = rules.find((r) => r.id === ruleId);
   if (!rule) return;
   const container = document.getElementById("interceptRulesList");
   const row = container.querySelector(`[data-rule-id="${ruleId}"]`);
   if (!row) return;
   const scope = rule.scope || "request";
-  const context = `intercept rule ${state.interceptRules.indexOf(rule) + 1}`;
+  const context = `intercept rule ${rules.indexOf(rule) + 1}`;
   row.innerHTML = `
     <label class="intercept-rule-toggle"><input type="checkbox" ${rule.enabled ? "checked" : ""} data-rule-toggle="${rule.id}" aria-label="Enable ${context}" /></label>
     <select class="intercept-rule-input intercept-rule-scope-select" data-field="scope" aria-label="Direction for ${context}">
@@ -7381,9 +7382,11 @@ function editInterceptRule(ruleId, { focusScope = false } = {}) {
 // Without saving. No redraw does it: one for another rule keeps this row open.
 function closeInterceptRuleEdit(row) {
   const { ruleId } = row.dataset;
+  const added = state.newInterceptRule?.id === ruleId;
+  if (added) state.newInterceptRule = null;
   delete row.dataset.ruleId;
   renderInterceptRules();
-  document.querySelector(`#interceptRulesList [data-rule-edit="${ruleId}"]`)?.focus();
+  document.querySelector(added ? "#addInterceptRuleButton" : `#interceptRulesList [data-rule-edit="${ruleId}"]`)?.focus();
 }
 
 async function saveInterceptRuleFromRow(ruleId) {
@@ -7391,7 +7394,7 @@ async function saveInterceptRuleFromRow(ruleId) {
   const container = document.getElementById("interceptRulesList");
   const row = container.querySelector(`[data-rule-id="${ruleId}"]`);
   if (!row) return;
-  const rule = (state.interceptRules || []).find((r) => r.id === ruleId);
+  const rule = listedInterceptRules().find((r) => r.id === ruleId);
   if (!rule) return;
   const methodInput = row.querySelector('[data-field="method_filter"]');
   const hostInput = row.querySelector('[data-field="host_pattern"]');
@@ -7416,6 +7419,7 @@ async function saveInterceptRuleFromRow(ruleId) {
     return;
   }
   // Saved: the redraw shows the rule instead of keeping this row open.
+  if (state.newInterceptRule?.id === ruleId) state.newInterceptRule = null;
   delete row.dataset.ruleId;
   await loadInterceptRules();
 }

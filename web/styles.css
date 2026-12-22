@@ -8461,8 +8461,12 @@ button.utility-button.replay-tab-add {
   font-weight: 600;
   min-width: 56px;
 }
+/* Wide enough for "Response" beside the arrow. */
 .intercept-rule-scope-select {
-  max-width: 80px;
+  flex: 0 0 96px;
+}
+.intercept-rule-input[data-field="host_pattern"] {
+  flex-grow: 1.6;
 }
 
 .intercept-rule-host,
