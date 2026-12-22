@@ -26,6 +26,10 @@ use crate::{event_log::EventLevel, session::SessionContext, state::AppState};
 
 const MAX_OAST_BROADCAST_CAPACITY: usize = 4096;
 const MAX_OAST_POLL_BODY_BYTES: usize = 1_048_576;
+// Larger than for the servers that list the same callbacks at each poll: what
+// Interactsh hands over is gone from the server, and one answer can hold all
+// that came while Sniper was closed.
+const MAX_INTERACTSH_POLL_BODY_BYTES: usize = 32 * 1_048_576;
 const MAX_OAST_POLL_CALLBACKS: usize = 4096;
 const MAX_OAST_CALLBACK_FIELD_BYTES: usize = 64 * 1024;
 
@@ -175,6 +179,8 @@ struct OastPoll {
     /// The server no longer has the registration it was polled with, and the
     /// store has dropped it.
     unregistered: bool,
+    /// What the server handed over and nobody will see, for the event log.
+    lost: Option<String>,
 }
 
 impl From<Vec<OastCallback>> for OastPoll {
@@ -653,14 +659,13 @@ fn oast_endpoint_url(base_url: &str, path: &str, query: &[(&str, &str)]) -> Stri
 async fn read_limited_oast_poll_body(
     response: reqwest::Response,
     provider: &'static str,
-) -> Option<String> {
+    max: usize,
+) -> Option<Vec<u8>> {
     if let Some(length) = response.content_length() {
-        if length > MAX_OAST_POLL_BODY_BYTES as u64 {
+        if length > max as u64 {
             debug!(
                 provider,
-                length,
-                max = MAX_OAST_POLL_BODY_BYTES,
-                "OAST poll body rejected by content length"
+                length, max, "OAST poll body rejected by content length"
             );
             return None;
         }
@@ -676,24 +681,29 @@ async fn read_limited_oast_poll_body(
                 return None;
             }
         };
-        if body.len().saturating_add(chunk.len()) > MAX_OAST_POLL_BODY_BYTES {
+        if body.len().saturating_add(chunk.len()) > max {
             debug!(
                 provider,
-                max = MAX_OAST_POLL_BODY_BYTES,
-                "OAST poll body rejected after streaming limit"
+                max, "OAST poll body rejected after streaming limit"
             );
             return None;
         }
         body.extend_from_slice(&chunk);
     }
 
-    match String::from_utf8(body) {
-        Ok(text) => Some(text),
-        Err(error) => {
-            debug!(provider, %error, "OAST poll body was not valid UTF-8");
-            None
-        }
+    Some(body)
+}
+
+/// Cuts raw data to the limit and says so in it: that the target called is
+/// worth more than the end of a file it posted.
+fn cut_raw_data(raw_data: &mut String) {
+    if raw_data.len() <= MAX_OAST_CALLBACK_FIELD_BYTES {
+        return;
     }
+    let mark = format!("\n[Cut. {} bytes in all]", raw_data.len());
+    let end = raw_data.floor_char_boundary(MAX_OAST_CALLBACK_FIELD_BYTES - mark.len());
+    // A new string, since a cut one would hold on to the memory of the whole.
+    *raw_data = format!("{}{mark}", &raw_data[..end]);
 }
 
 fn callback_fields_within_oast_limits(callback: &OastCallback) -> bool {
@@ -975,9 +985,16 @@ async fn poll_interactsh(
         return OastPoll::default();
     }
 
-    let text = match read_limited_oast_poll_body(resp, "interactsh").await {
-        Some(text) => text,
-        None => return OastPoll::default(),
+    let Some(body) =
+        read_limited_oast_poll_body(resp, "interactsh", MAX_INTERACTSH_POLL_BODY_BYTES).await
+    else {
+        return OastPoll {
+            lost: Some(format!(
+                "An answer of the Interactsh server was over {} MB or broke off. The server does not send the callbacks in it again.",
+                MAX_INTERACTSH_POLL_BODY_BYTES / 1_048_576
+            )),
+            ..OastPoll::default()
+        };
     };
 
     #[derive(Deserialize)]
@@ -988,7 +1005,7 @@ async fn poll_interactsh(
         aes_key: Option<String>,
     }
 
-    let poll_resp: InteractshPollResponse = match serde_json::from_str(&text) {
+    let poll_resp: InteractshPollResponse = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => {
             debug!(error = %e, "Interactsh poll response parse failed");
@@ -1000,19 +1017,24 @@ async fn poll_interactsh(
         Some(d) if !d.is_empty() => d,
         _ => return OastPoll::default(),
     };
-    if data.len() > MAX_OAST_POLL_CALLBACKS {
-        debug!(
-            received = data.len(),
-            max = MAX_OAST_POLL_CALLBACKS,
-            "Interactsh poll response truncated to callback limit"
-        );
-    }
+    let unread = |count: usize| {
+        (count > 0).then(|| {
+            format!(
+                "{count} callback{} from the Interactsh server could not be read. The server does not send them again.",
+                if count == 1 { "" } else { "s" }
+            )
+        })
+    };
+    let nothing_read = || OastPoll {
+        lost: unread(data.len()),
+        ..OastPoll::default()
+    };
 
     let aes_key_b64 = match poll_resp.aes_key {
         Some(k) if !k.is_empty() => k,
         _ => {
             debug!("Interactsh poll: no aes_key in response");
-            return OastPoll::default();
+            return nothing_read();
         }
     };
 
@@ -1021,7 +1043,7 @@ async fn poll_interactsh(
         Ok(b) => b,
         Err(e) => {
             debug!(error = %e, "Interactsh: failed to base64-decode aes_key");
-            return OastPoll::default();
+            return nothing_read();
         }
     };
 
@@ -1030,21 +1052,22 @@ async fn poll_interactsh(
         Ok(k) => k,
         Err(e) => {
             debug!(error = %e, "Interactsh: RSA-OAEP decrypt of aes_key failed");
-            return OastPoll::default();
+            return nothing_read();
         }
     };
 
     // Decrypt each data entry: base64 decode -> AES-CFB decrypt -> parse JSON
-    let mut callbacks = Vec::with_capacity(data.len().min(MAX_OAST_POLL_CALLBACKS));
-    for entry in data.iter().take(MAX_OAST_POLL_CALLBACKS) {
-        match decrypt_interactsh_entry(entry, &aes_key_bytes) {
-            Some(cb) if callback_fields_within_oast_limits(&cb) => callbacks.push(cb),
-            Some(_) => debug!("Interactsh callback rejected by field-size limit"),
-            None => continue,
-        }
-    }
+    let callbacks: Vec<_> = data
+        .iter()
+        .filter_map(|entry| decrypt_interactsh_entry(entry, &aes_key_bytes))
+        .filter(callback_fields_within_oast_limits)
+        .collect();
 
-    callbacks.into()
+    OastPoll {
+        lost: unread(data.len() - callbacks.len()),
+        callbacks,
+        unregistered: false,
+    }
 }
 
 /// Decrypt a single base64-encoded Interactsh data entry using AES-256-CFB.
@@ -1143,7 +1166,7 @@ fn decrypt_interactsh_entry_with_key(
         timestamp: String,
     }
 
-    let interaction: Interaction = match serde_json::from_str(&json_str) {
+    let mut interaction: Interaction = match serde_json::from_str(&json_str) {
         Ok(i) => i,
         Err(e) => {
             debug!(error = %e, "Interactsh: interaction JSON parse failed");
@@ -1151,6 +1174,7 @@ fn decrypt_interactsh_entry_with_key(
         }
     };
 
+    cut_raw_data(&mut interaction.raw_request);
     Some(OastCallback {
         id: Uuid::new_v4(),
         // The call may be hours older than this poll: Sniper was closed, or
@@ -1205,8 +1229,8 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> Vec<OastCallbac
         return vec![];
     }
 
-    let text = match read_limited_oast_poll_body(resp, "boast").await {
-        Some(text) => text,
+    let body = match read_limited_oast_poll_body(resp, "boast", MAX_OAST_POLL_BODY_BYTES).await {
+        Some(body) => body,
         None => return vec![],
     };
 
@@ -1222,7 +1246,7 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> Vec<OastCallbac
         id: String,
     }
 
-    let events: Vec<BoastEvent> = match serde_json::from_str(&text) {
+    let events: Vec<BoastEvent> = match serde_json::from_slice(&body) {
         Ok(e) => e,
         Err(e) => {
             debug!(error = %e, "BOAST events parse failed");
@@ -1318,12 +1342,13 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> Vec<OastC
         },
     }
 
-    let text = match read_limited_oast_poll_body(response, "custom").await {
-        Some(text) => text,
+    let body = match read_limited_oast_poll_body(response, "custom", MAX_OAST_POLL_BODY_BYTES).await
+    {
+        Some(body) => body,
         None => return vec![],
     };
 
-    let raw_callbacks: Vec<RawCallback> = match serde_json::from_str::<PollResponse>(&text) {
+    let raw_callbacks: Vec<RawCallback> = match serde_json::from_slice::<PollResponse>(&body) {
         Ok(PollResponse::Array(arr)) => arr,
         Ok(PollResponse::Object { data }) => data,
         Err(e) => {
@@ -1716,6 +1741,9 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
             log_unregistered(&session).await;
         }
         unregistered_session = poll.unregistered.then(|| session.id());
+        if let Some(lost) = poll.lost {
+            log_oast_warning(&session, "OAST callbacks lost", lost).await;
+        }
 
         let callbacks = poll.callbacks;
         if !callbacks.is_empty() {
@@ -1758,14 +1786,18 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
 }
 
 async fn log_unregistered(session: &Arc<SessionContext>) {
+    log_oast_warning(
+        session,
+        "OAST registration lost",
+        "The Interactsh server no longer has this session's registration, so Sniper makes a new one. Payloads generated before bring no more callbacks; generate them again.",
+    )
+    .await;
+}
+
+async fn log_oast_warning(session: &Arc<SessionContext>, title: &str, message: impl Into<String>) {
     session
         .event_log
-        .push(
-            EventLevel::Warn,
-            "oast",
-            "OAST registration lost",
-            "The Interactsh server no longer has this session's registration, so Sniper makes a new one. Payloads generated before bring no more callbacks; generate them again.",
-        )
+        .push(EventLevel::Warn, "oast", title, message)
         .await;
     session.schedule_state_persist();
 }
@@ -1804,6 +1836,9 @@ pub(crate) async fn poll_session_interactsh(
     let poll = poll_interactsh_from_store(&session.oast, &config, client).await;
     if poll.unregistered {
         log_unregistered(session).await;
+    }
+    if let Some(lost) = poll.lost {
+        log_oast_warning(session, "OAST callbacks lost", lost).await;
     }
     let callbacks = poll.callbacks;
     if callbacks.is_empty() {
@@ -2274,6 +2309,86 @@ mod tests {
         );
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
+    }
+
+    #[tokio::test]
+    async fn an_interactsh_callback_that_is_too_long_is_cut_and_kept() {
+        let (state, next, server) = polled_interactsh().await;
+        let session = state.session().await;
+        // An odd number of bytes before two-byte letters, so that a cut by
+        // bytes alone would fall inside one.
+        let posted = format!("P{}", "é".repeat(MAX_OAST_CALLBACK_FIELD_BYTES));
+        next.lock()
+            .unwrap()
+            .push(interaction(&posted, "2026-01-02T03:04:05Z"));
+
+        poll_session_interactsh(&session, &reqwest::Client::new()).await;
+
+        let restored = OastStore::new(16);
+        restored.restore(session.oast.snapshot().await).await;
+        let kept = restored.snapshot().await;
+        assert_eq!(kept.len(), 1);
+        let raw_data = &kept[0].raw_data;
+        assert!(raw_data.starts_with("Pééé"));
+        assert!(raw_data.len() > MAX_OAST_CALLBACK_FIELD_BYTES - 100);
+        assert!(raw_data.ends_with(&format!("\n[Cut. {} bytes in all]", posted.len())));
+        assert_eq!(oast_events(&session).await, Vec::<String>::new());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
+    }
+
+    #[tokio::test]
+    async fn an_interactsh_answer_with_many_callbacks_is_kept_whole() {
+        let (state, next, server) = polled_interactsh().await;
+        let session = state.session().await;
+        next.lock().unwrap().extend((0..5_000).map(|number| {
+            interaction(
+                &format!("GET /{number} HTTP/1.1\r\nX-Pad: {}", "x".repeat(200)),
+                "2026-01-02T03:04:05Z",
+            )
+        }));
+
+        poll_session_interactsh(&session, &reqwest::Client::new()).await;
+
+        assert_eq!(session.oast.count().await, 5_000);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
+    }
+
+    #[tokio::test]
+    async fn interactsh_callbacks_that_are_lost_are_counted_in_the_event_log() {
+        let (url, server) = serve_interactsh(|_| {
+            let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+            let secret = interaction("Cookie: hidden", "2026-01-02T03:04:05Z");
+            let answer = interactsh_answer(&key, &[secret.clone(), secret]);
+            ("200 OK", answer.to_string())
+        })
+        .await;
+        let (state, _) = state_with_interactsh(&url).await;
+        let session = state.session().await;
+        poll_session_interactsh(&session, &reqwest::Client::new()).await;
+        server.abort();
+
+        let events = oast_events(&session).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].contains("2 callbacks"), "{events:?}");
+        assert!(!events[0].contains("hidden"), "{events:?}");
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
+
+        let url = serve_single_oast_response(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{{",
+            1_u64 << 40
+        ))
+        .await;
+        let (state, _) = state_with_interactsh(&url).await;
+        let session = state.session().await;
+        poll_session_interactsh(&session, &reqwest::Client::new()).await;
+
+        let events = oast_events(&session).await;
+        assert_eq!(events.len(), 1, "{events:?}");
         let _ = std::fs::remove_dir_all(&state.config.data_dir);
     }
 
