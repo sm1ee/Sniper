@@ -6069,7 +6069,7 @@ impl StreamedRecordContext {
             return;
         }
         let mut notes = self.notes.clone();
-        notes.push("Streaming response capture is still in progress.".to_string());
+        notes.push(crate::session::STREAMING_NOTE.to_string());
         let record = self.build_record(Vec::new(), 0, notes);
         self.record_id = Some(record.id);
         let (insert_outcome, protection) = self

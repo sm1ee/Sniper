@@ -846,6 +846,8 @@ impl SessionContext {
         let transaction_event_sequence = snapshot.transaction_event_sequence;
         let mut websockets = snapshot.websockets;
         close_restored_open_websockets(&mut websockets);
+        let mut transactions = snapshot.transactions;
+        close_restored_open_responses(&mut transactions);
         let sequence_definitions = snapshot
             .sequence_definitions
             .into_iter()
@@ -856,7 +858,7 @@ impl SessionContext {
             .flatten();
         let store = Arc::new(if enable_journal {
             TransactionStore::from_located_records_with_journal(
-                snapshot.transactions,
+                transactions,
                 snapshot.transaction_locators,
                 &snapshot.replayed_transaction_ids,
                 journal_path,
@@ -864,7 +866,7 @@ impl SessionContext {
             )
         } else {
             TransactionStore::from_located_records_read_only(
-                snapshot.transactions,
+                transactions,
                 snapshot.transaction_locators,
                 &snapshot.replayed_transaction_ids,
                 storage_dir.clone(),
@@ -1890,6 +1892,19 @@ impl SessionContext {
         .await
         .context("session snapshot writer panicked")??;
         Ok(metadata)
+    }
+}
+
+/// The note on a row whose response is still being read.
+pub(crate) const STREAMING_NOTE: &str = "Streaming response capture is still in progress.";
+
+/// Nothing goes on reading a response that Sniper stopped in, and its row said
+/// for good that something did.
+fn close_restored_open_responses(records: &mut [TransactionRecord]) {
+    for note in records.iter_mut().flat_map(|record| &mut record.notes) {
+        if note == STREAMING_NOTE {
+            *note = "Sniper restarted before this response was read.".to_string();
+        }
     }
 }
 
@@ -10941,6 +10956,52 @@ mod tests {
             .unwrap();
         assert_eq!(summary.request_count, 1);
         assert_eq!(std::fs::metadata(&journal_path).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_response_sniper_stopped_in_is_not_called_in_progress() {
+        let name = format!("sniper-session-open-response-test-{}", Uuid::new_v4());
+        let data_dir = std::env::temp_dir().join(name);
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let record = |path: &str, note: &str| {
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".to_string(),
+                "https".to_string(),
+                "streamed.example:443".to_string(),
+                path.to_string(),
+                Some(200),
+                0,
+                MessageRecord::from_headers_and_body(&http::HeaderMap::new(), b"", 64),
+                None,
+                vec!["first".to_string(), note.to_string()],
+                None,
+                None,
+            )
+        };
+        let storage_dir = registry.session_storage_path(active.id()).unwrap();
+        let mut lines = Vec::new();
+        for record in [
+            record("/open", super::STREAMING_NOTE),
+            record("/done", "done"),
+        ] {
+            serde_json::to_writer(&mut lines, &TransactionJournalEntry::Insert { record }).unwrap();
+            lines.push(b'\n');
+        }
+        std::fs::write(super::transaction_journal_path(&storage_dir), lines).unwrap();
+
+        for _ in 0..2 {
+            let loaded = registry.load_context(active.id()).unwrap();
+            for record in loaded.store.snapshot(None).await {
+                let stopped = "Sniper restarted before this response was read.";
+                let note = if record.path == "/open" {
+                    stopped
+                } else {
+                    "done"
+                };
+                assert_eq!(record.notes, ["first", note], "{}", record.path);
+            }
+        }
     }
 
     #[tokio::test]
