@@ -8718,6 +8718,7 @@ async fn last_agent_choice(state: &AppState, agents: &[Installed]) -> Option<Cho
                 agent: agent.id,
                 model: None,
                 effort: None,
+                fast: None,
             })
         })
 }

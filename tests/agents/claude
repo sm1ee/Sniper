@@ -3,7 +3,8 @@
 
 The last line of a message says what happens: "wait", "fail" and "die". What it
 got goes to the file STAND_IN_LOG names, one JSON value a line. It lists no
-models while a file named "broken" is beside that one.
+models while a file named "broken" is beside that one, and a file named "own"
+has what the person set.
 """
 import json
 import os
@@ -11,7 +12,9 @@ import sys
 
 LOG = os.environ["STAND_IN_LOG"]
 MODELS = {"default": "opus-5", "opus": "opus-5", "haiku": "haiku-4"}
-model, effort, waiting, said = "opus-5", "medium", False, 0
+OWN = os.path.join(os.path.dirname(LOG), "own")
+own = json.load(open(OWN)) if os.path.exists(OWN) else {}
+model, effort, fast, waiting, said = "opus-5", "medium", None, False, 0
 
 
 def log(entry):
@@ -40,9 +43,16 @@ def result(**more):
     say(**{"type": "result", "subtype": "success", "is_error": False, "result": "", **more})
 
 
+def speed():
+    """Outside a terminal the person's own setting does not turn Fast on."""
+    why = own.get("fast_mode_disabled_reason") or (None if fast else "sdk_opt_in_required")
+    on = fast and not why and model == "opus-5"
+    return {"fast_mode_state": "on" if on else "off", **({"fast_mode_disabled_reason": why} if why else {})}
+
+
 def control(request):
     """The answer to a control request, or the error."""
-    global model, effort, waiting
+    global model, effort, fast, waiting
     kind = request["subtype"]
     if kind == "initialize":
         rows = [
@@ -50,15 +60,18 @@ def control(request):
             for value, resolved in MODELS.items()
         ]
         rows[1]["supportedEffortLevels"] = ["low", "medium", "high"]
-        return {"models": rows}, None
+        rows[0]["supportsFastMode"] = rows[1]["supportsFastMode"] = True
+        return {"models": rows, **speed()}, None
     if kind == "get_settings":
-        return {"applied": {"model": model, "effort": effort}, "effective": {"model": "opus[1m]"}}, None
+        return {"applied": {"model": model, "effort": effort}, "effective": {"model": "opus[1m]", **own}}, None
     if kind == "set_model":
         if request["model"] not in MODELS:
             return None, f"Model '{request['model']}' not found"
         model = MODELS[request["model"]]
     if kind == "apply_flag_settings":
-        effort = request["settings"]["effortLevel"] or "medium"
+        settings = request["settings"]
+        effort = settings.get("effortLevel", effort) or "medium"
+        fast = settings.get("fastMode", fast)
     if kind == "interrupt" and waiting:
         waiting = False
         result(subtype="error_during_execution", is_error=True)
@@ -79,7 +92,7 @@ for line in sys.stdin:
         continue
     text = message["message"]["content"].splitlines()[-1]
     tools = ["mcp__sniper__history_search"] + (["Bash"] if "shell" in text else [])
-    say(type="system", subtype="init", tools=tools, mcp_servers=[{"name": "sniper", "status": "connected"}])
+    say(type="system", subtype="init", tools=tools, mcp_servers=[{"name": "sniper", "status": "connected"}], **speed())
     if "die" in text:
         sys.exit("Something broke.")
     elif "fail" in text:
@@ -89,6 +102,7 @@ for line in sys.stdin:
         answer("Working on it")
         waiting = True
     else:
-        answer(f"{model} {effort}")
-        result(result=f"{model} {effort}")
+        text = f"{model} {effort}" + (" fast" if speed()["fast_mode_state"] == "on" else "")
+        answer(text)
+        result(result=text)
 log("left")

@@ -19,6 +19,13 @@ The model and the effort are under the field. The lists come from the program
 itself, and until you choose, it uses what you have set there. A session keeps
 one conversation, until you start a new one from **⋯** or quit Sniper.
 
+**Fast**, in the effort menu, is the program's own fast mode: quicker answers
+that cost more or use up your limits sooner. It is there only for a model that
+has it, and **Medium · Fast** on the button says that it is on. It is on when you
+choose it for a session, or when you have it on in the program, and other
+sessions do not take it over. When Claude Code cannot answer fast, because of
+your plan for one, the panel says so and the answer comes at standard speed.
+
 ## What it may send
 
 | Setting | In Scope | No Scope set | Outside Scope |

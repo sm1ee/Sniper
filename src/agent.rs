@@ -55,8 +55,8 @@ impl Kind {
     }
 }
 
-/// Which program answers, with which model and how much effort. What is left
-/// out is as the person set it in that program.
+/// Which program answers, with which model, how much effort and whether fast.
+/// What is left out is as the person set it in that program.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
     pub agent: Kind,
@@ -64,6 +64,8 @@ pub struct Choice {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
 }
 
 /// The request a message is about, by its number in History or in Replay's

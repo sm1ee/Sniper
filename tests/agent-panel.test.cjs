@@ -40,7 +40,7 @@ class Node {
 const AGENTS = {
   agents: [
     { id: "claude", name: "Claude Code", model: "opus", models: [
-      { id: "opus", name: "Opus 5.5", efforts: ["low", "medium", "xhigh"], effort: "medium" },
+      { id: "opus", name: "Opus 5.5", efforts: ["low", "medium", "xhigh"], effort: "medium", fast: false },
       { id: "haiku", name: "Haiku 4.5", efforts: [] }] },
     { id: "codex", name: "Codex", models: [], error: "Not logged in" }],
   choice: { agent: "claude" },
@@ -64,7 +64,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
       const body = options && JSON.parse(options.body);
       calls.push(body ? [url, body] : url);
       const why = refuse[url];
-      return { ok: !why, text: async () => why || "", json: async () => (url.startsWith("/api/agent/choice") ? { agent: body.agent, model: body.model, effort: body.effort } : agents) };
+      return { ok: !why, text: async () => why || "", json: async () => (url.startsWith("/api/agent/choice") ? { agent: body.agent, model: body.model, effort: body.effort, fast: body.fast } : agents) };
     },
     async save(tab) { calls.push(tab ? "save " + tab : "save"); },
     fail: (error) => failures.push(error.message),
@@ -287,7 +287,7 @@ test("the menus offer what the programs gave", async () => {
   assert.deepEqual(labels(f.menus[0]), [["Agent", "✓ Claude Code", "Codex: Not logged in"], ["Model", "✓ Opus 5.5", "Haiku 4.5"]]);
   f.get("agentEffort").fire("click");
   await settle();
-  assert.deepEqual(labels(f.menus[1]), [["Effort", "Low", "✓ Medium", "Extra high"]]);
+  assert.deepEqual(labels(f.menus[1]), [["Effort", "Low", "✓ Medium", "Extra high"], ["Speed", "✓ Standard", "Fast"]]);
   f.menus[1][0].rows[2].pick();
   await settle();
   assert.deepEqual(f.posts()[0], ["/api/agent/choice", { session_id: "s1", agent: "claude", effort: "xhigh" }]);
@@ -321,6 +321,38 @@ test("a model that a program for security work covers says so", async () => {
   f.get("agentModel").fire("click");
   await settle();
   assert.deepEqual(f.menus[0][0].rows.map((row) => row.label), ["GPT-6-Sol · Daybreak Blue", "GPT-6-Astra"]);
+});
+
+test("Fast is offered where the model has it, and is on only when the person chose it", async () => {
+  const f = fixture();
+  await f.controller.start();
+  const speed = async () => {
+    f.get("agentEffort").fire("click");
+    await settle();
+    return f.menus.at(-1).find(({ label }) => label === "Speed")?.rows;
+  };
+  const label = (of = f) => of.get("agentEffort").textContent;
+  const pick = async (row) => { row.pick(); await settle(); };
+  assert.equal(label(), "Medium");
+  await pick((await speed())[1]);
+  assert.deepEqual(f.posts()[0], ["/api/agent/choice", { session_id: "s1", agent: "claude", fast: true }]);
+  assert.equal(label(), "Medium · Fast");
+  assert.deepEqual((await speed()).map(({ label, on }) => [label, on]), [["Standard", false], ["Fast", true]]);
+  // It goes along with another effort, as the effort goes along with it.
+  await pick(f.menus.at(-1)[0].rows[2]);
+  assert.deepEqual(f.posts().at(-1)[1], { session_id: "s1", agent: "claude", effort: "xhigh", fast: true });
+  await pick((await speed())[0]);
+  assert.deepEqual(f.posts().at(-1)[1], { session_id: "s1", agent: "claude", effort: "xhigh", fast: false });
+  assert.equal(label(), "Extra high");
+  f.say([], { choice: { agent: "claude", model: "haiku" } });
+  assert.equal(await speed(), undefined);
+
+  // On in the program itself.
+  const agents = structuredClone(AGENTS);
+  agents.agents[0].models[0].fast = true;
+  const own = fixture({ agents });
+  await own.controller.start();
+  assert.equal(label(own), "Medium · Fast");
 });
 
 test("what comes next is offered after a turn that sent something", async () => {

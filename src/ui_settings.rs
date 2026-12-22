@@ -399,6 +399,8 @@ impl AgentSettingsSnapshot {
             agent: Kind::parse(self.agent.as_deref()?)?,
             model: self.model.clone(),
             effort: self.effort.clone(),
+            // Not kept: it costs more, so each session is asked for it.
+            fast: None,
         })
     }
 }
@@ -1384,12 +1386,15 @@ mod tests {
         let mut loaded = store.snapshot().await;
         assert_eq!(loaded.agent.choice(), None);
 
-        let choice = Choice {
+        let mut choice = Choice {
             agent: Kind::Codex,
             model: Some("gpt-old".into()),
             effort: Some("high".into()),
+            fast: Some(true),
         };
         store.set_agent_choice(&choice).await.unwrap();
+        // Another session does not start with what costs more.
+        choice.fast = None;
         loaded.display_settings.theme = "paper".into();
         store.replace_snapshot(loaded).await.unwrap();
         drop(store);

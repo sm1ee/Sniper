@@ -267,11 +267,13 @@
     const access = (word) => word.charAt(0).toUpperCase() + word.slice(1).replace(/[A-Z]/g, " $&");
     const modelLabel = (model) => model.name + (model.access ? " · " + access(model.access) : "");
     const chosenEffort = () => chosen().effort || chosenModel()?.effort;
+    // Undefined for a model that has one speed.
+    const chosenFast = () => chosen().fast ?? chosenModel()?.fast;
 
     function renderChoice() {
       const model = chosenModel(), effort = chosenEffort();
       $("agentModel").textContent = (model && modelLabel(model)) || chosenAgent()?.name || "";
-      $("agentEffort").textContent = effort ? effortLabel(effort) : "Effort";
+      $("agentEffort").textContent = (effort ? effortLabel(effort) : "Effort") + (chosenFast() ? " · Fast" : "");
       $("agentEffort").classList.toggle("hidden", !model?.efforts.length);
     }
 
@@ -289,7 +291,7 @@
     function modelMenu() {
       const agent = chosenAgent(), model = chosenModel();
       const named = (each) => each.name + (each.error ? ": " + each.error : "");
-      const pick = (id) => () => choose({ agent: agent.id, model: id, effort: chosen().effort });
+      const pick = (id) => () => choose({ ...chosen(), agent: agent.id, model: id });
       const rows = agent.models.map((each) => ({ label: modelLabel(each), on: each.id === model?.id, pick: pick(each.id) }));
       // Chosen before and not in the list, or no list: the program knows better.
       if (model && !rows.some((row) => row.on)) rows.push({ label: model.name, on: true, pick: pick(model.id) });
@@ -299,13 +301,14 @@
       return [{ label: "Agent", rows: programs }, { label: "Model", rows }];
     }
 
+    // The speed is here and not in the menu of models, whose list is long
+    // enough to put it out of sight.
     function effortMenu() {
-      const { agent, model } = chosen(), current = chosenEffort();
-      return [{
-        label: "Effort",
-        rows: chosenModel().efforts.map((level) => (
-          { label: effortLabel(level), on: level === current, pick: () => choose({ agent, model, effort: level }) })),
-      }];
+      const effort = chosenEffort(), fast = chosenFast();
+      const row = (label, on, change) => ({ label, on, pick: () => choose({ ...chosen(), ...change }) });
+      const efforts = { label: "Effort", rows: chosenModel().efforts.map((level) => row(effortLabel(level), level === effort, { effort: level })) };
+      if (fast === undefined) return [efforts];
+      return [efforts, { label: "Speed", rows: [row("Standard", !fast, { fast: false }), row("Fast", fast, { fast: true })] }];
     }
 
     // Asks which programs there are; `models` starts them to read their lists.

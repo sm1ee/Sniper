@@ -6,10 +6,13 @@ import sys
 
 LOG = os.environ["STAND_IN_LOG"]
 MODELS = {"gpt-new": ("low", ["low", "high"]), "gpt-old": ("medium", ["medium", "max"]), "gpt-hidden": ("low", ["low"])}
+OWN = os.path.join(os.path.dirname(LOG), "own")
+own = json.load(open(OWN)) if os.path.exists(OWN) else {}
 model, effort, turn = "gpt-old", "max", 0
 # The person has Daybreak on, and it covers one model, which is not theirs.
 DAYBREAK = os.path.exists(os.path.join(os.path.dirname(LOG), "daybreak"))
 experimental = False
+tier = {"fast": "priority"}.get(own.get("service_tier"), own.get("service_tier"))
 
 
 def log(entry):
@@ -45,6 +48,7 @@ def listed(cursor):
     row["supportedReasoningEfforts"] = [{"reasoningEffort": level, "description": ""} for level in levels]
     if DAYBREAK:
         row["availableAccessPrograms"] = {"cyber": ["standard", "daybreakBlue"] if name == "gpt-old" else ["standard"]}
+    row["serviceTiers"] = [{"id": "priority", "name": "Fast", "description": ""}] if name == "gpt-new" else []
     return {"data": [row], "nextCursor": str(min(at + 1, len(MODELS) - 1))}
 
 
@@ -63,7 +67,7 @@ for line in sys.stdin:
         reply(result={})
     elif method == "config/read":
         mine = {"model": "gpt-new", "daybreak": True} if DAYBREAK else {"model": "gpt-old"}
-        reply(result={"config": {**mine, "model_reasoning_effort": "max", "mcp_servers": {"mine": {}}}})
+        reply(result={"config": {**mine, "model_reasoning_effort": "max", "mcp_servers": {"mine": {}}, **own}})
     elif method == "model/list":
         reply(result=listed(params.get("cursor")))
     elif method == "thread/start":
@@ -77,6 +81,8 @@ for line in sys.stdin:
         turn += 1
         text = params["input"][0]["text"].splitlines()[-1]
         model, effort = params.get("model") or model, params.get("effort") or effort
+        # It stays for the turns after.
+        tier = params.get("serviceTier") or tier
         reply(result={"turn": {"id": f"turn{turn}"}})
         if "die" in text:
             sys.exit("Something broke.")
@@ -91,7 +97,7 @@ for line in sys.stdin:
             ends("failed", {"message": "Not logged in"})
         else:
             item("item/started", type="mcpToolCall", id="m", server="sniper", tool="history_search")
-            answer(f"{model} {effort}")
+            answer(f"{model} {effort}" + (f" {tier}" if tier not in (None, "default") else ""))
             ends("completed")
     else:
         reply(result={})

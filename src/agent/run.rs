@@ -44,6 +44,8 @@ const INSTRUCTIONS: &str = "You work beside a person inside Sniper, an intercept
 const CLAUDE_TOOLS: &str = "mcp__sniper__";
 /// The name the bridge reads its token from.
 const TOKEN_ENV: &str = "SNIPER_AGENT_TOKEN";
+/// The service tier that Codex calls Fast.
+const CODEX_FAST: &str = "priority";
 /// How long a run without a question keeps its process.
 const IDLE: Duration = Duration::from_secs(10 * 60);
 /// How long a process may take to leave once its input is closed. Claude Code
@@ -104,6 +106,10 @@ pub struct Model {
     /// the agent's own word for it: `daybreakBlue`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
+    /// Whether the person set it to answer fast. Nothing for a model that
+    /// cannot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -147,6 +153,8 @@ pub struct Turn {
     model: Option<String>,
     effort: Option<String>,
     access: Option<String>,
+    /// Nothing leaves it as the program has it.
+    fast: Option<bool>,
 }
 
 /// The variables a program starts with, and where the programs are looked for.
@@ -351,27 +359,39 @@ impl Programs {
             .collect()
     }
 
-    /// Takes back a level the chosen model does not have.
+    /// Takes back a level and a speed the chosen model does not have.
     pub(super) fn settle(&self, mut choice: Choice) -> Choice {
         let list = self.list(choice.agent);
         let id = choice.model.as_ref().or(list.model.as_ref());
-        if let Some(model) = list.models.iter().find(|model| Some(&model.id) == id) {
+        let model = list.models.iter().find(|model| Some(&model.id) == id);
+        if let Some(model) = model {
             choice.effort = choice
                 .effort
                 .filter(|effort| model.efforts.contains(effort));
         }
+        // Not left to the program: Claude Code changes the model to be fast.
+        choice.fast = choice
+            .fast
+            .filter(|_| model.is_some_and(|model| model.fast.is_some()));
         choice
     }
 
-    /// The model and level to name to the program. A program keeps the level
-    /// of the turn before, so the model's own one is named too.
+    /// The model, level and speed to name to the program. A program keeps the
+    /// level of the turn before, so the model's own one is named too.
     fn turn(&self, choice: &Choice, text: String) -> Turn {
         let Choice {
             agent,
             model,
             effort,
+            fast,
         } = self.settle(choice.clone());
         let list = self.list(agent);
+        // Claude Code takes the person's own setting for its terminal alone.
+        let fast = fast.or_else(|| {
+            let id = model.as_ref().or(list.model.as_ref());
+            let own = list.models.iter().find(|row| Some(&row.id) == id);
+            own?.fast.filter(|fast| *fast)
+        });
         // Codex keeps the model of the turn before. Claude Code has a name for
         // the person's own.
         let model = model.or(match agent {
@@ -388,6 +408,7 @@ impl Programs {
             model,
             effort: effort.or(own_effort),
             access,
+            fast,
         }
     }
 }
@@ -532,6 +553,8 @@ enum Heard {
     Text(String),
     /// What comes next is another answer.
     TextEnds,
+    /// For the person, and not from the model.
+    Note(String),
     /// The end of a turn, and why it failed if it did.
     Done(Option<String>),
     /// The run cannot go on.
@@ -601,6 +624,7 @@ struct Claude {
     requests: u64,
     model: Option<String>,
     effort: Option<String>,
+    fast: Option<bool>,
     /// A message, held until the program has taken the model and level.
     held: Option<(String, Value)>,
     /// The message that is being written, and its text so far.
@@ -687,11 +711,18 @@ impl Dialect for Claude {
             lines.push(self.control(json!({ "subtype": "set_model", "model": model })));
             self.model = turn.model;
         }
+        let mut settings = serde_json::Map::new();
         if turn.effort != self.effort {
-            let settings = json!({ "effortLevel": turn.effort });
+            settings.insert("effortLevel".to_string(), json!(turn.effort));
+            self.effort = turn.effort;
+        }
+        if turn.fast != self.fast {
+            settings.insert("fastMode".to_string(), json!(turn.fast));
+            self.fast = turn.fast;
+        }
+        if !settings.is_empty() {
             let request = json!({ "subtype": "apply_flag_settings", "settings": settings });
             lines.push(self.control(request));
-            self.effort = turn.effort;
         }
         let message = json!({
             "type": "user",
@@ -746,6 +777,15 @@ impl Dialect for Claude {
                 let mut servers = line["mcp_servers"].as_array().into_iter().flatten();
                 if servers.any(|server| server["status"] == "failed") {
                     return vec![Heard::Broken("Sniper's tools did not start.".to_string())];
+                }
+                let speed = text_of(line, "/fast_mode_state");
+                if self.fast == Some(true) && !matches!(speed, "" | "on") {
+                    let why = match text_of(line, "/fast_mode_disabled_reason") {
+                        "" => speed,
+                        why => why,
+                    };
+                    let why = why.replace('_', " ");
+                    return vec![Heard::Note(format!("Answered at standard speed: {why}"))];
                 }
                 Vec::new()
             }
@@ -821,6 +861,8 @@ struct Codex {
     /// A turn that waits for the thread.
     held: Option<Turn>,
     turn: String,
+    /// The speed named last, which the thread keeps.
+    fast: Option<bool>,
     /// The message that is being written, and its text so far.
     message: String,
     text: String,
@@ -886,6 +928,11 @@ impl Codex {
         }
         if let Some(access) = turn.access {
             params["cyberAccessProgram"] = json!(access);
+        }
+        if turn.fast != self.fast {
+            let fast = turn.fast == Some(true);
+            params["serviceTier"] = json!(if fast { CODEX_FAST } else { "default" });
+            self.fast = turn.fast;
         }
         json!({ "id": Self::THREAD + self.requests, "method": "turn/start", "params": params })
     }
@@ -1104,6 +1151,13 @@ async fn claude_list(talk: &mut Talk) -> Option<List> {
         .or_else(|| models.iter().find(|row| resolved(row) == applied))
         .map(|row| text_of(row, "/value").to_string());
     let effort = text_of(settings, "/applied/effort");
+    // It opens for a run that asks, and the account can still refuse it then.
+    let opens = matches!(
+        text_of(&answers[0], "/fast_mode_disabled_reason"),
+        "" | "sdk_opt_in_required" | "pending"
+    );
+    let fast = settings["effective"]["fastMode"] == true
+        && settings["effective"]["fastModePerSessionOptIn"] != true;
     let models = models
         .into_iter()
         .map(|row| {
@@ -1117,6 +1171,7 @@ async fn claude_list(talk: &mut Talk) -> Option<List> {
                 efforts,
                 id,
                 access: None,
+                fast: (opens && row["supportsFastMode"] == true).then_some(fast),
             }
         })
         .collect();
@@ -1164,6 +1219,9 @@ async fn codex_list(talk: &mut Talk, folder: &Path) -> Option<List> {
         .or_else(|| rows.iter().find(|row| row["isDefault"] == true))
         .map(|row| text_of(row, "/id").to_string());
     let set_effort = text_of(&config, "/model_reasoning_effort");
+    // A model's own `defaultServiceTier` is not sent by this program.
+    let fast = matches!(text_of(&config, "/service_tier"), "fast" | CODEX_FAST);
+    let opens = config["features"]["fast_mode"] != false;
     let mut models: Vec<Model> = Vec::new();
     for row in &rows {
         let id = text_of(row, "/id").to_string();
@@ -1176,6 +1234,8 @@ async fn codex_list(talk: &mut Talk, folder: &Path) -> Option<List> {
             .flatten()
             .map(|level| text_of(level, "/reasoningEffort").to_string())
             .collect();
+        let mut tiers = row["serviceTiers"].as_array().into_iter().flatten();
+        let has_fast = tiers.any(|tier| tier["id"] == CODEX_FAST);
         let own = text_of(row, "/defaultReasoningEffort");
         let effort = [set_effort, own]
             .into_iter()
@@ -1187,6 +1247,7 @@ async fn codex_list(talk: &mut Talk, folder: &Path) -> Option<List> {
             efforts,
             id,
             access: access(row),
+            fast: (opens && has_fast).then_some(fast),
         });
     }
     Some(List { models, model })
@@ -1430,6 +1491,7 @@ async fn run(
                 Heard::Say(line) => talk.say(line),
                 Heard::Text(text) => writing = agents.write(&token, writing, text),
                 Heard::TextEnds => writing = None,
+                Heard::Note(text) => agents.step(&token, text, None, None),
                 Heard::Done(None) => {
                     (working, proved, writing) = (false, true, None);
                     agents.finish(&token, None);
@@ -1573,6 +1635,7 @@ mod tests {
             agent,
             model: model.map(str::to_string),
             effort: effort.map(str::to_string),
+            fast: None,
         }
     }
 
@@ -1824,6 +1887,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fast_is_the_person_s_and_changes_in_the_same_process() {
+        // Its models with that speed and without, and a turn at that speed.
+        for (kind, with, without, own) in [
+            (Kind::Claude, "opus", "haiku", json!({ "fastMode": true })),
+            (
+                Kind::Codex,
+                "gpt-new",
+                "gpt-old",
+                json!({ "service_tier": "fast" }),
+            ),
+        ] {
+            let it = Fixture::new();
+            it.list(kind).await;
+            let lists = it.starts();
+            let turn = async |model: &str, fast: Option<bool>| {
+                let mut wanted = choice(kind, Some(model), None);
+                wanted.fast = fast;
+                let kept = it.agents.choose(it.session, wanted).fast;
+                it.write(kind, "Hello").unwrap();
+                match it.answer().await.pop() {
+                    Some(What::Agent { text }) => {
+                        (kept, text.ends_with(" fast") || text.ends_with(" priority"))
+                    }
+                    other => panic!("{other:?}"),
+                }
+            };
+            let named = || {
+                let log = it.log();
+                let named = |line: &&Value| {
+                    line.pointer("/request/settings/fastMode").is_some()
+                        || line.pointer("/params/serviceTier").is_some()
+                };
+                log.iter().filter(named).count()
+            };
+            assert_eq!(turn(with, None).await, (None, false));
+            assert_eq!(named(), 0, "{kind:?} is not told what was not chosen");
+            assert_eq!(turn(with, Some(true)).await, (Some(true), true));
+            assert_eq!(turn(with, Some(true)).await, (Some(true), true));
+            assert_eq!(turn(with, Some(false)).await, (Some(false), false));
+            assert_eq!(turn(with, Some(true)).await, (Some(true), true));
+            assert_eq!(turn(without, Some(true)).await, (None, false));
+            assert_eq!(turn(with, None).await, (None, false));
+            // Not known to have it: a program could change the model to get it.
+            it.agents.choose(it.session, {
+                let mut gone = choice(kind, Some("gone"), None);
+                gone.fast = Some(true);
+                gone
+            });
+            let kept = it.agents.sessions()[&it.session].choice.clone();
+            assert_eq!(kept.unwrap().fast, None);
+            assert_eq!(it.starts(), lists + 1);
+
+            // On in the program: on here too, until the person says otherwise.
+            let it = Fixture::new();
+            std::fs::write(it.dir.join("own"), own.to_string()).unwrap();
+            let models = it.list(kind).await.models;
+            let fast = |id: &str| models.iter().find(|model| model.id == id).unwrap().fast;
+            assert_eq!((fast(with), fast(without)), (Some(true), None));
+            it.choose(kind, with, None);
+            it.write(kind, "Hello").unwrap();
+            let items = it.answer().await;
+            let last = |items: &[What]| format!("{:?}", items.last());
+            assert!(
+                last(&items).contains(" fast") || last(&items).contains(" priority"),
+                "{items:?}"
+            );
+            let mut standard = choice(kind, Some(with), None);
+            standard.fast = Some(false);
+            it.agents.choose(it.session, standard);
+            it.write(kind, "Hello").unwrap();
+            let items = it.answer().await;
+            assert!(
+                !last(&items).contains(" fast") && !last(&items).contains(" priority"),
+                "{items:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_is_not_offered_where_the_program_has_it_off() {
+        for (kind, own) in [
+            (
+                Kind::Claude,
+                json!({ "fast_mode_disabled_reason": "preference" }),
+            ),
+            (
+                Kind::Codex,
+                json!({ "service_tier": "fast", "features": { "fast_mode": false } }),
+            ),
+        ] {
+            let it = Fixture::new();
+            std::fs::write(it.dir.join("own"), own.to_string()).unwrap();
+            let models = it.list(kind).await.models;
+            assert!(models.iter().all(|model| model.fast.is_none()), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_could_not_be_fast_says_so() {
+        let it = Fixture::new();
+        it.list(Kind::Claude).await;
+        // The account's answer comes after the list was read.
+        let own = json!({ "fast_mode_disabled_reason": "extra_usage_disabled" });
+        std::fs::write(it.dir.join("own"), own.to_string()).unwrap();
+        let mut fast = choice(Kind::Claude, Some("opus"), None);
+        fast.fast = Some(true);
+        it.agents.choose(it.session, fast);
+        it.write(Kind::Claude, "Hello").unwrap();
+        let items = it.answer().await;
+        assert!(
+            matches!(&items[1], What::Step { text, .. }
+                if text == "Answered at standard speed: extra usage disabled"),
+            "{items:?}"
+        );
+        assert_eq!(items[2], agent("opus-5 medium"));
+    }
+
+    #[tokio::test]
     async fn the_programs_give_the_models_and_the_default() {
         let it = Fixture::new();
         let folder = it.dir.join("folder");
@@ -1837,19 +2018,26 @@ mod tests {
         );
 
         let claude = it.list(Kind::Claude).await;
-        let model = |id: &str, name: &str, efforts: &[&str], effort: Option<&str>| Model {
+        let model = |id: &str, name: &str, efforts: &[&str], effort: Option<&str>, fast| Model {
             id: id.to_string(),
             name: name.to_string(),
             efforts: efforts.iter().map(|level| level.to_string()).collect(),
             effort: effort.map(str::to_string),
             access: None,
+            fast,
         };
         assert_eq!(claude.model.as_deref(), Some("opus"));
         assert_eq!(
             claude.models,
             [
-                model("opus", "Opus", &["low", "medium", "high"], Some("medium")),
-                model("haiku", "Haiku", &[], None),
+                model(
+                    "opus",
+                    "Opus",
+                    &["low", "medium", "high"],
+                    Some("medium"),
+                    Some(false)
+                ),
+                model("haiku", "Haiku", &[], None, None),
             ]
         );
         // One page a model, and no hidden one.
@@ -1858,8 +2046,14 @@ mod tests {
         assert_eq!(
             codex.models,
             [
-                model("gpt-new", "GPT-NEW", &["low", "high"], Some("low")),
-                model("gpt-old", "GPT-OLD", &["medium", "max"], Some("max")),
+                model(
+                    "gpt-new",
+                    "GPT-NEW",
+                    &["low", "high"],
+                    Some("low"),
+                    Some(false)
+                ),
+                model("gpt-old", "GPT-OLD", &["medium", "max"], Some("max"), None),
             ]
         );
         assert_eq!(it.starts(), 2, "a list is kept");
