@@ -1656,3 +1656,93 @@ async fn a_request_that_a_rule_makes_unsendable_is_listed() {
     }
     let _ = std::fs::remove_dir_all(&state.config.data_dir);
 }
+
+#[tokio::test]
+async fn a_read_that_meets_a_closing_connection_is_sent_again() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let told = seen.clone();
+    // Each connection answers one request and hangs up on the second.
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let told = told.clone();
+            tokio::spawn(async move {
+                let keep = |request: String| {
+                    let line = request.lines().next().unwrap_or_default().to_string();
+                    told.lock().unwrap().push(line);
+                };
+                keep(read_until(&mut socket, "\r\n\r\n").await);
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld";
+                let _ = socket.write_all(answer).await;
+                keep(read_until(&mut socket, "\r\n\r\n").await);
+            });
+        }
+    });
+    let (state, proxy, _serving) = start_proxy("closing-connection").await;
+    // Also with Intercept on, which reads each response whole.
+    let session = state.session().await;
+    session
+        .intercept_rules
+        .upsert(InterceptRule {
+            id: uuid::Uuid::new_v4(),
+            enabled: true,
+            scope: InterceptScope::Response,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
+            method_filter: Vec::new(),
+        })
+        .await;
+    let held = session.clone();
+    tokio::spawn(async move {
+        loop {
+            held.response_intercepts.forward_all().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    for intercepts in [false, true] {
+        session
+            .runtime
+            .update(RuntimeSettingsUpdate {
+                intercept_enabled: Some(intercepts),
+                intercept_scope_only: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for (path, method, status) in [
+            ("/first", "GET", "200"),
+            ("/second", "GET", "200"),
+            ("/third", "POST", "502"),
+        ] {
+            let request = plain_get(address, path).replacen("GET", method, 1);
+            let mut stream = send_through(proxy, request).await;
+            let answer = read_until(&mut stream, "\r\n\r\n").await;
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status}")),
+                "{intercepts} {path}: {answer}"
+            );
+            // The connection goes back to the pool when the body is read.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let posts =
+            |seen: &Vec<String>| seen.iter().filter(|line| line.starts_with("POST")).count();
+        assert_eq!(
+            posts(&seen.lock().unwrap()),
+            1,
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        seen.lock().unwrap().clear();
+    }
+    let records = rows(&state, 6).await;
+    let again = records
+        .iter()
+        .filter(|row| row.notes.iter().any(|note| note.contains("sent again")));
+    assert_eq!(
+        again.map(|row| &*row.path).collect::<Vec<_>>(),
+        ["/second", "/second"]
+    );
+    let _ = std::fs::remove_dir_all(&state.config.data_dir);
+}

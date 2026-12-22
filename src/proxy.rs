@@ -1285,6 +1285,36 @@ fn should_retry_over_legacy_tls(error: &reqwest::Error, scheme: Option<&str>) ->
     scheme == Some("https") && error.is_connect()
 }
 
+/// Whether the server closed the connection under a request that is safe to
+/// send again. A server that ends an idle connection can do so just as Sniper
+/// puts the next request on it, and nobody has done anything wrong. A browser
+/// sends such a request again by itself, but not when a proxy answers 502.
+fn met_a_closing_connection(error: &reqwest::Error, method: &Method, body: &[u8]) -> bool {
+    if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || !body.is_empty() {
+        return false;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let closed = cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+            || cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                )
+            });
+        if closed {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+const SENT_AGAIN_NOTE: &str =
+    "The server closed the connection without an answer, so the request was sent again.";
+
 /// reqwest renders only the head of its error chain, so a TLS handshake failure
 /// arrives as "error sending request for url (...)" with the cause — the part
 /// that says what is actually wrong — dropped. Walk the chain so the operator
@@ -5789,6 +5819,12 @@ async fn execute_streaming_http_exchange(
         }),
     };
     let mut send_result = build_outbound(client).send().await;
+    let sent_again = send_result
+        .as_ref()
+        .is_err_and(|error| met_a_closing_connection(error, &method, &request_body));
+    if sent_again {
+        send_result = build_outbound(client).send().await;
+    }
     let mut over_legacy_tls = false;
     if let Err(error) = &send_result {
         if should_retry_over_legacy_tls(error, absolute_uri.scheme_str()) {
@@ -5815,6 +5851,9 @@ async fn execute_streaming_http_exchange(
         original_request: original_request_capture,
         ..
     } = unanswered.answered();
+    if sent_again {
+        notes.push(SENT_AGAIN_NOTE.to_string());
+    }
     if over_legacy_tls {
         notes.push(
             "Upstream negotiated only legacy TLS; connected through the platform TLS stack."
@@ -6655,6 +6694,15 @@ async fn execute_http_exchange_with_rules(
         }),
     });
     let mut send_result = build_outbound(client).send().await;
+    // For a proxied request only: Replay and the Fuzzer show what one send did.
+    if is_proxied
+        && send_result
+            .as_ref()
+            .is_err_and(|error| met_a_closing_connection(error, &method, &request_body))
+    {
+        notes.push(SENT_AGAIN_NOTE.to_string());
+        send_result = build_outbound(client).send().await;
+    }
     if let Err(error) = &send_result {
         // Never retry on the generic legacy TLS client when a Replay target
         // override is active (that client has neither resolve_to_addrs nor
