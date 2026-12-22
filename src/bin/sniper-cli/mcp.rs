@@ -7,7 +7,7 @@
 //! and sign-in headers. The requests it makes carry them all the same.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 
@@ -22,9 +22,10 @@ use super::*;
 /// Names the run on every call this process makes.
 pub(super) const TOKEN_ENV: &str = "SNIPER_AGENT_TOKEN";
 
-/// Stands for a value the agent does not see. Left in a header it writes, the
-/// value is put back.
-const HIDDEN: &str = "[hidden by Sniper]";
+/// Begins what stands for a value the agent does not see. The number after it
+/// is the value's, so the agent can tell one sign-in from another. Left in a
+/// header it writes, the value is put back.
+const HIDDEN: &str = "[hidden by Sniper";
 /// A value this short is a word that bodies have on their own account.
 const SHORTEST_SECRET: usize = 16;
 /// Characters of one body in one answer.
@@ -154,7 +155,8 @@ fn tool_list() -> Value {
         tool(
             "request_read",
             true,
-            "One captured request with its response, or the request in a Replay tab. A long body comes in parts.",
+            "One captured request with its response, or the request in a Replay tab. A long body comes in parts. \
+             The values of cookies and sign-in headers are hidden and numbered: the same number is the same value.",
             json!({
                 "request": number("Its number in History."),
                 "tab": number("A Replay tab, instead of a captured request."),
@@ -193,7 +195,7 @@ fn tool_list() -> Value {
                 "headers": {
                     "type": "object",
                     "additionalProperties": { "type": ["string", "null"] },
-                    "description": format!("Headers to set. null removes one. Write {HIDDEN} where you want the hidden value back."),
+                    "description": "Headers to set. null removes one. Where you want a hidden value back, write what stands for it.",
                 },
                 "body": text("The new body. Content-Length follows it."),
                 "sign_in_from": number("Use the cookies and sign-in headers of this captured request instead."),
@@ -232,8 +234,9 @@ struct Tools {
     sending: tokio::sync::Mutex<()>,
     /// The tabs this run opened, by number. It changes and sends no other.
     opened: Mutex<HashMap<usize, String>>,
-    /// The hidden values met so far, to keep out of bodies and messages too.
-    secrets: Mutex<HashSet<String>>,
+    /// The hidden values met so far and their numbers, to keep out of bodies
+    /// and messages too.
+    secrets: Mutex<HashMap<String, usize>>,
 }
 
 #[derive(Deserialize)]
@@ -337,17 +340,27 @@ impl Tools {
             .await
     }
 
+    /// What stands for a value from now on, in every answer.
+    fn stand_in(&self, value: &str) -> String {
+        let mut secrets = self.secrets.lock().unwrap();
+        let next = secrets.len() + 1;
+        let number = *secrets.entry(value.to_string()).or_insert(next);
+        format!("{HIDDEN}: value {number}]")
+    }
+
     fn hide(&self, text: &str) -> String {
         let secrets = self.secrets.lock().unwrap();
         let mut found: Vec<_> = secrets
             .iter()
-            .filter(|secret| text.contains(secret.as_str()))
+            .filter(|(secret, _)| secret.len() >= SHORTEST_SECRET && text.contains(*secret))
             .collect();
         // A value can be a part of another: the longer one goes first, whole.
-        found.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-        found.iter().fold(text.to_string(), |text, secret| {
-            text.replace(secret.as_str(), HIDDEN)
-        })
+        found.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
+        found
+            .iter()
+            .fold(text.to_string(), |text, (secret, number)| {
+                text.replace(*secret, &format!("{HIDDEN}: value {number}]"))
+            })
     }
 
     async fn history_search(&self, search: HistorySearch) -> Result<String> {
@@ -503,13 +516,7 @@ impl Tools {
     /// A header as the agent sees it. What is left out is kept out of the rest
     /// from then on.
     fn header_text(&self, header: &HeaderRecord) -> String {
-        let (shown, hidden) = mask(&header.name, &header.value);
-        self.secrets.lock().unwrap().extend(
-            hidden
-                .into_iter()
-                .filter(|value| value.len() >= SHORTEST_SECRET)
-                .map(str::to_string),
-        );
+        let shown = mask(&header.name, &header.value, &|value| self.stand_in(value));
         format!("{}: {shown}\n", header.name)
     }
 
@@ -750,7 +757,9 @@ impl Tools {
             (nothing, None)
         };
         let host = request.host.clone();
-        change(&mut request, &open, sign_in.as_ref())?;
+        change(&mut request, &open, sign_in.as_ref(), &|value| {
+            self.stand_in(value)
+        })?;
         if request.host.is_empty() {
             bail!("give an absolute `url`, or a request to start from");
         }
@@ -1090,25 +1099,24 @@ fn signs_in(name: &str) -> bool {
     matches!(name.as_str(), "cookie" | "authorization") || api_key_header(&name)
 }
 
-/// A header as the agent sees it, and the values that were left out: the names
-/// and flags of cookies stay, and so does the scheme of a credential.
-fn mask<'a>(name: &str, value: &'a str) -> (String, Vec<&'a str>) {
+/// A header as the agent sees it: the names and flags of cookies stay, and so
+/// does the scheme of a credential.
+fn mask(name: &str, value: &str, stand_in: &dyn Fn(&str) -> String) -> String {
     let value = value.trim();
-    let mut hidden = Vec::new();
-    let mut cookie = |pair: &'a str| {
+    let cookie = |pair: &str| {
         let (name, value) = pair.split_once('=').unwrap_or(("", pair));
         if value.is_empty() {
             return pair.to_string();
         }
-        hidden.push(value.trim());
+        let hidden = stand_in(value.trim());
         if name.is_empty() {
-            HIDDEN.to_string()
+            hidden
         } else {
-            format!("{name}={HIDDEN}")
+            format!("{name}={hidden}")
         }
     };
     let name = name.to_ascii_lowercase();
-    let shown = match name.as_str() {
+    match name.as_str() {
         "cookie" => {
             let pairs = value.split(';').map(str::trim).map(cookie);
             pairs.collect::<Vec<_>>().join("; ")
@@ -1119,26 +1127,23 @@ fn mask<'a>(name: &str, value: &'a str) -> (String, Vec<&'a str>) {
         },
         "authorization" | "proxy-authorization" => match value.split_once(' ') {
             Some((scheme, credentials)) if is_scheme(scheme) => {
-                hidden.push(credentials.trim());
-                format!("{scheme} {HIDDEN}")
+                format!("{scheme} {}", stand_in(credentials.trim()))
             }
-            _ => {
-                hidden.push(value);
-                HIDDEN.to_string()
-            }
+            _ => stand_in(value),
         },
-        name if api_key_header(name) => {
-            hidden.push(value);
-            HIDDEN.to_string()
-        }
+        name if api_key_header(name) => stand_in(value),
         _ => value.to_string(),
-    };
-    (shown, hidden)
+    }
 }
 
 /// A header the agent wrote, with each value it was not shown put back from
 /// the headers the request had.
-fn restored(name: &str, value: &str, had: &[HeaderRecord]) -> Result<String> {
+fn restored(
+    name: &str,
+    value: &str,
+    had: &[HeaderRecord],
+    stand_in: &dyn Fn(&str) -> String,
+) -> Result<String> {
     if !value.contains(HIDDEN) {
         return Ok(value.to_string());
     }
@@ -1153,18 +1158,23 @@ fn restored(name: &str, value: &str, had: &[HeaderRecord]) -> Result<String> {
         let pairs: Option<Vec<_>> = value
             .split(';')
             .map(|pair| match pair.trim().split_once('=') {
-                Some((cookie, HIDDEN)) => real.get(cookie).map(|value| format!("{cookie}={value}")),
+                Some((cookie, hidden)) if hidden.starts_with(HIDDEN) => real
+                    .get(cookie)
+                    .filter(|value| stand_in(value.trim()) == hidden)
+                    .map(|value| format!("{cookie}={value}")),
                 _ => (!pair.contains(HIDDEN)).then(|| pair.trim().to_string()),
             })
             .collect();
         if let Some(pairs) = pairs {
             return Ok(pairs.join("; "));
         }
-    } else if let Some(header) = same.find(|header| mask(name, &header.value).0 == value.trim()) {
+    } else if let Some(header) =
+        same.find(|header| mask(name, &header.value, stand_in) == value.trim())
+    {
         return Ok(header.value.clone());
     }
     bail!(
-        "The value of {name} is hidden, and the request this starts from has none to put back. \
+        "The value of {name} is hidden, and the request this starts from does not have it. \
          Leave the header out to keep it as it is, or take the sign-in of a captured request with \
          `sign_in_from`."
     )
@@ -1176,6 +1186,7 @@ fn change(
     request: &mut EditableRequest,
     open: &ReplayOpen,
     sign_in: Option<&TransactionRecord>,
+    stand_in: &dyn Fn(&str) -> String,
 ) -> Result<()> {
     let named = |headers: &mut Vec<HeaderRecord>, name: &str, value: String| {
         let mut first = true;
@@ -1245,7 +1256,7 @@ fn change(
     for (name, value) in &open.headers {
         match value {
             Some(value) => {
-                let value = restored(name, value, &had)?;
+                let value = restored(name, value, &had, stand_in)?;
                 named(&mut request.headers, name.trim(), value);
             }
             None => request
@@ -1267,32 +1278,29 @@ mod tests {
         }
     }
 
+    fn stand_in(value: &str) -> String {
+        format!("{HIDDEN}: value {}]", value.len())
+    }
+
     #[test]
     fn what_signs_a_request_in_is_hidden_and_the_rest_is_not() {
         for (name, value, shown) in [
-            (
-                "Cookie",
-                "a=1; b=x=y; c=",
-                format!("a={HIDDEN}; b={HIDDEN}; c="),
-            ),
-            ("cookie", "bare", HIDDEN.to_string()),
+            ("Cookie", "a=1; b=x=y; c=", "a=<1>; b=<3>; c="),
+            ("cookie", "bare", "<4>"),
             (
                 "Set-Cookie",
                 "id=7; Secure; SameSite=Lax",
-                format!("id={HIDDEN}; Secure; SameSite=Lax"),
+                "id=<1>; Secure; SameSite=Lax",
             ),
-            ("Authorization", "Bearer abc", format!("Bearer {HIDDEN}")),
-            ("Authorization", "abc def", HIDDEN.to_string()),
-            (
-                "Proxy-Authorization",
-                "Basic abc=",
-                format!("Basic {HIDDEN}"),
-            ),
-            ("X-Api-Key", "abc", HIDDEN.to_string()),
-            ("X-CSRF-Token", "abc", "abc".to_string()),
-            ("Accept", "text/html; q=1", "text/html; q=1".to_string()),
+            ("Authorization", "Bearer abc", "Bearer <3>"),
+            ("Authorization", "abc def", "<7>"),
+            ("Proxy-Authorization", "Basic abc=", "Basic <4>"),
+            ("X-Api-Key", "abc", "<3>"),
+            ("X-CSRF-Token", "abc", "abc"),
+            ("Accept", "text/html; q=1", "text/html; q=1"),
         ] {
-            assert_eq!(mask(name, value).0, shown, "{name}: {value}");
+            let short = |value: &str| format!("<{}>", value.len());
+            assert_eq!(mask(name, value, &short), shown, "{name}: {value}");
         }
     }
 
@@ -1302,21 +1310,24 @@ mod tests {
             header("cookie", "session=s1; theme=dark"),
             header("authorization", "Bearer t1"),
         ];
-        let back = |name: &str, value: String| restored(name, &value, &had);
+        let back = |name: &str, value: String| restored(name, &value, &had, &stand_in);
+        let (two, six) = (stand_in("s1"), stand_in("s1-old"));
         assert_eq!(
-            back("Cookie", format!("theme=light; session={HIDDEN}")).unwrap(),
+            back("Cookie", format!("theme=light; session={two}")).unwrap(),
             "theme=light; session=s1"
         );
         assert_eq!(
-            back("Authorization", format!("Bearer {HIDDEN}")).unwrap(),
+            back("Authorization", format!("Bearer {two}")).unwrap(),
             "Bearer t1"
         );
         assert_eq!(back("Accept", "*/*".to_string()).unwrap(), "*/*");
         for (name, value) in [
-            ("Cookie", format!("other={HIDDEN}")),
-            ("Cookie", format!("session=x{HIDDEN}")),
-            ("Authorization", format!("Basic {HIDDEN}")),
-            ("X-Api-Key", HIDDEN.to_string()),
+            ("Cookie", format!("other={two}")),
+            ("Cookie", format!("session=x{two}")),
+            // The number of another value, which this request does not have.
+            ("Cookie", format!("session={six}")),
+            ("Authorization", format!("Basic {two}")),
+            ("X-Api-Key", two.clone()),
         ] {
             assert!(back(name, value.clone()).is_err(), "{name}: {value}");
         }

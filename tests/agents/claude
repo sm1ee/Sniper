@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Stands in for Claude Code in the tests of src/agent/run.rs.
+
+The last line of a message says what happens: "wait", "fail" and "die". What it
+got goes to the file STAND_IN_LOG names, one JSON value a line. It lists no
+models while a file named "broken" is beside that one.
+"""
+import json
+import os
+import sys
+
+LOG = os.environ["STAND_IN_LOG"]
+MODELS = {"default": "opus-5", "opus": "opus-5", "haiku": "haiku-4"}
+model, effort, waiting, said = "opus-5", "medium", False, 0
+
+
+def log(entry):
+    with open(LOG, "a") as file:
+        file.write(json.dumps(entry) + "\n")
+
+
+def say(**line):
+    print(json.dumps(line), flush=True)
+
+
+def answer(text):
+    global said
+    said += 1
+    event = lambda **event: say(type="stream_event", event=event, parent_tool_use_id=None)
+    event(type="message_start", message={"id": f"m{said}"})
+    event(type="content_block_start", index=0, content_block={"type": "text", "text": ""})
+    for part in (text[:4], text[4:]):
+        event(type="content_block_delta", index=0, delta={"type": "text_delta", "text": part})
+    whole = {"id": f"m{said}", "content": [{"type": "text", "text": text}]}
+    say(type="assistant", message=whole, parent_tool_use_id=None)
+    event(type="content_block_stop", index=0)
+
+
+def result(**more):
+    say(**{"type": "result", "subtype": "success", "is_error": False, "result": "", **more})
+
+
+def control(request):
+    """The answer to a control request, or the error."""
+    global model, effort, waiting
+    kind = request["subtype"]
+    if kind == "initialize":
+        rows = [
+            {"value": value, "resolvedModel": resolved, "displayName": value.title()}
+            for value, resolved in MODELS.items()
+        ]
+        rows[1]["supportedEffortLevels"] = ["low", "medium", "high"]
+        return {"models": rows}, None
+    if kind == "get_settings":
+        return {"applied": {"model": model, "effort": effort}, "effective": {"model": "opus[1m]"}}, None
+    if kind == "set_model":
+        if request["model"] not in MODELS:
+            return None, f"Model '{request['model']}' not found"
+        model = MODELS[request["model"]]
+    if kind == "apply_flag_settings":
+        effort = request["settings"]["effortLevel"] or "medium"
+    if kind == "interrupt" and waiting:
+        waiting = False
+        result(subtype="error_during_execution", is_error=True)
+    return {}, None
+
+
+log({"args": sys.argv[1:], "folder": os.getcwd(), "token": os.environ.get("SNIPER_AGENT_TOKEN"), "pid": os.getpid()})
+if os.path.exists(os.path.join(os.path.dirname(LOG), "broken")):
+    sys.exit("The list is broken.")
+for line in sys.stdin:
+    message = json.loads(line)
+    log(message)
+    if message["type"] == "control_request":
+        response, error = control(message["request"])
+        body = {"request_id": message["request_id"], "subtype": "error" if error else "success"}
+        body.update({"error": error} if error else {"response": response})
+        say(type="control_response", response=body)
+        continue
+    text = message["message"]["content"].splitlines()[-1]
+    tools = ["mcp__sniper__history_search"] + (["Bash"] if "shell" in text else [])
+    say(type="system", subtype="init", tools=tools, mcp_servers=[{"name": "sniper", "status": "connected"}])
+    if "die" in text:
+        sys.exit("Something broke.")
+    elif "fail" in text:
+        say(type="assistant", error="authentication_failed", message={"id": "e", "content": [{"type": "text", "text": "Not logged in"}]})
+        result(is_error=True, result="Not logged in")
+    elif "wait" in text:
+        answer("Working on it")
+        waiting = True
+    else:
+        answer(f"{model} {effort}")
+        result(result=f"{model} {effort}")
+log("left")

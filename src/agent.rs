@@ -20,6 +20,10 @@ use crate::{
     scope::{is_host_in_scope, normalize_host_for_matching},
 };
 
+mod run;
+
+pub use run::{Installed, Model, Place, Turn};
+
 /// The programs the panel can talk to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +33,12 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Kind; 2] = [Kind::Claude, Kind::Codex];
+
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.id() == id)
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             Kind::Claude => "claude",
@@ -40,6 +50,37 @@ impl Kind {
         match self {
             Kind::Claude => "Claude Code",
             Kind::Codex => "Codex",
+        }
+    }
+}
+
+/// Which program answers, with which model and how much effort. What is left
+/// out is as the person set it in that program.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    pub agent: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// The request a message is about, by its number in History or in Replay's
+/// tab strip.
+#[derive(Clone, Debug, Deserialize)]
+pub struct About {
+    /// What the panel calls it.
+    pub label: String,
+    pub request: Option<u64>,
+    pub tab: Option<usize>,
+}
+
+impl About {
+    fn what(&self) -> String {
+        match (self.request, self.tab) {
+            (Some(number), _) => format!("request {number} in History"),
+            (_, Some(number)) => format!("Replay tab {number}"),
+            _ => self.label.clone(),
         }
     }
 }
@@ -134,8 +175,12 @@ pub struct Item {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum What {
-    /// What the person wrote.
-    You { text: String },
+    /// What the person wrote, and the request they pointed at.
+    You {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        about: Option<String>,
+    },
     /// What the agent answered.
     Agent { text: String },
     /// What the agent did, and the History row or Replay tab it leads to.
@@ -174,6 +219,9 @@ pub struct Changes {
     /// Another id is another conversation: what the window shows is over.
     pub conversation: Uuid,
     pub mode: Mode,
+    /// Nothing until one is made here: the last one made anywhere counts then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<Choice>,
     pub working: bool,
     pub items: Vec<Item>,
 }
@@ -213,12 +261,13 @@ struct Run {
     /// of a stopped run can do nothing.
     token: String,
     /// What the person writes. The process ends when this closes.
-    messages: mpsc::UnboundedSender<String>,
+    messages: mpsc::UnboundedSender<Turn>,
 }
 
 struct Conversation {
     id: Uuid,
     mode: Mode,
+    choice: Option<Choice>,
     working: bool,
     items: Vec<Item>,
     /// The last change of anything but the items.
@@ -235,6 +284,7 @@ impl Conversation {
         Self {
             id: Uuid::new_v4(),
             mode,
+            choice: None,
             working: false,
             items: Vec::new(),
             revision,
@@ -286,6 +336,20 @@ impl Conversation {
         }
     }
 
+    /// Starts a run, and ends the one before it. The receiver gets what the
+    /// person writes, and closes when the run is to end.
+    fn begin(&mut self, kind: Kind, revision: u64) -> (String, mpsc::UnboundedReceiver<Turn>) {
+        self.stop(revision);
+        let token = Uuid::new_v4().simple().to_string();
+        let (messages, receiver) = mpsc::unbounded_channel();
+        self.run = Some(Run {
+            kind,
+            token: token.clone(),
+            messages,
+        });
+        (token, receiver)
+    }
+
     /// Ends the run: its process, its token and the request that waits.
     fn stop(&mut self, revision: u64) {
         self.run = None;
@@ -305,6 +369,7 @@ pub struct Agents {
     sessions: Mutex<HashMap<Uuid, Conversation>>,
     /// Counts the changes of every conversation, and wakes who shows one.
     revision: watch::Sender<u64>,
+    programs: run::Programs,
 }
 
 impl Default for Agents {
@@ -312,6 +377,7 @@ impl Default for Agents {
         Self {
             sessions: Mutex::default(),
             revision: watch::channel(0).0,
+            programs: run::Programs::default(),
         }
     }
 }
@@ -372,6 +438,7 @@ impl Agents {
             Changes {
                 conversation: conversation.id,
                 mode: conversation.mode,
+                choice: conversation.choice.clone(),
                 working: conversation.working,
                 items,
             },
@@ -407,23 +474,14 @@ impl Agents {
         })
     }
 
-    /// Starts a run, and ends the one before it. The receiver gets what the
-    /// person writes, and closes when the run is to end.
-    pub fn begin(&self, session: Uuid, kind: Kind) -> (String, mpsc::UnboundedReceiver<String>) {
-        let token = Uuid::new_v4().simple().to_string();
-        let (messages, receiver) = mpsc::unbounded_channel();
+    /// Starts a run without a program: for one that a test plays itself.
+    pub fn begin(&self, session: Uuid, kind: Kind) -> (String, mpsc::UnboundedReceiver<Turn>) {
         self.change(|sessions, revision| {
-            let conversation = sessions
+            sessions
                 .entry(session)
-                .or_insert_with(|| Conversation::new(Mode::default(), revision));
-            conversation.stop(revision);
-            conversation.run = Some(Run {
-                kind,
-                token: token.clone(),
-                messages,
-            });
-        });
-        (token, receiver)
+                .or_insert_with(|| Conversation::new(Mode::default(), revision))
+                .begin(kind, revision)
+        })
     }
 
     /// Adds a line the bridge reports: what the agent did.
@@ -565,6 +623,18 @@ impl Agents {
     pub fn stop(&self, session: Uuid) {
         self.change(|sessions, revision| {
             if let Some(conversation) = sessions.get_mut(&session) {
+                if conversation.working {
+                    let text = "Stopped".to_string();
+                    let (record_id, tab_id) = (None, None);
+                    conversation.push(
+                        What::Step {
+                            text,
+                            record_id,
+                            tab_id,
+                        },
+                        revision,
+                    );
+                }
                 conversation.stop(revision);
             }
         })
@@ -578,11 +648,13 @@ impl Agents {
         })
     }
 
-    /// Ends the run and forgets what was said. The mode stays.
+    /// Ends the run and forgets what was said. The mode and the choice stay.
     pub fn new_conversation(&self, session: Uuid) {
         self.change(|sessions, revision| {
             if let Some(conversation) = sessions.get_mut(&session) {
+                let choice = conversation.choice.take();
                 *conversation = Conversation::new(conversation.mode, revision);
+                conversation.choice = choice;
             }
         })
     }

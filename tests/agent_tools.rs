@@ -14,7 +14,7 @@ use std::{
 use axum::{extract::Path, http::HeaderMap, routing::get};
 use serde_json::{json, Value};
 use sniper::{
-    agent::{Answer, AskState, Kind, What},
+    agent::{Answer, AskState, Kind, Turn, What},
     config::AppConfig,
     state::AppState,
 };
@@ -29,7 +29,7 @@ use uuid::Uuid;
 const SESSION: &str = "4f1c9a7d2b8e60531122334455667788";
 const TOKEN: &str = "fixture-token-0123456789abcdef";
 const NEXT_SESSION: &str = "99887766554433221100ffeeddccbbaa";
-const HIDDEN: &str = "[hidden by Sniper]";
+const HIDDEN: &str = "[hidden by Sniper: value";
 
 /// What reached the shop: the path, and the cookie and token it came with.
 type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
@@ -183,7 +183,7 @@ impl Fixture {
         );
     }
 
-    fn agent(&self) -> (Tools, mpsc::UnboundedReceiver<String>) {
+    fn agent(&self) -> (Tools, mpsc::UnboundedReceiver<Turn>) {
         let (token, messages) = self.state.agents.begin(self.session, Kind::Claude);
         (Tools::start(self, Some(&token)), messages)
     }
@@ -368,15 +368,20 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
         .unwrap();
     for part in [
         "GET /me HTTP/1.1".to_string(),
-        format!("cookie: session={HIDDEN}; theme={HIDDEN}"),
-        format!("authorization: Bearer {HIDDEN}"),
-        format!("x-api-key: {HIDDEN}"),
-        format!("set-cookie: session={HIDDEN}; Path=/; HttpOnly"),
+        format!("cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]"),
+        format!("authorization: Bearer {HIDDEN} 3]"),
+        format!("x-api-key: {HIDDEN} 4]"),
+        format!("set-cookie: session={HIDDEN} 5]; Path=/; HttpOnly"),
         "200".to_string(),
         r#""user":"alice""#.to_string(),
     ] {
         assert!(read.contains(&part), "{part} in {read}");
     }
+    // The same sign-in has the same number wherever it is.
+    let other = tools.call("request_read", json!({ "request": 2 })).await;
+    assert!(other
+        .unwrap()
+        .contains(&format!("cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]")));
     // The shop repeats the cookie in its body.
     let found = tools
         .call("history_search", json!({ "contains": "session" }))
@@ -450,7 +455,7 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
     let opened = open(json!({ "label": "Another order", "from": 1, "url": "/orders/1002?full=1" }))
         .await
         .unwrap();
-    assert!(opened.contains("tab 2") && opened.contains(&format!("session={HIDDEN}")));
+    assert!(opened.contains("tab 2") && opened.contains(&format!("session={HIDDEN} 1]")));
     assert!(!opened.contains(SESSION), "{opened}");
     let tab = fixture.tab(2).await;
     let text = tab["request_text"].as_str().unwrap();
@@ -471,7 +476,7 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
         "tab": 2,
         "method": "POST",
         "headers": {
-            "cookie": format!("session={HIDDEN}; theme=light"),
+            "cookie": format!("session={HIDDEN} 1]; theme=light"),
             "Authorization": null,
             "Content-Type": "application/json",
         },
@@ -507,11 +512,11 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
 
     for (arguments, why) in [
         (
-            json!({ "label": "x", "url": url, "headers": { "Authorization": format!("Bearer {HIDDEN}") } }),
+            json!({ "label": "x", "url": url, "headers": { "Authorization": format!("Bearer {HIDDEN} 3]") } }),
             "is hidden",
         ),
         (
-            json!({ "label": "x", "url": format!("/orders/{HIDDEN}"), "from": 1 }),
+            json!({ "label": "x", "url": format!("/orders/{HIDDEN} 1]"), "from": 1 }),
             "hidden",
         ),
         (json!({ "tab": 1, "method": "DELETE" }), "did not open"),

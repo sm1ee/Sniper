@@ -35,7 +35,7 @@ use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::{
-    agent::{Answer, Mode, Outgoing},
+    agent::{About, Answer, Choice, Installed, Mode, Outgoing, Place},
     browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest},
     config::{StartupSettingsUpdate, StartupSettingsView},
     event_log::{EventLevel, EventLogEntry},
@@ -722,6 +722,9 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/replay/ws-snapshot/:id", get(ws_replay_snapshot))
         .route("/api/replay/ws-frames/:id", get(ws_replay_frames))
         .route("/api/events", get(events))
+        .route("/api/agent", get(list_agents))
+        .route("/api/agent/message", post(message_agent))
+        .route("/api/agent/choice", post(choose_agent))
         .route("/api/agent/settings", post(set_agent_settings))
         .route("/api/agent/answer", post(answer_agent))
         .route("/api/agent/stop", post(stop_agent))
@@ -8670,6 +8673,119 @@ struct AgentSessionPayload {
     session_id: Uuid,
 }
 
+/// The folder the agent programs run in; see `Place`.
+fn agent_folder(state: &AppState) -> PathBuf {
+    state.config.data_dir.join("agent")
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentsQuery {
+    /// Read the lists of models that are missing or old. This starts the
+    /// programs, so only an open panel asks for it.
+    #[serde(default)]
+    models: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentsResponse {
+    agents: Vec<Installed>,
+    /// What a new conversation starts with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    choice: Option<Choice>,
+}
+
+/// The choice made last, or the first program there is.
+async fn last_agent_choice(state: &AppState, agents: &[Installed]) -> Option<Choice> {
+    let last = state.ui_settings.snapshot().await.agent.choice();
+    last.filter(|choice| agents.iter().any(|agent| agent.id == choice.agent))
+        .or_else(|| {
+            agents.first().map(|agent| Choice {
+                agent: agent.id,
+                model: None,
+                effort: None,
+            })
+        })
+}
+
+async fn list_agents(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AgentsQuery>,
+) -> Json<AgentsResponse> {
+    let folder = agent_folder(&state);
+    let agents = state.agents.installed(query.models, &folder).await;
+    let choice = last_agent_choice(&state, &agents).await;
+    Json(AgentsResponse { agents, choice })
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentMessagePayload {
+    session_id: Uuid,
+    text: String,
+    about: Option<About>,
+}
+
+async fn message_agent(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentMessagePayload>,
+) -> Response {
+    if !state.sessions.contains_session(payload.session_id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if payload.text.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "The message is empty.").into_response();
+    }
+    let folder = agent_folder(&state);
+    let agents = state.agents.installed(false, &folder).await;
+    let Some(last) = last_agent_choice(&state, &agents).await else {
+        return (StatusCode::CONFLICT, "No agent is installed.").into_response();
+    };
+    let cli = std::env::current_exe()
+        .map(|exe| exe.with_file_name(format!("sniper-cli{}", std::env::consts::EXE_SUFFIX)));
+    let place = match cli {
+        Ok(cli) => Place {
+            api: state.get_active_ui_addr().await.to_string(),
+            cli,
+            folder,
+        },
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
+    };
+    let AgentMessagePayload {
+        session_id,
+        text,
+        about,
+    } = payload;
+    match state.agents.message(session_id, text, about, last, place) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(why) => (StatusCode::CONFLICT, why).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentChoicePayload {
+    session_id: Uuid,
+    #[serde(flatten)]
+    choice: Choice,
+}
+
+/// Sets which program, model and effort answer the next message of a session,
+/// and what the next new conversation starts with. Answers with the choice as
+/// it is kept: a model without the level that was chosen runs at its own.
+async fn choose_agent(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentChoicePayload>,
+) -> Response {
+    if !state.sessions.contains_session(payload.session_id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let choice = state.agents.choose(payload.session_id, payload.choice);
+    if let Err(error) = state.ui_settings.set_agent_choice(&choice).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
+    Json(choice).into_response()
+}
+
 #[derive(Debug, Deserialize)]
 struct AgentSettingsPayload {
     session_id: Uuid,
@@ -11411,6 +11527,42 @@ mod tests {
             .expect("the card closes")
             .unwrap();
         assert!(!state.agents.answer(session.id(), card, super::Answer::Send));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_choice_is_kept_and_a_message_needs_a_session_and_words() {
+        let (state, data_dir) = test_state("sniper-route-agent-choice");
+        let session = state.session().await.id();
+        let base = serve_api(state.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |path: &str, session: Uuid, mut body: serde_json::Value| {
+            body["session_id"] = serde_json::json!(session);
+            let call = client.post(format!("{base}{path}")).json(&body);
+            async move {
+                let response = call.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+        let choice = serde_json::json!({ "agent": "codex", "model": "gpt-old", "effort": "high" });
+
+        let (status, _) = post("/api/agent/choice", Uuid::new_v4(), choice.clone()).await;
+        assert_eq!(status, 404);
+        let (status, kept) = post("/api/agent/choice", session, choice.clone()).await;
+        assert_eq!(status, 200, "{kept}");
+        let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(kept, choice);
+        let (_, changes) = state.agents.changes_since(session, 0).unwrap();
+        assert_eq!(serde_json::to_value(&changes.choice).unwrap(), choice);
+        let last = state.ui_settings.snapshot().await.agent.choice();
+        assert_eq!(serde_json::to_value(last).unwrap(), choice);
+
+        // Neither starts a program.
+        for (session, text, expected) in [(Uuid::new_v4(), "Hello", 404), (session, " \n", 400)] {
+            let message = serde_json::json!({ "text": text });
+            let (status, _) = post("/api/agent/message", session, message).await;
+            assert_eq!(status, expected, "{text:?}");
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

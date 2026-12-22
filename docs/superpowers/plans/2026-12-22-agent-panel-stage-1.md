@@ -112,8 +112,9 @@ effort levels and defaults), `POST /api/agent/message`, `POST /api/agent/choice`
 - A list is kept and read again when it is older than 30 minutes and the panel
   asks. A read that fails keeps the last list. A saved choice that is not in the
   list stays and is shown by its id.
-- The question runs in an empty temporary folder, with no session kept, no MCP
-  servers and no hooks.
+- The question runs in `<data dir>/agent`, an empty folder of its own, as a run
+  does: the person's settings count, and their hooks, MCP servers, CLAUDE.md
+  files and memory do not. No session is kept.
 
 **Ending a process:** close its input and let it leave, up to 60 s, then kill.
 Claude Code may be renewing its sign-in; killed then, it leaves a token on disk
@@ -125,7 +126,7 @@ does reaches Sniper.
 `apply_flag_settings {effortLevel}`, Codex on each `turn/start`. Another agent
 is a new process, told what was said before.
 
-- [ ] Tests, with small scripts in place of the agents: text arrives as it is
+- [x] Tests, with small scripts in place of the agents: text arrives as it is
   written; the end of a turn; an error is shown as the agent says it; another
   tool ends the run; Stop ends the turn within a second and does not kill; a
   message after Stop starts a new process that is told what was said before; an
@@ -137,9 +138,8 @@ is a new process, told what was said before.
 **Files:** create `web/agent.js`; modify `web/index.html`, `web/styles.css`,
 `web/app.js`, `src/api.rs` (serve the file).
 
-One control under the input holds agent, model and effort: `Opus 5.5 · Medium`.
-Its menu lists each installed agent with its models, then the effort levels of
-the chosen model. An agent whose list is being read says so; one whose list
+Two controls under the input: the model, whose menu lists each installed agent
+with its models, and the effort levels of that model. An agent whose list is being read says so; one whose list
 failed says why and can still be used with its default.
 
 - [ ] Tests: items are updated by id; a new conversation clears them; Enter

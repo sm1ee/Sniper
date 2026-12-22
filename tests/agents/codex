@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Stands in for Codex in the tests of src/agent/run.rs, as `claude` beside it."""
+import json
+import os
+import sys
+
+LOG = os.environ["STAND_IN_LOG"]
+MODELS = {"gpt-new": ("low", ["low", "high"]), "gpt-old": ("medium", ["medium", "max"]), "gpt-hidden": ("low", ["low"])}
+model, effort, turn = "gpt-old", "max", 0
+
+
+def log(entry):
+    with open(LOG, "a") as file:
+        file.write(json.dumps(entry) + "\n")
+
+
+def say(**line):
+    print(json.dumps(line), flush=True)
+
+
+def item(method, **item):
+    say(method=method, params={"threadId": "t", "item": item})
+
+
+def ends(status, error=None):
+    say(method="turn/completed", params={"threadId": "t", "turn": {"id": f"turn{turn}", "status": status, "error": error}})
+
+
+def answer(text):
+    item("item/started", type="agentMessage", id=f"a{turn}", text="")
+    for part in (text[:4], text[4:]):
+        say(method="item/agentMessage/delta", params={"threadId": "t", "itemId": f"a{turn}", "delta": part})
+    item("item/completed", type="agentMessage", id=f"a{turn}", text=text)
+
+
+def listed(cursor):
+    """One model a page. The last page names itself as the next one."""
+    at = int(cursor or 0)
+    name, (level, levels) = list(MODELS.items())[at]
+    row = {"id": name, "displayName": name.upper(), "hidden": name == "gpt-hidden", "isDefault": at == 0}
+    row["defaultReasoningEffort"] = level
+    row["supportedReasoningEfforts"] = [{"reasoningEffort": level, "description": ""} for level in levels]
+    return {"data": [row], "nextCursor": str(min(at + 1, len(MODELS) - 1))}
+
+
+log({"args": sys.argv[1:], "folder": os.getcwd(), "pid": os.getpid()})
+if os.path.exists(os.path.join(os.path.dirname(LOG), "broken")):
+    sys.exit("The list is broken.")
+for line in sys.stdin:
+    message = json.loads(line)
+    log(message)
+    method, params = message.get("method"), message.get("params") or {}
+    if "id" not in message or method is None:
+        continue
+    reply = lambda **reply: say(id=message["id"], **reply)
+    if method == "config/read":
+        reply(result={"config": {"model": "gpt-old", "model_reasoning_effort": "max", "mcp_servers": {"mine": {}}}})
+    elif method == "model/list":
+        reply(result=listed(params.get("cursor")))
+    elif method == "thread/start":
+        reply(result={"thread": {"id": "t"}, "model": model})
+    elif method == "turn/interrupt":
+        reply(result={})
+        ends("interrupted")
+    elif method == "turn/start":
+        turn += 1
+        text = params["input"][0]["text"].splitlines()[-1]
+        model, effort = params.get("model") or model, params.get("effort") or effort
+        reply(result={"turn": {"id": f"turn{turn}"}})
+        if "die" in text:
+            sys.exit("Something broke.")
+        elif "shell" in text:
+            item("item/started", type="commandExecution", id="c", command="ls")
+        elif "wait" in text:
+            answer("Working on it")
+        elif model not in MODELS:
+            say(method="error", params={"error": {"message": "No such model"}, "willRetry": False})
+            ends("failed", {"message": "No such model"})
+        elif "fail" in text:
+            ends("failed", {"message": "Not logged in"})
+        else:
+            item("item/started", type="mcpToolCall", id="m", server="sniper", tool="history_search")
+            answer(f"{model} {effort}")
+            ends("completed")
+    else:
+        reply(result={})
+log("left")

@@ -12,6 +12,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::agent::{Choice, Kind};
+
 const UI_SETTINGS_FILE: &str = "ui-settings.json";
 const DISPLAY_THEME_OPTIONS: &[&str] = &[
     "charcoal", "black", "graphite", "midnight", "slate", "obsidian", "dusk", "white", "paper",
@@ -357,6 +359,50 @@ impl BrowserSettingsSnapshot {
     }
 }
 
+/// The agent, model and effort chosen last, which a new conversation starts
+/// with. The server's own, as the browser settings are. Names rather than an
+/// `agent::Choice`, for the reason `BrowserSettingsSnapshot::preferred` gives.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentSettingsSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl AgentSettingsSnapshot {
+    fn sanitized(self) -> Self {
+        if self.choice().is_none() {
+            return Self::default();
+        }
+        let name = |name: Option<String>| {
+            name.filter(|name| {
+                (1..=200).contains(&name.len()) && !name.chars().any(char::is_control)
+            })
+        };
+        Self {
+            agent: self.agent,
+            model: name(self.model),
+            effort: name(self.effort),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.agent.is_none()
+    }
+
+    pub fn choice(&self) -> Option<Choice> {
+        Some(Choice {
+            agent: Kind::parse(self.agent.as_deref()?)?,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppUiSettingsSnapshot {
@@ -443,6 +489,8 @@ pub struct AppUiSettingsSnapshot {
     pub ws_replay_frame_detail_height: Option<u16>,
     #[serde(default, skip_serializing_if = "BrowserSettingsSnapshot::is_empty")]
     pub browser: BrowserSettingsSnapshot,
+    #[serde(default, skip_serializing_if = "AgentSettingsSnapshot::is_empty")]
+    pub agent: AgentSettingsSnapshot,
 }
 
 impl Default for AppUiSettingsSnapshot {
@@ -492,6 +540,7 @@ impl Default for AppUiSettingsSnapshot {
             ws_replay_left_width: None,
             ws_replay_frame_detail_height: None,
             browser: BrowserSettingsSnapshot::default(),
+            agent: AgentSettingsSnapshot::default(),
         }
     }
 }
@@ -622,6 +671,7 @@ impl AppUiSettingsSnapshot {
         // Copied here because this is also what reads the file back: a field left out
         // would be written and then lost the next time the app starts.
         sanitized.browser = self.browser.sanitized();
+        sanitized.agent = self.agent.sanitized();
 
         sanitized
     }
@@ -667,6 +717,7 @@ impl AppUiSettingsStore {
             let mut next = next;
             // Whatever the client sent for a server-owned setting is ignored.
             next.browser = current.browser.clone();
+            next.agent = current.agent.clone();
             next.server_revision = current
                 .server_revision
                 .checked_add(1)
@@ -704,6 +755,20 @@ impl AppUiSettingsStore {
         let mut next = self.inner.read().await.clone();
         next.browser.share_sign_ins = enabled;
         Ok(self.commit(next, write_guard).await?.browser.share_sign_ins)
+    }
+
+    /// Keep the agent, model and effort chosen last, as the browser settings
+    /// are kept.
+    pub async fn set_agent_choice(&self, choice: &Choice) -> Result<()> {
+        let write_guard = self.write_lock.clone().lock_owned().await;
+        let mut next = self.inner.read().await.clone();
+        next.agent = AgentSettingsSnapshot {
+            agent: Some(choice.agent.id().to_string()),
+            model: choice.model.clone(),
+            effort: choice.effort.clone(),
+        }
+        .sanitized();
+        self.commit(next, write_guard).await.map(|_| ())
     }
 
     async fn commit(
@@ -967,7 +1032,7 @@ mod tests {
         sync::{LazyLock, Mutex},
     };
 
-    use super::{AppUiSettingsSnapshot, AppUiSettingsStore};
+    use super::{AgentSettingsSnapshot, AppUiSettingsSnapshot, AppUiSettingsStore, Choice, Kind};
 
     static BACKUP_FAILURE_PATHS: LazyLock<Mutex<BTreeMap<PathBuf, usize>>> =
         LazyLock::new(|| Mutex::new(BTreeMap::new()));
@@ -1310,6 +1375,41 @@ mod tests {
         assert!(restarted.snapshot().await.browser.share_sign_ins);
         assert!(!restarted.set_browser_share_sign_ins(false).await.unwrap());
         assert!(!restarted.snapshot().await.browser.share_sign_ins);
+    }
+
+    #[tokio::test]
+    async fn the_agent_chosen_last_outlives_a_ui_save_and_a_restart() {
+        let dir = TestDataDir::new();
+        let store = AppUiSettingsStore::load_or_create(&dir.0).unwrap();
+        let mut loaded = store.snapshot().await;
+        assert_eq!(loaded.agent.choice(), None);
+
+        let choice = Choice {
+            agent: Kind::Codex,
+            model: Some("gpt-old".into()),
+            effort: Some("high".into()),
+        };
+        store.set_agent_choice(&choice).await.unwrap();
+        loaded.display_settings.theme = "paper".into();
+        store.replace_snapshot(loaded).await.unwrap();
+        drop(store);
+        let restarted = AppUiSettingsStore::load_or_create(&dir.0).unwrap();
+        assert_eq!(restarted.snapshot().await.agent.choice(), Some(choice));
+    }
+
+    #[test]
+    fn an_agent_nobody_knows_is_no_choice() {
+        let kept = |agent: &str, model: &str| {
+            AgentSettingsSnapshot {
+                agent: Some(agent.into()),
+                model: Some(model.into()),
+                effort: None,
+            }
+            .sanitized()
+        };
+        assert!(kept("gemini", "pro").is_empty());
+        assert_eq!(kept("claude", "opus").model.as_deref(), Some("opus"));
+        assert_eq!(kept("claude", "a\nb").model, None);
     }
 
     #[tokio::test]
