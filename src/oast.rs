@@ -93,6 +93,10 @@ pub struct OastCallback {
     pub remote_addr: String,
     pub raw_data: String,
     pub correlation_id: String,
+    /// The server hands over each callback once, as Interactsh does, so one
+    /// that looks like an earlier one is a second call of the target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivered_once: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -228,16 +232,20 @@ impl OastStore {
         let dedup_key = callback_dedup_key(&callback);
         let summary = callback.summary();
         let cleared_keys = self.cleared_keys.read().await;
-        if cleared_keys.iter().any(|cleared| cleared == &dedup_key) {
+        if cleared_keys
+            .iter()
+            .any(|cleared| Some(cleared) == dedup_key.as_ref())
+        {
             return false;
         }
         let mut entries = self.entries.write().await;
         if generation.is_some_and(|expected| self.clear_generation() != expected) {
             return false;
         }
-        if entries
-            .iter()
-            .any(|existing| callback_dedup_key(existing) == dedup_key)
+        if dedup_key.is_some()
+            && entries
+                .iter()
+                .any(|existing| callback_dedup_key(existing) == dedup_key)
         {
             return false;
         }
@@ -275,12 +283,8 @@ impl OastStore {
         self.clear_generation.fetch_add(1, Ordering::AcqRel);
         let mut cleared_keys = self.cleared_keys.write().await;
         let mut entries = self.entries.write().await;
-        for callback in entries.iter() {
-            push_cleared_key(
-                &mut cleared_keys,
-                callback_dedup_key(callback),
-                self.max_entries,
-            );
+        for key in entries.iter().filter_map(callback_dedup_key) {
+            push_cleared_key(&mut cleared_keys, key, self.max_entries);
         }
         entries.clear();
     }
@@ -464,7 +468,7 @@ fn callbacks_to_entries(
     callbacks
         .into_iter()
         .filter(callback_fields_within_oast_limits)
-        .filter(|callback| seen.insert(callback_dedup_key(callback)))
+        .filter(|callback| callback_dedup_key(callback).is_none_or(|key| seen.insert(key)))
         .take(max_entries)
         .collect()
 }
@@ -494,13 +498,15 @@ fn push_cleared_key(
     }
 }
 
-fn callback_dedup_key(callback: &OastCallback) -> OastCallbackDedupKey {
-    OastCallbackDedupKey {
+/// What tells that a server lists a callback again; `None` for one that is
+/// never listed twice.
+fn callback_dedup_key(callback: &OastCallback) -> Option<OastCallbackDedupKey> {
+    (!callback.delivered_once).then(|| OastCallbackDedupKey {
         protocol: callback.protocol.trim().to_ascii_lowercase(),
         remote_addr: callback.remote_addr.trim().to_string(),
         correlation_id: callback.correlation_id.trim().to_string(),
         raw_data: callback.raw_data.clone(),
-    }
+    })
 }
 
 // ── Helper: extract domain from URL ──
@@ -1134,7 +1140,6 @@ fn decrypt_interactsh_entry_with_key(
         #[serde(default, alias = "remote-address")]
         remote_address: String,
         #[serde(default)]
-        #[allow(dead_code)]
         timestamp: String,
     }
 
@@ -1148,11 +1153,15 @@ fn decrypt_interactsh_entry_with_key(
 
     Some(OastCallback {
         id: Uuid::new_v4(),
-        received_at: Utc::now(),
+        // The call may be hours older than this poll: Sniper was closed, or
+        // another session was polled.
+        received_at: DateTime::parse_from_rfc3339(&interaction.timestamp)
+            .map_or_else(|_| Utc::now(), |at| at.with_timezone(&Utc)),
         protocol: interaction.protocol,
         remote_addr: interaction.remote_address,
         raw_data: interaction.raw_request,
         correlation_id: interaction.unique_id,
+        delivered_once: true,
     })
 }
 
@@ -1239,6 +1248,7 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> Vec<OastCallbac
             remote_addr: ev.remote_address,
             raw_data: ev.data,
             correlation_id: ev.id,
+            delivered_once: false,
         })
         .filter(callback_fields_within_oast_limits)
         .collect()
@@ -1340,6 +1350,7 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> Vec<OastC
             remote_addr: raw.remote_addr,
             raw_data: raw.raw_data,
             correlation_id: raw.correlation_id,
+            delivered_once: false,
         })
         .filter(callback_fields_within_oast_limits)
         .collect()
@@ -1942,6 +1953,7 @@ mod tests {
             remote_addr: "127.0.0.1:1".to_string(),
             raw_data: String::new(),
             correlation_id: protocol.to_string(),
+            delivered_once: false,
         }
     }
 
@@ -1998,7 +2010,7 @@ mod tests {
 
     /// A state whose session uses the Interactsh server at `server_url` and
     /// has the registration `cid-old` with it.
-    async fn state_with_interactsh(server_url: &str) -> Arc<AppState> {
+    async fn state_with_interactsh(server_url: &str) -> (Arc<AppState>, rsa::RsaPrivateKey) {
         let state = Arc::new(
             AppState::new(AppConfig {
                 proxy_addr: "127.0.0.1:0".parse().unwrap(),
@@ -2027,6 +2039,7 @@ mod tests {
             .oast
             .update_config(oast_config_from_session_runtime(&session).await)
             .await;
+        let private_key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
         session
             .oast
             .set_registration(RegistrationState::Interactsh {
@@ -2034,10 +2047,45 @@ mod tests {
                 token: String::new(),
                 correlation_id: "cid-old".to_string(),
                 secret_key: "secret".to_string(),
-                private_key: rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap(),
+                private_key: private_key.clone(),
             })
             .await;
-        state
+        (state, private_key)
+    }
+
+    /// What an Interactsh server answers a poll with: each interaction
+    /// encrypted with an AES key that only the registration's key opens.
+    fn interactsh_answer(
+        private_key: &rsa::RsaPrivateKey,
+        interactions: &[serde_json::Value],
+    ) -> serde_json::Value {
+        let aes_key = [0x44_u8; 32];
+        let iv = [0x11_u8; 16];
+        let data: Vec<String> = interactions
+            .iter()
+            .map(|interaction| {
+                let mut text = interaction.to_string().into_bytes();
+                cfb_mode::Encryptor::<Aes256>::new_from_slices(&aes_key, &iv)
+                    .unwrap()
+                    .encrypt(&mut text);
+                BASE64.encode([iv.to_vec(), text].concat())
+            })
+            .collect();
+        let sealed = rsa::RsaPublicKey::from(private_key)
+            .encrypt(&mut rand::thread_rng(), Oaep::new::<Sha256>(), &aes_key)
+            .unwrap();
+        serde_json::json!({ "data": data, "extra": null, "aes_key": BASE64.encode(sealed) })
+    }
+
+    fn interaction(raw_request: &str, timestamp: &str) -> serde_json::Value {
+        serde_json::json!({
+            "protocol": "http",
+            "unique-id": "cid-oldnonce",
+            "full-id": "cid-oldnonce.oast.example.com",
+            "raw-request": raw_request,
+            "remote-address": "127.0.0.1",
+            "timestamp": timestamp,
+        })
     }
 
     async fn oast_events(session: &SessionContext) -> Vec<String> {
@@ -2092,7 +2140,7 @@ mod tests {
             }
         })
         .await;
-        let state = state_with_interactsh(&url).await;
+        let (state, _) = state_with_interactsh(&url).await;
         let session = state.session().await;
         let poller = start_oast_poller_for_state(state.clone());
 
@@ -2129,7 +2177,7 @@ mod tests {
             }
         })
         .await;
-        let state = state_with_interactsh(&url).await;
+        let (state, _) = state_with_interactsh(&url).await;
         let session = state.session().await;
         let poller = start_oast_poller_for_state(state.clone());
 
@@ -2148,6 +2196,83 @@ mod tests {
         let events = oast_events(&session).await;
         assert_eq!(events.len(), 1, "one line, not one a round: {events:?}");
         poller.abort();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
+    }
+
+    /// A session polled at a server that hands over what `next` holds.
+    async fn polled_interactsh() -> (
+        Arc<AppState>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let next = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let key = Arc::new(std::sync::OnceLock::new());
+        let (handed, opened) = (next.clone(), key.clone());
+        let (url, server) = serve_interactsh(move |_| {
+            let interactions = std::mem::take(&mut *handed.lock().unwrap());
+            let answer = interactsh_answer(opened.get().unwrap(), &interactions);
+            ("200 OK", answer.to_string())
+        })
+        .await;
+        let (state, private_key) = state_with_interactsh(&url).await;
+        key.set(private_key).unwrap();
+        (state, next, server)
+    }
+
+    #[tokio::test]
+    async fn an_interactsh_callback_that_looks_like_an_earlier_one_is_a_second_call() {
+        let (state, next, server) = polled_interactsh().await;
+        let session = state.session().await;
+        let client = reqwest::Client::new();
+        let request = "GET /x HTTP/1.1\r\nHost: cid-oldnonce.oast.example.com\r\n\r\n";
+
+        for (second, listed) in [(1, 1), (2, 2)] {
+            let at = format!("2026-01-02T03:04:0{second}.5Z");
+            next.lock().unwrap().push(interaction(request, &at));
+            poll_session_interactsh(&session, &client).await;
+            assert_eq!(session.oast.count().await, listed, "after call {second}");
+        }
+        let restored = OastStore::new(16);
+        restored.restore(session.oast.snapshot().await).await;
+        assert_eq!(restored.count().await, 2, "after a restart");
+
+        session.oast.clear().await;
+        next.lock()
+            .unwrap()
+            .push(interaction(request, "2026-01-02T03:04:07Z"));
+        poll_session_interactsh(&session, &client).await;
+        assert_eq!(session.oast.count().await, 1, "after Clear");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
+    }
+
+    #[tokio::test]
+    async fn an_interactsh_callback_has_the_time_of_the_call_not_of_the_poll() {
+        let (state, next, server) = polled_interactsh().await;
+        let session = state.session().await;
+        let before = Utc::now();
+        next.lock().unwrap().extend([
+            interaction("GET /1 HTTP/1.1", "2026-01-02T03:04:05.123456789Z"),
+            interaction("GET /2 HTTP/1.1", "2026-01-02T03:04:05+09:00"),
+            interaction("GET /3 HTTP/1.1", "yesterday"),
+        ]);
+
+        poll_session_interactsh(&session, &reqwest::Client::new()).await;
+
+        let received: Vec<_> = session.oast.list(None).await;
+        assert_eq!(received.len(), 3);
+        assert!(received[0].received_at >= before, "{:?}", received[0]);
+        assert_eq!(
+            received[1].received_at.to_rfc3339(),
+            "2026-01-01T18:04:05+00:00"
+        );
+        assert_eq!(
+            received[2].received_at.to_rfc3339(),
+            "2026-01-02T03:04:05.123456789+00:00"
+        );
+
         server.abort();
         let _ = std::fs::remove_dir_all(&state.config.data_dir);
     }

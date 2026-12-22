@@ -3646,6 +3646,7 @@ mod tests {
                                     "GET /x HTTP/1.1\r\nHost: {id}.oast.example.com\r\n\r\n"
                                 ),
                                 correlation_id: id.to_string(),
+                                delivered_once: false,
                             })
                             .await;
                     }
@@ -3756,6 +3757,7 @@ mod tests {
                     remote_addr: "192.0.2.10".into(),
                     raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
                     correlation_id: correlation.clone(),
+                    delivered_once: false,
                 })
                 .await;
             wait_for("the callback to match", || job().matched == 1).await;
@@ -3852,6 +3854,7 @@ mod tests {
                 remote_addr: "192.0.2.10".into(),
                 raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
                 correlation_id: correlation,
+                delivered_once: false,
             })
             .await;
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -4554,6 +4557,7 @@ mod tests {
                     remote_addr: "192.0.2.10".into(),
                     raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
                     correlation_id: correlation,
+                    delivered_once: false,
                 })
                 .await;
         }

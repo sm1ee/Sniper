@@ -22466,6 +22466,7 @@ mod tests {
                 remote_addr: "127.0.0.1".to_string(),
                 raw_data: "callback".to_string(),
                 correlation_id: "correlation".to_string(),
+                delivered_once: false,
             })
             .await;
         let operation_lock = state.session_operation_lock(session.id()).await;
@@ -22683,6 +22684,7 @@ mod tests {
                 remote_addr: "127.0.0.1".to_string(),
                 raw_data: "inactive callback".to_string(),
                 correlation_id: "inactive-correlation".to_string(),
+                delivered_once: false,
             })
             .await;
         inactive.persist().await.unwrap();
