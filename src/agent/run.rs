@@ -2400,17 +2400,23 @@ mod tests {
     async fn an_answer_in_two_parts_is_two_and_says_how_long_the_turn_took() {
         for kind in [Kind::Omp, Kind::Opencode] {
             let it = Fixture::new();
+            let asked = std::time::Instant::now();
             it.write(kind, "look").unwrap();
             assert_eq!(
                 it.answer().await,
                 [you("look"), agent("Looking"), agent("toy/old max")]
             );
+            let longest = asked.elapsed().as_secs();
             let changes = it.agents.changes_since(it.session, 0).unwrap().1;
             let took = changes.items.into_iter().map(|item| match item.what {
                 What::Agent { took, .. } => took,
                 _ => None,
             });
-            assert_eq!(took.collect::<Vec<_>>(), [None, None, Some(0)]);
+            let took = took.collect::<Vec<_>>();
+            assert!(
+                matches!(took[..], [None, None, Some(took)] if took <= longest),
+                "{took:?} of {longest}"
+            );
             it.write(kind, "refuse").unwrap();
             let items = it.answer().await;
             assert_eq!(
