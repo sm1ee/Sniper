@@ -22027,7 +22027,7 @@ function removeExtractionRule(stepIndex, ruleIndex) {
 
 function sequenceExtractionGuidance(rule) {
   if (rule.source === "response_header") {
-    return { label: "Header name", placeholder: "X-Example", help: "Name only; saves its full value." };
+    return { label: "Header", placeholder: "Set-Cookie: sid=([^;]+)", help: "A name alone saves its full value." };
   }
   // Imported rules can use group 0 or a later capture; do not describe every
   // rule as the UI's group-1 default or normalize its saved group.

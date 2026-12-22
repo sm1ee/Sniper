@@ -2836,24 +2836,26 @@ pub(crate) fn validate_sequence_definition(
                     step.label
                 ));
             }
-            match rule.source {
-                crate::sequence::ExtractionSource::ResponseBody => {
-                    let regex = RegexBuilder::new(&rule.pattern).build().map_err(|error| {
-                        format!(
-                            "sequence step {} extraction {} has invalid regex: {error}",
-                            step.label, rule.variable_name
-                        )
-                    })?;
-                    if rule.group >= regex.captures_len() {
-                        return Err(format!(
-                            "sequence step {} extraction {} references missing capture group {}",
-                            step.label, rule.variable_name, rule.group
-                        ));
-                    }
+            let valid_regex = |pattern: &str| {
+                let regex = RegexBuilder::new(pattern).build().map_err(|error| {
+                    format!(
+                        "sequence step {} extraction {} has invalid regex: {error}",
+                        step.label, rule.variable_name
+                    )
+                })?;
+                if rule.group >= regex.captures_len() {
+                    return Err(format!(
+                        "sequence step {} extraction {} references missing capture group {}",
+                        step.label, rule.variable_name, rule.group
+                    ));
                 }
                 crate::sequence::ExtractionSource::ResponseHeader => {
-                    let header_name = rule.pattern.trim();
-                    if header_name.is_empty() || header_name != rule.pattern {
+                    let (name, regex) = crate::sequence::header_pattern(&rule.pattern);
+                    if let Some(regex) = regex {
+                        valid_regex(regex)?;
+                    }
+                    let header_name = name.trim();
+                    if header_name.is_empty() || header_name != name || regex == Some("") {
                         return Err(format!(
                             "sequence step {} extraction {} has an invalid response header name",
                             step.label, rule.variable_name
@@ -2945,6 +2947,10 @@ fn validate_text_field(label: &str, value: &str, limit: usize) -> std::result::R
 }
 
 fn validate_serialized_size<T: Serialize>(
+                Ok(())
+            };
+            match rule.source {
+                crate::sequence::ExtractionSource::ResponseBody => valid_regex(&rule.pattern)?,
     value: &T,
     label: &str,
     limit: usize,
@@ -13876,8 +13882,18 @@ mod tests {
         };
 
         assert!(super::validate_sequence_definition(&definition).is_err());
-        definition.steps[0].extractions[0].pattern = "x-session".to_string();
-        assert!(super::validate_sequence_definition(&definition).is_ok());
+        for (pattern, takes) in [
+            ("x-session", true),
+            ("Set-Cookie: sid=([^;]+)", true),
+            ("Set-Cookie: sid=[^;]+", false),
+            ("Set-Cookie: sid=(", false),
+            ("Set-Cookie:", false),
+            (": sid=([^;]+)", false),
+        ] {
+            definition.steps[0].extractions[0].pattern = pattern.to_string();
+            let valid = super::validate_sequence_definition(&definition).is_ok();
+            assert_eq!(valid, takes, "{pattern}");
+        }
     }
 
     #[test]

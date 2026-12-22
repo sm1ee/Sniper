@@ -70,6 +70,15 @@ pub struct ExtractionRule {
     pub group: usize,
 }
 
+/// The header a rule names, and the regex after its colon. Without one the
+/// rule takes the whole value.
+pub fn header_pattern(pattern: &str) -> (&str, Option<&str>) {
+    match pattern.split_once(':') {
+        Some((name, regex)) => (name, Some(regex.trim_start())),
+        None => (pattern, None),
+    }
+}
+
 fn default_group() -> usize {
     1
 }
@@ -551,41 +560,43 @@ fn extract_from_response(
                 rule.variable_name
             ));
         }
-        let source_text = match rule.source {
-            ExtractionSource::ResponseBody => response_body.to_string(),
-            ExtractionSource::ResponseHeader => response_headers
+        let taken = |pattern: &str, texts: &[&str], from: &str| {
+            let regex = Regex::new(pattern).map_err(|error| {
+                anyhow!(
+                    "Extraction {} has invalid regex {pattern}: {error}",
+                    rule.variable_name
+                )
+            })?;
+            texts
                 .iter()
-                .find(|h| h.name.eq_ignore_ascii_case(&rule.pattern))
-                .map(|h| h.value.clone())
+                .find_map(|text| Some(regex.captures(text)?.get(rule.group)?.as_str().to_string()))
                 .ok_or_else(|| {
                     anyhow!(
-                        "Extraction {} could not find response header {}",
-                        rule.variable_name,
-                        rule.pattern
+                        "Extraction {} did not match response {from}",
+                        rule.variable_name
                     )
-                })?,
+                })
         };
-
         let value = match rule.source {
-            ExtractionSource::ResponseHeader => source_text,
-            ExtractionSource::ResponseBody => {
-                let regex = Regex::new(&rule.pattern).map_err(|error| {
-                    anyhow!(
-                        "Extraction {} has invalid regex {}: {}",
-                        rule.variable_name,
-                        rule.pattern,
-                        error
-                    )
-                })?;
-                regex
-                    .captures(&source_text)
-                    .and_then(|caps| caps.get(rule.group).map(|m| m.as_str().to_string()))
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Extraction {} did not match response body",
+            ExtractionSource::ResponseBody => taken(&rule.pattern, &[response_body], "body")?,
+            ExtractionSource::ResponseHeader => {
+                let (name, regex) = header_pattern(&rule.pattern);
+                let values: Vec<_> = response_headers
+                    .iter()
+                    .filter(|header| header.name.eq_ignore_ascii_case(name))
+                    .map(|header| header.value.as_str())
+                    .collect();
+                match (values.first(), regex) {
+                    (None, _) => {
+                        return Err(anyhow!(
+                            "Extraction {} could not find response header {name}",
                             rule.variable_name
-                        )
-                    })?
+                        ))
+                    }
+                    (Some(value), None) => value.to_string(),
+                    // Each cookie comes in a Set-Cookie header of its own.
+                    (_, Some(regex)) => taken(regex, &values, &format!("header {name}"))?,
+                }
             }
         };
 
@@ -1321,6 +1332,32 @@ mod tests {
 
         let error = extract_from_response(&rules, "", &[], false).unwrap_err();
         assert!(error.to_string().contains("could not find response header"));
+    }
+
+    #[test]
+    fn a_regex_takes_one_cookie_out_of_the_set_cookie_headers() {
+        let mut rules = vec![ExtractionRule {
+            variable_name: "sid".to_string(),
+            source: ExtractionSource::ResponseHeader,
+            pattern: "set-cookie: sid=([^;]+)".to_string(),
+            group: 1,
+        }];
+        let cookie = |value: &str| HeaderRecord {
+            name: "Set-Cookie".to_string(),
+            value: value.to_string(),
+        };
+        let headers = [
+            cookie("theme=dark; Path=/"),
+            cookie("sid=abc; HttpOnly; Path=/"),
+        ];
+        let extracted = extract_from_response(&rules, "", &headers, false).unwrap();
+        assert_eq!(extracted["sid"], "abc");
+
+        rules[0].pattern = "set-cookie: token=([^;]+)".to_string();
+        let error = extract_from_response(&rules, "", &headers, false).unwrap_err();
+        assert!(error.to_string().contains("did not match"), "{error}");
+        // What the header holds stays out of the error, which the log keeps.
+        assert!(!error.to_string().contains("abc"), "{error}");
     }
 
     #[tokio::test]
