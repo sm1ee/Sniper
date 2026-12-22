@@ -142,7 +142,7 @@ Two controls under the input: the model, whose menu lists each installed agent
 with its models, and the effort levels of that model. An agent whose list is being read says so; one whose list
 failed says why and can still be used with its default.
 
-- [ ] Tests: items are updated by id; a new conversation clears them; Enter
+- [x] Tests: items are updated by id; a new conversation clears them; Enter
   sends, Shift+Enter and a composition do not; Send saves the tab before it
   answers; markup in an answer stays text; the picker lists what the server
   gave, and names a choice that is not in the list.

@@ -212,6 +212,6 @@ test("the session list runs the full height, with the tabs and the status bar be
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
   const rule = selector => css.match(new RegExp(`^${selector.replace(".", "\\.")} \\{[^}]*\\}`, "m"))[0];
   assert.match(rule(".session-sidebar"), /grid-row: 1 \/ -1;/);
-  assert.match(rule(".top-strip"), /grid-column: 2;/);
-  assert.match(rule(".status-bar"), /grid-column: 2;/);
+  assert.match(rule(".top-strip"), /grid-column: 2 \/ -1;/);
+  assert.match(rule(".status-bar"), /grid-column: 2 \/ -1;/);
 });

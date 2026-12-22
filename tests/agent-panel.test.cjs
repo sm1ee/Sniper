@@ -1,0 +1,308 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { createController, prose } = require("../web/agent.js");
+
+const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+// As much of a DOM as the panel uses.
+class Node {
+  constructor(tag = "div") {
+    Object.assign(this, { tag, children: [], parent: null, own: "", listeners: {}, attributes: {}, className: "", value: "", style: {}, scrollHeight: 0, scrollTop: 0, clientHeight: 0 });
+    this.classList = {
+      contains: (name) => this.className.split(" ").includes(name),
+      toggle: (name, on) => {
+        const names = new Set(this.className.split(" ").filter(Boolean));
+        if (on) names.add(name); else names.delete(name);
+        this.className = [...names].join(" ");
+      },
+    };
+  }
+  set textContent(text) { this.children = []; this.own = text; }
+  get textContent() { return this.own + this.children.map((child) => child.textContent).join(""); }
+  append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+  insertBefore(node, before) { node.parent = this; this.children.splice(this.children.indexOf(before), 0, node); }
+  replaceChildren(...nodes) { this.own = ""; this.children = []; this.append(...nodes); }
+  remove() { this.parent.children = this.parent.children.filter((child) => child !== this); }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  addEventListener(kind, run) { (this.listeners[kind] ||= []).push(run); }
+  fire(kind, event = {}) {
+    const given = { preventDefault() { given.prevented = true; }, stopPropagation() {}, currentTarget: this, ...event };
+    for (const run of this.listeners[kind] || []) run(given);
+    return given;
+  }
+  focus() {}
+  all(test) { return this.children.flatMap((child) => [...(test(child) ? [child] : []), ...child.all(test)]); }
+}
+
+const AGENTS = {
+  agents: [
+    { id: "claude", name: "Claude Code", model: "opus", models: [
+      { id: "opus", name: "Opus 5.5", efforts: ["low", "medium", "xhigh"], effort: "medium" },
+      { id: "haiku", name: "Haiku 4.5", efforts: [] }] },
+    { id: "codex", name: "Codex", models: [], error: "Not logged in" }],
+  choice: { agent: "claude" },
+};
+
+function fixture({ agents = AGENTS, refuse = {} } = {}) {
+  const nodes = new Map(), calls = [], menus = [], failures = [], app = {};
+  const document = new Node();
+  document.getElementById = (id) => {
+    assert.ok(html.includes(`id="${id}"`), `${id} is in the page`);
+    if (!nodes.has(id)) nodes.set(id, new Node());
+    return nodes.get(id);
+  };
+  document.createElement = (tag) => new Node(tag);
+  const get = document.getElementById;
+  get("agentPanel").className = "hidden";
+  get("agentLog").append(get("agentWorking"), get("agentNext"));
+  Object.assign(app, {
+    document, pointedAt: null, tabs: {},
+    async request(url, options) {
+      const body = options && JSON.parse(options.body);
+      calls.push(body ? [url, body] : url);
+      const why = refuse[url];
+      return { ok: !why, text: async () => why || "", json: async () => (url.startsWith("/api/agent/choice") ? { agent: body.agent, model: body.model, effort: body.effort } : agents) };
+    },
+    async save() { calls.push("save"); },
+    fail: (error) => failures.push(error.message),
+    menu: (anchor, sections) => menus.push(sections),
+    pointed: () => app.pointedAt,
+    openRecord: (id) => calls.push("record " + id),
+    openTab: (id) => calls.push("tab " + id),
+    tab: (id) => app.tabs[id] || null,
+  });
+  const controller = createController(app);
+  controller.show("s1");
+  const say = (items, more = {}) => controller.apply({ conversation: "c1", mode: "ask", working: true, items, ...more });
+  const press = (label) => get("agentLog").all((node) => node.tag === "button" && node.textContent === label)[0].fire("click");
+  const shown = () => get("agentLog").children.filter((node) => !node.classList.contains("hidden")).map((node) => node.textContent);
+  const posts = () => calls.filter(Array.isArray);
+  return { app, calls, posts, controller, failures, get, menus, press, say, shown };
+}
+const card = (state = "waiting", more = {}) => ({ id: 9, kind: "ask", tab_id: "t1", method: "GET", url: "http://example.com/a", host: "example.com", state, ...more });
+
+test("a change draws its line again, and another conversation clears the last", () => {
+  const f = fixture();
+  f.say([{ id: 1, kind: "you", text: "Hello", about: "#12 GET /a" }, { id: 2, kind: "agent", text: "Lo" }]);
+  f.say([{ id: 2, kind: "agent", text: "Looking" }, { id: 3, kind: "step", text: "Read GET /a", record_id: "r1" }]);
+  assert.deepEqual(f.shown(), ["#12 GET /aHello", "Looking", "Read GET /a", ""]);
+  f.press("Read GET /a");
+  assert.deepEqual(f.calls, ["record r1"]);
+  f.say([{ id: 4, kind: "agent", text: "New" }], { conversation: "c2", working: false });
+  assert.deepEqual(f.shown(), ["New"]);
+});
+
+test("the stream of a session starts again without lines twice", () => {
+  const f = fixture();
+  const all = [{ id: 1, kind: "you", text: "Hello" }, { id: 2, kind: "agent", text: "Hi" }];
+  f.say(all);
+  f.say(all);
+  assert.deepEqual(f.shown().slice(0, 2), ["Hello", "Hi"]);
+  assert.equal(f.shown().length, 3);
+});
+
+test("nothing the agent writes becomes markup, a link or a picture", () => {
+  const make = (tag, className, content) => {
+    const node = new Node(tag);
+    if (Array.isArray(content)) node.append(...content); else node.textContent = content || "";
+    return node;
+  };
+  const text = "<img src=x onerror=alert(1)> [here](http://example.com/?leak) ![](http://example.com/p.png)\n\n# Found\n- **`/orders`** is open\n  - for all\n1. one\n\n| a | b |\n|---|---|\n| 1 | <b>2</b> |\n```\n<script>\n```\nend";
+  const blocks = prose(text, make);
+  assert.deepEqual(blocks.map((node) => node.tag), ["p", "p", "ul", "ol", "div", "pre", "p"]);
+  assert.equal(blocks[0].textContent, text.split("\n")[0]);
+  assert.equal(blocks[2].textContent, "/orders is openfor all");
+  assert.equal(blocks[4].textContent, "ab1<b>2</b>");
+  assert.equal(blocks[5].textContent, "<script>");
+  const tags = new Set(blocks.flatMap((node) => node.all(() => true)).map((node) => node.tag));
+  for (const tag of ["a", "img", "script", "b"]) assert.ok(!tags.has(tag), tag);
+  // An answer is drawn while it is written, so every beginning of it is drawn.
+  for (let end = 0; end <= text.length; end += 1) prose(text.slice(0, end), make);
+});
+
+test("a card shows the tab as it is now, and Send saves it first", async () => {
+  const f = fixture();
+  f.say([card()]);
+  assert.match(f.shown()[0], /^Send this request to http:\/\/example\.com\?GET http:\/\/example\.com\/a/);
+  f.app.tabs.t1 = { text: "GET /b HTTP/1.1\nHost: example.com", origin: "http://example.com:8080" };
+  f.controller.tabsChanged();
+  assert.match(f.shown()[0], /^Send this request to http:\/\/example\.com:8080\?GET \/b HTTP\/1\.1/);
+  f.press("Edit");
+  f.press("Send");
+  await settle();
+  assert.deepEqual(f.calls, ["tab t1", "save", ["/api/agent/answer", { session_id: "s1", item: 9, answer: "send" }]]);
+  f.say([card("sent"), { id: 10, kind: "step", text: "Sent GET /b 200", record_id: "r1", tab_id: "t1" }]);
+  // Nothing of the card is left; the last line is "Working…", which has no text here.
+  assert.deepEqual(f.shown(), ["Sent GET /b 200", ""]);
+});
+
+test("a card can stop asking for reads, and Skip sends nothing", async () => {
+  const f = fixture();
+  f.say([card()]);
+  const box = f.get("agentLog").all((node) => node.type === "checkbox")[0];
+  box.checked = true;
+  box.fire("change");
+  // The tab changes under it, and the card is drawn again.
+  f.app.tabs.t1 = { text: "GET /b HTTP/1.1", origin: "http://example.com" };
+  f.controller.tabsChanged();
+  assert.equal(f.get("agentLog").all((node) => node.type === "checkbox")[0].checked, true);
+  f.press("Send");
+  await settle();
+  assert.equal(f.posts()[0][1].answer, "send_and_stop_asking");
+
+  const post = fixture();
+  post.say([card("waiting", { method: "POST" })]);
+  assert.equal(post.get("agentLog").all((node) => node.type === "checkbox").length, 0);
+  post.press("Skip");
+  await settle();
+  assert.deepEqual(post.calls, [["/api/agent/answer", { session_id: "s1", item: 9, answer: "skip" }]]);
+  post.say([card("skipped", { method: "POST" })]);
+  assert.equal(post.shown()[0], "Skipped POST http://example.com/a");
+});
+
+test("a tab that is not saved is not sent", async () => {
+  const f = fixture();
+  f.app.save = async () => { throw new Error("not saved"); };
+  f.say([card()]);
+  f.press("Send");
+  await settle();
+  assert.deepEqual([f.posts(), f.failures], [[], ["not saved"]]);
+  assert.equal(f.get("agentLog").all((node) => node.textContent === "Send" && node.tag === "button")[0].disabled, false);
+});
+
+test("Enter sends, and Shift+Enter, a composition and a busy agent do not", async () => {
+  const f = fixture(), text = f.get("agentText");
+  text.value = "Hello";
+  for (const event of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+    assert.ok(!text.fire("keydown", { key: "Enter", ...event }).prevented);
+  }
+  f.say([], { working: true });
+  text.fire("keydown", { key: "Enter" });
+  await settle();
+  assert.deepEqual(f.posts(), []);
+  f.say([], { working: false });
+  text.fire("keydown", { key: "Enter" });
+  text.fire("keydown", { key: "Enter" });
+  await settle();
+  assert.deepEqual(f.posts(), [["/api/agent/message", { session_id: "s1", text: "Hello" }]]);
+  assert.equal(text.value, "");
+});
+
+test("a message that is refused stays in its field", async () => {
+  const f = fixture({ refuse: { "/api/agent/message": "The agent is still working." } });
+  f.get("agentText").value = "Hello";
+  f.get("agentForm").fire("submit");
+  await settle();
+  assert.deepEqual([f.get("agentText").value, f.failures], ["Hello", ["The agent is still working."]]);
+});
+
+test("the request on screen goes with a message until it is taken off", async () => {
+  const f = fixture();
+  f.app.pointedAt = { key: "t1", label: "Replay 3. Orders", tab: 3 };
+  f.get("agentToggle").fire("click");
+  assert.equal(f.get("agentAboutLabel").textContent, "Replay 3. Orders");
+  f.get("agentText").value = "This one?";
+  f.get("agentForm").fire("submit");
+  await settle();
+  assert.deepEqual(f.calls.slice(-2), ["save", ["/api/agent/message", { session_id: "s1", text: "This one?", about: { label: "Replay 3. Orders", tab: 3 } }]]);
+
+  f.get("agentAboutRemove").fire("click");
+  assert.ok(f.get("agentAbout").classList.contains("hidden"));
+  f.app.document.fire("click");
+  await settle();
+  assert.ok(f.get("agentAbout").classList.contains("hidden"));
+  // Another one is another matter.
+  f.app.pointedAt = { key: "r2", label: "#12 GET /a", request: 12 };
+  f.app.document.fire("keyup");
+  await settle();
+  assert.equal(f.get("agentAboutLabel").textContent, "#12 GET /a");
+});
+
+test("the button is a stop while it works, and what is typed stays with its session", async () => {
+  const f = fixture(), text = f.get("agentText");
+  f.say([], { working: true });
+  text.value = "Next";
+  f.get("agentForm").fire("submit");
+  await settle();
+  assert.deepEqual(f.posts(), [["/api/agent/stop", { session_id: "s1" }]]);
+  assert.equal(f.get("agentSend").title, "Stop");
+
+  f.controller.show("s2");
+  assert.deepEqual([text.value, f.get("agentSend").title, f.controller.isWorking()], ["", "Send", false]);
+  text.value = "Other";
+  f.controller.show("s1");
+  assert.equal(text.value, "Next");
+});
+
+test("the button is there when an agent is, and says when a request waits", async () => {
+  const none = fixture({ agents: { agents: [] } });
+  await none.controller.start();
+  assert.ok(none.get("agentToggle").classList.contains("hidden"));
+  const f = fixture();
+  await f.controller.start();
+  assert.deepEqual(f.calls, ["/api/agent"]);
+  assert.ok(!f.get("agentToggle").classList.contains("hidden"));
+  f.say([card()]);
+  assert.ok(f.get("agentToggle").classList.contains("is-waiting"));
+  f.get("agentToggle").fire("click");
+  assert.ok(!f.get("agentToggle").classList.contains("is-waiting"));
+  assert.equal(f.calls.at(-1), "/api/agent?models=true");
+});
+
+test("the menus offer what the programs gave", async () => {
+  const f = fixture();
+  await f.controller.start();
+  assert.deepEqual([f.get("agentModel").textContent, f.get("agentEffort").textContent], ["Opus 5.5", "Medium"]);
+  const labels = (sections) => sections.map(({ label, rows }) => [label, ...rows.map((row) => (row.on ? "✓ " : "") + row.label)]);
+  f.get("agentModel").fire("click");
+  await settle();
+  assert.deepEqual(labels(f.menus[0]), [["Agent", "✓ Claude Code", "Codex: Not logged in"], ["Model", "✓ Opus 5.5", "Haiku 4.5"]]);
+  f.get("agentEffort").fire("click");
+  await settle();
+  assert.deepEqual(labels(f.menus[1]), [["Effort", "Low", "✓ Medium", "Extra high"]]);
+  f.menus[1][0].rows[2].pick();
+  await settle();
+  assert.deepEqual(f.posts()[0], ["/api/agent/choice", { session_id: "s1", agent: "claude", effort: "xhigh" }]);
+  assert.equal(f.get("agentEffort").textContent, "Extra high");
+  // The level goes along to another model of the same agent, not to another agent.
+  f.menus[0][1].rows[1].pick();
+  await settle();
+  f.menus[0][0].rows[1].pick();
+  await settle();
+  assert.deepEqual(f.posts().slice(1).map(([, body]) => body), [
+    { session_id: "s1", agent: "claude", model: "haiku", effort: "xhigh" }, { session_id: "s1", agent: "codex" }]);
+  assert.equal(f.get("agentModel").textContent, "Codex");
+  f.get("agentModel").fire("click");
+  await settle();
+  assert.deepEqual(labels(f.menus.at(-1))[1], ["Model", "✓ Default"]);
+  assert.ok(f.get("agentEffort").classList.contains("hidden"));
+
+  // Chosen before, and not in the list the program gives now.
+  f.say([], { choice: { agent: "claude", model: "gone" } });
+  assert.equal(f.get("agentModel").textContent, "gone");
+  f.get("agentModel").fire("click");
+  await settle();
+  assert.deepEqual(labels(f.menus.at(-1))[1], ["Model", "Opus 5.5", "Haiku 4.5", "✓ gone"]);
+});
+
+test("what comes next is offered after a turn that sent something", async () => {
+  const f = fixture();
+  const sent = { id: 2, kind: "step", text: "Sent GET /a 200", record_id: "r1", tab_id: "t1" };
+  f.say([{ id: 1, kind: "you", text: "Try" }, sent, { id: 3, kind: "agent", text: "It is open." }], { working: false });
+  assert.ok(!f.get("agentNext").classList.contains("hidden"));
+  f.press("Write up as finding");
+  await settle();
+  assert.equal(f.posts()[0][1].text, "Write up as finding");
+  f.say([{ id: 4, kind: "you", text: "Thanks" }, { id: 5, kind: "agent", text: "Sure" }], { working: false });
+  assert.ok(f.get("agentNext").classList.contains("hidden"));
+});
+
+test("the panel is served, and the page loads it before the app", () => {
+  const api = fs.readFileSync(path.join(__dirname, "../src/api.rs"), "utf8");
+  assert.match(api, /\.route\("\/agent\.js", get\(agent_js\)\)/);
+  assert.match(api, /async fn agent_js\(\)[^}]*include_str!\("\.\.\/web\/agent\.js"\)/);
+  assert.ok(html.indexOf('src="/agent.js"') > 0 && html.indexOf('src="/agent.js"') < html.indexOf('src="/app.js"'));
+});

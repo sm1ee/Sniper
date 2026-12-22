@@ -842,6 +842,7 @@ let sortHeaders = Array.from(document.querySelectorAll(".sort-header"));
 let historyColumnHandles = Array.from(document.querySelectorAll(".column-resize-handle"));
 
 let tcpCaptureController = null;
+let agentController = null;
 let reconController = null;
 let templatesController = null;
 let targetServiceMapController = null;
@@ -1142,6 +1143,7 @@ function bindEvents() {
     changed: () => { refreshSessionFeeds().catch((error) => console.error(error)); },
   });
 
+  bindAgentPanel();
   initializeTargetWorkspace();
   if (window.SniperRecon && els.reconShell) {
     reconController = window.SniperRecon.createController({
@@ -4058,6 +4060,11 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
     // A surviving rename refreshes the strip when it is committed/cancelled.
     renderReplayTabs();
   }
+  if (typeof agentController !== "undefined") {
+    agentController?.tabsChanged();
+    // The panel says what the agent opens.
+    if (agentController?.isWorking()) return;
+  }
   if (added.length) {
     showToast(`${added.length} replay tab${added.length === 1 ? "" : "s"} added from another client.`, "info");
   }
@@ -4566,6 +4573,7 @@ function scheduleWorkspaceStateSave() {
     workspaceSaveTimer = null;
     flushQueuedWorkspaceStateSave().catch((error) => console.error(error));
   }, 250);
+  if (typeof agentController !== "undefined") agentController?.tabsChanged();
 }
 
 function scheduleWsTranscriptWorkspaceSave() {
@@ -9129,6 +9137,7 @@ function connectEvents() {
   const ownsHistoryEvents = () => eventSource === eventStreamOwner
     && eventWorkspaceGeneration === workspaceStateGeneration && eventSessionId === currentSessionId();
   targetServiceMapEventStreamReady = () => ownsHistoryEvents() && eventStreamOwner.readyState === 1;
+  if (typeof agentController !== "undefined") agentController?.show(eventSessionId);
   let openedOnce = false;
 
   eventSource.onopen = () => {
@@ -9168,6 +9177,10 @@ function connectEvents() {
     if (!applyTransactionDeltaEvent(event, eventSessionId)) {
       scheduleIncrementalRefresh();
     }
+  });
+
+  eventSource.addEventListener("agent", (event) => {
+    if (ownsHistoryEvents()) agentController?.apply(JSON.parse(event.data));
   });
 
   eventSource.addEventListener("retention_deleted", (event) => {
@@ -11683,6 +11696,106 @@ async function revealSessionFolder(sessionId) {
     throw new Error("Could not confirm the session folder opened. Reload sessions before trying again.");
   }
   showToast(`Opened ${result.path}`);
+}
+
+// A menu of choices for a button: under it, or over it where the window ends.
+// Each section is { label, rows: [{ label, on, pick }] }, and `on` is left out
+// of a row that does something rather than choose.
+function showChoiceMenu(anchor, sections) {
+  closeSessionContextMenu();
+  const rows = sections.flatMap((section) => section.rows);
+  const menu = document.createElement("div");
+  menu.className = "context-menu session-context-menu choice-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = sections.map((section) => (section.label ? `<div class="context-menu-section"><span class="context-menu-label">${escapeHtml(section.label)}</span></div>` : "")
+    + section.rows.map(({ label, on }) => `<button class="context-menu-item" type="button" role="${on === undefined ? "menuitem" : `menuitemradio" aria-checked="${on}`}">${escapeHtml(label)}`
+      + `${on ? '<span class="context-menu-shortcut" aria-hidden="true">✓</span>' : ""}</button>`).join("")).join("");
+  document.body.appendChild(menu);
+  const at = anchor.getBoundingClientRect();
+  const size = menu.getBoundingClientRect();
+  const below = at.bottom + 4 + size.height <= window.innerHeight;
+  menu.style.left = `${Math.max(4, Math.min(at.left, window.innerWidth - size.width - 4))}px`;
+  menu.style.top = `${below ? at.bottom + 4 : Math.max(4, at.top - size.height - 4)}px`;
+  sessionContextMenuEl = menu;
+  const buttons = [...menu.querySelectorAll(".context-menu-item")];
+  menu.addEventListener("click", (event) => {
+    const row = rows[buttons.indexOf(event.target.closest(".context-menu-item"))];
+    if (!row) return;
+    closeSessionContextMenu();
+    anchor.focus();
+    row.pick();
+  });
+  menu.addEventListener("keydown", (event) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (!step && event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (step) {
+      buttons[(buttons.indexOf(document.activeElement) + step + buttons.length) % buttons.length].focus();
+    } else {
+      closeSessionContextMenu();
+      anchor.focus();
+    }
+  });
+  (buttons.find((button) => button.getAttribute("aria-checked") === "true") || buttons[0])?.focus();
+}
+
+// ─── Agent panel ───
+
+function bindAgentPanel() {
+  agentController = window.SniperAgent?.createController({
+    document,
+    request: fetch.bind(window),
+    save: flushWorkspaceState,
+    fail: handleWorkspaceActionError,
+    menu: showChoiceMenu,
+    pointed: agentPointedAt,
+    openRecord: jumpToTransaction,
+    openTab: openReplayTab,
+    tab(id) {
+      const tab = replayTabById(id);
+      if (!tab) return null;
+      const { scheme, host, port } = getRepeaterTargetConfig(tab);
+      const usual = { http: "80", https: "443" }[scheme];
+      return { text: tab.requestText, origin: `${scheme}://${joinAuthority(host, String(port) === usual ? "" : port)}` };
+    },
+  });
+  if (!agentController) return;
+  agentController.start();
+  const panel = document.getElementById("agentPanel");
+  bindHorizontalWidthResizer(document.getElementById("agentResizer"), {
+    sign: -1,
+    getWidth: () => panel.getBoundingClientRect().width,
+    setWidth: (width) => panel.style.setProperty("--agent-panel-width", `${clamp(Math.round(width), 300, 720)}px`),
+    reset: () => panel.style.removeProperty("--agent-panel-width"),
+  });
+}
+
+// The request a person who writes to the agent has in front of them.
+function agentPointedAt() {
+  if (state.activeTool === "replay") {
+    const tab = getActiveReplayTab();
+    return tab && tab.type !== "websocket"
+      ? { key: tab.id, label: `Replay ${tab.customLabel ? `${tab.sequence}. ` : ""}${replayTabLabel(tab)}`, tab: tab.sequence } : null;
+  }
+  const row = isHttpHistoryVisible() && state.items.find((item) => item.id === state.selectedId);
+  return row ? { key: row.id, label: `#${row.sequence} ${row.method} ${row.path}`, request: row.sequence } : null;
+}
+
+function openReplayTab(id) {
+  if (!replayTabById(id)) {
+    showToast("This Replay tab is closed.", "info");
+    return;
+  }
+  if (id !== state.activeReplayTabId) {
+    if (!preserveActiveHttpReplayDraftBeforeNavigation(getActiveReplayTab(), "switching tabs")) return;
+    state.activeReplayTabId = id;
+    state.replayRenamingTabId = null;
+    scheduleWorkspaceStateSave();
+  }
+  setActiveTool("replay");
+  renderToolPanels();
+  renderReplay({ forceToolbarSync: true });
 }
 
 function closeSessionContextMenu() {

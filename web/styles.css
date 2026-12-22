@@ -723,7 +723,7 @@ code {
 .app-shell {
   display: grid;
   /* The session sidebar's column closes as the sidebar slides out past the window's edge. */
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) auto;
   grid-template-rows: auto minmax(0, 1fr) auto;
   min-height: 100svh;
   height: 100svh;
@@ -733,7 +733,7 @@ code {
 
 .top-strip {
   /* Beside the session list, not above it: the tabs belong to the session. */
-  grid-column: 2;
+  grid-column: 2 / -1;
   grid-row: 1;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -1193,6 +1193,441 @@ summary {
 
 .session-sidebar-resizer:focus-visible {
   outline: none;
+}
+
+/* The agent of the session on screen, between the tabs and the status bar. */
+.agent-panel {
+  grid-column: 3;
+  grid-row: 2;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: var(--agent-panel-width, 372px);
+  max-width: 45vw;
+  min-height: 0;
+  border-left: 1px solid var(--line);
+  background: var(--shell);
+}
+
+.agent-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  z-index: 3;
+  width: 8px;
+  cursor: col-resize;
+}
+
+.agent-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 1px;
+}
+
+.agent-resizer:is(:hover, .active, :focus-visible)::after {
+  background: var(--point);
+}
+
+.agent-resizer:focus-visible {
+  outline: none;
+}
+
+/* A request waits in a panel that is closed. */
+.agent-toggle {
+  position: relative;
+}
+
+.agent-toggle.is-waiting::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--point);
+}
+
+.agent-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 40px;
+  flex-shrink: 0;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.agent-title {
+  margin-right: auto;
+  font-weight: 500;
+}
+
+/* A choice that is seldom changed: its value, and a chevron. */
+.agent-quiet {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: var(--font-xs);
+  white-space: nowrap;
+}
+
+.agent-quiet::after {
+  content: "";
+  flex-shrink: 0;
+  width: 5px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  opacity: 0.7;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+.agent-quiet:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+
+.agent-panel button:focus-visible {
+  outline: 2px solid var(--point-border);
+  outline-offset: 1px;
+}
+
+.agent-log {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+  padding: 16px;
+  overflow-y: auto;
+  font-size: var(--font-sm);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.agent-log > * {
+  flex-shrink: 0;
+  margin: 0;
+}
+
+.agent-empty,
+.agent-working,
+.agent-step {
+  color: var(--text-dim);
+}
+
+.agent-you {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--panel-soft);
+  white-space: pre-wrap;
+}
+
+.agent-about {
+  display: block;
+  overflow: hidden;
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: var(--font-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* What it did reads as one list, whatever number of lines it is. */
+.agent-log > .agent-step + .agent-step,
+.agent-log > .agent-step + .hidden + .agent-step {
+  margin-top: -12px;
+}
+
+.agent-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.agent-link:hover {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.agent-error {
+  color: var(--danger);
+  white-space: pre-wrap;
+}
+
+.agent-agent > * {
+  margin: 0;
+}
+
+.agent-agent > * + * {
+  margin-top: 8px;
+}
+
+.agent-agent p {
+  white-space: pre-wrap;
+}
+
+.agent-agent strong,
+.agent-heading {
+  font-weight: 600;
+}
+
+.agent-agent :is(ul, ol) {
+  padding-left: 20px;
+}
+
+.agent-agent li + li {
+  margin-top: 4px;
+}
+
+.agent-agent li.is-nested {
+  margin-left: 16px;
+  list-style-type: circle;
+}
+
+.agent-agent code {
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--panel-soft);
+  color: inherit;
+  font-size: 0.94em;
+}
+
+.agent-agent pre,
+.agent-card pre {
+  max-height: 280px;
+  margin-bottom: 0;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: var(--font-xs);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.agent-agent pre {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--panel-code);
+}
+
+.agent-table {
+  overflow-x: auto;
+}
+
+.agent-table table {
+  border-collapse: collapse;
+}
+
+.agent-table :is(th, td) {
+  min-width: 72px;
+  padding: 4px 12px 4px 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.agent-table th {
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
+/* A request that waits for the person: the one thing here that stands out. */
+.agent-card {
+  border: 1px solid var(--point-border);
+  border-radius: 10px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.agent-card-title {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.agent-card pre {
+  margin: 0;
+  padding: 8px 12px;
+}
+
+.agent-card-always {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px 0;
+  color: var(--text-soft);
+  font-size: var(--font-xs);
+}
+
+.agent-card-actions {
+  display: flex;
+  gap: 8px;
+  padding: 8px 12px 12px;
+}
+
+.agent-card-actions button,
+.agent-next button {
+  height: 26px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: var(--font-xs);
+}
+
+.agent-card-actions .agent-send-request {
+  border-color: var(--point-border);
+  background: var(--point-soft);
+  color: var(--text);
+}
+
+:is(.agent-card-actions, .agent-next) button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+  color: var(--text);
+}
+
+.agent-card-actions .agent-send-request:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--point) 34%, transparent);
+}
+
+.agent-card-actions button:disabled {
+  opacity: 0.5;
+}
+
+.agent-next {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agent-foot {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 8px;
+  margin: 0 12px 12px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--panel-code);
+}
+
+.agent-foot:focus-within {
+  border-color: var(--point-border);
+}
+
+.agent-foot textarea {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  padding: 0 4px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--font-sm);
+  line-height: 1.6;
+  resize: none;
+}
+
+.agent-chip {
+  display: flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0 4px 0 8px;
+  border-radius: 6px;
+  background: var(--panel-soft);
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: var(--font-2xs);
+  line-height: 20px;
+}
+
+.agent-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-chip button {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  line-height: 1;
+}
+
+.agent-chip button:hover {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+
+.agent-controls {
+  display: flex;
+  align-items: center;
+}
+
+/* An arrow, and a square while it works. */
+.agent-send {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-left: auto;
+  padding: 0;
+  border: 1px solid var(--point-border);
+  border-radius: 8px;
+  background: var(--point-soft);
+  color: var(--text);
+}
+
+.agent-send:hover {
+  background: color-mix(in srgb, var(--point) 34%, transparent);
+}
+
+.agent-send::before {
+  content: "";
+  width: 12px;
+  height: 12px;
+  background: currentColor;
+  -webkit-mask: var(--agent-send-glyph) center / contain no-repeat;
+  mask: var(--agent-send-glyph) center / contain no-repeat;
+  --agent-send-glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 10.5v-9M2 5.5l4-4 4 4'/%3E%3C/svg%3E");
+}
+
+.agent-send.is-stop::before {
+  width: 8px;
+  height: 8px;
+  border-radius: 1px;
+  -webkit-mask: none;
+  mask: none;
 }
 
 /* What is made in the list, above it and always in reach: each a row with
@@ -5862,6 +6297,7 @@ button.utility-button.replay-tab-add {
 
 .replay-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -5906,7 +6342,9 @@ button.utility-button.replay-tab-add {
   justify-content: flex-end;
   gap: 8px;
   min-width: 0;
-  flex: 1 1 0%;
+  /* As wide as its fields need: beside the agent's panel they go on a line of
+     their own, where the last of them was cut off. */
+  flex: 1 1 400px;
   overflow: hidden;
 }
 
@@ -6890,6 +7328,18 @@ button.utility-button.replay-tab-add {
   gap: 24px;
 }
 
+/* The models of two agents are a long list. */
+.choice-menu {
+  max-width: 320px;
+  max-height: min(60vh, 480px);
+  overflow-y: auto;
+}
+
+.choice-menu .context-menu-item:focus-visible {
+  outline: none;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
 .session-context-menu .context-menu-item[aria-checked="true"] .context-menu-shortcut {
   color: var(--point);
   font-size: inherit;
@@ -7315,7 +7765,7 @@ button.utility-button.replay-tab-add {
 }
 
 .status-bar {
-  grid-column: 2;
+  grid-column: 2 / -1;
   grid-row: 3;
   display: flex;
   align-items: center;
@@ -7873,10 +8323,6 @@ button.utility-button.replay-tab-add {
       minmax(0, var(--response-pane-width, 1fr))
       10px
       minmax(0, var(--inspector-pane-width, 300px));
-  }
-
-  .replay-toolbar {
-    flex-wrap: wrap;
   }
 
   .replay-toolbar-copy {

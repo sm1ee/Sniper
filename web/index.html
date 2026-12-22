@@ -47,6 +47,11 @@
             Update
           </button>
           <span data-browser-launcher></span>
+          <button class="utility-button icon-button agent-toggle hidden" id="agentToggle" type="button" aria-controls="agentPanel" aria-expanded="false" aria-label="Agent" title="Agent">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M6.5 4.5h11a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-5l-4 4v-4h-2a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z" />
+            </svg>
+          </button>
           <button class="utility-button icon-button" id="openDisplaySettingsButton" type="button" aria-label="Settings" title="Settings">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true" focusable="false">
               <path d="M10.29 6.04 L10.61 4.12 L13.39 4.12 L13.71 6.04 L15.01 6.58 L16.59 5.45 L18.55 7.41 L17.42 8.99 L17.96 10.29 L19.88 10.61 L19.88 13.39 L17.96 13.71 L17.42 15.01 L18.55 16.59 L16.59 18.55 L15.01 17.42 L13.71 17.96 L13.39 19.88 L10.61 19.88 L10.29 17.96 L8.99 17.42 L7.41 18.55 L5.45 16.59 L6.58 15.01 L6.04 13.71 L4.12 13.39 L4.12 10.61 L6.04 10.29 L6.58 8.99 L5.45 7.41 L7.41 5.45 L8.99 6.58 Z M14.6 12 a2.6 2.6 0 1 0-5.2 0 a2.6 2.6 0 1 0 5.2 0 Z" />
@@ -2119,6 +2124,36 @@
 
       </main>
 
+      <aside class="agent-panel hidden" id="agentPanel" aria-label="Agent">
+        <header class="agent-head">
+          <span class="agent-title">Agent</span>
+          <button class="agent-quiet" id="agentMode" type="button" aria-haspopup="menu" title="What the agent may send">Ask before sending</button>
+          <button class="utility-button icon-button hidden" id="agentMore" type="button" aria-haspopup="menu" aria-label="More" title="More">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false">
+              <circle cx="6" cy="12" r="0.75" /><circle cx="12" cy="12" r="0.75" /><circle cx="18" cy="12" r="0.75" />
+            </svg>
+          </button>
+        </header>
+        <div class="agent-log" id="agentLog" role="log" aria-label="Conversation" tabindex="0">
+          <p class="agent-empty" id="agentEmpty">It reads this session's traffic, without the values of cookies and sign-in headers.</p>
+          <div class="agent-working hidden" id="agentWorking">Working…</div>
+          <div class="agent-next hidden" id="agentNext"></div>
+        </div>
+        <form class="agent-foot" id="agentForm">
+          <span class="agent-chip hidden" id="agentAbout">
+            <span id="agentAboutLabel"></span>
+            <button id="agentAboutRemove" type="button" aria-label="Leave this request out" title="Leave this request out">×</button>
+          </span>
+          <textarea id="agentText" rows="1" placeholder="Ask about this session" aria-label="Message to the agent"></textarea>
+          <div class="agent-controls">
+            <button class="agent-quiet" id="agentModel" type="button" aria-haspopup="menu" title="Model"></button>
+            <button class="agent-quiet hidden" id="agentEffort" type="button" aria-haspopup="menu" title="Effort"></button>
+            <button class="agent-send" id="agentSend" type="submit" aria-label="Send" title="Send"></button>
+          </div>
+        </form>
+        <div class="agent-resizer" id="agentResizer" role="separator" aria-orientation="vertical" aria-label="Resize the agent panel" tabindex="0"></div>
+      </aside>
+
       <footer class="status-bar">
         <div class="status-left">
           <button class="status-link" id="openEventLogButton" type="button">Event log</button>
@@ -2550,6 +2585,7 @@
     <script src="/protobuf-edit.js" defer></script>
     <script src="/protobuf-fields.js" defer></script>
     <script src="/tcp-capture.js" defer></script>
+    <script src="/agent.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

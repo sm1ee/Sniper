@@ -447,6 +447,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/decoder/*path", get(decoder_asset))
         .route("/app.js", get(app_js))
         .route("/tcp-capture.js", get(tcp_capture_js))
+        .route("/agent.js", get(agent_js))
         .route("/fuzzer-workflow.js", get(fuzzer_workflow_js))
         .route("/grpc-envelope.js", get(grpc_envelope_js))
         .route("/cbor-reader.js", get(cbor_reader_js))
@@ -9902,6 +9903,13 @@ async fn tcp_capture_js() -> Response {
     asset_response(
         "application/javascript; charset=utf-8",
         include_str!("../web/tcp-capture.js"),
+    )
+}
+
+async fn agent_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../web/agent.js"),
     )
 }
 
