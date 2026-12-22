@@ -1,0 +1,75 @@
+// The Intercept menu and Cmd+R act on the request as the editor shows it. The
+// server knows an edit only once it is forwarded, so Send to Replay and Copy as
+// gave the request as it came in. Synthetic records; nothing is sent.
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const tick = () => new Promise(setImmediate);
+
+const held = (body, encoding = "utf8", type = "application/json") => ({ id: "held-a", peer_addr: "127.0.0.1:1", request: {
+  scheme: "https", host: "example.com", method: "POST", path: "/pay",
+  headers: [{ name: "Host", value: "example.com" }, { name: "Content-Type", value: type }, { name: "Content-Length", value: "8" }],
+  body, body_encoding: encoding, preview_truncated: false } });
+
+function fixture(record, { codeMirror = true } = {}) {
+  const f = { tabs: [], copied: [], toasts: [], text: "" };
+  const state = { activeSession: { id: "session-a" }, replayTabs: [], selectedInterceptId: "held-a", selectedInterceptRecord: record, interceptEditorSeedId: "held-a" };
+  const editor = { get value() { return f.text; } };
+  f.c = loadFunctions(["runInterceptMenuAction", "loadInterceptForMenu", "interceptRecordAsTransactionShape", "cloneEditableRequest",
+    "buildEditableRawRequest", "parseEditableRawRequest", "normalizedHeaders", "headerNameEquals", "headerValue", "splitRawHttpMessage",
+    "parseReplayHttpVersionToken", "normalizeReplayHttpVersion", "editableRequestBodyLength", "decodedBase64Length", "validateRawHttpBodyFraming",
+    "rawRequestWithBase64Body"], {
+    state, els: { interceptRequestEditor: editor }, URL, TextEncoder, atob, btoa,
+    document: { getElementById: () => ({ checked: true }) }, currentSessionId: () => "session-a", sessionQueryPath: path => path,
+    getCMView: key => codeMirror && key === "interceptReq" ? { getText: () => f.text, preservesLineEndings: true } : null,
+    fetch: async path => { assert.equal(path, "/api/intercepts/held-a"); return { ok: true, json: async () => structuredClone(record) }; },
+    requireOkResponse: async () => {}, createReplayTab: seed => { f.tabs.push(seed); return { id: "tab", ...seed }; },
+    setActiveTool() {}, scheduleWorkspaceStateSave() {}, renderToolPanels() {}, showToast: message => f.toasts.push(message),
+    transactionUrlFromSource: ({ scheme, host, path }) => `${scheme}://${host}${path}`,
+    recordToFormat: shape => JSON.stringify([shape.method, shape.path, shape.request.body_preview, shape.request.body_encoding]),
+    copyTextToClipboard: async text => { f.copied.push(text); },
+    handleClipboardActionError: error => f.toasts.push(error.message),
+  });
+  f.text = f.c.buildEditableRawRequest(record.request, true, { bytes: codeMirror });
+  f.run = async action => { f.c.runInterceptMenuAction(action, "held-a", () => true); await tick(); };
+  return f;
+}
+
+for (const codeMirror of [true, false]) test(`the menu takes an edited request from the ${codeMirror ? "" : "plain "}editor`, async () => {
+  const f = fixture(held('{"n":10}'), { codeMirror });
+  f.text = f.text.replace("POST /pay", "PUT /refund").replace("Host: example.com", "Host:  api.example.com").replace('{"n":10}', '{"n":12345}');
+  await f.run("send-to-replay");
+  const [{ baseRequest, requestText, sourceTransactionId }] = f.tabs;
+  // As typed, with the length that Forward would write.
+  assert.equal(requestText, f.text.replace("Content-Length: 8", "Content-Length: 11"));
+  assert.deepEqual([baseRequest.method, baseRequest.path, baseRequest.host, baseRequest.body], ["PUT", "/refund", "api.example.com", '{"n":12345}']);
+  assert.equal(sourceTransactionId, null);
+  await f.run("copy-as-curl"); await f.run("copy-url");
+  assert.deepEqual(f.copied, ['["PUT","/refund","{\\"n\\":12345}","utf8"]', "https://api.example.com/refund"]);
+});
+
+test("an edited binary body reaches Replay as the Base64 its draft keeps", async () => {
+  const f = fixture(held(btoa("\x00\x01\xff"), "base64", "application/octet-stream"));
+  assert.ok(f.text.endsWith("\n\n\x00\x01\xff"));
+  f.text += "\x02";
+  await f.run("send-to-replay");
+  assert.equal(f.tabs[0].baseRequest.body, btoa("\x00\x01\xff\x02"));
+  assert.ok(f.tabs[0].requestText.endsWith(`Content-Length: 4\n\n${btoa("\x00\x01\xff\x02")}`), f.tabs[0].requestText);
+});
+
+test("without an edit of this request, the menu gives it as it was held", async () => {
+  const f = fixture(held('{"n":10}'));
+  const untouched = f.text;
+  await f.run("send-to-replay");
+  f.text = "PUT /other HTTP/1.1\nHost: example.com"; f.c.state.interceptEditorSeedId = "held-b";
+  await f.run("send-to-replay");
+  f.c.state.interceptEditorSeedId = "held-a"; f.c.state.selectedInterceptRecord = { id: "held-b" };
+  await f.run("send-to-replay");
+  assert.deepEqual(f.tabs.map(tab => [tab.requestText, tab.baseRequest.path]), Array(3).fill([untouched, "/pay"]));
+});
+
+test("an edit that is not a request opens no tab and says why", async () => {
+  const f = fixture(held("")); f.text = "not a request line at all";
+  await f.run("send-to-replay");
+  assert.equal(f.tabs.length, 0); assert.deepEqual(f.toasts, ["Invalid request line in editor"]);
+});

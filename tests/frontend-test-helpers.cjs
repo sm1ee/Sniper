@@ -103,6 +103,10 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => dragResizers.includes(name))) {
     names = [...new Set([...names, "startDragResize", "bindHorizontalWidthResizer"])];
   }
+  // Forward and the queue's menu read the request from the editor.
+  if (names.some(name => ["forwardSelectedIntercept", "runInterceptMenuAction"].includes(name))) {
+    names = [...new Set([...names, "interceptRequestDraft"])];
+  }
   // Request and response intercept queues share one queue loader/action helper.
   const interceptQueueCallers = [
     "loadIntercepts", "loadResponseIntercepts", "loadInterceptDetail", "loadResponseInterceptDetail",

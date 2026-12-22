@@ -23282,18 +23282,24 @@ function formatStructuredApiErrorMessage(payload) {
   return error;
 }
 
-async function forwardSelectedIntercept() {
-  if (!state.selectedInterceptRecord || state.selectedInterceptRecord.id !== state.selectedInterceptId) return;
+// The selected held request as the editor has it.
+function interceptRequestDraft(record) {
   const view = getCMView("interceptReq");
-  const interceptReqText = view ? view.getText() : (els.interceptRequestEditor ? els.interceptRequestEditor.value : "");
+  const text = view ? view.getText() : (els.interceptRequestEditor ? els.interceptRequestEditor.value : "");
   // CM shows a binary body as bytes; a native textarea keeps it as Base64.
   const bytes = Boolean(view);
-  const request = parseEditableRawRequest(interceptReqText, state.selectedInterceptRecord.request, true, { bytes });
   // The editor is the only place that knows whether anything was actually typed.
-  const originalReqText = buildEditableRawRequest(state.selectedInterceptRecord.request, true, { bytes });
+  const original = buildEditableRawRequest(record.request, true, { bytes });
   const edited = view?.preservesLineEndings
-    ? interceptReqText !== originalReqText
-    : interceptReqText.replace(/\r\n?/g, "\n") !== originalReqText.replace(/\r\n?/g, "\n");
+    ? text !== original
+    : text.replace(/\r\n?/g, "\n") !== original.replace(/\r\n?/g, "\n");
+  return { text, bytes, edited };
+}
+
+async function forwardSelectedIntercept() {
+  if (!state.selectedInterceptRecord || state.selectedInterceptRecord.id !== state.selectedInterceptId) return;
+  const { text, bytes, edited } = interceptRequestDraft(state.selectedInterceptRecord);
+  const request = parseEditableRawRequest(text, state.selectedInterceptRecord.request, true, { bytes });
   if (state.selectedInterceptRecord.is_websocket && request.body) {
     showToast("WebSocket upgrade requests must not include a request body.", "error");
     return;
@@ -33904,9 +33910,21 @@ async function loadInterceptForMenu(interceptId) {
 function runInterceptMenuAction(action, interceptId, clipboardOwner = createRecordClipboardOwner()) {
   // The captured session owner also owns the destination of a Replay draft.
   if (!clipboardOwner?.()) return;
+  // The server learns of an edit when the request is forwarded. Until then the
+  // editor alone has it, once it shows this request.
+  const draft = state.selectedInterceptRecord?.id === interceptId && state.interceptEditorSeedId === interceptId
+    ? interceptRequestDraft(state.selectedInterceptRecord) : null;
   loadInterceptForMenu(interceptId)
     .then((intercept) => {
       if (!clipboardOwner()) return;
+      let editedText = null;
+      if (draft?.edited) {
+        const request = parseEditableRawRequest(draft.text, intercept.request, true, { bytes: draft.bytes });
+        editedText = request._normalizedRawText || draft.text;
+        // Replay keeps the draft of a binary body as Base64.
+        if (draft.bytes && request.body_encoding === "base64") editedText = rawRequestWithBase64Body(editedText);
+        intercept = { ...intercept, request };
+      }
       if (action === "send-to-replay") {
         // Deliberately no sourceTransactionId: the id belongs to the intercept
         // queue, and replay would reject a send that cites it as a capture.
@@ -33914,7 +33932,7 @@ function runInterceptMenuAction(action, interceptId, clipboardOwner = createReco
         const tab = createReplayTab({
           baseRequest: request,
           sourceTransactionId: null,
-          requestText: buildEditableRawRequest(request),
+          requestText: editedText ?? buildEditableRawRequest(request),
         });
         if (!tab) return;
         state.replayTabs.push(tab);
