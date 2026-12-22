@@ -117,6 +117,9 @@ Changes that must land in more than one place:
   in it; no check refuses such a write. A context is loaded from the session's
   files by `AppState::load_session_files` alone: it lets one load of a session
   end before the next starts, and a load runs on after its caller is gone.
+  A session that is only read gets a context apart, with all its records in
+  memory. It goes 10 to 20 minutes after the last read, unless somebody holds it
+  (`drop_if_unread`, `src/state.rs`): keep nothing in it that its files lack.
 - **A session's relay listeners run while it receives.** They start where a
   session starts to receive (`start_saved_tcp_listeners`, activation,
   `open_session_port_as`, `resume_after_cancelled_shutdown`) and stop where it

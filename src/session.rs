@@ -757,6 +757,9 @@ pub struct SessionContext {
     state_persist_scheduled: AtomicBool,
     /// A change since the current worker started taking its snapshot.
     state_persist_dirty: AtomicBool,
+    /// Read since the last look at it, for a session loaded for reading; see
+    /// `drop_if_unread` in `state.rs`.
+    pub(crate) was_read: AtomicBool,
     #[cfg(test)]
     workspace_write_fault: std::sync::Mutex<Option<WorkspaceWriteFault>>,
     #[cfg(test)]
@@ -944,6 +947,7 @@ impl SessionContext {
             confirmed_transaction_compaction_sequence: Arc::new(AtomicU64::new(0)),
             state_persist_scheduled: AtomicBool::new(false),
             state_persist_dirty: AtomicBool::new(false),
+            was_read: AtomicBool::new(false),
             #[cfg(test)]
             workspace_write_fault: std::sync::Mutex::new(None),
             #[cfg(test)]

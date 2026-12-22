@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::{Duration, Instant},
 };
@@ -38,6 +38,10 @@ const APP_LATEST_RELEASE_API_URL: &str =
 const SESSION_SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a forced switch waits before and after stopping streamed responses.
 const SESSION_SWITCH_FORCE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often a session loaded for reading is looked at, and dropped if nobody
+/// has read it since. It holds all the session's records in memory, and loading it
+/// again takes a fraction of a second.
+const UNREAD_SESSION_CHECK: Duration = Duration::from_secs(10 * 60);
 const APP_VERSION_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const APP_VERSION_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const APP_RELEASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,6 +57,34 @@ const PLIST_BUDDY_PATH: &str = "/usr/libexec/PlistBuddy";
 const LIPO_PATH: &str = "/usr/bin/lipo";
 const SH_PATH: &str = "/bin/sh";
 const SELF_UPDATE_INSTALLER_LOG_FILE: &str = "self-update-installer.log";
+
+/// Drops a session loaded for reading from the cache, and says whether it is out
+/// of it. One that was read since the last call stays, and so does one somebody
+/// holds, as the event stream of a window that shows it does.
+async fn drop_if_unread(
+    contexts: &AsyncMutex<HashMap<uuid::Uuid, Arc<SessionContext>>>,
+    session: &Weak<SessionContext>,
+) -> bool {
+    let mut contexts = contexts.lock().await;
+    let Some(session) = session.upgrade() else {
+        return true;
+    };
+    let id = session.id();
+    if !contexts
+        .get(&id)
+        .is_some_and(|cached| Arc::ptr_eq(cached, &session))
+    {
+        return true;
+    }
+    // Two holds are the cache's and this one.
+    if session.was_read.swap(false, Ordering::Relaxed) || Arc::strong_count(&session) > 2 {
+        return false;
+    }
+    contexts.remove(&id);
+    // Freeing every record of a large session takes a while.
+    tokio::task::spawn_blocking(move || drop(session));
+    true
+}
 
 fn validate_self_update_app_bundle_path(app_bundle: &Path) -> Result<()> {
     if app_bundle.file_name().and_then(|value| value.to_str()) != Some("Sniper.app")
@@ -910,6 +942,7 @@ impl AppState {
             let mut read_only_contexts = self.read_only_session_contexts.lock().await;
             if let Some(session) = read_only_contexts.get(&id) {
                 if self.sessions.contains_session(id) {
+                    session.was_read.store(true, Ordering::Relaxed);
                     return Ok(session.clone());
                 }
                 read_only_contexts.remove(&id);
@@ -936,6 +969,19 @@ impl AppState {
         }
         self.bind_upstream_peer_durability(&session);
         read_only_contexts.insert(id, session.clone());
+        let contexts = Arc::downgrade(&self.read_only_session_contexts);
+        let loaded = Arc::downgrade(&session);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(UNREAD_SESSION_CHECK).await;
+                let Some(contexts) = contexts.upgrade() else {
+                    return;
+                };
+                if drop_if_unread(&contexts, &loaded).await {
+                    return;
+                }
+            }
+        });
         Ok(session)
     }
 
@@ -5698,6 +5744,64 @@ mod tests {
             .unwrap();
         assert!(std::sync::Arc::ptr_eq(&writable, &read_after_write_load));
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A search across the sessions loads each of them for reading, with all its
+    // records. They stayed in memory until Sniper quit.
+    #[tokio::test]
+    async fn a_session_loaded_for_reading_is_dropped_once_nobody_reads_it() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-unread-session-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+        let read = state.active_session_summary().await.id;
+        state
+            .create_session(Some("Second".to_string()))
+            .await
+            .unwrap();
+        state.session_contexts.lock().await.remove(&read);
+
+        let shown = state.read_session_context_for_id(read).await.unwrap();
+        let loaded = std::sync::Arc::downgrade(&shown);
+        let contexts = state.read_only_session_contexts.clone();
+        for _ in 0..3 {
+            assert!(
+                !super::drop_if_unread(&contexts, &loaded).await,
+                "dropped under a window that shows it"
+            );
+        }
+        drop(shown);
+        drop(state.read_session_context_for_id(read).await.unwrap());
+        assert!(
+            !super::drop_if_unread(&contexts, &loaded).await,
+            "dropped although it was read since the last look"
+        );
+        assert!(contexts.lock().await.contains_key(&read));
+
+        assert!(super::drop_if_unread(&contexts, &loaded).await);
+        assert!(!contexts.lock().await.contains_key(&read));
+        // Its records are freed off the runtime.
+        for _ in 0..200 {
+            if loaded.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(loaded.upgrade().is_none(), "still in memory");
+
+        let again = state.read_session_context_for_id(read).await.unwrap();
+        assert!(state.is_current_session_context(&again).await);
+        // The look that began for the first load ends with it.
+        assert!(super::drop_if_unread(&contexts, &loaded).await);
+        assert!(contexts.lock().await.contains_key(&read));
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
