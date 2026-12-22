@@ -29096,19 +29096,54 @@ function markupTagEnd(source, open) {
 
 // One tag or text run per line, two spaces a level. Only the whitespace
 // between tags changes: comments, doctypes and attributes stay whole, script
-// and style keep their code, and pre and textarea their spaces.
-// ponytail: no implied end tags; an unclosed <p> or <li> leaves what follows
-// one level deeper.
+// and style keep their code, and pre and textarea their spaces. A tag closes
+// what HTML says it closes where an end tag is left out, as minifiers do.
 function prettyMarkup(source, { xml = false } = {}) {
+  const words = (text) => text.split(" ");
   const voidElements = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
   const rawElements = new Set(["script", "style", "pre", "textarea"]);
+  const headElements = new Set(words("base link meta noscript script style template title"));
+  // Pages end these inside a block opened after them, and the block stays open.
+  const inlineElements = new Set(words("a b big code em font form i label nobr s small span strike strong tt u"));
+  const tableParts = words("caption colgroup thead tbody tfoot tr td th");
+  const closedByStart = new Map([
+    ...words("address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup main menu nav ol p pre search section summary table ul")
+      .map((name) => [name, ["p"]]),
+    ["hr", ["p", "option", "optgroup"]],
+    ["li", ["li", "p"]],
+    ["dt", ["dt", "dd", "p"]], ["dd", ["dt", "dd", "p"]],
+    ["rt", ["rt", "rp"]], ["rp", ["rt", "rp"]],
+    ["option", ["option"]], ["optgroup", ["option", "optgroup"]],
+    ["td", ["td", "th"]], ["th", ["td", "th"]],
+    ["tr", ["tr", "td", "th", "caption", "colgroup"]],
+    ...words("colgroup thead tbody tfoot").map((name) => [name, tableParts]),
+  ]);
+  // A tag closes nothing outside the table, cell or list it is in.
+  const tables = new Set(["table"]);
+  const cells = new Set(words("table caption td th button object template marquee foreignobject"));
+  const lists = new Set([...cells, ...words("ul ol menu dir dl select datalist ruby")]);
   const lines = [];
   const lower = source.toLowerCase();
-  let depth = 0;
+  const nesting = [];
+  // Many unclosed tags must not expand a small page into megabytes of indent,
+  // nor make each search for what a tag closes a long one.
+  const deepest = 40;
+  let indentLeft = 1e5 + 8 * source.length;
   let at = 0;
   const push = (text) => {
     const trimmed = text.trim();
-    if (trimmed) lines.push(`${"  ".repeat(depth)}${trimmed}`);
+    if (!trimmed) return;
+    const indent = Math.min(2 * nesting.length, 2 * deepest, indentLeft);
+    indentLeft -= indent;
+    lines.push(" ".repeat(indent) + trimmed);
+  };
+  // The level of the innermost open element of these names, or -1.
+  const innermost = (names, outside) => {
+    for (let level = nesting.length - 1; level >= Math.max(0, nesting.length - deepest); level -= 1) {
+      if (names.includes(nesting[level])) return level;
+      if (outside.has(nesting[level])) return -1;
+    }
+    return -1;
   };
   while (at < source.length) {
     let open = source.indexOf("<", at);
@@ -29124,15 +29159,23 @@ function prettyMarkup(source, { xml = false } = {}) {
     const end = marker ? (found === -1 ? source.length : found + marker.length) : markupTagEnd(source, open);
     const tag = source.slice(open, end);
     at = end;
+    const name = /^<\/?([A-Za-z][\w:.-]*)/.exec(tag)?.[1].toLowerCase();
     if (tag.startsWith("</")) {
-      depth = Math.max(0, depth - 1);
+      const level = innermost([name], tableParts.includes(name) || cells.has(name) ? tables : cells);
+      if (level !== -1 && name === "form" && nesting.at(-1) === "p") nesting.pop();
+      if (level !== -1) nesting.splice(level, inlineElements.has(name) ? 1 : nesting.length);
       push(tag);
       continue;
     }
+    if (name && !xml) {
+      if (nesting.at(-1) === "head" && !headElements.has(name)) nesting.pop();
+      const closed = closedByStart.get(name);
+      const outside = tableParts.includes(name) ? tables : lists;
+      for (let level; closed && (level = innermost(closed, outside)) !== -1;) nesting.length = level;
+    }
     push(tag);
-    const name = /^<([A-Za-z][\w:.-]*)/.exec(tag)?.[1].toLowerCase();
     if (!name || tag.endsWith("/>") || (!xml && voidElements.has(name))) continue;
-    depth += 1;
+    nesting.push(name);
     if (xml || !rawElements.has(name)) continue;
     const close = lower.indexOf(`</${name}`, end);
     const stop = close === -1 ? source.length : close;
