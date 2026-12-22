@@ -38,6 +38,11 @@ rules no longer change its color.
 
 ## Streamed responses
 
+A rule that replaces in the body of responses holds each response until all of
+it is there. An event stream (`text/event-stream`) and a response over 64 MiB
+pass as they arrive: rules for headers run, rules for the body do not, and a
+note on the row says so. A rule for headers alone holds nothing.
+
 Annotation-only rules do not make Sniper buffer a streamed response. Their body
 conditions run on the complete retained text when the stream completes. A body
 that was truncated, cut off, not valid UTF-8 or not decodable does not match,

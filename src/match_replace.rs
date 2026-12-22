@@ -281,10 +281,29 @@ pub(crate) fn annotate_streamed_response(
     collector.finish()
 }
 
-pub(crate) fn response_replacement_enabled(rules: &[MatchReplaceRule]) -> bool {
-    rules
-        .iter()
-        .any(|rule| rule.replacement_enabled() && matches!(rule.scope, MatchReplaceScope::Response))
+/// Whether a rule replaces in the body of responses, for which the body has to
+/// be there in full.
+pub(crate) fn replaces_in_response_body(rules: &[MatchReplaceRule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.replacement_enabled()
+            && !rule.search.is_empty()
+            && matches!(rule.scope, MatchReplaceScope::Response)
+            && matches!(
+                rule.target,
+                MatchReplaceTarget::Any | MatchReplaceTarget::Body
+            )
+    })
+}
+
+/// Applies the response rules to the headers alone, for a response whose body
+/// passes as it arrives. Notes and colors are not here: they wait for the end
+/// of the body, in `annotate_streamed_response`.
+pub(crate) fn apply_response_header_rules(
+    headers: HeaderMap,
+    rules: &[MatchReplaceRule],
+) -> AppliedResponse {
+    let replacing = rules.iter().filter(|rule| rule.replacement_enabled());
+    apply_response_rules_with_bodyless(headers, Bytes::new(), replacing.cloned().collect(), true)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1087,7 +1106,7 @@ mod tests {
         assert!(applied.notes.is_empty());
         assert_eq!(applied.annotations.notes, ["Rule (response): flag 탐지"]);
         assert_eq!(applied.annotations.color.as_deref(), Some("yellow"));
-        assert!(!response_replacement_enabled(&[rule.clone()]));
+        assert!(!replaces_in_response_body(&[rule.clone()]));
         let mut noop = rule;
         noop.annotation_only_enabled = None;
         noop.enabled = true;

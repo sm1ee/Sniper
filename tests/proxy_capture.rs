@@ -1439,3 +1439,139 @@ async fn a_websocket_does_not_rewrite_the_saved_traffic() {
     assert_eq!(beats, 2, "{:?}", record.frames);
     handle.abort();
 }
+
+/// Reads until the response holds `text`, or five seconds.
+async fn read_until(stream: &mut TcpStream, text: &str) -> String {
+    let mut read = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buffer = [0; 4096];
+        while !String::from_utf8_lossy(&read).contains(text) {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => read.extend_from_slice(&buffer[..count]),
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&read).into_owned()
+}
+
+async fn send_through(proxy: std::net::SocketAddr, request: String) -> TcpStream {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+fn plain_get(upstream: std::net::SocketAddr, path: &str) -> String {
+    format!("GET http://{upstream}{path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n")
+}
+
+fn replace_rule(scope: &str, target: &str, search: &str, replace: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": uuid::Uuid::new_v4(), "enabled": true, "description": search, "scope": scope,
+        "target": target, "search": search, "replace": replace,
+        "regex": false, "case_sensitive": false,
+    })
+}
+
+/// The rows of a session, once there are `count` of them.
+async fn rows(state: &Arc<AppState>, count: usize) -> Vec<sniper::model::TransactionRecord> {
+    let session = state.session().await;
+    let mut listed = Vec::new();
+    for _ in 0..200 {
+        listed = session.store.list(&ListFilters::default()).await;
+        if listed.len() >= count {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut records = Vec::new();
+    for row in listed {
+        records.push(session.store.get(row.id).await.unwrap());
+    }
+    records
+}
+
+#[tokio::test]
+async fn a_replace_rule_leaves_event_streams_and_large_downloads_flowing() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            tokio::spawn(async move {
+                let request = read_until(&mut socket, "\r\n\r\n").await;
+                let (head, body) = match request.split(' ').nth(1).unwrap() {
+                    "/events" => (
+                        "Content-Type: text/event-stream\r\nTransfer-Encoding: chunked",
+                        "d\r\ndata: world\n\n\r\n",
+                    ),
+                    "/large" => ("Content-Length: 73400320", "world"),
+                    _ => ("Content-Length: 5", "world"),
+                };
+                let answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nX-Policy: strict\r\n{head}\r\n\r\n{body}");
+                let _ = socket.write_all(answer.as_bytes()).await;
+                // The rest does not come: whoever waits for the end waits.
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            });
+        }
+    });
+    let (state, proxy, _serving) = start_proxy("replace-streams").await;
+    let rules = |rules: Vec<serde_json::Value>| {
+        rules
+            .into_iter()
+            .map(|rule| serde_json::from_value(rule).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let header = replace_rule("response", "header_value", "strict", "loose");
+    let body = replace_rule("response", "body", "world", "there");
+    let session = state.session().await;
+    session
+        .match_replace
+        .replace_all(rules(vec![header.clone(), body]))
+        .await;
+
+    for path in ["/events", "/large"] {
+        let mut stream = send_through(proxy, plain_get(address, path)).await;
+        let answer = read_until(&mut stream, "world").await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{path}: {answer}");
+        assert!(answer.contains("loose"), "{path}: {answer}");
+        assert!(answer.contains("world"), "{path}: {answer}");
+        drop(stream);
+    }
+    // A response that ends is read whole, for the rule on its body.
+    let mut stream = send_through(proxy, plain_get(address, "/page")).await;
+    let answer = read_until(&mut stream, "there").await;
+    assert!(
+        answer.contains("loose") && answer.contains("there"),
+        "{answer}"
+    );
+
+    let records = rows(&state, 3).await;
+    let row = |path: &str| records.iter().find(|row| row.path == path).unwrap();
+    for path in ["/events", "/large", "/page"] {
+        let policy = |message: &sniper::model::MessageRecord| {
+            let mut headers = message.headers.iter();
+            let found = headers.find(|header| header.name.eq_ignore_ascii_case("x-policy"));
+            found.unwrap().value.clone()
+        };
+        assert_eq!(policy(row(path).response.as_ref().unwrap()), "loose");
+        let original = row(path).original_response.as_ref();
+        assert_eq!(policy(original.expect(path)), "strict", "{path}");
+        let unread = row(path)
+            .notes
+            .iter()
+            .any(|note| note.contains("rules for the body did not run"));
+        assert_eq!(unread, path != "/page", "{path}: {:?}", row(path).notes);
+    }
+
+    // A rule on headers alone needs no body of any response.
+    session.match_replace.replace_all(rules(vec![header])).await;
+    let mut stream = send_through(proxy, plain_get(address, "/events")).await;
+    let answer = read_until(&mut stream, "world").await;
+    assert!(
+        answer.contains("loose") && answer.contains("world"),
+        "{answer}"
+    );
+    let _ = std::fs::remove_dir_all(&state.config.data_dir);
+}

@@ -208,6 +208,8 @@ struct StreamedRecordContext {
     status: StatusCode,
     request_capture: MessageRecord,
     response_headers: HeaderMap,
+    /// As the server sent them, when a rule changed them.
+    original_response_headers: Option<HeaderMap>,
     notes: Vec<String>,
     original_request_capture: Option<OriginalRequest>,
     request_version: Option<Version>,
@@ -4280,7 +4282,7 @@ async fn forward_http_request(
         }
     };
     let response_rules = session.match_replace.snapshot().await;
-    if should_stream_with_rules(session.as_ref(), &forwarded_request, &response_rules).await {
+    if should_stream_upstream_response(session.as_ref(), &forwarded_request).await {
         return execute_streaming_http_exchange(
             state.clone(),
             session.clone(),
@@ -5109,10 +5111,14 @@ impl Drop for KeepsHeldAnswerRecord {
     }
 }
 
+const BODY_RULES_DID_NOT_RUN_NOTE: &str =
+    "The response was passed on as it arrived, so rules for the body did not run.";
+
 const CLIENT_LEFT_BEFORE_ANSWER_NOTE: &str =
     "The client's connection ended before the server's answer was read; the request may have reached the server.";
 
 /// What the row of a proxied request is made of before its answer is there.
+#[derive(Clone)]
 struct UnansweredRequest {
     started_at: chrono::DateTime<Utc>,
     started: Instant,
@@ -5146,6 +5152,15 @@ impl KeepsUnansweredRequest {
     /// row, of what this hands back.
     fn answered(mut self) -> UnansweredRequest {
         self.request.take().expect("kept until the wait comes back")
+    }
+
+    /// The same for a wait that follows this one.
+    fn copy(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            session: self.session.clone(),
+            request: self.request.clone(),
+        }
     }
 }
 
@@ -5533,30 +5548,35 @@ fn journal_compaction_due(session: &SessionContext) -> bool {
     !session.full_save_under_way() && session.journal_replay_bytes() >= JOURNAL_COMPACT_BYTES
 }
 
-#[cfg(test)]
 async fn should_stream_upstream_response(
     session: &SessionContext,
     request: &EditableRequest,
 ) -> bool {
-    let rules = session.match_replace.snapshot().await;
-    should_stream_with_rules(session, request, &rules).await
+    !special_host::is_special_host(&request.host)
+        && !should_buffer_for_response_intercept(session, request).await
 }
 
-async fn should_stream_with_rules(
-    session: &SessionContext,
-    request: &EditableRequest,
-    rules: &[MatchReplaceRule],
-) -> bool {
-    if special_host::is_special_host(&request.host) {
-        return false;
-    }
-    if match_replace::response_replacement_enabled(rules) {
-        return false;
-    }
-    if should_buffer_for_response_intercept(session, request).await {
-        return false;
-    }
-    true
+/// Whether this response is held until its body is there, for a rule that
+/// replaces in it. An event stream has no end to wait for, and a body over the
+/// limit cannot be held: those pass as they arrive, and the row says that the
+/// body was left alone.
+///
+/// shortcut: a body with no `Content-Length` that turns out to be over the
+/// limit is still a 502; pass on what was read and the rest if one is met.
+fn waits_for_the_whole_body(response: &reqwest::Response, rules: &[MatchReplaceRule]) -> bool {
+    match_replace::replaces_in_response_body(rules)
+        && !is_event_stream(response.headers())
+        && response
+            .content_length()
+            .is_none_or(|length| length <= MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES as u64)
+}
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 async fn should_buffer_for_response_intercept(
@@ -5752,6 +5772,11 @@ async fn execute_streaming_http_exchange(
             }
         }
     }
+    let whole = send_result
+        .as_ref()
+        .is_ok_and(|response| waits_for_the_whole_body(response, &response_rules));
+    // The row is kept for a client that leaves while the body is read, too.
+    let kept = whole.then(|| unanswered.copy());
     let UnansweredRequest {
         request: request_capture,
         mut notes,
@@ -5763,6 +5788,41 @@ async fn execute_streaming_http_exchange(
             "Upstream negotiated only legacy TLS; connected through the platform TLS stack."
                 .to_string(),
         );
+    }
+
+    if let Some(kept) = kept {
+        let mut exchange = finish_buffered_http_exchange(
+            state.clone(),
+            session.clone(),
+            request,
+            method.clone(),
+            path,
+            started_at,
+            started,
+            notes,
+            request_capture,
+            original_request_capture,
+            request_http_version,
+            send_result,
+            peer_capture,
+            response_rules,
+        )
+        .await;
+        kept.answered();
+        exchange.record.color_tag = exchange.record.color_tag.or(request_color);
+        store_record_and_scan(&state, &session, exchange.record).await;
+        return match exchange.response {
+            Ok(response) => with_reason(
+                rebuild_response(
+                    response.headers,
+                    response.status,
+                    response.body,
+                    method.as_str(),
+                ),
+                response.reason,
+            ),
+            Err(error) => text_response_for_method(error.status, error.message, method.as_str()),
+        };
     }
 
     match send_result {
@@ -5818,10 +5878,34 @@ async fn execute_streaming_http_exchange(
                 .await;
                 return response;
             }
+            let applied = match_replace::apply_response_header_rules(
+                response_headers.clone(),
+                &response_rules,
+            );
+            if applied.traffic_changed {
+                session
+                    .event_log
+                    .push(
+                        EventLevel::Info,
+                        "match_replace",
+                        "Rules applied",
+                        applied.notes.join(" | "),
+                    )
+                    .await;
+            }
+            notes.extend(applied.notes);
+            if match_replace::replaces_in_response_body(&response_rules)
+                && !response_must_not_include_body(status, &method_text)
+            {
+                notes.push(BODY_RULES_DID_NOT_RUN_NOTE.to_string());
+            }
+            let original_response_headers = applied.traffic_changed.then_some(response_headers);
+            let response_headers = applied.headers;
             let persist_generation = remember_persist_context(&session);
             let context = StreamedRecordContext {
                 request_color,
                 response_rules,
+                original_response_headers,
                 state: state.clone(),
                 session: session.clone(),
                 _session_owner: remember_active_proxy_session_owner(
@@ -5929,8 +6013,7 @@ fn stream_upstream_response_body(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(8);
     let pump_id = Uuid::new_v4();
     let session_id = context.session.id();
-    let close_delimited =
-        response_body_is_close_delimited(context.response_version, &context.response_headers);
+    let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     remember_streamed_response_pump(pump_id, session_id, shutdown_tx);
     tokio::spawn(async move {
@@ -6128,7 +6211,9 @@ impl StreamedRecordContext {
     ) {
         let annotations = match_replace::annotate_streamed_response(
             &self.response_rules,
-            &self.response_headers,
+            self.original_response_headers
+                .as_ref()
+                .unwrap_or(&self.response_headers),
             &preview,
             complete,
             body_size,
@@ -6174,24 +6259,26 @@ impl StreamedRecordContext {
         body_size: usize,
         notes: Vec<String>,
     ) -> TransactionRecord {
-        let response_capture = if body_size > preview.len() {
-            // Do not attempt content decompression on a truncated wire prefix:
-            // multi-member gzip/zstd prefixes could decode partially and leave
-            // decoded text marked with `content_decoded = false`.
-            MessageRecord::from_headers_and_body_truncated_wire(
-                &self.response_headers,
-                preview.as_ref(),
-                body_size,
-                self.max_preview,
-            )
-        } else {
-            let mut record = MessageRecord::from_headers_and_body(
-                &self.response_headers,
-                preview.as_ref(),
-                self.max_preview,
-            );
-            record.body_size = body_size;
-            record
+        let capture = |headers: &HeaderMap| {
+            if body_size > preview.len() {
+                // Do not attempt content decompression on a truncated wire prefix:
+                // multi-member gzip/zstd prefixes could decode partially and leave
+                // decoded text marked with `content_decoded = false`.
+                MessageRecord::from_headers_and_body_truncated_wire(
+                    headers,
+                    preview.as_ref(),
+                    body_size,
+                    self.max_preview,
+                )
+            } else {
+                let mut record = MessageRecord::from_headers_and_body(
+                    headers,
+                    preview.as_ref(),
+                    self.max_preview,
+                );
+                record.body_size = body_size;
+                record
+            }
         };
         with_auto_color(
             with_record_http_versions(
@@ -6204,10 +6291,10 @@ impl StreamedRecordContext {
                     Some(self.status.as_u16()),
                     self.started.elapsed().as_millis() as u64,
                     self.request_capture.clone(),
-                    Some(response_capture),
+                    Some(capture(&self.response_headers)),
                     notes,
                     self.original_request_capture.clone(),
-                    None,
+                    self.original_response_headers.as_ref().map(capture),
                 ),
                 self.request_version,
                 Some(self.response_version),
@@ -9316,10 +9403,7 @@ mod tests {
             let (parts, _) = request.into_parts();
             let absolute_uri = parts.uri.clone();
             let editable = editable_request_from_parts(&parts, &Bytes::new(), &absolute_uri);
-            assert_eq!(
-                should_stream_upstream_response(&session, &editable).await,
-                !buffered
-            );
+            assert!(should_stream_upstream_response(&session, &editable).await);
             let before = Utc::now();
             let response = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -9422,6 +9506,7 @@ mod tests {
             status: response.status(),
             request_capture: MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 1024),
             response_headers: response.headers().clone(),
+            original_response_headers: None,
             notes: Vec::new(),
             original_request_capture: None,
             request_version: Some(Version::HTTP_11),
@@ -10524,6 +10609,7 @@ mod tests {
             status: StatusCode::OK,
             request_capture,
             response_headers: HeaderMap::new(),
+            original_response_headers: None,
             notes: Vec::new(),
             original_request_capture: None,
             request_version: Some(Version::HTTP_11),
@@ -10796,14 +10882,16 @@ mod tests {
         let (state, data_dir) = test_proxy_state("sniper-rule-annotation-buffer-policy");
         let session = state.session().await;
         let request = captured_transaction("example.com").editable_request();
-        let rule = auto_color_rule();
-        session.match_replace.replace_all(vec![rule.clone()]).await;
         assert!(should_stream_upstream_response(&session, &request).await);
+        let response = synthetic_peer_response(200, reqwest::Body::from("synthetic"));
+        let rule = auto_color_rule();
+        assert!(!waits_for_the_whole_body(&response, &[rule.clone()]));
         let mut replacement = rule;
         replacement.annotation_only_enabled = None;
         replacement.enabled = true;
-        session.match_replace.replace_all(vec![replacement]).await;
-        assert!(!should_stream_upstream_response(&session, &request).await);
+        assert!(waits_for_the_whole_body(&response, &[replacement.clone()]));
+        replacement.target = crate::match_replace::MatchReplaceTarget::HeaderValue;
+        assert!(!waits_for_the_whole_body(&response, &[replacement]));
         assert!(response_must_not_include_body(StatusCode::OK, "HEAD"));
         assert!(response_must_not_include_body(
             StatusCode::NO_CONTENT,
@@ -10865,6 +10953,7 @@ mod tests {
             status: StatusCode::OK,
             request_capture,
             response_headers: HeaderMap::new(),
+            original_response_headers: None,
             notes: Vec::new(),
             original_request_capture: None,
             request_version: Some(Version::HTTP_11),
