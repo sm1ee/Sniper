@@ -1126,6 +1126,7 @@ function copyReconEndpointUrl(text, label, isCurrent) {
 }
 
 function bindEvents() {
+  ignoreDragsOntoBackdrops();
   tcpCaptureController = window.SniperTcpCapture?.createController({
     intercept: true,
     document,
@@ -27096,6 +27097,17 @@ function closeFilterModal() {
     restoreModalFocus(filterSettingsReturnFocus, els.openFilterSettingsButton);
     filterSettingsReturnFocus = null;
   }
+}
+
+// Each dialog closes on a click on its backdrop. Text selected by dragging out
+// of the card is one too, since a press and a release on two elements click
+// what holds both, and it would close the dialog with what was typed in it.
+function ignoreDragsOntoBackdrops() {
+  let pressed = null;
+  document.addEventListener("mousedown", (event) => { pressed = event.target; }, true);
+  document.addEventListener("click", (event) => {
+    if (event.target !== pressed && event.target.classList?.contains("modal-backdrop")) event.stopPropagation();
+  }, true);
 }
 
 function isModalVisible(modal) {
