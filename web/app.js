@@ -1984,9 +1984,17 @@ function bindEvents() {
   });
   document.getElementById("interceptRulesList").addEventListener("change", (event) => {
     const toggle = event.target.closest("[data-rule-toggle]");
+    // Save reads the box of a row being edited. Alone it would turn on the rule
+    // as it was, and a new one still matches every message.
+    if (event.target.closest("[data-rule-id]")?.querySelector('[data-field="scope"]')) return;
     if (toggle) { toggleInterceptRuleEnabled(toggle.dataset.ruleToggle, toggle.checked).catch(handleInterceptRuleError); }
   });
   document.getElementById("interceptRulesList").addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !event.isComposing) {
+      const row = event.target.closest("[data-rule-id]");
+      if (row?.querySelector('[data-field="scope"]')) closeInterceptRuleEdit(row);
+      return;
+    }
     if (event.key !== "Enter" || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229
       || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     const input = event.target;
@@ -7256,6 +7264,10 @@ function renderInterceptRules() {
     container.innerHTML = `<div class="intercept-rules-empty">No rules, so both requests and responses are held.</div>`;
     return;
   }
+  // A row being edited stays: another rule's change, a new read or a refused
+  // save must not drop what was typed in it.
+  const focused = document.activeElement;
+  const editing = [...container.querySelectorAll("[data-rule-id]")].filter((row) => row.querySelector('[data-field="scope"]'));
   container.innerHTML = rules.map((rule, index) => {
     const methods = rule.method_filter?.length ? rule.method_filter.join(", ") : "Any";
     const host = rule.host_pattern || "*";
@@ -7274,6 +7286,10 @@ function renderInterceptRules() {
       <button class="intercept-rule-delete" type="button" data-rule-delete="${rule.id}" aria-label="Delete intercept rule ${index + 1}" title="Delete rule">&times;</button>
     </div>`;
   }).join("");
+  for (const row of editing) {
+    container.querySelector(`[data-rule-id="${row.dataset.ruleId}"]`)?.replaceWith(row);
+    if (row.contains(focused)) focused.focus();
+  }
 }
 
 async function addInterceptRule() {
@@ -7323,6 +7339,14 @@ function editInterceptRule(ruleId, { focusScope = false } = {}) {
   if (focusScope) row.querySelector('[data-field="scope"]')?.focus();
 }
 
+// Without saving. No redraw does it: one for another rule keeps this row open.
+function closeInterceptRuleEdit(row) {
+  const { ruleId } = row.dataset;
+  delete row.dataset.ruleId;
+  renderInterceptRules();
+  document.querySelector(`#interceptRulesList [data-rule-edit="${ruleId}"]`)?.focus();
+}
+
 async function saveInterceptRuleFromRow(ruleId) {
   const sessionId = currentSessionId();
   const container = document.getElementById("interceptRulesList");
@@ -7352,6 +7376,8 @@ async function saveInterceptRuleFromRow(ruleId) {
   if (sessionId !== currentSessionId()) {
     return;
   }
+  // Saved: the redraw shows the rule instead of keeping this row open.
+  delete row.dataset.ruleId;
   await loadInterceptRules();
 }
 

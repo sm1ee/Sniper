@@ -256,7 +256,7 @@ function ruleControlsFixture() {
       } };
   }
   const list = { html: '', addEventListener: (name, fn) => listeners[name] = fn,
-    querySelector: () => row, set innerHTML(value) { this.html = value; }, get innerHTML() { return this.html; } };
+    querySelector: () => row, querySelectorAll: () => [], set innerHTML(value) { this.html = value; }, get innerHTML() { return this.html; } };
   const c = loadFunctions(['renderInterceptRules', 'editInterceptRule'], {
     document, state: { interceptRules: [{ id: 'rule-a', enabled: true, scope: 'request', host_pattern: 'example.com', path_pattern: '/api', method_filter: ['GET'] }] },
     escapeHtml: String, fetch() { assert.fail('Network forbidden'); },
@@ -333,7 +333,93 @@ test('Intercept rule editor select, label and padding preserve drafts; summary c
   const toggle = f.control('INPUT', { ruleToggle: 'rule-a' }); toggle.type = 'checkbox';
   f.click(toggle); f.listeners.change({ target: toggle });
   assert.equal(f.row.writes, 1); assert.equal(fields.host_pattern.value, 'draft.example.com');
-  assert.deepEqual(f.counts, { save: 0, delete: 0, toggle: 1 });
+  // The box of an open row is one of its fields, which Save reads.
+  assert.deepEqual(f.counts, { save: 0, delete: 0, toggle: 0 });
+});
+
+// The production loader, writes and listeners over a list whose rows are as
+// real as they need: a redraw makes new ones, and an open one has fields.
+function ruleListFixture(rules) {
+  const listeners = {}, posts = [], server = new Map(rules.map(rule => [rule.id, rule]));
+  const document = { activeElement: null, getElementById: () => list, querySelector: () => null };
+  class Row {
+    constructor(id) { this.dataset = { ruleId: id }; this.fields = {}; this.toggle = this.control({ ruleToggle: id }); }
+    control(dataset) {
+      return { dataset, value: '', checked: Boolean(server.get(this.dataset.ruleId)?.enabled),
+        focus() { document.activeElement = this; },
+        closest: selector => selector === '[data-rule-id]' ? this
+          : selector === '[data-rule-toggle]' && dataset.ruleToggle || selector === '[data-rule-save]' && dataset.ruleSave
+            || selector === '[data-rule-delete]' && dataset.ruleDelete ? { dataset, checked: this.toggle.checked } : null };
+    }
+    set innerHTML(html) {
+      this.fields = Object.fromEntries([...html.matchAll(/data-field="([^"]+)"[^>]*?(?: value="([^"]*)")?(?: \/)?>/g)]
+        .map(([, field, value]) => [field, Object.assign(this.control({ field }), { value: value || '' })]));
+      this.toggle.checked = /type="checkbox" checked/.test(html);
+    }
+    querySelector(selector) { return selector.startsWith('[data-rule-toggle') ? this.toggle : this.fields[selector.match(/data-field="([^"]+)"/)[1]] || null; }
+    contains(node) { return Object.values(this.fields).includes(node); }
+    replaceWith(row) { list.rows[list.rows.indexOf(this)] = row; }
+  }
+  const list = { rows: [], addEventListener: (name, fn) => listeners[name] = fn,
+    set innerHTML(html) { document.activeElement = null; this.rows = [...html.matchAll(/data-rule-id="([^"]+)"/g)].map(([, id]) => new Row(id)); },
+    querySelectorAll() { return this.rows.filter(row => row.dataset.ruleId); },
+    querySelector(selector) { return this.rows.find(row => selector === `[data-rule-id="${row.dataset.ruleId}"]`) || null; } };
+  const f = { list, posts, server, document, refuse: false, errors: [] };
+  f.c = loadFunctions(['loadInterceptRules', 'renderInterceptRules', 'addInterceptRule', 'editInterceptRule', 'saveInterceptRuleFromRow',
+    'deleteInterceptRule', 'toggleInterceptRuleEnabled', 'handleInterceptRuleError', 'closeInterceptRuleEdit', 'jsonArray'], {
+    document, state: { interceptRules: [] }, escapeHtml: String, workspaceStateGeneration: 0, generateUuid: () => 'rule-new',
+    currentSessionId: () => 'session-a', sessionQueryPath: path => path, sessionWritePath: path => path,
+    requireOkResponse: async response => { if (!response.ok) throw new Error('refused'); },
+    console: { error() {} }, showToast: message => f.errors.push(message),
+    fetch: async (path, { method = 'GET', body } = {}) => {
+      if (method === 'GET') return { ok: true, json: async () => structuredClone([...server.values()]) };
+      if (f.refuse) return { ok: false };
+      if (method === 'DELETE') server.delete(path.split('/').pop());
+      else { const rule = JSON.parse(body); posts.push(rule); server.set(rule.id, rule); }
+      return { ok: true };
+    } });
+  const start = appSource.indexOf('  document.getElementById("interceptRulesList").addEventListener("click"');
+  vm.runInContext(appSource.slice(start, appSource.indexOf('  if (els.refreshWebsocketsButton)', start)), f.c);
+  f.row = id => list.querySelector(`[data-rule-id="${id}"]`);
+  f.tick = async (id, checked) => { const { toggle } = f.row(id); toggle.checked = checked; listeners.change({ target: toggle }); await tick(); };
+  f.escape = id => listeners.keydown({ target: f.row(id).fields.host_pattern, key: 'Escape' });
+  f.click = async (id, dataset) => { listeners.click({ target: f.row(id).control(dataset) }); await tick(); };
+  return f;
+}
+const ruleOf = (id, host) => ({ id, enabled: false, scope: 'request', host_pattern: host, path_pattern: '', method_filter: [] });
+
+test('Ticking the box of a new rule neither saves it as it was nor drops what was typed', async () => {
+  const f = ruleListFixture([]); await f.c.addInterceptRule();
+  f.row('rule-new').fields.host_pattern.value = '*.example.com'; f.posts.length = 0;
+  await f.tick('rule-new', true);
+  // Empty patterns match everything: turned on as saved, the rule held all traffic.
+  assert.deepEqual(f.posts, []);
+  assert.equal(f.row('rule-new').fields.host_pattern.value, '*.example.com');
+  await f.click('rule-new', { ruleSave: 'rule-new' });
+  assert.equal(f.posts.length, 1); assert.equal(f.posts[0].enabled, true); assert.equal(f.posts[0].host_pattern, '*.example.com');
+  assert.deepEqual(f.row('rule-new').fields, {}, 'a saved rule is shown, no longer edited');
+});
+
+test('Changing another rule, reading the rules again and a refused save keep the rule being edited', async () => {
+  const f = ruleListFixture([ruleOf('rule-a', 'a.example.com'), ruleOf('rule-b', 'b.example.com'), ruleOf('rule-c', '')]);
+  await f.c.loadInterceptRules(); f.c.editInterceptRule('rule-a');
+  const typed = f.row('rule-a').fields.host_pattern; typed.value = 'typed.example.com';
+  const kept = () => assert.equal(f.row('rule-a')?.fields.host_pattern, typed);
+  await f.tick('rule-b', true); kept(); assert.deepEqual(f.posts.map(rule => [rule.id, rule.enabled]), [['rule-b', true]]);
+  await f.click('rule-c', { ruleDelete: 'rule-c' }); kept(); assert.equal(f.list.rows.length, 2);
+  await f.c.loadInterceptRules(); kept();
+  typed.focus(); f.refuse = true; await f.click('rule-a', { ruleSave: 'rule-a' });
+  kept(); assert.deepEqual(f.errors, ['refused']); assert.equal(f.document.activeElement, typed);
+  f.refuse = false; await f.click('rule-a', { ruleSave: 'rule-a' });
+  assert.equal(f.server.get('rule-a').host_pattern, 'typed.example.com'); assert.deepEqual(f.row('rule-a').fields, {});
+  // Escape is the way out without saving.
+  f.c.editInterceptRule('rule-b'); f.row('rule-b').fields.host_pattern.value = 'abandoned.example.com';
+  const { length } = f.posts; f.escape('rule-b');
+  assert.deepEqual(f.row('rule-b').fields, {}); assert.equal(f.posts.length, length);
+  assert.equal(f.c.state.interceptRules.find(rule => rule.id === 'rule-b').host_pattern, 'b.example.com');
+  // A rule deleted elsewhere is gone, edited or not.
+  f.c.editInterceptRule('rule-a'); f.server.delete('rule-a'); await f.c.loadInterceptRules();
+  assert.equal(f.row('rule-a'), null);
 });
 
 test('Inactive intercept rules dim summary text, not editable fields or native actions', () => {
