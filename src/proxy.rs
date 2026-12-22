@@ -31,7 +31,7 @@ use http::{
     Method, Request, Response, StatusCode, Uri, Version,
 };
 use http_body_util::BodyExt;
-use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper::{body::Incoming, ext::ReasonPhrase, server::conn::http1, service::service_fn};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as AutoBuilder,
@@ -113,6 +113,7 @@ const MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 struct UpstreamResponse {
     status: StatusCode,
+    reason: Option<ReasonPhrase>,
     headers: HeaderMap,
     body: Bytes,
 }
@@ -2722,6 +2723,15 @@ fn rebuild_response(
     response
 }
 
+/// The upstream's own words beside the status. Without them the client gets the
+/// usual ones, and `<none>` for a status that has none.
+fn with_reason(mut response: Response<Body>, reason: Option<ReasonPhrase>) -> Response<Body> {
+    if let Some(reason) = reason {
+        response.extensions_mut().insert(reason);
+    }
+    response
+}
+
 /// `length` is the body's, where the upstream's framing gave it. Without it the
 /// client gets chunks, and a download cannot show how far it is.
 fn rebuild_streaming_response(
@@ -4278,11 +4288,14 @@ async fn forward_http_request(
                 Ok(ResponseInterceptResolution::PassThrough) => {
                     // No intercept — use original raw bytes directly to avoid
                     // lossy UTF-8 conversion that corrupts gzip/br bodies.
-                    rebuild_response(
-                        response.headers,
-                        response.status,
-                        response.body,
-                        &response_method,
+                    with_reason(
+                        rebuild_response(
+                            response.headers,
+                            response.status,
+                            response.body,
+                            &response_method,
+                        ),
+                        response.reason,
                     )
                 }
                 Ok(ResponseInterceptResolution::Forward {
@@ -4293,11 +4306,14 @@ async fn forward_http_request(
                         // Operator forwarded untouched (or Forward All / queue
                         // eviction): preserve the original raw headers and
                         // compressed body verbatim, just like PassThrough.
-                        rebuild_response(
-                            response.headers,
-                            response.status,
-                            response.body,
-                            &response_method,
+                        with_reason(
+                            rebuild_response(
+                                response.headers,
+                                response.status,
+                                response.body,
+                                &response_method,
+                            ),
+                            response.reason,
                         )
                     } else {
                         let headers = verbatim_header_map_from_records(&edited.headers);
@@ -4323,7 +4339,11 @@ async fn forward_http_request(
                             body.as_ref(),
                             state.config.body_preview_bytes,
                         ));
-                        rebuild_response(headers, status, body, &response_method)
+                        with_reason(
+                            rebuild_response(headers, status, body, &response_method),
+                            // The words belong to the status they came with.
+                            response.reason.filter(|_| status == response.status),
+                        )
                     }
                 }
                 Ok(ResponseInterceptResolution::Drop) => {
@@ -5689,6 +5709,7 @@ async fn execute_streaming_http_exchange(
         Ok(response) => {
             let observed_socket_peer = peer_capture.observe_response(&response);
             let status = response.status();
+            let reason = response.extensions().get::<ReasonPhrase>().cloned();
             let response_version = response.version();
             let response_headers = response.headers().clone();
             let method_text = method.to_string();
@@ -5770,12 +5791,15 @@ async fn execute_streaming_http_exchange(
 
             if response_must_not_include_body(status, &method_text) {
                 context.store(Vec::new(), 0).await;
-                return rebuild_streaming_response(
-                    response_headers,
-                    status,
-                    Body::empty(),
-                    None,
-                    &method_text,
+                return with_reason(
+                    rebuild_streaming_response(
+                        response_headers,
+                        status,
+                        Body::empty(),
+                        None,
+                        &method_text,
+                    ),
+                    reason,
                 );
             }
 
@@ -5783,7 +5807,10 @@ async fn execute_streaming_http_exchange(
             context.insert_provisional_record().await;
             let length = response.content_length();
             let body = stream_upstream_response_body(response, context);
-            rebuild_streaming_response(response_headers, status, body, length, &method_text)
+            with_reason(
+                rebuild_streaming_response(response_headers, status, body, length, &method_text),
+                reason,
+            )
         }
         Err(error) => {
             let message = format!(
@@ -6287,6 +6314,7 @@ async fn execute_http_exchange_with_rules(
             ),
             response: Ok(UpstreamResponse {
                 status: response.status,
+                reason: None,
                 headers: response.headers,
                 body: Bytes::from(response_body),
             }),
@@ -6530,6 +6558,7 @@ async fn finish_buffered_http_exchange(
         Ok(response) => {
             let observed_socket_peer = peer_capture.observe_response(&response);
             let status = response.status();
+            let reason = response.extensions().get::<ReasonPhrase>().cloned();
             let resp_version = response.version();
             let response_headers = response.headers().clone();
             if let Err(error) = validate_supported_transfer_encoding(&response_headers) {
@@ -6601,6 +6630,7 @@ async fn finish_buffered_http_exchange(
                         ),
                         response: Ok(UpstreamResponse {
                             status,
+                            reason,
                             headers: applied_response.headers,
                             body: applied_response.body,
                         }),

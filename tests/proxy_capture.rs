@@ -273,6 +273,49 @@ async fn a_streamed_response_keeps_the_length_the_upstream_gave() {
 }
 
 #[tokio::test]
+async fn a_response_keeps_the_status_line_the_upstream_gave() {
+    let (state, proxy_addr, proxy_handle) = start_proxy("status-line").await;
+    // Streamed first. Then with a rule for responses on, which reads them whole.
+    for buffered in [false, true] {
+        if buffered {
+            let rule = serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::new_v4(), "enabled": true, "description": "",
+                "scope": "response", "target": "body",
+                "search": "world", "replace": "there", "regex": false, "case_sensitive": true,
+            }))
+            .unwrap();
+            let session = state.session().await;
+            session.match_replace.replace_all(vec![rule]).await;
+        }
+        for status in ["200 Very Fine", "299 Odd", "404 Not Found", "200 OK"] {
+            let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream_addr = upstream.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let _ = socket.read(&mut [0_u8; 1024]).await;
+                let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 5\r\n\r\nworld");
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            });
+            let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+            let request = format!(
+                "GET http://{upstream_addr}/file HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut received = Vec::new();
+            let _ = stream.read_to_end(&mut received).await;
+            let received = String::from_utf8_lossy(&received);
+            assert_eq!(
+                received.lines().next(),
+                Some(format!("HTTP/1.1 {status}").as_str()),
+                "buffered: {buffered}"
+            );
+            assert!(received.ends_with(if buffered { "there" } else { "world" }));
+        }
+    }
+    proxy_handle.abort();
+}
+
+#[tokio::test]
 async fn flush_pending_persists_waits_for_streaming_body_pump_store() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
