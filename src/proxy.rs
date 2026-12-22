@@ -856,12 +856,16 @@ pub async fn try_send_replay_request_for_session(
     Ok(record)
 }
 
-const MAX_CACHED_PROXY_CLIENTS: usize = 16;
+const MAX_CACHED_PROXY_CLIENTS: usize = 32;
 
 // No `Debug`: the key holds the chain's password, which `UpstreamProxy` keeps
 // out of its own debug form.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ProxyClientCacheKey {
+    /// A session keeps its connections to itself. A server can sign in the
+    /// connection and not the request, as with NTLM, and the next request on
+    /// it, from another session's browser, was then answered as that user.
+    session: Uuid,
     upstream_insecure: bool,
     proxy_enabled: bool,
     proxy_url: String,
@@ -871,9 +875,14 @@ struct ProxyClientCacheKey {
 }
 
 impl ProxyClientCacheKey {
-    fn from_config(upstream_insecure: bool, proxy: &crate::upstream_proxy::UpstreamProxy) -> Self {
+    fn from_config(
+        session: Uuid,
+        upstream_insecure: bool,
+        proxy: &crate::upstream_proxy::UpstreamProxy,
+    ) -> Self {
         if !proxy.enabled {
             return Self {
+                session,
                 upstream_insecure,
                 proxy_enabled: false,
                 proxy_url: String::new(),
@@ -883,6 +892,7 @@ impl ProxyClientCacheKey {
             };
         }
         Self {
+            session,
             upstream_insecure,
             proxy_enabled: true,
             proxy_url: proxy.url.clone(),
@@ -897,13 +907,14 @@ static PROXY_CLIENT_CACHE: LazyLock<Mutex<HashMap<ProxyClientCacheKey, ProxyClie
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn build_client(
+    session: Uuid,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
 ) -> Result<ProxyClient> {
     // Re-check dynamic own-listener rules before serving a cached pool so a
     // session port opened after the client was cached is still refused.
     proxy.check_ready()?;
-    let key = ProxyClientCacheKey::from_config(upstream_insecure, proxy);
+    let key = ProxyClientCacheKey::from_config(session, upstream_insecure, proxy);
     if let Some(client) = PROXY_CLIENT_CACHE
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -4321,7 +4332,7 @@ async fn forward_http_request(
 
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
-    let client = match build_client(upstream_insecure, &upstream_proxy) {
+    let client = match build_client(session.id(), upstream_insecure, &upstream_proxy) {
         Ok(client) => client,
         Err(_) => {
             return text_response_for_method(
@@ -4554,6 +4565,7 @@ async fn forward_websocket_request(
     if !is_websocket_upgrade_editable(&forwarded_request) {
         let response_method = forwarded_request.method.clone();
         let client = match build_client(
+            session.id(),
             session.runtime.upstream_insecure().await,
             &session.runtime.upstream_proxy().await,
         ) {
@@ -4643,6 +4655,7 @@ async fn forward_websocket_request(
             state.clone(),
             session.clone(),
             &build_client(
+                session.id(),
                 session.runtime.upstream_insecure().await,
                 &Default::default(),
             )
@@ -9759,6 +9772,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // A server can sign in the connection and not the request, as NTLM does.
+    #[tokio::test]
+    async fn two_sessions_do_not_share_a_connection_to_a_server() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", upstream.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    while socket.read(&mut request).await.is_ok_and(|read| read > 0) {
+                        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                        let _ = socket.write_all(answer).await;
+                    }
+                });
+            }
+        });
+        let sessions = [Uuid::new_v4(), Uuid::new_v4()];
+        for (session, connections) in [(sessions[0], 1), (sessions[0], 1), (sessions[1], 2)] {
+            let client = super::build_client(session, true, &Default::default()).unwrap();
+            client
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), connections);
+        }
+    }
+
     #[tokio::test]
     async fn socket_peer_eligibility_is_frozen_across_toggle_pause_and_retry() {
         let (state, data_dir) = test_proxy_state("sniper-synthetic-peer-policy");
@@ -10027,7 +10075,7 @@ mod tests {
     // attempt. Uses a refused loopback port so the test stays off the network.
     #[tokio::test]
     async fn a_refused_https_connection_is_retried_over_the_platform_tls_stack() {
-        let client = super::build_client(true, &Default::default()).unwrap();
+        let client = super::build_client(Uuid::new_v4(), true, &Default::default()).unwrap();
         let error = client
             .get("https://127.0.0.1:1/")
             .send()
@@ -13689,7 +13737,7 @@ mod tests {
         let exchange = execute_http_exchange(
             state.clone(),
             session,
-            &build_client(false, &Default::default()).unwrap(),
+            &build_client(Uuid::new_v4(), false, &Default::default()).unwrap(),
             request,
             Utc::now(),
             Instant::now(),
