@@ -20,6 +20,7 @@ use crate::{
     scope::{is_host_in_scope, normalize_host_for_matching},
 };
 
+pub mod hidden;
 mod run;
 
 pub use run::{Installed, Model, Place, Turn};
@@ -125,6 +126,19 @@ pub struct Outgoing {
     hosts: Vec<String>,
 }
 
+impl Changes {
+    /// Of a session where nothing was said.
+    pub fn none() -> Self {
+        Self {
+            conversation: Uuid::nil(),
+            mode: Mode::default(),
+            choice: None,
+            working: false,
+            items: Vec::new(),
+        }
+    }
+}
+
 impl Outgoing {
     pub fn new(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> Self {
         let mut hosts = vec![normalize_host_for_matching(&request.host)];
@@ -196,6 +210,7 @@ pub enum What {
         tab_id: String,
         method: String,
         url: String,
+        /// Every host that "don't ask again" is about.
         host: String,
         state: AskState,
     },
@@ -527,7 +542,7 @@ impl Agents {
                             tab_id,
                             method: request.method,
                             url: request.url,
-                            host: request.hosts[0].clone(),
+                            host: request.hosts.join(", "),
                             state: AskState::Waiting,
                         },
                         revision,
@@ -556,6 +571,20 @@ impl Agents {
             Ok(None) => Err("The person skipped this request. Nothing was sent.".to_string()),
             Err(_) => Err(RUN_ENDED.to_string()),
         }
+    }
+
+    /// The Replay tab a card shows, while it waits.
+    pub fn waiting_tab(&self, session: Uuid, item: u64) -> Option<String> {
+        let sessions = self.sessions();
+        let waiting = sessions.get(&session)?;
+        waiting.items.iter().find_map(|line| match &line.what {
+            What::Ask {
+                tab_id,
+                state: AskState::Waiting,
+                ..
+            } if line.id == item => Some(tab_id.clone()),
+            _ => None,
+        })
     }
 
     /// The person's answer to a card. False when nothing waits under it.
@@ -1000,6 +1029,24 @@ mod tests {
         assert!(!agents.answer(session, card, Answer::Send));
         let (_task, next) = asking(&agents, session, &token, get, unset).await;
         assert!(next > card);
+    }
+
+    #[tokio::test]
+    async fn a_card_names_every_host_it_stops_asking_about() {
+        let agents = std::sync::Arc::new(Agents::default());
+        let session = Uuid::new_v4();
+        let (token, _messages) = agents.begin(session, Kind::Claude);
+        let mut named = request("GET", "shop.example.com");
+        named.headers.push(HeaderRecord {
+            name: "Host".to_string(),
+            value: "admin.example.com".to_string(),
+        });
+        let going = Outgoing::new(&named, None);
+        let (_task, _) = asking(&agents, session, &token, going, scope(&[], &[])).await;
+        assert!(matches!(
+            &items(&agents, session)[..],
+            [What::Ask { host, .. }] if host == "shop.example.com, admin.example.com"
+        ));
     }
 
     #[test]

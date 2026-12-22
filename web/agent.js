@@ -117,19 +117,23 @@
     // scheme and the port are in no line of the request, so the title has them.
     function cardRequest(item) {
       const tab = app.tab(item.tab_id);
+      const whole = tab?.text || item.method + " " + item.url;
+      const more = whole.length - CARD_TEXT;
       return {
         origin: tab?.origin || item.url.split("/", 3).join("/"),
-        text: (tab?.text || item.method + " " + item.url).slice(0, CARD_TEXT),
+        text: more > 0 ? `${whole.slice(0, CARD_TEXT)}\n… ${more.toLocaleString("en-US")} more characters in Replay` : whole,
       };
     }
 
     async function answer(entry, reply) {
       const owner = session;
+      // What is on the card now, and not what the save below may bring.
+      const shown = reply === "skip" ? undefined : app.tab(entry.item.tab_id)?.shown;
       entry.answering = true;
       drawCard(entry);
       try {
-        if (reply !== "skip") await app.save();
-        await post(owner, "answer", { item: entry.item.id, answer: reply });
+        if (reply !== "skip") await app.save(entry.item.tab_id);
+        await post(owner, "answer", { item: entry.item.id, answer: reply, shown });
       } catch (error) {
         app.fail(error);
       }
@@ -381,6 +385,8 @@
       point();
       text.focus();
     });
+    // Send is Stop once it is pressed, and a double click would stop what it began.
+    $("agentSend").addEventListener("click", (event) => { if (event.detail > 1) event.preventDefault(); });
     $("agentForm").addEventListener("submit", (event) => {
       event.preventDefault();
       if (busy) tell("stop");

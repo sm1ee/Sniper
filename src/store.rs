@@ -3484,6 +3484,30 @@ impl TransactionStore {
         crate::session::TrafficOverview::from_records(inner.entries.iter())
     }
 
+    /// The cookies and credentials in the headers of the records that a text
+    /// has in it, whole or as far as a cut left them.
+    pub async fn sign_in_values(&self, text: &crate::agent::hidden::Text<'_>) -> HashSet<String> {
+        let inner = self.inner.read().await;
+        let values = std::cell::RefCell::new(HashSet::new());
+        let keep = |value: &str| {
+            if !values.borrow().contains(value) {
+                values.borrow_mut().insert(value.to_string());
+            }
+            String::new()
+        };
+        for record in &inner.entries {
+            for message in std::iter::once(&record.request).chain(&record.response) {
+                for header in &message.headers {
+                    crate::service_map_auth::mask(&header.name, &header.value, &keep);
+                }
+            }
+        }
+        drop(inner);
+        let mut values = values.into_inner();
+        values.retain(|value: &String| !text.find(value).is_empty());
+        values
+    }
+
     pub async fn site_map_records(&self) -> Vec<SiteMapRecord> {
         let inner = self.inner.read().await;
         inner

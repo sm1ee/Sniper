@@ -29,19 +29,26 @@ one conversation, until you start a new one from **⋯** or quit Sniper.
 
 A request that waits is a card with the address and the request. **Edit** opens
 its Replay tab, and **Send** sends what the tab holds then. **Don't ask again**
-covers GET and HEAD to that host until you start a new conversation.
+covers GET and HEAD to the host it names until you start a new conversation. If
+the request in Replay is not the one the card showed, nothing is sent and the
+card stays.
 
 Sniper checks this, not the agent, and checks again just before a request goes
-out. The agent has seven tools: search History, read a request, read the Service
-Map, read Findings, prepare a Replay tab, send it, and add a finding. It has no
-shell and no files. **Stop** ends the program's run, and nothing is sent after it.
+out. A request to Sniper itself is never sent, and neither is one that a Match &
+Replace rule would send to another host. The agent has seven tools: search
+History, read a request, read the Service Map, read Findings, prepare a Replay
+tab, send it, and add a finding. It has no shell and no files. **Stop** ends the
+program's run, and nothing is sent after it.
 
 ## What leaves your computer
 
 What the agent reads goes to the company behind its model, under your account
 there. Sniper hides the values of cookies, `Authorization` and API key headers,
-and numbers them so that the agent can tell whether two requests had the same
-one. **URLs and bodies are not changed**, so a token or personal data inside them
-is sent.
+also where a URL or a body has them, and numbers them so that the agent can tell
+whether two requests had the same one.
+
+**The rest of a URL or a body is sent as it is**, personal data included. So is a
+token that no header in the session has carried, that is shorter than 16
+characters, or that is written another way, such as percent-encoded.
 
 The provider's rules apply too: a model can refuse security work.

@@ -144,6 +144,49 @@ pub fn api_key_header(name: &str) -> bool {
                 .any(|word| name.contains(word)))
 }
 
+/// Whether a request signs in with this header.
+pub fn signs_in(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(), "cookie" | "authorization") || api_key_header(&name)
+}
+
+/// A header's value with what signs in replaced: the names and flags of cookies
+/// stay, and so does the scheme of a credential.
+pub fn mask(name: &str, value: &str, stand_in: &dyn Fn(&str) -> String) -> String {
+    let value = value.trim();
+    let cookie = |pair: &str| {
+        let (name, value) = pair.split_once('=').unwrap_or(("", pair));
+        if value.is_empty() {
+            return pair.to_string();
+        }
+        let hidden = stand_in(value.trim());
+        if name.is_empty() {
+            hidden
+        } else {
+            format!("{name}={hidden}")
+        }
+    };
+    let name = name.to_ascii_lowercase();
+    match name.as_str() {
+        "cookie" => {
+            let pairs = value.split(';').map(str::trim).map(cookie);
+            pairs.collect::<Vec<_>>().join("; ")
+        }
+        "set-cookie" => match value.split_once(';') {
+            Some((pair, flags)) => format!("{};{flags}", cookie(pair)),
+            None => cookie(value),
+        },
+        "authorization" | "proxy-authorization" => match value.split_once(' ') {
+            Some((scheme, credentials)) if is_scheme(scheme) => {
+                format!("{scheme} {}", stand_in(credentials.trim()))
+            }
+            _ => stand_in(value),
+        },
+        name if api_key_header(name) => stand_in(value),
+        _ => value.to_string(),
+    }
+}
+
 fn bounded(headers: &[HeaderRecord]) -> impl Iterator<Item = &HeaderRecord> {
     headers
         .iter()
@@ -306,6 +349,28 @@ fn url(target: &str) -> Vec<AuthSignal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_signs_a_request_in_is_hidden_and_the_rest_is_not() {
+        for (name, value, shown) in [
+            ("Cookie", "a=1; b=x=y; c=", "a=<1>; b=<3>; c="),
+            ("cookie", "bare", "<4>"),
+            (
+                "Set-Cookie",
+                "id=7; Secure; SameSite=Lax",
+                "id=<1>; Secure; SameSite=Lax",
+            ),
+            ("Authorization", "Bearer abc", "Bearer <3>"),
+            ("Authorization", "abc def", "<7>"),
+            ("Proxy-Authorization", "Basic abc=", "Basic <4>"),
+            ("X-Api-Key", "abc", "<3>"),
+            ("X-CSRF-Token", "abc", "abc"),
+            ("Accept", "text/html; q=1", "text/html; q=1"),
+        ] {
+            let short = |value: &str| format!("<{}>", value.len());
+            assert_eq!(mask(name, value, &short), shown, "{name}: {value}");
+        }
+    }
     use crate::model::MessageRecord;
 
     // Split so secret scanning does not take a test sample for a leaked token.

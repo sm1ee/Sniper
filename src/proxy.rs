@@ -699,9 +699,22 @@ pub async fn try_send_replay_request_for_session(
 
     let started_at = Utc::now();
     let started = Instant::now();
+    let asked = matches!(sent_from, SentFrom::Agent(_)).then(|| destination(&request));
     let (request, mut notes, original_request_capture, request_color) =
         apply_request_match_replace(session.as_ref(), request, state.config.body_preview_bytes)
             .await;
+    if let Some(asked) = asked {
+        // Scope and the person let through what the agent asked for: a rule may
+        // change what is sent, never where it goes.
+        if destination(&request) != asked {
+            return Err(ReplaySendError::without_record(anyhow!(
+                "A Match & Replace rule would send this somewhere else, so nothing is sent."
+            )));
+        }
+        check_agent_target(&state, Some(&session), &request, target.as_ref())
+            .await
+            .map_err(ReplaySendError::without_record)?;
+    }
     let request = build_replay_exchange_request(&request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
     let upstream_insecure = session.runtime.upstream_insecure().await;
@@ -968,6 +981,63 @@ pub(crate) async fn send_template_scan_request(
         Ok(_) => Ok(exchange.record),
         Err(error) => Err(TemplateScanSendError::Failed(error.message)),
     }
+}
+
+/// Where a request goes: the scheme, the host, and each host it names.
+fn destination(request: &EditableRequest) -> Vec<String> {
+    let named = request
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("host"))
+        .map(|header| &header.value);
+    [&request.scheme, &request.host]
+        .into_iter()
+        .chain(named)
+        .map(|part| part.trim().to_ascii_lowercase())
+        .collect()
+}
+
+/// Keeps the agent from Sniper itself, whatever Scope says: the API takes a
+/// request from this machine as the person's, and the port a browser is driven
+/// through hands over its sign-ins. Scope looks at no port, so a person who
+/// tests an app on this machine lets the agent reach every port of it. A name
+/// is looked up when `looked_up_by` gives the session that sends.
+pub(crate) async fn check_agent_target(
+    state: &AppState,
+    looked_up_by: Option<&SessionContext>,
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Result<()> {
+    let request = build_replay_exchange_request(request, target)?;
+    let (host, port) = match replay_dial_target(&request, target)? {
+        Some(dialed) => dialed,
+        None => {
+            let authority = parse_request_authority(&request.host, &request.scheme)?;
+            let port = authority
+                .port
+                .unwrap_or(default_port_for_scheme(&request.scheme)?);
+            (authority.host, port)
+        }
+    };
+    let uri = Uri::builder()
+        .scheme(request.scheme.as_str())
+        .authority(format!("{}:{port}", build_authority_without_port(&host)))
+        .path_and_query("/")
+        .build()
+        .context("the target is not an address")?;
+    let mut own = state.own_listeners().refused_to_remote();
+    let driven = crate::browser::driver_ports().into_iter();
+    own.extend(driven.map(|port| SocketAddr::from(([127, 0, 0, 1], port))));
+    for listener in own {
+        let named = match looked_up_by {
+            Some(session) => name_resolves_to_own_listener(session, &uri, listener).await,
+            None => false,
+        };
+        if named || request_targets_own_listener(&uri, listener) {
+            bail!("This is Sniper itself, so nothing is sent.");
+        }
+    }
+    Ok(())
 }
 
 /// Whether `scheme://authority` reaches one of Sniper's own listeners, the
@@ -1345,10 +1415,11 @@ fn validate_replay_header_records(headers: &[HeaderRecord]) -> Result<()> {
     Ok(())
 }
 
-fn build_replay_outbound_uri_authority(
+/// The host and port a target override connects to. Nothing when it names none.
+fn replay_dial_target(
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, u16)>> {
     let Some(target) = target else {
         return Ok(None);
     };
@@ -1372,13 +1443,21 @@ fn build_replay_outbound_uri_authority(
             .and_then(|authority| authority.port)
             .or(request_authority.port),
     )?;
+    let dial_host = target_authority.map_or(request_authority.host, |authority| authority.host);
+    Ok(Some((dial_host, target_port)))
+}
+
+fn build_replay_outbound_uri_authority(
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Result<Option<String>> {
+    let Some((dial_host, target_port)) = replay_dial_target(request, target)? else {
+        return Ok(None);
+    };
+    let request_authority = parse_request_authority(&request.host, &request.scheme)?;
     let request_port = request_authority
         .port
         .unwrap_or(default_port_for_scheme(&request.scheme)?);
-    let dial_host = target_authority
-        .as_ref()
-        .map(|authority| authority.host.as_str())
-        .unwrap_or(request_authority.host.as_str());
     if dial_host.eq_ignore_ascii_case(&request_authority.host) && target_port == request_port {
         return Ok(None);
     }

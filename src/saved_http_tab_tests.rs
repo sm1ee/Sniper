@@ -831,6 +831,13 @@ async fn saved_http_tab_precommit_disk_failure_preserves_memory_revision_and_rea
         .await
         .unwrap();
     assert_eq!(stream.status(), StatusCode::OK);
+    // A stream begins with what the agent has said, which is nothing here.
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(first.starts_with(b"event: agent"), "{first:?}");
     let mut events = session.workspace.subscribe();
     let path = session.storage_dir().join("workspace.json");
     let backup = session.storage_dir().join("workspace.before-test");

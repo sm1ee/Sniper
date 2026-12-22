@@ -11746,7 +11746,13 @@ function bindAgentPanel() {
   agentController = window.SniperAgent?.createController({
     document,
     request: fetch.bind(window),
-    save: flushWorkspaceState,
+    // `shown` is the tab a card shows. It is stored even when nothing changed
+    // here: adoptExternalWorkspace leaves a tab with an edit under way as it is,
+    // and Send is for the request on the card.
+    save(shown) {
+      if (shown) workspaceSaveDirty = true;
+      return flushWorkspaceState();
+    },
     fail: handleWorkspaceActionError,
     menu: showChoiceMenu,
     pointed: agentPointedAt,
@@ -11757,7 +11763,15 @@ function bindAgentPanel() {
       if (!tab) return null;
       const { scheme, host, port } = getRepeaterTargetConfig(tab);
       const usual = { http: "80", https: "443" }[scheme];
-      return { text: tab.requestText, origin: `${scheme}://${joinAuthority(host, String(port) === usual ? "" : port)}` };
+      return {
+        text: tab.requestText,
+        origin: `${scheme}://${joinAuthority(host, String(port) === usual ? "" : port)}`,
+        // As snapshotHttpReplayTab stores them.
+        shown: {
+          request_text: tab.requestText || "", target_scheme: tab.targetScheme || "https",
+          target_host: tab.targetHost || "", target_port: normalizePortValue(tab.targetPort),
+        },
+      };
     },
   });
   if (!agentController) return;

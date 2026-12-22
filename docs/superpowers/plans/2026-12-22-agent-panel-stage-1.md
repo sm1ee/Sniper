@@ -149,8 +149,8 @@ failed says why and can still be used with its default.
 
 ### T5: Documents, runtime checks, review
 
-- [ ] README, `docs/architecture.md`, the table in AGENTS.md.
-- [ ] Runtime, both agents, on an isolated instance and a toy shop: the hole is
+- [x] README, `docs/architecture.md`, the table in AGENTS.md.
+- [x] Runtime, both agents, on an isolated instance and a toy shop: the hole is
   found from the panel; a send outside Scope is refused; Stop within a second;
   the tool list holds no shell. Then the panel in WKWebView.
-- [ ] Code review; the whole suite.
+- [x] Code review; the whole suite.

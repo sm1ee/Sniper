@@ -35,7 +35,7 @@ use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::{
-    agent::{About, Answer, Choice, Installed, Mode, Outgoing, Place},
+    agent::{About, Answer, Changes, Choice, Installed, Mode, Outgoing, Place},
     browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest},
     config::{StartupSettingsUpdate, StartupSettingsView},
     event_log::{EventLevel, EventLogEntry},
@@ -732,6 +732,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/agent/new", post(new_agent_conversation))
         .route("/api/agent/ask", post(agent_ask))
         .route("/api/agent/step", post(agent_step))
+        .route("/api/agent/hidden", post(agent_hidden))
         .fallback(any(spa_or_api_not_found))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -913,6 +914,7 @@ async fn agent_run_guard(
                 request.uri().path(),
                 "/api/agent/ask"
                     | "/api/agent/step"
+                    | "/api/agent/hidden"
                     | "/api/replay/send"
                     | "/api/workspace-state"
                     | "/api/findings"
@@ -8810,12 +8812,45 @@ struct AgentAnswerPayload {
     /// The card's item.
     item: u64,
     answer: Answer,
+    /// The request the card showed. Nothing when its tab is closed.
+    shown: Option<ShownRequest>,
+}
+
+/// A Replay tab's request, by the fields the window saves it with.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct ShownRequest {
+    request_text: String,
+    target_scheme: String,
+    target_host: String,
+    target_port: String,
 }
 
 async fn answer_agent(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<AgentAnswerPayload>,
 ) -> Response {
+    // The tab as it is stored is what goes out. A window can still show an
+    // older one: a tab with an edit under way does not take what the agent
+    // changed in it.
+    let card = state.agents.waiting_tab(payload.session_id, payload.item);
+    if let (Some(id), false) = (card, matches!(payload.answer, Answer::Skip)) {
+        let session =
+            ok_or_return!(resolve_session_for_required_id(&state, Some(payload.session_id)).await);
+        let tabs = session.workspace.snapshot().await.replay.tabs;
+        let stored = tabs
+            .into_iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| ShownRequest {
+                request_text: tab.request_text,
+                target_scheme: tab.target_scheme,
+                target_host: tab.target_host,
+                target_port: tab.target_port,
+            });
+        if stored != payload.shown {
+            let why = "The request changed. Look at it again before it is sent.";
+            return (StatusCode::CONFLICT, why).into_response();
+        }
+    }
     if state
         .agents
         .answer(payload.session_id, payload.item, payload.answer)
@@ -8862,6 +8897,13 @@ async fn agent_ask(
         return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
     };
     let session = ok_or_return!(resolve_session_for_required_id(&state, Some(session_id)).await);
+    // The person would be asked in vain. A name is looked up once they let it:
+    // looking it up tells the name to others.
+    if let Err(why) =
+        proxy::check_agent_target(&state, None, &payload.request, payload.target.as_ref()).await
+    {
+        return (StatusCode::FORBIDDEN, why.to_string()).into_response();
+    }
     let scope = session.runtime.scope_lists().await;
     // Not held while the person thinks.
     drop(session);
@@ -8873,6 +8915,31 @@ async fn agent_ask(
     {
         Ok(grant) => Json(serde_json::json!({ "grant": grant })).into_response(),
         Err(why) => (StatusCode::FORBIDDEN, why).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentHiddenPayload {
+    text: String,
+}
+
+/// What a text has of the values the session's requests sign in with, for the
+/// bridge to keep from the agent. A body can hold one whose header the agent
+/// has not read: the answer to a sign-in does.
+async fn agent_hidden(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AgentHiddenPayload>,
+) -> Response {
+    let session_id = agent_token(&headers).and_then(|token| state.agents.session_of(token));
+    let Some(session_id) = session_id else {
+        return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
+    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, Some(session_id)).await);
+    match crate::agent::hidden::Text::new(&payload.text) {
+        Ok(text) => Json(session.store.sign_in_values(&text).await).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
 }
 
@@ -9789,7 +9856,13 @@ async fn events(
                     agent_receiver.changed().await
                 } => {
                     if result.is_err() { break; }
-                    if let Some((seen, changes)) = state.agents.changes_since(session_id, agent_seen) {
+                    let now = *agent_receiver.borrow();
+                    // Nothing was said: the first event tells that too, to a
+                    // window that shows what was said before Sniper started
+                    // again.
+                    let changes = state.agents.changes_since(session_id, agent_seen)
+                        .or_else(|| (agent_seen == 0).then(|| (now, Changes::none())));
+                    if let Some((seen, changes)) = changes {
                         agent_seen = seen;
                         agent_due = tokio::time::Instant::now() + Duration::from_millis(100);
                         if let Ok(payload) = serde_json::to_string(&changes) {
@@ -11605,6 +11678,22 @@ mod tests {
                 }
             }
         }
+
+        // A session where nothing was said says so: the window may still show
+        // what was said before Sniper started again.
+        let other = state.sessions.create_session(None).unwrap().id;
+        let mut empty = super::events(
+            State(state.clone()),
+            Query(super::EventsQuery {
+                session_id: Some(other),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .into_body();
+        let nothing = next_change(&mut empty).await;
+        assert_eq!(nothing["items"], serde_json::json!([]));
+        assert_eq!(nothing["working"], false);
 
         // What was said before the window came, and then only what is new.
         let first = next_change(&mut body).await;

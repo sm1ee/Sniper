@@ -66,7 +66,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
       const why = refuse[url];
       return { ok: !why, text: async () => why || "", json: async () => (url.startsWith("/api/agent/choice") ? { agent: body.agent, model: body.model, effort: body.effort } : agents) };
     },
-    async save() { calls.push("save"); },
+    async save(tab) { calls.push(tab ? "save " + tab : "save"); },
     fail: (error) => failures.push(error.message),
     menu: (anchor, sections) => menus.push(sections),
     pointed: () => app.pointedAt,
@@ -133,10 +133,29 @@ test("a card shows the tab as it is now, and Send saves it first", async () => {
   f.press("Edit");
   f.press("Send");
   await settle();
-  assert.deepEqual(f.calls, ["tab t1", "save", ["/api/agent/answer", { session_id: "s1", item: 9, answer: "send" }]]);
+  assert.deepEqual(f.calls, ["tab t1", "save t1", ["/api/agent/answer", { session_id: "s1", item: 9, answer: "send" }]]);
   f.say([card("sent"), { id: 10, kind: "step", text: "Sent GET /b 200", record_id: "r1", tab_id: "t1" }]);
   // Nothing of the card is left; the last line is "Working…", which has no text here.
   assert.deepEqual(f.shown(), ["Sent GET /b 200", ""]);
+});
+
+test("Send says which request the card showed", async () => {
+  const f = fixture(), shown = { request_text: "GET /b HTTP/1.1", target_scheme: "http", target_host: "example.com", target_port: "80" };
+  f.app.tabs.t1 = { text: "GET /b HTTP/1.1", origin: "http://example.com", shown };
+  f.say([card()]);
+  f.press("Send");
+  await settle();
+  assert.deepEqual(f.calls, ["save t1", ["/api/agent/answer", { session_id: "s1", item: 9, answer: "send", shown }]]);
+});
+
+test("a card says how much of a long request it leaves out", () => {
+  const f = fixture();
+  f.app.tabs.t1 = { text: "GET /b HTTP/1.1\n\n" + "a".repeat(9000), origin: "http://example.com" };
+  f.say([card()]);
+  assert.match(f.shown()[0], /a\n… 3,017 more characters in ReplayDon't/);
+  f.app.tabs.t1 = { text: "GET /b HTTP/1.1", origin: "http://example.com" };
+  f.controller.tabsChanged();
+  assert.doesNotMatch(f.shown()[0], /more characters/);
 });
 
 test("a card can stop asking for reads, and Skip sends nothing", async () => {
@@ -235,6 +254,12 @@ test("the button is a stop while it works, and what is typed stays with its sess
   text.value = "Other";
   f.controller.show("s1");
   assert.equal(text.value, "Next");
+});
+
+test("the second click of a double click on Send does not stop what the first began", () => {
+  const button = fixture().get("agentSend");
+  assert.equal(button.fire("click", { detail: 1 }).prevented, undefined);
+  assert.equal(button.fire("click", { detail: 2 }).prevented, true);
 });
 
 test("the button is there when an agent is, and says when a request waits", async () => {

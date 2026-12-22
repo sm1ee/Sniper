@@ -1185,6 +1185,8 @@ impl Conversation {
                 What::Ask {
                     state, method, url, ..
                 } if *state != AskState::Sent => {
+                    // A query can hold what the agent was not shown.
+                    let url = url.split('?').next().unwrap_or_default();
                     format!("({method} {url} was not sent)")
                 }
                 What::Ask { .. } | What::Error { .. } => continue,
@@ -1201,8 +1203,8 @@ impl Conversation {
         }
         lines.reverse();
         format!(
-            "This conversation began before you were started. So far:\n\n{}\n\nThe person now \
-             writes:\n\n",
+            "This conversation began before you were started, and hidden values have other \
+             numbers now. So far:\n\n{}\n\nThe person now writes:\n\n",
             lines.join("\n\n")
         )
     }
@@ -1210,8 +1212,13 @@ impl Conversation {
 
 impl Agents {
     /// The agent programs of this machine; see `Programs::installed`.
-    pub async fn installed(&self, ask: bool, folder: &Path) -> Vec<Installed> {
-        self.programs.installed(ask, folder).await
+    pub async fn installed(self: &Arc<Self>, ask: bool, folder: &Path) -> Vec<Installed> {
+        let (agents, folder) = (self.clone(), folder.to_path_buf());
+        // On its own: a window that closes meanwhile takes back its question,
+        // and the programs that were started for it have to leave all the same.
+        tokio::spawn(async move { agents.programs.installed(ask, &folder).await })
+            .await
+            .unwrap_or_default()
     }
 
     /// Sets which program, model and level answer from the next message on.
@@ -1347,6 +1354,10 @@ async fn run(
     let token = bridge.token.clone();
     let folder = bridge.place.folder.clone();
     let environment = agents.programs.environment().await;
+    // Stopped while the login shell was read.
+    if agents.session_of(&token).is_none() {
+        return;
+    }
     let mut dialect = dialect(kind, Some(bridge), &folder);
     let started = environment
         .find(kind)
@@ -1703,6 +1714,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_run_that_was_stopped_first_starts_no_program() {
+        let it = Fixture::new();
+        it.write(Kind::Claude, "Hello").unwrap();
+        // The run looks for its program next, which can take a login shell.
+        it.agents.stop(it.session);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(it.starts(), 0);
+        assert_eq!(it.now().1, [you("Hello"), stopped()]);
+    }
+
+    #[test]
+    fn the_next_program_is_not_told_the_query_of_what_was_not_sent() {
+        let mut conversation = Conversation::new(Mode::default(), 1);
+        conversation.push(
+            What::Ask {
+                tab_id: "tab".to_string(),
+                method: "GET".to_string(),
+                url: "http://shop.example.com/callback?code=fixture-code".to_string(),
+                host: "shop.example.com".to_string(),
+                state: AskState::Skipped,
+            },
+            1,
+        );
+        let recap = conversation.recap();
+        assert!(
+            recap.contains("(GET http://shop.example.com/callback was not sent)"),
+            "{recap}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_idle_process_ends() {
         let it = Fixture::resting_after(Duration::from_millis(300));
         it.write(Kind::Claude, "Hello").unwrap();
@@ -1811,6 +1853,22 @@ mod tests {
         assert_eq!(again.models, codex.models);
         std::fs::remove_file(it.dir.join("broken")).unwrap();
         assert_eq!(it.list(Kind::Codex).await.error, None);
+    }
+
+    #[tokio::test]
+    async fn a_list_is_read_to_its_end_when_the_window_that_asked_is_gone() {
+        let it = Fixture::new();
+        let (agents, folder) = (it.agents.clone(), it.dir.join("folder"));
+        let asked = tokio::spawn(async move { agents.installed(true, &folder).await });
+        it.logged(|line| line.get("args").is_some()).await;
+        asked.abort();
+        let read = async {
+            while it.agents.programs.list(Kind::Claude).models.is_empty() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        let read = tokio::time::timeout(Duration::from_secs(10), read);
+        read.await.expect("the list is kept");
     }
 
     #[tokio::test]
