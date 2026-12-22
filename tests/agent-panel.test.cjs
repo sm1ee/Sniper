@@ -313,6 +313,16 @@ test("the menus offer what the programs gave", async () => {
   assert.deepEqual(labels(f.menus.at(-1))[1], ["Model", "Opus 5.5", "Haiku 4.5", "✓ gone"]);
 });
 
+test("a model that a program for security work covers says so", async () => {
+  const f = fixture({ agents: { agents: [{ id: "codex", name: "Codex", model: "sol", models: [
+    { id: "sol", name: "GPT-6-Sol", efforts: [], access: "daybreakBlue" }, { id: "astra", name: "GPT-6-Astra", efforts: [] }] }] } });
+  await f.controller.start();
+  assert.equal(f.get("agentModel").textContent, "GPT-6-Sol · Daybreak Blue");
+  f.get("agentModel").fire("click");
+  await settle();
+  assert.deepEqual(f.menus[0][0].rows.map((row) => row.label), ["GPT-6-Sol · Daybreak Blue", "GPT-6-Astra"]);
+});
+
 test("what comes next is offered after a turn that sent something", async () => {
   const f = fixture();
   const sent = { id: 2, kind: "step", text: "Sent GET /a 200", record_id: "r1", tab_id: "t1" };

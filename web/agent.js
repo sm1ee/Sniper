@@ -263,11 +263,14 @@
       const id = chosen().model || agent?.model;
       return agent?.models.find((model) => model.id === id) || (id ? { id, name: id, efforts: [] } : null);
     }
+    // "daybreakBlue" is Codex's word; no list of such names is kept here.
+    const access = (word) => word.charAt(0).toUpperCase() + word.slice(1).replace(/[A-Z]/g, " $&");
+    const modelLabel = (model) => model.name + (model.access ? " · " + access(model.access) : "");
     const chosenEffort = () => chosen().effort || chosenModel()?.effort;
 
     function renderChoice() {
       const model = chosenModel(), effort = chosenEffort();
-      $("agentModel").textContent = model?.name || chosenAgent()?.name || "";
+      $("agentModel").textContent = (model && modelLabel(model)) || chosenAgent()?.name || "";
       $("agentEffort").textContent = effort ? effortLabel(effort) : "Effort";
       $("agentEffort").classList.toggle("hidden", !model?.efforts.length);
     }
@@ -287,7 +290,7 @@
       const agent = chosenAgent(), model = chosenModel();
       const named = (each) => each.name + (each.error ? ": " + each.error : "");
       const pick = (id) => () => choose({ agent: agent.id, model: id, effort: chosen().effort });
-      const rows = agent.models.map(({ id, name }) => ({ label: name, on: id === model?.id, pick: pick(id) }));
+      const rows = agent.models.map((each) => ({ label: modelLabel(each), on: each.id === model?.id, pick: pick(each.id) }));
       // Chosen before and not in the list, or no list: the program knows better.
       if (model && !rows.some((row) => row.on)) rows.push({ label: model.name, on: true, pick: pick(model.id) });
       if (!rows.length) rows.push({ label: "Default", on: true, pick: pick(undefined) });

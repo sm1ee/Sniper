@@ -100,9 +100,10 @@ pub struct Model {
     /// The level it runs at when none is chosen, where the program says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The program for security work that a turn on it asks for: Daybreak.
-    #[serde(skip)]
-    access: Option<String>,
+    /// The provider's program for security work that a turn on it asks for, in
+    /// the agent's own word for it: `daybreakBlue`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1150,20 +1151,17 @@ async fn codex_list(talk: &mut Talk, folder: &Path) -> Option<List> {
     }
     let is_set = |row: &Value| text_of(row, "/id") == set;
     rows.retain(|row| row["hidden"] != true || is_set(row));
-    // With Daybreak on in Codex, a model it does not cover still refuses
-    // security work, so only the covered ones are offered.
+    // The app server leaves the person's own switch to its client. Blue comes
+    // before Red, as in Codex itself.
     let access = |row: &Value| {
         let programs = texts(&row["availableAccessPrograms"]["cyber"]);
-        let mut programs = programs.into_iter().filter(|name| name != "standard");
-        programs.next().filter(|_| config["daybreak"] == true)
+        let daybreak = programs.into_iter().filter(|name| name != "standard").min();
+        daybreak.filter(|_| config["daybreak"] == true)
     };
-    let daybreak = rows.iter().any(|row| access(row).is_some());
-    rows.retain(|row| !daybreak || access(row).is_some());
     let model = rows
         .iter()
         .find(|row| is_set(row))
         .or_else(|| rows.iter().find(|row| row["isDefault"] == true))
-        .or_else(|| rows.first().filter(|_| daybreak))
         .map(|row| text_of(row, "/id").to_string());
     let set_effort = text_of(&config, "/model_reasoning_effort");
     let mut models: Vec<Model> = Vec::new();
@@ -1879,28 +1877,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daybreak_leaves_the_models_it_covers_and_is_asked_for() {
-        let it = Fixture::new();
-        let asked = |log: &[Value]| -> Vec<Value> {
-            log.iter()
-                .filter(|line| line["method"] == "turn/start")
-                .map(|line| line["params"]["cyberAccessProgram"].clone())
-                .collect()
-        };
-        it.list(Kind::Codex).await;
-        it.write(Kind::Codex, "Hello").unwrap();
-        assert_eq!(it.answer().await.last(), Some(&agent("gpt-old max")));
-        assert_eq!(asked(&it.log()), [Value::Null], "a person without it");
-
+    async fn daybreak_is_asked_for_where_the_program_says_it_applies() {
         let it = Fixture::new();
         std::fs::write(it.dir.join("daybreak"), "").unwrap();
         let codex = it.list(Kind::Codex).await;
         let ids: Vec<&str> = codex.models.iter().map(|model| model.id.as_str()).collect();
-        assert_eq!(ids, ["gpt-old"], "the others refuse security work");
-        assert_eq!(codex.model.as_deref(), Some("gpt-old"));
+        assert_eq!(ids, ["gpt-new", "gpt-old"], "every model is offered");
+        let marks: Vec<_> = codex.models.iter().map(|it| it.access.as_deref()).collect();
+        assert_eq!(marks, [None, Some("daybreakBlue")]);
+        assert_eq!(codex.model.as_deref(), Some("gpt-new"));
         it.write(Kind::Codex, "Hello").unwrap();
-        assert_eq!(it.answer().await.last(), Some(&agent("gpt-old max")));
-        assert_eq!(asked(&it.log()), [json!("daybreakBlue")]);
+        assert_eq!(it.answer().await.last(), Some(&agent("gpt-new low")));
+        it.choose(Kind::Codex, "gpt-old", None);
+        it.write(Kind::Codex, "Hello").unwrap();
+        assert_eq!(it.answer().await.last(), Some(&agent("gpt-old medium")));
+
+        // A person without it.
+        let other = Fixture::new();
+        other.list(Kind::Codex).await;
+        other.write(Kind::Codex, "Hello").unwrap();
+        assert_eq!(other.answer().await.last(), Some(&agent("gpt-old max")));
+
+        let asked: Vec<Value> = [it.log(), other.log()]
+            .concat()
+            .iter()
+            .filter(|line| line["method"] == "turn/start")
+            .map(|line| line["params"]["cyberAccessProgram"].clone())
+            .collect();
+        assert_eq!(asked, [Value::Null, json!("daybreakBlue"), Value::Null]);
     }
 
     #[tokio::test]

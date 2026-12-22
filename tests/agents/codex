@@ -7,7 +7,7 @@ import sys
 LOG = os.environ["STAND_IN_LOG"]
 MODELS = {"gpt-new": ("low", ["low", "high"]), "gpt-old": ("medium", ["medium", "max"]), "gpt-hidden": ("low", ["low"])}
 model, effort, turn = "gpt-old", "max", 0
-# The person has Daybreak, and it covers one model: not theirs, nor the default.
+# The person has Daybreak on, and it covers one model, which is not theirs.
 DAYBREAK = os.path.exists(os.path.join(os.path.dirname(LOG), "daybreak"))
 experimental = False
 
