@@ -2628,7 +2628,8 @@ summary {
 
 .tools-workbench {
   display: grid;
-  grid-template-columns: minmax(320px, 0.8fr) minmax(380px, 1.2fr);
+  /* The agent panel can leave less than 700px for both. */
+  grid-template-columns: minmax(min(320px, 42%), 0.8fr) minmax(0, 1.2fr);
   gap: 12px;
   min-height: 0;
   height: 100%;
@@ -4599,6 +4600,8 @@ body.pane-resizing-y {
 .sequence-layout {
   display: grid;
   grid-template-columns: minmax(200px, 0.4fr) minmax(320px, 1fr) minmax(280px, 0.65fr);
+  /* Beside the agent panel the results can lie past the edge. */
+  overflow-x: auto;
   gap: 14px;
   min-height: 0;
   height: 100%;
@@ -6534,7 +6537,7 @@ button.utility-button.replay-tab-add {
 
 /* Keep Message readable in narrow windows; the existing table shell scrolls. */
 .mini-table.event-log-table {
-  min-width: 640px;
+  min-width: 672px;
 }
 
 /* Runtime sources and messages can contain tokens with no word boundaries. */

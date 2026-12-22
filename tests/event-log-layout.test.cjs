@@ -40,12 +40,12 @@ test("only Logger Source, Title, and Message cells gain full-token wrapping", ()
 test("Logger keeps a usable Message budget and scrolls in its existing wrapper", () => {
   // Two classes outrank the later narrow-screen .mini-table min-width reset.
   const minimum = Number(rule(".mini-table.event-log-table").match(/min-width:\s*(\d+)px;/)[1]);
-  assert.equal(minimum, 640);
+  assert.equal(minimum, 672);
   assert.match(rule(".mini-table"), /table-layout:\s*fixed;/);
   assert.match(rule(".history-table-shell"), /overflow:\s*auto;/);
   const table = html.match(/<div class="history-table-shell">\s*(<table class="mini-table event-log-table">[\s\S]*?<\/table>)/)[1];
   const columns = [...table.matchAll(/<col(?: style="width: (\d+)px")?\s*\/>/g)];
-  assert.deepEqual(columns.map(match => Number(match[1]) || null), [140, 60, 80, 160, null]);
+  assert.deepEqual(columns.map(match => Number(match[1]) || null), [140, 60, 112, 160, null]);
   const fixedBudget = columns.slice(0, 4).reduce((sum, match) => sum + Number(match[1]), 0);
   for (const container of [320, 400, 488, 640, 1184]) {
     const tableWidth = Math.max(container, minimum);
