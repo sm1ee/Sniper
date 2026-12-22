@@ -147,6 +147,43 @@ test('Scope map JSON body has its own post-body freshness guard', async () => {
   body.resolve(paths('old')); await successful(old);
   assert.equal(f.state.targetSiteMap, accepted);
 });
+// Scope asks every 1.2 seconds, and a large history's paths are megabytes.
+test('Scope names the map it holds, and keeps it when the server says it is unchanged', async () => {
+  const f = fixture();
+  const answer = (batch, status, tag, map) => batch.requests.forEach(request => {
+    const paths = request.url.startsWith('/api/target/site-map');
+    request.resolve({ ok: !paths || status === 200, status: paths ? status : 200,
+      headers: new Headers(paths ? { etag: tag } : {}),
+      json: async () => paths ? map ?? assert.fail('an unchanged map has no body') : runtime() });
+  });
+  const asked = batch => batch.requests.find(request => request.url.startsWith('/api/target/site-map')).options;
+  const first = f.start('scope'); assert.equal(asked(first)?.headers?.['if-none-match'], undefined);
+  answer(first, 200, '"map-1"', paths('one')); await successful(first);
+  const held = f.state.targetSiteMap;
+  // A second read starts before the first of the two answers.
+  const same = f.start('scope'), later = f.start('scope');
+  for (const batch of [same, later]) {
+    assert.equal(asked(batch).headers['if-none-match'], '"map-1"');
+    assert.equal(asked(batch).cache, 'no-store', 'the browser must not answer the 304 from a cache of its own');
+  }
+  answer(later, 200, '"map-2"', paths('two')); await successful(later);
+  const changed = f.state.targetSiteMap;
+  answer(same, 304, '"map-1"'); await successful(same);
+  assert.equal(f.state.targetSiteMap, changed, 'an older "unchanged" does not bring the older map back');
+  const again = f.start('scope'); assert.equal(asked(again).headers['if-none-match'], '"map-2"');
+  answer(again, 304, '"map-2"'); await successful(again);
+  assert.equal(f.state.targetSiteMap, changed); assert.notEqual(changed, held);
+});
+test('Scope does not name a map another session left behind', async () => {
+  const f = fixture(), first = f.start('scope');
+  first.requests.forEach(request => request.resolve({ ok: true, status: 200, headers: new Headers({ etag: '"map-1"' }),
+    json: async () => request.url.startsWith('/api/target/site-map') ? paths('one') : runtime() }));
+  await successful(first);
+  // What a session reset does.
+  f.state.targetSiteMap = [];
+  const next = f.start('scope');
+  assert.equal(next.requests.find(request => request.url.startsWith('/api/target/site-map')).options?.headers?.['if-none-match'], undefined);
+});
 test('obsolete forced Scope refresh preserves a dirty draft and current expansion selection', async () => {
   const f = fixture(), old = f.start('scope', true);
   f.edit('unsaved.example.com');

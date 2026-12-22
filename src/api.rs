@@ -6228,17 +6228,8 @@ async fn get_target_service_map_impl(
     }
     // The Map asks again every five seconds and is mostly answered from the
     // cache: a tag of the bytes lets it skip downloading and parsing the same
-    // map again. The comparison is the weak one this header asks for: a proxy
-    // that compresses the answer sends its tag on as `W/"…"`.
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|candidate| candidate.trim().trim_start_matches("W/") == tag)
-        })
-    {
+    // map again.
+    if holds_tagged(&headers, &tag) {
         return (
             StatusCode::NOT_MODIFIED,
             [
@@ -6259,6 +6250,20 @@ async fn get_target_service_map_impl(
         bytes,
     )
         .into_response()
+}
+
+/// Whether `If-None-Match` names this tag. The comparison is the weak one the
+/// header asks for: a proxy that compresses the answer sends its tag on as
+/// `W/"…"`.
+fn holds_tagged(headers: &HeaderMap, tag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|candidate| candidate.trim().trim_start_matches("W/") == tag)
+        })
 }
 
 async fn get_target_service_map_evidence(
@@ -6900,6 +6905,7 @@ async fn service_map_body_source_changed(
 
 async fn get_target_site_map(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query): Query<TargetSiteMapQuery>,
 ) -> Response {
     let session =
@@ -6939,7 +6945,24 @@ async fn get_target_site_map(
         });
     }
 
-    Json(site_map).into_response()
+    let bytes = match serde_json::to_vec(&site_map) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
+    };
+    // Scope asks again every 1.2 seconds, and a large history's paths are
+    // megabytes: the tag lets it keep the ones it holds.
+    let tag = crate::store::service_map_etag(&bytes);
+    let unchanged = holds_tagged(&headers, &tag);
+    let head = [
+        (header::ETAG, tag),
+        (header::CACHE_CONTROL, "no-store".to_string()),
+    ];
+    if unchanged {
+        return (StatusCode::NOT_MODIFIED, head).into_response();
+    }
+    (head, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
 fn target_site_map_hosts(
@@ -20181,6 +20204,7 @@ mod tests {
         let active_map: Vec<crate::target::TargetHostNode> = response_json(
             get_target_site_map(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery { session_id: None }),
             )
             .await,
@@ -20201,6 +20225,7 @@ mod tests {
         let inactive_map: Vec<crate::target::TargetHostNode> = response_json(
             get_target_site_map(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery {
                     session_id: Some(inactive_metadata.id),
                 }),
@@ -20245,6 +20270,7 @@ mod tests {
         let map: Vec<crate::target::TargetHostNode> = response_json(
             get_target_site_map(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery { session_id: None }),
             )
             .await,
@@ -20263,6 +20289,7 @@ mod tests {
         assert_eq!(
             get_target_site_map(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery {
                     session_id: Some(inactive_metadata.id),
                 }),
@@ -20323,6 +20350,7 @@ mod tests {
         let site_map: Vec<crate::target::TargetHostNode> = response_json(
             get_target_site_map(
                 State(state),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery { session_id: None }),
             )
             .await,
@@ -20331,6 +20359,91 @@ mod tests {
         assert_eq!(site_map.len(), 1);
         assert_eq!(site_map[0].paths.len(), 1);
         assert_eq!(site_map[0].paths[0].note_count, 2);
+    }
+
+    // The Scope screen asks every 1.2 seconds. With 20,000 paths each answer was
+    // 3.6 MB, and nearly every one was the answer it already had.
+    #[tokio::test]
+    async fn an_unchanged_site_map_is_not_sent_again() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-test-map-tag-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 100,
+                max_transaction_entries: 100,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let record = |path: &str| {
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".to_string(),
+                "https".to_string(),
+                "example.test".to_string(),
+                path.to_string(),
+                Some(200),
+                1,
+                MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 4096),
+                None,
+                Vec::new(),
+                None,
+                None,
+            )
+        };
+        let read = |known: Option<String>| {
+            let mut headers = HeaderMap::new();
+            if let Some(known) = known {
+                headers.insert(axum::http::header::IF_NONE_MATCH, known.parse().unwrap());
+            }
+            get_target_site_map(
+                State(state.clone()),
+                headers,
+                Query(super::TargetSiteMapQuery { session_id: None }),
+            )
+        };
+        let tag = |response: &axum::response::Response| {
+            let tag = response.headers().get(axum::http::header::ETAG);
+            tag.expect("a site map carries its tag")
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let session = state.session().await;
+        session.store.insert(record("/one")).await;
+        let first = read(None).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let known = tag(&first);
+        for same in [known.clone(), format!("\"map-other\", W/{known}")] {
+            let again = read(Some(same)).await;
+            assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(tag(&again), known);
+            let body = axum::body::to_bytes(again.into_body(), usize::MAX).await;
+            assert!(body.unwrap().is_empty());
+        }
+
+        session.store.insert(record("/two")).await;
+        let captured = read(Some(known.clone())).await;
+        assert_eq!(captured.status(), StatusCode::OK);
+        let captured_tag = tag(&captured);
+        let hosts: Vec<crate::target::TargetHostNode> = response_json(captured).await;
+        assert_eq!(hosts[0].paths.len(), 2);
+
+        // The scope is not in the history, and its badges are in the map.
+        session
+            .runtime
+            .update(
+                serde_json::from_value(serde_json::json!({ "scope_patterns": ["other.test"] }))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read(Some(captured_tag)).await.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -21038,6 +21151,7 @@ mod tests {
         let site_map: Vec<crate::target::TargetHostNode> = response_json(
             get_target_site_map(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery {
                     session_id: Some(inactive.id()),
                 }),

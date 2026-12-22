@@ -8754,6 +8754,9 @@ async function loadTargetSiteMap(forceScopeSync = false, saveContext = null) {
   // The legacy Paths projection is unbounded and carries raw paths. Load it only
   // for Scope, where it is shown, never for the Map tool.
   const loadPaths = state.activeTool === "target";
+  // They can be megabytes, asked for every 1.2 seconds: the tag the ones on
+  // screen came with lets the server answer that they are unchanged.
+  const held = state._targetSiteMapTag?.map === state.targetSiteMap ? state._targetSiteMapTag : null;
   const writes = state._runtimeWrites || 0;
   const readVersion = state._runtimeReadVersion = (state._runtimeReadVersion || 0) + 1;
   const editorDraft = {
@@ -8780,12 +8783,14 @@ async function loadTargetSiteMap(forceScopeSync = false, saveContext = null) {
   try {
     const [runtimeResponse, siteMapResponse] = await Promise.all([
       fetch(sessionQueryPath("/api/runtime", sessionId)),
-      loadPaths ? fetch(sessionQueryPath("/api/target/site-map", sessionId)) : null,
+      loadPaths ? fetch(sessionQueryPath("/api/target/site-map", sessionId),
+        held ? { cache: "no-store", headers: { "if-none-match": held.tag } } : undefined) : null,
     ]);
     await requireOkResponse(runtimeResponse, "Failed to load runtime settings.");
-    if (siteMapResponse) await requireOkResponse(siteMapResponse, "Failed to load target site map.");
+    const unchanged = held && siteMapResponse?.status === 304;
+    if (siteMapResponse && !unchanged) await requireOkResponse(siteMapResponse, "Failed to load target site map.");
     const runtime = await runtimeResponse.json();
-    const siteMap = siteMapResponse ? jsonArray(await siteMapResponse.json()) : null;
+    const siteMap = unchanged ? held.map : siteMapResponse ? jsonArray(await siteMapResponse.json()) : null;
     if (!ownsRead()) return false;
     // Reject the whole compound result: old paths carry old scope badges.
     // This is a successful no-op, not a failed acknowledged scope save.
@@ -8797,6 +8802,10 @@ async function loadTargetSiteMap(forceScopeSync = false, saveContext = null) {
     state.runtime = runtime;
     if (state.httpCaptureUnconfirmedSessions?.has(sessionId)) syncHttpCapturePill({ confirmed: true });
     if (siteMap) state.targetSiteMap = siteMap;
+    if (siteMap && !unchanged) {
+      const tag = siteMapResponse.headers?.get("etag");
+      state._targetSiteMapTag = tag ? { map: siteMap, tag } : null;
+    }
     if (typeof targetServiceMapController !== "undefined" && state.activeTool === "map") {
       targetServiceMapController?.refresh();
     }
