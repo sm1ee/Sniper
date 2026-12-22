@@ -2789,14 +2789,30 @@ summary {
   min-height: 24px;
 }
 
+/* It wraps by its own width: beside the agent's panel it is narrower than the
+   width of the window says. */
 .filter-bar {
-  display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(200px, 280px) minmax(90px, 120px) auto;
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   align-items: center;
   padding: 6px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
+}
+
+.filter-bar > .filter-summary {
+  flex: 1.2 1 110px;
+}
+
+.filter-bar > .search-box {
+  flex: 1 1 120px;
+  max-width: 280px;
+}
+
+.filter-bar > .select-box {
+  flex: 1 1 100px;
+  max-width: 120px;
 }
 
 .filter-summary {
@@ -2877,10 +2893,6 @@ summary {
   min-height: var(--control-h);
   padding: 4px 14px;
   font-size: var(--font-xs);
-}
-
-.websocket-filter-bar {
-  grid-template-columns: minmax(0, 1fr) minmax(200px, 320px) auto;
 }
 
 .scope-pill {
@@ -8432,10 +8444,6 @@ button.utility-button.replay-tab-add {
 @media (max-width: 980px) {
   .app-shell {
     padding: 0;
-  }
-
-  .filter-bar {
-    grid-template-columns: 1fr;
   }
 
   .history-table-shell {
