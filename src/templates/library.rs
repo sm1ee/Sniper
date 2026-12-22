@@ -159,6 +159,27 @@ impl Manifest {
         self.passive_enabled.iter().any(|on| on == id)
             || self.auto_enabled.iter().any(|on| on == id)
     }
+
+    /// Lists each template turned on by what it is among `templates`, which a
+    /// new release, or a Sniper that reads them differently, can change: in
+    /// the other list it would show as on, do nothing, and not turn off. One
+    /// that is gone or cannot run any more is off.
+    fn keep_on(&mut self, templates: &[TemplateMeta]) {
+        let on: HashSet<String> = self
+            .passive_enabled
+            .drain(..)
+            .chain(self.auto_enabled.drain(..))
+            .collect();
+        for meta in templates.iter().filter(|meta| on.contains(&meta.id)) {
+            if meta.passive_supported {
+                self.passive_enabled.push(meta.id.clone());
+            } else if auto_capable(meta) {
+                self.auto_enabled.push(meta.id.clone());
+            }
+        }
+        self.passive_enabled.sort();
+        self.auto_enabled.sort();
+    }
 }
 
 /// What the auto scan sends: a template that cannot judge captured traffic
@@ -405,7 +426,7 @@ impl TemplateLibrary {
     }
 
     fn load_from_disk(&self) -> Result<()> {
-        let manifest = match fs::read(self.manifest_path()) {
+        let mut manifest = match fs::read(self.manifest_path()) {
             Ok(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
                 Ok(manifest) => manifest,
                 Err(_) => {
@@ -425,6 +446,7 @@ impl TemplateLibrary {
             Some(info) => self.read_or_rebuild_index(info)?,
             None => (BuiltIndex::default(), HashMap::new()),
         };
+        manifest.keep_on(&built.templates);
         self.install(manifest, built, helpers);
         self.rebuild_passive();
         self.remove_orphans();
@@ -822,16 +844,7 @@ impl TemplateLibrary {
             let _writer = self.writer.lock().unwrap();
             let mut manifest = self.loaded.read().unwrap().manifest.clone();
             manifest.library = Some(info);
-            // Ids a new release dropped are no longer listed; the rest stay on.
-            let ids: HashSet<&str> = built
-                .templates
-                .iter()
-                .map(|meta| meta.id.as_str())
-                .collect();
-            manifest
-                .passive_enabled
-                .retain(|id| ids.contains(id.as_str()));
-            manifest.auto_enabled.retain(|id| ids.contains(id.as_str()));
+            manifest.keep_on(&built.templates);
             crate::session::write_json(&self.manifest_path(), &manifest)?;
             self.compiled.lock().unwrap().clear();
             self.install(manifest, built, helpers);
@@ -2328,6 +2341,58 @@ mod tests {
         library.import_blocking(&without, Source::Import).unwrap();
         let status = library.status();
         assert_eq!((status.passive_enabled, status.auto_enabled), (0, 0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The box in the list turns a template off in the list of its kind, so one
+    // left in the other list would stay on, and nothing would run it.
+    #[test]
+    fn a_template_whose_kind_changes_stays_on_as_its_new_kind() {
+        let dir = std::env::temp_dir().join(format!("sniper-templates-{}", uuid::Uuid::new_v4()));
+        let first = library(&dir);
+        first.import_blocking(&release(), Source::Import).unwrap();
+        first.set_passive(&["example-detect".into()], true).unwrap();
+        first.set_auto(&["example-exposure".into()], true).unwrap();
+        let on = |library: &TemplateLibrary| {
+            let manifest = &library.loaded.read().unwrap().manifest;
+            (
+                manifest.passive_enabled.clone(),
+                manifest.auto_enabled.clone(),
+            )
+        };
+
+        // Each has the other's requests and matchers now.
+        let passive = PASSIVE.replace("example-detect", "example-exposure");
+        let active = ACTIVE.replace("example-exposure", "example-detect");
+        let swapped = archive(&[
+            ("nuclei-templates-1.1/http/detect.yaml", active.as_bytes()),
+            (
+                "nuclei-templates-1.1/http/exposure.yaml",
+                passive.as_bytes(),
+            ),
+        ]);
+        first.import_blocking(&swapped, Source::Import).unwrap();
+        let changed = (
+            vec!["example-exposure".to_string()],
+            vec!["example-detect".to_string()],
+        );
+        assert_eq!(on(&first), changed);
+        assert_eq!(first.passive_set().unwrap().len(), 1);
+
+        // As a manifest written before a new Sniper read the templates
+        // differently.
+        let written = fs::read_to_string(first.manifest_path()).unwrap();
+        let mut manifest: Manifest = serde_json::from_str(&written).unwrap();
+        std::mem::swap(&mut manifest.passive_enabled, &mut manifest.auto_enabled);
+        crate::session::write_json(&first.manifest_path(), &manifest).unwrap();
+        let second = library(&dir);
+        assert_eq!(on(&second), changed);
+
+        second.set_auto(&["example-detect".into()], false).unwrap();
+        let unsupported = DNS.replace("example-dns", "example-exposure");
+        let dropped = archive(&[("nuclei-templates-1.2/dns/dns.yaml", unsupported.as_bytes())]);
+        second.import_blocking(&dropped, Source::Import).unwrap();
+        assert_eq!(on(&second), (Vec::new(), Vec::new()));
         let _ = fs::remove_dir_all(dir);
     }
 
