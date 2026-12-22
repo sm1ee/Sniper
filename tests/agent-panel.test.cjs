@@ -306,6 +306,32 @@ test("a message that was held and refused is in its field again", async () => {
   assert.deepEqual([text.value, f.failures], ["Hello", ["The agent is still working."]]);
 });
 
+test("a new conversation starts without what was held for the old one", async () => {
+  const f = fixture(), text = f.get("agentText");
+  f.say([]);
+  text.value = "Now try it with the admin account";
+  text.fire("keydown", { key: "Enter" });
+  f.get("agentMore").fire("click");
+  f.menus.at(-1)[0].rows.find((row) => row.label === "New conversation").pick();
+  f.say([], { working: false });
+  await settle();
+  assert.deepEqual(f.posts(), [["/api/agent/new", { session_id: "s1" }]]);
+  assert.equal(text.value, "Now try it with the admin account");
+});
+
+test("a held message that is refused goes back to the session it was for", async () => {
+  const f = fixture({ refuse: { "/api/agent/message": "The agent is still working." } }), text = f.get("agentText");
+  f.say([]);
+  text.value = "Hello";
+  text.fire("keydown", { key: "Enter" });
+  f.say([], { working: false });
+  f.controller.show("s2");
+  await settle();
+  assert.equal(text.value, "");
+  f.controller.show("s1");
+  assert.equal(text.value, "Hello");
+});
+
 test("Ask agent opens the panel beside what it is about", () => {
   const f = fixture();
   f.app.pointedAt = { key: "r1", label: "#12 GET /a", request: 12 };

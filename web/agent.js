@@ -437,9 +437,14 @@
     function sendHeld() {
       const { words, at } = held.get(session) || {};
       if (!words || sending) return;
+      const owner = session;
       held.delete(session);
       render();
-      say(words, at).then((sent) => { if (!sent) takeBack(words); });
+      say(words, at).then((sent) => {
+        if (sent) return;
+        if (owner === session) takeBack(words);
+        else drafts.set(owner, [words, drafts.get(owner)].filter(Boolean).join("\n\n"));
+      });
     }
 
     // Back into the field, before what is there.
@@ -505,7 +510,7 @@
       });
       return [may, { label: "Subagents", rows: [row("Off", false), row("On", true)] }];
     }
-    const moreMenu = () => [{ rows: [{ label: "New conversation", pick: () => tell("new") }] }];
+    const moreMenu = () => [{ rows: [{ label: "New conversation", pick: () => { takeBack(); tell("new"); } }] }];
     for (const [id, sections] of [["agentMode", modeMenu], ["agentMore", moreMenu], ["agentEffort", effortMenu]]) {
       $(id).addEventListener("click", (event) => {
         // The document closes a menu on any click that reaches it.
