@@ -2112,7 +2112,9 @@ function bindEvents() {
     paneMenuOpen = (event, target) => {
       paneContextMenuTarget = target;
       for (const button of paneCtx.querySelectorAll?.("[data-pane-action]") || []) {
-        const reason = target.kind === "retained-packet" ? packetActionReason(target, button.dataset.paneAction) : "";
+        const reason = target.kind === "retained-packet" ? packetActionReason(target, button.dataset.paneAction)
+          : button.dataset.paneAction === "send-to-fuzzer" && isWebSocketUpgradeRecord(target.record)
+            ? "The Fuzzer cannot send a WebSocket upgrade" : "";
         button.disabled = !!reason;
         button.title = reason;
       }
@@ -2143,6 +2145,22 @@ function bindEvents() {
         paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()));
       });
     });
+    // These panes hold the record they show, and the menu acts on that one: a
+    // Replay response outlives its row in History, and a handshake has none.
+    for (const [views, shownRecord] of [
+      [[els.fuzzerDetailReqCM, els.fuzzerDetailResCM], () => state._fuzzerDetailRecord],
+      [[els.replayResponseCM], () => getActiveReplayTab()?.responseRecord],
+      [[els.websocketHandshakeCM], () => state.selectedWebsocketRecord && { ...state.selectedWebsocketRecord, method: "GET" }],
+    ]) {
+      for (const view of views) {
+        view?.addEventListener("contextmenu", (e) => {
+          const record = shownRecord();
+          if (!record) return;
+          e.preventDefault();
+          paneMenuOpen(e, createTransactionRecordMenuTarget(record.id, currentSessionId(), record));
+        });
+      }
+    }
     document.addEventListener("click", () => {
       paneCtx.classList.add("hidden");
       paneContextMenuTarget = null;
@@ -6884,11 +6902,11 @@ async function loadTransactionRecordById(id, sessionId = currentSessionId()) {
   return record;
 }
 
-function createTransactionRecordMenuTarget(id, sessionId = currentSessionId()) {
+function createTransactionRecordMenuTarget(id, sessionId = currentSessionId(), record = null) {
   const target = {
     id,
     sessionId,
-    record: state.selectedRecord?.id === id ? state.selectedRecord : null,
+    record: record || (state.selectedRecord?.id === id ? state.selectedRecord : null),
     loadPromise: null,
     loadError: null,
     clipboardSessionGeneration: state._recordClipboardSessionGeneration || 0,

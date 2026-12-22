@@ -25,6 +25,8 @@ function fixture(cached = false, surface = 'requestView') {
   // The Findings detail's panes, and the button that holds the record its finding is about.
   for(const key of ['findingsReqCM','findingsResCM'])f.els[key]=element();
   f.els.findingsDetailJump=element({recordId:record.id});
+  // The panes that hold the record they show themselves.
+  for(const key of ['fuzzerDetailReqCM','fuzzerDetailResCM','replayResponseCM','websocketHandshakeCM'])f.els[key]=element();
   const oldGetElement=f.document.getElementById;f.document.getElementById=id=>id==='paneContextMenu'?pane:oldGetElement(id);
   f.document.addEventListener=doc.addEventListener;
   Object.assign(c,{URLSearchParams,window:{...c.window,innerWidth:1000,innerHeight:800},
@@ -108,6 +110,42 @@ for(const surface of ['findingsReqCM','findingsResCM'])test(`${surface} opens th
   const g=fixture(false,surface);delete g.els.findingsDetailJump.dataset.recordId;
   let kept=0;g.els[surface].dispatch('contextmenu',{preventDefault(){kept++;}});
   assert.equal(kept,0);assert.equal(g.pane.classList.contains('hidden'),true);
+});
+// So do a Fuzzer result, the response of a Replay tab and a captured handshake.
+// They hold the record they show, so the menu reads nothing: a Replay response
+// outlives its row in History.
+const held={
+  fuzzerDetailReqCM:f=>{f.state._fuzzerDetailRecord={...record};},
+  fuzzerDetailResCM:f=>{f.state._fuzzerDetailRecord={...record};},
+  replayResponseCM:f=>{f.a.responseRecord={...record};},
+};
+for(const [surface,show] of Object.entries(held))test(`${surface} opens the pane menu for the record it shows`,async()=>{
+  const f=fixture(false,surface);f.state.selectedId=null;f.state.selectedRecord=null;
+  let kept=0;f.els[surface].dispatch('contextmenu',{preventDefault(){kept++;}});
+  assert.equal(kept,0,'nothing is shown yet');assert.equal(f.pane.classList.contains('hidden'),true);
+  show(f);
+  let prevented=0;
+  f.els[surface].dispatch('contextmenu',{clientX:10,clientY:10,preventDefault(){prevented++;}});
+  assert.equal(prevented,1,"the webview's own menu stays away");assert.equal(f.pane.classList.contains('hidden'),false);
+  f.click();await tick();
+  assert.equal(f.requests.length,0);assert.equal(successful(f),true);
+});
+test('a captured handshake opens the pane menu, and goes to a WebSocket tab in Replay',async()=>{
+  const f=fixture(false,'websocketHandshakeCM'),opened=[];f.state.selectedId=null;f.state.selectedRecord=null;
+  Object.assign(f.c,{createWsReplayTab:seed=>opened.push(seed),authorityToTargetState:host=>({host,port:''}),normalizePortValue:Number,
+    normalizedHeaders:headers=>headers||[],headerNameEquals:(header,name)=>header.name.toLowerCase()===name,
+    headerValueContainsToken:(value,token)=>value.toLowerCase().includes(token)});
+  f.state.selectedWebsocketRecord={id:'socket-a',scheme:'https',host:'example.com',path:'/live',status:101,frames:[],
+    request:{headers:[{name:'Upgrade',value:'websocket'},{name:'Connection',value:'Upgrade'}]},response:{headers:[]}};
+  const buttons=['copy-as-curl','send-to-replay','send-to-fuzzer'].map(paneAction=>element({paneAction}));
+  f.pane.querySelectorAll=()=>buttons;
+  f.open();
+  assert.equal(f.pane.classList.contains('hidden'),false);
+  // The Fuzzer sends HTTP requests: an upgrade there can only fail.
+  assert.deepEqual(buttons.map(button=>button.disabled),[false,false,true]);assert.ok(buttons[2].title);
+  f.click();await tick();
+  assert.equal(f.requests.length,0);assert.deepEqual(f.errors,[]);
+  assert.deepEqual(opened.map(({scheme,host,port,path})=>({scheme,host,port,path})),[{scheme:'wss',host:'example.com',port:443,path:'/live'}]);
 });
 for(const surface of ['requestView','responseView'])for(const stage of ['fetch','JSON']) {
   for(const change of ['session B','ABA','same-session reset'])for(const outcome of ['success','failure'])test(`${surface} ${stage} ${outcome} retires after ${change}`,async()=>{
