@@ -229,6 +229,49 @@ async fn proxy_streams_open_upstream_response_before_eof() {
     upstream_handle.abort();
 }
 
+// A download shows how far it is only when the client is told the length.
+#[tokio::test]
+async fn a_streamed_response_keeps_the_length_the_upstream_gave() {
+    let (_state, proxy_addr, proxy_handle) = start_proxy("response-length").await;
+    for (answer, length, body) in [
+        ("Content-Length: 5\r\n\r\nworld", Some(5), "world"),
+        // The chunks count, not the length beside them.
+        (
+            "Transfer-Encoding: chunked\r\nContent-Length: 999\r\n\r\n5\r\nworld\r\n0\r\n\r\n",
+            None,
+            "5\r\nworld\r\n0\r\n\r\n",
+        ),
+        // Cut off: the client can tell, as it could without Sniper.
+        ("Content-Length: 10\r\n\r\nworld", Some(10), "world"),
+    ] {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let _ = socket.read(&mut [0_u8; 1024]).await;
+            let answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{answer}");
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let request = format!(
+            "GET http://{upstream_addr}/file HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        let _ = stream.read_to_end(&mut received).await;
+        let received = String::from_utf8_lossy(&received).to_ascii_lowercase();
+        let (head, rest) = received.split_once("\r\n\r\n").unwrap();
+        let given = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map(|value| value.parse().unwrap());
+        assert_eq!(given, length, "{answer:?}: {head}");
+        assert_eq!(head.contains("chunked"), length.is_none(), "{head}");
+        assert_eq!(rest, body, "{answer:?}");
+    }
+    proxy_handle.abort();
+}
+
 #[tokio::test]
 async fn flush_pending_persists_waits_for_streaming_body_pump_store() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1171,7 +1214,7 @@ async fn plain_http_through_connect_is_recorded_as_http() {
         .unwrap();
     let response = String::from_utf8_lossy(&response);
     assert!(
-        response.starts_with("HTTP/1.1 200") && response.contains("\r\nworld\r\n"),
+        response.starts_with("HTTP/1.1 200") && response.ends_with("\r\n\r\nworld"),
         "{response}"
     );
 

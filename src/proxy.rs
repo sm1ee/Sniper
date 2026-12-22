@@ -2722,10 +2722,13 @@ fn rebuild_response(
     response
 }
 
+/// `length` is the body's, where the upstream's framing gave it. Without it the
+/// client gets chunks, and a download cannot show how far it is.
 fn rebuild_streaming_response(
     headers: HeaderMap,
     status: StatusCode,
     body: Body,
+    length: Option<u64>,
     request_method: &str,
 ) -> Response<Body> {
     let mut sanitized = headers;
@@ -2739,7 +2742,11 @@ fn rebuild_streaming_response(
             sanitized.insert(CONTENT_LENGTH, value);
         }
     } else {
+        // Not the header: beside chunks it can name another length.
         sanitized.remove(CONTENT_LENGTH);
+        if let Some(length) = length {
+            sanitized.insert(CONTENT_LENGTH, HeaderValue::from(length));
+        }
     }
 
     let wire_body = if response_must_not_include_body(status, request_method) {
@@ -5767,14 +5774,16 @@ async fn execute_streaming_http_exchange(
                     response_headers,
                     status,
                     Body::empty(),
+                    None,
                     &method_text,
                 );
             }
 
             let mut context = context;
             context.insert_provisional_record().await;
+            let length = response.content_length();
             let body = stream_upstream_response_body(response, context);
-            rebuild_streaming_response(response_headers, status, body, &method_text)
+            rebuild_streaming_response(response_headers, status, body, length, &method_text)
         }
         Err(error) => {
             let message = format!(
@@ -13432,6 +13441,7 @@ mod tests {
             headers,
             StatusCode::RESET_CONTENT,
             Body::from("illegal"),
+            Some(7),
             "GET",
         );
 
