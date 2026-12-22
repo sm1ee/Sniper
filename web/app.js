@@ -27515,6 +27515,28 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   }
   state.historyColumnWidths = sanitizeHistoryColumnWidths(snapshot?.history_column_widths);
   state.historyColumnOrder = sanitizeHistoryColumnOrder(snapshot?.history_column_order);
+function textSizeStep(event) {
+  if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.altKey) return 0;
+  const is = (keys, codes) => keys.includes(event.key) || codes.includes(event.code);
+  return is(["+", "="], ["Equal", "NumpadAdd"]) ? 1 : is(["-", "_"], ["Minus", "NumpadSubtract"]) ? -1 : 0;
+}
+
+function changeTextSize(step) {
+  const sizePx = clamp(state.displaySettings.sizePx + step, 8, 20);
+  if (!displaySettingsReady || sizePx === state.displaySettings.sizePx) return;
+  state.displaySettings = { ...state.displaySettings, sizePx };
+  applyDisplaySettingsState();
+  hydrateDisplaySettingsForm({ preserveDraft: true });
+  scheduleUiSettingsSave();
+}
+
+document.addEventListener("keydown", (event) => {
+  const step = event.defaultPrevented ? 0 : textSizeStep(event);
+  if (!step) return;
+  event.preventDefault();
+  changeTextSize(step);
+});
+
   state.query = sanitizeHttpQuery(snapshot?.http_query);
   state.method = sanitizeHttpMethod(snapshot?.http_method);
   state.sortKey = sanitizeHttpSortKey(snapshot?.http_sort_key);
@@ -33568,6 +33590,8 @@ function closeInterceptContextMenu() {
   interceptContextMenuTargetId = null;
   interceptContextMenuClipboardOwner = null;
 }
+  plus: "+",
+  minus: "\u2212",
 
 // A held request is not a transaction yet, so the history menu's record loader
 // does not apply. The export helpers all read a transaction shape, so the
@@ -33609,6 +33633,8 @@ function runInterceptMenuAction(action, interceptId, clipboardOwner = createReco
     .then((intercept) => {
       if (!clipboardOwner()) return;
       if (action === "send-to-replay") {
+    ["shift+mod+plus", "Larger text"],
+    ["shift+mod+minus", "Smaller text"],
         // Deliberately no sourceTransactionId: the id belongs to the intercept
         // queue, and replay would reject a send that cites it as a capture.
         const request = cloneEditableRequest(intercept.request);
@@ -36118,9 +36144,9 @@ const sniperCMTheme = CM.EditorView.theme({
   ".tok-meta":         { color: "var(--token-info-color, #b89f7c)" },
   ".tok-kw":           { color: "var(--token-info-color, #c9a96e)" },
   /* ── Hex view tokens ── */
-  ".tok-hex-offset":   { color: "var(--token-info-color, #c9a96e)", display: "inline-block", width: "70px", paddingRight: "12px", overflow: "hidden", verticalAlign: "top", whiteSpace: "pre", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px" },
-  ".tok-hex-bytes":    { color: "var(--token-string-color, #e8e8e8)", display: "inline-block", width: "355px", paddingRight: "8px", overflow: "hidden", verticalAlign: "top", whiteSpace: "pre", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px" },
-  ".tok-hex-ascii":    { color: "var(--token-plain-color, #cdd2da)", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px" },
+  ".tok-hex-offset":   { color: "var(--token-info-color, #c9a96e)", display: "inline-block", width: "6.37em", paddingRight: "12px", overflow: "hidden", verticalAlign: "top", whiteSpace: "pre", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "var(--font-sm)" },
+  ".tok-hex-bytes":    { color: "var(--token-string-color, #e8e8e8)", display: "inline-block", width: "32.3em", paddingRight: "8px", overflow: "hidden", verticalAlign: "top", whiteSpace: "pre", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "var(--font-sm)" },
+  ".tok-hex-ascii":    { color: "var(--token-plain-color, #cdd2da)", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "var(--font-sm)" },
   /* ── Diff view tokens ── */
   ".tok-diff-added":   { color: "var(--success, #50c878)", background: "rgba(80, 200, 120, 0.12)" },
   ".tok-diff-removed": { color: "var(--danger, #e05252)", background: "rgba(200, 80, 80, 0.12)", textDecoration: "line-through" },
@@ -36861,8 +36887,8 @@ function createBaseExtensions(options = {}) {
     exts.push(hexDecoPlugin);
     // Match non-CM hex font exactly
     exts.push(CM.EditorView.theme({
-      ".cm-content": { fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px", lineHeight: "1.48" },
-      ".cm-line": { fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px" },
+      ".cm-content": { fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "var(--font-sm)", lineHeight: "1.48" },
+      ".cm-line": { fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "var(--font-sm)" },
     }));
   }
   if (options.diffHighlight) exts.push(diffDecoPlugin);
