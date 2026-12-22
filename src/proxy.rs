@@ -4445,6 +4445,14 @@ async fn forward_websocket_request(
         )
         .await;
     let original_request_capture = ws_intercept_original.or(match_replace_original);
+    // Intercept or a rule may have changed where it goes, as for HTTP.
+    if original_request_capture.is_some() {
+        if let Some(refusal) =
+            check_post_mutation_guards(&state, &session, peer_addr.ip(), &forwarded_request).await
+        {
+            return refusal;
+        }
+    }
     if let Some(refusal) = refuse_outside_scope(
         &state,
         &session,
@@ -7073,7 +7081,9 @@ async fn check_post_mutation_guards(
             ));
         }
     };
-    if remote_client_reaches_guarded(state, peer_ip, &dialed_uri).await {
+    if remote_client_reaches_guarded(state, peer_ip, &dialed_uri).await
+        || remote_client_reaches_relay(state, session, peer_ip, &dialed_uri).await
+    {
         return Some(text_response_for_method(
             StatusCode::FORBIDDEN,
             REMOTE_GUARDED_MESSAGE.to_string(),
@@ -7104,7 +7114,9 @@ async fn check_post_mutation_guards(
             .path_and_query("/")
             .build()
         {
-            if remote_client_reaches_guarded(state, peer_ip, &host_uri).await {
+            if remote_client_reaches_guarded(state, peer_ip, &host_uri).await
+                || remote_client_reaches_relay(state, session, peer_ip, &host_uri).await
+            {
                 return Some(text_response_for_method(
                     StatusCode::FORBIDDEN,
                     REMOTE_GUARDED_MESSAGE.to_string(),
@@ -13893,7 +13905,79 @@ mod tests {
             .expect("remote client targeting UI must be refused");
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
+        // 4. The same for the port of a relay that listens on this machine.
+        let _relay = state
+            .own_listeners()
+            .guard_capture_listener("127.0.0.1:18942".parse().unwrap());
+        let mut relay_req = ui_req.clone();
+        relay_req.host = "localhost:18942".into();
+        let res = check_post_mutation_guards(&state, &session, remote_peer, &relay_req)
+            .await
+            .expect("remote client targeting a relay must be refused");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let local = check_post_mutation_guards(&state, &session, local_peer, &relay_req).await;
+        assert!(local.is_none());
+
         drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // An upgrade goes out on its own path. A rule that changes the host must
+    // not lead another machine to the UI there either.
+    #[tokio::test]
+    async fn an_upgrade_that_a_rule_sends_elsewhere_is_checked_again() {
+        let ui = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ui_addr = ui.local_addr().unwrap();
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-proxy-ws-guard-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(crate::config::AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr,
+                max_entries: 32,
+                max_transaction_entries: 32,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let session = state.session().await;
+        let rule = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "enabled": true, "description": "Elsewhere",
+            "scope": "request", "target": "header_value",
+            "search": "example.com", "replace": ui_addr.to_string(),
+            "regex": false, "case_sensitive": false,
+        }))
+        .unwrap();
+        session.match_replace.replace_all(vec![rule]).await;
+
+        let mut request = http::Request::get("http://example.com/api/events")
+            .header("host", "example.com")
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .body(())
+            .unwrap();
+        let on_upgrade = hyper::upgrade::on(&mut request);
+        let uri = request.uri().clone();
+        let forwarding = forward_websocket_request(
+            request.into_parts().0,
+            Bytes::new(),
+            uri,
+            on_upgrade,
+            state.clone(),
+            session,
+            "198.51.100.42:5000".parse().unwrap(),
+            Utc::now(),
+            Instant::now(),
+            false,
+        );
+        tokio::select! {
+            response = forwarding => assert_eq!(response.status(), StatusCode::FORBIDDEN),
+            _ = ui.accept() => panic!("the UI was dialed"),
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(data_dir);
     }
