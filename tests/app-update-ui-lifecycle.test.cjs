@@ -118,6 +118,8 @@ function fixture() {
   const timers = new Map();
   const timerHistory = [];
   const opened = [];
+  const flushes = [];
+  const toasts = [];
   let now = 0;
   let nextTimerId = 1;
   const state = {
@@ -154,6 +156,11 @@ function fixture() {
     window: { open(...args) { opened.push(args); } },
     sanitizeActiveTool: value => value,
     scheduleUiSettingsSave() { throw new Error("Persistence is outside this inert fixture"); },
+    async flushBeforeNativeClose(options) {
+      flushes.push(options);
+      if (context.unsaved) throw new Error(context.unsaved);
+    },
+    showToast: (text) => toasts.push(text),
   });
   for (const pattern of [
     /^const UPDATE_STEPS = new Set\(\[[^]*?^\]\);/m,
@@ -184,6 +191,7 @@ function fixture() {
   async function start() {
     const stream = syntheticProgressStream();
     const task = context.performSelfUpdate();
+    await nextTurn();
     resolve(requests.length - 1, stream);
     await nextTurn();
     return { task, stream };
@@ -192,7 +200,7 @@ function fixture() {
     attempt.stream.event({ step: `error: ${reason}` });
     await attempt.task;
   }
-  return { context, button, state, requests, timers, timerHistory, opened, advance, resolve, start, fail };
+  return { context, button, state, requests, timers, timerHistory, opened, flushes, toasts, advance, resolve, start, fail };
 }
 
 function assertUpdating(fixture) {
@@ -336,9 +344,39 @@ test("backend ASCII-ellipsis install, verify, and restart steps spin the ring af
   assert.equal(f.timers.size, 0);
 });
 
+test("unsaved work is saved before an update starts and again before the app exits", async () => {
+  const f = fixture();
+  const attempt = await f.start();
+  assert.equal(f.flushes.length, 1);
+  // What is typed during the download is saved while the server still takes it.
+  attempt.stream.event({ step: "Downloading update...", percent: 42 });
+  await nextTurn();
+  assert.equal(f.flushes.length, 1);
+  attempt.stream.event({ step: "Installing update..." });
+  await nextTurn();
+  attempt.stream.event({ step: "Verifying signature..." });
+  await nextTurn();
+  // An update can still fail, so no connection of the person's is closed for it.
+  assert.deepEqual(Array.from(f.flushes, (options) => options.closing), [false, false, false]);
+  attempt.stream.event({ step: "Restarting..." });
+  attempt.stream.end();
+  await attempt.task;
+  assert.equal(f.flushes.length, 3);
+});
+
+test("an update does not start over work that cannot be saved, and says so", async () => {
+  const f = fixture();
+  f.context.unsaved = "Finish or cancel the note edit before closing again.";
+  await f.context.performSelfUpdate();
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.button.textContent, "Failed");
+  assert.deepEqual(f.toasts, ["Did not update. Finish or cancel the note edit before closing again."]);
+});
+
 test("duplicate click while fetch is pending sends one synthetic POST", async () => {
   const f = fixture();
   const pending = f.context.performSelfUpdate();
+  await nextTurn();
   await f.context.performSelfUpdate();
   assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].url, "/api/self-update");
@@ -373,6 +411,7 @@ test("server failure is retryable and resets its presentation after four seconds
 test("HTTP start failure exposes the response error and remains retryable", async () => {
   const f = fixture();
   const pending = f.context.performSelfUpdate();
+  await nextTurn();
   f.requests[0].resolve(new Response("Synthetic start refused", { status: 500 }));
   await pending;
   assert.equal(f.button.textContent, "Failed");
@@ -385,6 +424,7 @@ test("HTTP start failure exposes the response error and remains retryable", asyn
 test("fetch failure resets without automatically retrying", async () => {
   const f = fixture();
   const pending = f.context.performSelfUpdate();
+  await nextTurn();
   f.requests[0].reject(new Error("Synthetic fetch failure"));
   await pending;
   assert.equal(f.button.title, "Synthetic fetch failure");
@@ -477,6 +517,7 @@ test("a superseded failure callback cannot enable a third duplicate POST", async
   const second = await f.start();
   oldTimer.callback();
   const third = f.context.performSelfUpdate();
+  await nextTurn();
   if (f.requests.length === 3) f.resolve(2);
   await third;
   second.stream.end();

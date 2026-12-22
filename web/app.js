@@ -3573,6 +3573,10 @@ async function performSelfUpdate() {
       show(data.percent);
     } else if (UPDATE_STEPS.has(normalizedStep)) {
       show(null, normalizedStep);
+      // What was written during the download, while the server still takes it.
+      if (normalizedStep === "Installing update…" || normalizedStep === "Verifying signature…") {
+        flushBeforeNativeClose({ closing: false }).catch((error) => console.error("Failed to save before the update:", error));
+      }
     }
     return true;
   };
@@ -3585,6 +3589,12 @@ async function performSelfUpdate() {
   show(null);
 
   try {
+    // The server ends the app when the update is ready, without the save and
+    // the questions of a quit.
+    await flushBeforeNativeClose({ closing: false }).catch((error) => {
+      showToast(`Did not update. ${error.message}`, "error", 8000);
+      throw error;
+    });
     const response = await fetch("/api/self-update", { method: "POST" });
     await requireOkResponse(response, "Failed to start update.");
     if (!response.body) {
@@ -5113,12 +5123,14 @@ async function drainWsReplayFramesBeforeHidden() {
   }
 }
 
-async function flushBeforeNativeClose() {
+// Saves what the window alone holds, and throws for what it cannot save. An
+// app that may stay open keeps its WebSocket connections.
+async function flushBeforeNativeClose({ closing = true } = {}) {
   await flushAllPendingAnnotations();
   await flushProxySettingsSaveBeforeClose();
   await flushSequenceDraft({ preserveSelection: true });
   syncReplayDraftsBeforeWorkspaceClose();
-  await flushWsReplayTabsBeforeClose();
+  if (closing) await flushWsReplayTabsBeforeClose();
   await flushWorkspaceState();
   window.clearTimeout(uiSettingsSaveTimer);
   uiSettingsSaveTimer = null;
