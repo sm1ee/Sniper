@@ -114,6 +114,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 | **Sessions** | 기록·스코프·상태를 분리한 작업 공간. 모든 도구 옆 목록에서 클릭 한 번으로 전환하고 수신 포트, 보류 요청, 실행 중·완료된 작업을 바로 본다. 세션마다 전용 프록시 포트, 전용 브라우저, TCP 리스너를 따로 띄워 동시에 캡처한다. 그룹·고정·정렬과 행 하단 표시 항목(도메인, 마지막 캡처, 생성 시각, 요청 수)을 고를 수 있다 |
 | **Scope** | 캡처된 호스트·경로 옆에서 호스트·와일드카드 필터를 관리한다 |
 | **Map** | 캡처된 오리진, 오리진 간 관계, API 구조를 패시브로 그리는 Service Map |
+| **Agent** | 설치된 Claude Code나 Codex를 세션 옆 패널에서 실행. 트래픽을 읽고 Replay에 요청을 준비하며, 전송은 건마다 허용하거나 Scope 안에서만 맡김([가이드](../integrations/agent-panel.md)) |
 | **Themes** | 다크 7종, 라이트 5종(총 12종) |
 | **CLI** | 스크립트 자동화를 위한 JSON 중심 `sniper-cli` |
 | **AI Skills** | `sniper-cli` 기반 Claude Code·Codex 스킬 |
@@ -212,6 +213,7 @@ sniper-cli skills install --all --yes
 | [에이전트 하네스 안의 Sniper](../ko/guides/agent-harness.md) | 하네스에서 Sniper가 맡는 역할과 데이터 경계 |
 | [Claude Code에서 Sniper 쓰기](../ko/integrations/claude-code.md) | 스킬 설치, 동작 확인, 요청 예시 |
 | [Codex에서 Sniper 쓰기](../ko/integrations/codex.md) | Codex용 설치·사용법 및 차이점 |
+| [Agent panel](../integrations/agent-panel.md) | 세션 옆에서 쓰는 Claude Code·Codex: 전송 범위, 외부로 나가는 데이터(영어) |
 | [디코드 미리보기](../decoded-preview.md) | 편집기를 벗어나지 않고 인코딩된 토큰 읽기 (영문) |
 | [아키텍처](../ko/architecture.md) | 설계 이유, 기술 스택, 모듈 배치 |
 | [기여 가이드](../../AGENTS.md) | 빌드, 테스트, 지켜야 할 불변식 (영문) |

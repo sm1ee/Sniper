@@ -140,6 +140,7 @@ Defaults: the proxy on `127.0.0.1:8080`, the headless server's UI on `127.0.0.1:
 | **Sessions** | Separate workspaces, each with its own records, scope and state, listed beside every tool: one click shows a session, and its row shows where it receives from, held requests and running or finished jobs. A session can capture through a proxy port of its own while the others capture too, with its own browser and TCP listeners. The list groups, pins and sorts sessions, and you choose what a row shows under the name: domains, last capture, created, requests |
 | **Scope** | Host and wildcard filters beside the captured hosts and paths |
 | **Map** | A passive Service Map of captured origins, how they relate, and the APIs they serve |
+| **Agent** | Runs your Claude Code or Codex in a panel beside the session. It reads the traffic and prepares requests in Replay; you allow each send, or let it send inside Scope ([guide](docs/integrations/agent-panel.md)) |
 | **Themes** | 12 themes: 7 dark, 5 light |
 | **CLI** | `sniper-cli`, JSON-first automation for scripts |
 | **AI Skills** | Claude Code and Codex skills built on `sniper-cli` |
@@ -248,6 +249,7 @@ CLI contract.
 | [Sniper in an agent harness](docs/guides/agent-harness.md) | Which part of a harness Sniper is, and what goes in and out |
 | [Using Sniper from Claude Code](docs/integrations/claude-code.md) | Installing the skill, checking that it works, what to ask for |
 | [Using Sniper from Codex](docs/integrations/codex.md) | The same, for Codex |
+| [Agent panel](docs/integrations/agent-panel.md) | Claude Code or Codex beside a session: what it may send, what leaves your computer |
 | [Decoded value preview](docs/decoded-preview.md) | Reading an encoded token without leaving the editor |
 | [Architecture](docs/architecture.md) | Why it is built this way, the tech stack, and where each part lives |
 | [Contributing](AGENTS.md) | Build, test, and the invariants to not break |

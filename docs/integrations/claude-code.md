@@ -6,6 +6,9 @@ Claude Code drives Sniper through [`sniper-cli`](../guides/cli.md), not the
 UI. A bundled skill teaches it the commands, that writes need `--dry-run` before
 `--yes`, and that captures carry real credentials.
 
+To ask Claude Code from inside Sniper instead, use the
+[agent panel](agent-panel.md). It needs no skill.
+
 ## Install the skill
 
 ```bash

@@ -52,6 +52,7 @@ flowchart LR
 - `src/intercept.rs`, `src/match_replace.rs`: 요청 인터셉트 대기열과 Match & Replace 규칙.
 - `src/fuzzer.rs`, `src/websocket.rs`: payload 퍼저 엔진과 WebSocket 캡처.
 - `src/tcp_capture.rs`, `web/tcp-capture.js`: TCP·UDP 릴레이. 세션별 리스너가 루프백 또는 허용된 외부 기기에서 대상 하나로 트래픽을 중계하며 Sniper CA로 TLS 복호화도 한다. 프록시는 TLS도 HTTP도 아닌 CONNECT 터널과 패스스루 터널을 여기로 넘긴다(`src/proxy.rs`의 `serve_connect_tunnel`). 양방향 읽기를 상한이 있는 미리보기로 기록하고 Intercept로 읽기 구간을 잡는다. 대화 재전송을 지원하며 연결당 파일 하나를 세션의 `tcp-history/` 아래에 저장한다.
+- `src/agent.rs`, `src/agent/run.rs`, `web/agent.js`: 세션 옆에서 도는 에이전트. 설치된 Claude Code나 Codex를 자체 도구를 끈 채로 실행하고, 에이전트는 그 실행 전용 토큰으로 `sniper-cli mcp`를 거쳐서만 Sniper에 접근한다. 전송 여부는 세션 설정, Scope, 사용자의 답으로 서버가 정하고 보내기 직전에 다시 확인한다([Agent panel](../integrations/agent-panel.md)).
 - `src/service_map*.rs`, `web/service-map.js`: 보존된 기록을 요청 시 계산해 보여 주는 Service Map. 네트워크 탐색을 일으키지 않고 영구 인덱스도 두지 않는다([Service Map](../integrations/service-map.md)).
 - `src/api.rs`: 목록·상세 API, 내장 UI, 루트 CA 다운로드, 비-루프백 UI 리스너 인증.
 - `src/bin/sniper-desktop.rs`: 프록시와 UI 리스너를 한 프로세스에서 띄우고 네이티브 창에 UI를 연다.

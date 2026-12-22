@@ -114,6 +114,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 | **Sessions** | 独立工作区，各自保存记录、Scope 和状态，常驻各工具左侧：单击即可切换查看，行内显示流量来源、待处理拦截数以及运行中或已完成的任务。单个会话可启用独立代理端口，与其他会话并行抓包，并拥有独立的浏览器和 TCP 监听器。列表支持分组、置顶和排序，行名称下方可自选展示内容：域名、最后捕获时间、创建时间、请求数 |
 | **Scope** | 在已捕获主机与路径旁配置主机和通配符过滤规则 |
 | **Map** | 基于已捕获流量被动构建 Service Map，呈现各源站、关联关系与提供的 API |
+| **Agent** | 在会话旁的面板中运行已安装的 Claude Code 或 Codex。它读取流量并在 Replay 中准备请求；每次发送由你批准，或仅允许其在 Scope 内发送（[指南](../integrations/agent-panel.md)） |
 | **Themes** | 12 套主题：7 套深色，5 套浅色 |
 | **CLI** | `sniper-cli`，面向脚本的 JSON 优先命令行接口 |
 | **AI Skills** | 基于 `sniper-cli` 的 Claude Code 与 Codex 技能 |
@@ -212,6 +213,7 @@ sniper-cli skills install --all --yes
 | [在 Agent Harness 中使用 Sniper](../zh-cn/guides/agent-harness.md) | Sniper 在 Agent Harness 中的定位以及数据边界 |
 | [在 Claude Code 中使用 Sniper](../zh-cn/integrations/claude-code.md) | 安装技能、验证生效以及常用提问方式 |
 | [在 Codex 中使用 Sniper](../zh-cn/integrations/codex.md) | 面向 Codex 的配置与用法 |
+| [Agent panel](../integrations/agent-panel.md) | 会话旁的 Claude Code / Codex：可发送的范围、离开本机的数据（英文） |
 | [解码值预览](../decoded-preview.md) | 无需离开编辑器直接查看编码后的 token |
 | [架构设计](../zh-cn/architecture.md) | 设计动机、技术栈与各模块职责 |
 | [参与贡献](../../AGENTS.md) | 构建、测试以及不能破坏的不变量 |

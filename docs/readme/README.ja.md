@@ -114,6 +114,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 | **Sessions** | 記録・スコープ・状態を分離したワークスペース。全ツールの横に一覧表示し、ワンクリックで切り替え。各行に受信元、保留リクエスト、実行中・完了ジョブを表示。セッション固有のプロキシポート・ブラウザ・TCPリスナーで他セッションと並行キャプチャ可能。グループ化、ピン留め、並び替え、行下部の表示項目（ドメイン、最終キャプチャ、作成日時、リクエスト数）の選択に対応 |
 | **Scope** | キャプチャ済みホスト・パスの横でホストとワイルドカードフィルタを管理 |
 | **Map** | キャプチャ済みオリジン、相互関係、提供APIをまとめるパッシブService Map |
+| **Agent** | インストール済みのClaude CodeまたはCodexをセッション横のパネルで実行。トラフィックを読み、Replayにリクエストを用意します。送信は1件ずつ許可するか、Scope内に限って任せます（[ガイド](../integrations/agent-panel.md)） |
 | **Themes** | 全12テーマ（ダーク7種、ライト5種） |
 | **CLI** | スクリプト自動化向けのJSONファーストCLI `sniper-cli` |
 | **AI Skills** | `sniper-cli` 上で動作するClaude CodeおよびCodex向けスキル |
@@ -212,6 +213,7 @@ sniper-cli skills install --all --yes
 | [エージェントハーネスでのSniper](../ja/guides/agent-harness.md) | ハーネス内でのSniperの役割と入出力の境界 |
 | [Claude CodeからのSniper利用](../ja/integrations/claude-code.md) | スキルの導入、動作確認、依頼例 |
 | [CodexからのSniper利用](../ja/integrations/codex.md) | Codexでの同手順と差分 |
+| [Agent panel](../integrations/agent-panel.md) | セッション横で使うClaude Code・Codex：送信できる範囲、外部へ出るデータ（英語） |
 | [デコード値プレビュー](../decoded-preview.md) | エディタを離れずにエンコード済みトークンを確認 |
 | [アーキテクチャ](../ja/architecture.md) | 設計方針、技術スタック、各モジュールの役割 |
 | [コントリビューション](../../AGENTS.md) | ビルド、テスト、守るべき不変条件 |
