@@ -392,6 +392,57 @@ async fn replay_rejects_short_edited_body_from_truncated_capture_even_when_flag_
     assert!(error.to_string().contains("truncated at the preview cap"));
 }
 
+// Clear history left the Replay tabs made from it, and none of them could be
+// sent any more.
+#[tokio::test]
+async fn replay_sends_a_draft_whose_captured_record_was_cleared() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let upstream_app = Router::new().fallback(|body: String| async move { body });
+    let upstream_handle = tokio::spawn(async move {
+        axum::serve(upstream, upstream_app).await.unwrap();
+    });
+    let config = AppConfig {
+        proxy_addr: "127.0.0.1:0".parse().unwrap(),
+        ui_addr: "127.0.0.1:0".parse().unwrap(),
+        max_entries: 100,
+        max_transaction_entries: 100,
+        body_preview_bytes: 4096,
+        data_dir: std::env::temp_dir().join(format!(
+            "sniper-test-regression-replay-cleared-source-{}",
+            Uuid::new_v4()
+        )),
+    };
+    let state = Arc::new(AppState::new(config).unwrap());
+    let cleared = Some(Uuid::new_v4());
+    let mut request = EditableRequest {
+        scheme: "http".to_string(),
+        host: upstream_addr.to_string(),
+        method: "POST".to_string(),
+        path: "/order".to_string(),
+        headers: vec![sniper::model::HeaderRecord {
+            name: "host".to_string(),
+            value: upstream_addr.to_string(),
+        }],
+        body: "whole".to_string(),
+        body_encoding: BodyEncoding::Utf8,
+        preview_truncated: false,
+    };
+
+    let record = send_replay_request(state.clone(), request.clone(), None, cleared, None)
+        .await
+        .unwrap();
+    assert_eq!(record.response.unwrap().body_preview, "whole");
+
+    // The draft's own mark is what is left to tell that its body was cut.
+    request.preview_truncated = true;
+    let error = send_replay_request(state, request, None, cleared, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("truncated at the preview cap"));
+    upstream_handle.abort();
+}
+
 #[tokio::test]
 async fn replay_preserves_custom_host_header() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();

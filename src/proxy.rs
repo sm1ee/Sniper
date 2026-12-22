@@ -6493,25 +6493,28 @@ async fn validate_reusable_request_source(
     let Some(source_transaction_id) = source_transaction_id else {
         return Ok(());
     };
-    let source_record = session
-        .store
-        .get(source_transaction_id)
-        .await
-        .ok_or_else(|| anyhow!("The captured request is no longer available in HTTP history."))?;
+    let truncated = || {
+        anyhow!("The captured request body was truncated at the preview cap. Increase the preview cap and capture it again, or paste the full body manually before sending.")
+    };
+    let Some(source_record) = session.store.get(source_transaction_id).await else {
+        // Clear history takes the record and leaves the drafts made from it.
+        // What is left to tell that one's body was cut is its own mark.
+        return if request.preview_truncated {
+            Err(truncated())
+        } else {
+            Ok(())
+        };
+    };
     if source_record.request.preview_truncated {
         let request_body = request.body_bytes();
         let Some(source_body_size) = reusable_source_full_body_size(&source_record.request) else {
-            return Err(anyhow!(
-                "The captured request body was truncated at the preview cap. Increase the preview cap and capture it again, or paste the full body manually before sending."
-            ));
+            return Err(truncated());
         };
         if request.preview_truncated
             || request_body == source_record.request.body_bytes()
             || request_body.len() < source_body_size
         {
-            return Err(anyhow!(
-                "The captured request body was truncated at the preview cap. Increase the preview cap and capture it again, or paste the full body manually before sending."
-            ));
+            return Err(truncated());
         }
     }
     Ok(())
