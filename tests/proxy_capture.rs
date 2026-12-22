@@ -1361,6 +1361,51 @@ async fn a_passthrough_tunnel_lands_in_tcp_history() {
     handle.abort();
 }
 
+// The server here writes each answer before it reads the next message, and the
+// client sends without waiting. One loop carried both ways: while it waited to
+// send to the server it read nothing from it, and the server waited for that.
+#[tokio::test]
+async fn a_websocket_with_much_data_both_ways_does_not_hang() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    const MORE_THAN_THE_BUFFERS: usize = 8 * 1024 * 1024;
+    let (_state, proxy, handle) = start_proxy("websocket-both-ways").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (socket, _) = upstream.accept().await.unwrap();
+        let mut echo = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(Ok(message)) = echo.next().await {
+            if message.is_binary() {
+                echo.send(message).await.unwrap();
+            }
+        }
+    });
+    let tunnel = open_tunnel(proxy, target).await;
+    let (socket, _) = tokio_tungstenite::client_async(format!("ws://{target}/live"), tunnel)
+        .await
+        .unwrap();
+    let (mut sink, mut stream) = socket.split();
+    let sending = tokio::spawn(async move {
+        for index in 0..5u8 {
+            sink.send(Message::binary(vec![index; MORE_THAN_THE_BUFFERS]))
+                .await
+                .unwrap();
+        }
+    });
+    for index in 0..5u8 {
+        let echo = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the relay goes on")
+            .unwrap()
+            .unwrap();
+        assert!(echo.into_data() == vec![index; MORE_THAN_THE_BUFFERS]);
+    }
+    sending.await.unwrap();
+    handle.abort();
+}
+
 // A full save rewrites all captured traffic: gigabytes on a large session. A
 // WebSocket's frames and its end are in `websockets.journal` already, and a
 // page with a heartbeat made Sniper rewrite that file every two seconds.

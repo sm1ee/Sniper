@@ -18,7 +18,7 @@ use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use futures_util::{
     future::{AbortHandle, Abortable},
-    SinkExt, StreamExt,
+    Sink, SinkExt, Stream, StreamExt,
 };
 use http::{
     header::{
@@ -43,6 +43,7 @@ use tokio_tungstenite::{
     client_async_tls_with_config,
     tungstenite::{
         client::IntoClientRequest,
+        error::ProtocolError,
         handshake::derive_accept_key,
         protocol::{Message as WebSocketMessage, Role},
         Error as TungsteniteError,
@@ -9233,94 +9234,103 @@ async fn relay_websocket_session(
 
     let (mut client_sink, mut client_stream) = client_ws.split();
     let (mut upstream_sink, mut upstream_stream) = upstream_ws.split();
-    let close_note = loop {
-        tokio::select! {
-            message = client_stream.next() => {
-                match message {
-                    Some(Ok(message)) => {
-                        if !should_relay_websocket_frame(&message) {
-                            if let Some(recorder) = &recorder {
-                                recorder.frame(WebSocketFrameDirection::ClientToServer, &message).await;
-                            }
-                            if let WebSocketMessage::Ping(payload) = &message {
-                                let reply = WebSocketMessage::Pong(payload.clone());
-                                if let Some(recorder) = &recorder {
-                                    recorder.frame(WebSocketFrameDirection::ServerToClient, &reply).await;
-                                }
-                            }
-                            continue;
-                        }
-                        let should_close = message.is_close();
-                        if let Some(recorder) = &recorder {
-                            recorder.frame(WebSocketFrameDirection::ClientToServer, &message).await;
-                        }
-                        upstream_sink
-                            .send(message)
-                            .await
-                            .context("failed to relay client websocket frame upstream")?;
-                        if should_close {
-                            if let Err(error) = client_sink.close().await {
-                                warn!(?error, "failed to flush client websocket close reply");
-                            }
-                            if let Err(error) = upstream_sink.close().await {
-                                warn!(?error, "failed to flush upstream websocket close");
-                            }
-                            break "Client initiated websocket close.".to_string();
-                        }
+    // Each way on its own: a send can wait for the other side to be read.
+    let close_note = tokio::select! {
+        ended = relay_websocket_frames(
+            &mut client_stream,
+            &mut upstream_sink,
+            WebSocketFrameDirection::ClientToServer,
+            recorder.as_ref(),
+        ) => {
+            match ended.context("failed to relay client websocket frame upstream")? {
+                Some(end) => format!("Client websocket stream {end}"),
+                None => {
+                    if let Err(error) = client_sink.close().await {
+                        warn!(?error, "failed to flush client websocket close reply");
                     }
-                    Some(Err(error)) => {
-                        break format!("Client websocket stream error: {error}");
+                    if let Err(error) = upstream_sink.close().await {
+                        warn!(?error, "failed to flush upstream websocket close");
                     }
-                    None => {
-                        break "Client websocket stream ended.".to_string();
-                    }
+                    "Client initiated websocket close.".to_string()
                 }
             }
-            message = upstream_stream.next() => {
-                match message {
-                    Some(Ok(message)) => {
-                        if !should_relay_websocket_frame(&message) {
-                            if let Some(recorder) = &recorder {
-                                recorder.frame(WebSocketFrameDirection::ServerToClient, &message).await;
-                            }
-                            if let WebSocketMessage::Ping(payload) = &message {
-                                let reply = WebSocketMessage::Pong(payload.clone());
-                                if let Some(recorder) = &recorder {
-                                    recorder.frame(WebSocketFrameDirection::ClientToServer, &reply).await;
-                                }
-                            }
-                            continue;
-                        }
-                        let should_close = message.is_close();
-                        if let Some(recorder) = &recorder {
-                            recorder.frame(WebSocketFrameDirection::ServerToClient, &message).await;
-                        }
-                        client_sink
-                            .send(message)
-                            .await
-                            .context("failed to relay upstream websocket frame to client")?;
-                        if should_close {
-                            if let Err(error) = upstream_sink.close().await {
-                                warn!(?error, "failed to flush upstream websocket close reply");
-                            }
-                            if let Err(error) = client_sink.close().await {
-                                warn!(?error, "failed to flush client websocket close");
-                            }
-                            break "Upstream websocket closed the connection.".to_string();
-                        }
+        }
+        ended = relay_websocket_frames(
+            &mut upstream_stream,
+            &mut client_sink,
+            WebSocketFrameDirection::ServerToClient,
+            recorder.as_ref(),
+        ) => {
+            match ended.context("failed to relay upstream websocket frame to client")? {
+                Some(end) => format!("Upstream websocket stream {end}"),
+                None => {
+                    if let Err(error) = upstream_sink.close().await {
+                        warn!(?error, "failed to flush upstream websocket close reply");
                     }
-                    Some(Err(error)) => {
-                        break format!("Upstream websocket stream error: {error}");
+                    if let Err(error) = client_sink.close().await {
+                        warn!(?error, "failed to flush client websocket close");
                     }
-                    None => {
-                        break "Upstream websocket stream ended.".to_string();
-                    }
+                    "Upstream websocket closed the connection.".to_string()
                 }
             }
         }
     };
 
     Ok(close_note)
+}
+
+/// Carries one way of a relay to its end: `None` once a close frame is passed
+/// on, otherwise how the stream ended.
+async fn relay_websocket_frames(
+    from: &mut (impl Stream<Item = std::result::Result<WebSocketMessage, TungsteniteError>> + Unpin),
+    to: &mut (impl Sink<WebSocketMessage, Error = TungsteniteError> + Unpin),
+    direction: WebSocketFrameDirection,
+    recorder: Option<&WebSocketRecorder>,
+) -> std::result::Result<Option<String>, TungsteniteError> {
+    while let Some(message) = from.next().await {
+        let message = match message {
+            Ok(message) => message,
+            Err(error) => return Ok(Some(format!("error: {error}"))),
+        };
+        if let Some(recorder) = recorder {
+            recorder.frame(direction.clone(), &message).await;
+        }
+        if !should_relay_websocket_frame(&message) {
+            if let (Some(recorder), WebSocketMessage::Ping(payload)) = (recorder, &message) {
+                let answered = match direction {
+                    WebSocketFrameDirection::ClientToServer => {
+                        WebSocketFrameDirection::ServerToClient
+                    }
+                    WebSocketFrameDirection::ServerToClient => {
+                        WebSocketFrameDirection::ClientToServer
+                    }
+                };
+                let reply = WebSocketMessage::Pong(payload.clone());
+                recorder.frame(answered, &reply).await;
+            }
+            continue;
+        }
+        let should_close = message.is_close();
+        match to.send(message).await {
+            // That side is closing. The other way has read its close, and ends
+            // the relay once it has passed that on. Two closes that cross end
+            // it here: neither can be passed on.
+            Err(
+                TungsteniteError::ConnectionClosed
+                | TungsteniteError::AlreadyClosed
+                | TungsteniteError::Protocol(ProtocolError::SendAfterClosing),
+            ) => {
+                if !should_close {
+                    std::future::pending::<()>().await;
+                }
+            }
+            sent => sent?,
+        }
+        if should_close {
+            return Ok(None);
+        }
+    }
+    Ok(Some("ended.".to_string()))
 }
 
 fn should_relay_websocket_frame(message: &WebSocketMessage) -> bool {
@@ -10745,6 +10755,34 @@ mod tests {
             assert_eq!(record.frames.last().unwrap().index, passed);
         }
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The other way reads that close and passes it on. A message sent
+    // meanwhile must not end the relay before it has, and two closes that
+    // cross must not leave each way waiting for the other.
+    #[tokio::test]
+    async fn a_closing_websocket_ends_the_relay_with_its_close_alone() {
+        let (near, far) = tokio::io::duplex(1024);
+        let mut near = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+        let mut far = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+        far.close(None).await.unwrap();
+        assert!(near.next().await.unwrap().unwrap().is_close());
+
+        for (message, ends) in [
+            (WebSocketMessage::text("late"), false),
+            (WebSocketMessage::Close(None), true),
+        ] {
+            let mut from = futures_util::stream::iter([Ok(message)]);
+            let relay = relay_websocket_frames(
+                &mut from,
+                &mut near,
+                WebSocketFrameDirection::ClientToServer,
+                None,
+            );
+            let ended = tokio::time::timeout(Duration::from_millis(100), relay).await;
+            assert_eq!(matches!(ended, Ok(Ok(None))), ends, "{ended:?}");
+            assert_eq!(ended.is_err(), !ends);
+        }
     }
 
     // Captures go on while a full save runs, and the journal it has yet to
