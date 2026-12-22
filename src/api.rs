@@ -2818,7 +2818,7 @@ pub(crate) fn validate_sequence_definition(
             validate_text_field(
                 "sequence step request text",
                 request_text,
-                MAX_SEQUENCE_TEXT_FIELD_BYTES,
+                MAX_WORKSPACE_EDITABLE_MESSAGE_BYTES,
             )?;
         }
         let has_request_parse_error = step
@@ -14857,6 +14857,42 @@ mod tests {
         assert!(super::validate_sequence_definition(&definition)
             .unwrap_err()
             .contains("sequence step label"));
+    }
+
+    #[test]
+    fn sequence_validation_takes_the_request_text_that_replay_takes() {
+        let body = "x".repeat(super::MAX_WORKSPACE_EDITABLE_MESSAGE_BYTES - 100);
+        let step = |request_text: String| SequenceDefinition {
+            id: uuid::Uuid::new_v4(),
+            name: "sequence".to_string(),
+            steps: vec![SequenceStep {
+                id: uuid::Uuid::new_v4(),
+                label: "step".to_string(),
+                request: EditableRequest {
+                    scheme: "https".to_string(),
+                    host: "example.test".to_string(),
+                    method: "POST".to_string(),
+                    path: "/".to_string(),
+                    headers: Vec::new(),
+                    body: body.clone(),
+                    body_encoding: BodyEncoding::Utf8,
+                    preview_truncated: false,
+                },
+                source_transaction_id: None,
+                http_version: None,
+                target: None,
+                request_text: Some(request_text),
+                request_parse_error: None,
+                extractions: Vec::new(),
+            }],
+        };
+
+        let text = format!("POST / HTTP/1.1\nHost: example.test\n\n{body}");
+        assert_eq!(super::validate_sequence_definition(&step(text)), Ok(()));
+        let oversized = "x".repeat(super::MAX_WORKSPACE_EDITABLE_MESSAGE_BYTES + 1);
+        assert!(super::validate_sequence_definition(&step(oversized))
+            .unwrap_err()
+            .contains("sequence step request text"));
     }
 
     #[test]
