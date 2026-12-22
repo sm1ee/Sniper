@@ -132,6 +132,24 @@ test('adoption restores editing before unrelated later history read fails', asyn
   assert.equal(f.els.fuzzerPayloadsEditor.disabled, false);
 });
 
+// A filter the server refuses fails this read on every switch.
+test('a failed history read still connects the new session: its stream, its agent and its other panels', async () => {
+  const f = fixture(), streams = [], agents = [], read = [];
+  f.context.EventSource = class { constructor(url) { streams.push(url); } addEventListener() {} close() {} };
+  Object.assign(f.context, { eventSource: null, targetServiceMapEventStreamReady: null,
+    agentController: { show: id => agents.push(id), tabsChanged() {}, isWorking: () => false } });
+  vm.runInContext(source('connectEvents'), f.context);
+  f.context.loadTransactions = async () => { throw new Error('history failed'); };
+  for (const name of ['loadIntercepts', 'loadInterceptRules', 'loadWebsockets', 'loadTargetSiteMap']) {
+    f.context[name] = async () => { read.push(name); };
+  }
+  const { pending } = await f.begin(), rejected = assert.rejects(pending, /history failed/);
+  f.succeed(0, f.snapshot()); await rejected;
+  assert.deepEqual(streams, ['/api/events?session_id=session-b']);
+  assert.deepEqual(agents, ['session-b']);
+  assert.deepEqual(read, ['loadIntercepts', 'loadInterceptRules', 'loadWebsockets', 'loadTargetSiteMap']);
+});
+
 test('retired pre-load callbacks cannot change newly loaded destination', async () => {
   const f = fixture(), old = f.cv(), payload = f.els.fuzzerPayloadsEditor;
   const listeners = old.view.state.facet(CM.EditorView.updateListener);

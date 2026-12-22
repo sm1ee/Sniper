@@ -6074,14 +6074,13 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
     }
     throw error;
   }
-  await loadTransactions(false);
-  if (!isCurrent()) return false;
   // Each of these reads its own part of the session, keeps its own owner and
   // renders its own panel. Read one after another they were most of a
   // switch's wait; together they take as long as the slowest. All of them
   // finish before a failure is reported, so one panel's error does not leave
   // the others showing the previous session.
   const results = await Promise.allSettled([
+    loadTransactions(false),
     loadIntercepts(false, { autoSwitch: false }),
     loadResponseIntercepts(false, { autoSwitch: false }),
     loadInterceptRules(),

@@ -1098,8 +1098,10 @@ for (const phase of ["fetch", "json", "error body"]) {
         scheduleWorkspaceStateSave: forbidden("workspace save"), cleanupWsReplayTab: forbidden("replay cleanup"),
         cleanupWsReplayTabsBeforeStateReset: forbidden("pre-reset cleanup"),
         loadTransactions: async () => { throw historyFailure; },
-        loadIntercepts: forbidden("load after rejected history read"),
-        renderToolPanels: forbidden("final render after rejected history read"),
+        // The other panels are read and drawn all the same; none of them is Recon's.
+        ...Object.fromEntries(["loadIntercepts", "loadResponseIntercepts", "loadInterceptRules", "loadWebsockets", "loadEventLog",
+          "loadMatchReplaceRules", "loadSequences", "loadTargetSiteMap", "refreshScannerQuickToggle"].map(name => [name, async () => {}])),
+        reconcileInterceptQueueTab() {}, connectEvents() {}, renderToolPanels() {},
       });
       Object.defineProperty(app, "workspaceStateGeneration", { get: () => f.generation, set: value => { f.generation = value; } });
       const resetUiOwner = app.resetSessionScopedUiState;
