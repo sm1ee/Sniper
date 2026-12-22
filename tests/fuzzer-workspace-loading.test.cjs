@@ -123,6 +123,14 @@ test('failed full load remains unavailable with failure notice and successful re
   assert.equal(f.els.fuzzerPayloadsEditor.disabled, false);
 });
 
+test('a failed workspace read leaves no stream and no agent of the old session', async () => {
+  const f = fixture(), connected = [];
+  f.context.connectEvents = () => connected.push(f.state.activeSession.id);
+  const { pending } = await f.begin(), rejected = assert.rejects(pending, /Could not load session workspace/);
+  f.requests[0].resolve({ ok: false, text: async () => 'synthetic load failure' }); await rejected;
+  assert.deepEqual(connected, ['session-b']);
+});
+
 test('adoption restores editing before unrelated later history read fails', async () => {
   const f = fixture(); f.context.loadTransactions = async () => { throw new Error('history failed'); };
   const { pending } = await f.begin(), rejected = assert.rejects(pending, /history failed/);

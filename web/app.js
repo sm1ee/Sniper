@@ -6094,6 +6094,8 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
       state.workspaceLoadError = "Could not load session. Editing is unavailable.";
       renderFuzzer();
     }
+    // The session is on screen, so its stream and its agent are too.
+    if (isCurrent()) connectEvents();
     throw error;
   }
   // Each of these reads its own part of the session, keeps its own owner and
