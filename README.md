@@ -140,7 +140,7 @@ Defaults: the proxy on `127.0.0.1:8080`, the headless server's UI on `127.0.0.1:
 | **Sessions** | Separate workspaces, each with its own records, scope and state, listed beside every tool: one click shows a session, and its row shows where it receives from, held requests and running or finished jobs. A session can capture through a proxy port of its own while the others capture too, with its own browser and TCP listeners. The list groups, pins and sorts sessions, and you choose what a row shows under the name: domains, last capture, created, requests |
 | **Scope** | Host and wildcard filters beside the captured hosts and paths, and a switch that keeps requests to any other host from leaving |
 | **Map** | A passive Service Map of captured origins, how they relate, and the APIs they serve |
-| **Agent** | Runs your Claude Code or Codex in a panel beside the session. It reads the traffic and prepares requests in Replay; you allow each send, or let it send inside Scope ([guide](docs/integrations/agent-panel.md)) |
+| **Agent** | Runs your Claude Code or Codex in a panel beside the session. Tell it what to do: it reads the traffic, sends requests, and uses Scope, Sequence, the Fuzzer and the other screens for you. You allow each change and each send, or let it send inside Scope ([guide](docs/integrations/agent-panel.md)) |
 | **Themes** | 12 themes: 7 dark, 5 light |
 | **CLI** | `sniper-cli`, JSON-first automation for scripts |
 | **AI Skills** | Claude Code and Codex skills built on `sniper-cli` |

@@ -14,7 +14,7 @@ use std::{
 use axum::{extract::Path, http::HeaderMap, routing::get};
 use serde_json::{json, Value};
 use sniper::{
-    agent::{Answer, AskState, Kind, Mode, Turn, What},
+    agent::{Answer, AskState, Kind, Mode, Step, Turn, What},
     config::AppConfig,
     match_replace::MatchReplaceRule,
     state::AppState,
@@ -220,6 +220,9 @@ impl Fixture {
                     What::Ask {
                         state: AskState::Waiting,
                         ..
+                    } | What::Allow {
+                        state: AskState::Waiting,
+                        ..
                     }
                 )
             });
@@ -229,6 +232,42 @@ impl Fixture {
             let change = tokio::time::timeout(Duration::from_secs(10), changed.changed());
             change.await.expect("a card comes up").unwrap();
         }
+    }
+}
+
+impl Fixture {
+    /// A call that brings up a card: the card, and what the agent is told once
+    /// the person has answered.
+    async fn asked(
+        &self,
+        tools: &Tools,
+        tool: &'static str,
+        arguments: Value,
+        answer: Answer,
+    ) -> (What, Result<String, String>) {
+        let call = {
+            let tools = tools.clone();
+            tokio::spawn(async move { tools.call(tool, arguments).await })
+        };
+        let card = self.card().await;
+        let lines = self.lines();
+        let (_, what) = lines.into_iter().find(|(id, _)| *id == card).unwrap();
+        assert!(self.state.agents.answer(self.session, card, answer));
+        (what, call.await.unwrap())
+    }
+
+    fn last_step(&self) -> Step {
+        match self.lines().pop() {
+            Some((_, What::Step(step))) => step,
+            what => panic!("no step: {what:?}"),
+        }
+    }
+}
+
+/// What the agent must not see, in any answer.
+fn assert_hidden(what: &str, text: &str) {
+    for value in [SESSION, TOKEN, NEXT_SESSION, "fixture-key-000111222333"] {
+        assert!(!text.contains(value), "{what}: {text}");
     }
 }
 
@@ -323,7 +362,7 @@ impl Tools {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_agent_gets_seven_tools_and_only_from_the_panel() {
+async fn the_agent_gets_its_tools_only_from_the_panel() {
     let fixture = Fixture::start().await;
     let (tools, _messages) = fixture.agent();
     let hello = json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {} });
@@ -348,13 +387,18 @@ async fn the_agent_gets_seven_tools_and_only_from_the_panel() {
             "findings_read",
             "replay_open",
             "replay_send",
-            "finding_add"
+            "finding_add",
+            "show",
+            "sequence_save",
+            "fuzzer_run",
+            "action",
+            "action_help"
         ]
     );
     let other = tools.request("resources/list", json!({})).await;
     assert_eq!(other["error"]["code"], -32601);
-    let wrong = tools.call("request_read", json!({ "id": 1 })).await;
-    assert!(wrong.unwrap_err().contains("unknown field `id`"));
+    let wrong = tools.call("request_read", json!({ "number": 1 })).await;
+    assert!(wrong.unwrap_err().contains("unknown field `number`"));
 
     // Without a run there is nobody to ask, and a run that ended is none.
     for token in [None, Some("ended")] {
@@ -452,7 +496,7 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
     assert!(map.contains("GET /me") && map.contains("session"), "{map}");
     assert!(fixture.lines().iter().any(|(_, what)| matches!(
         what,
-        What::Step { text, record_id: Some(_), .. } if text == "Read GET /me"
+        What::Step(Step { text, record_id: Some(_), .. }) if text == "Read GET /me"
     )));
 }
 
@@ -610,7 +654,7 @@ async fn a_request_leaves_when_the_person_lets_it() {
     assert_eq!(tab["history_entries"].as_array().unwrap().len(), 1);
     assert!(fixture.lines().iter().any(|(_, what)| matches!(
         what,
-        What::Step { text, record_id: Some(_), .. } if text == "Sent GET /orders/1003 200"
+        What::Step(Step { text, record_id: Some(_), .. }) if text == "Sent GET /orders/1003 200"
     )));
 
     let sending = send();
@@ -804,4 +848,351 @@ async fn a_finding_the_agent_wrote_outlives_a_rescan() {
         .await
         .unwrap_err()
         .contains("#9"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    let (tools, _messages) = fixture.agent();
+    let scope = json!({
+        "operation": "scope.set",
+        "input": { "patterns": ["127.0.0.1"], "excludes": ["static.example.com"] },
+    });
+    let runtime = || async { fixture.get("/api/runtime").await };
+
+    let (card, told) = fixture
+        .asked(&tools, "action", scope.clone(), Answer::Skip)
+        .await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(title, "Change Scope?");
+    assert_eq!(detail, "+ 127.0.0.1\n+ static.example.com (out of scope)\n");
+    assert!(told.unwrap_err().contains("The person skipped this"));
+    assert_eq!(runtime().await["scope_patterns"], json!([]));
+
+    let (_, told) = fixture.asked(&tools, "action", scope, Answer::Send).await;
+    told.unwrap();
+    assert_eq!(runtime().await["scope_patterns"], json!(["127.0.0.1"]));
+    let step = fixture.last_step();
+    assert_eq!(
+        (&*step.text, step.screen.as_deref()),
+        ("Changed Scope", Some("scope"))
+    );
+
+    // A free one needs nobody, and takes the number the person sees.
+    let note = json!({
+        "operation": "capture.http.annotate", "input": { "id": 1, "note": "Look at this" },
+    });
+    tools.call("action", note).await.unwrap();
+    assert_eq!(
+        fixture.get("/api/transactions").await[0]["has_user_note"],
+        true
+    );
+
+    for (operation, input, why) in [
+        ("replay.send", json!({}), "there is no operation"),
+        ("nothing.here", json!({}), "there is no operation"),
+        (
+            "scope.set",
+            json!({ "file": "/etc/hosts" }),
+            "does not take `file`",
+        ),
+        (
+            "scope.set",
+            json!({ "session_id": Uuid::new_v4() }),
+            "does not take `session_id`",
+        ),
+        ("capture.auto_replace.set", json!({}), "needs `content`"),
+        ("sequence.run", json!({ "id": Uuid::new_v4() }), "sequence"),
+    ] {
+        let call = json!({ "operation": operation, "input": input });
+        let error = tools.call("action", call).await.unwrap_err();
+        assert!(error.contains(why), "{operation}: {error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_takes_the_person_to_a_screen() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    let (tools, _messages) = fixture.agent();
+    let record = &fixture.get("/api/transactions").await[0]["id"];
+
+    tools
+        .call("show", json!({ "screen": "scope" }))
+        .await
+        .unwrap();
+    let step = fixture.last_step();
+    assert_eq!((step.screen.as_deref(), step.show), (Some("scope"), true));
+    assert_eq!(step.text, "Went to Scope");
+    tools.call("show", json!({ "request": 1 })).await.unwrap();
+    let step = fixture.last_step();
+    assert_eq!((json!(step.record_id), step.show), (record.clone(), true));
+    tools
+        .call("replay_open", json!({ "from": 1, "label": "Order" }))
+        .await
+        .unwrap();
+    assert!(!fixture.last_step().show, "the person stays where they are");
+    tools.call("show", json!({ "tab": 1 })).await.unwrap();
+    let step = fixture.last_step();
+    assert_eq!(json!(step.tab_id), fixture.tab(1).await["id"]);
+    for wrong in [
+        json!({}),
+        json!({ "screen": "nowhere" }),
+        json!({ "tab": 9 }),
+    ] {
+        tools.call("show", wrong).await.unwrap_err();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_saves_a_sequence_that_signs_in_with_what_it_does_not_see() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/login").await;
+    fixture.capture("/orders/1002").await;
+    let (tools, _messages) = fixture.agent();
+    let save = json!({
+        "name": "Order after a login",
+        "steps": [
+            {
+                "request": 1, "label": "Log in",
+                "extract": [{ "name": "token", "body": "access_token\":\"([^\"]+)" }],
+            },
+            {
+                "request": 2, "url": "/orders/1003",
+                "headers": { "Authorization": "Bearer {{token}}", "X-Api-Key": null },
+            },
+        ],
+    });
+    let saved = tools.call("sequence_save", save).await.unwrap();
+    let id = saved.split("id is ").nth(1).unwrap()[..36].to_string();
+    let step = fixture.last_step();
+    assert_eq!(step.text, "Saved the sequence “Order after a login”");
+    assert_eq!(json!(step.item_id), json!(id));
+    let show = json!({ "sequence": id });
+    tools.call("show", show).await.unwrap();
+    let step = fixture.last_step();
+    assert_eq!((json!(step.item_id), step.show), (json!(id), true));
+    assert_eq!(step.text, "Went to the sequence “Order after a login”");
+
+    let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+    let (card, told) = fixture.asked(&tools, "action", run, Answer::Send).await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(title, "Run the sequence “Order after a login”, 2 requests?");
+    assert!(detail.contains("/orders/1003"), "{detail}");
+    assert_hidden("the run", &told.unwrap());
+    let seen = fixture.seen.lock().unwrap().last().cloned().unwrap();
+    let cookie = format!("session={SESSION}; theme=dark");
+    assert_eq!(
+        seen,
+        ("/orders/1003".into(), cookie, format!("Bearer {TOKEN}"))
+    );
+
+    // Its first step stays as it is.
+    let change = json!({
+        "id": id, "name": "Order", "steps": [{ "step": 1 }, { "step": 2, "url": "/orders/1004" }],
+    });
+    let (card, told) = fixture
+        .asked(&tools, "sequence_save", change, Answer::Send)
+        .await;
+    assert!(matches!(card, What::Allow { title, .. }
+        if title == "Change the sequence “Order after a login”?"));
+    told.unwrap();
+    let kept = fixture.get(&format!("/api/sequences/{id}")).await;
+    assert_eq!(kept["steps"][0]["extractions"][0]["variable_name"], "token");
+    assert_eq!(kept["steps"][1]["request"]["path"], "/orders/1004");
+    assert_eq!(
+        kept["steps"][1]["request"]["headers"][1]["value"],
+        format!("session={SESSION}; theme=dark")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    let (tools, _messages) = fixture.agent();
+    let run = |from: &str, payloads: &[&str]| {
+        json!({
+            "request": 1, "positions": [from], "payloads": payloads,
+        })
+    };
+    let (card, told) = fixture
+        .asked(
+            &tools,
+            "fuzzer_run",
+            run("/orders/§1002§", &["1", "2"]),
+            Answer::Send,
+        )
+        .await;
+    let What::Allow { title, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(
+        title,
+        format!("Send 2 Fuzzer requests to http://{}?", fixture.shop)
+    );
+    let told = told.unwrap();
+    assert!(told.contains("completed, 2 of 2"), "{told}");
+    assert!(
+        told.contains("#2 1 → 200") || told.contains("#3 1 → 200"),
+        "{told}"
+    );
+    let paths: Vec<_> = fixture
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|seen| seen.0.clone())
+        .collect();
+    assert_eq!(paths, ["/orders/1002", "/orders/1", "/orders/2"]);
+    let fuzzer = || async { fixture.get("/api/workspace-state").await["fuzzer"].clone() };
+    assert!(fuzzer().await["request_text"]
+        .as_str()
+        .unwrap()
+        .contains("/orders/§1002§"));
+    assert_eq!(fuzzer().await["payloads_text"], "1\n2");
+    let attack = told.split(&[' ', ':']).nth(1).unwrap();
+    let started = fixture.last_step();
+    assert_eq!(json!(started.item_id), json!(attack), "{started:?}");
+    tools
+        .call("show", json!({ "attack": attack }))
+        .await
+        .unwrap();
+    let step = fixture.last_step();
+    assert_eq!((json!(step.item_id), step.show), (json!(attack), true));
+    let read = tools
+        .call("fuzzer_run", json!({ "attack": attack, "from": 1 }))
+        .await
+        .unwrap();
+    assert!(
+        read.contains(" 2 → 200") && !read.contains(" 1 → 200"),
+        "{read}"
+    );
+
+    // What the person prepared there stays.
+    fixture
+        .save_as_the_window(|workspace| {
+            workspace["fuzzer"]["request_text"] = json!("GET /mine HTTP/1.1\n\n")
+        })
+        .await;
+    let (_, told) = fixture
+        .asked(
+            &tools,
+            "fuzzer_run",
+            run("/orders/§1002§", &["3"]),
+            Answer::Send,
+        )
+        .await;
+    told.unwrap();
+    assert!(fuzzer().await["request_text"]
+        .as_str()
+        .unwrap()
+        .contains("/mine"));
+
+    let hidden = format!("session=§{HIDDEN} 1]§");
+    for (position, why) in [("§1003§", "has no"), (&*hidden, "hidden value")] {
+        let error = tools
+            .call("fuzzer_run", run(position, &["1"]))
+            .await
+            .unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_operation_shows_what_signs_in() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    fixture.capture("/me").await;
+    // One that nothing captured has: only the place says what it is.
+    let typed = "typed-by-the-person-0123456789";
+    let (tools, _messages) = fixture.agent();
+    tools
+        .call("replay_open", json!({ "from": 1 }))
+        .await
+        .unwrap();
+    fixture
+        .save_as_the_window(|workspace| {
+            let tab = &mut workspace["replay"]["tabs"][0];
+            let text = tab["request_text"]
+                .as_str()
+                .unwrap()
+                .replace(SESSION, typed);
+            tab["request_text"] = json!(text);
+        })
+        .await;
+    let rule = json!([{
+        "id": Uuid::new_v4(), "enabled": true, "description": "Sign in", "scope": "request",
+        "target": "header_value", "search": "old", "replace": SESSION, "regex": false,
+        "case_sensitive": true,
+    }]);
+    let rules = json!({ "session_id": fixture.session, "rules": rule });
+    let saved = fixture.post("/api/match-replace", &rules).await;
+    assert!(
+        saved.status().is_success(),
+        "{}",
+        saved.text().await.unwrap()
+    );
+
+    let mut read = Vec::new();
+    let described = tools.request("tools/list", json!({})).await;
+    let list = described["result"]["tools"].as_array().unwrap();
+    let action = list.iter().find(|tool| tool["name"] == "action").unwrap();
+    let operations = action["description"].as_str().unwrap().lines();
+    let operations = operations.filter_map(|line| Some(line.split_once('(')?.0.to_string()));
+    for operation in operations.filter(|name| !name.contains(' ')) {
+        let reads = [".list", ".get", ".status", ".runs", ".pending"];
+        if !reads.iter().any(|end| operation.ends_with(end)) || operation.contains("library") {
+            continue;
+        }
+        let answer = tools
+            .call("action", json!({ "operation": operation, "input": {} }))
+            .await;
+        assert_hidden(&operation, &format!("{answer:?}"));
+        assert!(
+            !format!("{answer:?}").contains(typed),
+            "{operation}: {answer:?}"
+        );
+        if answer.is_ok() {
+            read.push(operation);
+        }
+    }
+    for operation in [
+        "session.list",
+        "scope.get",
+        "replay.list",
+        "capture.intercept.list",
+        "capture.auto_replace.list",
+        "capture.proxy.get",
+        "sequence.list",
+        "fuzzer.list",
+        "tcp.status",
+        "templates.list",
+    ] {
+        assert!(
+            read.iter().any(|name| name == operation),
+            "{operation}: {read:?}"
+        );
+    }
+
+    // The rule goes back with its value, which the agent never had.
+    let shown = tools
+        .call(
+            "action",
+            json!({ "operation": "capture.auto_replace.list" }),
+        )
+        .await
+        .unwrap();
+    assert!(shown.contains(HIDDEN), "{shown}");
+    let content = shown.replace("\"enabled\":true", "\"enabled\":false");
+    let set = json!({ "operation": "capture.auto_replace.set", "content": content });
+    let (_, told) = fixture.asked(&tools, "action", set, Answer::Send).await;
+    assert_hidden("the rules", &told.unwrap());
+    let now = fixture.state.session().await.match_replace.snapshot().await;
+    assert_eq!((now[0].enabled, &*now[0].replace), (false, SESSION));
 }

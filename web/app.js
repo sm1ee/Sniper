@@ -11899,7 +11899,9 @@ function bindAgentPanel() {
     pick: showModelPicker,
     pointed: agentPointedAt,
     openRecord: jumpToTransaction,
-    openTab: openReplayTab,
+    openTab: openAgentTab,
+    openScreen: openAgentScreen,
+    changed: (screen) => reloadForAgent(screen).catch((error) => console.error(error)),
     tab(id) {
       const tab = replayTabById(id);
       if (!tab) return null;
@@ -11934,8 +11936,71 @@ function agentPointedAt() {
     return tab && tab.type !== "websocket"
       ? { key: tab.id, label: `Replay ${tab.customLabel ? `${tab.sequence}. ` : ""}${replayTabLabel(tab)}`, tab: tab.sequence } : null;
   }
-  const row = isHttpHistoryVisible() && state.items.find((item) => item.id === state.selectedId);
-  return row ? { key: row.id, label: `#${row.sequence} ${row.method} ${row.path}`, request: row.sequence } : null;
+  const finding = state.activeTool === "proxy" && state.activeProxyTab === "findings"
+    && state._findingsEntries?.find((entry) => entry.id === selectedFindingId);
+  const row = (finding || isHttpHistoryVisible())
+    && state.items.find((item) => item.id === (finding ? finding.record_id : state.selectedId));
+  if (!row) return null;
+  return { key: finding?.id || row.id, label: `#${row.sequence} ${finding?.title || `${row.method} ${row.path}`}`, request: row.sequence };
+}
+
+// The screens by the names the agent's tools have for them (SCREENS in
+// src/bin/sniper-cli/actions.rs): the main tab, and the tab inside it.
+const AGENT_SCREENS = {
+  scope: ["target"], map: ["map"], replay: ["replay"], fuzzer: ["fuzzer"], sequence: ["sequence"], tools: ["tools"], logger: ["logger"],
+  intercept: ["proxy", "intercept"], history: ["proxy", "http-history"], websockets: ["proxy", "websockets-history"],
+  tcp: ["proxy", "tcp-history"], replace: ["proxy", "replace"], findings: ["proxy", "findings"], oast: ["proxy", "oast"],
+  "capture-settings": ["proxy", "proxy-settings"], scan: ["templates", "templates"], recon: ["templates", "recon"],
+};
+
+function openAgentScreen(name, itemId) {
+  if (name === "sessions") {
+    if (state.activeTool !== "dashboard") toggleSessionPage();
+    setSessionPageView("all");
+    return;
+  }
+  const [tool, inside] = AGENT_SCREENS[name] || [];
+  // As clicks on the tabs, which also load what they show.
+  mainTabs.find((tab) => tab.dataset.tool === tool)?.click();
+  if (inside) (tool === "proxy" ? proxyTabs : els.scanTabs).find((tab) => (tab.dataset.proxyTab || tab.dataset.scanTool) === inside)?.click();
+  if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId).catch(handleSequenceActionError);
+}
+
+// Its results, beside the request the person has there.
+async function openAgentAttack(id) {
+  if (state.fuzzerAttackRecordId === id) return;
+  // The list drops a selection it does not have.
+  await refreshFuzzerSavedRuns();
+  fuzzerResultsWorkflowState().selectedRunId = id;
+  await readFuzzerSavedRun("view");
+}
+
+async function openAgentSequence(id) {
+  const isHere = () => state.sequenceDefinitions.some((sequence) => sequence.id === id);
+  if (!isHere()) await refreshSequences();
+  if (isHere()) await selectSequence(id);
+  else showToast("This sequence is deleted.", "info");
+}
+
+// One it has just made may still be on its way to this window.
+async function openAgentTab(id) {
+  if (!replayTabById(id)) await adoptExternalWorkspace().catch((error) => console.error(error));
+  openReplayTab(id);
+}
+
+// What the agent changed, where no event of its own says so. Edits under way
+// here stay.
+async function reloadForAgent(screen) {
+  if (screen === "scope") await loadTargetSiteMap();
+  else if (screen === "capture-settings") await loadRuntimeSettings();
+  else if (screen === "replace") await loadMatchReplaceRules();
+  else if (screen === "sessions") await loadSessions();
+  else if (screen === "fuzzer") await refreshFuzzerSavedRuns();
+  else if (screen === "sequence") await refreshSequences();
+  else if (screen === "intercept") {
+    await Promise.all([loadRuntimeSettings(), loadInterceptRules(),
+      loadIntercepts(true, { autoSwitch: false }), loadResponseIntercepts(true, { autoSwitch: false })]);
+  }
 }
 
 function openReplayTab(id) {
@@ -21819,6 +21884,18 @@ async function loadSequences({ sessionId = currentSequenceSessionId() } = {}) {
   return true;
 }
 
+// Another client changed them.
+async function refreshSequences() {
+  if (!(await loadSequences())) return;
+  if (!state.sequenceDirty && !state.sequenceRunning) {
+    const now = state.sequenceDefinitions.find((def) => def.id === state.selectedSequenceId);
+    state.selectedSequenceId = now?.id || null;
+    state.editingSequence = now ? JSON.parse(JSON.stringify(now)) : null;
+    bumpSequenceDraftVersion();
+  }
+  renderSequencePanel();
+}
+
 function handleSequenceActionError(error) {
   console.error(error);
   showToast(error?.message || "Sequence action failed.", "error", 6000);
@@ -24527,6 +24604,8 @@ function showReplayTabMenu(event, id) {
       .map((name) => [`Move to ${name}`, () => moveReplayTabsToGroup(ids, name)]),
     ["New group…", (click) => askReplayGroupName(click, "", (name) => moveReplayTabsToGroup(ids, name))],
     ...(groups.some((name) => own.has(name)) ? [["Remove from group", () => moveReplayTabsToGroup(ids, "")]] : []),
+    ...(agentController?.isThere() && replayTabById(id)?.type !== "websocket"
+      ? [["Ask agent", () => { openReplayTab(id); agentController.ask(); }]] : []),
   ]);
 }
 
@@ -34466,6 +34545,8 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
         .catch((error) => {
           if (isSequenceOwnerCurrent()) handleSendActionError(error);
         });
+    } else if (action === "ask-agent") {
+      agentController?.ask();
     } else if (action === "copy-url") {
       copyMenuTargetUrl(target);
     } else if (action?.startsWith("copy-as-")) {

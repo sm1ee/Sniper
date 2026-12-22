@@ -23,6 +23,8 @@ use tokio::{
 
 use super::*;
 
+mod actions;
+
 /// Names the run on every call this process makes.
 pub(super) const TOKEN_ENV: &str = "SNIPER_AGENT_TOKEN";
 
@@ -47,6 +49,7 @@ pub(super) async fn serve(api: Option<String>, session: Option<Uuid>) -> Result<
         sending: Default::default(),
         opened: Default::default(),
         secrets: Default::default(),
+        fuzzer_text: Default::default(),
     });
 
     let (answers, mut answered) = mpsc::unbounded_channel::<Value>();
@@ -125,23 +128,24 @@ pub(super) async fn serve(api: Option<String>, session: Option<Uuid>) -> Result<
     Ok(())
 }
 
-fn tool_list() -> Value {
-    let tool = |name: &str, reads: bool, description: &str, fields: Value, required: &[&str]| {
-        json!({
-            "name": name,
-            "description": description,
-            "inputSchema": {
-                "type": "object",
-                "properties": fields,
-                "required": required,
-                "additionalProperties": false,
-            },
-            "annotations": { "readOnlyHint": reads },
-        })
-    };
+fn tool(name: &str, reads: bool, description: &str, fields: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": fields,
+            "required": required,
+            "additionalProperties": false,
+        },
+        "annotations": { "readOnlyHint": reads },
+    })
+}
+
+fn tool_list() -> Vec<Value> {
     let text = |description: &str| json!({ "type": "string", "description": description });
     let number = |description: &str| json!({ "type": "integer", "description": description });
-    json!([
+    let mut tools = vec![
         tool(
             "history_search",
             true,
@@ -165,6 +169,7 @@ fn tool_list() -> Value {
              The values of cookies and sign-in headers are hidden and numbered: the same number is the same value.",
             json!({
                 "request": number("Its number in History."),
+                "id": text("Its id, where another tool gave that instead."),
                 "tab": number("A Replay tab, instead of a captured request."),
                 "request_body_from": number("Read on in the request body from this character."),
                 "response_body_from": number("Read on in the response body from this character."),
@@ -229,7 +234,9 @@ fn tool_list() -> Value {
             }),
             &["request", "title", "severity", "detail"],
         ),
-    ])
+    ];
+    tools.extend(actions::tool_list());
+    tools
 }
 
 struct Tools {
@@ -242,6 +249,9 @@ struct Tools {
     opened: Mutex<HashMap<usize, String>>,
     /// What to keep out of bodies and messages too.
     secrets: Mutex<Secrets>,
+    /// The request this run put in the Fuzzer. Another one there is the
+    /// person's.
+    fuzzer_text: Mutex<Option<String>>,
 }
 
 /// The number of each value the agent was told is hidden.
@@ -279,6 +289,25 @@ impl Secrets {
         }
         Ok(shown + &text[end..])
     }
+
+    /// A text the agent wrote, with the values it was not shown. Each has to
+    /// be in one of `held`: a value goes back to where it was, and to no
+    /// other place.
+    fn put_back(&self, text: &str, held: &[String]) -> Result<String> {
+        let (mut whole, mut rest) = (String::new(), text);
+        while let Some(at) = rest.find(HIDDEN) {
+            let end = rest[at..].find(']').map(|end| at + end + 1);
+            let shown = &rest[at..end.unwrap_or(rest.len())];
+            let value = self.0.iter().find_map(|(value, number)| {
+                (shown == format!("{HIDDEN}: value {number}]")).then_some(value)
+            });
+            let value = value.filter(|value| held.iter().any(|text| text.contains(*value)));
+            whole += &rest[..at];
+            whole += value.with_context(|| format!("{shown} was not here before"))?;
+            rest = &rest[at + shown.len()..];
+        }
+        Ok(whole + rest)
+    }
 }
 
 #[derive(Deserialize)]
@@ -298,6 +327,7 @@ struct HistorySearch {
 #[serde(deny_unknown_fields)]
 struct RequestRead {
     request: Option<u64>,
+    id: Option<Uuid>,
     tab: Option<usize>,
     request_body_from: Option<usize>,
     response_body_from: Option<usize>,
@@ -365,17 +395,28 @@ impl Tools {
             "replay_open" => self.replay_open(input(params)?).await,
             "replay_send" => self.replay_send(input(params)?).await,
             "finding_add" => self.finding_add(input(params)?).await,
+            "show" => self.show(input(params)?).await,
+            "sequence_save" => self.sequence_save(input(params)?).await,
+            "fuzzer_run" => self.fuzzer_run(input(params)?).await,
+            "action" => self.action(input(params)?).await,
+            "action_help" => self.action_help(input(params)?),
             name => bail!("there is no tool {name}"),
         }
     }
 
     /// Says in the panel what was done. The work does not depend on it.
     async fn step(&self, text: &str, record: Option<Uuid>, tab: Option<&str>) {
+        self.say(json!({ "text": text, "record_id": record, "tab_id": tab }))
+            .await;
+    }
+
+    async fn say(&self, mut step: Value) {
         // The next program is told these lines too.
+        let text = step["text"].as_str().unwrap_or_default();
         let Ok(text) = self.hide(text).await else {
             return;
         };
-        let step = json!({ "text": cut(&text, 300), "record_id": record, "tab_id": tab });
+        step["text"] = json!(cut(&text, 300));
         let _ = self.api.post_status("/api/agent/step", &step).await;
     }
 
@@ -491,9 +532,10 @@ impl Tools {
 
     async fn request_read(&self, read: RequestRead) -> Result<String> {
         let (from_request, from_response) = (read.request_body_from, read.response_body_from);
-        let number = match (read.request, read.tab) {
-            (Some(number), None) => number,
-            (None, Some(number)) => {
+        let record = match (read.request, read.id, read.tab) {
+            (Some(number), None, None) => self.record(number).await?,
+            (None, Some(id), None) => self.by_id(id).await?,
+            (None, None, Some(number)) => {
                 let (_, tab) = self
                     .tab(|tab| tab.sequence == number)
                     .await?
@@ -515,7 +557,7 @@ impl Tools {
             }
             _ => bail!("give `request` or `tab`"),
         };
-        let record = self.record(number).await?;
+        let number = record.sequence;
         self.step(
             &format!("Read {} {}", record.method, record.path),
             Some(record.id),
@@ -1082,7 +1124,7 @@ fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) ->
     };
     if !runtime.excluded_scope_patterns.is_empty() {
         text += &format!(
-            "Out of Scope: {}\n",
+            "Out of scope: {}\n",
             runtime.excluded_scope_patterns.join(", ")
         );
     }
@@ -1321,6 +1363,14 @@ mod tests {
                 shown,
                 "{text}"
             );
+        }
+        let held = ["a 0123456789abcdef b".to_string()];
+        let back = |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held);
+        assert_eq!(back("x <: value 3] y").unwrap(), "x 0123456789abcdef y");
+        assert_eq!(back("x").unwrap(), "x");
+        // Another value of the session, a part of one, and none at all.
+        for text in ["<: value 1]", "<]", "<: value 9]", "<: value 3"] {
+            assert!(back(text).is_err(), "{text}");
         }
         // A value with a number needs nobody to name it again.
         let shown = secrets

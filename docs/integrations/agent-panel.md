@@ -1,8 +1,8 @@
 # Agent panel
 
 The panel runs the Claude Code or Codex on your computer beside a session. You
-ask about the traffic, and it reads History, prepares requests in Replay and
-sends the ones you allow.
+ask about the traffic or say what to do, and it reads History, sends the requests
+you allow and uses the rest of Sniper for you.
 
 Install [Claude Code](https://claude.com/claude-code) or
 [Codex](https://developers.openai.com/codex/cli) and sign in to it first. The
@@ -11,9 +11,13 @@ there is no button.
 
 ## Asking
 
-The request on screen goes with your message; **×** leaves it out. Enter sends,
+The request on screen goes with your message; **×** leaves it out. **Ask agent** in
+the menu of a request or a Replay tab opens the panel beside it. Enter sends,
 Shift+Enter starts a new line. A line such as *Sent GET /orders/1002 200* opens
-that request in History.
+that request in History, and *Changed Scope* opens Scope.
+
+What you write while the agent works goes when it is done. Esc in the field, or
+the square button, stops it.
 
 The model and the effort are under the field. The model's button lists both
 programs with their models, and typing searches them all. The lists come from the
@@ -28,6 +32,28 @@ has it, and **Medium · Fast** on the button says that it is on. It is on when y
 choose it for a session, or when you have it on in the program, and other
 sessions do not take it over. When Claude Code cannot answer fast, because of
 your plan for one, the panel says so and the answer comes at standard speed.
+
+## What it can do
+
+| You say | It does |
+| --- | --- |
+| Put shop.example.com in Scope | Shows a card with the new line, and changes Scope when you press **Apply** |
+| Show me the login request | Goes to it in History. It can go to every screen |
+| Open a browser at shop.example.com | Opens the browser Sniper picks, after a card |
+| Make a sequence of the login and the order | Saves both requests, with the token taken from the first response |
+| Try order numbers 1000 to 1050 | Runs them in the Fuzzer, after a card, and reads the results |
+| Hold requests to /pay | Adds an Intercept rule and turns Intercept on, after a card for each |
+
+Replace, WebSocket messages, TCP, OAST, scans, Recon, sessions and the upstream
+proxy work the same way.
+
+A change waits on a card that says what will be different. Some cards have **Don't
+ask again**, which covers that kind of change until you start a new conversation.
+What sends nothing and can be put back needs no card: a new sequence, a color or a
+note on a request, a Replay tab. **Look only** changes nothing.
+
+The agent cannot read or write files, delete Findings, install templates, or work in
+another session. For those it tells you that you can, in the app.
 
 ## What it may send
 
@@ -45,9 +71,9 @@ card stays.
 
 Sniper checks this, not the agent, and checks again just before a request goes
 out. A request to Sniper itself is never sent, and neither is one that a Match &
-Replace rule would send to another host. The agent has seven tools: search
-History, read a request, read the Service Map, read Findings, prepare a Replay
-tab, send it, and add a finding. It has no shell and no files. **Stop** ends the
+Replace rule would send to another host. The same goes for the requests of the
+Fuzzer, a sequence, a scan and Recon: all of them have to go where the agent may
+send. A scan and Recon show a card in **Send in Scope** too. **Stop** ends the
 program's run, and nothing is sent after it.
 
 ## What leaves your computer

@@ -156,6 +156,14 @@ const SNIPER_API_PROBE_RETRY_DELAYS: [std::time::Duration; 2] = [
     std::time::Duration::from_millis(400),
 ];
 const CLI_API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A write of the panel's agent waits for the person to let it through.
+fn cli_api_timeout() -> std::time::Duration {
+    match env::var_os(mcp::TOKEN_ENV) {
+        Some(_) => std::time::Duration::from_secs(24 * 60 * 60),
+        None => CLI_API_TIMEOUT,
+    }
+}
 const SNIPER_DATA_DIR_ENV: &str = "SNIPER_DATA_DIR";
 const CLI_SCHEMA_VERSION: &str = "2026-06-22";
 
@@ -3430,10 +3438,13 @@ struct InterceptRuleCreateArgs {
     /// Create a rule that matches all traffic. Required when no matcher is supplied.
     #[arg(long, conflicts_with_all = ["host_pattern", "path_pattern", "method_filter"])]
     all: bool,
+    /// Hold only this host, such as *.example.com. Any host when left out.
     #[arg(long)]
     host_pattern: Option<String>,
+    /// Hold only paths with this text in them. It is not a regex.
     #[arg(long)]
     path_pattern: Option<String>,
+    /// Hold only this method; repeat for more. Any method when left out.
     #[arg(long = "method", action = ArgAction::Append)]
     method_filter: Vec<String>,
     #[arg(long)]
@@ -3457,7 +3468,7 @@ struct InterceptRuleUpdateArgs {
     /// Replace the host pattern; an empty string clears it.
     #[arg(long)]
     host_pattern: Option<String>,
-    /// Replace the path pattern; an empty string clears it.
+    /// Replace the text a path must have in it, which is not a regex; an empty string clears it.
     #[arg(long)]
     path_pattern: Option<String>,
     /// Replace the method list; repeat for multiple methods.
@@ -3733,12 +3744,12 @@ struct ApiClient {
 impl ApiClient {
     async fn discover(cli_api: Option<String>) -> Result<Self> {
         let probe_client = api_client_builder()
-            .timeout(CLI_API_TIMEOUT)
+            .timeout(cli_api_timeout())
             .build()
             .context("failed to build sniper-cli discovery HTTP client")?;
         let base_url = discover_api_base_url(cli_api, &probe_client).await?;
         let client = api_client_builder()
-            .timeout(CLI_API_TIMEOUT)
+            .timeout(cli_api_timeout())
             .build()
             .context("failed to build sniper-cli HTTP client")?;
         let long_client = api_client_builder()
@@ -6207,7 +6218,7 @@ async fn discover_recon_api(cli_api: Option<String>) -> Result<ApiClient> {
     let client = api_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(CLI_API_TIMEOUT)
+        .timeout(cli_api_timeout())
         .build()
         .context("failed to build Recon API client")?;
     let base_url = discover_api_base_url(cli_api, &client).await?;
@@ -11818,7 +11829,7 @@ async fn discover_service_map_api(cli_api: Option<String>) -> Result<ApiClient> 
 }
 
 fn service_map_read_client() -> Result<reqwest::Client> {
-    service_map_client(CLI_API_TIMEOUT)
+    service_map_client(cli_api_timeout())
 }
 
 fn service_map_client(timeout: std::time::Duration) -> Result<reqwest::Client> {
@@ -13589,7 +13600,7 @@ fn saved_configuration_write_client() -> Result<reqwest::Client> {
     api_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(CLI_API_TIMEOUT)
+        .timeout(cli_api_timeout())
         .build()
         .context("failed to prepare saved configuration client; no mutation was sent")
 }
@@ -14098,7 +14109,7 @@ async fn handle_saved_replay_tab(
     let client = api_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(CLI_API_TIMEOUT)
+        .timeout(cli_api_timeout())
         .build()
         .map_err(|_| {
             replay_tab_error(
@@ -18932,7 +18943,7 @@ async fn run_saved_call(
     let client = api_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(CLI_API_TIMEOUT)
+        .timeout(cli_api_timeout())
         .build()
         .map_err(|_| {
             saved_cli_error(

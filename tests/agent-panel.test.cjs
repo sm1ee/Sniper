@@ -2,8 +2,9 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 const { createController, prose } = require("../web/agent.js");
-const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -74,6 +75,8 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     pointed: () => app.pointedAt,
     openRecord: (id) => calls.push("record " + id),
     openTab: (id) => calls.push("tab " + id),
+    openScreen: (name, sequence) => calls.push(["screen", name, sequence].filter(Boolean).join(" ")),
+    changed: (screen) => calls.push("changed " + screen),
     tab: (id) => app.tabs[id] || null,
   });
   const controller = createController(app);
@@ -184,6 +187,146 @@ test("a card can stop asking for reads, and Skip sends nothing", async () => {
   assert.equal(post.shown()[0], "Skipped POST http://example.com/a");
 });
 
+test("a change is asked about with what it does, and is let through or not", async () => {
+  const change = (state = "waiting", more = {}) => ({ id: 9, kind: "allow", title: "Change Scope?", detail: "+ example.com\n", button: "Apply", state, ...more });
+  const f = fixture();
+  f.say([change()]);
+  assert.equal(f.shown()[0], "Change Scope?+ example.comApplySkip");
+  assert.ok(f.get("agentToggle").classList.contains("is-waiting"));
+  f.press("Apply");
+  await settle();
+  assert.deepEqual(f.calls, [["/api/agent/answer", { session_id: "s1", item: 9, answer: "send" }]]);
+  f.say([change("skipped")]);
+  assert.equal(f.shown()[0], "Skipped: Change Scope");
+  f.say([change("ended")]);
+  assert.equal(f.shown()[0], "Not done: Change Scope");
+
+  const again = fixture();
+  again.say([change("waiting", { title: "Turn Intercept on?", detail: "", button: "Turn on", again: "Intercept" })]);
+  assert.equal(again.shown()[0], "Turn Intercept on?Don't ask again about InterceptTurn onSkip");
+  const box = again.get("agentLog").all((node) => node.type === "checkbox")[0];
+  box.checked = true;
+  box.fire("change");
+  again.press("Turn on");
+  await settle();
+  assert.equal(again.posts()[0][1].answer, "send_and_stop_asking");
+});
+
+test("the window goes where the agent takes it, once, and reads what it changed", () => {
+  const f = fixture();
+  const step = (id, more) => ({ id, kind: "step", text: "Step " + id, ...more });
+  const before = [step(1, { screen: "scope", show: true }), step(2, { screen: "replace" })];
+  f.say(before);
+  assert.deepEqual(f.calls, [], "what was done before moves nothing");
+  f.say([...before, step(3, { screen: "scope" }), step(4, { screen: "map", show: true }), step(5, { record_id: "r1", show: true }), step(6, { tab_id: "t1", show: true }), step(7, { record_id: "r2" })]);
+  assert.deepEqual(f.calls, ["changed scope", "screen map", "record r1", "tab t1"]);
+  f.say([step(4, { screen: "map", show: true })]);
+  assert.equal(f.calls.length, 4);
+  f.press("Step 3");
+  assert.equal(f.calls.at(-1), "screen scope");
+  f.say([step(8, { screen: "sequence", item_id: "q1" })]);
+  assert.equal(f.calls.at(-1), "changed sequence");
+  f.press("Step 8");
+  assert.equal(f.calls.at(-1), "screen sequence q1");
+});
+
+test("the results of the attack the agent ran open, and those on screen are not read again", async () => {
+  const calls = [], state = { fuzzerAttackRecordId: "a1" }, workflow = {};
+  const { openAgentAttack } = loadFunctions(["openAgentAttack"], {
+    state,
+    refreshFuzzerSavedRuns: async () => { calls.push("list"); workflow.selectedRunId = ""; },
+    fuzzerResultsWorkflowState: () => workflow,
+    readFuzzerSavedRun: async (how) => calls.push(how + " " + workflow.selectedRunId),
+  });
+  await openAgentAttack("a1");
+  await openAgentAttack("a2");
+  assert.deepEqual(calls, ["list", "view a2"]);
+});
+
+test("a sequence the agent has just saved is read and then selected", async () => {
+  const calls = [], state = { sequenceDefinitions: [] };
+  const { openAgentSequence } = loadFunctions(["openAgentSequence"], {
+    state,
+    refreshSequences: async () => { calls.push("read"); state.sequenceDefinitions = [{ id: "q1" }]; },
+    selectSequence: async (id) => calls.push(id),
+    showToast: (text) => calls.push(text),
+  });
+  await openAgentSequence("q1");
+  await openAgentSequence("q1");
+  await openAgentSequence("gone");
+  assert.deepEqual(calls, ["read", "q1", "q1", "read", "This sequence is deleted."]);
+});
+
+test("what is written while it works goes when it is done, and Stop gives it back", async () => {
+  const f = fixture(), text = f.get("agentText");
+  const enter = (words) => { text.value = words; text.fire("keydown", { key: "Enter" }); };
+  f.say([]);
+  f.app.pointedAt = { key: "r1", label: "#12 GET /a", request: 12 };
+  f.get("agentToggle").fire("click");
+  enter("And then");
+  enter("this");
+  assert.equal(text.value, "");
+  assert.equal(f.get("agentHeldLabel").textContent, "Next: And then\n\nthis");
+  f.say([], { working: false });
+  await settle();
+  assert.deepEqual(f.posts(), [["/api/agent/message", { session_id: "s1", text: "And then\n\nthis", about: { label: "#12 GET /a", request: 12 } }]]);
+  assert.ok(f.get("agentHeld").classList.contains("hidden"));
+
+  f.say([]);
+  enter("No more");
+  text.fire("keydown", { key: "Escape" });
+  await settle();
+  assert.deepEqual(f.posts().at(-1), ["/api/agent/stop", { session_id: "s1" }]);
+  assert.equal(text.value, "No more");
+  f.say([], { working: false });
+  await settle();
+  assert.equal(f.posts().length, 2);
+});
+
+test("a message that was held and refused is in its field again", async () => {
+  const f = fixture({ refuse: { "/api/agent/message": "The agent is still working." } }), text = f.get("agentText");
+  f.say([]);
+  text.value = "Hello";
+  text.fire("keydown", { key: "Enter" });
+  f.say([], { working: false });
+  await settle();
+  assert.deepEqual([text.value, f.failures], ["Hello", ["The agent is still working."]]);
+});
+
+test("Ask agent opens the panel beside what it is about", () => {
+  const f = fixture();
+  f.app.pointedAt = { key: "r1", label: "#12 GET /a", request: 12 };
+  f.controller.ask();
+  assert.ok(!f.get("agentPanel").classList.contains("hidden"));
+  assert.equal(f.get("agentAboutLabel").textContent, "#12 GET /a");
+  f.get("agentAboutRemove").fire("click");
+  f.controller.ask();
+  assert.equal(f.get("agentAboutLabel").textContent, "#12 GET /a");
+});
+
+test("every screen the agent can name is one of the window's", () => {
+  const rust = fs.readFileSync(path.join(__dirname, "../src/bin/sniper-cli/actions.rs"), "utf8");
+  const names = Array.from(rust.match(/const SCREENS[^]*?\];/)[0].matchAll(/\("([a-z-]+)", "/g), (found) => found[1]);
+  assert.equal(names.length, 18);
+  const tab = (key, name, calls) => ({ dataset: { [key]: name }, click: () => calls.push(name) });
+  const tabs = (key, attribute, calls) => Array.from(html.matchAll(new RegExp(`${attribute}="([a-z-]+)"`, "g")), (found) => tab(key, found[1], calls));
+  for (const name of names) {
+    const calls = [];
+    const { openAgentScreen } = loadFunctions(["openAgentScreen"], {
+      state: { activeTool: "proxy" },
+      mainTabs: tabs("tool", "main-tab(?: active)?\" data-tool", calls),
+      proxyTabs: tabs("proxyTab", "data-proxy-tab", calls),
+      els: { scanTabs: tabs("scanTool", "data-scan-tool", calls) },
+      toggleSessionPage: () => calls.push("sessions"),
+      setSessionPageView: (view) => calls.push(view),
+      AGENT_SCREENS: vm.runInNewContext(`(${appSource.match(/const AGENT_SCREENS = ({[^]*?\n});/)[1]})`),
+    });
+    openAgentScreen(name);
+    const inside = ["proxy", "templates", "sessions"].includes(calls[0]);
+    assert.equal(calls.length, inside ? 2 : 1, `${name}: ${calls}`);
+  }
+});
+
 test("a tab that is not saved is not sent", async () => {
   const f = fixture();
   f.app.save = async () => { throw new Error("not saved"); };
@@ -194,16 +337,12 @@ test("a tab that is not saved is not sent", async () => {
   assert.equal(f.get("agentLog").all((node) => node.textContent === "Send" && node.tag === "button")[0].disabled, false);
 });
 
-test("Enter sends, and Shift+Enter, a composition and a busy agent do not", async () => {
+test("Enter sends, and Shift+Enter and a composition do not", async () => {
   const f = fixture(), text = f.get("agentText");
   text.value = "Hello";
   for (const event of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
     assert.ok(!text.fire("keydown", { key: "Enter", ...event }).prevented);
   }
-  f.say([], { working: true });
-  text.fire("keydown", { key: "Enter" });
-  await settle();
-  assert.deepEqual(f.posts(), []);
   f.say([], { working: false });
   text.fire("keydown", { key: "Enter" });
   text.fire("keydown", { key: "Enter" });
@@ -271,7 +410,7 @@ test("the button is there when an agent is, and says when a request waits", asyn
   const f = fixture();
   await f.controller.start();
   assert.deepEqual(f.calls, ["/api/agent"]);
-  assert.ok(!f.get("agentToggle").classList.contains("hidden"));
+  for (const id of ["agentToggle", "askAgentButton"]) assert.ok(!f.get(id).classList.contains("hidden"), id);
   f.say([card()]);
   assert.ok(f.get("agentToggle").classList.contains("is-waiting"));
   f.get("agentToggle").fire("click");
@@ -332,6 +471,22 @@ test("one press goes to a model of the other program", async () => {
   // The effort and the speed were the other program's.
   assert.deepEqual(f.posts(), [["/api/agent/choice", { session_id: "s1", agent: "codex", model: "astra" }]]);
   assert.equal(f.get("agentModel").textContent, "GPT-6-Astra");
+});
+
+test("another session starts with the model picked last, and an answer that comes late is not its choice", async () => {
+  const f = fixture();
+  await f.controller.start();
+  const pick = async (row) => { f.get("agentModel").fire("click"); await settle(); f.picks.at(-1)[0].rows[row].pick(); };
+  await pick(1);
+  await settle();
+  f.controller.show("s2");
+  assert.equal(f.get("agentModel").textContent, "Haiku 4.5");
+  f.say([], { conversation: "c2", choice: { agent: "claude", model: "haiku" } });
+  await pick(0);
+  f.controller.show("s1");
+  f.say([], { choice: { agent: "claude", model: "haiku" } });
+  await settle();
+  assert.equal(f.get("agentModel").textContent, "Haiku 4.5");
 });
 
 test("a model that a program for security work covers says so", async () => {

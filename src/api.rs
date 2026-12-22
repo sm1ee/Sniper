@@ -35,7 +35,10 @@ use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::{
-    agent::{About, Answer, Changes, Choice, Installed, Mode, Outgoing, Place},
+    agent::{
+        acts::{read_act, Act},
+        About, Answer, Changes, Choice, Installed, Mode, Outgoing, Place, Step,
+    },
     browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest},
     config::{StartupSettingsUpdate, StartupSettingsView},
     event_log::{EventLevel, EventLogEntry},
@@ -892,38 +895,129 @@ fn agent_token(headers: &HeaderMap) -> Option<&str> {
     headers.get("x-sniper-agent")?.to_str().ok()
 }
 
-/// Holds a run of the agent to what its tools do: it reads, and writes only
-/// here. A run that was stopped does neither.
+/// Holds a run of the agent to what the person lets it do. A run that was
+/// stopped does nothing, not even read.
 async fn agent_run_guard(
     State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(token) = request.headers().get("x-sniper-agent") {
-        if token
-            .to_str()
-            .ok()
-            .and_then(|token| state.agents.session_of(token))
-            .is_none()
-        {
-            return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
-        }
-        let writes = !matches!(*request.method(), Method::GET | Method::HEAD);
-        if writes
-            && !matches!(
-                request.uri().path(),
-                "/api/agent/ask"
-                    | "/api/agent/step"
-                    | "/api/agent/hidden"
-                    | "/api/replay/send"
-                    | "/api/workspace-state"
-                    | "/api/findings"
-            )
-        {
-            return (StatusCode::FORBIDDEN, "The agent cannot do this.").into_response();
-        }
+    let Some(token) = request.headers().get("x-sniper-agent") else {
+        return next.run(request).await;
+    };
+    let token = token.to_str().unwrap_or_default().to_string();
+    let Some(session) = state.agents.session_of(&token) else {
+        return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
+    };
+    let reads = matches!(*request.method(), Method::GET | Method::HEAD);
+    // These are the tools' own, and look at the call themselves.
+    let own = matches!(
+        request.uri().path(),
+        "/api/agent/ask"
+            | "/api/agent/step"
+            | "/api/agent/hidden"
+            | "/api/replay/send"
+            | "/api/workspace-state"
+            | "/api/findings"
+    );
+    if reads || own {
+        return next.run(request).await;
     }
-    next.run(request).await
+    let (parts, body) = request.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, 64 * 1024 * 1024).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let act = match allow_act(&state, &token, session, &parts, &body).await {
+        Ok(act) => act,
+        Err(why) => return (StatusCode::FORBIDDEN, why).into_response(),
+    };
+    let starts_attack = parts.uri.path() == "/api/fuzzer/attacks";
+    let mut response = next.run(Request::from_parts(parts, body.into())).await;
+    if response.status().is_success() && !act.done.is_empty() {
+        let mut item_id = act.item_id;
+        if starts_attack {
+            // Its id is in the answer alone.
+            let (parts, body) = response.into_parts();
+            let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            let attack: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            item_id = attack["id"].as_str().and_then(|id| id.parse().ok());
+            response = Response::from_parts(parts, body.into());
+        }
+        let step = Step {
+            text: act.done,
+            record_id: act.record_id,
+            screen: act.screen.map(str::to_string),
+            item_id,
+            ..Step::default()
+        };
+        state.agents.step(&token, step);
+    }
+    response
+}
+
+/// Comes back once a write of the agent may be made, with what it does. The
+/// error is for the agent.
+async fn allow_act(
+    state: &Arc<AppState>,
+    token: &str,
+    session: Uuid,
+    parts: &axum::http::request::Parts,
+    body: &[u8],
+) -> std::result::Result<Act, String> {
+    let path = parts.uri.path();
+    let fields = match body {
+        [] => serde_json::Value::Null,
+        body => serde_json::from_slice(body).map_err(|error| error.to_string())?,
+    };
+    let query = parts.uri.query().unwrap_or_default();
+    let mut named: Vec<_> = url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(name, _)| name == "session_id")
+        .map(|(_, id)| id.into_owned())
+        .collect();
+    named.extend(fields["session_id"].as_str().map(str::to_string));
+    // A write that names no session goes to the one the proxy records into.
+    let of_no_session = ["/api/sessions", "/api/session-groups/"]
+        .iter()
+        .any(|start| path.starts_with(start))
+        || matches!(
+            path,
+            "/api/browser/preference" | "/api/browser/share-sign-ins" | "/api/templates/passive"
+        );
+    if named.iter().any(|id| Uuid::parse_str(id) != Ok(session))
+        || (named.is_empty() && !of_no_session)
+    {
+        return Err("The agent changes only the session it works in.".to_string());
+    }
+    let look = || async {
+        let context = resolve_session_for_required_id(state, Some(session))
+            .await
+            .map_err(|_| "This session is gone.".to_string())?;
+        let act = read_act(state, &context, &parts.method, path, &fields).await?;
+        Ok::<_, String>((act, context.runtime.scope_lists().await, context))
+    };
+    let (act, scope, context) = look().await?;
+    for to in &act.sends {
+        proxy::check_agent_target(state, None, &to.request, to.target.as_ref())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    // Not held while the person thinks.
+    drop(context);
+    let grant = state.agents.allow(token, &act, &scope).await?;
+    let (now, scope, context) = look().await?;
+    if now != act {
+        return Err("It changed while the person looked at it. Ask again.".to_string());
+    }
+    state.agents.take_allowance(token, grant, &act, &scope)?;
+    // Looking a name up tells it to others, so not before this.
+    for to in &act.sends {
+        proxy::check_agent_target(state, Some(&context), &to.request, to.target.as_ref())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(act)
 }
 
 async fn spa_or_api_not_found(request: Request) -> Response {
@@ -2849,6 +2943,10 @@ pub(crate) fn validate_sequence_definition(
                         step.label, rule.variable_name, rule.group
                     ));
                 }
+                Ok(())
+            };
+            match rule.source {
+                crate::sequence::ExtractionSource::ResponseBody => valid_regex(&rule.pattern)?,
                 crate::sequence::ExtractionSource::ResponseHeader => {
                     let (name, regex) = crate::sequence::header_pattern(&rule.pattern);
                     if let Some(regex) = regex {
@@ -2947,10 +3045,6 @@ fn validate_text_field(label: &str, value: &str, limit: usize) -> std::result::R
 }
 
 fn validate_serialized_size<T: Serialize>(
-                Ok(())
-            };
-            match rule.source {
-                crate::sequence::ExtractionSource::ResponseBody => valid_regex(&rule.pattern)?,
     value: &T,
     label: &str,
     limit: usize,
@@ -8962,22 +9056,13 @@ async fn agent_hidden(
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct AgentStepPayload {
-    text: String,
-    record_id: Option<Uuid>,
-    tab_id: Option<String>,
-}
-
 async fn agent_step(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(payload): Json<AgentStepPayload>,
+    Json(step): Json<Step>,
 ) -> Response {
     if let Some(token) = agent_token(&headers) {
-        state
-            .agents
-            .step(token, payload.text, payload.record_id, payload.tab_id);
+        state.agents.step(token, step);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -10493,6 +10578,7 @@ mod tests {
         validate_ws_replay_headers, validate_ws_replay_text_payload, AnnotationsPayload,
         TransactionQuery, MAX_WS_REPLAY_OUTBOUND_MESSAGE_BYTES,
     };
+    use crate::agent::{Mode, What};
     use crate::{
         config::{AppConfig, StartupSettingsUpdate},
         event_log::EventLevel,
@@ -11538,9 +11624,9 @@ mod tests {
         // Not without asking, and not by another way.
         let (status, body) = call("/api/replay/send", None, &send).await;
         assert_eq!((status, body.contains("asking")), (403, true), "{body}");
-        for path in ["/api/fuzzer/attacks", "/api/runtime", "/api/agent/settings"] {
+        for path in ["/api/agent/settings", "/api/self-update", "/api/nothing"] {
             let (status, body) = call(path, None, &send).await;
-            assert_eq!((status, body.as_str()), (403, "The agent cannot do this."));
+            assert_eq!((status, body.contains("cannot do this")), (403, true));
         }
         assert!(session.store.list(&Default::default()).await.is_empty());
 
@@ -11586,7 +11672,7 @@ mod tests {
             .await
             .unwrap();
         let (status, body) = call("/api/agent/ask", None, &ask).await;
-        assert_eq!((status, body.contains("Outside Scope")), (403, true));
+        assert_eq!((status, body.contains("Out of scope")), (403, true));
 
         // A stopped run reads nothing either.
         let read = |token: &str| {
@@ -11599,6 +11685,470 @@ mod tests {
         state.agents.stop(session.id());
         assert_eq!(read(&token).await, 403);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// What the agent's run changes, with a person who answers each card.
+    struct AgentActs {
+        state: Arc<AppState>,
+        data_dir: PathBuf,
+        base: String,
+        token: String,
+        session: Uuid,
+        _messages: tokio::sync::mpsc::UnboundedReceiver<crate::agent::Turn>,
+    }
+
+    impl AgentActs {
+        async fn new(name: &str) -> Self {
+            let (state, data_dir) = test_state(name);
+            let session = state.session().await.id();
+            let base = serve_api(state.clone()).await;
+            let (token, _messages) = state.agents.begin(session, crate::agent::Kind::Claude);
+            Self {
+                state,
+                data_dir,
+                base,
+                token,
+                session,
+                _messages,
+            }
+        }
+
+        fn call(
+            &self,
+            method: &str,
+            path: &str,
+            body: serde_json::Value,
+        ) -> tokio::task::JoinHandle<(u16, String)> {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut call = client
+                .request(method.parse().unwrap(), format!("{}{path}", self.base))
+                .header("x-sniper-agent", &self.token);
+            if !body.is_null() {
+                call = call.json(&body);
+            }
+            tokio::spawn(async move {
+                let response = call.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            })
+        }
+
+        /// A call without a card: what it answers.
+        async fn at_once(
+            &self,
+            method: &str,
+            path: &str,
+            body: serde_json::Value,
+        ) -> (u16, String) {
+            let cards = self.items().len();
+            let call = self.call(method, path, body);
+            let answer = tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .unwrap_or_else(|_| panic!("{path} waits: {:?}", self.items()))
+                .unwrap();
+            let asked = |what: &What| matches!(what, What::Allow { .. });
+            assert!(!self.items()[cards..].iter().any(asked), "{path}");
+            answer
+        }
+
+        /// A call with a card: what the card says, and what it answers once the
+        /// person has.
+        async fn asked(
+            &self,
+            method: &str,
+            path: &str,
+            body: serde_json::Value,
+            answer: super::Answer,
+        ) -> (String, String, u16, String) {
+            let call = self.call(method, path, body);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let (at, title, detail) = loop {
+                let card = self
+                    .items()
+                    .into_iter()
+                    .enumerate()
+                    .find_map(|(at, what)| match what {
+                        What::Allow {
+                            title,
+                            detail,
+                            state: crate::agent::AskState::Waiting,
+                            ..
+                        } => Some((at as u64 + 1, title, detail)),
+                        _ => None,
+                    });
+                if let Some(card) = card {
+                    break card;
+                }
+                if call.is_finished() || tokio::time::Instant::now() > deadline {
+                    panic!("{path} brought up no card: {:?}", call.await);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert!(self.state.agents.answer(self.session, at, answer));
+            let (status, text) = call.await.unwrap();
+            (title, detail, status, text)
+        }
+
+        fn items(&self) -> Vec<What> {
+            let changes = self.state.agents.changes_since(self.session, 0);
+            changes.map_or(Vec::new(), |(_, changes)| {
+                changes.items.into_iter().map(|item| item.what).collect()
+            })
+        }
+
+        fn last_step(&self) -> (String, Option<String>) {
+            match self.items().pop() {
+                Some(What::Step(step)) => (step.text, step.screen),
+                what => panic!("no step: {what:?}"),
+            }
+        }
+    }
+
+    impl Drop for AgentActs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.data_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_changes_scope_when_the_person_lets_it() {
+        let it = AgentActs::new("sniper-route-agent-scope").await;
+        let wanted = serde_json::json!({
+            "session_id": it.session,
+            "scope_patterns": ["shop.example.com"],
+            "excluded_scope_patterns": ["static.example.com"],
+        });
+        let (title, detail, status, text) = it
+            .asked("POST", "/api/runtime", wanted.clone(), super::Answer::Skip)
+            .await;
+        assert_eq!((status, text.contains("skipped")), (403, true), "{text}");
+        assert_eq!(title, "Change Scope?");
+        assert_eq!(
+            detail,
+            "+ shop.example.com\n+ static.example.com (out of scope)\n"
+        );
+        let scope = || async { it.state.session().await.runtime.scope_lists().await };
+        assert_eq!(scope().await, (vec![], vec![]));
+
+        let (_, _, status, text) = it
+            .asked("POST", "/api/runtime", wanted.clone(), super::Answer::Send)
+            .await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(scope().await.0, ["shop.example.com"]);
+        assert_eq!(
+            it.last_step(),
+            ("Changed Scope".to_string(), Some("scope".to_string()))
+        );
+
+        // As it is already: nothing to ask, and nothing to say.
+        let said = it.items().len();
+        let (status, _) = it.at_once("POST", "/api/runtime", wanted).await;
+        assert_eq!((status, it.items().len()), (200, said));
+
+        // Emptying it lets every host in.
+        let none = serde_json::json!({ "session_id": it.session, "scope_patterns": [] });
+        let (_, detail, _, _) = it
+            .asked("POST", "/api/runtime", none, super::Answer::Skip)
+            .await;
+        assert_eq!(
+            detail,
+            "− shop.example.com\nEvery host counts as in scope then.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_agent_changes_no_session_but_its_own() {
+        let it = AgentActs::new("sniper-route-agent-own-session").await;
+        let other = Uuid::new_v4();
+        for (path, body) in [
+            (
+                "/api/runtime",
+                serde_json::json!({ "intercept_enabled": true }),
+            ),
+            (
+                "/api/runtime",
+                serde_json::json!({ "session_id": other, "intercept_enabled": true }),
+            ),
+            (
+                &*format!("/api/runtime?session_id={other}"),
+                serde_json::json!({ "session_id": it.session, "intercept_enabled": true }),
+            ),
+        ] {
+            let (status, text) = it.at_once("POST", path, body).await;
+            assert_eq!((status, text.contains("only the session")), (403, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attack_asks_with_its_host_and_its_number_of_requests() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-attack").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let mut template = test_editable_request("/orders/§1002§");
+        template.scheme = "http".to_string();
+        template.host = upstream.to_string();
+        // Its Host header names another host, which counts as one it goes to.
+        template.headers.clear();
+        let attack = |template: &EditableRequest| {
+            serde_json::json!({
+                "session_id": it.session, "template": template, "payloads": ["1", "2", "3"],
+            })
+        };
+        let path = "/api/fuzzer/attacks";
+        let (title, detail, status, _) = it
+            .asked("POST", path, attack(&template), super::Answer::Skip)
+            .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            title,
+            format!("Send 3 Fuzzer requests to http://{upstream}?")
+        );
+        assert!(detail.contains("/orders/§1002§"), "{detail}");
+        assert!(detail.contains("Payloads (3): 1, 2, 3"), "{detail}");
+
+        // Not to Sniper, and not to a host that a payload chooses.
+        let mut own = template.clone();
+        own.host = it.base.trim_start_matches("http://").to_string();
+        it.state.set_active_ui_addr(own.host.parse().unwrap()).await;
+        let mut any = template.clone();
+        any.host = "§shop§.example.com".to_string();
+        let mut named = template.clone();
+        named.headers.push(crate::model::HeaderRecord {
+            name: "Host".to_string(),
+            value: "$payload$".to_string(),
+        });
+        for (template, why) in [
+            (&own, "Sniper itself"),
+            (&any, "choose the host"),
+            (&named, "choose the host"),
+        ] {
+            let (status, text) = it.at_once("POST", path, attack(template)).await;
+            assert_eq!((status, text.contains(why)), (403, true), "{text}");
+        }
+
+        // "Send in Scope" needs no card for a host in Scope.
+        it.state.agents.set_mode(it.session, Mode::Scope);
+        it.state
+            .session()
+            .await
+            .runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                scope_patterns: Some(vec!["127.0.0.1".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (status, text) = it.at_once("POST", path, attack(&template)).await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(it.last_step().1.as_deref(), Some("fuzzer"));
+        let attack: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            matches!(it.items().pop(), Some(What::Step(step))
+                if serde_json::json!(step.item_id) == attack["id"]),
+            "{:?}",
+            it.items()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sequence_is_saved_at_once_and_runs_when_the_person_lets_it() {
+        let it = AgentActs::new("sniper-route-agent-sequence").await;
+        let id = Uuid::new_v4();
+        let sequence = |host: &str| {
+            let mut request = test_editable_request("/orders");
+            request.host = host.to_string();
+            serde_json::json!({
+                "session_id": it.session, "id": id, "name": "Order", "steps": [{
+                    "id": Uuid::new_v4(), "label": "List", "request": request, "extractions": [],
+                }],
+            })
+        };
+        let (status, text) = it
+            .at_once("POST", "/api/sequences", sequence("shop.example.com"))
+            .await;
+        assert!(status < 300, "{status} {text}");
+        assert_eq!(it.last_step().0, "Saved the sequence “Order”");
+
+        let run = format!("/api/sequences/{id}/run");
+        let own = serde_json::json!({ "session_id": it.session });
+        let (title, detail, status, _) = it
+            .asked("POST", &run, own.clone(), super::Answer::Skip)
+            .await;
+        assert_eq!(status, 403);
+        assert_eq!(title, "Run the sequence “Order”, 1 request?");
+        assert!(detail.contains("://shop.example.com/orders"), "{detail}");
+
+        // One that is there already is the person's too.
+        let (title, _, status, text) = it
+            .asked(
+                "POST",
+                "/api/sequences",
+                sequence("{{where}}"),
+                super::Answer::Send,
+            )
+            .await;
+        assert!(status < 300, "{status} {text}");
+        assert_eq!(title, "Change the sequence “Order”?");
+        let (status, text) = it.at_once("POST", &run, own).await;
+        assert_eq!((status, text.contains("Only the person")), (403, true));
+    }
+
+    #[tokio::test]
+    async fn a_card_that_shows_what_is_no_longer_so_lets_nothing_through() {
+        let it = AgentActs::new("sniper-route-agent-changed").await;
+        let wanted = serde_json::json!({
+            "session_id": it.session, "scope_patterns": ["shop.example.com"],
+        });
+        let runtime = it.state.session().await.runtime.clone();
+        let call = it.call("POST", "/api/runtime", wanted);
+        while !matches!(it.items().last(), Some(What::Allow { .. })) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let update = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["other.example.com".to_string()]),
+            ..Default::default()
+        };
+        runtime.update(update).await.unwrap();
+        assert!(it.state.agents.answer(it.session, 1, super::Answer::Send));
+        let (status, text) = call.await.unwrap();
+        assert_eq!((status, text.contains("It changed")), (403, true), "{text}");
+        assert_eq!(runtime.scope_lists().await.0, ["other.example.com"]);
+    }
+
+    #[tokio::test]
+    async fn a_session_of_the_person_is_deleted_only_with_a_card() {
+        let it = AgentActs::new("sniper-route-agent-sessions").await;
+        let new = serde_json::json!({ "name": "Second", "activate": false });
+        let (title, _, status, text) = it
+            .asked("POST", "/api/sessions", new, super::Answer::Send)
+            .await;
+        assert!(status < 300, "{status} {text}");
+        assert_eq!(title, "Create the session “Second”?");
+        let made: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let path = format!("/api/sessions/{}", made["id"].as_str().unwrap());
+        let (title, _, status, _) = it
+            .asked(
+                "DELETE",
+                &path,
+                serde_json::Value::Null,
+                super::Answer::Skip,
+            )
+            .await;
+        assert_eq!(
+            (title.as_str(), status),
+            ("Delete the session “Second”?", 403)
+        );
+        // It gives out the port a browser is driven through.
+        let driven = serde_json::json!({ "session_id": it.session, "agent": true });
+        let (status, _) = it.at_once("POST", "/api/browser/launch", driven).await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn a_card_about_a_rule_says_which_rule() {
+        let it = AgentActs::new("sniper-route-agent-rules").await;
+        let rule = serde_json::json!({
+            "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+            "target": "header_value", "search": "old", "replace": "new", "regex": false,
+            "case_sensitive": false,
+        });
+        let list = |rules: serde_json::Value| serde_json::json!({ "session_id": it.session, "rules": rules });
+        // The list as it is changes nothing, so nobody is asked.
+        let (status, _) = it
+            .at_once("POST", "/api/match-replace", list(serde_json::json!([])))
+            .await;
+        assert!(status < 300, "{status}");
+        let (_, detail, ..) = it
+            .asked(
+                "POST",
+                "/api/match-replace",
+                list(serde_json::json!([rule])),
+                super::Answer::Send,
+            )
+            .await;
+        assert_eq!(detail, "+ request header value: old → new\n");
+        // A change no word of the line tells is still a change to show.
+        let mut exact = rule.clone();
+        exact["case_sensitive"] = true.into();
+        let (_, detail, ..) = it
+            .asked(
+                "POST",
+                "/api/match-replace",
+                list(serde_json::json!([exact])),
+                super::Answer::Skip,
+            )
+            .await;
+        assert_eq!(
+            detail,
+            "− request header value: old → new\n+ request header value: old → new (case-sensitive)\n"
+        );
+
+        let id = Uuid::new_v4();
+        let mut rule = serde_json::json!({
+            "session_id": it.session, "id": id, "enabled": true, "scope": "request",
+            "host_pattern": "", "path_pattern": "/pay", "method_filter": ["POST"],
+        });
+        let (title, detail, ..) = it
+            .asked(
+                "POST",
+                "/api/intercept-rules",
+                rule.clone(),
+                super::Answer::Send,
+            )
+            .await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            (
+                "Add an Intercept rule?",
+                "+ Requests, POST, any host, path with /pay\n"
+            )
+        );
+        rule["enabled"] = false.into();
+        let (title, detail, ..) = it
+            .asked("POST", "/api/intercept-rules", rule, super::Answer::Skip)
+            .await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            (
+                "Change an Intercept rule?",
+                "− Requests, POST, any host, path with /pay\n\
+                 + Requests, POST, any host, path with /pay (off)\n"
+            )
+        );
+        let gone = format!("/api/intercept-rules/{id}?session_id={}", it.session);
+        let (_, detail, ..) = it
+            .asked(
+                "DELETE",
+                &gone,
+                serde_json::Value::Null,
+                super::Answer::Skip,
+            )
+            .await;
+        assert_eq!(detail, "− Requests, POST, any host, path with /pay\n");
+
+        // Off, so that no port of this machine is taken.
+        let mut listener = serde_json::json!({
+            "enabled": false,
+            "settings": { "protocol": "tcp", "local_port": 9000, "target_host": "db.example.com", "target_port": 5432 },
+        });
+        let listeners = format!("/api/tcp/listeners?session_id={}", it.session);
+        let (.., status, text) = it
+            .asked("POST", &listeners, listener.clone(), super::Answer::Send)
+            .await;
+        assert!(status < 300, "{status} {text}");
+        let id = it.state.session().await.tcp_capture.listener_configs()[0].id;
+        let one = format!("/api/tcp/listeners/{id}?session_id={}", it.session);
+        listener["settings"]["target_port"] = 5433.into();
+        let (_, detail, ..) = it.asked("PUT", &one, listener, super::Answer::Skip).await;
+        assert_eq!(
+            detail,
+            "Local port: 9000\n− Target port: 5432\n+ Target port: 5433\n"
+        );
+        let (_, detail, ..) = it
+            .asked("DELETE", &one, serde_json::Value::Null, super::Answer::Skip)
+            .await;
+        for line in ["Local port: 9000", "Target host: db.example.com"] {
+            assert!(detail.contains(line), "{detail}");
+        }
     }
 
     #[tokio::test]
@@ -11671,7 +12221,14 @@ mod tests {
         let (state, data_dir) = test_state("sniper-route-agent-events");
         let session = state.session().await.id();
         let (token, _messages) = state.agents.begin(session, crate::agent::Kind::Codex);
-        let step = |text: &str| state.agents.step(&token, text.to_string(), None, None);
+        let step = |text: &str| {
+            let text = text.to_string();
+            let step = crate::agent::Step {
+                text,
+                ..Default::default()
+            };
+            state.agents.step(&token, step)
+        };
         step("Read GET /me");
         let mut body = super::events(
             State(state.clone()),

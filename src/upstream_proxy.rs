@@ -64,11 +64,7 @@ pub struct OutsideScope(String);
 
 impl std::fmt::Display for OutsideScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} is out of scope. Sniper blocked the request.",
-            self.0
-        )
+        write!(f, "{} is out of scope. Sniper blocked the request.", self.0)
     }
 }
 

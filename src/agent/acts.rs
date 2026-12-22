@@ -1,0 +1,1075 @@
+//! What a write of the agent does, in the words its card shows.
+//!
+//! Read from the call itself and not from what the agent says about it, and
+//! read by the server: the bridge that makes the call is a part of the agent's
+//! run. A call that is not here is refused, so a new route is closed to the
+//! agent until somebody has decided what it needs.
+
+use axum::http::Method;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use super::Outgoing;
+use crate::{
+    fuzzer::{plan_attack, FuzzerAttackOptions, FuzzerAttackPayload},
+    intercept::{InterceptRule, InterceptScope},
+    match_replace::MatchReplaceRule,
+    model::{BodyEncoding, EditableRequest, RequestTargetOverride},
+    recon::StartRecon,
+    runtime::RuntimeSettingsSnapshot,
+    sequence::SequenceDefinition,
+    session::SessionContext,
+    state::AppState,
+    tcp_capture::TcpListenerInput,
+    templates::scan::StartScan,
+};
+
+/// Characters of the detail on a card.
+const DETAIL: usize = 4_000;
+/// Characters of one value in it.
+const VALUE: usize = 300;
+
+#[derive(Clone, Debug, Default)]
+pub struct Act {
+    /// The question on the card. Empty for what needs no asking: it stays in
+    /// the session, sends nothing and can be put back.
+    pub title: String,
+    /// What it changes, line by line.
+    pub detail: String,
+    /// The button that lets it through.
+    pub button: &'static str,
+    /// What the card's "don't ask again" is about. None where every change is
+    /// one of its own.
+    pub again: Option<&'static str>,
+    /// Said in the panel when it is done. Empty for what is not worth a line.
+    pub done: String,
+    /// The screen that shows it.
+    pub screen: Option<&'static str>,
+    pub record_id: Option<Uuid>,
+    pub item_id: Option<Uuid>,
+    /// Where its requests go. None for a change that sends nothing itself.
+    pub sends: Vec<Destination>,
+    /// Asks in "Send in Scope" too: a scan sends thousands of requests, and
+    /// Recon can tell others the name of the target.
+    pub always_asks: bool,
+}
+
+/// Where a request goes, without what it says there.
+#[derive(Clone, Debug)]
+pub struct Destination {
+    pub request: EditableRequest,
+    pub target: Option<RequestTargetOverride>,
+}
+
+impl Destination {
+    fn new(scheme: &str, host: &str, target: Option<RequestTargetOverride>) -> Self {
+        Self {
+            request: EditableRequest {
+                scheme: scheme.to_string(),
+                host: host.to_string(),
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                headers: Vec::new(),
+                body: String::new(),
+                body_encoding: BodyEncoding::Utf8,
+                preview_truncated: false,
+            },
+            target,
+        }
+    }
+
+    /// Every place `request` names: a Host header can lead elsewhere than the
+    /// address does.
+    fn all(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> Vec<Self> {
+        let named = request
+            .headers
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("host"))
+            .map(|header| header.value.trim());
+        let mut hosts = vec![request.host.trim()];
+        hosts.extend(named.filter(|host| !host.eq_ignore_ascii_case(request.host.trim())));
+        hosts
+            .into_iter()
+            .map(|host| Self::new(&request.scheme, host, target.cloned()))
+            .collect()
+    }
+
+    /// Whether a host is known only once the requests go out. Nobody has
+    /// looked at where they go then.
+    fn is_filled_in(&self) -> bool {
+        let target = self.target.iter().map(|target| target.host.as_str());
+        [self.request.host.as_str()]
+            .into_iter()
+            .chain(target)
+            .any(|host| {
+                ["§", "$payload$", "{{"]
+                    .iter()
+                    .any(|mark| host.contains(mark))
+            })
+    }
+
+    fn url(url: &str) -> Result<Self, String> {
+        let parsed = url::Url::parse(url).map_err(|_| format!("{url} is not a URL"))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| format!("{url} names no host"))?;
+        let host = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        Ok(Self::new(parsed.scheme(), &host, None))
+    }
+
+    pub(super) fn outgoing(&self) -> Outgoing {
+        Outgoing::new(&self.request, self.target.as_ref())
+    }
+}
+
+/// The same question, for the look at it after the person has answered.
+impl PartialEq for Act {
+    fn eq(&self, other: &Self) -> bool {
+        self.title == other.title && self.detail == other.detail
+    }
+}
+
+impl Act {
+    fn asks(title: impl Into<String>, button: &'static str, done: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            button,
+            done: done.into(),
+            ..Self::default()
+        }
+    }
+
+    fn free(done: impl Into<String>) -> Self {
+        Self {
+            done: done.into(),
+            ..Self::default()
+        }
+    }
+
+    fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = cut(&detail.into(), DETAIL);
+        self
+    }
+
+    fn on(mut self, screen: &'static str) -> Self {
+        self.screen = Some(screen);
+        self
+    }
+
+    fn again(mut self, about: &'static str) -> Self {
+        self.again = Some(about);
+        self
+    }
+
+    fn sending(mut self, sends: Vec<Destination>) -> Self {
+        self.sends = sends;
+        self
+    }
+
+    /// Whether the person has to let it through where the mode does not.
+    pub fn needs_asking(&self) -> bool {
+        !self.title.is_empty()
+    }
+}
+
+fn cut(text: &str, longest: usize) -> String {
+    match text.char_indices().nth(longest) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+fn read<T: for<'a> Deserialize<'a>>(body: &Value) -> Result<T, String> {
+    serde_json::from_value(body.clone()).map_err(|error| error.to_string())
+}
+
+fn text<'a>(body: &'a Value, field: &str) -> &'a str {
+    body[field].as_str().unwrap_or_default().trim()
+}
+
+/// What a value is called, from its name in the API.
+fn words(name: &str) -> String {
+    let mut words = name.replace('_', " ");
+    if let Some(first) = words.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    words
+}
+
+fn shown(value: &Value) -> String {
+    match value {
+        Value::Bool(true) => "on".to_string(),
+        Value::Bool(false) => "off".to_string(),
+        Value::String(text) => cut(text, VALUE),
+        Value::Array(items) if items.iter().all(|item| !item.is_object()) => {
+            let items: Vec<_> = items.iter().map(shown).collect();
+            cut(&items.join(", "), VALUE)
+        }
+        Value::Object(fields) => {
+            let fields: Vec<_> = fields
+                .iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(name, value)| match secret(name) && value != "" {
+                    true => format!("{}: (set)", words(name).to_lowercase()),
+                    false => format!("{}: {}", words(name).to_lowercase(), shown(value)),
+                })
+                .collect();
+            cut(&fields.join(", "), VALUE)
+        }
+        value => cut(&value.to_string(), VALUE),
+    }
+}
+
+/// Whether a setting of this name is one to keep off the screen.
+pub fn secret(name: &str) -> bool {
+    matches!(name, "password" | "token" | "oast_token")
+}
+
+/// Every field of a call, for a change that has no words of its own.
+fn fields(body: &Value) -> String {
+    let Some(fields) = body.as_object() else {
+        return String::new();
+    };
+    fields
+        .iter()
+        .filter(|(name, value)| {
+            !value.is_null()
+                && !matches!(
+                    name.as_str(),
+                    "session_id" | "expected_active_session_id" | "expected_config_token"
+                )
+        })
+        .map(|(name, value)| match secret(name) && value != "" {
+            true => format!("{}: (set)\n", words(name)),
+            false => format!("{}: {}\n", words(name), shown(value)),
+        })
+        .collect()
+}
+
+/// What a list gets and loses.
+fn difference(now: &[String], next: &Value, about: &str) -> String {
+    let Some(next) = next.as_array() else {
+        return String::new();
+    };
+    let next: Vec<_> = next.iter().filter_map(Value::as_str).collect();
+    let gone = now.iter().filter(|host| !next.contains(&host.as_str()));
+    let new = next
+        .iter()
+        .filter(|host| !now.iter().any(|had| had == *host));
+    gone.map(|host| format!("− {host}{about}\n"))
+        .chain(new.map(|host| format!("+ {host}{about}\n")))
+        .collect()
+}
+
+fn listener_lines(listener: &Value) -> Vec<String> {
+    let mut flat = listener["settings"].clone();
+    if let Some(flat) = flat.as_object_mut() {
+        flat.insert("enabled".to_string(), listener["enabled"].clone());
+    }
+    fields(&flat).lines().map(str::to_string).collect()
+}
+
+fn settings(body: &Value, now: &RuntimeSettingsSnapshot) -> Act {
+    let mut rest = body.clone();
+    let mut scope = difference(&now.scope_patterns, &body["scope_patterns"], "");
+    scope += &difference(
+        &now.excluded_scope_patterns,
+        &body["excluded_scope_patterns"],
+        " (out of scope)",
+    );
+    if let Some(on) = body["block_out_of_scope"].as_bool() {
+        if on != now.block_out_of_scope {
+            scope += &format!("Block out-of-scope requests: {}\n", shown(&Value::Bool(on)));
+        }
+    }
+    let intercept = body["intercept_enabled"].as_bool();
+    let mut names_scope = false;
+    if let Some(fields) = rest.as_object_mut() {
+        for name in [
+            "scope_patterns",
+            "excluded_scope_patterns",
+            "block_out_of_scope",
+        ] {
+            names_scope |= fields.remove(name).is_some_and(|value| !value.is_null());
+        }
+        fields.remove("intercept_enabled");
+    }
+    let others = fields(&rest);
+    match (names_scope, intercept, others.is_empty()) {
+        (true, None, true) if scope.is_empty() => Act::free(""),
+        (true, None, true) => {
+            let emptied = body["scope_patterns"].as_array().is_some_and(Vec::is_empty)
+                && !now.scope_patterns.is_empty();
+            if emptied {
+                scope += "Every host counts as in scope then.\n";
+            }
+            Act::asks("Change Scope?", "Apply", "Changed Scope")
+                .detail(scope)
+                .on("scope")
+        }
+        (false, Some(on), true) => {
+            let word = shown(&Value::Bool(on));
+            Act::asks(
+                format!("Turn Intercept {word}?"),
+                "Apply",
+                format!("Turned Intercept {word}"),
+            )
+            .on("intercept")
+            .again("Intercept")
+        }
+        _ => {
+            let intercept = intercept.map_or(String::new(), |on| {
+                format!("Intercept: {}\n", shown(&Value::Bool(on)))
+            });
+            Act::asks("Change the Capture settings?", "Apply", "Changed Settings")
+                .detail(scope + &intercept + &others)
+                .on("capture-settings")
+        }
+    }
+}
+
+fn rule_line(rule: &MatchReplaceRule) -> String {
+    let name = |value: Value| value.as_str().unwrap_or_default().replace('_', " ");
+    let place = [
+        name(serde_json::to_value(&rule.scope).unwrap_or_default()),
+        name(serde_json::to_value(&rule.target).unwrap_or_default()),
+    ]
+    .join(" ");
+    let mut line = format!(
+        "{}{place}: {} → {}",
+        match rule.description.trim() {
+            "" => String::new(),
+            description => format!("{}, ", cut(description, 80)),
+        },
+        cut(&rule.search, VALUE),
+        match rule.replace.as_str() {
+            "" => "(nothing)".to_string(),
+            replace => cut(replace, VALUE),
+        }
+    );
+    if rule.regex {
+        line += " (regex)";
+    }
+    if rule.case_sensitive {
+        line += " (case-sensitive)";
+    }
+    if let Some(note) = &rule.annotation_note {
+        line += &format!(" (note: {})", cut(note, 80));
+    }
+    if let Some(color) = &rule.annotation_color {
+        line += &format!(" ({color})");
+    }
+    if !rule.enabled {
+        line += " (off)";
+    }
+    line
+}
+
+fn intercept_rule_line(rule: &InterceptRule) -> String {
+    let some = |text: &str, none: &str| match text {
+        "" => none.to_string(),
+        text => cut(text, VALUE),
+    };
+    let mut parts = vec![match rule.scope {
+        InterceptScope::Request => "Requests".to_string(),
+        InterceptScope::Response => "Responses".to_string(),
+        InterceptScope::Both => "Requests and responses".to_string(),
+    }];
+    parts.push(some(&rule.method_filter.join(" "), "any method"));
+    parts.push(some(&rule.host_pattern, "any host"));
+    if !rule.path_pattern.is_empty() {
+        parts.push(format!("path with {}", cut(&rule.path_pattern, VALUE)));
+    }
+    let off = if rule.enabled { "" } else { " (off)" };
+    format!("{}{off}", parts.join(", "))
+}
+
+fn rules(now: &[MatchReplaceRule], next: &[MatchReplaceRule]) -> String {
+    let (now, next): (Vec<_>, Vec<_>) = (
+        now.iter().map(rule_line).collect(),
+        next.iter().map(rule_line).collect(),
+    );
+    let next = Value::from(next);
+    difference(&now, &next, "")
+}
+
+/// The parts of a request that hold a position of an attack.
+fn marked(request: &EditableRequest) -> String {
+    let has = |text: &str| text.contains('§') || text.contains("$payload$");
+    let headers = request
+        .headers
+        .iter()
+        .filter(|header| has(&header.value))
+        .map(|header| format!("{}: {}\n", header.name, cut(&header.value, VALUE)));
+    let body = request.body.lines().filter(|line| has(line));
+    headers
+        .chain(body.map(|line| format!("{}\n", cut(line, VALUE))))
+        .collect()
+}
+
+fn origin(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
+    match target {
+        Some(target) if !target.host.is_empty() => {
+            format!("{}://{}:{}", target.scheme, target.host, target.port)
+        }
+        _ => format!("{}://{}", request.scheme, request.host),
+    }
+}
+
+fn attack(body: &Value) -> Result<Act, String> {
+    let attack: FuzzerAttackPayload = read(body)?;
+    let options = FuzzerAttackOptions {
+        attack_type: attack.attack_type,
+        url_encode: attack.url_encode,
+        concurrency: attack.concurrency,
+        delay: attack.delay,
+        stop_match: attack.stop_match,
+    };
+    let plan = plan_attack(&attack.template, attack.payloads, &options)
+        .map_err(|error| error.to_string())?;
+    let (request, target) = (&attack.template, attack.target.as_ref());
+    let sends = Destination::all(request, target);
+    if sends.iter().any(Destination::is_filled_in) {
+        return Err("A payload would choose the host. Only the person can run that.".to_string());
+    }
+    let (count, origin) = (plan.requests.len(), origin(request, target));
+    let requests = if count == 1 { "request" } else { "requests" };
+    let payloads: Vec<_> = plan.payloads.iter().map(|value| cut(value, 60)).collect();
+    let detail = format!(
+        "{} {}\n{}\nPayloads ({}): {}\n{} at a time",
+        request.method,
+        cut(&request.path, VALUE),
+        marked(request),
+        payloads.len(),
+        cut(&payloads.join(", "), VALUE),
+        options.concurrency,
+    );
+    Ok(Act::asks(
+        format!("Send {count} Fuzzer {requests} to {origin}?"),
+        "Run",
+        format!("Started the Fuzzer: {count} {requests} to {origin}"),
+    )
+    .detail(detail)
+    .on("fuzzer")
+    .sending(sends))
+}
+
+fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
+    let mut sends = Vec::new();
+    let mut detail = String::new();
+    for (at, step) in definition.steps.iter().enumerate() {
+        let (request, target) = (&step.request, step.target.as_ref());
+        let to = Destination::all(request, target);
+        if to.iter().any(Destination::is_filled_in) {
+            return Err(format!(
+                "Step {} takes its host from a response. Only the person can run that.",
+                at + 1
+            ));
+        }
+        sends.extend(to);
+        detail += &format!(
+            "{}. {} {}{}\n",
+            at + 1,
+            request.method,
+            origin(request, target),
+            cut(&request.path, VALUE)
+        );
+    }
+    let name = cut(&definition.name, 80);
+    let count = definition.steps.len();
+    let requests = if count == 1 { "request" } else { "requests" };
+    Ok(Act::asks(
+        format!("Run the sequence “{name}”, {count} {requests}?"),
+        "Run",
+        format!("Ran the sequence “{name}”"),
+    )
+    .detail(detail)
+    .on("sequence")
+    .sending(sends))
+}
+
+fn scan(body: &Value) -> Result<Act, String> {
+    let scan: StartScan = read(body)?;
+    if scan.preview {
+        return Ok(Act::free(""));
+    }
+    let sends = scan
+        .targets
+        .iter()
+        .map(|target| Destination::url(target))
+        .collect::<Result<Vec<_>, _>>()?;
+    let targets = scan.targets.join(", ");
+    let templates = match scan.ids.is_empty() {
+        true => format!("Templates: {}", shown(&body["filter"])),
+        false => format!("Templates ({}): {}", scan.ids.len(), scan.ids.join(", ")),
+    };
+    let mut detail = format!(
+        "{}\nAt most {} requests, {} a second",
+        cut(&templates, VALUE),
+        scan.max_requests,
+        scan.rate
+    );
+    if !scan.allow_risks.is_empty() {
+        detail += &format!("\nAllowed risks: {}", scan.allow_risks.join(", "));
+    }
+    let mut act = Act::asks(
+        format!("Scan {}?", cut(&targets, VALUE)),
+        "Scan",
+        format!("Started a scan of {}", cut(&targets, 200)),
+    )
+    .detail(detail)
+    .on("scan")
+    .sending(sends);
+    act.always_asks = true;
+    Ok(act)
+}
+
+fn recon(body: &Value) -> Result<Act, String> {
+    let recon: StartRecon = read(body)?;
+    let target = Destination::url(&recon.target_url)?;
+    let others = recon.sources.iter().any(|source| source != "crawler");
+    let mut act = Act::asks(
+        format!("Look for endpoints of {}?", cut(&recon.target_url, VALUE)),
+        "Start",
+        format!("Started Recon of {}", cut(&recon.target_url, 200)),
+    )
+    .detail(format!(
+        "Sources: {}{}{}{}",
+        recon.sources.join(", "),
+        match recon.max_requests {
+            0 => "\nNo limit to the number of requests".to_string(),
+            most => format!("\nAt most {most} requests"),
+        },
+        match recon.include_subdomains {
+            true => "\nSubdomains too",
+            false => "",
+        },
+        match others {
+            true => "\nThe host name goes to urlscan or the Wayback Machine",
+            false => "",
+        }
+    ))
+    .on("recon")
+    .sending(vec![target]);
+    act.always_asks = true;
+    Ok(act)
+}
+
+async fn session_name(state: &AppState, id: Uuid) -> Result<String, String> {
+    let sessions = state.list_session_listings().await;
+    let session = sessions.iter().find(|session| session.summary.id == id);
+    let session = session.ok_or("There is no such session.")?;
+    Ok(cut(&session.summary.name, 80))
+}
+
+async fn of_a_session(
+    state: &AppState,
+    method: &Method,
+    (id, what): (&str, &str),
+    body: &Value,
+) -> Result<Act, String> {
+    let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a session.")?;
+    let name = session_name(state, id).await?;
+    let act = match (method.as_str(), what) {
+        ("PATCH", "") => {
+            let to = cut(text(body, "name"), 80);
+            Act::asks(
+                format!("Rename the session “{name}” to “{to}”?"),
+                "Rename",
+                format!("Renamed a session to “{to}”"),
+            )
+            .again("names and groups of sessions")
+        }
+        ("DELETE", "") => Act::asks(
+            format!("Delete the session “{name}”?"),
+            "Delete",
+            format!("Deleted the session “{name}”"),
+        )
+        .detail("Everything captured in it goes with it, for good."),
+        ("POST", "activate") => Act::asks(
+            format!("Record into the session “{name}”?"),
+            "Apply",
+            format!("The proxy records into “{name}”"),
+        )
+        .detail("The proxy stops recording into the session it records into now."),
+        ("POST", "group") => {
+            let group = cut(text(body, "group"), 80);
+            let (title, done) = match group.as_str() {
+                "" => (
+                    format!("Take the session “{name}” out of its group?"),
+                    format!("Took “{name}” out of its group"),
+                ),
+                group => (
+                    format!("Put the session “{name}” in the group “{group}”?"),
+                    format!("Put “{name}” in the group “{group}”"),
+                ),
+            };
+            Act::asks(title, "Apply", done).again("names and groups of sessions")
+        }
+        ("POST", "proxy-port") => Act::asks(
+            format!("Open a proxy port for the session “{name}”?"),
+            "Open",
+            format!("Opened the proxy port of “{name}”"),
+        ),
+        ("DELETE", "proxy-port") => Act::asks(
+            format!("Close the proxy port of the session “{name}”?"),
+            "Close",
+            format!("Closed the proxy port of “{name}”"),
+        ),
+        _ => return Err(NOT_FOR_THE_AGENT.to_string()),
+    };
+    Ok(act.on("sessions"))
+}
+
+/// The answer to a call no line here is about.
+const NOT_FOR_THE_AGENT: &str = "The agent cannot do this. The person can, in the app.";
+
+/// A held request or response, by what the person knows it as.
+async fn held(session: &SessionContext, response: bool, id: &str) -> Result<String, String> {
+    let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a held message.")?;
+    let held = match response {
+        true => session
+            .response_intercepts
+            .get(id)
+            .await
+            .map(|held| (held.method, held.host, held.path)),
+        false => session.intercepts.get(id).await.map(|held| {
+            let request = held.request;
+            (request.method, request.host, request.path)
+        }),
+    };
+    let (method, host, path) = held.ok_or("It is no longer held.")?;
+    // The panel says it to the next program too, and a query can hold what
+    // the agent is not shown.
+    let path = path.split('?').next().unwrap_or_default();
+    Ok(cut(&format!("{method} {host}{path}"), VALUE))
+}
+
+async fn of_a_held(
+    session: &SessionContext,
+    response: bool,
+    rest: &[&str],
+    body: &Value,
+) -> Result<Act, String> {
+    let kind = if response { "response" } else { "request" };
+    let act = match rest {
+        ["forward-all"] => Act::asks(
+            format!("Forward every held {kind}?"),
+            "Forward",
+            format!("Forwarded every held {kind}"),
+        ),
+        [id, "drop"] => {
+            let what = held(session, response, id).await?;
+            Act::asks(
+                format!("Drop the held {kind}?"),
+                "Drop",
+                format!("Dropped {what}"),
+            )
+            .detail(what)
+        }
+        [id, "forward"] => {
+            let what = held(session, response, id).await?;
+            let edited = body["edited"].as_bool() != Some(false);
+            let act = Act::asks(
+                match edited {
+                    true => format!("Forward the held {kind} as changed?"),
+                    false => format!("Forward the held {kind}?"),
+                },
+                "Forward",
+                format!("Forwarded {what}"),
+            );
+            if !edited {
+                act.detail(what)
+            } else if response {
+                let status = &body["response"]["status"];
+                let changed = text(&body["response"], "body");
+                return Ok(act
+                    .detail(format!("{what}\n{status}\n\n{changed}"))
+                    .on("intercept"));
+            } else {
+                // It can go elsewhere now, so it is a send like any other.
+                let request: EditableRequest = read(&body["request"])?;
+                let detail = format!(
+                    "{} {}{}\n\n{}",
+                    request.method,
+                    origin(&request, None),
+                    request.path,
+                    request.body
+                );
+                return Ok(act
+                    .detail(detail)
+                    .on("intercept")
+                    .sending(Destination::all(&request, None)));
+            }
+        }
+        _ => return Err(NOT_FOR_THE_AGENT.to_string()),
+    };
+    Ok(act.on("intercept").again("Intercept"))
+}
+
+fn of_the_relay(
+    session: &SessionContext,
+    method: &Method,
+    rest: &[&str],
+    body: &Value,
+) -> Result<Act, String> {
+    // What the listener is now, a line for each setting.
+    let listener = |id: &str| -> Vec<String> {
+        let listeners = session.tcp_capture.listener_configs();
+        let found = listeners
+            .iter()
+            .find(|listener| listener.id.to_string() == id);
+        let mut now = serde_json::to_value(found).unwrap_or_default();
+        if let Some(now) = now.as_object_mut() {
+            now.remove("id");
+        }
+        listener_lines(&now)
+    };
+    let plain = |title: &str, button, done: &str| {
+        Act::asks(title, button, done)
+            .detail(fields(body))
+            .on("tcp")
+    };
+    Ok(match (method.as_str(), rest) {
+        ("POST", ["listeners"]) => plain("Add a TCP listener?", "Add", "Added a TCP listener"),
+        ("PUT", ["listeners", id]) => {
+            // As it is kept, so that what it leaves out does not show as a change.
+            let next: TcpListenerInput = read(body)?;
+            let next = json!({ "enabled": next.enabled, "settings": next.settings });
+            let (now, next) = (listener(id), listener_lines(&next));
+            // The port says which one it is, also when it stays.
+            let port = now.iter().find(|line| line.starts_with("Local port"));
+            let port = port.map(|line| format!("{line}\n")).unwrap_or_default();
+            plain("Change a TCP listener?", "Apply", "Changed a TCP listener")
+                .detail(port + &difference(&now, &Value::from(next), ""))
+        }
+        ("DELETE", ["listeners", id]) => {
+            plain("Remove a TCP listener?", "Remove", "Removed a TCP listener")
+                .detail(listener(id).join("\n"))
+        }
+        ("DELETE", ["connections"]) => plain(
+            "Clear the TCP connections of this session?",
+            "Clear",
+            "Cleared the TCP connections",
+        ),
+        ("PUT", ["intercept"]) => {
+            plain("Change TCP Intercept?", "Apply", "Changed TCP Intercept").again("TCP Intercept")
+        }
+        ("POST", ["intercept", "forward-all"]) => plain(
+            "Forward all held TCP data?",
+            "Forward",
+            "Forwarded all held TCP data",
+        )
+        .again("TCP Intercept"),
+        ("POST", ["intercept", "drop-all"]) => plain(
+            "Drop all held TCP data?",
+            "Drop",
+            "Dropped all held TCP data",
+        )
+        .again("TCP Intercept"),
+        ("POST", ["connections", _, "pending", _, "decision"]) => plain(
+            "Decide on held TCP data?",
+            "Apply",
+            "Decided on held TCP data",
+        ),
+        ("POST", ["connections", _, "close"]) => plain(
+            "Close a TCP connection?",
+            "Close",
+            "Closed a TCP connection",
+        ),
+        ("POST", ["replay"]) => {
+            let (host, port) = (text(body, "target_host"), &body["target_port"]);
+            if host.is_empty() {
+                return Err("Name `target_host` and `target_port`.".to_string());
+            }
+            let to = format!("{host}:{port}");
+            plain(
+                &format!("Send TCP data to {to}?"),
+                "Send",
+                &format!("Sent TCP data to {to}"),
+            )
+            .sending(vec![Destination::new("http", &to, None)])
+        }
+        _ => return Err(NOT_FOR_THE_AGENT.to_string()),
+    })
+}
+
+/// What a write of the agent does. The error is for the agent to read.
+pub async fn read_act(
+    state: &AppState,
+    session: &SessionContext,
+    method: &Method,
+    path: &str,
+    body: &Value,
+) -> Result<Act, String> {
+    let segments: Vec<&str> = path
+        .strip_prefix("/api/")
+        .unwrap_or_default()
+        .split('/')
+        .collect();
+    let plain =
+        |title: &str, button, done: &str| Act::asks(title, button, done).detail(fields(body));
+    Ok(match (method.as_str(), segments.as_slice()) {
+        ("POST", ["runtime"]) => settings(body, &session.runtime.snapshot().await),
+        ("POST", ["match-replace"]) => {
+            let next: Vec<MatchReplaceRule> = read(&body["rules"])?;
+            let now = session.match_replace.snapshot().await;
+            if serde_json::to_value(&now).ok() == serde_json::to_value(&next).ok() {
+                return Ok(Act::free(""));
+            }
+            let mut detail = rules(&now, &next);
+            if detail.is_empty() {
+                detail = "The same rules in another order".to_string();
+            }
+            Act::asks(
+                "Change the Replace rules?",
+                "Apply",
+                "Changed the Replace rules",
+            )
+            .detail(detail)
+            .on("replace")
+        }
+
+        ("PATCH", ["transactions", id, "annotations"]) => {
+            let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a request.")?;
+            let record = session.store.get(id).await;
+            let had = record.and_then(|record| record.user_note);
+            // Nothing keeps the note that was there.
+            let mut act = match had.filter(|had| !had.is_empty()) {
+                Some(had) if body.get("user_note").is_some_and(|note| *note != had) => Act::asks(
+                    "Replace the note of a request?",
+                    "Apply",
+                    "Changed the note of a request",
+                )
+                .detail(format!("− {had}\n+ {}", text(body, "user_note")))
+                .again("notes"),
+                _ => Act::free("Marked a request"),
+            };
+            act.record_id = Some(id);
+            act
+        }
+        ("POST", ["transactions", "select"]) => Act::free(""),
+        ("DELETE", ["transactions", "selected"]) => {
+            let ids = body["ids"].as_array().map_or(0, Vec::len);
+            let title = match ids {
+                0 => "Delete these requests from History?".to_string(),
+                1 => "Delete 1 request from History?".to_string(),
+                ids => format!("Delete {ids} requests from History?"),
+            };
+            let mut filter = body.clone();
+            if let Some(fields) = filter.as_object_mut() {
+                fields.remove("ids");
+                fields.remove("selection_token");
+            }
+            Act::asks(title, "Delete", "Deleted requests from History")
+                .detail(fields(&filter) + "They cannot be brought back.")
+                .on("history")
+        }
+        ("DELETE", ["transactions"]) => Act::asks(
+            "Delete every request of this session?",
+            "Delete",
+            "Deleted every request of this session",
+        )
+        .detail("They cannot be brought back.")
+        .on("history"),
+        ("POST", ["transactions", "retention"]) => plain(
+            "Change how many requests History keeps?",
+            "Apply",
+            "Changed how many requests History keeps",
+        )
+        .on("capture-settings"),
+        ("POST", ["transactions", "upstream-peer-settings"]) => plain(
+            "Change whether the server's address is recorded?",
+            "Apply",
+            "Changed whether the server's address is recorded",
+        )
+        .on("capture-settings"),
+
+        ("POST" | "DELETE", ["intercept-rules", rest @ ..]) => {
+            let next: Option<InterceptRule> = match rest {
+                [] => Some(read(body)?),
+                _ => None,
+            };
+            let id = match &next {
+                Some(rule) => rule.id.to_string(),
+                None => rest.join("/"),
+            };
+            let now = session.intercept_rules.list().await;
+            let now = now.iter().find(|rule| rule.id.to_string() == id);
+            let (title, button, done) = match (now, &next) {
+                (_, None) => (
+                    "Delete an Intercept rule?",
+                    "Delete",
+                    "Deleted an Intercept rule",
+                ),
+                (None, _) => ("Add an Intercept rule?", "Add", "Added an Intercept rule"),
+                _ => (
+                    "Change an Intercept rule?",
+                    "Apply",
+                    "Changed an Intercept rule",
+                ),
+            };
+            let (now, next) = (now.into_iter(), next.iter());
+            let detail = now
+                .map(|rule| format!("− {}\n", intercept_rule_line(rule)))
+                .chain(next.map(|rule| format!("+ {}\n", intercept_rule_line(rule))));
+            Act::asks(title, button, done)
+                .detail(detail.collect::<String>())
+                .on("intercept")
+                .again("Intercept")
+        }
+        ("POST", ["intercepts", rest @ ..]) => of_a_held(session, false, rest, body).await?,
+        ("POST", ["response-intercepts", rest @ ..]) => {
+            of_a_held(session, true, rest, body).await?
+        }
+
+        ("POST", ["fuzzer", "attacks"]) => attack(body)?,
+        ("POST", ["fuzzer", "attacks", _, "stop"]) => Act::free("Stopped the Fuzzer").on("fuzzer"),
+        ("POST", ["sequences"]) => {
+            let name = cut(text(body, "name"), 80);
+            let id = Uuid::parse_str(text(body, "id")).unwrap_or_default();
+            let act = match session.sequence.get_definition(id).await {
+                Some(had) => Act::asks(
+                    format!("Change the sequence “{}”?", cut(&had.name, 80)),
+                    "Apply",
+                    format!("Changed the sequence “{name}”"),
+                )
+                .again("sequences"),
+                None => Act::free(format!("Saved the sequence “{name}”")),
+            };
+            let mut act = act.on("sequence");
+            act.item_id = Some(id);
+            act
+        }
+        ("DELETE", ["sequences", id]) | ("POST", ["sequences", id, "run"]) => {
+            let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a sequence.")?;
+            let definition = session.sequence.get_definition(id).await;
+            let definition = definition.ok_or("There is no such sequence.")?;
+            if method == Method::POST {
+                let mut act = sequence(&definition)?;
+                act.item_id = Some(id);
+                return Ok(act);
+            }
+            let name = cut(&definition.name, 80);
+            Act::asks(
+                format!("Delete the sequence “{name}”?"),
+                "Delete",
+                format!("Deleted the sequence “{name}”"),
+            )
+            .on("sequence")
+        }
+        ("POST", ["templates", "scans"]) => scan(body)?,
+        ("POST", ["templates", "scans", _, "stop"]) => Act::free("Stopped the scan").on("scan"),
+        ("POST", ["templates", "auto"]) => {
+            plain("Change Auto scan?", "Apply", "Changed Auto scan").on("scan")
+        }
+        ("POST", ["templates", "auto", "templates"]) => plain(
+            "Change what Auto scan sends?",
+            "Apply",
+            "Changed what Auto scan sends",
+        )
+        .on("scan"),
+        ("POST", ["templates", "passive"]) => plain(
+            "Change the passive checks?",
+            "Apply",
+            "Changed the passive checks",
+        )
+        .on("scan")
+        .again("the passive scan"),
+        ("POST", ["scanner-config"]) => plain(
+            "Change the passive scan?",
+            "Apply",
+            "Changed the passive scan",
+        )
+        .on("findings")
+        .again("the passive scan"),
+        ("POST", ["recon", "jobs"]) => recon(body)?,
+        ("POST", ["recon", "jobs", _, "stop"]) => Act::free("Stopped Recon").on("recon"),
+        ("POST", ["oast", "generate"]) => Act::free("Made an OAST address").on("oast"),
+        ("POST", ["oast", "callbacks", "clear"]) => plain(
+            "Clear the OAST callbacks?",
+            "Clear",
+            "Cleared the OAST callbacks",
+        )
+        .on("oast"),
+
+        ("POST", ["replay", "tabs", "duplicate"]) => Act::free(""),
+        ("POST", ["replay", "tabs", "set-pinned"]) => Act::free(""),
+        ("POST", ["replay", "tabs", "close"]) => {
+            let tabs = session.workspace.snapshot().await.replay.tabs;
+            let tab = tabs.iter().find(|tab| tab.id == text(body, "tab_id"));
+            let tab = tab.ok_or("There is no such Replay tab.")?;
+            let name = match tab.custom_label.trim() {
+                "" => tab.sequence.to_string(),
+                label => format!("“{}”", cut(label, 80)),
+            };
+            Act::asks(
+                format!("Close the Replay tab {name}?"),
+                "Close",
+                format!("Closed the Replay tab {name}"),
+            )
+            .on("replay")
+            .again("Replay tabs")
+        }
+
+        ("POST", ["browser", "launch"]) => {
+            // It gives out the port the browser is driven through.
+            if body["agent"] == true {
+                return Err("Only the person can open a browser to be driven.".to_string());
+            }
+            let mut detail = text(body, "url").to_string();
+            if !matches!(text(body, "browser"), "" | "auto") {
+                detail += &format!("\nBrowser: {}", text(body, "browser"));
+            }
+            if body["fresh"] == true {
+                detail += "\nWith an empty profile";
+            }
+            Act::asks("Open the browser?", "Open", "Opened the browser").detail(detail.trim())
+        }
+        ("POST", ["browser", "preference"]) => plain(
+            "Change which browser opens?",
+            "Apply",
+            "Changed which browser opens",
+        ),
+        ("POST", ["browser", "share-sign-ins"]) => plain(
+            "Change whether browsers share sign-ins?",
+            "Apply",
+            "Changed whether browsers share sign-ins",
+        ),
+
+        ("POST", ["sessions"]) => {
+            let name = cut(text(body, "name"), 80);
+            let act = Act::asks(
+                match name.as_str() {
+                    "" => "Create a session?".to_string(),
+                    name => format!("Create the session “{name}”?"),
+                },
+                "Create",
+                match name.as_str() {
+                    "" => "Created a session".to_string(),
+                    name => format!("Created the session “{name}”"),
+                },
+            )
+            .on("sessions");
+            match body["activate"] == false {
+                true => act,
+                false => act.detail("The proxy records into it from then on."),
+            }
+        }
+        (_, ["sessions", id]) => of_a_session(state, method, (id, ""), body).await?,
+        (_, ["sessions", id, what]) => of_a_session(state, method, (id, what), body).await?,
+        ("POST", ["session-groups", "rename"]) => plain(
+            "Rename a group of sessions?",
+            "Rename",
+            "Renamed a group of sessions",
+        )
+        .on("sessions")
+        .again("names and groups of sessions"),
+        (_, ["tcp", rest @ ..]) => of_the_relay(session, method, rest, body)?,
+        _ => return Err(NOT_FOR_THE_AGENT.to_string()),
+    })
+}

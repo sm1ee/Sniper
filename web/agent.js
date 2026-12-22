@@ -79,6 +79,9 @@
     const panel = $("agentPanel"), toggle = $("agentToggle"), log = $("agentLog"), text = $("agentText");
     const working = $("agentWorking"), next = $("agentNext"), about = $("agentAbout");
     const items = new Map(), drafts = new Map();
+    // What was written while it worked, by session. It goes when the agent is done.
+    // shortcut: a session that is not on screen sends its own once it is; the server would have to hold it to do better.
+    const held = new Map();
     let session = null, conversation = null, mode = "ask", choice = null, busy = false;
     let agents = [], last = null, reading = Promise.resolve();
     let pointed = null, leftOut = null, sending = false;
@@ -97,7 +100,8 @@
       return node;
     }
     const isOpen = () => !panel.classList.contains("hidden");
-    const waits = () => [...items.values()].some(({ item }) => item.kind === "ask" && item.state === "waiting");
+    const isWaiting = ({ item }) => ["ask", "allow"].includes(item.kind) && item.state === "waiting";
+    const waits = () => [...items.values()].some(isWaiting);
 
     async function post(owner, path, body) {
       const response = await app.request("/api/agent/" + path, {
@@ -125,14 +129,21 @@
       };
     }
 
+    function askCard(item) {
+      const { origin, text: shown } = cardRequest(item);
+      const again = ["GET", "HEAD"].includes(item.method) && "Don't ask again for GET to " + item.host;
+      return { title: "Send this request to " + origin + "?", text: shown, button: "Send", again };
+    }
+
     async function answer(entry, reply) {
       const owner = session;
       // What is on the card now, and not what the save below may bring.
-      const shown = reply === "skip" ? undefined : app.tab(entry.item.tab_id)?.shown;
+      const tab = reply === "skip" ? null : entry.item.tab_id;
+      const shown = tab ? app.tab(tab)?.shown : undefined;
       entry.answering = true;
       drawCard(entry);
       try {
-        if (reply !== "skip") await app.save(entry.item.tab_id);
+        if (tab) await app.save(tab);
         await post(owner, "answer", { item: entry.item.id, answer: reply, shown });
       } catch (error) {
         app.fail(error);
@@ -144,47 +155,60 @@
     function drawCard(entry) {
       const { item } = entry;
       if (item.state !== "waiting") {
-        const what = item.method + " " + item.url;
-        // The line for the answer follows a request that was sent.
-        const line = { skipped: "Skipped " + what, ended: "Not sent: " + what }[item.state];
+        const change = item.title?.replace(/\?$/, ""), what = item.method + " " + item.url;
+        // The line for the answer follows what was let through.
+        const line = {
+          skipped: change ? "Skipped: " + change : "Skipped " + what,
+          ended: change ? "Not done: " + change : "Not sent: " + what,
+        }[item.state];
         entry.node.className = line ? "agent-step" : "hidden";
         entry.node.replaceChildren(...(line ? [make("span", "", line)] : []));
         return;
       }
-      const { origin, text: shown } = cardRequest(item);
-      const drawn = JSON.stringify([origin, shown, entry.answering]);
+      const card = item.kind === "allow"
+        ? { title: item.title, text: item.detail.trimEnd(), button: item.button, again: item.again && "Don't ask again about " + item.again }
+        : askCard(item);
+      const drawn = JSON.stringify([card, entry.answering]);
       if (entry.drawn === drawn) return;
       entry.drawn = drawn;
       entry.node.className = "agent-card";
-      const parts = [make("div", "agent-card-title", "Send this request to " + origin + "?"), make("pre", "", shown)];
-      if (["GET", "HEAD"].includes(item.method)) {
+      const parts = [make("div", "agent-card-title", card.title)];
+      if (card.text) parts.push(make("pre", "", card.text));
+      if (card.again) {
         const box = make("input", "switch-input");
         box.type = "checkbox";
         box.setAttribute("role", "switch");
         box.checked = !!entry.always;
         box.addEventListener("change", () => { entry.always = box.checked; });
-        parts.push(make("label", "agent-card-always", [make("span", "", "Don't ask again for GET to " + item.host), box]));
+        parts.push(make("label", "agent-card-always", [make("span", "", card.again), box]));
       }
-      const send = button("agent-send-request", "Send", () => answer(entry, entry.always ? "send_and_stop_asking" : "send"));
-      const edit = button("", "Edit", () => app.openTab(item.tab_id));
-      const skip = button("", "Skip", () => answer(entry, "skip"));
-      for (const node of [send, edit, skip]) node.disabled = !!entry.answering;
-      parts.push(make("div", "agent-card-actions", [send, edit, skip]));
+      const actions = [
+        button("agent-send-request", card.button, () => answer(entry, entry.always ? "send_and_stop_asking" : "send")),
+        ...(item.tab_id ? [button("", "Edit", () => app.openTab(item.tab_id))] : []),
+        button("", "Skip", () => answer(entry, "skip")),
+      ];
+      for (const node of actions) node.disabled = !!entry.answering;
+      parts.push(make("div", "agent-card-actions", actions));
       entry.node.replaceChildren(...parts);
     }
 
     function draw(entry) {
       const { item, node } = entry;
-      if (item.kind === "ask") return drawCard(entry);
+      if (["ask", "allow"].includes(item.kind)) return drawCard(entry);
       node.className = "agent-" + item.kind;
       if (item.kind === "agent") {
         node.replaceChildren(...prose(item.text, make));
-      } else if (item.kind === "step" && (item.record_id || item.tab_id)) {
-        node.replaceChildren(button("agent-link", item.text, () => (
-          item.record_id ? app.openRecord(item.record_id) : app.openTab(item.tab_id))));
+      } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
+        node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
       } else {
         node.replaceChildren(...(item.about ? [make("span", "agent-about", item.about)] : []), make("span", "", item.text));
       }
+    }
+
+    function goTo(step) {
+      if (step.record_id) app.openRecord(step.record_id);
+      else if (step.tab_id) app.openTab(step.tab_id);
+      else app.openScreen(step.screen, step.item_id);
     }
 
     // Whether the last turn put a request on the wire.
@@ -208,9 +232,12 @@
       send.title = busy ? "Stop" : "Send";
       send.setAttribute("aria-label", send.title);
       toggle.classList.toggle("is-waiting", waiting && !isOpen());
-      toggle.title = waiting && !isOpen() ? "Agent: a request waits for you" : "Agent";
+      toggle.title = waiting && !isOpen() ? "Agent: waiting for you" : "Agent";
       toggle.setAttribute("aria-label", toggle.title);
       toggle.setAttribute("aria-expanded", String(isOpen()));
+      const words = held.get(session)?.words;
+      $("agentHeld").classList.toggle("hidden", !words);
+      $("agentHeldLabel").textContent = words ? "Next: " + words : "";
       renderChoice();
     }
 
@@ -222,8 +249,10 @@
     // What the event stream brings: all of a conversation first, then what changed.
     function apply(changes) {
       const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
-      if (changes.conversation !== conversation) clear();
+      const live = changes.conversation === conversation;
+      if (!live) clear();
       ({ conversation, mode, working: busy, choice = null } = changes);
+      const done = changes.items.filter((item) => live && item.kind === "step" && !items.has(item.id));
       for (const item of changes.items) {
         let entry = items.get(item.id);
         if (!entry) {
@@ -236,6 +265,12 @@
       }
       render();
       if (follow) toEnd();
+      // Only what it does now: what it did before moves nothing.
+      for (const step of done) {
+        if (step.show) goTo(step);
+        else if (step.screen) app.changed(step.screen);
+      }
+      if (!busy) sendHeld();
     }
     const toEnd = () => { log.scrollTop = log.scrollHeight; };
 
@@ -279,8 +314,11 @@
     }
 
     async function choose(next) {
+      const of = session;
       try {
-        choice = await (await post(session, "choice", next)).json();
+        // The next conversation starts with it too, in any session.
+        last = await (await post(of, "choice", next)).json();
+        if (session === of) choice = last;
         renderChoice();
       } catch (error) {
         app.fail(error);
@@ -324,7 +362,7 @@
         const found = await response.json();
         agents = found.agents;
         last = found.choice || null;
-        toggle.classList.toggle("hidden", !agents.length);
+        for (const node of [toggle, $("askAgentButton")]) node.classList.toggle("hidden", !agents.length);
         renderChoice();
       });
       return reading;
@@ -346,9 +384,45 @@
       text.style.height = Math.min(text.scrollHeight, 160) + "px";
     }
 
-    async function say(words) {
-      if (!words.trim() || busy || sending || !session) return;
-      const owner = session, at = pointed;
+    // What was written while the agent worked, one message whatever number of
+    // times Enter was pressed.
+    function hold(words) {
+      const before = held.get(session);
+      held.set(session, { words: before ? before.words + "\n\n" + words : words, at: pointed || before?.at });
+      text.value = "";
+      fit();
+      render();
+    }
+
+    function sendHeld() {
+      const { words, at } = held.get(session) || {};
+      if (!words || sending) return;
+      held.delete(session);
+      render();
+      say(words, at).then((sent) => { if (!sent) takeBack(words); });
+    }
+
+    // Back into the field, before what is there.
+    function takeBack(words = held.get(session)?.words) {
+      if (!words) return;
+      held.delete(session);
+      text.value = [words, text.value].filter(Boolean).join("\n\n");
+      fit();
+      render();
+    }
+
+    // The person wants it to do nothing more, so what is held does not go either.
+    function stop() {
+      takeBack();
+      tell("stop");
+    }
+
+    // Whether the agent has it.
+    async function say(words, at = pointed) {
+      if (!words.trim() || sending || !session) return false;
+      if (busy) { hold(words); return true; }
+      const owner = session;
+      let sent = false;
       sending = true;
       try {
         // The agent reads the tab as it was saved.
@@ -360,10 +434,12 @@
         if (owner !== session) drafts.delete(owner);
         else if (text.value === words) { text.value = ""; fit(); }
         toEnd();
+        sent = true;
       } catch (error) {
         app.fail(error);
       }
       sending = false;
+      return sent;
     }
 
     function open(shown) {
@@ -405,14 +481,20 @@
     $("agentSend").addEventListener("click", (event) => { if (event.detail > 1) event.preventDefault(); });
     $("agentForm").addEventListener("submit", (event) => {
       event.preventDefault();
-      if (busy) tell("stop");
+      if (busy) stop();
       else say(text.value);
+    });
+    $("agentHeldRemove").addEventListener("click", () => {
+      takeBack();
+      text.focus();
     });
     text.addEventListener("input", fit);
     text.addEventListener("keydown", (event) => {
       // An Enter that ends a composition belongs to it, and WebKit reports it
       // after the composition is over, as key code 229.
-      if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape" && busy) stop();
+      if (event.key !== "Enter" || event.shiftKey) return;
       event.preventDefault();
       say(text.value);
     });
@@ -428,6 +510,14 @@
       show,
       start: () => read(false).catch(() => {}),
       isWorking: () => busy,
+      isThere: () => agents.length > 0,
+      // Opens beside what is on screen, to be asked about it.
+      ask() {
+        leftOut = null;
+        if (!isOpen()) return open(true);
+        point();
+        text.focus();
+      },
       // A Replay tab changed, and a card may show it.
       tabsChanged() {
         for (const entry of items.values()) {

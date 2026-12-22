@@ -1,0 +1,1106 @@
+//! The agent's tools for the rest of Sniper: its screens, a sequence, an
+//! attack, and every other operation of this program.
+//!
+//! What the person has to let through is not decided here. The server reads
+//! each call and asks (`src/agent/acts.rs`).
+
+use std::process::Stdio;
+
+use sniper::{
+    agent::acts,
+    sequence::{ExtractionRule, ExtractionSource, SequenceStep},
+};
+
+use super::*;
+
+/// What is not offered: another tool does it, or it is for the person.
+const NOT_OFFERED: &[&str] = &[
+    "manifest",
+    "schema",
+    "examples",
+    "skills.",
+    "saved.",
+    "findings.",
+    "session.reveal",
+    "templates.library.download",
+    "templates.library.import",
+    "vulndata.update",
+    "vulndata.import",
+    "capture.http.list",
+    "capture.http.get",
+    "capture.http.search",
+    "capture.http.replay",
+    "capture.http.fuzzer",
+    "replay.open",
+    "replay.send",
+    "fuzzer.set_",
+    "fuzzer.run",
+    "fuzzer.status",
+    "fuzzer.results",
+    "sequence.create",
+    "target.service_map.get",
+    "tcp.raw",
+];
+
+/// Fields that lead out of the session or to files of this machine.
+const NOT_TAKEN: &[&str] = &[
+    "session_id",
+    "file",
+    "request_file",
+    "response_file",
+    "stdin",
+    "token",
+    "token_stdin",
+    "agent",
+    "r#async",
+];
+
+/// Operations that take a text of their own, and what it is.
+const CONTENT: &[(&str, &str)] = &[
+    (
+        "capture.auto_replace.set",
+        "The whole new list as JSON: what capture.auto_replace.list gives, with your change. A rule: \
+         {id: a new UUID, enabled: true, description, scope: request or response, target: path, \
+         header_name, header_value, body or any, search, replace, regex, case_sensitive}. It changes \
+         text that is there. It cannot add a header.",
+    ),
+    (
+        "capture.proxy.configure",
+        "{enabled, url, username, password, bypass_hosts} as JSON: what capture.proxy.get gives, with your change.",
+    ),
+    (
+        "capture.intercept.forward",
+        "The whole request as raw HTTP, to send it changed. Without it the request goes out as it is.",
+    ),
+    (
+        "capture.response_intercept.forward",
+        "The whole response as raw HTTP, to pass it on changed. Without it the response goes on as it is.",
+    ),
+];
+
+/// Every screen: its name here and in the panel, and what the person calls it.
+const SCREENS: &[(&str, &str)] = &[
+    ("scope", "Scope"),
+    ("intercept", "Intercept"),
+    ("history", "HTTP"),
+    ("websockets", "Web Socket"),
+    ("tcp", "TCP"),
+    ("replace", "Replace"),
+    ("findings", "Findings"),
+    ("oast", "OAST"),
+    ("capture-settings", "Capture settings"),
+    ("map", "Map"),
+    ("scan", "Scan"),
+    ("recon", "Recon"),
+    ("replay", "Replay"),
+    ("fuzzer", "Fuzzer"),
+    ("sequence", "Sequence"),
+    ("tools", "Tools"),
+    ("logger", "Logger"),
+    ("sessions", "Sessions"),
+];
+
+/// What a read is about, and the screen that shows it.
+const AREAS: &[(&str, &str, Option<&str>)] = &[
+    ("session.", "the sessions", Some("sessions")),
+    ("event_log.", "the Logger", Some("logger")),
+    ("capture.browser.", "the browsers", None),
+    ("templates.", "Scan", Some("scan")),
+    ("vulndata.", "the vulnerability data", None),
+    (
+        "capture.http.",
+        "the Capture settings",
+        Some("capture-settings"),
+    ),
+    ("scope.", "Scope", Some("scope")),
+    ("replay.", "the Replay tabs", Some("replay")),
+    ("fuzzer.", "the Fuzzer", Some("fuzzer")),
+    ("capture.intercept", "Intercept", Some("intercept")),
+    ("capture.response_intercept", "Intercept", Some("intercept")),
+    ("capture.websocket.", "Web Socket", Some("websockets")),
+    ("capture.auto_replace.", "Replace", Some("replace")),
+    ("sequence.", "Sequence", Some("sequence")),
+    (
+        "capture.proxy.",
+        "the upstream proxy",
+        Some("capture-settings"),
+    ),
+    ("capture.oast.", "OAST", Some("oast")),
+    ("target.service_map.", "the Map", Some("map")),
+    ("recon.", "Recon", Some("recon")),
+    ("tcp.", "TCP", Some("tcp")),
+    ("scanner.", "the Findings rules", Some("findings")),
+];
+
+/// Rows of an attack in one answer.
+const RESULTS: usize = 200;
+/// How long an answer waits for an attack to end.
+const ATTACK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Show {
+    screen: Option<String>,
+    request: Option<u64>,
+    tab: Option<usize>,
+    sequence: Option<Uuid>,
+    attack: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SequenceSave {
+    id: Option<Uuid>,
+    name: String,
+    steps: Vec<StepSave>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepSave {
+    request: Option<u64>,
+    tab: Option<usize>,
+    step: Option<usize>,
+    label: Option<String>,
+    url: Option<String>,
+    method: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, Option<String>>,
+    body: Option<String>,
+    extract: Option<Vec<Extract>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Extract {
+    name: String,
+    header: Option<String>,
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FuzzerRun {
+    request: Option<u64>,
+    tab: Option<usize>,
+    #[serde(default)]
+    positions: Vec<String>,
+    #[serde(default)]
+    payloads: Vec<String>,
+    #[serde(default)]
+    one_at_a_time: bool,
+    url_encode: Option<bool>,
+    concurrency: Option<u8>,
+    delay_ms: Option<u64>,
+    stop_on: Option<String>,
+    attack: Option<Uuid>,
+    from: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Action {
+    operation: String,
+    #[serde(default)]
+    input: serde_json::Map<String, Value>,
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ActionHelp {
+    operation: String,
+}
+
+/// The tools of this file, for the list the agent is given.
+pub(super) fn tool_list() -> Vec<Value> {
+    let text = |description: &str| json!({ "type": "string", "description": description });
+    let number = |description: &str| json!({ "type": "integer", "description": description });
+    let texts = |description: &str| json!({ "type": "array", "items": { "type": "string" }, "description": description });
+    let screens: Vec<_> = SCREENS.iter().map(|(name, _)| *name).collect();
+    vec![
+        tool(
+            "show",
+            true,
+            "Goes to a screen, a request in History, a Replay tab, a sequence or the results of an \
+             attack in the person's window. Use it when they ask to see or open something, and when you have made what \
+             they asked for.",
+            json!({
+                "screen": { "type": "string", "enum": screens },
+                "request": number("Select this request in History."),
+                "tab": number("Open this Replay tab."),
+                "sequence": text("Open the sequence with this id."),
+                "attack": text("Open the results of the Fuzzer attack with this id."),
+            }),
+            &[],
+        ),
+        tool(
+            "sequence_save",
+            false,
+            "Saves requests as a sequence: they are sent in this order, and a value from one \
+             response can go into a later request. Sends nothing; action sequence.run runs it.",
+            json!({
+                "id": text("Change this sequence instead of making a new one. `steps` are all its steps then."),
+                "name": text("What the person sees in the list."),
+                "steps": {
+                    "type": "array",
+                    "description": "Each starts from a captured request, a Replay tab or a step it has, with its headers and its sign-in. Name only what is different.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "request": number("Start from this captured request."),
+                            "tab": number("Start from this Replay tab."),
+                            "step": number("Start from this step of the sequence `id`, counted from 1."),
+                            "label": text("Such as: Log in."),
+                            "url": text("An absolute URL, or a path to stay on the same host. {{name}} puts in a value taken before."),
+                            "method": text("Such as POST."),
+                            "headers": {
+                                "type": "object",
+                                "additionalProperties": { "type": ["string", "null"] },
+                                "description": "Headers to set, {{name}} included. null removes one.",
+                            },
+                            "body": text("The new body, {{name}} included."),
+                            "extract": {
+                                "type": "array",
+                                "description": "Values to take from the response of this step.",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["name"],
+                                    "properties": {
+                                        "name": text("Later steps write it as {{name}}."),
+                                        "header": text("The response header to take it from. The name alone takes the whole value, and a regex after it takes its first group: Set-Cookie: sid=([^;]+)."),
+                                        "body": text("Or a regex on the body. Its first group is the value."),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            }),
+            &["name", "steps"],
+        ),
+        tool(
+            "fuzzer_run",
+            false,
+            "Sends one request many times with different values in the places you mark, and gives \
+             the status and size of each response. With `attack` it reads an attack instead.",
+            json!({
+                "request": number("Use this captured request."),
+                "tab": number("Use the request in this Replay tab."),
+                "positions": texts("Text of the request with § around the value to replace, such as GET /orders/§1002§. Each must be in the request exactly once."),
+                "payloads": texts("The values to put in."),
+                "one_at_a_time": { "type": "boolean", "description": "With several positions, change one and leave the others as they are. Otherwise all take the same value." },
+                "url_encode": { "type": "boolean", "description": "Whether to encode values for the place they go to. On unless false." },
+                "concurrency": number("Requests at the same time. 1 unless given."),
+                "delay_ms": number("Wait this long before each request."),
+                "stop_on": text("Stop when a response contains this text."),
+                "attack": text("The id of an attack to read."),
+                "from": number("Read on from this row."),
+            }),
+            &[],
+        ),
+        tool(
+            "action",
+            false,
+            &action_text(),
+            json!({
+                "operation": text("One of the operations above."),
+                "input": { "type": "object", "description": "Its fields." },
+                "content": text("The text some operations take. action_help says which, and what it is."),
+            }),
+            &["operation"],
+        ),
+        tool(
+            "action_help",
+            true,
+            "How to use one operation of `action`: what it does, its fields and examples.",
+            json!({ "operation": text("Such as capture.auto_replace.set.") }),
+            &["operation"],
+        ),
+    ]
+}
+
+fn action_text() -> String {
+    let mut text = "Uses the rest of Sniper as the person could. Sniper asks the person before a \
+         change, so do not ask in the chat first: call it when they want it done. It always works \
+         on this session. Where an id of a captured request goes, its number in History can stand, \
+         and a Replay tab goes by its number too. The operations, with their fields:\n"
+        .to_string();
+    for spec in manifest_operations() {
+        if is_offered(spec.operation) {
+            text += &format!("{}({})\n", spec.operation, fields(&spec).join(", "));
+        }
+    }
+    text
+}
+
+fn is_offered(operation: &str) -> bool {
+    !NOT_OFFERED.iter().any(|not| operation.starts_with(not))
+}
+
+fn offered(operation: &str) -> Result<CliOperationSpec> {
+    operation_spec(operation.trim())
+        .filter(|spec| is_offered(spec.operation))
+        .with_context(|| format!("there is no operation {operation}"))
+}
+
+/// The fields of an operation that the agent may give.
+fn fields(spec: &CliOperationSpec) -> Vec<String> {
+    let properties = spec.input_schema["properties"].as_object();
+    let names = properties.into_iter().flatten().map(|(name, _)| name);
+    names
+        .filter(|name| !NOT_TAKEN.contains(&name.as_str()))
+        // The tab can be the person's: its request stays theirs.
+        .filter(|name| {
+            spec.operation != "replay.update"
+                || ["tab_id", "label", "group"].contains(&name.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
+fn takes_content(operation: &str) -> Option<&'static str> {
+    let found = CONTENT.iter().find(|(name, _)| *name == operation);
+    found.map(|(_, what)| *what)
+}
+
+/// What the command line says about the options of an operation, by field.
+fn option_help(spec: &CliOperationSpec) -> HashMap<String, String> {
+    let mut command = Cli::command();
+    for word in spec.command.split(' ') {
+        match command.find_subcommand(word) {
+            Some(found) => command = found.clone(),
+            None => break,
+        }
+    }
+    let options = command.get_arguments().map(|option| {
+        let help = option.get_help().map(ToString::to_string);
+        let values = option.get_possible_values();
+        let values: Vec<_> = values.iter().map(|value| value.get_name()).collect();
+        let help = match values.as_slice() {
+            [] | ["true", "false"] => help.unwrap_or_default(),
+            values => format!(
+                "{} One of: {}.",
+                help.unwrap_or_default(),
+                values.join(", ")
+            ),
+        };
+        (option.get_id().to_string(), help.trim().to_string())
+    });
+    options.collect()
+}
+
+fn help_text(spec: &CliOperationSpec) -> String {
+    let options = option_help(spec);
+    let schema = &spec.input_schema;
+    let required = schema["required"].as_array();
+    let mut text = format!("{}\n\nFields:\n", spec.description);
+    for name in fields(spec) {
+        let property = &schema["properties"][&name];
+        let own = property["description"].as_str().unwrap_or_default();
+        // Most schemas name the field and say no more.
+        let about = match own.starts_with("CLI argument") {
+            true => options.get(&name).cloned().unwrap_or_default(),
+            false => own.to_string(),
+        };
+        let mut shape = property.clone();
+        if let Some(shape) = shape.as_object_mut() {
+            shape.remove("description");
+        }
+        let shape = match shape.as_object().is_some_and(|shape| !shape.is_empty()) {
+            true => format!(" {shape}"),
+            false => String::new(),
+        };
+        let needed = required.is_some_and(|names| names.iter().any(|it| *it == name.as_str()));
+        text += &format!(
+            "- {name}{}: {about}{shape}\n",
+            if needed { " (needed)" } else { "" }
+        );
+    }
+    if let Some(what) = takes_content(spec.operation) {
+        text += &format!("`content`: {what}\n");
+    }
+    for example in &spec.examples {
+        let mut example = example.clone();
+        if let Some(example) = example.as_object_mut() {
+            example.retain(|name, _| !NOT_TAKEN.contains(&name.as_str()));
+        }
+        text += &format!("Example `input`: {example}\n");
+    }
+    text
+}
+
+/// Puts the places to fill into a request: each is a text of it, with § around
+/// the value to replace.
+fn mark(text: &str, positions: &[String]) -> Result<String> {
+    if text.contains('§') {
+        bail!("this request holds a § of its own: start from another one");
+    }
+    let mut places = Vec::new();
+    for position in positions {
+        if position.matches('§').count() != 2 {
+            bail!("write § before and after the value: {position}");
+        }
+        let plain = position.replace('§', "");
+        let found: Vec<_> = text.match_indices(&plain).collect();
+        match found.as_slice() {
+            [] => bail!("the request has no `{plain}`"),
+            [(at, _)] => places.push((*at, plain.len(), position)),
+            found => bail!(
+                "the request has `{plain}` {} times: write more of the text around it",
+                found.len()
+            ),
+        }
+    }
+    places.sort_by_key(|(at, ..)| *at);
+    let (mut marked, mut end) = (String::new(), 0);
+    for (at, length, position) in places {
+        if at < end {
+            bail!("two positions lie over each other: {position}");
+        }
+        marked += &text[end..at];
+        marked += position;
+        end = at + length;
+    }
+    Ok(marked + &text[end..])
+}
+
+fn walk(value: &mut Value, change: &mut impl FnMut(&mut String) -> Result<()>) -> Result<()> {
+    match value {
+        Value::String(text) => change(text),
+        Value::Array(items) => items.iter_mut().try_for_each(|item| walk(item, change)),
+        Value::Object(fields) => fields.values_mut().try_for_each(|item| walk(item, change)),
+        _ => Ok(()),
+    }
+}
+
+impl Tools {
+    async fn step_at(&self, text: &str, screen: Option<&str>) {
+        self.say(json!({ "text": text, "screen": screen })).await;
+    }
+
+    pub(super) async fn show(&self, show: Show) -> Result<String> {
+        let named = [
+            show.screen.is_some(),
+            show.request.is_some(),
+            show.tab.is_some(),
+            show.sequence.is_some(),
+            show.attack.is_some(),
+        ];
+        if named.iter().filter(|named| **named).count() != 1 {
+            bail!("give one of `screen`, `request`, `tab`, `sequence` and `attack`");
+        }
+        let (text, step) = if let Some(number) = show.request {
+            let record = self.record(number).await?;
+            (
+                format!("{} {}", record.method, record.path),
+                json!({ "record_id": record.id }),
+            )
+        } else if let Some(number) = show.tab {
+            let (_, tab) = self
+                .tab(|tab| tab.sequence == number)
+                .await?
+                .with_context(|| format!("there is no Replay tab {number}"))?;
+            (
+                format!("Replay tab {}", replay_tab_label(&tab)),
+                json!({ "tab_id": tab.id }),
+            )
+        } else if let Some(id) = show.sequence {
+            let sequence = self.sequence(id).await?;
+            (
+                format!("the sequence “{}”", cut(&sequence.name, 80)),
+                json!({ "screen": "sequence", "item_id": id }),
+            )
+        } else if let Some(id) = show.attack {
+            self.attack(id).await?;
+            (
+                "the results of the Fuzzer".to_string(),
+                json!({ "screen": "fuzzer", "item_id": id }),
+            )
+        } else {
+            let screen = show.screen.unwrap_or_default();
+            let (name, label) = SCREENS
+                .iter()
+                .find(|(name, _)| *name == screen)
+                .with_context(|| format!("there is no screen {screen}"))?;
+            (label.to_string(), json!({ "screen": name }))
+        };
+        let mut step = step;
+        step["text"] = json!(format!("Went to {text}"));
+        step["show"] = json!(true);
+        self.say(step).await;
+        Ok("The person sees it now.".to_string())
+    }
+
+    /// The request an attack or a step starts from.
+    async fn start(
+        &self,
+        request: Option<u64>,
+        tab: Option<usize>,
+    ) -> Result<(Outgoing, Option<Uuid>)> {
+        match (request, tab) {
+            (Some(number), None) => {
+                let record = self.record(number).await?;
+                let going = Outgoing {
+                    request: record.editable_request(),
+                    target: None,
+                    http_version: record.http_version.clone(),
+                };
+                Ok((going, Some(record.id)))
+            }
+            (None, Some(number)) => {
+                let (_, tab) = self
+                    .tab(|tab| tab.sequence == number)
+                    .await?
+                    .with_context(|| format!("there is no Replay tab {number}"))?;
+                Ok((outgoing(&tab)?, tab.source_transaction_id))
+            }
+            _ => bail!("give `request` or `tab`"),
+        }
+    }
+
+    pub(super) async fn sequence_save(&self, save: SequenceSave) -> Result<String> {
+        let had: Option<SequenceDefinition> = match save.id {
+            Some(id) => Some(self.sequence(id).await?),
+            None => None,
+        };
+        let mut steps = Vec::new();
+        for (at, step) in save.steps.into_iter().enumerate() {
+            let made = self.sequence_step(step, had.as_ref()).await;
+            steps.push(made.with_context(|| format!("step {}", at + 1))?);
+        }
+        let definition = SequenceDefinition {
+            id: save.id.unwrap_or_else(Uuid::new_v4),
+            name: save.name,
+            steps,
+        };
+        let payload = SequenceUpsertPayload {
+            session_id: Some(self.session),
+            expected_active_session_id: None,
+            definition: &definition,
+        };
+        let _alone = self.sending.lock().await;
+        self.api.post_status("/api/sequences", &payload).await?;
+        Ok(format!(
+            "Saved. Its id is {}. Nothing is sent yet: action sequence.run runs it.",
+            definition.id
+        ))
+    }
+
+    async fn sequence(&self, id: Uuid) -> Result<SequenceDefinition> {
+        let path = format!("/api/sequences/{id}");
+        self.get(&session_query_path(&path, Some(self.session)))
+            .await
+    }
+
+    async fn sequence_step(
+        &self,
+        step: StepSave,
+        had: Option<&SequenceDefinition>,
+    ) -> Result<SequenceStep> {
+        let mut made = match (step.step, step.request, step.tab) {
+            (Some(number), None, None) => had
+                .context("`step` needs the `id` of a sequence")?
+                .steps
+                .get(number.wrapping_sub(1))
+                .cloned()
+                .with_context(|| format!("the sequence has no step {number}"))?,
+            (None, request, tab) => {
+                let (going, source) = self.start(request, tab).await?;
+                SequenceStep {
+                    id: Uuid::new_v4(),
+                    label: String::new(),
+                    request: going.request,
+                    source_transaction_id: source,
+                    http_version: going.http_version,
+                    target: going.target,
+                    request_text: None,
+                    request_parse_error: None,
+                    extractions: Vec::new(),
+                }
+            }
+            _ => bail!("give one of `request`, `tab` and `step`"),
+        };
+        let open = ReplayOpen {
+            url: step.url,
+            method: step.method,
+            headers: step.headers,
+            body: step.body,
+            ..Default::default()
+        };
+        let host = made.request.host.clone();
+        change(&mut made.request, &open, None, &|value| {
+            self.stand_in(value)
+        })?;
+        if made.request.host != host {
+            made.target = None;
+        }
+        // It would win over the request that was just changed.
+        made.request_text = None;
+        made.request_parse_error = None;
+        if let Some(label) = step.label {
+            made.label = label;
+        } else if made.label.is_empty() {
+            let path = made.request.path.split('?').next().unwrap_or_default();
+            made.label = format!("{} {}", made.request.method, cut(path, 60));
+        }
+        if let Some(extract) = step.extract {
+            made.extractions = extract
+                .into_iter()
+                .map(|value| {
+                    let (source, pattern) = match (value.header, value.body) {
+                        (Some(header), None) => (ExtractionSource::ResponseHeader, header),
+                        (None, Some(regex)) => (ExtractionSource::ResponseBody, regex),
+                        _ => bail!("take {} from `header` or `body`", value.name),
+                    };
+                    Ok(ExtractionRule {
+                        variable_name: value.name,
+                        source,
+                        pattern,
+                        group: 1,
+                    })
+                })
+                .collect::<Result<_>>()?;
+        }
+        Ok(made)
+    }
+
+    pub(super) async fn fuzzer_run(&self, run: FuzzerRun) -> Result<String> {
+        if let Some(id) = run.attack {
+            let record = self.attack(id).await?;
+            self.step_at("Read the Fuzzer", Some("fuzzer")).await;
+            return self.attack_text(&record, run.from.unwrap_or(0)).await;
+        }
+        if run.positions.is_empty() || run.payloads.is_empty() {
+            bail!("give `positions` and `payloads`");
+        }
+        if run.positions.iter().any(|text| text.contains(HIDDEN)) {
+            bail!("a hidden value cannot be a position");
+        }
+        let _alone = self.sending.lock().await;
+        let (going, source) = self.start(run.request, run.tab).await?;
+        let version = going.http_version.as_deref();
+        let text = build_editable_raw_request_with_version(&going.request, version);
+        let text = mark(&text, &run.positions)?;
+        let template = parse_fuzzer_template(&text, Some(&going.request))?;
+        let payload = FuzzerRunPayload {
+            session_id: Some(self.session),
+            expected_active_session_id: None,
+            expected_workspace_revision: None,
+            template: template.request.clone(),
+            payloads: run.payloads.clone(),
+            source_transaction_id: source,
+            http_version: template.http_version,
+            target: going.target.clone(),
+            attack_type: match run.one_at_a_time {
+                true => "sniper",
+                false => "battering_ram",
+            },
+            url_encode: run.url_encode.unwrap_or(true),
+            concurrency: run.concurrency.unwrap_or(1).max(1),
+            delay: run.delay_ms.map(|ms| FuzzerDelay {
+                min_ms: ms,
+                max_ms: ms,
+            }),
+            stop_match: run
+                .stop_on
+                .map(|text| sniper::fuzzer::FuzzerStopMatch { text, regex: false }),
+        };
+        let mut record: FuzzerAttackRecord = self
+            .api
+            .post_json_long("/api/fuzzer/attacks", &payload)
+            .await?;
+
+        // A request the person prepared there stays. The attack is in the
+        // list of attacks either way.
+        let before = self.fuzzer_text.lock().unwrap().clone();
+        let _ = self
+            .change_workspace(|workspace| {
+                let fuzzer = &mut workspace.fuzzer;
+                if !fuzzer.request_text.trim().is_empty()
+                    && Some(&fuzzer.request_text) != before.as_ref()
+                {
+                    return Ok(());
+                }
+                fuzzer.base_request = Some(going.request.clone());
+                fuzzer.source_transaction_id = source;
+                fuzzer.target = going.target.clone();
+                fuzzer.target_request_authority = going
+                    .target
+                    .as_ref()
+                    .map(|_| fuzzer_target_request_authority_for_request(&going.request));
+                fuzzer.request_text = text.clone();
+                fuzzer.payloads_text = run.payloads.join("\n");
+                fuzzer.notice.clear();
+                fuzzer.attack_record_id = Some(record.id);
+                fuzzer.attack_record = None;
+                *self.fuzzer_text.lock().unwrap() = Some(text.clone());
+                Ok(())
+            })
+            .await;
+
+        let until = tokio::time::Instant::now() + ATTACK_WAIT;
+        while record.running && tokio::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            record = self.attack(record.id).await?;
+        }
+        self.attack_text(&record, 0).await
+    }
+
+    async fn attack(&self, id: Uuid) -> Result<FuzzerAttackRecord> {
+        let path = format!("/api/fuzzer/attacks/{id}");
+        self.get(&session_query_path(&path, Some(self.session)))
+            .await
+    }
+
+    async fn attack_text(&self, record: &FuzzerAttackRecord, from: usize) -> Result<String> {
+        let total = record.results.len();
+        let shown = &record.results[from.min(total)..(from + RESULTS).min(total)];
+        let args = HistoryListArgs {
+            limit: Some((total + 500).min(5_000)),
+            page: true,
+            ..Default::default()
+        };
+        let rows = self.rows(&args).await?;
+        let numbers: HashMap<_, _> = rows.iter().map(|row| (row.id, row.sequence)).collect();
+        let state = fuzzer_attack_state(record);
+        let mut text = format!(
+            "Attack {}: {}, {total} of {} requests sent.\n",
+            record.id,
+            state.as_str().unwrap_or_default(),
+            record.planned.max(total)
+        );
+        for result in shown {
+            let number = result.transaction_id.and_then(|id| numbers.get(&id));
+            let status = result.status.map(|status| status.to_string());
+            text += &format!(
+                "{} {} → {} {} B {} ms{}{}\n",
+                number.map_or("-".to_string(), |number| format!("#{number}")),
+                match result.position {
+                    Some(at) => format!("position {}: {}", at + 1, cut(&result.payload, 200)),
+                    None => cut(&result.payload, 200),
+                },
+                status.as_deref().unwrap_or("no response"),
+                result.response_bytes,
+                result.duration_ms.unwrap_or_default(),
+                if result.matched {
+                    " (stopped here)"
+                } else {
+                    ""
+                },
+                match &result.note {
+                    Some(note) => format!(" {}", cut(note, 200)),
+                    None => String::new(),
+                }
+            );
+        }
+        let end = from + shown.len();
+        if record.running || end < total {
+            text += &format!("`attack` with `from`: {end} reads on.\n");
+        }
+        Ok(text)
+    }
+
+    pub(super) fn action_help(&self, help: ActionHelp) -> Result<String> {
+        Ok(help_text(&offered(&help.operation)?))
+    }
+
+    pub(super) async fn action(&self, action: Action) -> Result<String> {
+        let spec = offered(&action.operation)?;
+        let operation = spec.operation;
+        let mut input = action.input;
+        let taken = fields(&spec);
+        if let Some(name) = input.keys().find(|name| !taken.contains(name)) {
+            bail!(
+                "{operation} does not take `{name}` here. It takes: {}",
+                taken.join(", ")
+            );
+        }
+        if Value::Object(input.clone()).to_string().contains(HIDDEN) {
+            bail!("a hidden value cannot be given here: leave the field out");
+        }
+        self.name_ids(&mut input).await?;
+        let properties = &spec.input_schema["properties"];
+        if properties.get("session_id").is_some() {
+            input.insert("session_id".to_string(), json!(self.session));
+        }
+        let writes = spec.side_effect == CliSideEffect::Write;
+        let _alone = match writes {
+            true => Some(self.sending.lock().await),
+            false => None,
+        };
+        let content = match action.content {
+            Some(_) if takes_content(operation).is_none() => {
+                bail!("{operation} takes no `content`")
+            }
+            Some(content) => {
+                if properties.get("stdin").is_some() {
+                    input.insert("stdin".to_string(), json!(true));
+                }
+                Some(self.put_back(operation, &input, content).await?)
+            }
+            None if ["capture.auto_replace.set", "capture.proxy.configure"]
+                .contains(&operation) =>
+            {
+                bail!("{operation} needs `content`: action_help says what it is")
+            }
+            None => None,
+        };
+        let mut data = self
+            .operate(operation, &Value::Object(input), content)
+            .await?;
+        self.mask_all(&mut data);
+        // The server says what a write did.
+        if !writes {
+            let area = AREAS
+                .iter()
+                .find(|(start, ..)| operation.starts_with(start));
+            if let Some((_, words, screen)) = area {
+                self.step_at(&format!("Read {words}"), *screen).await;
+            }
+        }
+        Ok(match data {
+            Value::Null => "Done.".to_string(),
+            Value::String(text) => text,
+            data => data.to_string(),
+        })
+    }
+
+    /// Runs one operation of this program in a process of its own: it prints
+    /// its answer, and here the output belongs to the agent.
+    async fn operate(
+        &self,
+        operation: &str,
+        input: &Value,
+        content: Option<String>,
+    ) -> Result<Value> {
+        let program = env::current_exe().context("sniper-cli cannot find itself")?;
+        let mut command = tokio::process::Command::new(program);
+        let input = input.to_string();
+        command
+            .args(["--api", &self.api.base_url, "--yes", "--output", "compact"])
+            .args(["call", operation, "--input"])
+            .arg(match content.is_some() {
+                true => input.as_str(),
+                false => "-",
+            })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        // It would open a console window.
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let mut child = command.spawn().context("sniper-cli did not start")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // One that fails early does not read it, and says why.
+            let _ = stdin.write_all(content.unwrap_or(input).as_bytes()).await;
+        }
+        let output = child.wait_with_output().await?;
+        let answer = [&output.stdout, &output.stderr]
+            .into_iter()
+            .find_map(|text| serde_json::from_slice::<Value>(text).ok());
+        match answer {
+            Some(mut answer) if answer["ok"] == true => Ok(answer["data"].take()),
+            Some(answer) => bail!(
+                "{}",
+                answer["error"]["message"]
+                    .as_str()
+                    .unwrap_or("it did not work")
+            ),
+            None => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
+        }
+    }
+
+    /// The numbers the person sees, as the ids the operations take.
+    async fn name_ids(&self, input: &mut serde_json::Map<String, Value>) -> Result<()> {
+        for (name, value) in input {
+            match name.as_str() {
+                "id" | "ids" | "transaction_id" => {
+                    let values = match value {
+                        Value::Array(values) => values.as_mut_slice(),
+                        value => std::slice::from_mut(value),
+                    };
+                    for value in values {
+                        if let Some(number) = value.as_u64() {
+                            *value = json!(self.record(number).await?.id);
+                        }
+                    }
+                }
+                "tab_id" => {
+                    let number = value
+                        .as_u64()
+                        .or_else(|| value.as_str()?.parse().ok())
+                        .and_then(|number| usize::try_from(number).ok());
+                    if let Some(number) = number {
+                        let tab = self.tab(|tab| tab.sequence == number).await?;
+                        let (_, tab) =
+                            tab.with_context(|| format!("there is no Replay tab {number}"))?;
+                        *value = json!(tab.id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `content` with the values that were not shown: only ones that what it
+    /// changes holds already.
+    async fn put_back(
+        &self,
+        operation: &str,
+        input: &serde_json::Map<String, Value>,
+        content: String,
+    ) -> Result<String> {
+        if !content.contains(HIDDEN) {
+            return Ok(content);
+        }
+        let id = input.get("id").and_then(Value::as_str).unwrap_or_default();
+        let (path, json) = match operation {
+            "capture.auto_replace.set" => ("/api/match-replace".to_string(), true),
+            "capture.proxy.configure" => ("/api/runtime".to_string(), true),
+            "capture.intercept.forward" => (format!("/api/intercepts/{id}"), false),
+            _ => (format!("/api/response-intercepts/{id}"), false),
+        };
+        let mut now: Value = self
+            .get(&session_query_path(&path, Some(self.session)))
+            .await?;
+        let mut held = Vec::new();
+        walk(&mut now, &mut |text| {
+            held.push(text.clone());
+            Ok(())
+        })?;
+        let back = |text: &str| self.secrets.lock().unwrap().put_back(text, &held);
+        if !json {
+            return back(&content);
+        }
+        let mut content: Value = serde_json::from_str(&content).context("`content` is not JSON")?;
+        walk(&mut content, &mut |text| {
+            *text = back(text)?;
+            Ok(())
+        })?;
+        Ok(content.to_string())
+    }
+
+    /// Hides what signs in where the shape of an answer shows it. The rest is
+    /// found by its value, as in every answer.
+    fn mask_all(&self, value: &mut Value) {
+        let fields = match value {
+            Value::Array(items) => return items.iter_mut().for_each(|item| self.mask_all(item)),
+            Value::Object(fields) => fields,
+            _ => return,
+        };
+        if let (Some(name), Some(header)) = (
+            fields.get("name").and_then(Value::as_str),
+            fields.get("value").and_then(Value::as_str),
+        ) {
+            let shown = mask(name, header, &|value| self.stand_in(value));
+            fields.insert("value".to_string(), json!(shown));
+        }
+        let binary = fields.get("body_encoding").is_some_and(|it| it == "base64");
+        for (name, value) in fields.iter_mut() {
+            let Value::String(text) = value else {
+                self.mask_all(value);
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if acts::secret(name) {
+                *text = self.stand_in(text);
+            } else if binary && matches!(name.as_str(), "body" | "body_preview") {
+                *text = format!("(binary, {} bytes)", text.len() / 4 * 3);
+            } else if name.ends_with("base64") {
+                let bytes = STANDARD.decode(&*text).unwrap_or_default();
+                *text = match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(error) => format!("(binary, {} bytes)", error.as_bytes().len()),
+                };
+            } else if name == "request_text" {
+                *text = self.raw_text(text);
+            }
+        }
+    }
+
+    /// A raw request with its headers as the agent sees them.
+    fn raw_text(&self, text: &str) -> String {
+        let mut head = true;
+        let lines = text.split('\n').map(|line| {
+            head &= !line.trim_end().is_empty();
+            match line.split_once(':') {
+                Some((name, value)) if head => {
+                    let shown = mask(name, value.trim(), &|value| self.stand_in(value));
+                    format!("{name}: {shown}")
+                }
+                _ => line.to_string(),
+            }
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_is_one_place_of_the_request() {
+        let text = "GET /orders/1002?of=1002 HTTP/1.1\nHost: shop.example.com\n\n";
+        let mark = |positions: &[&str]| {
+            let positions: Vec<_> = positions.iter().map(ToString::to_string).collect();
+            super::mark(text, &positions).map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            mark(&["of=§1002§", "orders/§1002§"]).unwrap(),
+            "GET /orders/§1002§?of=§1002§ HTTP/1.1\nHost: shop.example.com\n\n"
+        );
+        // An empty place, before a text that is there once.
+        assert_eq!(
+            mark(&["§§ HTTP/1.1"]).unwrap(),
+            "GET /orders/1002?of=1002§§ HTTP/1.1\nHost: shop.example.com\n\n"
+        );
+        for (positions, why) in [
+            (&["§1002§"][..], "2 times"),
+            (&["of=§1003§"], "has no"),
+            (&["of=1002"], "before and after"),
+            (&["orders/§1002§?of", "§1002§?of="], "over each other"),
+        ] {
+            let error = mark(positions).unwrap_err();
+            assert!(error.contains(why), "{positions:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn what_is_offered_leads_to_no_file_and_no_other_session() {
+        let text = action_text();
+        for operation in [
+            "scope.set(",
+            "capture.intercept.on(",
+            "capture.browser.open(",
+            "sequence.run(",
+            "session.create(",
+        ] {
+            assert!(text.contains(operation), "{operation}");
+        }
+        for operation in ["replay.send", "skills.install", "saved.v1", "schema"] {
+            assert!(offered(operation).is_err(), "{operation}");
+        }
+        for spec in manifest_operations() {
+            for field in fields(&spec) {
+                assert!(!NOT_TAKEN.contains(&field.as_str()), "{}", spec.operation);
+                assert!(!field.contains("file"), "{}: {field}", spec.operation);
+            }
+        }
+        for (name, _) in CONTENT {
+            assert!(offered(name).is_ok(), "{name}");
+        }
+        let help = help_text(&offered("replay.update").unwrap());
+        assert!(help.contains("- label"), "{help}");
+        assert!(!help.contains("- host"), "{help}");
+        let help = help_text(&offered("capture.intercept_rule.create").unwrap());
+        assert!(help.contains("One of: request, response, both."), "{help}");
+    }
+}

@@ -2136,11 +2136,15 @@
           </button>
         </header>
         <div class="agent-log" id="agentLog" role="log" aria-label="Conversation" tabindex="0">
-          <p class="agent-empty" id="agentEmpty">It reads this session's traffic, without the values of cookies and sign-in headers.</p>
+          <p class="agent-empty" id="agentEmpty">It reads this session's traffic, without the values of cookies and sign-in headers, and uses Sniper for you. It asks before it changes or sends something.</p>
           <div class="agent-working hidden" id="agentWorking">Working…</div>
           <div class="agent-next hidden" id="agentNext"></div>
         </div>
         <form class="agent-foot" id="agentForm">
+          <span class="agent-chip hidden" id="agentHeld">
+            <span id="agentHeldLabel"></span>
+            <button id="agentHeldRemove" type="button" aria-label="Take this message back" title="Take this message back">×</button>
+          </span>
           <span class="agent-chip hidden" id="agentAbout">
             <span id="agentAboutLabel"></span>
             <button id="agentAboutRemove" type="button" aria-label="Leave this request out" title="Leave this request out">×</button>
@@ -2492,6 +2496,7 @@
         <button class="context-menu-item" data-action="send-to-replay" data-shortcut="mod+r" type="button">Send to Replay</button>
         <button class="context-menu-item" data-action="send-to-fuzzer" data-shortcut="mod+i" type="button">Send to Fuzzer</button>
         <button class="context-menu-item" data-action="send-to-sequence" type="button">Send to Sequence</button>
+        <button class="context-menu-item hidden" id="askAgentButton" data-action="ask-agent" type="button">Ask agent</button>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
