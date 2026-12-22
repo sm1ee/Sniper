@@ -32,7 +32,7 @@ TCP・UDPリレーは `sniper-cli tcp` 配下にあります。詳細は [TCP・
 
 ## Scope外リクエストのブロック
 
-`scope set-scope --block-out-of-scope true` はScope画面の **Block requests outside Scope** スイッチと同じです。既定はオフで、セッションごとに保存され、Scopeが空なら何も止めません。オンにすると、ブラウザ、Replay、Fuzzer、スキャン、Recon、TCP・UDPリレーのいずれもScope外のホストへ接続しません。除外したホストも対象外として扱います。止めたリクエストには理由を付けて403を返し、ホストごとに最初の1件をHistoryに残します。止めたトンネルはEvent logに残ります。オンにする前から開いている接続は切りません。
+`scope set-scope --block-out-of-scope true` はScope画面の **Block out-of-scope requests** スイッチと同じです。既定はオフで、セッションごとに保存され、Scopeが空なら何も止めません。オンにすると、ブラウザ、Replay、Fuzzer、スキャン、Recon、TCP・UDPリレーのいずれもScope外のホストへ接続しません。除外したホストも対象外として扱います。止めたリクエストには理由を付けて403を返し、ホストごとに最初の1件をHistoryに残します。止めたトンネルはEvent logに残ります。オンにする前から開いている接続は切りません。
 
 ## セッションごとのプロキシポート
 

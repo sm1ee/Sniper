@@ -32,7 +32,7 @@ TCP·UDP 릴레이는 `sniper-cli tcp` 아래에 있다. 자세한 내용은 [TC
 
 ## Scope 밖 요청 차단
 
-`scope set-scope --block-out-of-scope true`는 Scope 화면의 **Block requests outside Scope** 스위치와 같다. 기본값은 꺼짐이고 세션마다 따로 저장하며, Scope가 비어 있으면 아무것도 막지 않는다. 켜면 브라우저, Replay, Fuzzer, 스캔, Recon, TCP·UDP 릴레이 모두 Scope 밖 호스트에 연결하지 않는다. 제외한 호스트도 밖으로 본다. 막은 요청은 이유와 함께 403으로 답하고 호스트마다 첫 요청을 History에 남긴다. 막은 터널은 Event log에 남는다. 켜기 전에 열린 연결은 끊지 않는다.
+`scope set-scope --block-out-of-scope true`는 Scope 화면의 **Block out-of-scope requests** 스위치와 같다. 기본값은 꺼짐이고 세션마다 따로 저장하며, Scope가 비어 있으면 아무것도 막지 않는다. 켜면 브라우저, Replay, Fuzzer, 스캔, Recon, TCP·UDP 릴레이 모두 Scope 밖 호스트에 연결하지 않는다. 제외한 호스트도 밖으로 본다. 막은 요청은 이유와 함께 403으로 답하고 호스트마다 첫 요청을 History에 남긴다. 막은 터널은 Event log에 남는다. 켜기 전에 열린 연결은 끊지 않는다.
 
 ## 세션별 프록시 포트
 

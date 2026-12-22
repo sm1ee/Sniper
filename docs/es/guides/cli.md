@@ -44,8 +44,8 @@ El relé TCP y UDP está en `sniper-cli tcp`; consulta la
 
 ## Bloquear peticiones fuera del Scope
 
-`scope set-scope --block-out-of-scope true` es el interruptor **Block requests
-outside Scope** de la pantalla Scope. Está apagado por defecto, se guarda en cada
+`scope set-scope --block-out-of-scope true` es el interruptor **Block out-of-scope
+requests** de la pantalla Scope. Está apagado por defecto, se guarda en cada
 sesión y no bloquea nada mientras no haya un Scope. Encendido, ni el navegador,
 ni Replay, ni el Fuzzer, ni un escaneo, ni Recon, ni un relay TCP o UDP conectan
 con un host fuera del Scope; los hosts excluidos cuentan como fuera. Una petición

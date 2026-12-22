@@ -1199,7 +1199,7 @@ async fn crawl(
             .check_destination(url.host_str().unwrap_or_default())
             .is_err()
         {
-            let warning = "A host outside Scope was not requested: the session blocks those.";
+            let warning = "An out-of-scope host was not requested: the session blocks those.";
             if !report.warnings.iter().any(|item| item == warning) {
                 report.warnings.push(warning.into());
             }
@@ -1979,7 +1979,7 @@ mod tests {
         )
         .await;
         assert_eq!(blocked.requests, 0);
-        assert!(blocked.warnings[0].contains("outside Scope"));
+        assert!(blocked.warnings[0].contains("out-of-scope"));
         assert_eq!(requested.lock().unwrap().len(), paths.len());
         server.abort();
         let _ = server.await;

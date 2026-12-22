@@ -10528,7 +10528,7 @@ function renderDashboard({ selectedRow = null } = {}) {
         + `${more(overview.scope.length, overview.scope_count)}</div>`
       : "";
     const excludedBody = (overview.excluded_scope || []).length
-      ? `<p class="dashboard-dim">Excluded: ${escapeHtml(overview.excluded_scope.join(", "))}${more(overview.excluded_scope.length, overview.excluded_scope_count)}</p>`
+      ? `<p class="dashboard-dim">Out of scope: ${escapeHtml(overview.excluded_scope.join(", "))}${more(overview.excluded_scope.length, overview.excluded_scope_count)}</p>`
       : "";
     const kept = [
       overview.marked_requests ? `${Number(overview.marked_requests).toLocaleString()} marked in HTTP history` : "",
@@ -20263,7 +20263,7 @@ function renderTargetScopeBlock() {
   const hasScope = Boolean(runtime?.scope_patterns?.length || runtime?.excluded_scope_patterns?.length);
   els.targetScopeBlock.disabled = !hasScope;
   els.targetScopeBlock.checked = hasScope && Boolean(runtime.block_out_of_scope);
-  els.targetScopeBlock.title = hasScope ? "" : "Save an in-scope or excluded host first";
+  els.targetScopeBlock.title = hasScope ? "" : "Save a host in or out of scope first";
 }
 
 async function saveTargetScopeBlock() {

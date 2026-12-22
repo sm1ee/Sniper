@@ -1789,16 +1789,16 @@
               </header>
               <div class="target-scope-body">
                 <label class="settings-field target-scope-field">
-                  <span>In-scope hosts</span>
+                  <span>In scope</span>
                   <textarea id="targetScopeEditor" rows="4" placeholder="*.example.com&#10;api.example.com"></textarea>
                   <small>Empty matches all hosts.</small>
                 </label>
                 <label class="settings-field target-scope-field">
-                  <span>Excluded hosts</span>
+                  <span>Out of scope</span>
                   <textarea id="targetScopeExcludeEditor" rows="4" placeholder="log-*.example.com&#10;static.example.com"></textarea>
-                  <small>Always excluded. Shared across Intercept and Filters.</small>
+                  <small>Wins over In scope. Shared across Intercept and Filters.</small>
                 </label>
-                <label class="capture-settings-row target-scope-field"><span class="capture-settings-label">Block requests outside Scope</span><input class="switch-input" id="targetScopeBlock" type="checkbox" role="switch" /></label>
+                <label class="capture-settings-row target-scope-field"><span class="capture-settings-label">Block out-of-scope requests</span><input class="switch-input" id="targetScopeBlock" type="checkbox" role="switch" /></label>
               </div>
             </section>
             <section class="panel-card" id="targetPathsPanel" aria-labelledby="targetPathsTitle">

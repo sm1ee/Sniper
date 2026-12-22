@@ -1091,7 +1091,7 @@ fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) ->
         let place = match (runtime.scope_patterns.is_empty(), origin.in_scope) {
             (true, _) => "",
             (_, true) => " (in Scope)",
-            (_, false) => " (outside Scope)",
+            (_, false) => " (out of scope)",
         };
         text += &format!(
             "\n{}{place}, {} requests\n",

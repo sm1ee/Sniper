@@ -3112,7 +3112,7 @@ async fn refuse_outside_scope(
         status,
         message,
         note,
-        "outside Scope",
+        "out of scope",
     )
     .await;
     Some(refused)
@@ -3128,7 +3128,7 @@ async fn log_blocked_tunnel(
     if session.listed_refusals.first("", &message, "tunnel") {
         session
             .event_log
-            .push(EventLevel::Warn, "proxy", "Blocked outside Scope", message)
+            .push(EventLevel::Warn, "proxy", "Blocked out of scope", message)
             .await;
     }
 }

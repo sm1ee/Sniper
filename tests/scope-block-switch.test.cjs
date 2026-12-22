@@ -1,4 +1,4 @@
-// The Scope screen's "Block requests outside Scope", with deferred in-memory
+// The Scope screen's "Block out-of-scope requests", with deferred in-memory
 // answers. What the switch does to traffic is in tests/scope_block.rs.
 const assert = require("node:assert/strict");
 const test = require("node:test");

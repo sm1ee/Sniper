@@ -1,4 +1,4 @@
-//! "Block requests outside Scope", on every way out of a session. Scope holds
+//! "Block out-of-scope requests", on every way out of a session. Scope holds
 //! `localhost`; the same loopback server under `127.0.0.1` is outside it, and
 //! counts who connects.
 use std::{
@@ -211,7 +211,7 @@ async fn a_proxied_request_outside_scope_is_answered_here_and_listed_once() {
     for path in ["/a", "/b?q=1"] {
         let answer = bench.proxied("127.0.0.1", path, CLOSE).await;
         assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
-        assert!(answer.contains("127.0.0.1 is outside Scope"), "{answer}");
+        assert!(answer.contains("127.0.0.1 is out of scope"), "{answer}");
     }
     assert_eq!(bench.connections(), 2, "nothing was sent");
     assert!(bench
@@ -306,9 +306,9 @@ async fn a_tunnel_outside_scope_reaches_nobody() {
     assert_eq!(bench.connections(), 0, "nothing was dialled");
     // The History screen hides CONNECT rows, so the Event log says it: once
     // for a host, whichever tunnel it was.
-    let events = bench.events("Blocked outside Scope").await;
+    let events = bench.events("Blocked out of scope").await;
     assert_eq!(events.len(), 1, "{events:?}");
-    assert!(events[0].starts_with("127.0.0.1 is outside Scope"));
+    assert!(events[0].starts_with("127.0.0.1 is out of scope"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -356,7 +356,7 @@ async fn a_websocket_outside_scope_is_not_opened() {
     assert!(
         snapshot["error"]
             .as_str()
-            .is_some_and(|error| error.contains("127.0.0.1 is outside Scope")),
+            .is_some_and(|error| error.contains("127.0.0.1 is out of scope")),
         "{snapshot}"
     );
     assert_eq!(bench.connections(), 0);
@@ -383,7 +383,7 @@ async fn a_replay_is_judged_by_where_it_connects() {
     assert!(body["error"]
         .as_str()
         .unwrap()
-        .contains("127.0.0.1 is outside Scope"));
+        .contains("127.0.0.1 is out of scope"));
     // The target field connects elsewhere, whatever the request names.
     let elsewhere = json!({"host": "127.0.0.1", "port": port.to_string(), "scheme": "http"});
     let (status, body) = send("localhost", "localhost", Some(elsewhere)).await;
@@ -406,7 +406,7 @@ async fn a_job_or_a_fetch_outside_scope_does_not_start() {
         )
         .await;
     assert_eq!(status, 400, "{body}");
-    assert!(body.to_string().contains("127.0.0.1 is outside Scope"));
+    assert!(body.to_string().contains("127.0.0.1 is out of scope"));
     let (status, body) = bench
         .post(
             "/api/templates/scans",
@@ -417,7 +417,7 @@ async fn a_job_or_a_fetch_outside_scope_does_not_start() {
         )
         .await;
     assert_eq!(status, 400, "{body}");
-    assert!(body.to_string().contains("127.0.0.1 is outside Scope"));
+    assert!(body.to_string().contains("127.0.0.1 is out of scope"));
 
     let mut ui = bench.state.ui_settings.snapshot().await;
     ui.display_settings.render_resources = true;

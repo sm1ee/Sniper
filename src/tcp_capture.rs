@@ -1016,7 +1016,7 @@ pub enum TcpFailure {
     /// A client on another device aimed at Sniper's own UI, proxy or a browser
     /// it drives, which trust connections from this machine.
     GuardedTarget,
-    /// The session blocks requests outside Scope, and the target is outside it.
+    /// The session blocks out-of-scope requests, and the target is outside it.
     OutsideScope,
     #[serde(other)]
     Unknown,

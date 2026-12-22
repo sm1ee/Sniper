@@ -32,7 +32,7 @@ TCP 与 UDP 中继位于 `sniper-cli tcp` 子命令下，详见 [TCP 与 UDP 中
 
 ## 阻止 Scope 外的请求
 
-`scope set-scope --block-out-of-scope true` 对应 Scope 页面的 **Block requests outside Scope** 开关。默认关闭，按会话保存；未设置 Scope 时不阻止任何请求。开启后，浏览器、Replay、Fuzzer、扫描、Recon 以及 TCP 与 UDP 中继都不会连接 Scope 外的主机，被排除的主机同样视为 Scope 外。被阻止的请求返回 403 并说明原因，每个主机的第一条记入 History；被阻止的隧道记入 Event log。开启前已建立的连接不会断开。
+`scope set-scope --block-out-of-scope true` 对应 Scope 页面的 **Block out-of-scope requests** 开关。默认关闭，按会话保存；未设置 Scope 时不阻止任何请求。开启后，浏览器、Replay、Fuzzer、扫描、Recon 以及 TCP 与 UDP 中继都不会连接 Scope 外的主机，被排除的主机同样视为 Scope 外。被阻止的请求返回 403 并说明原因，每个主机的第一条记入 History；被阻止的隧道记入 Event log。开启前已建立的连接不会断开。
 
 ## 为每个会话分配独立代理端口
 

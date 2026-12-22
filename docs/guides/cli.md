@@ -40,15 +40,15 @@ sniper-cli --output compact tcp list --contains PING
 The TCP and UDP relay is under `sniper-cli tcp`; see the
 [TCP and UDP relay guide](tcp-relay.md).
 
-## Block requests outside Scope
+## Block out-of-scope requests
 
-`scope set-scope --block-out-of-scope true` is the switch **Block requests
-outside Scope** on the Scope screen. It is off by default, belongs to one
+`scope set-scope --block-out-of-scope true` is the switch **Block out-of-scope
+requests** on the Scope screen. It is off by default, belongs to one
 session, and blocks nothing while no Scope is set.
 
 While it is on, the session connects to no host outside its Scope, whoever
 asks: a browser on the proxy, Replay, the Fuzzer, a scan, Recon or a TCP or UDP
-relay. Excluded hosts count as outside. Scope is by host, so a pattern with a
+relay. Hosts listed under **Out of scope** count too. Scope is by host, so a pattern with a
 path covers the whole host.
 
 - A blocked request is answered with 403 and the reason. The first one to a
