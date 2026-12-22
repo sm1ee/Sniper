@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 use crate::{
     agent::{
+        self,
         acts::{read_act, Act},
         About, Answer, Changes, Choice, Installed, Mode, Outgoing, Place, Step,
     },
@@ -8795,10 +8796,10 @@ fn agent_folder(state: &AppState) -> PathBuf {
 
 #[derive(Debug, Deserialize)]
 struct AgentsQuery {
-    /// Read the lists of models that are missing or old. This starts the
-    /// programs, so only an open panel asks for it.
+    /// The lists of models to read first. This starts the programs, so only an
+    /// open panel asks for it.
     #[serde(default)]
-    models: bool,
+    models: agent::Read,
 }
 
 #[derive(Debug, Serialize)]
@@ -8852,7 +8853,7 @@ async fn message_agent(
         return (StatusCode::BAD_REQUEST, "The message is empty.").into_response();
     }
     let folder = agent_folder(&state);
-    let agents = state.agents.installed(false, &folder).await;
+    let agents = state.agents.installed(agent::Read::None, &folder).await;
     let Some(last) = last_agent_choice(&state, &agents).await else {
         return (StatusCode::CONFLICT, "No agent is installed.").into_response();
     };
@@ -8873,6 +8874,7 @@ async fn message_agent(
         text,
         about,
     } = payload;
+    state.agents.open(session_id).await;
     match state.agents.message(session_id, text, about, last, place) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(why) => (StatusCode::CONFLICT, why).into_response(),
@@ -8896,7 +8898,9 @@ async fn choose_agent(
     if !state.sessions.contains_session(payload.session_id) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    state.agents.open(payload.session_id).await;
     let choice = state.agents.choose(payload.session_id, payload.choice);
+    state.agents.save().await;
     if let Err(error) = state.ui_settings.set_agent_choice(&choice).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
     }
@@ -8916,6 +8920,7 @@ async fn set_agent_settings(
     if !state.sessions.contains_session(payload.session_id) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    state.agents.open(payload.session_id).await;
     state.agents.set_mode(payload.session_id, payload.mode);
     StatusCode::NO_CONTENT.into_response()
 }
@@ -8980,6 +8985,7 @@ async fn stop_agent(
     Json(payload): Json<AgentSessionPayload>,
 ) -> Response {
     state.agents.stop(payload.session_id);
+    state.agents.save().await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -8988,6 +8994,7 @@ async fn new_agent_conversation(
     Json(payload): Json<AgentSessionPayload>,
 ) -> Response {
     state.agents.new_conversation(payload.session_id);
+    state.agents.save().await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -9816,6 +9823,7 @@ async fn events(
     let mut workspace_receiver = session.workspace.subscribe();
     let latest_sequence = session.store.latest_event_sequence();
     let mut retention_event_boundary = 0;
+    state.agents.open(session_id).await;
     // Marked, so that what was said before the window came is sent first.
     let mut agent_receiver = state.agents.subscribe();
     agent_receiver.mark_changed();
@@ -11906,6 +11914,26 @@ mod tests {
             let (_, _, status, _) = it.asked(method, path, body, super::Answer::Skip).await;
             assert_eq!(status, 403);
         }
+    }
+
+    #[tokio::test]
+    async fn the_session_list_says_where_an_agent_waits_for_the_person() {
+        let it = AgentActs::new("sniper-route-agent-waits").await;
+        let path = format!("/api/transactions?session_id={}", it.session);
+        let call = it.call("DELETE", &path, serde_json::Value::Null);
+        let waits = |count| {
+            let state = it.state.clone();
+            async move {
+                while state.session_activity().await[0].agent_waits != count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let within = Duration::from_secs(10);
+        tokio::time::timeout(within, waits(1)).await.unwrap();
+        it.state.agents.stop(it.session);
+        assert_eq!(call.await.unwrap().0, 403);
+        tokio::time::timeout(within, waits(0)).await.unwrap();
     }
 
     #[tokio::test]

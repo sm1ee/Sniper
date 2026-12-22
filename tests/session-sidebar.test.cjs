@@ -88,6 +88,20 @@ test("a row shows what Intercept holds and which jobs run", () => {
   assert.equal(f.reloads.length, 0, "the same sessions are not read again");
 });
 
+test("a row shows an agent that works, and one that waits for the person", () => {
+  const f = fixture({ sessions: [session("a", "01"), session("b", "02")], activeId: "a" });
+  const list = (b) => {
+    f.context.applySessionActivity([{ id: "a", name: "Session a", running: [], held: 0 }, { id: "b", name: "Session b", ...b }]);
+    return f.els.sessionSidebarList.innerHTML.split("</li>")[0];
+  };
+  assert.match(list({ running: ["agent"], held: 0, agent_waits: 0 }), /title="Running: Agent"/);
+  assert.match(list({ running: ["agent"], held: 0, agent_waits: 1 }), /title="Agent waits for you">1</);
+  const both = list({ running: ["agent"], held: 2, agent_waits: 1 });
+  assert.match(both, /title="2 held in Intercept, Agent waits for you">3</);
+  assert.match(both, /aria-label="Session b, 2 held in Intercept, Agent waits for you, Running: Agent"/);
+  assert.match(list({ running: [], held: 0, agent_waits: 0 }), /title="Agent finished"/);
+});
+
 test("a job that ends in another session marks it until the session is opened", () => {
   const f = fixture({ sessions: [session("a", "01"), session("b", "02")], activeId: "a" });
   f.context.applySessionActivity([{ id: "a", name: "Session a", running: ["recon"], held: 0 }, { id: "b", name: "Session b", running: ["fuzzer"], held: 0 }]);

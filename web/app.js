@@ -10921,11 +10921,13 @@ function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinn
     return `<li><input class="session-name-input session-sidebar-rename" type="text" value="${escapeHtml(editing.draft)}"`
       + ` aria-label="Rename session ${name}" spellcheck="false" autocomplete="off" /></li>`;
   }
-  const JOBS = { fuzzer: "Fuzzer", scan: "Scan", recon: "Recon" };
+  const JOBS = { fuzzer: "Fuzzer", scan: "Scan", recon: "Recon", agent: "Agent" };
   const jobs = (kinds) => kinds.map((kind) => JOBS[kind] || kind).join(", ");
   const activity = state.sessionActivity.get(session.id);
-  const held = activity?.held || 0;
-  const heldLabel = held ? `${held.toLocaleString()} held in Intercept` : "";
+  // What waits for the person: in Intercept, and on the cards of the agent.
+  const held = (activity?.held || 0) + (activity?.agentWaits || 0);
+  const heldLabel = [activity?.held && `${activity.held.toLocaleString()} held in Intercept`,
+    activity?.agentWaits && "Agent waits for you"].filter(Boolean).join(", ");
   const running = activity?.running?.length ? `Running: ${jobs(activity.running)}` : "";
   const finished = !running && state.sessionsFinished.has(session.id)
     ? `${jobs(state.sessionsFinished.get(session.id))} finished` : "";
@@ -11437,6 +11439,7 @@ function applySessionActivity(entries) {
       name: entry.name,
       running: Array.isArray(entry.running) ? entry.running.filter((kind) => typeof kind === "string") : [],
       held: Number.isSafeInteger(entry.held) && entry.held > 0 ? entry.held : 0,
+      agentWaits: Number.isSafeInteger(entry.agent_waits) && entry.agent_waits > 0 ? entry.agent_waits : 0,
       // Where the session's traffic comes from.
       active: entry.active === true,
       port: Number.isSafeInteger(entry.proxy_port) ? entry.proxy_port : null,
@@ -11468,7 +11471,7 @@ function applySessionActivity(entries) {
     if (!after) continue;
     const runningChanged = before.running.length !== after.running.length
       || before.running.some((kind, i) => kind !== after.running[i]);
-    if (runningChanged || before.held !== after.held || before.browser !== after.browser
+    if (runningChanged || before.held !== after.held || before.agentWaits !== after.agentWaits || before.browser !== after.browser
       || before.browserColor !== after.browserColor || before.capturePaused !== after.capturePaused
       || before.tcp?.length !== after.tcp.length || after.tcp.some((item, i) => {
         const old = before.tcp[i];
@@ -11795,19 +11798,23 @@ function modelPickerGroups(programs, shown, query) {
 
 // The programs on the left and the models of one on the right. Its size stays
 // the same whatever it lists, so nothing moves under the pointer.
-function showModelPicker(anchor, programs) {
+// `reread` gives the programs again, with lists read anew.
+function showModelPicker(anchor, programs, reread) {
   closeSessionContextMenu();
   const picker = document.createElement("div");
   picker.className = "session-context-menu model-picker";
   picker.setAttribute("role", "dialog");
   picker.setAttribute("aria-label", "Agent and model");
   picker.innerHTML = `<input class="model-picker-search" type="text" placeholder="Search models" aria-label="Search models" spellcheck="false" autocomplete="off">
-    <div class="model-picker-programs" role="tablist" aria-label="Agent" aria-orientation="vertical">${programs.map((program) =>
-    `<button class="model-picker-program" type="button" role="tab" data-actor="${escapeHtml(program.id)}" tabindex="-1">${escapeHtml(program.name)}</button>`).join("")}</div>
+    <button class="model-picker-refresh" type="button" title="Refresh models" aria-label="Refresh models">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 11A8 8 0 1 0 18.5 16.5" /><path d="M20 4v7h-7" /></svg>
+    </button>
+    <div class="model-picker-programs" role="tablist" aria-label="Agent" aria-orientation="vertical"></div>
     <div class="model-picker-models" role="listbox" aria-label="Model"></div>`;
   const search = picker.querySelector("input");
   const list = picker.querySelector(".model-picker-models");
-  const tabs = [...picker.querySelectorAll(".model-picker-program")];
+  const refresh = picker.querySelector(".model-picker-refresh");
+  let tabs = [];
   let shown = (programs.find((program) => program.on) || programs[0])?.id;
   let rows = [], at = -1;
 
@@ -11816,6 +11823,13 @@ function showModelPicker(anchor, programs) {
     at = index;
     options().forEach((option, position) => option.classList.toggle("is-at", position === at));
     options()[at]?.scrollIntoView({ block: "nearest" });
+  }
+  function drawPrograms() {
+    const side = picker.querySelector(".model-picker-programs");
+    side.innerHTML = programs.map((program) =>
+      `<button class="model-picker-program" type="button" role="tab" data-actor="${escapeHtml(program.id)}" tabindex="-1">${escapeHtml(program.name)}</button>`).join("");
+    tabs = [...side.children];
+    draw();
   }
   function draw() {
     const searching = Boolean(search.value.trim());
@@ -11840,6 +11854,17 @@ function showModelPicker(anchor, programs) {
     anchor.focus();
   }
 
+  refresh.addEventListener("click", async () => {
+    refresh.disabled = true;
+    try {
+      programs = await reread();
+      if (!programs.some((program) => program.id === shown)) shown = programs[0]?.id;
+      drawPrograms();
+    } catch (error) {
+      handleWorkspaceActionError(error);
+    }
+    refresh.disabled = false;
+  });
   search.addEventListener("input", draw);
   picker.addEventListener("click", (event) => {
     // A click in here is not one beside it, which closes it.
@@ -11879,7 +11904,7 @@ function showModelPicker(anchor, programs) {
     event.stopPropagation();
   });
   placeMenuAt(anchor, picker);
-  draw();
+  drawPrograms();
   search.focus();
 }
 
@@ -11900,6 +11925,7 @@ function bindAgentPanel() {
     pick: showModelPicker,
     pointed: agentPointedAt,
     openRecord: jumpToTransaction,
+    openNumber: openRequestNumber,
     openTab: openAgentTab,
     openScreen: openAgentScreen,
     changed: (screen) => reloadForAgent(screen).catch((error) => console.error(error)),
@@ -11943,6 +11969,19 @@ function agentPointedAt() {
     && state.items.find((item) => item.id === (finding ? finding.record_id : state.selectedId));
   if (!row) return null;
   return { key: finding?.id || row.id, label: `#${row.sequence} ${finding?.title || `${row.method} ${row.path}`}`, request: row.sequence };
+}
+
+// A request by its number in History, which is how the agent names it.
+async function openRequestNumber(number) {
+  const sessionId = currentSessionId();
+  const params = new URLSearchParams({ limit: "1", before_sequence: String(number + 1) });
+  if (sessionId) params.set("session_id", sessionId);
+  const response = await fetch(`/api/transactions-page?${params}`);
+  if (!response.ok) throw new Error(`Request #${number} could not be read.`);
+  const [row] = (await response.json()).items;
+  if (sessionId !== currentSessionId()) return;
+  if (row?.sequence !== number) throw new Error(`History has no request #${number}.`);
+  jumpToTransaction(row.id);
 }
 
 // The screens by the names the agent's tools have for them (SCREENS in

@@ -296,6 +296,9 @@ impl AppState {
 
         // What an agent program wrote for a Sniper that did not end by itself.
         let _ = std::fs::remove_dir_all(config.data_dir.join(crate::agent::KEPT));
+        let agents = Arc::new(crate::agent::Agents::kept_in(
+            config.data_dir.join(crate::session::SESSIONS_DIR),
+        ));
 
         let saved_operations = Arc::new(SavedOperationLedger::new(&config.data_dir));
         let own_listeners = crate::session_ports::OwnListeners::default();
@@ -338,7 +341,7 @@ impl AppState {
             session_ports,
             own_listeners,
             ws_replay: Arc::new(WsReplayStore::new()),
-            agents: Arc::default(),
+            agents,
             runtime_instance_id,
             workspace_retention_uncertain: Arc::new(Default::default()),
             retention_persistence_uncertain: Arc::new(Default::default()),
@@ -1136,6 +1139,11 @@ impl AppState {
                     row.tcp = session_tcp_listeners(session).await;
                 }
                 row.capture_paused = !session.runtime.http_capture_enabled().await;
+            }
+            let working;
+            (working, row.agent_waits) = self.agents.activity(row.id);
+            if working {
+                row.running.push("agent");
             }
             let browser = browser_sends_to(row.active, &port, main_port, &browser_ports);
             row.browser = browser.is_some();
@@ -2255,6 +2263,7 @@ impl AppState {
     /// only the active one loses it.
     pub async fn stop_background_jobs(&self) -> Result<()> {
         self.agents.stop_all();
+        self.agents.save().await;
         self.agents.forgotten().await;
         self.stop_tcp_captures_for_shutdown().await?;
         let mut contexts: Vec<_> = self

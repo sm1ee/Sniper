@@ -19,18 +19,23 @@ there is no button.
 The request on screen goes with your message; **×** leaves it out. **Ask agent** in
 the menu of a request or a Replay tab opens the panel beside it. Enter sends,
 Shift+Enter starts a new line. A line such as *Sent GET /orders/1002 200* opens
-that request in History, and *Changed Scope* opens Scope.
+that request in History, as does its number in an answer, such as **#12**, and
+*Changed Scope* opens Scope.
 
 What you write while the agent works goes when it is done. Esc in the field, or
 the square button, stops it. Under a finished answer is a button that copies it
 and the time it took.
 
+Agents work in several sessions at the same time. The list of sessions shows where
+one works, where one is done, and with a number where one waits for you.
+
 The model and the effort are under the field. The model's button lists the
 programs with their models, and typing searches them all. The lists come from the
 programs themselves: a model that is missing there comes with an update of the
-program (`claude update`). Until you choose, it uses what you have set in the
-program. A session keeps one conversation, until you start a new one from **⋯**
-or quit Sniper.
+program (`claude update`). The arrow beside the search reads the lists again, for
+when you have signed in or changed a setting in a program. Until you choose, it
+uses what you have set in the program. A session keeps one conversation, until
+you start a new one from **⋯**.
 
 **Fast**, in the effort menu, is the program's own fast mode: quicker answers
 that cost more or use up your limits sooner. It is there only for a model that
@@ -108,9 +113,11 @@ whether two requests had the same one.
 token that no header in the session has carried, that is shorter than 16
 characters, or that is written another way, such as percent-encoded.
 
-Sniper keeps the conversation until you quit. OMP and OpenCode also save each
-one, so Sniper has OpenCode delete it and removes OMP's file when the program
-ends. If Sniper is killed, OpenCode's copy stays in its list of sessions.
+Sniper keeps the conversation in the session's folder, beside the traffic, and
+deletes it with the session. What the agent may do is not kept: after a restart it
+asks before sending. OMP and OpenCode also save each conversation, so Sniper has
+OpenCode delete it and removes OMP's file when the program ends. If Sniper is
+killed, OpenCode's copy stays in its list of sessions.
 
 The provider's rules apply too: a model can refuse security work. If your OpenAI
 account has Daybreak and it is on in Codex, the models that it covers show it

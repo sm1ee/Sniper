@@ -1308,7 +1308,7 @@ summary {
 
 .model-picker {
   display: grid;
-  grid-template: 40px minmax(0, 1fr) / 136px minmax(0, 1fr);
+  grid-template: 40px minmax(0, 1fr) / 136px minmax(0, 1fr) 40px;
   width: min(440px, calc(100vw - 8px));
   height: min(360px, calc(100vh - 8px));
   padding: 0;
@@ -1317,7 +1317,7 @@ summary {
 }
 
 .model-picker-search {
-  grid-column: 1 / -1;
+  grid-column: 1 / 3;
   min-width: 0;
   padding: 0 16px;
   border: 0;
@@ -1330,6 +1330,32 @@ summary {
 
 .model-picker-search::placeholder {
   color: var(--text-dim);
+}
+
+.model-picker-refresh {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-dim);
+}
+
+.model-picker-refresh:hover {
+  color: var(--text);
+}
+
+.model-picker-refresh:disabled {
+  opacity: 1;
+}
+
+.model-picker-refresh:disabled svg {
+  animation: update-spin 0.9s linear infinite;
+}
+
+.model-picker-models {
+  grid-column: 2 / -1;
 }
 
 .model-picker-programs,
@@ -1533,6 +1559,47 @@ summary {
   padding: 8px 12px;
   border-radius: 8px;
   background: var(--panel-code);
+}
+
+.agent-code {
+  position: relative;
+}
+
+.agent-code pre {
+  margin: 0;
+}
+
+/* Over the block, so that a block without it in view is as wide as the text. */
+.agent-code .agent-copy {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  margin: 0;
+  background: var(--panel-code);
+  color: var(--text-dim);
+  opacity: 0;
+}
+
+.agent-code:hover .agent-copy,
+.agent-code .agent-copy:is(:focus-visible, .is-copied) {
+  opacity: 1;
+}
+
+.agent-code .agent-copy:hover {
+  color: var(--text);
+}
+
+.agent-number {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--point);
+  font: inherit;
+}
+
+.agent-number:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .agent-done {

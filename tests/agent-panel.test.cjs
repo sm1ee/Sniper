@@ -72,9 +72,10 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     async copy(text) { if (refuse.copy) throw new Error(refuse.copy); calls.push("copy " + text); },
     fail: (error) => failures.push(error.message),
     menu: (anchor, sections) => menus.push(sections),
-    pick: (anchor, programs) => picks.push(programs),
+    pick: (anchor, programs, reread) => { picks.push(programs); app.reread = reread; },
     pointed: () => app.pointedAt,
     openRecord: (id) => calls.push("record " + id),
+    openNumber: async (number) => { calls.push("number " + number); },
     openTab: (id) => calls.push("tab " + id),
     openScreen: (name, sequence) => calls.push(["screen", name, sequence].filter(Boolean).join(" ")),
     changed: (screen) => calls.push("changed " + screen),
@@ -127,6 +128,17 @@ test("nothing the agent writes becomes markup, a link or a picture", () => {
   for (const tag of ["a", "img", "script", "b"]) assert.ok(!tags.has(tag), tag);
   // An answer is drawn while it is written, so every beginning of it is drawn.
   for (let end = 0; end <= text.length; end += 1) prose(text.slice(0, end), make);
+});
+
+test("a number the agent names opens that request, and a block of code can be copied", async () => {
+  const f = fixture();
+  f.say([{ id: 1, kind: "agent", text: "Compare **#12** with (#7), not a#3, http://example.com/#4 or `#5`.\n\n```\ncurl http://example.com\n```" }]);
+  const links = f.get("agentLog").all((node) => node.className === "agent-number");
+  assert.deepEqual(links.map((node) => node.textContent), ["#12", "#7"]);
+  links[1].fire("click");
+  f.get("agentLog").all((node) => node.className === "agent-copy")[0].fire("click");
+  await settle();
+  assert.deepEqual(f.calls, ["number 7", "copy curl http://example.com"]);
 });
 
 test("a card shows the tab as it is now, and Send saves it first", async () => {
@@ -416,7 +428,7 @@ test("the button is there when an agent is, and says when a request waits", asyn
   assert.ok(f.get("agentToggle").classList.contains("is-waiting"));
   f.get("agentToggle").fire("click");
   assert.ok(!f.get("agentToggle").classList.contains("is-waiting"));
-  assert.equal(f.calls.at(-1), "/api/agent?models=true");
+  assert.equal(f.calls.at(-1), "/api/agent?models=old");
 });
 
 // A program as the picker shows it: a tick for what is chosen, and what stands beside a name.
@@ -500,6 +512,20 @@ test("a model that a program for security work covers says so", async () => {
   assert.deepEqual(listed(f.picks[0][0]), ["✓ Codex", "✓ GPT-6-Sol (Daybreak Blue · Default)", "GPT-6-Astra"]);
 });
 
+test("the picker can have the lists read again, and shows what they are then", async () => {
+  const agents = { agents: [{ id: "claude", name: "Claude Code", models: [], error: "Not logged in" }] };
+  const f = fixture({ agents });
+  await f.controller.start();
+  f.get("agentModel").fire("click");
+  await settle();
+  assert.equal(f.picks[0][0].error, "Not logged in");
+  agents.agents = AGENTS.agents;
+  const again = await f.app.reread();
+  assert.equal(f.calls.at(-1), "/api/agent?models=all");
+  assert.deepEqual(again.map(({ name }) => name), ["Claude Code", "Codex"]);
+  assert.equal(f.get("agentModel").textContent, "Opus 5.5", "the button too");
+});
+
 test("the picker shows one program, and a search looks through all of them", () => {
   const { modelPickerGroups } = loadFunctions(["modelPickerGroups"]);
   const programs = [
@@ -550,7 +576,7 @@ test("the answer that ends a turn can be copied, and says how long the turn took
   const done = () => f.get("agentLog").all((node) => node.className === "agent-done");
   f.say([{ id: 1, kind: "you", text: "Look" }, { id: 2, kind: "agent", text: "Looking" }, { id: 3, kind: "agent", text: "It is **open**" }]);
   assert.equal(done().length, 0, "not while it works");
-  for (const [took, label] of [[0, "0s"], [49, "49s"], [192, "3m 12s"], [3870, "1h 4m"]]) {
+  for (const [took, label] of [[0, "<1s"], [49, "49s"], [192, "3m 12s"], [3870, "1h 4m"]]) {
     f.say([{ id: 3, kind: "agent", text: "It is **open**", took }], { working: false });
     assert.deepEqual(done().map((node) => node.textContent), [label]);
   }

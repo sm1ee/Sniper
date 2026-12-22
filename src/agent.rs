@@ -4,10 +4,11 @@
 //! The agent is a program of its own, and reaches Sniper only through
 //! `sniper-cli mcp`. What it may send is decided here and not in that
 //! program's permission settings, so the limits are the same for every agent.
-//! Nothing here is written to disk.
+//! `kept` writes what was said into the session's folder, and nothing else.
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Mutex, MutexGuard},
     time::Instant,
 };
@@ -23,10 +24,11 @@ use crate::{
 
 pub mod acts;
 pub mod hidden;
+mod kept;
 mod run;
 
 use acts::{Act, Destination};
-pub use run::{Installed, Model, Place, Turn, KEPT};
+pub use run::{Installed, Model, Place, Read, Turn, KEPT};
 
 /// The programs the panel can talk to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -224,7 +226,7 @@ pub struct Item {
     pub what: What,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum What {
     /// What the person wrote, and the request they pointed at.
@@ -286,7 +288,7 @@ pub struct Step {
     pub show: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AskState {
     Waiting,
@@ -352,6 +354,8 @@ struct Conversation {
     items: Vec<Item>,
     /// The last change of anything but the items.
     revision: u64,
+    /// The last change that is in the session's folder.
+    saved: u64,
     run: Option<Run>,
     /// The cards that wait: helpers work side by side.
     waiting: Vec<Waiting>,
@@ -373,6 +377,7 @@ impl Conversation {
             asked_at: Instant::now(),
             items: Vec::new(),
             revision,
+            saved: 0,
             run: None,
             waiting: Vec::new(),
             grants: HashMap::new(),
@@ -493,6 +498,10 @@ pub struct Agents {
     /// Counts the changes of every conversation, and wakes who shows one.
     revision: watch::Sender<u64>,
     programs: run::Programs,
+    /// Where the sessions keep their files. Nothing keeps nothing.
+    folder: Option<PathBuf>,
+    /// Held while conversations are written.
+    saving: tokio::sync::Mutex<()>,
 }
 
 impl Default for Agents {
@@ -501,6 +510,8 @@ impl Default for Agents {
             sessions: Mutex::default(),
             revision: watch::channel(0).0,
             programs: run::Programs::default(),
+            folder: None,
+            saving: tokio::sync::Mutex::default(),
         }
     }
 }
@@ -566,6 +577,14 @@ impl Agents {
                 items,
             },
         ))
+    }
+
+    /// Whether a session's agent works, and how many cards wait there.
+    pub fn activity(&self, session: Uuid) -> (bool, usize) {
+        let sessions = self.sessions();
+        sessions
+            .get(&session)
+            .map_or((false, 0), |it| (it.working, it.waiting.len()))
     }
 
     /// The session a run belongs to.

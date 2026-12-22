@@ -14,7 +14,7 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
@@ -184,14 +184,29 @@ pub struct Turn {
     fast: Option<bool>,
 }
 
+/// Which lists of models to read before saying what is installed. To read one
+/// starts its program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Read {
+    #[default]
+    None,
+    /// Those that are missing or old.
+    Old,
+    /// All of them: the person signed in, or changed a setting, since.
+    All,
+}
+
 /// The variables a program starts with, and where the programs are looked for.
 struct Environment {
     vars: HashMap<OsString, OsString>,
     dirs: Vec<PathBuf>,
+    /// Read from the login shell, which can have other ones by now.
+    from_shell: bool,
 }
 
 impl Environment {
-    fn new(vars: HashMap<OsString, OsString>) -> Self {
+    fn new(vars: HashMap<OsString, OsString>, from_shell: bool) -> Self {
         let mut dirs: Vec<PathBuf> = vars
             .get(&OsString::from("PATH"))
             .map(|path| std::env::split_paths(path).collect())
@@ -200,11 +215,15 @@ impl Environment {
         dirs.extend(user_home_dir().map(|home| home.join(".local/bin")));
         #[cfg(unix)]
         dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-        Self { vars, dirs }
+        Self {
+            vars,
+            dirs,
+            from_shell,
+        }
     }
 
     fn own() -> Self {
-        Self::new(std::env::vars_os().collect())
+        Self::new(std::env::vars_os().collect(), false)
     }
 
     fn find(&self, kind: Kind) -> Option<PathBuf> {
@@ -285,7 +304,7 @@ async fn login_environment() -> Option<HashMap<OsString, OsString>> {
 
 /// The agent programs of this machine, and the models each has said it has.
 pub(super) struct Programs {
-    environment: OnceCell<Arc<Environment>>,
+    environment: Mutex<Arc<OnceCell<Arc<Environment>>>>,
     lists: Mutex<HashMap<Kind, Listed>>,
     /// Held while the programs are asked, so two windows ask once.
     asking: tokio::sync::Mutex<()>,
@@ -297,7 +316,7 @@ pub(super) struct Programs {
 impl Default for Programs {
     fn default() -> Self {
         Self {
-            environment: OnceCell::new(),
+            environment: Mutex::default(),
             lists: Mutex::default(),
             asking: tokio::sync::Mutex::default(),
             keeping: watch::channel(0).0,
@@ -308,14 +327,15 @@ impl Default for Programs {
 
 impl Programs {
     async fn environment(&self) -> Arc<Environment> {
-        self.environment
+        let environment = self.environment.lock().unwrap().clone();
+        environment
             .get_or_init(|| async {
                 // A shell sets SHLVL, so this process has what the shell has.
                 let vars = match std::env::var_os("SHLVL") {
                     Some(_) => None,
                     None => login_environment().await,
                 };
-                Arc::new(vars.map_or_else(Environment::own, Environment::new))
+                Arc::new(vars.map_or_else(Environment::own, |vars| Environment::new(vars, true)))
             })
             .await
             .clone()
@@ -330,14 +350,15 @@ impl Programs {
             .unwrap_or_default()
     }
 
-    /// The programs that are installed, with the models known so far. With
-    /// `ask`, a list that is missing or old is read first; one that cannot be
-    /// read leaves the last one.
-    pub(super) async fn installed(&self, ask: bool, folder: &Path) -> Vec<Installed> {
-        let mut environment = match self.environment.get() {
-            Some(environment) => environment.clone(),
-            None => Arc::new(Environment::own()),
-        };
+    /// The programs that are installed, with the models known so far. A list
+    /// that cannot be read leaves the last one.
+    pub(super) async fn installed(&self, read: Read, folder: &Path) -> Vec<Installed> {
+        let ask = read != Read::None;
+        let known = self.environment.lock().unwrap().get().cloned();
+        if read == Read::All && known.as_ref().is_some_and(|known| known.from_shell) {
+            *self.environment.lock().unwrap() = Arc::default();
+        }
+        let mut environment = known.unwrap_or_else(|| Arc::new(Environment::own()));
         // The login shell takes a second or two. It is asked only when a
         // program is about to start, or none is found without it.
         if ask
@@ -357,8 +378,8 @@ impl Programs {
                 let program = environment.find(kind)?;
                 let file = program.metadata().ok();
                 let file = file.and_then(|file| Some((file.modified().ok()?, file.len())));
-                let old =
-                    self.lists.lock().unwrap().get(&kind).is_none_or(|listed| {
+                let old = read == Read::All
+                    || self.lists.lock().unwrap().get(&kind).is_none_or(|listed| {
                         listed.at.elapsed() > LIST_KEPT || listed.file != file
                     });
                 let mut error = None;
@@ -1771,11 +1792,11 @@ impl Conversation {
 
 impl Agents {
     /// The agent programs of this machine; see `Programs::installed`.
-    pub async fn installed(self: &Arc<Self>, ask: bool, folder: &Path) -> Vec<Installed> {
+    pub async fn installed(self: &Arc<Self>, read: Read, folder: &Path) -> Vec<Installed> {
         let (agents, folder) = (self.clone(), folder.to_path_buf());
         // On its own: a window that closes meanwhile takes back its question,
         // and the programs that were started for it have to leave all the same.
-        tokio::spawn(async move { agents.programs.installed(ask, &folder).await })
+        tokio::spawn(async move { agents.programs.installed(read, &folder).await })
             .await
             .unwrap_or_default()
     }
@@ -1962,7 +1983,10 @@ async fn run(
         .and_then(|program| Talk::start(&program, &environment, &folder, &*dialect));
     let mut talk = match started {
         Ok(talk) => talk,
-        Err(error) => return agents.fail(&token, error),
+        Err(error) => {
+            agents.fail(&token, error);
+            return agents.save().await;
+        }
     };
     for line in dialect.open().into_iter().chain(dialect.turn(first)) {
         talk.say(line);
@@ -2017,10 +2041,12 @@ async fn run(
                 Heard::Done(None) => {
                     (working, proved, writing) = (false, true, None);
                     agents.finish(&token, None);
+                    agents.save().await;
                 }
                 Heard::Done(Some(error)) if proved => {
                     (working, writing) = (false, None);
                     agents.finish(&token, Some(error));
+                    agents.save().await;
                 }
                 Heard::Done(Some(error)) | Heard::Broken(error) => {
                     agents.fail(&token, error);
@@ -2030,6 +2056,7 @@ async fn run(
             rests_at = Instant::now() + agents.programs.idle;
         }
     }
+    agents.save().await;
     part(talk, dialect).await;
 }
 
@@ -2058,26 +2085,40 @@ mod tests {
 
         fn resting_after(idle: Duration) -> Self {
             let dir = std::env::temp_dir().join(format!("sniper-agent-{}", Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let session = Uuid::new_v4();
+            std::fs::create_dir_all(dir.join(session.to_string())).unwrap();
+            Self {
+                agents: Self::agents(&dir, idle),
+                dir,
+                session,
+            }
+        }
+
+        fn agents(dir: &Path, idle: Duration) -> Arc<Agents> {
             let mut vars: HashMap<OsString, OsString> = std::env::vars_os().collect();
             vars.insert("STAND_IN_LOG".into(), dir.join("log").into());
             let environment = Environment {
                 vars,
                 dirs: vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agents")],
+                from_shell: false,
             };
-            let programs = Programs {
-                environment: OnceCell::new_with(Some(Arc::new(environment))),
-                idle,
-                ..Programs::default()
-            };
-            Self {
-                agents: Arc::new(Agents {
-                    programs,
-                    ..Agents::default()
-                }),
-                dir,
-                session: Uuid::new_v4(),
-            }
+            Arc::new(Agents {
+                programs: Programs {
+                    environment: Mutex::new(Arc::new(OnceCell::new_with(Some(Arc::new(
+                        environment,
+                    ))))),
+                    idle,
+                    ..Programs::default()
+                },
+                ..Agents::kept_in(dir.to_path_buf())
+            })
+        }
+
+        /// Sniper ends, and starts again with the same folder.
+        async fn start_again(&mut self) {
+            self.agents.stop_all();
+            self.agents.save().await;
+            self.agents = Self::agents(&self.dir, IDLE);
         }
 
         fn write(&self, kind: Kind, text: &str) -> Result<(), String> {
@@ -2153,7 +2194,11 @@ mod tests {
         }
 
         async fn list(&self, kind: Kind) -> Installed {
-            let agents = self.agents.installed(true, &self.dir.join("folder")).await;
+            self.read(kind, Read::Old).await
+        }
+
+        async fn read(&self, kind: Kind, read: Read) -> Installed {
+            let agents = self.agents.installed(read, &self.dir.join("folder")).await;
             agents.into_iter().find(|agent| agent.id == kind).unwrap()
         }
     }
@@ -2373,6 +2418,45 @@ mod tests {
                 Some(&error("The model declined this request."))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn what_was_said_is_there_when_sniper_starts_again() {
+        let mut it = Fixture::new();
+        it.choose(Kind::Codex, "gpt-new", Some("high"));
+        it.write(Kind::Codex, "Hello").unwrap();
+        let said = it.answer().await;
+        it.agents.set_mode(it.session, Mode::Any);
+        let before = it.agents.changes_since(it.session, 0).unwrap().1;
+
+        it.start_again().await;
+        assert!(it.agents.changes_since(it.session, 0).is_none());
+        it.agents.open(it.session).await;
+        let after = it.agents.changes_since(it.session, 0).unwrap().1;
+        assert_eq!(it.now(), (false, said));
+        assert_eq!(after.conversation, before.conversation);
+        assert_eq!(after.choice, before.choice);
+        assert_eq!(after.mode, Mode::Ask, "what it may do is asked again");
+
+        // It goes on from there.
+        it.write(Kind::Codex, "And now?").unwrap();
+        assert_eq!(it.answer().await.len(), 4);
+        let told = it.log();
+        let told = told.iter().rfind(|line| line["method"] == "turn/start");
+        let told = told.unwrap()["params"]["input"].to_string();
+        assert!(told.contains("Person: Hello"), "{told}");
+
+        // A new conversation takes the place of the old one there too.
+        it.agents.new_conversation(it.session);
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        assert_eq!(it.now(), (false, Vec::new()));
+        // A session that is gone gets no folder.
+        std::fs::remove_dir_all(it.dir.join(it.session.to_string())).unwrap();
+        it.write(Kind::Codex, "Hello").unwrap();
+        it.answer().await;
+        it.start_again().await;
+        assert!(!it.dir.join(it.session.to_string()).exists());
     }
 
     #[tokio::test]
@@ -2747,7 +2831,7 @@ mod tests {
     async fn the_programs_give_the_models_and_the_default() {
         let it = Fixture::new();
         let folder = it.dir.join("folder");
-        let known = it.agents.installed(false, &folder).await;
+        let known = it.agents.installed(Read::None, &folder).await;
         assert_eq!(known.len(), Kind::ALL.len());
         assert!(known.iter().all(|agent| agent.models.is_empty()));
         assert_eq!(
@@ -2818,6 +2902,10 @@ mod tests {
         it.list(Kind::Codex).await;
         assert_eq!(it.starts(), 8, "each is read again");
 
+        // The person asks for it.
+        assert_eq!(it.read(Kind::Codex, Read::All).await.error, None);
+        assert_eq!(it.starts(), 12);
+
         // An old list is read again, and stays when that fails.
         for listed in it.agents.programs.lists.lock().unwrap().values_mut() {
             listed.at -= LIST_KEPT + Duration::from_secs(1);
@@ -2865,7 +2953,7 @@ mod tests {
     async fn a_list_is_read_to_its_end_when_the_window_that_asked_is_gone() {
         let it = Fixture::new();
         let (agents, folder) = (it.agents.clone(), it.dir.join("folder"));
-        let asked = tokio::spawn(async move { agents.installed(true, &folder).await });
+        let asked = tokio::spawn(async move { agents.installed(Read::Old, &folder).await });
         it.logged(|line| line.get("args").is_some()).await;
         asked.abort();
         let read = async {

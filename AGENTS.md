@@ -165,6 +165,7 @@ several files under the session's storage directory:
 | `transactions.ndjson` | Captured transactions, one JSON object per line |
 | `transactions.meta.ndjson` | The same records without bodies — the load path |
 | `transactions.journal`, `websockets.journal` | Append-only, compacted on size |
+| `agent.json` | What was said in the Agent panel (`src/agent/kept.rs`) |
 
 A change to the small components (settings, rules, the event log) is saved
 with `AppState::persist_session_state_mutation_locked`, which writes

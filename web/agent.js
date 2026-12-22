@@ -8,6 +8,7 @@
   const CARD_TEXT = 6000;
 
   const duration = (seconds) => {
+    if (seconds < 1) return "<1s";
     const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60;
     if (hours) return `${hours}h ${minutes}m`;
     return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
@@ -16,22 +17,29 @@
 
   // The agent's words as nodes. They can repeat captured traffic, so nothing
   // in them becomes markup, and a link or a picture stays text: following one
-  // would tell its host what was read here.
-  function inline(text, make) {
-    return text.split(/(`[^`\n]+`|\*\*(?:[^*]|\*(?!\*))+\*\*)/).filter(Boolean).map((part) => {
+  // would tell its host what was read here. A number of a request is the one
+  // thing that leads somewhere: `number` makes its node.
+  function inline(text, make, number) {
+    const parts = text.split(/(`[^`\n]+`|\*\*(?:[^*]|\*(?!\*))+\*\*|#\d{1,9}(?!\w))/);
+    return parts.map((part, at) => {
+      if (!part) return null;
       if (/^`[^`]+`$/.test(part)) return make("code", "", part.slice(1, -1));
-      if (/^\*\*[^]+\*\*$/.test(part)) return make("strong", "", inline(part.slice(2, -2), make));
+      if (/^\*\*[^]+\*\*$/.test(part)) return make("strong", "", inline(part.slice(2, -2), make, number));
+      if (number && /^#\d+$/.test(part) && /(?:^|[\s([,–-])$/.test(parts[at - 1])) return number(part);
       return make("span", "", part);
-    });
+    }).filter(Boolean);
   }
 
-  function prose(text, make) {
+  // `number` and `code` make the nodes of a request's number and of a block of
+  // code, where these do something.
+  function prose(text, make, { number, code = (text) => make("pre", "", text) } = {}) {
+    const words = (text) => inline(text, make, number);
     const lines = text.split("\n"), blocks = [];
     const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
-    let list = null, words = [];
+    let list = null, paragraph = [];
     const endParagraph = () => {
-      if (words.length) blocks.push(make("p", "", inline(words.join("\n"), make)));
-      words = [];
+      if (paragraph.length) blocks.push(make("p", "", words(paragraph.join("\n"))));
+      paragraph = [];
     };
     for (let at = 0; at < lines.length; at += 1) {
       const line = lines[at];
@@ -45,7 +53,7 @@
           if (item[2]) list.node.setAttribute("start", item[2]);
           blocks.push(list.node);
         }
-        list.node.append(make("li", nested ? "is-nested" : "", inline(item[3], make)));
+        list.node.append(make("li", nested ? "is-nested" : "", words(item[3])));
         continue;
       }
       // Blank lines are between the items of one list too.
@@ -53,12 +61,12 @@
       list = null;
       if (/^\s*```/.test(line)) {
         endParagraph();
-        const code = [];
-        for (at += 1; at < lines.length && !/^\s*```/.test(lines[at]); at += 1) code.push(lines[at]);
-        blocks.push(make("pre", "", code.join("\n")));
+        const block = [];
+        for (at += 1; at < lines.length && !/^\s*```/.test(lines[at]); at += 1) block.push(lines[at]);
+        blocks.push(code(block.join("\n")));
       } else if (/^\s*\|/.test(line) && /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(lines[at + 1] || "")) {
         endParagraph();
-        const row = (tag, source) => make("tr", "", cells(source).map((cell) => make(tag, "", inline(cell, make))));
+        const row = (tag, source) => make("tr", "", cells(source).map((cell) => make(tag, "", words(cell))));
         const rows = [row("th", line)];
         for (at += 2; at < lines.length && /^\s*\|/.test(lines[at]); at += 1) rows.push(row("td", lines[at]));
         at -= 1;
@@ -67,9 +75,9 @@
         endParagraph();
       } else if (/^#{1,6}\s/.test(line)) {
         endParagraph();
-        blocks.push(make("p", "agent-heading", inline(line.replace(/^#+\s+/, ""), make)));
+        blocks.push(make("p", "agent-heading", words(line.replace(/^#+\s+/, ""))));
       } else {
-        words.push(line);
+        paragraph.push(line);
       }
     }
     endParagraph();
@@ -197,12 +205,10 @@
       entry.node.replaceChildren(...parts);
     }
 
-    // Below the answer a turn ended with: the text as the agent wrote it, and
-    // how long the person waited for it.
-    function doneLine(item) {
+    function copyButton(text) {
       const copy = button("agent-copy", "", async () => {
         try {
-          await app.copy(item.text);
+          await app.copy(text);
         } catch (error) {
           return app.fail(error);
         }
@@ -211,15 +217,22 @@
       });
       copy.title = "Copy";
       copy.setAttribute("aria-label", "Copy");
-      return make("div", "agent-done", [copy, make("span", "", duration(item.took))]);
+      return copy;
     }
+    // Below the answer a turn ended with: the text as the agent wrote it, and
+    // how long the person waited for it.
+    const doneLine = (item) => make("div", "agent-done", [copyButton(item.text), make("span", "", duration(item.took))]);
+    const answers = {
+      number: (part) => button("agent-number", part, () => app.openNumber(Number(part.slice(1))).catch(app.fail)),
+      code: (text) => make("div", "agent-code", [make("pre", "", text), copyButton(text)]),
+    };
 
     function draw(entry) {
       const { item, node } = entry;
       if (["ask", "allow"].includes(item.kind)) return drawCard(entry);
       node.className = "agent-" + item.kind;
       if (item.kind === "agent") {
-        node.replaceChildren(...prose(item.text, make), ...(item.took === undefined ? [] : [doneLine(item)]));
+        node.replaceChildren(...prose(item.text, make, answers), ...(item.took === undefined ? [] : [doneLine(item)]));
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
         node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
       } else {
@@ -270,7 +283,7 @@
 
     // What the event stream brings: all of a conversation first, then what changed.
     function apply(changes) {
-      const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+      const follow = atEnd();
       const live = changes.conversation === conversation;
       if (!live) clear();
       ({ conversation, mode, working: busy, choice = null } = changes);
@@ -294,6 +307,7 @@
       }
       if (!busy) sendHeld();
     }
+    const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < 48;
     const toEnd = () => { log.scrollTop = log.scrollHeight; };
 
     // The session on screen. What was typed for another one stays with it.
@@ -377,9 +391,10 @@
       return [efforts, { label: "Speed", rows: [row("Standard", !fast, { fast: false }), row("Fast", fast, { fast: true })] }];
     }
 
-    // Asks which programs there are; `models` starts them to read their lists.
+    // Asks which programs there are. `models` starts them to read their lists:
+    // the "old" ones, or "all".
     function read(models) {
-      reading = app.request("/api/agent" + (models ? "?models=true" : "")).then(async (response) => {
+      reading = app.request("/api/agent" + (models ? "?models=" + models : "")).then(async (response) => {
         if (!response.ok) throw new Error("The agents could not be read.");
         const found = await response.json();
         agents = found.agents;
@@ -401,9 +416,12 @@
       $("agentAboutLabel").textContent = pointed?.label || "";
     }
 
+    // The field takes its height from the conversation, whose end stays in view.
     function fit() {
+      const follow = atEnd();
       text.style.height = "auto";
       text.style.height = Math.min(text.scrollHeight, 160) + "px";
+      if (follow) toEnd();
     }
 
     // What was written while the agent worked, one message whatever number of
@@ -468,10 +486,10 @@
       panel.classList.toggle("hidden", !shown);
       render();
       if (!shown) return;
-      read(true).catch(app.fail);
+      read("old").catch(app.fail);
       point();
-      toEnd();
       fit();
+      toEnd();
       text.focus();
     }
 
@@ -499,7 +517,9 @@
       event.stopPropagation();
       // The programs may still be giving their lists.
       await reading.catch(() => {});
-      app.pick($("agentModel"), pickerPrograms());
+      // A list is kept for a while. Whoever signed in or changed a setting of
+      // the program since has it read again.
+      app.pick($("agentModel"), pickerPrograms(), () => read("all").then(pickerPrograms));
     });
     $("agentAboutRemove").addEventListener("click", () => {
       leftOut = pointed?.key ?? null;
@@ -537,7 +557,7 @@
     return {
       apply,
       show,
-      start: () => read(false).catch(() => {}),
+      start: () => read().catch(() => {}),
       isWorking: () => busy,
       isThere: () => agents.length > 0,
       // Opens beside what is on screen, to be asked about it.
