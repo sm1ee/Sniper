@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { createController, prose } = require("../web/agent.js");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -47,7 +48,7 @@ const AGENTS = {
 };
 
 function fixture({ agents = AGENTS, refuse = {} } = {}) {
-  const nodes = new Map(), calls = [], menus = [], failures = [], app = {};
+  const nodes = new Map(), calls = [], menus = [], picks = [], failures = [], app = {};
   const document = new Node();
   document.getElementById = (id) => {
     assert.ok(html.includes(`id="${id}"`), `${id} is in the page`);
@@ -69,6 +70,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     async save(tab) { calls.push(tab ? "save " + tab : "save"); },
     fail: (error) => failures.push(error.message),
     menu: (anchor, sections) => menus.push(sections),
+    pick: (anchor, programs) => picks.push(programs),
     pointed: () => app.pointedAt,
     openRecord: (id) => calls.push("record " + id),
     openTab: (id) => calls.push("tab " + id),
@@ -80,7 +82,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
   const press = (label) => get("agentLog").all((node) => node.tag === "button" && node.textContent === label)[0].fire("click");
   const shown = () => get("agentLog").children.filter((node) => !node.classList.contains("hidden")).map((node) => node.textContent);
   const posts = () => calls.filter(Array.isArray);
-  return { app, calls, posts, controller, failures, get, menus, press, say, shown };
+  return { app, calls, posts, controller, failures, get, menus, picks, press, say, shown };
 }
 const card = (state = "waiting", more = {}) => ({ id: 9, kind: "ask", tab_id: "t1", method: "GET", url: "http://example.com/a", host: "example.com", state, ...more });
 
@@ -277,40 +279,59 @@ test("the button is there when an agent is, and says when a request waits", asyn
   assert.equal(f.calls.at(-1), "/api/agent?models=true");
 });
 
-test("the menus offer what the programs gave", async () => {
+// A program as the picker shows it: a tick for what is chosen, and what stands beside a name.
+const listed = ({ name, error, on, rows }) => [(on ? "✓ " : "") + name + (error ? ": " + error : ""),
+  ...rows.map((row) => (row.on ? "✓ " : "") + row.label + (row.detail ? ` (${row.detail})` : ""))];
+
+test("the picker offers the models of every program", async () => {
   const f = fixture();
   await f.controller.start();
+  const open = async () => { f.get("agentModel").fire("click"); await settle(); return f.picks.at(-1); };
   assert.deepEqual([f.get("agentModel").textContent, f.get("agentEffort").textContent], ["Opus 5.5", "Medium"]);
-  const labels = (sections) => sections.map(({ label, rows }) => [label, ...rows.map((row) => (row.on ? "✓ " : "") + row.label)]);
-  f.get("agentModel").fire("click");
-  await settle();
-  assert.deepEqual(labels(f.menus[0]), [["Agent", "✓ Claude Code", "Codex: Not logged in"], ["Model", "✓ Opus 5.5", "Haiku 4.5"]]);
+  assert.equal(f.get("agentModel").attributes["data-actor"], "claude");
+  const [claude, codex] = await open();
+  assert.deepEqual(listed(claude), ["✓ Claude Code", "✓ Opus 5.5 (Default)", "Haiku 4.5"]);
+  assert.deepEqual(listed(codex), ["Codex: Not logged in", "Default"]);
   f.get("agentEffort").fire("click");
   await settle();
-  assert.deepEqual(labels(f.menus[1]), [["Effort", "Low", "✓ Medium", "Extra high"], ["Speed", "✓ Standard", "Fast"]]);
-  f.menus[1][0].rows[2].pick();
+  const labels = (sections) => sections.map(({ label, rows }) => [label, ...rows.map((row) => (row.on ? "✓ " : "") + row.label)]);
+  assert.deepEqual(labels(f.menus[0]), [["Effort", "Low", "✓ Medium", "Extra high"], ["Speed", "✓ Standard", "Fast"]]);
+  f.menus[0][0].rows[2].pick();
   await settle();
   assert.deepEqual(f.posts()[0], ["/api/agent/choice", { session_id: "s1", agent: "claude", effort: "xhigh" }]);
   assert.equal(f.get("agentEffort").textContent, "Extra high");
   // The level goes along to another model of the same agent, not to another agent.
-  f.menus[0][1].rows[1].pick();
+  claude.rows[1].pick();
   await settle();
-  f.menus[0][0].rows[1].pick();
+  codex.rows[0].pick();
   await settle();
   assert.deepEqual(f.posts().slice(1).map(([, body]) => body), [
     { session_id: "s1", agent: "claude", model: "haiku", effort: "xhigh" }, { session_id: "s1", agent: "codex" }]);
   assert.equal(f.get("agentModel").textContent, "Codex");
-  f.get("agentModel").fire("click");
-  await settle();
-  assert.deepEqual(labels(f.menus.at(-1))[1], ["Model", "✓ Default"]);
+  assert.equal(f.get("agentModel").attributes["data-actor"], "codex");
+  assert.deepEqual((await open()).map(listed), [["Claude Code", "Opus 5.5 (Default)", "Haiku 4.5"], ["✓ Codex: Not logged in", "✓ Default"]]);
   assert.ok(f.get("agentEffort").classList.contains("hidden"));
 
   // Chosen before, and not in the list the program gives now.
   f.say([], { choice: { agent: "claude", model: "gone" } });
   assert.equal(f.get("agentModel").textContent, "gone");
+  assert.deepEqual(listed((await open())[0]), ["✓ Claude Code", "Opus 5.5 (Default)", "Haiku 4.5", "✓ gone"]);
+});
+
+test("one press goes to a model of the other program", async () => {
+  const agents = structuredClone(AGENTS);
+  agents.agents[1] = { id: "codex", name: "Codex", model: "sol", models: [
+    { id: "sol", name: "GPT-6-Sol", efforts: ["low"] }, { id: "astra", name: "GPT-6-Astra", efforts: ["low"] }] };
+  const f = fixture({ agents });
+  await f.controller.start();
+  f.say([], { choice: { agent: "claude", model: "opus", effort: "xhigh", fast: true } });
   f.get("agentModel").fire("click");
   await settle();
-  assert.deepEqual(labels(f.menus.at(-1))[1], ["Model", "Opus 5.5", "Haiku 4.5", "✓ gone"]);
+  f.picks[0][1].rows[1].pick();
+  await settle();
+  // The effort and the speed were the other program's.
+  assert.deepEqual(f.posts(), [["/api/agent/choice", { session_id: "s1", agent: "codex", model: "astra" }]]);
+  assert.equal(f.get("agentModel").textContent, "GPT-6-Astra");
 });
 
 test("a model that a program for security work covers says so", async () => {
@@ -320,7 +341,20 @@ test("a model that a program for security work covers says so", async () => {
   assert.equal(f.get("agentModel").textContent, "GPT-6-Sol · Daybreak Blue");
   f.get("agentModel").fire("click");
   await settle();
-  assert.deepEqual(f.menus[0][0].rows.map((row) => row.label), ["GPT-6-Sol · Daybreak Blue", "GPT-6-Astra"]);
+  assert.deepEqual(listed(f.picks[0][0]), ["✓ Codex", "✓ GPT-6-Sol (Daybreak Blue · Default)", "GPT-6-Astra"]);
+});
+
+test("the picker shows one program, and a search looks through all of them", () => {
+  const { modelPickerGroups } = loadFunctions(["modelPickerGroups"]);
+  const programs = [
+    { id: "claude", name: "Claude Code", rows: [{ label: "Opus 5.6", detail: "Default" }, { label: "Sonnet 5.6" }] },
+    { id: "codex", name: "Codex", rows: [{ label: "GPT-6-Sol", detail: "Daybreak Blue" }, { label: "GPT-5.6-Luna" }] }];
+  const found = (shown, query) => Array.from(modelPickerGroups(programs, shown, query), ({ name, rows }) => [name, ...rows.map((row) => row.label)]);
+  assert.deepEqual(found("codex", " "), [["Codex", "GPT-6-Sol", "GPT-5.6-Luna"]]);
+  assert.deepEqual(found("codex", "5.6"), [["Claude Code", "Opus 5.6", "Sonnet 5.6"], ["Codex", "GPT-5.6-Luna"]]);
+  assert.deepEqual(found("claude", "gpt SOL"), [["Codex", "GPT-6-Sol"]]);
+  assert.deepEqual(found("claude", "daybreak"), [["Codex", "GPT-6-Sol"]]);
+  assert.deepEqual(found("claude", "gemini"), []);
 });
 
 test("Fast is offered where the model has it, and is on only when the person chose it", async () => {

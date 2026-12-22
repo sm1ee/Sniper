@@ -11736,13 +11736,7 @@ function showChoiceMenu(anchor, sections) {
   menu.innerHTML = sections.map((section) => (section.label ? `<div class="context-menu-section"><span class="context-menu-label">${escapeHtml(section.label)}</span></div>` : "")
     + section.rows.map(({ label, on }) => `<button class="context-menu-item" type="button" role="${on === undefined ? "menuitem" : `menuitemradio" aria-checked="${on}`}">${escapeHtml(label)}`
       + `${on ? '<span class="context-menu-shortcut" aria-hidden="true">✓</span>' : ""}</button>`).join("")).join("");
-  document.body.appendChild(menu);
-  const at = anchor.getBoundingClientRect();
-  const size = menu.getBoundingClientRect();
-  const below = at.bottom + 4 + size.height <= window.innerHeight;
-  menu.style.left = `${Math.max(4, Math.min(at.left, window.innerWidth - size.width - 4))}px`;
-  menu.style.top = `${below ? at.bottom + 4 : Math.max(4, at.top - size.height - 4)}px`;
-  sessionContextMenuEl = menu;
+  placeMenuAt(anchor, menu);
   const buttons = [...menu.querySelectorAll(".context-menu-item")];
   menu.addEventListener("click", (event) => {
     const row = rows[buttons.indexOf(event.target.closest(".context-menu-item"))];
@@ -11766,7 +11760,123 @@ function showChoiceMenu(anchor, sections) {
   (buttons.find((button) => button.getAttribute("aria-checked") === "true") || buttons[0])?.focus();
 }
 
+function placeMenuAt(anchor, menu) {
+  document.body.appendChild(menu);
+  const at = anchor.getBoundingClientRect();
+  const size = menu.getBoundingClientRect();
+  const below = at.bottom + 4 + size.height <= window.innerHeight;
+  menu.style.left = `${Math.max(4, Math.min(at.left, window.innerWidth - size.width - 4))}px`;
+  menu.style.top = `${below ? at.bottom + 4 : Math.max(4, at.top - size.height - 4)}px`;
+  sessionContextMenuEl = menu;
+}
+
 // ─── Agent panel ───
+
+// What the picker lists: the models of the program shown, or for a search the
+// models of every program that have all its words.
+function modelPickerGroups(programs, shown, query) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return programs.filter((program) => program.id === shown);
+  return programs
+    .map((program) => ({
+      ...program,
+      rows: program.rows.filter((row) => {
+        const text = `${program.name} ${row.label} ${row.detail || ""}`.toLowerCase();
+        return words.every((word) => text.includes(word));
+      }),
+    }))
+    .filter((program) => program.rows.length);
+}
+
+// The programs on the left and the models of one on the right. Its size stays
+// the same whatever it lists, so nothing moves under the pointer.
+function showModelPicker(anchor, programs) {
+  closeSessionContextMenu();
+  const picker = document.createElement("div");
+  picker.className = "session-context-menu model-picker";
+  picker.setAttribute("role", "dialog");
+  picker.setAttribute("aria-label", "Agent and model");
+  picker.innerHTML = `<input class="model-picker-search" type="text" placeholder="Search models" aria-label="Search models" spellcheck="false" autocomplete="off">
+    <div class="model-picker-programs" role="tablist" aria-label="Agent" aria-orientation="vertical">${programs.map((program) =>
+    `<button class="model-picker-program" type="button" role="tab" data-actor="${escapeHtml(program.id)}" tabindex="-1">${escapeHtml(program.name)}</button>`).join("")}</div>
+    <div class="model-picker-models" role="listbox" aria-label="Model"></div>`;
+  const search = picker.querySelector("input");
+  const list = picker.querySelector(".model-picker-models");
+  const tabs = [...picker.querySelectorAll(".model-picker-program")];
+  let shown = (programs.find((program) => program.on) || programs[0])?.id;
+  let rows = [], at = -1;
+
+  const options = () => [...list.querySelectorAll(".model-picker-model")];
+  function mark(index) {
+    at = index;
+    options().forEach((option, position) => option.classList.toggle("is-at", position === at));
+    options()[at]?.scrollIntoView({ block: "nearest" });
+  }
+  function draw() {
+    const searching = Boolean(search.value.trim());
+    const groups = modelPickerGroups(programs, shown, search.value);
+    rows = groups.flatMap((group) => group.rows);
+    tabs.forEach((tab, index) => tab.setAttribute("aria-selected", String(!searching && programs[index].id === shown)));
+    list.innerHTML = groups.map((group) => (searching ? `<div class="model-picker-name">${escapeHtml(group.name)}</div>` : "")
+      + (group.error ? `<p class="model-picker-error">${escapeHtml(group.error)}</p>` : "")
+      + group.rows.map((row) => `<button class="model-picker-model" type="button" role="option" aria-selected="${Boolean(row.on)}" tabindex="-1"><span>${escapeHtml(row.label)}</span>`
+        + `${row.detail ? `<small>${escapeHtml(row.detail)}</small>` : ""}</button>`).join("")).join("")
+      || '<p class="model-picker-error">No models found</p>';
+    list.scrollTop = 0;
+    mark(Math.max(0, searching ? 0 : rows.findIndex((row) => row.on)));
+  }
+  function show(id) {
+    shown = id;
+    search.value = "";
+    draw();
+  }
+  function close() {
+    closeSessionContextMenu();
+    anchor.focus();
+  }
+
+  search.addEventListener("input", draw);
+  picker.addEventListener("click", (event) => {
+    // A click in here is not one beside it, which closes it.
+    event.stopPropagation();
+    const tab = tabs.indexOf(event.target.closest(".model-picker-program"));
+    const row = rows[options().indexOf(event.target.closest(".model-picker-model"))];
+    if (tab >= 0) show(programs[tab].id);
+    if (row) {
+      close();
+      row.pick();
+    } else {
+      search.focus();
+    }
+  });
+  // The field keeps the focus, so typing and the arrows work at any time.
+  picker.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    const side = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (step && rows.length) {
+      mark((at + step + rows.length) % rows.length);
+    } else if (side && !search.value) {
+      const index = programs.findIndex((program) => program.id === shown);
+      show(programs[(index + side + programs.length) % programs.length].id);
+    } else if (event.key === "Enter") {
+      const row = rows[at];
+      if (row) {
+        close();
+        row.pick();
+      }
+    } else if (event.key === "Escape" || event.key === "Tab") {
+      close();
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  placeMenuAt(anchor, picker);
+  draw();
+  search.focus();
+}
 
 function bindAgentPanel() {
   agentController = window.SniperAgent?.createController({
@@ -11781,6 +11891,7 @@ function bindAgentPanel() {
     },
     fail: handleWorkspaceActionError,
     menu: showChoiceMenu,
+    pick: showModelPicker,
     pointed: agentPointedAt,
     openRecord: jumpToTransaction,
     openTab: openReplayTab,
@@ -27404,6 +27515,28 @@ function saveDisplaySettingsFromForm() {
   closeDisplaySettingsModal();
 }
 
+function textSizeStep(event) {
+  if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.altKey) return 0;
+  const is = (keys, codes) => keys.includes(event.key) || codes.includes(event.code);
+  return is(["+", "="], ["Equal", "NumpadAdd"]) ? 1 : is(["-", "_"], ["Minus", "NumpadSubtract"]) ? -1 : 0;
+}
+
+function changeTextSize(step) {
+  const sizePx = clamp(state.displaySettings.sizePx + step, 8, 20);
+  if (!displaySettingsReady || sizePx === state.displaySettings.sizePx) return;
+  state.displaySettings = { ...state.displaySettings, sizePx };
+  applyDisplaySettingsState();
+  hydrateDisplaySettingsForm({ preserveDraft: true });
+  scheduleUiSettingsSave();
+}
+
+document.addEventListener("keydown", (event) => {
+  const step = event.defaultPrevented ? 0 : textSizeStep(event);
+  if (!step) return;
+  event.preventDefault();
+  changeTextSize(step);
+});
+
 function applyDisplaySettingsState(settings = state.displaySettings) {
   document.documentElement.style.setProperty("--ui-root-size", `${settings.sizePx}px`);
   document.body.dataset.theme = settings.theme;
@@ -27515,28 +27648,6 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   }
   state.historyColumnWidths = sanitizeHistoryColumnWidths(snapshot?.history_column_widths);
   state.historyColumnOrder = sanitizeHistoryColumnOrder(snapshot?.history_column_order);
-function textSizeStep(event) {
-  if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.altKey) return 0;
-  const is = (keys, codes) => keys.includes(event.key) || codes.includes(event.code);
-  return is(["+", "="], ["Equal", "NumpadAdd"]) ? 1 : is(["-", "_"], ["Minus", "NumpadSubtract"]) ? -1 : 0;
-}
-
-function changeTextSize(step) {
-  const sizePx = clamp(state.displaySettings.sizePx + step, 8, 20);
-  if (!displaySettingsReady || sizePx === state.displaySettings.sizePx) return;
-  state.displaySettings = { ...state.displaySettings, sizePx };
-  applyDisplaySettingsState();
-  hydrateDisplaySettingsForm({ preserveDraft: true });
-  scheduleUiSettingsSave();
-}
-
-document.addEventListener("keydown", (event) => {
-  const step = event.defaultPrevented ? 0 : textSizeStep(event);
-  if (!step) return;
-  event.preventDefault();
-  changeTextSize(step);
-});
-
   state.query = sanitizeHttpQuery(snapshot?.http_query);
   state.method = sanitizeHttpMethod(snapshot?.http_method);
   state.sortKey = sanitizeHttpSortKey(snapshot?.http_sort_key);
@@ -33479,6 +33590,8 @@ const SHORTCUT_KEY_NAMES = {
   esc: "Esc",
   up: "\u2191",
   down: "\u2193",
+  plus: "+",
+  minus: "\u2212",
 };
 
 // The reference shown in Settings. It is written out by hand rather than derived
@@ -33520,6 +33633,8 @@ const SHORTCUT_REFERENCE = [
   ]],
   ["Anywhere", [
     ["mod+k", "Find a session"],
+    ["shift+mod+plus", "Larger text"],
+    ["shift+mod+minus", "Smaller text"],
     ["mod+shift+f", "Open the Fuzzer, with the selection if there is one"],
     ["mod+c", "Copy the selected text in a message pane"],
     ["esc", "Close the open dialog or menu"],
@@ -33590,8 +33705,6 @@ function closeInterceptContextMenu() {
   interceptContextMenuTargetId = null;
   interceptContextMenuClipboardOwner = null;
 }
-  plus: "+",
-  minus: "\u2212",
 
 // A held request is not a transaction yet, so the history menu's record loader
 // does not apply. The export helpers all read a transaction shape, so the
@@ -33633,8 +33746,6 @@ function runInterceptMenuAction(action, interceptId, clipboardOwner = createReco
     .then((intercept) => {
       if (!clipboardOwner()) return;
       if (action === "send-to-replay") {
-    ["shift+mod+plus", "Larger text"],
-    ["shift+mod+minus", "Smaller text"],
         // Deliberately no sourceTransactionId: the id belongs to the intercept
         // queue, and replay would reject a send that cites it as a capture.
         const request = cloneEditableRequest(intercept.request);

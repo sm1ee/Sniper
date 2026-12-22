@@ -15,9 +15,12 @@ The request on screen goes with your message; **×** leaves it out. Enter sends,
 Shift+Enter starts a new line. A line such as *Sent GET /orders/1002 200* opens
 that request in History.
 
-The model and the effort are under the field. The lists come from the program
-itself, and until you choose, it uses what you have set there. A session keeps
-one conversation, until you start a new one from **⋯** or quit Sniper.
+The model and the effort are under the field. The model's button lists both
+programs with their models, and typing searches them all. The lists come from the
+programs themselves: a model that is missing there comes with an update of the
+program (`claude update`). Until you choose, it uses what you have set in the
+program. A session keeps one conversation, until you start a new one from **⋯**
+or quit Sniper.
 
 **Fast**, in the effort menu, is the program's own fast mode: quicker answers
 that cost more or use up your limits sooner. It is there only for a model that

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use serde::Serialize;
@@ -121,6 +121,8 @@ struct List {
 
 struct Listed {
     at: Instant,
+    /// The program that gave it: when its file was written, and how long it is.
+    file: Option<(SystemTime, u64)>,
     list: List,
 }
 
@@ -325,18 +327,18 @@ impl Programs {
             let environment = environment.clone();
             async move {
                 let program = environment.find(kind)?;
-                let old = self
-                    .lists
-                    .lock()
-                    .unwrap()
-                    .get(&kind)
-                    .is_none_or(|listed| listed.at.elapsed() > LIST_KEPT);
+                let file = program.metadata().ok();
+                let file = file.and_then(|file| Some((file.modified().ok()?, file.len())));
+                let old =
+                    self.lists.lock().unwrap().get(&kind).is_none_or(|listed| {
+                        listed.at.elapsed() > LIST_KEPT || listed.file != file
+                    });
                 let mut error = None;
                 if ask && old {
                     match read_list(kind, &program, &environment, folder).await {
                         Ok(list) => {
                             let at = Instant::now();
-                            let listed = Listed { at, list };
+                            let listed = Listed { at, file, list };
                             self.lists.lock().unwrap().insert(kind, listed);
                         }
                         Err(why) => error = Some(why),
@@ -2057,6 +2059,14 @@ mod tests {
             ]
         );
         assert_eq!(it.starts(), 2, "a list is kept");
+
+        // A program that was updated knows other models.
+        for listed in it.agents.programs.lists.lock().unwrap().values_mut() {
+            assert!(listed.file.is_some());
+            listed.file = None;
+        }
+        it.list(Kind::Codex).await;
+        assert_eq!(it.starts(), 4, "both are read again");
 
         // An old list is read again, and stays when that fails.
         for listed in it.agents.programs.lists.lock().unwrap().values_mut() {

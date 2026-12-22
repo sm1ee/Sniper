@@ -273,6 +273,7 @@
     function renderChoice() {
       const model = chosenModel(), effort = chosenEffort();
       $("agentModel").textContent = (model && modelLabel(model)) || chosenAgent()?.name || "";
+      $("agentModel").setAttribute("data-actor", chosenAgent()?.id || "");
       $("agentEffort").textContent = (effort ? effortLabel(effort) : "Effort") + (chosenFast() ? " · Fast" : "");
       $("agentEffort").classList.toggle("hidden", !model?.efforts.length);
     }
@@ -286,19 +287,24 @@
       }
     }
 
-    // The programs come first, and then the models of the chosen one alone: all
-    // of them together put the second program out of sight.
-    function modelMenu() {
-      const agent = chosenAgent(), model = chosenModel();
-      const named = (each) => each.name + (each.error ? ": " + each.error : "");
-      const pick = (id) => () => choose({ ...chosen(), agent: agent.id, model: id });
-      const rows = agent.models.map((each) => ({ label: modelLabel(each), on: each.id === model?.id, pick: pick(each.id) }));
-      // Chosen before and not in the list, or no list: the program knows better.
-      if (model && !rows.some((row) => row.on)) rows.push({ label: model.name, on: true, pick: pick(model.id) });
-      if (!rows.length) rows.push({ label: "Default", on: true, pick: pick(undefined) });
-      if (agents.length < 2) return [{ label: named(agent), rows }];
-      const programs = agents.map((each) => ({ label: named(each), on: each === agent, pick: () => choose({ agent: each.id }) }));
-      return [{ label: "Agent", rows: programs }, { label: "Model", rows }];
+    // Every program with its models: one press is enough for any of them.
+    function pickerPrograms() {
+      const now = chosenAgent(), model = chosenModel();
+      return agents.map((agent) => {
+        const on = agent === now;
+        // The effort and the speed go along inside a program. Another one has its own.
+        const pick = (id) => () => choose({ ...(chosenAgent() === agent ? chosen() : {}), agent: agent.id, model: id });
+        const rows = agent.models.map((each) => ({
+          label: each.name,
+          detail: [each.access && access(each.access), each.id === agent.model && "Default"].filter(Boolean).join(" · "),
+          on: on && each.id === model?.id,
+          pick: pick(each.id),
+        }));
+        // Chosen before and not in the list, or no list: the program knows better.
+        if (on && model && !rows.some((row) => row.on)) rows.push({ label: model.name, on: true, pick: pick(model.id) });
+        if (!rows.length) rows.push({ label: "Default", on, pick: pick(undefined) });
+        return { id: agent.id, name: agent.name, error: agent.error, on, rows };
+      });
     }
 
     // The speed is here and not in the menu of models, whose list is long
@@ -377,15 +383,19 @@
       rows: MODES.map(([key, label]) => ({ label, on: key === mode, pick: () => tell("settings", { mode: key }) })),
     }];
     const moreMenu = () => [{ rows: [{ label: "New conversation", pick: () => tell("new") }] }];
-    for (const [id, sections] of [["agentMode", modeMenu], ["agentMore", moreMenu], ["agentModel", modelMenu], ["agentEffort", effortMenu]]) {
-      $(id).addEventListener("click", async (event) => {
+    for (const [id, sections] of [["agentMode", modeMenu], ["agentMore", moreMenu], ["agentEffort", effortMenu]]) {
+      $(id).addEventListener("click", (event) => {
         // The document closes a menu on any click that reaches it.
         event.stopPropagation();
-        // The programs may still be giving their lists.
-        if (id === "agentModel") await reading.catch(() => {});
         app.menu($(id), sections());
       });
     }
+    $("agentModel").addEventListener("click", async (event) => {
+      event.stopPropagation();
+      // The programs may still be giving their lists.
+      await reading.catch(() => {});
+      app.pick($("agentModel"), pickerPrograms());
+    });
     $("agentAboutRemove").addEventListener("click", () => {
       leftOut = pointed?.key ?? null;
       point();
