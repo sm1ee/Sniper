@@ -1980,32 +1980,53 @@ impl TcpCapture {
             }
         }
     }
-    /// Removes every ended, saved record from memory and disk. Live records and
-    /// ones still waiting to be saved stay.
+    /// Removes every ended, saved record from memory and disk, and every one an
+    /// earlier run left interrupted. Live records and ones still waiting to be
+    /// saved stay.
     pub async fn clear(&self) -> anyhow::Result<usize> {
-        let removed: Vec<Uuid> = {
+        let removed: Vec<(Uuid, bool)> = {
             let mut history = self.history.lock().unwrap();
             let ids: Vec<_> = history
                 .records
                 .values()
-                .filter(|record| record.ended_at.is_some() && record.durable)
-                .map(|record| record.id)
+                .filter_map(|record| {
+                    // Only loading a record calls it that: nothing here relays it.
+                    let interrupted = record.status == "interrupted";
+                    (interrupted || record.ended_at.is_some() && record.durable)
+                        .then_some((record.id, interrupted))
+                })
                 .collect();
-            for id in &ids {
+            for (id, _) in &ids {
                 history.records.remove(id);
             }
             ids
         };
+        let count = removed.len();
         self.unrecorded.store(0, Ordering::Relaxed);
         let directory = self.directory.clone();
-        let names: Vec<String> = removed.iter().map(|id| format!("{id}.json")).collect();
         let deleted = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             let root = match HistoryDirectory::open(&directory) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 root => root?,
             };
+            let mut names: Vec<std::ffi::OsString> = removed
+                .iter()
+                .map(|(id, _)| format!("{id}.json").into())
+                .collect();
+            // The connection's bytes, where the end cut their save short.
+            for entry in root.entries()? {
+                let name = entry?.file_name();
+                let path = std::path::Path::new(&name);
+                if is_history_temporary_path(path)
+                    && removed.iter().any(|(id, interrupted)| {
+                        *interrupted && path.file_stem() == Some(id.to_string().as_ref())
+                    })
+                {
+                    names.push(name);
+                }
+            }
             for name in names {
-                match root.remove_file(std::ffi::OsStr::new(&name)) {
+                match root.remove_file(&name) {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                         return Err(error)
                     }
@@ -2020,7 +2041,7 @@ impl TcpCapture {
             self.history.lock().unwrap().load_error = true;
             anyhow::bail!("Some TCP records could not be deleted. History requires recovery.");
         }
-        Ok(removed.len())
+        Ok(count)
     }
     pub fn use_runtime(&self, runtime: Arc<crate::runtime::RuntimeSettings>) {
         let _ = self.runtime.set(runtime);
@@ -6000,6 +6021,40 @@ mod tests {
         );
         drop(live);
         capture.stop().await.unwrap();
+    }
+    #[tokio::test]
+    async fn clearing_history_takes_what_an_earlier_run_left_interrupted() {
+        let killed = temporary();
+        let left = record();
+        assert!(killed.persist(&left).await);
+        // What a save the kill cut short leaves: the connection's bytes are here.
+        let unpublished = killed
+            .directory
+            .join(format!("{}.tmp-{}", left.id, Uuid::new_v4()));
+        std::fs::write(&unpublished, b"{unfinished").unwrap();
+        let capture = TcpCapture::load(killed.directory.clone());
+        assert_eq!(capture.summaries().await[0].status, "interrupted");
+        // A connection of this run, still open.
+        let live = record();
+        assert!(capture.persist(&live).await);
+        capture
+            .history
+            .lock()
+            .unwrap()
+            .records
+            .insert(live.id, live.clone());
+        assert_eq!(capture.clear().await.unwrap(), 1);
+        let kept = capture.summaries().await;
+        assert_eq!(
+            kept.iter().map(|record| record.id).collect::<Vec<_>>(),
+            [live.id]
+        );
+        let files: Vec<_> = std::fs::read_dir(&capture.directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(files, [format!("{}.json", live.id)]);
+        std::fs::remove_dir_all(&capture.directory).unwrap();
     }
     fn holding(capture: &TcpCapture, filter: Option<InterceptFilter>) {
         let expected_revision = capture.policy().revision;
