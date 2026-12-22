@@ -346,6 +346,7 @@ fn run_desktop() -> Result<()> {
         state.templates.clone(),
     ));
     runtime.spawn(sniper::vulndata::run_daily_update(state.vulndata.clone()));
+    runtime.spawn(sniper::state::run_unused_session_checks(state.clone()));
     let tcp_state = state.clone();
     runtime.spawn(async move { tcp_state.start_saved_tcp_listeners().await });
 

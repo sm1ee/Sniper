@@ -38,9 +38,9 @@ const APP_LATEST_RELEASE_API_URL: &str =
 const SESSION_SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a forced switch waits before and after stopping streamed responses.
 const SESSION_SWITCH_FORCE_TIMEOUT: Duration = Duration::from_secs(3);
-/// How often a session loaded for reading is looked at, and dropped if nobody
-/// has read it since. It holds all the session's records in memory, and loading it
-/// again takes a fraction of a second.
+/// How often a loaded session that does not receive is looked at, and dropped if
+/// nobody has used it since. It holds all the session's records in memory, and
+/// loading it again takes a fraction of a second.
 const UNREAD_SESSION_CHECK: Duration = Duration::from_secs(10 * 60);
 const APP_VERSION_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const APP_VERSION_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -57,6 +57,26 @@ const PLIST_BUDDY_PATH: &str = "/usr/libexec/PlistBuddy";
 const LIPO_PATH: &str = "/usr/bin/lipo";
 const SH_PATH: &str = "/bin/sh";
 const SELF_UPDATE_INSTALLER_LOG_FILE: &str = "self-update-installer.log";
+
+/// Drops the sessions that no longer receive and that nobody uses, for as long
+/// as Sniper runs; see `AppState::drop_unused_session`.
+pub async fn run_unused_session_checks(state: Arc<AppState>) {
+    loop {
+        tokio::time::sleep(UNREAD_SESSION_CHECK).await;
+        let loaded: Vec<_> = state
+            .session_contexts
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .collect();
+        for id in loaded {
+            if state.drop_unused_session(id).await {
+                tracing::info!(session_id = %id, "dropped an unused session from memory");
+            }
+        }
+    }
+}
 
 /// Drops a session loaded for reading from the cache, and says whether it is out
 /// of it. One that was read since the last call stays, and so does one somebody
@@ -939,6 +959,7 @@ impl AppState {
             let mut contexts = self.session_contexts.lock().await;
             if let Some(session) = contexts.get(&id) {
                 if self.sessions.contains_session(id) {
+                    session.was_read.store(true, Ordering::Relaxed);
                     return Ok(session.clone());
                 }
                 contexts.remove(&id);
@@ -1028,6 +1049,7 @@ impl AppState {
             let mut contexts = self.session_contexts.lock().await;
             if let Some(session) = contexts.get(&id) {
                 if self.sessions.contains_session(id) {
+                    session.was_read.store(true, Ordering::Relaxed);
                     return Ok(session.clone());
                 }
                 contexts.remove(&id);
@@ -1048,6 +1070,7 @@ impl AppState {
             return Ok(existing.clone());
         }
         self.bind_upstream_peer_durability(&session);
+        session.was_read.store(true, Ordering::Relaxed);
         contexts.insert(id, session.clone());
         self.start_history_retention_worker(&session);
         Ok(session)
@@ -1461,28 +1484,8 @@ impl AppState {
                     continue;
                 }
             }
-            // Only a full save tells the registry how much a session holds.
-            // Without this the session list would show the counts of the
-            // last one until the session is loaded again.
-            let counts = session_live_counts(&session).await;
-            let overview = session.overview().await;
-            let sessions = self.sessions.clone();
-            let id = session.id();
-            let refreshed = tokio::task::spawn_blocking(move || {
-                sessions.refresh_metadata(id, |metadata| {
-                    metadata.request_count = counts.request_count;
-                    metadata.websocket_count = counts.websocket_count;
-                    metadata.event_count = counts.event_count;
-                    metadata.fuzzer_count = counts.fuzzer_count;
-                    metadata.rule_count = counts.rule_count;
-                    metadata.overview = overview;
-                })
-            })
-            .await;
-            match refreshed {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => failures.push(format!("{id}: {error:#}")),
-                Err(error) => failures.push(format!("{id}: {error}")),
+            if let Err(error) = self.register_live_counts(&session).await {
+                failures.push(format!("{}: {error:#}", session.id()));
             }
         }
         anyhow::ensure!(
@@ -1492,6 +1495,82 @@ impl AppState {
             failures.join("; ")
         );
         Ok(())
+    }
+
+    /// Tells the registry how much a session holds before its context goes.
+    /// Otherwise only a full save does, and the session list would show the
+    /// counts of the last one until the session is loaded again.
+    async fn register_live_counts(&self, session: &Arc<SessionContext>) -> Result<()> {
+        let counts = session_live_counts(session).await;
+        let overview = session.overview().await;
+        let sessions = self.sessions.clone();
+        let id = session.id();
+        tokio::task::spawn_blocking(move || {
+            sessions.refresh_metadata(id, |metadata| {
+                metadata.request_count = counts.request_count;
+                metadata.websocket_count = counts.websocket_count;
+                metadata.event_count = counts.event_count;
+                metadata.fuzzer_count = counts.fuzzer_count;
+                metadata.rule_count = counts.rule_count;
+                metadata.overview = overview;
+            })
+        })
+        .await?
+    }
+
+    /// Whether only the cache and the caller hold a session. Traffic, a port,
+    /// a job, a window that shows it and a queued save each hold its context,
+    /// or a part of it.
+    fn session_is_unused(&self, session: &Arc<SessionContext>) -> bool {
+        let id = session.id();
+        Arc::strong_count(session) == 2
+            && !session.parts_in_use()
+            && !crate::proxy::session_has_active_proxy_work(id)
+            && !crate::proxy::session_has_pending_persist(id)
+            // Memory has what a failed save could not write.
+            && !self.retention_persistence_is_uncertain(id)
+            && !self.workspace_retention_is_uncertain(id)
+    }
+
+    /// Saves a session that no longer receives and drops it from memory, where
+    /// it holds all its records. One that was used since the last call stays.
+    /// Says whether it is dropped.
+    async fn drop_unused_session(&self, id: uuid::Uuid) -> bool {
+        // Nothing loads, activates or deletes the session meanwhile, and no
+        // port opens for it.
+        let operation_lock = self.session_operation_lock(id).await;
+        let _operation_guard = operation_lock.lock().await;
+        let Some(session) = self.session_contexts.lock().await.get(&id).cloned() else {
+            return false;
+        };
+        if session.was_read.swap(false, Ordering::Relaxed) || !self.session_is_unused(&session) {
+            return false;
+        }
+        let saved: Result<()> = async {
+            let _mutation_guard = session.mutation_guard().await;
+            session.tcp_capture.stop().await?;
+            // A journal's writer must be done with the file before the session
+            // is loaded again.
+            session.settle_journals().await?;
+            session.persist_state_only().await?;
+            self.register_live_counts(&session).await
+        }
+        .await;
+        if let Err(error) = saved {
+            tracing::warn!(?error, session_id = %id, "an unused session stays in memory: it could not be saved");
+            return false;
+        }
+        let mut contexts = self.session_contexts.lock().await;
+        if session.was_read.load(Ordering::Relaxed) || !self.session_is_unused(&session) {
+            return false;
+        }
+        contexts.remove(&id);
+        drop(contexts);
+        // Its cleanup worker sees that the session is gone, and ends.
+        session.store.notify_retention_work();
+        // Freeing every record of a large session takes a while.
+        let _ = tokio::task::spawn_blocking(move || drop(session)).await;
+        true
     }
 
     /// Brings back what a shutdown stopped when the shutdown does not go
@@ -1916,6 +1995,7 @@ impl AppState {
                 self.persist_session_context(&current).await?;
                 {
                     let mut contexts = self.session_contexts.lock().await;
+                    current.was_read.store(true, Ordering::Relaxed);
                     contexts.insert(current_id, current.clone());
                 }
                 self.read_only_session_contexts
@@ -5820,6 +5900,86 @@ mod tests {
         // The look that began for the first load ends with it.
         assert!(super::drop_if_unread(&contexts, &loaded).await);
         assert!(contexts.lock().await.contains_key(&read));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // One that received once, or that the API changed once, kept all its
+    // records in memory until Sniper quit.
+    #[tokio::test]
+    async fn a_session_that_no_longer_receives_is_saved_and_dropped_once_unused() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-unused-session-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+        let first = state.session().await;
+        let id = first.id();
+        let loaded = std::sync::Arc::downgrade(&first);
+        assert!(!state.drop_unused_session(id).await, "it receives");
+        state
+            .create_session(Some("Second".to_string()))
+            .await
+            .unwrap();
+        assert!(state.session_contexts.lock().await.contains_key(&id));
+        // In its journal and in memory, which no save has written since.
+        let record = crate::model::TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".to_string(),
+            "http".to_string(),
+            "example.com".to_string(),
+            "/kept".to_string(),
+            Some(200),
+            1,
+            crate::model::MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 64),
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        first.store.insert(record.clone()).await;
+        first
+            .event_log
+            .push(crate::event_log::EventLevel::Info, "test", "Said once", "")
+            .await;
+
+        for _ in 0..2 {
+            assert!(!state.drop_unused_session(id).await, "somebody holds it");
+        }
+        let replaying = first.tcp_capture.clone();
+        drop(first);
+        drop(state.read_session_context_for_id(id).await.unwrap());
+        assert!(!state.drop_unused_session(id).await, "it was read since");
+        assert!(!state.drop_unused_session(id).await, "a TCP replay runs");
+        drop(replaying);
+        drop(state.writable_session_context(Some(id)).await.unwrap());
+        assert!(!state.drop_unused_session(id).await, "it was changed since");
+        assert!(state.drop_unused_session(id).await);
+        assert!(!state.session_contexts.lock().await.contains_key(&id));
+        for _ in 0..200 {
+            if loaded.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(loaded.upgrade().is_none(), "still in memory");
+
+        let listed = state.list_session_listings().await;
+        let listed = listed.iter().find(|session| session.summary.id == id);
+        assert_eq!(listed.unwrap().summary.request_count, 1);
+        for again in [
+            state.read_session_context_for_id(id).await.unwrap(),
+            state.writable_session_context(Some(id)).await.unwrap(),
+        ] {
+            assert!(again.store.get(record.id).await.is_some());
+            let events = again.event_log.snapshot(None).await;
+            assert!(events.iter().any(|event| event.title == "Said once"));
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

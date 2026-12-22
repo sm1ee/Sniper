@@ -4365,6 +4365,13 @@ impl TransactionStore {
         self.in_progress.notify.notify_one();
     }
 
+    /// Waits until the journal holds all that was given to it, and fails if it
+    /// cannot be written: an empty line goes through the writer like any other.
+    pub(crate) async fn settle_journal(&self) -> io::Result<()> {
+        let tx = self.journal_tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        append_transaction_journal(tx, Vec::new()).await
+    }
+
     fn protected_existing_ids(
         &self,
         inner: &StoreInner,

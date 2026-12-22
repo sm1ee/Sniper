@@ -760,8 +760,8 @@ pub struct SessionContext {
     state_persist_scheduled: AtomicBool,
     /// A change since the current worker started taking its snapshot.
     state_persist_dirty: AtomicBool,
-    /// Read since the last look at it, for a session loaded for reading; see
-    /// `drop_if_unread` in `state.rs`.
+    /// Used since the last look at it; see `drop_if_unread` and
+    /// `drop_unused_session` in `state.rs`.
     pub(crate) was_read: AtomicBool,
     #[cfg(test)]
     workspace_write_fault: std::sync::Mutex<Option<WorkspaceWriteFault>>,
@@ -1392,6 +1392,27 @@ impl SessionContext {
                 self.storage_dir.display()
             )
         })
+    }
+
+    /// Waits until the journals hold all that was given to them. Fails if one
+    /// of them cannot be written.
+    pub(crate) async fn settle_journals(&self) -> Result<()> {
+        self.append_websocket_journal_entries(&[]).await?;
+        self.store
+            .settle_journal()
+            .await
+            .context("failed to write the transaction journal")
+    }
+
+    /// Whether anything but this context holds a part of it, as a TCP replay
+    /// or a save that goes on without its caller does.
+    pub(crate) fn parts_in_use(&self) -> bool {
+        Arc::strong_count(&self.store) > 1
+            || Arc::strong_count(&self.tcp_capture) > 1
+            || Arc::strong_count(&self.scanner) > 1
+            || Arc::strong_count(&self.oast) > 1
+            || Arc::strong_count(&self.websockets) > 1
+            || self.full_save_under_way()
     }
 
     /// Bytes the next load would have to replay: the transaction journal, its
