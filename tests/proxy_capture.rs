@@ -316,6 +316,50 @@ async fn a_response_keeps_the_status_line_the_upstream_gave() {
 }
 
 #[tokio::test]
+async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
+    let (state, proxy_addr, proxy_handle) = start_proxy("unread-request").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    // Straight to the proxy, then in a tunnel.
+    for (tunnel, target) in [
+        (false, format!("http://{upstream_addr}")),
+        (true, String::new()),
+    ] {
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        if tunnel {
+            let connect =
+                format!("CONNECT {upstream_addr} HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
+            stream.write_all(connect.as_bytes()).await.unwrap();
+            let read = stream.read(&mut [0_u8; 1024]).await.unwrap();
+            assert!(read > 0);
+        }
+        let request = format!("GET {target}/?q=<script> HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        let _ = stream.read_to_end(&mut received).await;
+        let received = String::from_utf8_lossy(&received);
+        assert!(received.starts_with("HTTP/1.1 400 "), "{received}");
+
+        let session = state.session().await;
+        let mut entries = Vec::new();
+        for _ in 0..50 {
+            entries = session.event_log.list(None).await;
+            entries.retain(|entry| entry.title == "Request not read");
+            if entries.len() > usize::from(tunnel) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(entries.len(), 1 + usize::from(tunnel));
+        for entry in entries {
+            assert!(entry.message.contains("%3C"), "{}", entry.message);
+            assert!(!entry.message.contains("script"), "{}", entry.message);
+        }
+    }
+    proxy_handle.abort();
+}
+
+#[tokio::test]
 async fn flush_pending_persists_waits_for_streaming_body_pump_store() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();

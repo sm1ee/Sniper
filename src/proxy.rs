@@ -559,6 +559,7 @@ async fn serve_listener(
         remember_proxy_connection(connection_id, owner, abort);
         tokio::spawn(async move {
             let _connection = ForgetsConnection(connection_id);
+            let (log_state, log_session) = (state.clone(), bound.clone());
             let service = service_fn(move |request| {
                 // A dual-stack `[::]` listener sees IPv4 clients as `::ffff:a.b.c.d`.
                 CLIENT_ADDRESS.scope(
@@ -574,9 +575,31 @@ async fn serve_listener(
                 .with_upgrades();
             if let Ok(Err(error)) = Abortable::new(connection, registration).await {
                 warn!(%peer_addr, ?error, "proxy connection failed");
+                let session = match log_session {
+                    Some(session) => session,
+                    None => log_state.session().await,
+                };
+                log_unread_request(&session, &error).await;
             }
         });
     }
+}
+
+/// hyper answers a request it cannot read with an empty 400 and gives it to
+/// nobody, so History has no row of it. This is the one place that says why.
+/// The error's text names the part that is wrong and quotes nothing.
+async fn log_unread_request(session: &SessionContext, error: &hyper::Error) {
+    if !error.is_parse() {
+        return;
+    }
+    let mut message = format!("Sniper answered 400 and sent nothing: {error}.");
+    if message.contains("URI") {
+        message += " In a URL, write < > \" ` as %3C %3E %22 %60.";
+    }
+    session
+        .event_log
+        .push(EventLevel::Warn, "proxy", "Request not read", message)
+        .await;
 }
 
 fn next_proxy_accept_retry_delay(current: Duration) -> Duration {
@@ -3979,6 +4002,7 @@ async fn serve_tunnel_requests<I>(
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let connect_authority = authority.to_string();
+    let log_session = session.clone();
     let service = service_fn(move |request| {
         handle_tunnel_request(
             request,
@@ -3999,6 +4023,9 @@ async fn serve_tunnel_requests<I>(
         .await
     {
         warn!(%peer_addr, target = %authority, %error, scheme, "HTTP serving failed after CONNECT was recorded");
+        if let Some(error) = error.downcast_ref::<hyper::Error>() {
+            log_unread_request(&log_session, error).await;
+        }
     }
 }
 
