@@ -2640,13 +2640,23 @@ fn driver_ports_by_profile() -> &'static Mutex<HashMap<PathBuf, Vec<u16>>> {
     PORTS.get_or_init(Default::default)
 }
 
+/// The driver ports the browser on this profile wrote down. It picks a new one at
+/// each start, and it can start itself again.
+fn written_driver_ports(profile: &Path) -> impl Iterator<Item = u16> + '_ {
+    [Driver::Cdp, Driver::BrowserosMcp]
+        .into_iter()
+        .filter_map(|driver| {
+            let text = fs::read_to_string(profile.join(driver.port_file())).ok()?;
+            driver.parse_port(&text)
+        })
+}
+
 pub fn driver_ports() -> Vec<u16> {
     let mut ports: Vec<u16> = driver_ports_by_profile()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .flatten()
-        .copied()
+        .iter()
+        .flat_map(|(profile, ports)| ports.iter().copied().chain(written_driver_ports(profile)))
         .collect();
     ports.sort_unstable();
     ports.dedup();
@@ -2709,14 +2719,7 @@ pub fn recover_driver_ports(data_dir: &Path) {
         // Only a browser started with the port: a later one can sit on the file an
         // older run left in the profile.
         if owner.devtools_port {
-            ports.extend(
-                [Driver::Cdp, Driver::BrowserosMcp]
-                    .into_iter()
-                    .filter_map(|driver| {
-                        let text = fs::read_to_string(profile.join(driver.port_file())).ok()?;
-                        driver.parse_port(&text)
-                    }),
-            );
+            ports.extend(written_driver_ports(&profile));
         }
         ports.extend(process_args(pid).as_deref().and_then(bypassed_own_port));
         if !ports.is_empty() {
@@ -2729,6 +2732,29 @@ pub fn recover_driver_ports(data_dir: &Path) {
 mod tests {
     use super::*;
     use std::process::Child;
+
+    // A browser that starts itself again keeps `--remote-debugging-port=0`, and
+    // the system picks it another port.
+    #[test]
+    fn the_port_a_browser_picks_when_it_relaunches_is_guarded_too() {
+        let profile = std::env::temp_dir().join(format!("sniper-relaunch-port-{}", Uuid::new_v4()));
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("DevToolsActivePort"), "45161\n/devtools/x").unwrap();
+        remember_driver_ports(&profile, vec![45161]);
+        assert!(driver_ports().contains(&45161));
+
+        fs::write(profile.join("DevToolsActivePort"), "45162\n/devtools/y").unwrap();
+        let ports = driver_ports();
+        assert!(ports.contains(&45162), "{ports:?}");
+
+        forget_driver_ports(&profile);
+        let ports = driver_ports();
+        assert!(
+            !ports.contains(&45161) && !ports.contains(&45162),
+            "{ports:?}"
+        );
+        let _ = fs::remove_dir_all(&profile);
+    }
 
     #[test]
     fn a_browser_an_earlier_sniper_opened_has_its_ports_guarded_again() {
