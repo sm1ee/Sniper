@@ -415,6 +415,9 @@ impl Tools {
                 status_range,
                 mime: search.mime,
                 value,
+                // Some seconds of reading, so that "no request has it" is
+                // about all of a long session.
+                byte_budget: Some(1 << 30),
                 ..Default::default()
             };
             let found: Value = self
@@ -1022,7 +1025,8 @@ fn matches_text(found: &Value, limit: usize) -> String {
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     let mut text = String::new();
-    for hit in hits.iter().take(limit) {
+    // They come in the order of capture, and the newest is worth the most.
+    for hit in hits.iter().rev().take(limit) {
         text += &format!(
             "#{} {} {}{}\n",
             hit["sequence"],
@@ -1048,10 +1052,15 @@ fn matches_text(found: &Value, limit: usize) -> String {
     if hits.is_empty() {
         text += "No request has it.\n";
     }
-    if found["complete"] != true || hits.len() > limit {
-        text += "The search stopped early. Narrow it with `host`, `method` or `mime`.\n";
+    if found["complete"] != true {
+        let (read, all) = (&found["records_scanned"], &found["records_considered"]);
+        text += &format!("Searched {read} of {all} requests, the newest first.");
+    } else if hits.len() > limit {
+        text += &format!("{} requests have it.", hits.len());
+    } else {
+        return text;
     }
-    text
+    text + " Narrow it with `host`, `method` or `mime`.\n"
 }
 
 fn finding_text(finding: &FindingSummary) -> String {

@@ -337,7 +337,7 @@ path, status and MIME type. To find a value in headers or bodies, search:
 Matches are grouped by transaction, each with its `side`, `offset` and
 `context`. An empty result means the value is absent only when `complete` is
 `true`. Otherwise `stopped_by` says whether `--max-matches` or `--byte-budget`
-ran out.
+ran out; the newest transactions are searched first.
 
 ## Reading one transaction
 

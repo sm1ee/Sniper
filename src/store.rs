@@ -3590,10 +3590,10 @@ impl TransactionStore {
     /// Bodies are not held in memory and are not in the metadata haystack that
     /// `query` searches, so this is the only way to ask whether a value ever
     /// crossed the wire. Candidates are narrowed with the ordinary filters first,
-    /// then their locators are read in file order — one forward pass rather than a
-    /// seek per record. No index is built: a locator map is already maintained for
-    /// every record, and an index would be a second copy to keep correct through
-    /// rewrites, trims and session switches.
+    /// then read from the newest back: a limit that ends the scan must leave out
+    /// the oldest traffic, not what was captured last. No index is built: a
+    /// locator map is already maintained for every record, and an index would be
+    /// a second copy to keep correct through rewrites, trims and session switches.
     pub async fn search_bodies(
         &self,
         filters: &ListFilters,
@@ -3613,14 +3613,13 @@ impl TransactionStore {
             return outcome;
         }
 
-        // Keep the original row identity as well as ordering hints. An ID may
+        // Keep the original row identity as well as its index. An ID may
         // occur more than once, so resolving every candidate through by_id would
         // scan the newest duplicate repeatedly and omit older bodies.
         struct Candidate {
             id: Uuid,
             index: usize,
             body_generation: Uuid,
-            sort_offset: u64,
         }
         let candidates: Vec<Candidate> = {
             let inner = self.inner.read().await;
@@ -3669,18 +3668,10 @@ impl TransactionStore {
                         scope_memo.as_mut(),
                     )
                 })
-                .map(|(index, cached)| {
-                    let id = cached.summary.id;
-                    Candidate {
-                        id,
-                        index,
-                        body_generation: inner.body_generations[index],
-                        sort_offset: if inner.is_authoritative(&id, index) {
-                            inner.locators.get(&id).map_or(0, |locator| locator.offset)
-                        } else {
-                            0
-                        },
-                    }
+                .map(|(index, cached)| Candidate {
+                    id: cached.summary.id,
+                    index,
+                    body_generation: inner.body_generations[index],
                 })
                 .collect()
         };
@@ -3701,12 +3692,9 @@ impl TransactionStore {
         let inner = Arc::clone(&self.inner);
         let request = request.clone();
         let scan = tokio::task::spawn_blocking(move || {
-            // File order, so the pass over transactions.ndjson only moves forward.
-            let mut ordered = candidates;
-            ordered.sort_by_key(|candidate| candidate.sort_offset);
             let mut open_file: Option<(Uuid, fs::File, PathBuf)> = None;
             let mut line_buf: Vec<u8> = Vec::new();
-            for candidate in ordered {
+            for candidate in candidates.into_iter().rev() {
                 if outcome.match_count >= request.max_matches {
                     outcome.stop("max_matches");
                     break;
@@ -3790,8 +3778,7 @@ impl TransactionStore {
             if outcome.unsearchable > 0 {
                 outcome.complete = false;
             }
-            // Scanned in file order for the disk; reported in capture order for
-            // the reader.
+            // Read from the newest back; reported in capture order.
             outcome.transactions.sort_by_key(|hit| hit.sequence);
             outcome
         });
@@ -10476,6 +10463,13 @@ pub(crate) mod tests {
         assert_eq!(limited.transactions.len(), 2);
         assert!(!limited.complete);
         assert_eq!(limited.stopped_by, Some("max_matches"));
+        // What was captured last is what a search is mostly about.
+        let reached = |outcome: &BodySearchOutcome| {
+            let hits = outcome.transactions.iter();
+            hits.map(|hit| hit.sequence).collect::<Vec<_>>()
+        };
+        assert_eq!(reached(&found), [5]);
+        assert_eq!(reached(&limited), [4, 5]);
     }
 
     // After a restart every body lives on disk behind a locator, so this is the

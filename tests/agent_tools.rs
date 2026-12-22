@@ -401,7 +401,15 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
         .call("history_search", json!({ "contains": "session" }))
         .await
         .unwrap();
-    assert!(found.contains("#1 GET"), "{found}");
+    let newest = found.find("#2 GET").expect("the second request");
+    assert!(newest < found.find("#1 GET").unwrap(), "{found}");
+    let first = json!({ "contains": "session", "limit": 1 });
+    let first = tools.call("history_search", first).await.unwrap();
+    assert!(
+        first.contains("#2 GET") && !first.contains("#1 GET"),
+        "{first}"
+    );
+    assert!(first.contains("2 requests have it. Narrow it"), "{first}");
     for text in [&read, &found] {
         for value in [SESSION, TOKEN, NEXT_SESSION, "fixture-key-000111222333"] {
             assert!(!text.contains(value), "{value} in {text}");

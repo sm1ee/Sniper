@@ -355,7 +355,8 @@ host, ruta, estado y tipo MIME. Para buscar un valor en cabeceras o cuerpos, usa
 Las coincidencias se agrupan por transacción, cada una con `side`, `offset` y
 `context`. Un resultado vacío solo significa que el valor no existe cuando
 `complete` es `true`. En caso contrario, `stopped_by` indica si se agotó
-`--max-matches` o `--byte-budget`.
+`--max-matches` o `--byte-budget`; la búsqueda empieza por las transacciones más
+recientes.
 
 ## Leer una transacción
 

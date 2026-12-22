@@ -211,7 +211,7 @@ console.log(String(await page.snapshot()));
   capture http search --value A-1 --side request-body
 ```
 
-命中结果按事务分组，每条附带 `side`、`offset` 和 `context`。仅当 `complete` 为 `true` 时，空结果才代表确实不存在该值；否则 `stopped_by` 会说明是触发了 `--max-matches` 还是 `--byte-budget` 上限。
+命中结果按事务分组，每条附带 `side`、`offset` 和 `context`。仅当 `complete` 为 `true` 时，空结果才代表确实不存在该值；否则 `stopped_by` 会说明是触发了 `--max-matches` 还是 `--byte-budget` 上限。搜索从最新的事务开始。
 
 ## 查看单条事务详情
 

@@ -211,7 +211,7 @@ CLI에서는 다음처럼 조회한다.
   capture http search --value A-1 --side request-body
 ```
 
-일치 결과는 트랜잭션별로 묶여 `side`, `offset`, `context`가 함께 나온다. `complete`가 `true`일 때만 빈 결과가 "없음"을 뜻하며 아니면 `stopped_by`에 `--max-matches`나 `--byte-budget` 도달 여부가 적힌다.
+일치 결과는 트랜잭션별로 묶여 `side`, `offset`, `context`가 함께 나온다. `complete`가 `true`일 때만 빈 결과가 "없음"을 뜻하며 아니면 `stopped_by`에 `--max-matches`나 `--byte-budget` 도달 여부가 적힌다. 최신 트랜잭션부터 찾는다.
 
 ## 단일 트랜잭션 읽기
 
