@@ -15,10 +15,10 @@ use crate::{
     fuzzer::{plan_attack, FuzzerAttackOptions, FuzzerAttackPayload},
     intercept::{InterceptRule, InterceptScope},
     match_replace::MatchReplaceRule,
-    model::{BodyEncoding, EditableRequest, RequestTargetOverride},
+    model::{BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, RequestTargetOverride},
     recon::StartRecon,
     runtime::RuntimeSettingsSnapshot,
-    sequence::SequenceDefinition,
+    sequence::{SequenceDefinition, SequenceStep},
     session::SessionContext,
     state::AppState,
     tcp_capture::TcpListenerInput,
@@ -29,6 +29,8 @@ use crate::{
 const DETAIL: usize = 4_000;
 /// Characters of one value in it.
 const VALUE: usize = 300;
+/// Characters of a line that says what is different.
+const LINE: usize = 600;
 
 #[derive(Clone, Debug, Default)]
 pub struct Act {
@@ -113,7 +115,7 @@ impl Destination {
             })
     }
 
-    fn url(url: &str) -> Result<Self, String> {
+    pub(super) fn url(url: &str) -> Result<Self, String> {
         let parsed = url::Url::parse(url).map_err(|_| format!("{url} is not a URL"))?;
         let host = parsed
             .host_str()
@@ -269,8 +271,8 @@ fn difference(now: &[String], next: &Value, about: &str) -> String {
     let new = next
         .iter()
         .filter(|host| !now.iter().any(|had| had == *host));
-    gone.map(|host| format!("− {host}{about}\n"))
-        .chain(new.map(|host| format!("+ {host}{about}\n")))
+    gone.map(|host| format!("− {}{about}\n", cut(host, LINE)))
+        .chain(new.map(|host| format!("+ {}{about}\n", cut(host, LINE))))
         .collect()
 }
 
@@ -310,7 +312,7 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot) -> Act {
     let others = fields(&rest);
     let mut set = body.as_object().into_iter().flatten();
     let elsewhere = set.any(|(name, value)| {
-        !value.is_null() && (name.starts_with("upstream_") || name == "oast_server_url")
+        !value.is_null() && (name.starts_with("upstream_") || name.starts_with("oast_"))
     });
     let risky = !scope.is_empty() || elsewhere;
     let mut act = match (names_scope, intercept, others.is_empty()) {
@@ -348,6 +350,7 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot) -> Act {
     act
 }
 
+/// The whole rule: two of them are compared by it.
 fn rule_line(rule: &MatchReplaceRule) -> String {
     let name = |value: Value| value.as_str().unwrap_or_default().replace('_', " ");
     let place = [
@@ -359,12 +362,12 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
         "{}{place}: {} → {}",
         match rule.description.trim() {
             "" => String::new(),
-            description => format!("{}, ", cut(description, 80)),
+            description => format!("{description}, "),
         },
-        cut(&rule.search, VALUE),
+        rule.search,
         match rule.replace.as_str() {
-            "" => "(nothing)".to_string(),
-            replace => cut(replace, VALUE),
+            "" => "(nothing)",
+            replace => replace,
         }
     );
     if rule.regex {
@@ -374,7 +377,7 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
         line += " (case-sensitive)";
     }
     if let Some(note) = &rule.annotation_note {
-        line += &format!(" (note: {})", cut(note, 80));
+        line += &format!(" (note: {note})");
     }
     if let Some(color) = &rule.annotation_color {
         line += &format!(" ({color})");
@@ -419,7 +422,7 @@ fn marked(request: &EditableRequest) -> String {
     let headers = request
         .headers
         .iter()
-        .filter(|header| has(&header.value))
+        .filter(|header| has(&header.name) || has(&header.value))
         .map(|header| format!("{}: {}\n", header.name, cut(&header.value, VALUE)));
     let body = request.body.lines().filter(|line| has(line));
     headers
@@ -444,6 +447,7 @@ fn attack(body: &Value) -> Result<Act, String> {
         concurrency: attack.concurrency,
         delay: attack.delay,
         stop_match: attack.stop_match,
+        by_agent: true,
     };
     let plan = plan_attack(&attack.template, attack.payloads, &options)
         .map_err(|error| error.to_string())?;
@@ -474,6 +478,52 @@ fn attack(body: &Value) -> Result<Act, String> {
     .sending(sends))
 }
 
+fn step_line(at: usize, step: &SequenceStep) -> String {
+    format!(
+        "{}. {} {}{}",
+        at + 1,
+        step.request.method,
+        origin(&step.request, step.target.as_ref()),
+        step.request.path
+    )
+}
+
+/// What is different in a sequence, step by step.
+fn changed_steps(now: &SequenceDefinition, next: &SequenceDefinition) -> String {
+    let lines = |of: &SequenceDefinition| -> Vec<String> {
+        let steps = of.steps.iter().enumerate();
+        steps.map(|(at, step)| step_line(at, step)).collect()
+    };
+    let (had, has) = (lines(now), lines(next));
+    let mut detail = difference(&had, &Value::from(has.clone()), "");
+    for (at, (old, new)) in now.steps.iter().zip(&next.steps).enumerate() {
+        if had[at] != has[at] {
+            continue;
+        }
+        let (old, new) = (json!(old), json!(new));
+        let differs = |of: &[&str]| {
+            let part = |step: &Value| of.iter().fold(step.clone(), |it, name| it[*name].clone());
+            part(&old) != part(&new)
+        };
+        let parts: Vec<_> = [
+            (&["label"][..], "name"),
+            (&["request", "headers"], "headers"),
+            (&["request", "body"], "body"),
+            (&["request_text"], "text"),
+            (&["target"], "target"),
+            (&["http_version"], "HTTP version"),
+            (&["extractions"], "what it takes from the response"),
+        ]
+        .into_iter()
+        .filter_map(|(of, name)| differs(of).then_some(name))
+        .collect();
+        if !parts.is_empty() {
+            detail += &format!("{}: {}\n", cut(&had[at], LINE), parts.join(", "));
+        }
+    }
+    detail
+}
+
 fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
     let mut sends = Vec::new();
     let mut detail = String::new();
@@ -487,13 +537,18 @@ fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
             ));
         }
         sends.extend(to);
-        detail += &format!(
-            "{}. {} {}{}\n",
-            at + 1,
-            request.method,
-            origin(request, target),
-            cut(&request.path, VALUE)
-        );
+        detail += &format!("{}\n", cut(&step_line(at, step), LINE));
+        if !request.body.is_empty() {
+            detail += &format!("{}\n", cut(&request.body, VALUE));
+        }
+        let takes: Vec<_> = step
+            .extractions
+            .iter()
+            .map(|it| &*it.variable_name)
+            .collect();
+        if !takes.is_empty() {
+            detail += &format!("Takes: {}\n", takes.join(", "));
+        }
     }
     let name = cut(&definition.name, 80);
     let count = definition.steps.len();
@@ -547,14 +602,20 @@ fn scan(body: &Value) -> Result<Act, String> {
 fn recon(body: &Value) -> Result<Act, String> {
     let recon: StartRecon = read(body)?;
     let target = Destination::url(&recon.target_url)?;
-    let others = recon.sources.iter().any(|source| source != "crawler");
+    let looked_up = |source: &String| matches!(source.as_str(), "urlscan" | "wayback");
+    let others = recon.sources.iter().any(looked_up);
+    // Another service scans the address then, and shows it to whom it likes.
+    let submitted = recon
+        .sources
+        .iter()
+        .any(|source| source == "urlscan_submit");
     let mut act = Act::asks(
         format!("Look for endpoints of {}?", cut(&recon.target_url, VALUE)),
         "Start",
         format!("Started Recon of {}", cut(&recon.target_url, 200)),
     )
     .detail(format!(
-        "Sources: {}{}{}{}",
+        "Sources: {}{}{}{}{}",
         recon.sources.join(", "),
         match recon.max_requests {
             0 => "\nNo limit to the number of requests".to_string(),
@@ -567,11 +628,20 @@ fn recon(body: &Value) -> Result<Act, String> {
         match others {
             true => "\nThe host name goes to urlscan or the Wayback Machine",
             false => "",
+        },
+        match submitted {
+            true => format!(
+                "\nurlscan makes a new {} scan of {}, for good",
+                recon.scan_visibility.as_deref().unwrap_or("public"),
+                cut(&recon.target_url, VALUE)
+            ),
+            false => String::new(),
         }
     ))
     .on("recon")
     .sending(vec![target]);
     act.always_asks = true;
+    act.risky = submitted;
     Ok(act)
 }
 
@@ -611,7 +681,8 @@ async fn of_a_session(
             "Apply",
             format!("The proxy records into “{name}”"),
         )
-        .detail("The proxy stops recording into the session it records into now."),
+        .detail("The proxy stops recording into the session it records into now.")
+        .risky(),
         ("POST", "group") => {
             let group = cut(text(body, "group"), 80);
             let (title, done) = match group.as_str() {
@@ -644,9 +715,21 @@ async fn of_a_session(
 /// The answer to a call no line here is about.
 const NOT_FOR_THE_AGENT: &str = "The agent cannot do this. The person can, in the app.";
 
+fn held_id(id: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(id).map_err(|_| "This is not the id of a held message.".to_string())
+}
+
+fn changed_headers(now: &[HeaderRecord], next: &[HeaderRecord]) -> String {
+    let lines = |headers: &[HeaderRecord]| -> Vec<String> {
+        let line = |header: &HeaderRecord| format!("{}: {}", header.name, header.value);
+        headers.iter().map(line).collect()
+    };
+    difference(&lines(now), &Value::from(lines(next)), "")
+}
+
 /// A held request or response, by what the person knows it as.
 async fn held(session: &SessionContext, response: bool, id: &str) -> Result<String, String> {
-    let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a held message.")?;
+    let id = held_id(id)?;
     let held = match response {
         true => session
             .response_intercepts
@@ -701,19 +784,27 @@ async fn of_a_held(
             if !edited {
                 act.detail(what)
             } else if response {
-                let status = &body["response"]["status"];
-                let changed = text(&body["response"], "body");
-                return Ok(act
-                    .detail(format!("{what}\n{status}\n\n{changed}"))
-                    .on("intercept"));
+                let next: EditableResponse = read(&body["response"])?;
+                let now = session.response_intercepts.get(held_id(id)?).await;
+                let now = now.map_or(Vec::new(), |held| held.response.headers);
+                let detail = format!(
+                    "{what}\n{}\n{}\n{}",
+                    next.status,
+                    changed_headers(&now, &next.headers),
+                    next.body
+                );
+                return Ok(act.detail(detail).on("intercept"));
             } else {
                 // It can go elsewhere now, so it is a send like any other.
                 let request: EditableRequest = read(&body["request"])?;
+                let now = session.intercepts.get(held_id(id)?).await;
+                let now = now.map_or(Vec::new(), |held| held.request.headers);
                 let detail = format!(
-                    "{} {}{}\n\n{}",
+                    "{} {}{}\n{}\n{}",
                     request.method,
                     origin(&request, None),
                     request.path,
+                    changed_headers(&now, &request.headers),
                     request.body
                 );
                 return Ok(act
@@ -866,7 +957,8 @@ pub async fn read_act(
                     "Changed the note of a request",
                 )
                 .detail(format!("− {had}\n+ {}", text(body, "user_note")))
-                .again("notes"),
+                .again("notes")
+                .risky(),
                 _ => Act::free("Marked a request"),
             };
             act.record_id = Some(id);
@@ -954,12 +1046,20 @@ pub async fn read_act(
             let name = cut(text(body, "name"), 80);
             let id = Uuid::parse_str(text(body, "id")).unwrap_or_default();
             let act = match session.sequence.get_definition(id).await {
-                Some(had) => Act::asks(
-                    format!("Change the sequence “{}”?", cut(&had.name, 80)),
-                    "Apply",
-                    format!("Changed the sequence “{name}”"),
-                )
-                .again("sequences"),
+                Some(had) => {
+                    let mut detail = changed_steps(&had, &read(body)?);
+                    if had.name != text(body, "name") {
+                        detail = format!("New name: {name}\n{detail}");
+                    }
+                    Act::asks(
+                        format!("Change the sequence “{}”?", cut(&had.name, 80)),
+                        "Apply",
+                        format!("Changed the sequence “{name}”"),
+                    )
+                    .detail(detail)
+                    .again("sequences")
+                    .risky()
+                }
                 None => Act::free(format!("Saved the sequence “{name}”")),
             };
             let mut act = act.on("sequence");
@@ -986,14 +1086,30 @@ pub async fn read_act(
         ("POST", ["templates", "scans"]) => scan(body)?,
         ("POST", ["templates", "scans", _, "stop"]) => Act::free("Stopped the scan").on("scan"),
         ("POST", ["templates", "auto"]) => {
-            plain("Change Auto scan?", "Apply", "Changed Auto scan").on("scan")
+            // Its own list lets it go past Scope.
+            let listed = session.template_scans.snapshot().auto.hosts;
+            let hosts = body["hosts"].as_array().into_iter().flatten();
+            if hosts.filter_map(Value::as_str).any(|host| {
+                let host = host.trim().to_ascii_lowercase();
+                !host.is_empty() && !listed.contains(&host)
+            }) {
+                return Err(
+                    "Auto scan covers the hosts in Scope. Only the person can add \
+                            others to its list."
+                        .to_string(),
+                );
+            }
+            plain("Change Auto scan?", "Apply", "Changed Auto scan")
+                .on("scan")
+                .risky()
         }
         ("POST", ["templates", "auto", "templates"]) => plain(
             "Change what Auto scan sends?",
             "Apply",
             "Changed what Auto scan sends",
         )
-        .on("scan"),
+        .on("scan")
+        .risky(),
         ("POST", ["templates", "passive"]) => plain(
             "Change the passive checks?",
             "Apply",
@@ -1036,6 +1152,7 @@ pub async fn read_act(
             )
             .on("replay")
             .again("Replay tabs")
+            .risky()
         }
 
         ("POST", ["browser", "launch"]) => {
@@ -1050,7 +1167,14 @@ pub async fn read_act(
             if body["fresh"] == true {
                 detail += "\nWith an empty profile";
             }
-            Act::asks("Open the browser?", "Open", "Opened the browser").detail(detail.trim())
+            let mut act =
+                Act::asks("Open the browser?", "Open", "Opened the browser").detail(detail.trim());
+            // An address can carry what the agent has read.
+            if !matches!(text(body, "url"), "" | "about:blank") {
+                act = act.sending(vec![Destination::url(text(body, "url"))?]);
+            }
+            act.always_asks = true;
+            act
         }
         ("POST", ["browser", "preference"]) => plain(
             "Change which browser opens?",
@@ -1079,7 +1203,9 @@ pub async fn read_act(
             .on("sessions");
             match body["activate"] == false {
                 true => act,
-                false => act.detail("The proxy records into it from then on."),
+                false => act
+                    .detail("The proxy records into it from then on.")
+                    .risky(),
             }
         }
         (_, ["sessions", id]) => of_a_session(state, method, (id, ""), body).await?,

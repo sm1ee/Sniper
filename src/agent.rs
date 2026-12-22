@@ -131,6 +131,26 @@ pub enum Mode {
     Any,
 }
 
+/// Work that goes on by itself once it is started, by its id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    Attack(Uuid),
+    Scan(Uuid),
+    Recon(Uuid),
+}
+
+/// The header each call of an agent's run carries, with the run's token.
+pub const RUN_HEADER: &str = "x-sniper-agent";
+
+pub fn is_from_agent(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key(RUN_HEADER)
+}
+
+/// Whether Scope keeps the agent from the host of `url`.
+pub fn is_out_of_scope(url: &str, scope: &(Vec<String>, Vec<String>)) -> bool {
+    Destination::url(url).map_or(true, |to| to.outgoing().reach(scope) == Reach::Outside)
+}
+
 /// Where a request goes, as Scope has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reach {
@@ -357,6 +377,8 @@ struct Conversation {
     /// The last change that is in the session's folder.
     saved: u64,
     run: Option<Run>,
+    /// What it started that may still go on.
+    jobs: Vec<Job>,
     /// The cards that wait: helpers work side by side.
     waiting: Vec<Waiting>,
     /// The permissions to send one request each, and whether the person gave
@@ -379,6 +401,7 @@ impl Conversation {
             revision,
             saved: 0,
             run: None,
+            jobs: Vec::new(),
             waiting: Vec::new(),
             grants: HashMap::new(),
             no_ask: HashSet::new(),
@@ -808,6 +831,19 @@ impl Agents {
             }
         })
         .unwrap_or_else(|| Err(RUN_ENDED.to_string()))
+    }
+
+    /// Keeps a job in mind that the run started. Not for a run that has ended.
+    pub fn started(&self, token: &str, job: Job) -> bool {
+        self.change_run(token, |conversation, _| conversation.jobs.push(job))
+            .is_some()
+    }
+
+    /// The jobs of a session's conversation, for whoever ends them.
+    pub fn take_jobs(&self, session: Uuid) -> Vec<Job> {
+        let mut sessions = self.sessions();
+        let conversation = sessions.get_mut(&session);
+        conversation.map_or(Vec::new(), |it| std::mem::take(&mut it.jobs))
     }
 
     /// Ends a session's run. What was said stays.

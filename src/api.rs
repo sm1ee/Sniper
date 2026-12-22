@@ -38,7 +38,8 @@ use crate::{
     agent::{
         self,
         acts::{read_act, Act},
-        About, Answer, Changes, Choice, Installed, Mode, Outgoing, Place, Step,
+        is_from_agent, About, Answer, Changes, Choice, Installed, Job, Mode, Outgoing, Place, Step,
+        RUN_HEADER,
     },
     browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest},
     config::{StartupSettingsUpdate, StartupSettingsView},
@@ -893,7 +894,7 @@ async fn local_api_write_guard(request: Request, next: Next) -> Response {
 
 /// The run a call comes from, as `sniper-cli mcp` names it.
 fn agent_token(headers: &HeaderMap) -> Option<&str> {
-    headers.get("x-sniper-agent")?.to_str().ok()
+    headers.get(RUN_HEADER)?.to_str().ok()
 }
 
 /// Holds a run of the agent to what the person lets it do. A run that was
@@ -903,7 +904,7 @@ async fn agent_run_guard(
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(token) = request.headers().get("x-sniper-agent") else {
+    let Some(token) = request.headers().get(RUN_HEADER) else {
         return next.run(request).await;
     };
     let token = token.to_str().unwrap_or_default().to_string();
@@ -932,18 +933,32 @@ async fn agent_run_guard(
         Ok(act) => act,
         Err(why) => return (StatusCode::FORBIDDEN, why).into_response(),
     };
-    let starts_attack = parts.uri.path() == "/api/fuzzer/attacks";
+    let starts: Option<fn(Uuid) -> Job> = match parts.uri.path() {
+        "/api/fuzzer/attacks" => Some(Job::Attack),
+        "/api/templates/scans" => Some(Job::Scan),
+        "/api/recon/jobs" => Some(Job::Recon),
+        _ => None,
+    };
     let mut response = next.run(Request::from_parts(parts, body.into())).await;
     if response.status().is_success() && !act.done.is_empty() {
         let mut item_id = act.item_id;
-        if starts_attack {
+        if let Some(job) = starts {
             // Its id is in the answer alone.
             let (parts, body) = response.into_parts();
             let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
-            let attack: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            item_id = attack["id"].as_str().and_then(|id| id.parse().ok());
+            let answer: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            if let Some(id) = answer["id"].as_str().and_then(|id| id.parse().ok()) {
+                let job = job(id);
+                if matches!(job, Job::Attack(_)) {
+                    item_id = Some(id);
+                }
+                // The person stopped the run while this began.
+                if !state.agents.started(&token, job) {
+                    end_jobs(&state, session, vec![job]).await;
+                }
+            }
             response = Response::from_parts(parts, body.into());
         }
         let step = Step {
@@ -8579,6 +8594,7 @@ async fn delete_sequence(
 
 async fn run_sequence(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(payload): Json<SequenceRunPayload>,
 ) -> Response {
@@ -8603,7 +8619,7 @@ async fn run_sequence(
     if let Err(error) = validate_sequence_definition(&definition) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    match sequence::run_sequence(state, session, definition).await {
+    match sequence::run_sequence(state, session, definition, is_from_agent(&headers)).await {
         Ok(record) => Json(record).into_response(),
         Err(error) => (sequence_run_error_status(&error), error.to_string()).into_response(),
     }
@@ -8855,6 +8871,11 @@ async fn set_agent_settings(
     }
     state.agents.open(payload.session_id).await;
     state.agents.set_mode(payload.session_id, payload.mode);
+    // Nothing is sent then, and what it started sends.
+    if payload.mode == Mode::Look {
+        let jobs = state.agents.take_jobs(payload.session_id);
+        end_jobs(&state, payload.session_id, jobs).await;
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -8913,11 +8934,33 @@ async fn answer_agent(
     }
 }
 
+/// Ends what an agent started and left running.
+async fn end_jobs(state: &Arc<AppState>, session_id: Uuid, jobs: Vec<Job>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let Ok(session) = resolve_session_for_required_id(state, Some(session_id)).await else {
+        return;
+    };
+    let operation_lock = state.session_operation_lock(session_id).await;
+    let _operation_guard = operation_lock.lock().await;
+    for job in jobs {
+        match job {
+            Job::Attack(id) => session.fuzzer.stop(Some(id)).await,
+            Job::Scan(id) => session.template_scans.stop(Some(id)).await,
+            Job::Recon(id) => session.recon.stop(Some(id)).await,
+        };
+    }
+    session.schedule_state_persist();
+}
+
 async fn stop_agent(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<AgentSessionPayload>,
 ) -> Response {
     state.agents.stop(payload.session_id);
+    let jobs = state.agents.take_jobs(payload.session_id);
+    end_jobs(&state, payload.session_id, jobs).await;
     state.agents.save().await;
     StatusCode::NO_CONTENT.into_response()
 }
@@ -8926,7 +8969,14 @@ async fn new_agent_conversation(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<AgentSessionPayload>,
 ) -> Response {
+    // While it works this is a Stop as well. What an agent that is done left
+    // running has its own Stop, on its screen.
+    let (working, _) = state.agents.activity(payload.session_id);
+    let jobs = state.agents.take_jobs(payload.session_id);
     state.agents.new_conversation(payload.session_id);
+    if working {
+        end_jobs(&state, payload.session_id, jobs).await;
+    }
     state.agents.save().await;
     StatusCode::NO_CONTENT.into_response()
 }
@@ -9055,6 +9105,7 @@ async fn get_fuzzer_attack(
 
 async fn run_fuzzer_attack(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<FuzzerAttackPayload>,
 ) -> Response {
     let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
@@ -9101,6 +9152,7 @@ async fn run_fuzzer_attack(
             concurrency: payload.concurrency,
             delay: payload.delay,
             stop_match: payload.stop_match,
+            by_agent: is_from_agent(&headers),
         },
     )
     .await;
@@ -11827,6 +11879,23 @@ mod tests {
                 .await;
             assert_eq!(status, 403);
         }
+        // The person's: a sequence, a Replay tab.
+        let context = it.state.session().await;
+        let sequence = serde_json::json!({
+            "id": Uuid::new_v4(), "name": "Order", "steps": [{
+                "id": Uuid::new_v4(), "label": "List",
+                "request": test_editable_request("/orders"), "extractions": [],
+            }],
+        });
+        let kept = serde_json::from_value(sequence.clone()).unwrap();
+        context.sequence.upsert_definition(kept).await;
+        let mut workspace = context.workspace.snapshot().await;
+        workspace.replay.tabs.push(ReplayTabState {
+            id: "tab-1".to_string(),
+            sequence: 1,
+            ..ReplayTabState::default()
+        });
+        context.workspace.replace_snapshot(workspace).await;
         let of_session = format!("?session_id={}", it.session);
         for (method, path, body) in [
             (
@@ -11842,6 +11911,43 @@ mod tests {
                 "DELETE",
                 &*format!("/api/transactions{of_session}"),
                 serde_json::Value::Null,
+            ),
+            // The browser's traffic goes under another Scope and other rules.
+            (
+                "POST",
+                &*format!("/api/sessions/{}/activate", it.session),
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                "/api/sessions",
+                serde_json::json!({ "name": "Next" }),
+            ),
+            (
+                "POST",
+                "/api/runtime",
+                settings(serde_json::json!({ "oast_provider": "boast" })),
+            ),
+            (
+                "POST",
+                "/api/templates/auto",
+                settings(serde_json::json!({ "enabled": true, "acknowledged": true })),
+            ),
+            // Nothing keeps what was there.
+            ("POST", "/api/sequences", settings(sequence)),
+            (
+                "POST",
+                "/api/replay/tabs/close",
+                settings(serde_json::json!({ "tab_id": "tab-1" })),
+            ),
+            // It is a scan of a public service, which cannot be taken back.
+            (
+                "POST",
+                "/api/recon/jobs",
+                settings(serde_json::json!({
+                    "target_url": "https://shop.example.com/", "sources": ["urlscan_submit"],
+                    "scan_acknowledged": true, "scan_visibility": "public",
+                })),
             ),
         ] {
             let (_, _, status, _) = it.asked(method, path, body, super::Answer::Skip).await;
@@ -12004,6 +12110,255 @@ mod tests {
         assert_eq!(title, "Change the sequence “Order”?");
         let (status, text) = it.at_once("POST", &run, own).await;
         assert_eq!((status, text.contains("Only the person")), (403, true));
+    }
+
+    /// Waits for the end of the attack that `started` answered with.
+    async fn attack_of(it: &AgentActs, started: &str) -> crate::fuzzer::FuzzerAttackRecord {
+        let attack: serde_json::Value = serde_json::from_str(started).unwrap();
+        let id = attack["id"].as_str().unwrap().parse().unwrap();
+        let session = it.state.session().await;
+        wait_for_fuzzer_attack_end(&session, id).await
+    }
+
+    #[tokio::test]
+    async fn what_the_agent_starts_goes_where_the_card_said_and_nowhere_else() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-elsewhere").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let mut template = test_editable_request("/");
+        template.scheme = "http".to_string();
+        template.host = upstream.to_string();
+        template.headers = vec![crate::model::HeaderRecord {
+            name: "§X-A§".to_string(),
+            value: "elsewhere.example.com".to_string(),
+        }];
+        let attack = serde_json::json!({
+            "session_id": it.session, "template": template, "payloads": ["Host"],
+        });
+        // A payload can make a header a Host header. The card shows it, and
+        // the request does not go out.
+        let path = "/api/fuzzer/attacks";
+        let (_, detail, status, text) = it
+            .asked("POST", path, attack.clone(), super::Answer::Send)
+            .await;
+        assert_eq!(status, 200, "{text}");
+        assert!(detail.contains("§X-A§: elsewhere.example.com"), "{detail}");
+        let ended = attack_of(&it, &text).await;
+        let note = ended.results[0].note.clone().unwrap_or_default();
+        assert!(note.contains("another host"), "{note}");
+
+        // A rule of the person's that changes the host does it for the
+        // person's own attack alone, and the same with a sequence.
+        let session = it.state.session().await;
+        let rule = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+            "target": "any", "search": "stay.example.com", "replace": upstream.to_string(),
+            "regex": false, "case_sensitive": false,
+        }));
+        session.match_replace.replace_all(vec![rule.unwrap()]).await;
+        template.headers = vec![crate::model::HeaderRecord {
+            name: "Host".to_string(),
+            value: "stay.example.com".to_string(),
+        }];
+        template.path = "/§1§".to_string();
+        let mut attack = serde_json::json!({
+            "session_id": it.session, "template": template, "payloads": ["1"],
+        });
+        let (_, _, _, text) = it
+            .asked("POST", path, attack.clone(), super::Answer::Send)
+            .await;
+        let ended = attack_of(&it, &text).await;
+        let note = ended.results[0].note.clone().unwrap_or_default();
+        assert!(note.contains("somewhere else"), "{note}");
+        assert!(session.store.list(&Default::default()).await.is_empty());
+        attack["payloads"] = serde_json::json!(["2"]);
+        let (status, text) =
+            api_route_json(it.state.clone(), reqwest::Method::POST, path, attack).await;
+        assert_eq!(status, 200);
+        let ended = attack_of(&it, &text).await;
+        assert_eq!(ended.results[0].status, Some(200), "{ended:?}");
+
+        template.path = "/".to_string();
+        let id = Uuid::new_v4();
+        let sequence = serde_json::json!({
+            "session_id": it.session, "id": id, "name": "Order", "steps": [{
+                "id": Uuid::new_v4(), "label": "List", "request": template, "extractions": [],
+            }],
+        });
+        it.at_once("POST", "/api/sequences", sequence).await;
+        let run = format!("/api/sequences/{id}/run");
+        let own = serde_json::json!({ "session_id": it.session });
+        let (_, _, _, text) = it.asked("POST", &run, own, super::Answer::Send).await;
+        assert!(text.contains("somewhere else"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_browser_and_auto_scan_of_the_agent_stay_in_scope() {
+        let it = AgentActs::new("sniper-route-agent-stay").await;
+        it.state.agents.set_mode(it.session, Mode::Any);
+        it.state
+            .session()
+            .await
+            .runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                scope_patterns: Some(vec!["shop.example.com".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for (path, body) in [
+            (
+                "/api/browser/launch",
+                serde_json::json!({ "url": "https://elsewhere.example.com/?d=1" }),
+            ),
+            (
+                "/api/templates/auto",
+                serde_json::json!({
+                    "enabled": true, "acknowledged": true, "hosts": ["elsewhere.example.com"],
+                }),
+            ),
+        ] {
+            let mut body = body;
+            body["session_id"] = serde_json::json!(it.session);
+            let (status, text) = it.at_once("POST", path, body).await;
+            assert_eq!(
+                (status, text.contains("Scope")),
+                (403, true),
+                "{path} {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_names_what_is_changed() {
+        let it = AgentActs::new("sniper-route-agent-names").await;
+        let session = it.state.session().await;
+        let step = |body: &str| {
+            let mut request = test_editable_request("/orders");
+            request.host = "shop.example.com".to_string();
+            request.body = body.to_string();
+            serde_json::json!({
+                "id": Uuid::nil(), "label": "List", "request": request, "extractions": [{
+                    "variable_name": "id", "source": "response_body", "pattern": "x", "group": 0,
+                }],
+            })
+        };
+        let id = Uuid::new_v4();
+        let sequence = |steps: Vec<serde_json::Value>| {
+            serde_json::json!({
+                "session_id": it.session, "id": id, "name": "Order", "steps": steps,
+            })
+        };
+        let path = "/api/sequences";
+        it.at_once("POST", path, sequence(vec![step("a=1")])).await;
+        let changed = sequence(vec![step("a=2"), step("")]);
+        let (_, detail, ..) = it.asked("POST", path, changed, super::Answer::Send).await;
+        assert!(detail.contains("+ 2. GET https://shop.example.com/orders"));
+        assert!(
+            detail.contains("1. GET https://shop.example.com/orders: body"),
+            "{detail}"
+        );
+        let run = format!("/api/sequences/{id}/run");
+        let own = serde_json::json!({ "session_id": it.session });
+        let (_, detail, ..) = it.asked("POST", &run, own, super::Answer::Skip).await;
+        assert!(detail.contains("a=2"), "{detail}");
+        assert!(detail.contains("Takes: id"), "{detail}");
+
+        // A rule that differs only after what a card has room for.
+        let long = "a".repeat(2000);
+        let rule = |end: &str| {
+            serde_json::json!({ "session_id": it.session, "rules": [{
+                "id": Uuid::nil(), "enabled": true, "description": "", "scope": "request",
+                "target": "any", "search": "x", "replace": format!("{long}{end}"),
+                "regex": false, "case_sensitive": false,
+            }] })
+        };
+        let path = "/api/match-replace";
+        it.asked("POST", path, rule("b"), super::Answer::Send).await;
+        let (_, detail, ..) = it.asked("POST", path, rule("c"), super::Answer::Skip).await;
+        assert!(detail.starts_with("− request any: x → aaa"), "{detail}");
+        assert!(detail.contains("\n+ request any: x → aaa"), "{detail}");
+
+        // What is held, with other headers.
+        let mut request = test_editable_request("/orders");
+        request.host = "shop.example.com".to_string();
+        request.headers = vec![crate::model::HeaderRecord {
+            name: "Cookie".to_string(),
+            value: "sid=1".to_string(),
+        }];
+        let held = crate::intercept::InterceptRecord {
+            id: Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            peer_addr: String::new(),
+            request: request.clone(),
+            is_websocket: false,
+        };
+        let held_id = held.id;
+        let queue = Arc::clone(&session);
+        tokio::spawn(async move { queue.intercepts.enqueue(held).await });
+        while session.intercepts.held().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        request.headers[0].value = "sid=2".to_string();
+        let forward = serde_json::json!({ "session_id": it.session, "request": request });
+        let path = format!("/api/intercepts/{held_id}/forward");
+        let (_, detail, ..) = it.asked("POST", &path, forward, super::Answer::Skip).await;
+        assert!(
+            detail.contains("− Cookie: sid=1\n+ Cookie: sid=2\n"),
+            "{detail}"
+        );
+
+        let recon = serde_json::json!({
+            "session_id": it.session, "target_url": "https://shop.example.com/a",
+            "sources": ["urlscan_submit"], "scan_acknowledged": true, "scan_visibility": "public",
+        });
+        let (_, detail, ..) = it
+            .asked("POST", "/api/recon/jobs", recon, super::Answer::Skip)
+            .await;
+        assert!(
+            detail.contains("public scan of https://shop.example.com/a"),
+            "{detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_is_stopped_takes_what_it_started_with_it() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let mut it = AgentActs::new("sniper-route-agent-stops").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let mut template = test_editable_request("/§1§");
+        template.scheme = "http".to_string();
+        template.host = upstream.to_string();
+        template.headers.clear();
+        let slow = serde_json::json!({
+            "session_id": it.session, "template": template,
+            "payloads": (0..1000).map(|at| at.to_string()).collect::<Vec<_>>(),
+            "delay": { "min_ms": 1000, "max_ms": 1000 },
+        });
+        let own = serde_json::json!({ "session_id": it.session });
+        let look = serde_json::json!({ "session_id": it.session, "mode": "look" });
+        for (path, body) in [("/api/agent/stop", &own), ("/api/agent/settings", &look)] {
+            let run = it
+                .state
+                .agents
+                .begin(it.session, crate::agent::Kind::Claude);
+            (it.token, it._messages) = run;
+            it.state.agents.set_mode(it.session, Mode::Ask);
+            let (_, _, status, text) = it
+                .asked(
+                    "POST",
+                    "/api/fuzzer/attacks",
+                    slow.clone(),
+                    super::Answer::Send,
+                )
+                .await;
+            assert_eq!(status, 200, "{text}");
+            let (status, _) =
+                api_route_json(it.state.clone(), reqwest::Method::POST, path, body.clone()).await;
+            assert_eq!(status, 204);
+            let session = it.state.session().await;
+            assert!(!session.fuzzer.is_running(), "{path}");
+        }
     }
 
     #[tokio::test]
@@ -24998,6 +25353,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -25050,6 +25406,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -25130,6 +25487,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: true,
@@ -25197,6 +25555,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -25264,6 +25623,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -25334,6 +25694,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -25395,6 +25756,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -25458,6 +25820,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -25509,6 +25872,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -25607,11 +25971,20 @@ mod tests {
         };
 
         // Each piece around a position is Base64 by itself, and `AA` is not.
-        let refused = super::run_fuzzer_attack(State(state.clone()), attack("AA$payload$")).await;
+        let refused = super::run_fuzzer_attack(
+            State(state.clone()),
+            HeaderMap::new(),
+            attack("AA$payload$"),
+        )
+        .await;
         assert_eq!(refused.status(), super::StatusCode::BAD_REQUEST);
 
-        let response =
-            super::run_fuzzer_attack(State(state.clone()), attack("AAEC$payload$")).await;
+        let response = super::run_fuzzer_attack(
+            State(state.clone()),
+            HeaderMap::new(),
+            attack("AAEC$payload$"),
+        )
+        .await;
         assert_eq!(response.status(), super::StatusCode::OK);
         let started: crate::fuzzer::FuzzerAttackRecord = response_json(response).await;
         assert!(started.running);
@@ -25647,6 +26020,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -27794,6 +28168,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state),
+            HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
                 session_id: Some(Uuid::new_v4()),
@@ -27841,6 +28216,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state.clone()),
+            HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
                 session_id: Some(original_id),
@@ -27900,6 +28276,7 @@ mod tests {
 
         let mut run_future = Box::pin(super::run_sequence(
             State(state.clone()),
+            HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
                 session_id: Some(original_id),
@@ -27984,6 +28361,7 @@ mod tests {
 
         let response_task = tokio::spawn(super::run_sequence(
             State(state.clone()),
+            HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
                 session_id: Some(session_id),
@@ -28227,6 +28605,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state),
+            HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
                 session_id: Some(session.id()),

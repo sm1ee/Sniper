@@ -90,8 +90,10 @@ Sniper checks this, not the agent, and checks again just before a request goes
 out. A request to Sniper itself is never sent, and neither is one that a Match &
 Replace rule would send to another host. The same goes for the requests of the
 Fuzzer, a sequence, a scan and Recon: all of them have to go where the agent may
-send. A scan and Recon show a card in **Send in Scope** too. **Stop** ends the
-program's run, and nothing is sent after it.
+send. A scan, Recon and the browser show a card in **Send in Scope** too.
+
+**Stop** ends the program's run, and with it the attack, the scan or the Recon job
+that it started. So does **Look only**. What you started yourself goes on.
 
 **Ask before risky changes** shows no card for a send, a scan or most changes.
 With no Scope set, the agent can send to any host. A card still comes for what
@@ -101,6 +103,9 @@ try to talk it into either.
 - Scope, the upstream proxy, Replace rules, TCP listeners and the OAST server
 - Deleting requests, sessions, rules or sequences, and how many requests History
   keeps
+- Changing a saved sequence or a note, and closing a Replay tab
+- Which session the proxy records into
+- Auto scan, and a scan on urlscan.io, which others can see
 
 ## What leaves your computer
 
@@ -108,6 +113,9 @@ What the agent reads goes to the company behind its model, under your account
 there. Sniper hides the values of cookies, `Authorization` and API key headers,
 also where a URL or a body has them, and numbers them so that the agent can tell
 whether two requests had the same one.
+
+What a sequence or a scanner rule of its own takes out of a header is not shown to
+it either, because a part of a cookie does not look like one.
 
 **The rest of a URL or a body is sent as it is**, personal data included. So is a
 token that no header in the session has carried, that is shorter than 16

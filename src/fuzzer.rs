@@ -342,6 +342,8 @@ pub struct FuzzerAttackOptions {
     pub concurrency: usize,
     pub delay: Option<FuzzerDelay>,
     pub stop_match: Option<FuzzerStopMatch>,
+    /// Whether the agent started it, which may send only where it asked to.
+    pub by_agent: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -789,6 +791,7 @@ pub async fn start_attack(
         next_start: AsyncMutex::new(Instant::now()),
         stop_matcher,
         stop: cancel.clone(),
+        by_agent: options.by_agent,
     });
     let spawned = {
         // Hold the slot mutex across spawn + store so a fast-finishing worker
@@ -844,6 +847,7 @@ struct AttackRun {
     stop_matcher: Option<StopMatcher>,
     /// The attack's own Stop, for a response that matches.
     stop: watch::Sender<bool>,
+    by_agent: bool,
 }
 
 /// Ends an attack's record with its worker, however the worker goes. One that
@@ -954,6 +958,15 @@ impl AttackRun {
         self.session.schedule_state_persist();
     }
 
+    /// Whether a payload changed where a request goes: in the name of a header
+    /// it can make that a Host header.
+    fn goes_elsewhere(&self, request: &EditableRequest) -> bool {
+        // No position has this number, so each keeps its original.
+        build_request(&self.template, "", Some(usize::MAX), false).map_or(true, |original| {
+            proxy::destination(request) != proxy::destination(&original)
+        })
+    }
+
     /// One request: its result, or none when the attack stopped first.
     async fn send(
         &self,
@@ -977,7 +990,12 @@ impl AttackRun {
         let request = match build_request(&self.template, payload_text, position, self.url_encode)
             .map_err(|error| error.to_string())
             .and_then(|request| sendable(&request, self.target.as_ref()).map(|()| request))
-        {
+            .and_then(
+                |request| match self.by_agent && self.goes_elsewhere(&request) {
+                    true => Err("the payload makes it go to another host".to_string()),
+                    false => Ok(request),
+                },
+            ) {
             Ok(request) => request,
             Err(error) => {
                 result.note = Some(format!("Not sent: {error}"));
@@ -992,7 +1010,9 @@ impl AttackRun {
                 self.target.clone(),
                 self.source_transaction_id,
                 self.http_version.clone(),
-                proxy::SentFrom::Fuzzer,
+                proxy::SentFrom::Fuzzer {
+                    by_agent: self.by_agent,
+                },
             ) => sent,
             _ = cancel.wait_for(|stop| *stop) => return None,
         };
@@ -1543,6 +1563,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         for body in ["QUJD§not base64§", "QUJ§QQ==§", "QUJD§QQ==§x"] {
             let error = plan_attack(
@@ -1707,6 +1728,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let error = plan_attack(&request, vec!["demo".to_string()], &options)
             .err()
@@ -1760,6 +1782,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let started = start_attack(
             state,
@@ -2009,6 +2032,7 @@ mod tests {
                 concurrency: 1,
                 delay: None,
                 stop_match: None,
+                by_agent: false,
             },
         )
         .await
@@ -2073,6 +2097,7 @@ mod tests {
             concurrency: 2,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let started = start_attack(
             state,
@@ -2145,6 +2170,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let started = start_attack(
             state,
@@ -2182,6 +2208,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let payloads: Vec<String> = (0..20).map(|index| format!("p{index}")).collect();
         let template = local_template(addr, "/$payload$");
@@ -2237,6 +2264,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let payloads: Vec<String> = (0..20).map(|index| format!("p{index}")).collect();
         let template = local_template(addr, "/$payload$");
@@ -2319,6 +2347,7 @@ mod tests {
             concurrency,
             delay,
             stop_match,
+            by_agent: false,
         }
     }
 
@@ -2762,6 +2791,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let plan = plan_attack(&template, vec![payload.clone()], &options)
             .expect("each selected-position request fits the existing limit");
@@ -2838,6 +2868,7 @@ mod tests {
                 concurrency: 1,
                 delay: None,
                 stop_match: None,
+                by_agent: false,
             },
         )
         .unwrap();
@@ -2920,6 +2951,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         plan_attack(&template, vec!["x".to_string()], &options).unwrap();
         let rendered = build_request(&template, "x", Some(0), false).unwrap();
@@ -2942,6 +2974,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         assert!(plan_attack(&template, vec!["x".to_string()], &options).is_err());
         options.attack_type = FuzzerAttackType::BatteringRam;
@@ -2971,6 +3004,7 @@ mod tests {
                 concurrency: 1,
                 delay: None,
                 stop_match: None,
+                by_agent: false,
             },
         )
         .unwrap();
@@ -2999,6 +3033,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         plan_attack(&template, vec![payload.clone()], &options)
             .expect("legacy pre-normalization admission fits exactly");
@@ -3028,6 +3063,7 @@ mod tests {
             next_start: AsyncMutex::new(Instant::now()),
             stop_matcher: None,
             stop: cancel,
+            by_agent: false,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -3107,6 +3143,7 @@ mod tests {
                 concurrency: 1,
                 delay: None,
                 stop_match: None,
+                by_agent: false,
             },
         );
         assert!(starting.now_or_never().is_none());

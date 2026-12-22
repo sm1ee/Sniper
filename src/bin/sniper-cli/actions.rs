@@ -1000,6 +1000,7 @@ impl Tools {
             let shown = mask(name, header, &|value| self.stand_in(value));
             fields.insert("value".to_string(), json!(shown));
         }
+        leave_out_taken(fields);
         let binary = fields.get("body_encoding").is_some_and(|it| it == "base64");
         for (name, value) in fields.iter_mut() {
             let Value::String(text) = value else {
@@ -1042,9 +1043,55 @@ impl Tools {
     }
 }
 
+/// What a custom rule shows of its match, and what a check shows of a token.
+/// The agent writes the pattern of a rule, so one can take a cookie a few
+/// characters at a time, which nothing tells from another text.
+pub fn shown_evidence(of_custom_rule: bool, in_header: bool, evidence: &str) -> String {
+    if of_custom_rule && in_header {
+        let count = evidence.chars().count();
+        return format!("({count} characters of a header. Read the request to see it.)");
+    }
+    match evidence.strip_suffix("...") {
+        // As a cut is marked elsewhere: the part of a token beside it is hidden.
+        Some(part) => format!("{part}{CUT}"),
+        None => evidence.to_string(),
+    }
+}
+
+/// Leaves out what a sequence took from a response: the agent chose the part.
+fn leave_out_taken(fields: &mut serde_json::Map<String, Value>) {
+    if let Some(Value::Object(taken)) = fields.get_mut("extracted") {
+        for value in taken.values_mut() {
+            let count = value.as_str().unwrap_or_default().chars().count();
+            *value = json!(format!(
+                "({count} characters. Read the response to see it.)"
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_of_a_value_that_the_agent_chose_is_left_out() {
+        let shown = |mut answer: Value| {
+            leave_out_taken(answer.as_object_mut().unwrap());
+            answer
+        };
+        let ran = shown(json!({ "status": 200, "extracted": { "a1": "0123456789ab" } }));
+        assert_eq!(ran["status"], 200);
+        let taken = ran["extracted"]["a1"].as_str().unwrap();
+        assert!(taken.starts_with("(12 characters"), "{taken}");
+
+        let shown = shown_evidence;
+        assert!(!shown(true, true, "sid=0123").contains("sid"));
+        assert_eq!(shown(true, false, "sid=0123"), "sid=0123");
+        assert_eq!(shown(false, true, "nginx/1.18.0"), "nginx/1.18.0");
+        // A token that a check cut is told by the mark of a cut.
+        assert_eq!(shown(false, true, "eyJhbGciOi..."), "eyJhbGciOi…");
+    }
 
     #[test]
     fn a_position_is_one_place_of_the_request() {

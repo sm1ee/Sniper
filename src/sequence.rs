@@ -611,10 +611,12 @@ fn extract_from_response(
     Ok(extracted)
 }
 
+/// `by_agent` keeps each request where the agent asked to send it.
 pub async fn run_sequence(
     state: Arc<AppState>,
     session: Arc<SessionContext>,
     definition: SequenceDefinition,
+    by_agent: bool,
 ) -> Result<SequenceRunRecord> {
     if definition.steps.is_empty() {
         return Err(anyhow!("Sequence has no steps"));
@@ -717,7 +719,7 @@ pub async fn run_sequence(
             step.target.clone(),
             step.source_transaction_id,
             step.http_version.clone(),
-            proxy::SentFrom::Replay,
+            proxy::SentFrom::Sequence { by_agent },
         )
         .await
         {
@@ -1445,7 +1447,7 @@ mod tests {
             ],
         };
 
-        let run = run_sequence(state, session.clone(), definition)
+        let run = run_sequence(state, session.clone(), definition, false)
             .await
             .unwrap();
 
@@ -1555,7 +1557,7 @@ mod tests {
             ],
         };
 
-        let run = run_sequence(state, session.clone(), definition)
+        let run = run_sequence(state, session.clone(), definition, false)
             .await
             .unwrap();
 
@@ -1619,7 +1621,7 @@ mod tests {
             }],
         };
 
-        let run = run_sequence(state, session.clone(), definition)
+        let run = run_sequence(state, session.clone(), definition, false)
             .await
             .unwrap();
         assert_eq!(run.status, SequenceRunStatus::Failed);
@@ -1679,7 +1681,7 @@ mod tests {
             }],
         };
 
-        let run = run_sequence(state, session.clone(), definition)
+        let run = run_sequence(state, session.clone(), definition, false)
             .await
             .unwrap();
 
@@ -1752,7 +1754,7 @@ mod tests {
         std::fs::remove_file(&registry_path).unwrap();
         std::fs::create_dir(&registry_path).unwrap();
 
-        let error = run_sequence(state.clone(), session.clone(), definition)
+        let error = run_sequence(state.clone(), session.clone(), definition, false)
             .await
             .unwrap_err();
 

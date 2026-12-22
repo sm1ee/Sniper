@@ -655,9 +655,26 @@ pub async fn send_replay_request_for_session(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SentFrom {
     Replay,
-    Fuzzer,
+    /// An attack, and whether the agent beside the session started it.
+    Fuzzer {
+        by_agent: bool,
+    },
+    Sequence {
+        by_agent: bool,
+    },
     /// The agent beside the session, by its name.
     Agent(&'static str),
+}
+
+impl SentFrom {
+    /// Whether Scope and the person let a request through by where it goes.
+    fn is_bound(self) -> bool {
+        match self {
+            Self::Replay => false,
+            Self::Fuzzer { by_agent } | Self::Sequence { by_agent } => by_agent,
+            Self::Agent(_) => true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -723,7 +740,7 @@ pub async fn try_send_replay_request_for_session(
 
     let started_at = Utc::now();
     let started = Instant::now();
-    let asked = matches!(sent_from, SentFrom::Agent(_)).then(|| destination(&request));
+    let asked = sent_from.is_bound().then(|| destination(&request));
     let (request, mut notes, original_request_capture, request_color) =
         apply_request_match_replace(session.as_ref(), request, state.config.body_preview_bytes)
             .await;
@@ -766,8 +783,8 @@ pub async fn try_send_replay_request_for_session(
         .map_err(ReplaySendError::without_record)?;
     notes.push(
         match sent_from {
-            SentFrom::Replay => crate::model::REPLAY_NOTE,
-            SentFrom::Fuzzer => crate::model::FUZZER_NOTE,
+            SentFrom::Replay | SentFrom::Sequence { .. } => crate::model::REPLAY_NOTE,
+            SentFrom::Fuzzer { .. } => crate::model::FUZZER_NOTE,
             SentFrom::Agent(_) => crate::model::AGENT_NOTE,
         }
         .to_string(),
@@ -823,9 +840,9 @@ pub async fn try_send_replay_request_for_session(
 
     let sent = format!("{} {}{}", record.method, record.host, record.path);
     let line = match sent_from {
-        SentFrom::Replay => Some(("replay", sent)),
+        SentFrom::Replay | SentFrom::Sequence { .. } => Some(("replay", sent)),
         SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
-        SentFrom::Fuzzer => None,
+        SentFrom::Fuzzer { .. } => None,
     };
     if let Some((source, message)) = line {
         session
@@ -1016,7 +1033,7 @@ pub(crate) async fn send_template_scan_request(
 }
 
 /// Where a request goes: the scheme, the host, and each host it names.
-fn destination(request: &EditableRequest) -> Vec<String> {
+pub(crate) fn destination(request: &EditableRequest) -> Vec<String> {
     let named = request
         .headers
         .iter()

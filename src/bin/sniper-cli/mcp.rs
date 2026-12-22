@@ -729,7 +729,14 @@ impl Tools {
             "{}{request}\n\n{}\n\nEvidence:\n{}",
             finding_text(&finding.summary()),
             finding.detail,
-            finding.evidence
+            actions::shown_evidence(
+                !finding.rule_id.is_empty(),
+                finding
+                    .location
+                    .as_ref()
+                    .is_some_and(|location| location.section == "header"),
+                &finding.evidence
+            )
         ))
     }
 

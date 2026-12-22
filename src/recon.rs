@@ -12,7 +12,7 @@ use std::{
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use chrono::{DateTime, Utc};
@@ -559,6 +559,7 @@ pub async fn list(
 
 pub async fn start(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(request): Json<StartRecon>,
 ) -> Result<Json<ReconJob>, ApiError> {
     let scope = validate(&request).map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
@@ -646,6 +647,7 @@ pub async fn start(
         job.id,
         request,
         scope,
+        crate::agent::is_from_agent(&headers),
         crawler,
         provider,
         cancel.clone(),
@@ -692,6 +694,7 @@ async fn run(
     id: Uuid,
     request: StartRecon,
     scope: ReconScope,
+    by_agent: bool,
     crawler: reqwest::Client,
     provider: reqwest::Client,
     cancel: Arc<AtomicBool>,
@@ -751,7 +754,7 @@ async fn run(
             .recon
             .update_source(id, source, |s| s.status = "running".into());
         let report = if source == "crawler" {
-            crawl(&session, id, &request, &scope, &crawler, &cancel).await
+            crawl(&session, id, &request, &scope, by_agent, &crawler, &cancel).await
         } else {
             // A provider can have many completed pages before its final return.
             // Commit each batch before the next await so Stop cannot discard it.
@@ -1168,6 +1171,9 @@ async fn crawl(
     id: Uuid,
     request: &StartRecon,
     scope: &ReconScope,
+    // The agent may send only where the session's Scope lets it, which is
+    // narrower than a target with its subdomains.
+    by_agent: bool,
     client: &reqwest::Client,
     cancel: &AtomicBool,
 ) -> SourceReport {
@@ -1192,14 +1198,19 @@ async fn crawl(
         if !scope.contains(&url) || !seen.insert(url.to_string()) {
             continue;
         }
-        if session
+        let blocked = session
             .runtime
             .upstream_proxy()
             .await
             .check_destination(url.host_str().unwrap_or_default())
-            .is_err()
-        {
-            let warning = "An out-of-scope host was not requested: the session blocks those.";
+            .is_err();
+        let outside = by_agent
+            && crate::agent::is_out_of_scope(url.as_str(), &session.runtime.scope_lists().await);
+        if blocked || outside {
+            let warning = match blocked {
+                true => "An out-of-scope host was not requested: the session blocks those.",
+                false => "An out-of-scope host was not requested: the agent started this job.",
+            };
             if !report.warnings.iter().any(|item| item == warning) {
                 report.warnings.push(warning.into());
             }
@@ -1766,6 +1777,7 @@ mod tests {
             id,
             request,
             scope,
+            false,
             client.clone(),
             client,
             cancel.clone(),
@@ -1941,6 +1953,7 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
@@ -1974,12 +1987,27 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
         .await;
         assert_eq!(blocked.requests, 0);
         assert!(blocked.warnings[0].contains("out-of-scope"));
+        // Nor does it for the agent, which Scope binds without that switch.
+        session
+            .runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                block_out_of_scope: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let id = Uuid::new_v4();
+        let bound = crawl(&session, id, &request, &scope, true, &client, &cancel).await;
+        assert_eq!(bound.requests, 0);
+        assert!(bound.warnings[0].contains("agent"));
         assert_eq!(requested.lock().unwrap().len(), paths.len());
         server.abort();
         let _ = server.await;
@@ -2041,6 +2069,7 @@ mod tests {
                 Uuid::new_v4(),
                 &request,
                 &validate(&request).unwrap(),
+                false,
                 &client,
                 &AtomicBool::new(false),
             )
@@ -2134,6 +2163,7 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
@@ -2742,6 +2772,7 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
@@ -2760,6 +2791,7 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
@@ -2777,6 +2809,7 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
@@ -2827,7 +2860,9 @@ mod tests {
             "session_id": first.id(), "target_url": "http://127.0.0.1:1/", "sources": ["crawler"], "max_requests": 1
         })).unwrap();
         let start_state = state.clone();
-        let starting = tokio::spawn(async move { start(State(start_state), Json(request)).await });
+        let starting = tokio::spawn(async move {
+            start(State(start_state), HeaderMap::new(), Json(request)).await
+        });
         let switch_state = state.clone();
         let switching = tokio::spawn(async move { switch_state.activate_session(second.id).await });
         drop(held);
