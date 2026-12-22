@@ -187,7 +187,7 @@ test('a started attack is followed to its end with the chosen options, then show
   const reads = [];
   Object.assign(f.c, {
     FUZZER_POLL_MS: 1, setTimeout,
-    sessionQueryPath: (path, session) => `${path}?session_id=${session}`,
+    sessionQueryPath: (path, session) => `${path}&session_id=${session}`,
     requireOkResponse: async () => {},
     fetch: async (url, options = {}) => {
       if (options.method === 'POST') {
@@ -201,7 +201,7 @@ test('a started attack is followed to its end with the chosen options, then show
   });
   const job = f.c.runFuzzerAttack(); f.pending.resolve(7); await job;
   assert.deepEqual([f.requests[0].body.attack_type, f.requests[0].body.url_encode, f.requests[0].body.concurrency], ['sniper', true, 4]);
-  assert.deepEqual(reads, Array(2).fill('/api/fuzzer/attacks/run-a?session_id=session-a'));
+  assert.deepEqual(reads, [0, 1].map(after => `/api/fuzzer/attacks/run-a?after=${after}&session_id=session-a`));
   assert.equal(f.state.fuzzerAttackRecord.results.length, 2);
   assert.equal(f.state.fuzzerRunning, false);
   assert.equal(f.state.fuzzerRunningAttackId, null);

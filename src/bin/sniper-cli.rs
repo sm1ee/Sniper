@@ -14524,7 +14524,11 @@ async fn wait_for_fuzzer_attack(
     id: Uuid,
     session_id: Option<Uuid>,
 ) -> Result<FuzzerAttackRecord> {
-    let path = session_query_path(&format!("/api/fuzzer/attacks/{id}"), session_id);
+    // The results of a running attack are not needed; its end gives them all.
+    let path = session_query_path(
+        &format!("/api/fuzzer/attacks/{id}?after={}", u32::MAX),
+        session_id,
+    );
     loop {
         let record: FuzzerAttackRecord = api.get_json(&path).await?;
         if !record.running {

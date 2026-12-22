@@ -68,7 +68,7 @@ function fixture() {
     requestAnimationFrame: callback => { callback(); return 1; },
     fetch(url, options) {
       assert.equal(options, undefined, 'This workflow must not start a run or use mutating requests.');
-      assert.match(url, /^\/api\/(?:fuzzer\/attacks(?:\/[^?]+)?|transactions\/[^?]+)\?session_id=/);
+      assert.match(url, /^\/api\/(?:fuzzer\/attacks(?:\/[^?]+)?|transactions\/[^?]+)\?(?:after=\d+&)?session_id=/);
       const request = { url, ...deferred() }; requests.push(request); return request.promise;
     },
   });

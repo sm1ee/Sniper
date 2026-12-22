@@ -21917,11 +21917,14 @@ const FUZZER_POLL_MS = 700;
 // of a mutable result view. Null when that run ownership is released.
 async function followFuzzerAttack(recordId, sessionId, owns, ownsView = owns) {
   let readErrorNotice = "";
+  // Each read of a running attack gives the results since the one before it;
+  // its end gives them all, in their order.
+  let results = [];
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, FUZZER_POLL_MS));
     if (!owns()) return null;
     try {
-      const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}`, sessionId));
+      const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?after=${results.length}`, sessionId));
       if (!owns()) return null;
       if (response.status === 404) {
         if (ownsView() && state.fuzzerAttackRecord?.id === recordId) {
@@ -21943,6 +21946,7 @@ async function followFuzzerAttack(recordId, sessionId, owns, ownsView = owns) {
       }
       readErrorNotice = "";
       if (!record.running) return record;
+      results = record.results = results.concat(record.results);
       if (ownsView() && state.fuzzerAttackRecord?.id === record.id) state.fuzzerAttackRecord = record;
       renderFuzzer();
     } catch (error) {

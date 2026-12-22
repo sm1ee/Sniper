@@ -3087,6 +3087,13 @@ struct FuzzerQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct FuzzerAttackQuery {
+    session_id: Option<Uuid>,
+    /// How many results of a running attack the caller has already.
+    after: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
 struct OastQuery {
     session_id: Option<Uuid>,
     limit: Option<usize>,
@@ -9101,12 +9108,12 @@ async fn list_fuzzer_attacks(
 async fn get_fuzzer_attack(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Query(query): Query<FuzzerQuery>,
+    Query(query): Query<FuzzerAttackQuery>,
 ) -> Response {
     let id = ok_or_return!(parse_uuid_param(&id));
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    match session.fuzzer.get(id).await {
+    match session.fuzzer.get_after(id, query.after.unwrap_or(0)).await {
         Some(record) => Json(record).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -27232,9 +27239,9 @@ mod tests {
         let active_fuzzer_response = super::get_fuzzer_attack(
             State(state.clone()),
             Path(attack_id.to_string()),
-            Query(super::FuzzerQuery {
+            Query(super::FuzzerAttackQuery {
                 session_id: None,
-                limit: None,
+                after: None,
             }),
         )
         .await;
@@ -27250,9 +27257,9 @@ mod tests {
         let pinned_fuzzer_response = super::get_fuzzer_attack(
             State(state.clone()),
             Path(attack_id.to_string()),
-            Query(super::FuzzerQuery {
+            Query(super::FuzzerAttackQuery {
                 session_id: Some(original_id),
-                limit: None,
+                after: None,
             }),
         )
         .await;

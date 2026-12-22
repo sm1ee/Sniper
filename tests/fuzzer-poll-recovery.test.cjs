@@ -18,7 +18,7 @@ function fixture() {
   let owns = true;
   const c = loadFunctions(['followFuzzerAttack', 'normalizeFuzzerAttackRecord', 'jsonArray'], {
     state, FUZZER_POLL_MS: 700, setTimeout(callback) { timers.push(callback); },
-    sessionQueryPath: (path, sessionId) => `${path}?session_id=${sessionId}`,
+    sessionQueryPath: (path, sessionId) => `${path}&session_id=${sessionId}`,
     fetch(url) { const next = { url, ...deferred() }; requests.push(next); return next.promise; },
     requireOkResponse: async value => { if (!value.ok) throw new Error('Synthetic server error'); },
     renderFuzzer() {},
@@ -76,4 +76,21 @@ for (const failure of ['transport', 'json', 'http']) test(`a stale ${failure} fa
   assert.equal(f.state.fuzzerAttackRecord, current);
   assert.equal(f.state.fuzzerNotice, 'Current view');
   assert.equal(f.timers.length, 0);
+});
+
+test('each read asks for the results since the last one, and the end replaces them', async () => {
+  const f = fixture(), given = (from, to) => ({ ...record(), results: record(to).results.slice(from) });
+  const asked = [], shown = [];
+  for (const [from, to] of [[0, 2], [2, 2], [2, 5]]) {
+    const read = await f.poll();
+    asked.push(read.url);
+    read.resolve(response(given(from, to))); await tick();
+    shown.push(f.state.fuzzerAttackRecord.results.map(result => result.index).join());
+  }
+  assert.deepEqual(asked, [0, 2, 2].map(after => `/api/fuzzer/attacks/attack-a?after=${after}&session_id=session-a`));
+  assert.deepEqual(shown, ['0,1', '0,1', '0,1,2,3,4']);
+  const ended = await f.poll();
+  assert.match(ended.url, /after=5/);
+  ended.resolve(response(record(6, false)));
+  assert.equal((await f.following).results.length, 6);
 });

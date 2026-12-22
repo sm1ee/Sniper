@@ -11,7 +11,7 @@ use rand::Rng;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{watch, Mutex as AsyncMutex, RwLock},
+    sync::{watch, Mutex as AsyncMutex, Notify, RwLock},
     task::JoinHandle,
     time::Instant,
 };
@@ -27,6 +27,9 @@ const MAX_FUZZER_REQUESTS: usize = 50_000;
 const MAX_FUZZER_CONCURRENCY: usize = 16;
 /// Distinct errors an ended attack keeps as notes; each result keeps its own.
 const MAX_FUZZER_NOTES: usize = 20;
+/// The least time between two saves of the results that come in: each writes
+/// the results of every attack again. The end of an attack is saved at once.
+const RESULTS_SAVE_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a stop waits for requests in flight before abandoning them.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// The longest wait between requests.
@@ -445,6 +448,16 @@ impl FuzzerStore {
             .cloned()
     }
 
+    /// The attack, and of a running one only the results after the first
+    /// `after`, for who has those. An ended one gives them all: ending sorts them.
+    pub async fn get_after(&self, id: Uuid, after: usize) -> Option<FuzzerAttackRecord> {
+        let mut attack = self.get(id).await?;
+        if attack.running {
+            attack.results.drain(..after.min(attack.results.len()));
+        }
+        Some(attack)
+    }
+
     /// Checkpoint running attacks without changing the live worker. Restoring
     /// this snapshot keeps completed results but never resumes the requests.
     pub async fn snapshot(&self, limit: Option<usize>) -> Vec<FuzzerAttackRecord> {
@@ -791,6 +804,7 @@ pub async fn start_attack(
         next_start: AsyncMutex::new(Instant::now()),
         stop_matcher,
         stop: cancel.clone(),
+        unsaved: Notify::new(),
         by_agent: options.by_agent,
     });
     let spawned = {
@@ -847,6 +861,8 @@ struct AttackRun {
     stop_matcher: Option<StopMatcher>,
     /// The attack's own Stop, for a response that matches.
     stop: watch::Sender<bool>,
+    /// A result came that no save was asked for yet.
+    unsaved: Notify,
     by_agent: bool,
 }
 
@@ -891,7 +907,7 @@ impl AttackRun {
         cancel: watch::Receiver<bool>,
         mut ends: EndsAttack,
     ) {
-        futures_util::stream::iter(requests.into_iter().enumerate())
+        let sending = futures_util::stream::iter(requests.into_iter().enumerate())
             .for_each_concurrent(concurrency, |(index, (position, payload))| {
                 let run = Arc::clone(&self);
                 let mut cancel = cancel.clone();
@@ -915,15 +931,25 @@ impl AttackRun {
                             .fuzzer
                             .update(run.id, |record| record.results.push(result))
                             .await;
-                        run.session.schedule_state_persist();
+                        run.unsaved.notify_one();
                         if matched {
                             // As Stop does: requests still in flight are dropped.
                             let _ = run.stop.send(true);
                         }
                     }
                 }
-            })
-            .await;
+            });
+        let saving = async {
+            loop {
+                self.unsaved.notified().await;
+                self.session.schedule_state_persist();
+                tokio::time::sleep(RESULTS_SAVE_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            () = sending => {}
+            () = saving => {}
+        }
         let stopped = *cancel.borrow();
         let mut ended = None;
         self.session
@@ -2087,6 +2113,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The save after a result rewrites the results of every attack in the
+    // session, megabytes on a large one, and one was made every 750 ms.
+    #[tokio::test]
+    async fn results_that_come_fast_do_not_each_ask_for_a_save() {
+        let addr = upstream(Duration::ZERO).await;
+        let (state, session, data_dir) = scratch_state("few-checkpoints").await;
+        let started = start_attack(
+            Arc::clone(&state),
+            Arc::clone(&session),
+            local_template(addr, "/$payload$"),
+            (0..40).map(|index| index.to_string()).collect(),
+            None,
+            None,
+            None,
+            FuzzerAttackOptions {
+                attack_type: FuzzerAttackType::BatteringRam,
+                url_encode: true,
+                concurrency: 1,
+                delay: Some(FuzzerDelay {
+                    min_ms: 50,
+                    max_ms: 50,
+                }),
+                stop_match: None,
+                by_agent: false,
+            },
+        )
+        .await
+        .unwrap();
+        let state_path = session.storage_dir().join("state.json");
+        let mut saved = Vec::new();
+        while session.fuzzer.is_running() {
+            if let Ok(bytes) = std::fs::read(&state_path) {
+                let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(results) = state["fuzzer_attacks"][0]["results"].as_array() {
+                    saved.push(results.len());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        saved.dedup();
+        assert!(matches!(saved[..], [first] if first > 0), "{saved:?}");
+        while session.state_persist_pending() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(state["fuzzer_attacks"][0]["id"], started.id.to_string());
+        assert_eq!(
+            state["fuzzer_attacks"][0]["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            40
+        );
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Who follows an attack has the results before this one already.
+    #[tokio::test]
+    async fn a_running_attack_gives_the_results_that_came_since() {
+        let record = |running| {
+            let mut record: FuzzerAttackRecord = serde_json::from_value(serde_json::json!({
+                "id": Uuid::new_v4(),
+                "started_at": Utc::now(),
+                "completed_at": Utc::now(),
+                "status": "completed",
+                "template": local_template("127.0.0.1:1".parse().unwrap(), "/$payload$"),
+                "planned": 9
+            }))
+            .unwrap();
+            record.running = running;
+            record.results = [2, 0, 1]
+                .map(|index| {
+                    serde_json::from_value(serde_json::json!({
+                        "index": index, "transaction_id": null, "status": 200,
+                        "duration_ms": 1, "note": null
+                    }))
+                    .unwrap()
+                })
+                .to_vec();
+            record
+        };
+        let store = FuzzerStore::new(9);
+        for (running, after, given) in [
+            (true, 0, vec![2, 0, 1]),
+            (true, 2, vec![1]),
+            (true, 3, vec![]),
+            (true, 50, vec![]),
+            // They are in their final order now, which the follower's are not.
+            (false, 2, vec![2, 0, 1]),
+        ] {
+            let record = record(running);
+            let id = record.id;
+            store.insert(record).await;
+            let found = store.get_after(id, after).await.unwrap();
+            let indexes: Vec<_> = found.results.iter().map(|result| result.index).collect();
+            assert_eq!(indexes, given, "running {running}, after {after}");
+            assert_eq!(found.planned, 9);
+            assert_eq!(store.get(id).await.unwrap().results.len(), 3);
+        }
+        assert!(store.get_after(Uuid::new_v4(), 0).await.is_none());
+    }
+
     #[tokio::test]
     async fn sniper_runs_in_the_background_and_ends_with_each_position_in_order() {
         let addr = upstream(Duration::ZERO).await;
@@ -3063,6 +3192,7 @@ mod tests {
             next_start: AsyncMutex::new(Instant::now()),
             stop_matcher: None,
             stop: cancel,
+            unsaved: Notify::new(),
             by_agent: false,
         };
         let result = tokio::time::timeout(
