@@ -60,9 +60,12 @@ const MAX_HANDOFFS_PER_PROFILE: usize = 4;
 /// profile, about nine seconds in, it relaunches itself, the process Sniper started
 /// exits, and a detached one carries on.
 const HANDOVER_MIN_LIFETIME: Duration = Duration::from_secs(2);
-/// How long that successor gets to take the profile's lock. It appears a fraction
-/// of a second after the first process lets go.
+/// How long that successor gets to take the profile's lock. ego's appears a
+/// fraction of a second after the first process lets go.
 const HANDOVER_WAIT: Duration = Duration::from_secs(3);
+/// How much longer it gets while a process names the profile. Chrome's successor
+/// took 3.8 seconds.
+const HANDOVER_SLOW_START: Duration = Duration::from_secs(30);
 const HANDOVER_POLL: Duration = Duration::from_millis(100);
 const LAUNCH_LOG_TAIL: u64 = 600;
 const PROFILE_REMOVE_ATTEMPTS: u32 = 5;
@@ -2301,28 +2304,46 @@ fn process_args(_pid: u32) -> Option<String> {
 }
 
 /// Waits briefly for a self-relaunched browser to take the profile's lock,
-/// returning its pid if one appears before `appear_within`.
+/// returning its pid if one appears before `appear_within`, or a while later if a
+/// process already names the profile by then.
 fn wait_for_successor_pid(profile: &Path, exe: &Path, appear_within: Duration) -> Option<u32> {
-    let deadline = std::time::Instant::now() + appear_within;
+    let mut deadline = std::time::Instant::now() + appear_within;
+    let mut starting = false;
     loop {
         if let Some(holder) = lock_holder(profile, exe) {
             return Some(holder);
         }
         if std::time::Instant::now() >= deadline {
-            return None;
+            if starting || !named_by_a_process(profile) {
+                return None;
+            }
+            starting = true;
+            deadline += HANDOVER_SLOW_START;
         }
         std::thread::sleep(HANDOVER_POLL);
     }
 }
 
+/// Whether a process names the profile on its command line, as a browser does
+/// before it takes the lock, and as Chromium's helper that starts it again does.
+fn named_by_a_process(profile: &Path) -> bool {
+    Command::new("ps")
+        .args(["-A", "-ww", "-o", "args="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .contains(&format!("--user-data-dir={}", profile.display()))
+        })
+}
+
 /// Blocks until no browser holds the profile. A browser that relaunches itself
-/// ends the process we waited on, and its successor takes the lock a moment later,
-/// so the first wait is for that successor to appear at all.
+/// ends the process we waited on, and its successor takes the lock a moment later.
+/// That one can relaunch itself too, so an empty lock is the end only when nobody
+/// takes it again.
 fn wait_out_successor(profile: &Path, exe: &Path, appear_within: Duration) {
-    if wait_for_successor_pid(profile, exe, appear_within).is_none() {
-        return;
-    }
-    while lock_holder(profile, exe).is_some() {
+    while wait_for_successor_pid(profile, exe, appear_within).is_some() {
         std::thread::sleep(Duration::from_secs(1));
     }
 }
@@ -2353,12 +2374,7 @@ fn sweep_stale_fresh_profiles(root: &Path) {
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age < FRESH_PROFILE_GRACE);
-        // The record names the process Sniper started, which a browser that
-        // relaunched itself has left behind; its lock names the one that carries on.
-        let still_running = read_owner(&path).is_some_and(|owner| {
-            process_runs_as(owner.pid, &owner.exe) || lock_holder(&path, &owner.exe).is_some()
-        });
-        if !recent && !still_running {
+        if !recent && !profile_is_held(&path) {
             remove_profile_with_retry(&path);
         }
     }
@@ -3868,6 +3884,61 @@ mod tests {
             let _ = fs::remove_dir_all(&alone);
         }
 
+        // ego relaunched a throwaway window twice in three days. The second time
+        // its lock was gone for 0.6 seconds, and the profile was deleted under
+        // the browser that was starting on it.
+        #[test]
+        fn waiting_out_a_successor_covers_its_own_relaunch() {
+            let shell = Path::new(SHELL);
+            let profile = scratch("twice");
+            let first = browser_process("1.2", &[]);
+            lock(&profile, &format!("host-{}", first.id()));
+            let began = std::time::Instant::now();
+            let second = {
+                let profile = profile.clone();
+                std::thread::spawn(move || {
+                    let mut first = first;
+                    first.wait().unwrap();
+                    std::thread::sleep(Duration::from_millis(1100));
+                    let mut second = browser_process("1.5", &[]);
+                    lock(&profile, &format!("host-{}", second.id()));
+                    second.wait().unwrap();
+                    began.elapsed()
+                })
+            };
+            wait_out_successor(&profile, shell, Duration::from_millis(1500));
+            let returned = began.elapsed();
+            let ended = second.join().unwrap();
+            assert!(
+                returned >= ended,
+                "returned after {returned:?}, and the last browser ended after {ended:?}"
+            );
+            let _ = fs::remove_dir_all(&profile);
+        }
+
+        // Chrome took 3.8 seconds from its exit to its successor's lock.
+        #[test]
+        fn a_successor_that_is_slow_to_take_the_lock_is_waited_for_while_it_starts() {
+            let shell = Path::new(SHELL);
+            let profile = scratch("slow");
+            let starting = held_browser(&flags(&profile, &[]));
+            let target = format!("host-{}", starting.id());
+            let appear = {
+                let profile = profile.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    lock(&profile, &target);
+                })
+            };
+            assert_eq!(
+                wait_for_successor_pid(&profile, shell, Duration::from_millis(200)),
+                Some(starting.id())
+            );
+            appear.join().unwrap();
+            drop(starting);
+            let _ = fs::remove_dir_all(&profile);
+        }
+
         // Runs the real watcher on a browser that lived `lived` and exited cleanly,
         // while a successor holds the profile for `successor_for` seconds.
         fn watch_a_throwaway(
@@ -4020,6 +4091,29 @@ mod tests {
             assert!(carried_on.exists(), "deleted under its running browser");
             assert!(!abandoned.exists(), "an abandoned profile is still swept");
             stop(successor);
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // What was left of that window: a browser on a profile it had made again
+        // for itself, with no record in it.
+        #[test]
+        fn the_sweep_leaves_a_throwaway_profile_that_lost_its_record_to_its_browser() {
+            let root = scratch("sweep-unrecorded");
+            let running = root.join("fresh-unrecorded");
+            fs::create_dir_all(&running).unwrap();
+            let browser = held_browser(&flags(&running, &[]));
+            lock(&running, &format!("host-{}", browser.id()));
+            let long_ago = std::time::SystemTime::now() - Duration::from_secs(600);
+            let backdate = || fs::File::open(&running).unwrap().set_modified(long_ago);
+
+            backdate().unwrap();
+            sweep_stale_fresh_profiles(&root);
+            assert!(running.exists(), "deleted under its running browser");
+
+            drop(browser);
+            backdate().unwrap();
+            sweep_stale_fresh_profiles(&root);
+            assert!(!running.exists(), "swept once the browser has ended");
             let _ = fs::remove_dir_all(&root);
         }
 
