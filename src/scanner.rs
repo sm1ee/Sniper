@@ -340,7 +340,16 @@ pub struct ScannerStore {
     config: RwLock<ScannerConfig>,
     seen: RwLock<HashSet<FindingDedupKey>>,
     clear_generation: AtomicU64,
+    revision: AtomicU64,
     rescanning: AtomicBool,
+}
+
+/// A number no list of findings had before, not even in an earlier run: a
+/// window that is still open compares the new list with the one it has.
+fn next_revision() -> u64 {
+    static LAST: LazyLock<AtomicU64> =
+        LazyLock::new(|| AtomicU64::new(chrono::Utc::now().timestamp_micros().max(0) as u64));
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Held while a rescan runs; dropping it lets the next one start.
@@ -362,6 +371,7 @@ impl ScannerStore {
             config: RwLock::new(ScannerConfig::default()),
             seen: RwLock::new(HashSet::new()),
             clear_generation: AtomicU64::new(0),
+            revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
         }
     }
@@ -405,6 +415,7 @@ impl ScannerStore {
                 seen.remove(&finding_dedup_key(&evicted));
             }
         }
+        self.revision.store(next_revision(), Ordering::Relaxed);
         let _ = self.events.send(summary);
         true
     }
@@ -444,6 +455,7 @@ impl ScannerStore {
         let mut entries = self.entries.write().await;
         let mut seen = self.seen.write().await;
         self.clear_generation.fetch_add(1, Ordering::AcqRel);
+        self.revision.store(next_revision(), Ordering::Relaxed);
         entries.clear();
         seen.clear();
     }
@@ -451,6 +463,7 @@ impl ScannerStore {
     pub async fn replace_all(&self, findings: Vec<ScannerFinding>) {
         let mut entries = self.entries.write().await;
         let mut seen = self.seen.write().await;
+        self.revision.store(next_revision(), Ordering::Relaxed);
         entries.clear();
         seen.clear();
         for finding in distinct_findings(findings)
@@ -464,6 +477,12 @@ impl ScannerStore {
 
     pub async fn count(&self) -> usize {
         self.entries.read().await.len()
+    }
+
+    /// The count, and a number that changes whenever the list does.
+    pub async fn count_and_revision(&self) -> (usize, u64) {
+        let entries = self.entries.read().await;
+        (entries.len(), self.revision.load(Ordering::Relaxed))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<FindingSummary> {
@@ -501,6 +520,7 @@ impl ScannerStore {
             config: RwLock::new(sanitize_scanner_config(config)),
             seen: RwLock::new(seen),
             clear_generation: AtomicU64::new(0),
+            revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
         }
     }
@@ -6743,6 +6763,30 @@ mod tests {
         let findings = store.list(None).await;
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].title, "Missing CSP");
+    }
+
+    #[tokio::test]
+    async fn the_revision_changes_with_the_list_and_only_then() {
+        let store = ScannerStore::new(10);
+        let first = finding("Missing CSP");
+        let mut seen = vec![store.count_and_revision().await];
+        store.push(first.clone()).await;
+        seen.push(store.count_and_revision().await);
+        assert!(!store.push(first.clone()).await);
+        assert_eq!(store.count_and_revision().await, seen[1]);
+        store.replace_all(vec![finding("Another")]).await;
+        seen.push(store.count_and_revision().await);
+        store.clear().await;
+        seen.push(store.count_and_revision().await);
+        // Another load of the session, or another run.
+        let loaded = ScannerStore::from_findings(10, vec![first]);
+        seen.push(loaded.count_and_revision().await);
+        let counts: Vec<_> = seen.iter().map(|(count, _)| *count).collect();
+        assert_eq!(counts, [0, 1, 1, 0, 1]);
+        let revisions: HashSet<_> = seen.iter().map(|(_, revision)| *revision).collect();
+        assert_eq!(revisions.len(), seen.len());
+        // A window reads it as a JavaScript number.
+        assert!(seen.iter().all(|(_, revision)| *revision < 1 << 53));
     }
 
     #[tokio::test]

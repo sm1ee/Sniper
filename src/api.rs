@@ -5074,6 +5074,7 @@ struct FindingsQuery {
 #[derive(Debug, Serialize)]
 struct FindingsCountResponse {
     count: usize,
+    revision: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5173,10 +5174,8 @@ async fn count_findings(
 ) -> Response {
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    Json(FindingsCountResponse {
-        count: session.scanner.count().await,
-    })
-    .into_response()
+    let (count, revision) = session.scanner.count_and_revision().await;
+    Json(FindingsCountResponse { count, revision }).into_response()
 }
 
 async fn get_finding(

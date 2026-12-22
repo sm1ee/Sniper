@@ -9024,12 +9024,12 @@ async function pollAuxiliaryData() {
   }
 
   if (state.activeTool === "proxy" && state.activeProxyTab === "findings") {
-    tasks.push(loadFindings());
+    tasks.push(pollFindings());
   } else if (shouldPollFindingsBadge(now)) {
     // HTTP history only needs the list when findings arrive, so its fallback
     // read keeps the badge's slow pace rather than Findings' every tick.
     const marksHistory = state.activeTool === "proxy" && state.activeProxyTab === "http-history" && state.httpShowFindings;
-    tasks.push(marksHistory ? loadFindings() : updateFindingsBadgeOnly());
+    tasks.push(marksHistory ? pollFindings() : updateFindingsBadgeOnly());
   }
 
   if (state.activeTool === "proxy" && state.activeProxyTab === "oast") {
@@ -12384,6 +12384,18 @@ async function loadFindings() {
   })();
   findingsLoadPromise = loadPromise;
   return findingsLoadPromise;
+}
+
+// The list can be megabytes, so a poll reads it only when it changed since the
+// last whole read. Its revision is asked for first: the list is then as new.
+let findingsPolled = "";
+async function pollFindings() {
+  const sessionId = currentSessionId();
+  const response = await fetch(sessionQueryPath("/api/findings/count", sessionId));
+  const { revision } = response.ok ? await response.json() : {};
+  const polled = [sessionId, findingsStateGeneration, revision].join();
+  if (sessionId !== currentSessionId() || (revision && polled === findingsPolled)) return;
+  if (await loadFindings() !== false) findingsPolled = polled;
 }
 
 async function updateFindingsBadgeOnly() {
