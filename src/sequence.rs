@@ -1463,20 +1463,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn variable_substitution_revalidates_target_override_before_replay() {
+    async fn a_variable_can_make_the_host_an_address_the_target_is_not() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         let upstream_handle = tokio::spawn(async move {
-            let (mut stream, _) = upstream.accept().await.unwrap();
-            let mut buffer = [0u8; 1024];
-            let _ = stream.read(&mut buffer).await.unwrap();
-            let body = b"host=127.0.0.1";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                String::from_utf8_lossy(body)
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            let mut received = String::new();
+            for _ in 0..2 {
+                let (mut stream, _) = upstream.accept().await.unwrap();
+                let mut buffer = [0u8; 1024];
+                let read = stream.read(&mut buffer).await.unwrap();
+                received = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let body = "host=192.0.2.1";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            received
         });
         let config = AppConfig {
             proxy_addr: "127.0.0.1:0".parse().unwrap(),
@@ -1541,8 +1545,8 @@ mod tests {
                     http_version: None,
                     target: Some(crate::model::RequestTargetOverride {
                         scheme: "http".to_string(),
-                        host: "example.test".to_string(),
-                        port: "80".to_string(),
+                        host: upstream_addr.ip().to_string(),
+                        port: upstream_addr.port().to_string(),
                     }),
                     request_text: None,
                     request_parse_error: None,
@@ -1555,16 +1559,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(run.status, SequenceRunStatus::Failed);
-        assert_eq!(run.step_results.len(), 2);
-        assert!(run.step_results[1]
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("request host is an IP address"));
-        assert_eq!(session.store.snapshot(Some(10)).await.len(), 1);
+        assert_eq!(run.status, SequenceRunStatus::Completed, "{run:?}");
+        assert_eq!(session.store.snapshot(Some(10)).await.len(), 2);
 
-        upstream_handle.await.unwrap();
+        let received = upstream_handle.await.unwrap();
+        assert!(received.contains("\r\nhost: 192.0.2.1\r\n"), "{received}");
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

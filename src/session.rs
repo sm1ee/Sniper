@@ -6886,12 +6886,12 @@ mod tests {
                         sequence: 1,
                         base_request: Some(EditableRequest {
                             scheme: "https".to_string(),
-                            host: " bad.example".to_string(),
+                            host: "bad.example".to_string(),
                             method: "GET".to_string(),
                             path: "/".to_string(),
                             headers: Vec::new(),
-                            body: String::new(),
-                            body_encoding: BodyEncoding::Utf8,
+                            body: "!!! not base64 !!!".to_string(),
+                            body_encoding: BodyEncoding::Base64,
                             preview_truncated: false,
                         }),
                         ..ReplayTabState::default()

@@ -14235,8 +14235,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 args.stdin,
             )
             .await?;
-            // As replay open does: a raw request takes --scheme as its own, which
-            // as an override would be refused for an IP address host.
+            // As replay open does: a raw request takes --scheme as its own.
             let normalized =
                 normalize_target_inputs(args.scheme.clone(), None, None, base_request.as_ref())?;
             adopt_target_scheme_for_uncaptured_request(
@@ -16644,9 +16643,8 @@ struct ReplayOpenInput {
 
 /// A request read from a file or stdin, or the placeholder `replay open` starts
 /// from, names no scheme of its own, so the scheme it is sent with is its scheme.
-/// Left at the parser's default, a different target scheme reads as an override,
-/// which the server refuses when the request's host is an IP address: plain HTTP to
-/// `127.0.0.1` could not be set up from the CLI at all. A captured request keeps the
+/// Left at the parser's default, a different target scheme reads as an override
+/// that nobody asked for. A captured request keeps the
 /// scheme it was captured with, and a scheme change on it stays an override.
 fn adopt_target_scheme_for_uncaptured_request(
     request: Option<&mut EditableRequest>,
@@ -17380,12 +17378,6 @@ fn replay_send_target_for_tab(
         let request_target = normalize_target_inputs(None, None, None, Some(request))?;
         if normalized_targets_equivalent(&stored_target, &request_target) {
             return Ok(None);
-        }
-        if strip_ipv6_brackets(&request_target.host)
-            .parse::<IpAddr>()
-            .is_ok()
-        {
-            bail!("Replay target override is not supported when the request host is an IP address");
         }
     }
     Ok(stored)
@@ -22261,7 +22253,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_send_target_rejects_ip_literal_request_host_override() {
+    fn replay_send_target_is_kept_for_an_address_as_request_host() {
         let request = EditableRequest {
             host: "127.0.0.1".to_string(),
             headers: vec![HeaderRecord {
@@ -22277,8 +22269,8 @@ mod tests {
             ..Default::default()
         };
 
-        let error = replay_send_target_for_tab(&tab, &request).unwrap_err();
-        assert!(error.to_string().contains("request host is an IP address"));
+        let target = replay_send_target_for_tab(&tab, &request).unwrap().unwrap();
+        assert_eq!(target.scheme, "http");
     }
 
     #[test]

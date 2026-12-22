@@ -483,9 +483,8 @@ lee formularios `-F`. No lee archivos locales, así que cualquier parte dada com
 `@file` o `<file` queda vacía.
 
 `--host`, `--port` y `--scheme` en `replay open` y `replay update` cambian el
-destino al que va la petición sin tocar su cabecera `Host:`. Si el host
-capturado es una dirección IP, como en toda esta guía, se rechazan con
-`Replay target override is not supported when the request host is an IP address`.
+destino al que va la petición sin tocar su cabecera `Host:`. Una petición cuyo
+`Host:` es una dirección IP llega a otro destino solo por HTTP/1.1.
 
 Una petición leída con `--request-file` o `--stdin` no tiene esquema propio.
 `--scheme`, o el esquema de una URL pasada a `--host`, lo fija y no cuenta como

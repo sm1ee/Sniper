@@ -1380,11 +1380,15 @@ async fn build_replay_client(
                 builder = builder.no_proxy();
             }
             if request_authority.host.parse::<IpAddr>().is_ok() {
-                bail!(
-                    "Replay target override is not supported when the request host is an IP address"
-                );
-            }
-            if target_authority.is_some() || !target.port.trim().is_empty() {
+                // An address is not looked up, so no lookup can lead it to the
+                // target. The URL names the target, and `Host` has the address
+                // (`build_replay_outbound_uri_authority`). HTTP/2 has one name
+                // for both, so it cannot say this.
+                if http_version == Some(Version::HTTP_2) {
+                    bail!("Over HTTP/2 a request whose host is an IP address goes to that address only. Send it over HTTP/1.1 to reach another target.");
+                }
+                builder = builder.http1_only();
+            } else if target_authority.is_some() || !target.port.trim().is_empty() {
                 let resolved_addrs = resolve_target_host(dial_host, target_port).await?;
                 builder = builder.resolve_to_addrs(&request_authority.host, &resolved_addrs);
             }
@@ -1494,6 +1498,10 @@ fn build_replay_outbound_uri_authority(
         .unwrap_or(default_port_for_scheme(&request.scheme)?);
     if dial_host.eq_ignore_ascii_case(&request_authority.host) && target_port == request_port {
         return Ok(None);
+    }
+    if request_authority.host.parse::<IpAddr>().is_ok() {
+        let target = build_authority_without_port(&dial_host);
+        return Ok(Some(format!("{target}:{target_port}")));
     }
     Ok(Some(build_authority_without_port(&request_authority.host)))
 }
@@ -13128,8 +13136,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_target_override_rejects_ip_literal_request_host() {
-        let request = editable_request("127.0.0.1:443");
+    async fn replay_target_override_over_http2_needs_a_name_as_request_host() {
+        let request = editable_request("192.0.2.1:443");
         let target = RequestTargetOverride {
             scheme: "https".to_string(),
             host: "127.0.0.2".to_string(),
@@ -13141,13 +13149,61 @@ mod tests {
             &Default::default(),
             &request,
             Some(&target),
-            None,
+            Some(Version::HTTP_2),
             REPLAY_TIMEOUTS,
         )
         .await
         .unwrap_err();
 
-        assert!(error.to_string().contains("request host is an IP address"));
+        assert!(error.to_string().contains("Send it over HTTP/1.1"));
+    }
+
+    // A Host header test: the server is the target's, the name it reads is not.
+    #[tokio::test]
+    async fn a_request_whose_host_is_an_address_reaches_another_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = tokio::spawn(async move {
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 4096];
+                let read = tokio::io::AsyncReadExt::read(&mut socket, &mut buffer)
+                    .await
+                    .unwrap();
+                received.push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                tokio::io::AsyncWriteExt::write_all(&mut socket, answer)
+                    .await
+                    .unwrap();
+            }
+            received
+        });
+        let (state, data_dir) = test_proxy_state("host-is-an-address");
+        for host in ["192.0.2.1", "[2001:db8::1]:8443"] {
+            let mut request = editable_request(host);
+            request.scheme = "http".to_string();
+            let target = RequestTargetOverride {
+                scheme: "http".to_string(),
+                host: "localhost".to_string(),
+                port: port.to_string(),
+            };
+            let record =
+                super::send_replay_request(state.clone(), request, Some(target), None, None)
+                    .await
+                    .unwrap();
+            assert_eq!((record.status, record.host.as_str()), (Some(200), host));
+        }
+        let received = received.await.unwrap();
+        assert!(
+            received[0].contains("\r\nhost: 192.0.2.1\r\n"),
+            "{received:?}"
+        );
+        assert!(
+            received[1].contains("\r\nhost: [2001:db8::1]:8443\r\n"),
+            "{received:?}"
+        );
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -13169,27 +13225,6 @@ mod tests {
         )
         .await
         .expect("equivalent target override should be treated as a no-op");
-    }
-
-    #[tokio::test]
-    async fn replay_target_override_rejects_bracketed_ipv6_request_host() {
-        let request = editable_request("[::1]:443");
-        let target = RequestTargetOverride {
-            scheme: "https".to_string(),
-            host: "::2".to_string(),
-            port: "9443".to_string(),
-        };
-
-        let _error = build_replay_client(
-            false,
-            &Default::default(),
-            &request,
-            Some(&target),
-            None,
-            REPLAY_TIMEOUTS,
-        )
-        .await
-        .unwrap_err();
     }
 
     #[test]
@@ -13258,17 +13293,17 @@ mod tests {
     }
 
     #[test]
-    fn replay_outbound_uri_authority_brackets_ipv6_without_port() {
-        let request = editable_request("[2001:db8::1]:8443");
+    fn replay_outbound_uri_authority_names_the_target_for_an_address() {
+        let request = editable_request("192.0.2.1:8443");
         let target = RequestTargetOverride {
             scheme: "https".to_string(),
-            host: "127.0.0.1".to_string(),
+            host: "::1".to_string(),
             port: "9443".to_string(),
         };
 
         let authority = build_replay_outbound_uri_authority(&request, Some(&target)).unwrap();
 
-        assert_eq!(authority.as_deref(), Some("[2001:db8::1]"));
+        assert_eq!(authority.as_deref(), Some("[::1]:9443"));
     }
 
     #[test]

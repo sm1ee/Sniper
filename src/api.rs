@@ -1543,7 +1543,9 @@ fn validate_editable_request_with(
     for header in &request.headers {
         validate_editable_header(header)?;
     }
-    validate_unique_host_header(&request.headers)?;
+    if !stored_draft {
+        validate_unique_host_header(&request.headers)?;
+    }
     // Still parsed unless a draft contains a template placeholder like {{var}}
     // in a Base64 body that will only decode after variable substitution.
     let body = match request.try_body_bytes() {
@@ -1932,10 +1934,6 @@ fn validate_request_target_override(
     validate_workspace_target_fields(&target.scheme, &target.host, &target.port)
 }
 
-fn request_has_target_validation_authority(request: &EditableRequest) -> bool {
-    !request.scheme.trim().is_empty() && !request.host.trim().is_empty()
-}
-
 pub(crate) fn validate_request_target_override_for_request(
     request: &EditableRequest,
     target: &RequestTargetOverride,
@@ -1966,7 +1964,7 @@ pub(crate) fn validate_request_target_override_for_request(
             effective_scheme,
         )?)
     };
-    let target_port = replay_validation_target_port(
+    replay_validation_target_port(
         target.port.trim(),
         effective_scheme,
         target_authority
@@ -1974,30 +1972,10 @@ pub(crate) fn validate_request_target_override_for_request(
             .and_then(|authority| authority.port)
             .or(request_authority.port),
     )?;
-    let request_port = request_authority
-        .port
-        .unwrap_or(default_replay_validation_port(request_scheme)?);
-    let dial_host = target_authority
-        .as_ref()
-        .map(|authority| authority.host.as_str())
-        .unwrap_or(request_authority.host.as_str());
-    if effective_scheme.eq_ignore_ascii_case(request_scheme)
-        && dial_host.eq_ignore_ascii_case(&request_authority.host)
-        && target_port == request_port
-    {
-        return Ok(());
-    }
-    if request_authority.host.parse::<IpAddr>().is_ok() {
-        return Err(
-            "Replay target override is not supported when the request host is an IP address"
-                .to_string(),
-        );
-    }
     Ok(())
 }
 
 struct ReplayValidationAuthority {
-    host: String,
     port: Option<u16>,
 }
 
@@ -2007,12 +1985,10 @@ fn parse_replay_validation_authority(
 ) -> std::result::Result<ReplayValidationAuthority, String> {
     let parsed = url::Url::parse(&format!("{scheme}://{authority}"))
         .map_err(|_| format!("failed to parse authority {authority}"))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "authority is missing a valid host".to_string())?
-        .to_string();
+    if parsed.host_str().is_none() {
+        return Err("authority is missing a valid host".to_string());
+    }
     Ok(ReplayValidationAuthority {
-        host,
         port: parsed.port(),
     })
 }
@@ -2302,17 +2278,6 @@ pub(crate) fn validate_workspace_state(
         }
         validate_workspace_target_fields(&tab.target_scheme, &tab.target_host, &tab.target_port)
             .map_err(|error| format!("invalid replay target: {error}"))?;
-        if let Some(request) = &tab.base_request {
-            let target = RequestTargetOverride {
-                scheme: tab.target_scheme.clone(),
-                host: tab.target_host.clone(),
-                port: tab.target_port.clone(),
-            };
-            if request_has_target_validation_authority(request) {
-                validate_request_target_override_for_request(request, &target)
-                    .map_err(|error| format!("invalid replay target: {error}"))?;
-            }
-        }
         for entry in &tab.history_entries {
             add_workspace_text_bytes(
                 &mut stored_bytes_total,
@@ -2327,13 +2292,12 @@ pub(crate) fn validate_workspace_state(
                 MAX_WORKSPACE_TEXT_FIELD_BYTES,
             )?;
             if let Some(request) = &entry.request {
-                // Lenient on the path, exactly like the tab's base request above.
-                // A history entry is stored traffic; a placeholder like
-                // `?id=<VICTIM_ID>` in one of them must not fail the *whole*
-                // workspace save, which wedges every later save (and every other
-                // tab) until the offending entry is gone. The path is checked
-                // strictly at send time, where it belongs.
-                validate_editable_request_with(request, true)
+                // Lenient, exactly like the tab's base request above. A history
+                // entry is what was sent or refused; one that cannot be sent
+                // must not fail the *whole* workspace save, which wedges every
+                // later save (and every other tab) until the offending entry is
+                // gone. It is checked strictly at send time, where that belongs.
+                validate_workspace_draft_request(request)
                     .map_err(|error| format!("invalid replay history request: {error}"))?;
                 add_workspace_json_bytes(
                     &mut stored_bytes_total,
@@ -2356,15 +2320,6 @@ pub(crate) fn validate_workspace_state(
                 &entry.target_port,
             )
             .map_err(|error| format!("invalid replay history target: {error}"))?;
-            if let Some(request) = &entry.request {
-                let target = RequestTargetOverride {
-                    scheme: entry.target_scheme.clone(),
-                    host: entry.target_host.clone(),
-                    port: entry.target_port.clone(),
-                };
-                validate_request_target_override_for_request(request, &target)
-                    .map_err(|error| format!("invalid replay history target: {error}"))?;
-            }
         }
     }
     if let Some(active_tab_id) = snapshot.replay.active_tab_id.as_deref() {
@@ -2383,16 +2338,8 @@ pub(crate) fn validate_workspace_state(
         )?;
     }
     if let Some(target) = &snapshot.fuzzer.target {
-        let target_result = if let Some(request) = &snapshot.fuzzer.base_request {
-            if !request_has_target_validation_authority(request) {
-                validate_request_target_override(target)
-            } else {
-                validate_request_target_override_for_request(request, target)
-            }
-        } else {
-            validate_request_target_override(target)
-        };
-        target_result.map_err(|error| format!("invalid fuzzer target: {error}"))?;
+        validate_request_target_override(target)
+            .map_err(|error| format!("invalid fuzzer target: {error}"))?;
     }
     if let Some(authority) = snapshot.fuzzer.target_request_authority.as_deref() {
         validate_fuzzer_target_request_authority(authority, snapshot.fuzzer.base_request.as_ref())
@@ -2514,30 +2461,16 @@ fn validate_workspace_string_bytes(
     Ok(())
 }
 
+/// What a stored draft has to fulfil: only that it can be read back. Whether it
+/// can be sent is asked when it is. A Host such as `a.example.com:99999` or a
+/// header name with a space is what a tester writes on purpose; the send refuses
+/// it, and the tab's history keeps the refusal. Refusing it here as well failed
+/// the save of the whole workspace, and with it every later save and send.
 fn validate_workspace_draft_request(request: &EditableRequest) -> std::result::Result<(), String> {
-    if !request.host.trim().is_empty() {
-        return validate_editable_request_with(request, true);
+    let has_template = request.body.contains("{{") && request.body.contains("}}");
+    if request.try_body_bytes().is_err() && !has_template {
+        return Err("request body is not valid base64".to_string());
     }
-    if request.host.trim() != request.host {
-        return Err("draft request host must not include whitespace".to_string());
-    }
-    if !request.scheme.trim().is_empty() {
-        validate_http_scheme_field(&request.scheme, "request scheme")?;
-    }
-    if !request.path.trim().is_empty() {
-        validate_editable_request_path_with(&request.path, true)?;
-    }
-    if !request.method.trim().is_empty() {
-        validate_http_method(&request.method)?;
-    }
-    for header in &request.headers {
-        validate_editable_header(header)?;
-    }
-    request
-        .try_body_bytes()
-        .map_err(|_| "request body is not valid base64".to_string())?;
-    // Same reasoning as validate_editable_request_with: framing is a send-time
-    // concern, and enforcing it here wedges the whole workspace save.
     Ok(())
 }
 
@@ -12735,11 +12668,6 @@ mod tests {
         let send_error = super::validate_runnable_editable_request(&request)
             .expect_err("an unfinished path must not be sendable");
         assert!(send_error.contains("invalid request path"), "{send_error}");
-
-        // Structural breakage is still rejected even in a draft.
-        let mut controlled = request.clone();
-        controlled.path = "/user\u{7}/info".to_string();
-        assert!(super::validate_workspace_draft_request(&controlled).is_err());
     }
 
     // The same lesson as the placeholder path above, for the body. Seeding a
@@ -12813,9 +12741,10 @@ mod tests {
             "a placeholder in a stored history entry must not fail the workspace save"
         );
 
-        // And a genuinely malformed history path is still refused.
+        // And a body that cannot be read back is still refused.
         let mut broken = poisoned;
-        broken.path = "/user\u{7}/info".to_string();
+        broken.body_encoding = BodyEncoding::Base64;
+        broken.body = "!!! not base64 !!!".to_string();
         snapshot.replay.tabs[0].history_entries[0].request = Some(broken);
         assert!(super::validate_workspace_state(&snapshot).is_err());
     }
@@ -15891,42 +15820,6 @@ mod tests {
     }
 
     #[test]
-    fn sequence_validation_rejects_ip_request_host_target_override() {
-        let request = crate::model::EditableRequest {
-            scheme: "https".to_string(),
-            host: "127.0.0.1:443".to_string(),
-            method: "GET".to_string(),
-            path: "/".to_string(),
-            headers: Vec::new(),
-            body: String::new(),
-            body_encoding: BodyEncoding::Utf8,
-            preview_truncated: false,
-        };
-        let definition = SequenceDefinition {
-            id: uuid::Uuid::new_v4(),
-            name: "test".to_string(),
-            steps: vec![SequenceStep {
-                id: uuid::Uuid::new_v4(),
-                label: "bad target".to_string(),
-                request,
-                source_transaction_id: None,
-                http_version: None,
-                target: Some(RequestTargetOverride {
-                    scheme: "https".to_string(),
-                    host: "127.0.0.2".to_string(),
-                    port: "9443".to_string(),
-                }),
-                request_text: None,
-                request_parse_error: None,
-                extractions: Vec::new(),
-            }],
-        };
-
-        let error = super::validate_sequence_definition(&definition).unwrap_err();
-        assert!(error.contains("request host is an IP address"));
-    }
-
-    #[test]
     fn replay_target_validation_rejects_ambiguous_hosts() {
         for target in [
             RequestTargetOverride {
@@ -16091,85 +15984,64 @@ mod tests {
         assert!(super::validate_workspace_state(&snapshot).is_err());
     }
 
+    // A request the server refused stays in its tab and in the tab's history.
+    // Refusing to store it stopped every save of the session, and Replay saves
+    // before it sends: no tab could send any more.
     #[test]
-    fn workspace_validation_rejects_ip_request_host_replay_target_override() {
+    fn workspace_validation_stores_a_request_that_cannot_be_sent() {
+        let header = |name: &str, value: &str| HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let mut two_hosts = test_editable_request("/");
+        two_hosts.headers = vec![
+            header("Host", "a.example.com"),
+            header("Host", "b.example.com"),
+        ];
+        let mut odd_header = test_editable_request("/");
+        odd_header.headers = vec![header("X A", "b"), header("X-B", "\u{7}")];
+        let mut refused = vec![two_hosts, odd_header];
+        for host in [
+            "",
+            "a.example.com:99999",
+            "user@a.example.com",
+            "a/b",
+            "::1",
+        ] {
+            let mut request = test_editable_request("/");
+            request.host = host.to_string();
+            refused.push(request);
+        }
+        for path in ["/a#b", "/user\u{7}/info", "a"] {
+            refused.push(test_editable_request(path));
+        }
         let mut snapshot = WorkspaceStateSnapshot::default();
-        snapshot.replay.tabs.push(ReplayTabState {
-            id: "ip-target".to_string(),
-            sequence: 1,
-            base_request: Some(EditableRequest {
+        for (index, request) in refused.into_iter().enumerate() {
+            assert!(super::validate_runnable_editable_request(&request).is_err());
+            snapshot.fuzzer.base_request = Some(request.clone());
+            snapshot.fuzzer.target = Some(RequestTargetOverride {
                 scheme: "https".to_string(),
-                host: "127.0.0.1:443".to_string(),
-                method: "GET".to_string(),
-                path: "/".to_string(),
-                headers: Vec::new(),
-                body: String::new(),
-                body_encoding: BodyEncoding::Utf8,
-                preview_truncated: false,
-            }),
-            target_scheme: "https".to_string(),
-            target_host: "127.0.0.2".to_string(),
-            target_port: "9443".to_string(),
-            ..ReplayTabState::default()
-        });
-
-        let error = super::validate_workspace_state(&snapshot).unwrap_err();
-        assert!(error.contains("request host is an IP address"));
-    }
-
-    #[test]
-    fn workspace_validation_rejects_ip_request_host_scheme_only_replay_target() {
-        let mut snapshot = WorkspaceStateSnapshot::default();
-        snapshot.replay.tabs.push(ReplayTabState {
-            id: "ip-target".to_string(),
-            sequence: 1,
-            base_request: Some(EditableRequest {
-                scheme: "https".to_string(),
-                host: "127.0.0.1".to_string(),
-                method: "GET".to_string(),
-                path: "/".to_string(),
-                headers: Vec::new(),
-                body: String::new(),
-                body_encoding: BodyEncoding::Utf8,
-                preview_truncated: false,
-            }),
-            target_scheme: "http".to_string(),
-            target_host: String::new(),
-            target_port: String::new(),
-            ..ReplayTabState::default()
-        });
-
-        let error = super::validate_workspace_state(&snapshot).unwrap_err();
-        assert!(error.contains("request host is an IP address"));
-    }
-
-    #[test]
-    fn workspace_validation_rejects_ip_request_host_replay_history_target_override() {
-        let mut snapshot = WorkspaceStateSnapshot::default();
-        snapshot.replay.tabs.push(ReplayTabState {
-            id: "history-target".to_string(),
-            sequence: 1,
-            history_entries: vec![ReplayHistoryEntryState {
-                request: Some(EditableRequest {
-                    scheme: "https".to_string(),
-                    host: "127.0.0.1:443".to_string(),
-                    method: "GET".to_string(),
-                    path: "/".to_string(),
-                    headers: Vec::new(),
-                    body: String::new(),
-                    body_encoding: BodyEncoding::Utf8,
-                    preview_truncated: false,
-                }),
+                host: "127.0.0.2".to_string(),
+                port: "9443".to_string(),
+            });
+            snapshot.replay.tabs.push(ReplayTabState {
+                id: format!("tab-{index}"),
+                sequence: index + 1,
+                base_request: Some(request.clone()),
                 target_scheme: "https".to_string(),
                 target_host: "127.0.0.2".to_string(),
                 target_port: "9443".to_string(),
-                ..ReplayHistoryEntryState::default()
-            }],
-            ..ReplayTabState::default()
-        });
-
-        let error = super::validate_workspace_state(&snapshot).unwrap_err();
-        assert!(error.contains("request host is an IP address"));
+                history_entries: vec![ReplayHistoryEntryState {
+                    request: Some(request),
+                    target_scheme: "https".to_string(),
+                    target_host: "127.0.0.2".to_string(),
+                    target_port: "9443".to_string(),
+                    ..ReplayHistoryEntryState::default()
+                }],
+                ..ReplayTabState::default()
+            });
+            super::validate_workspace_state(&snapshot).unwrap();
+        }
     }
 
     #[test]
@@ -17757,30 +17629,6 @@ mod tests {
         let error = super::validate_workspace_state(&snapshot).unwrap_err();
 
         assert!(error.contains("invalid fuzzer target request authority"));
-    }
-
-    #[test]
-    fn workspace_validation_rejects_ip_request_host_fuzzer_target_override() {
-        let mut snapshot = WorkspaceStateSnapshot::default();
-        snapshot.fuzzer.base_request = Some(EditableRequest {
-            scheme: "https".to_string(),
-            host: "127.0.0.1:443".to_string(),
-            method: "GET".to_string(),
-            path: "/fuzz".to_string(),
-            headers: Vec::new(),
-            body: String::new(),
-            body_encoding: BodyEncoding::Utf8,
-            preview_truncated: false,
-        });
-        snapshot.fuzzer.target = Some(RequestTargetOverride {
-            scheme: "https".to_string(),
-            host: "127.0.0.2".to_string(),
-            port: "9443".to_string(),
-        });
-
-        let error = super::validate_workspace_state(&snapshot).unwrap_err();
-
-        assert!(error.contains("request host is an IP address"));
     }
 
     #[test]
@@ -24890,63 +24738,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_send_rejects_ip_request_host_target_override_before_sending() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "sniper-test-replay-send-ip-target-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let config = AppConfig {
-            proxy_addr: "127.0.0.1:0".parse().unwrap(),
-            ui_addr: "127.0.0.1:0".parse().unwrap(),
-            max_entries: 100,
-            max_transaction_entries: 100,
-            body_preview_bytes: 4096,
-            data_dir: data_dir.clone(),
-        };
-        let state = Arc::new(AppState::new(config).unwrap());
-        let session = state.session().await;
-
-        let response = super::send_replay(
-            State(state.clone()),
-            HeaderMap::new(),
-            Json(super::ReplaySendPayload {
-                session_id: Some(session.id()),
-                expected_active_session_id: None,
-                expected_workspace_revision: None,
-                request: EditableRequest {
-                    scheme: "https".to_string(),
-                    host: "127.0.0.1".to_string(),
-                    method: "GET".to_string(),
-                    path: "/".to_string(),
-                    headers: Vec::new(),
-                    body: String::new(),
-                    body_encoding: BodyEncoding::Utf8,
-                    preview_truncated: false,
-                },
-                target: Some(RequestTargetOverride {
-                    scheme: "http".to_string(),
-                    host: String::new(),
-                    port: String::new(),
-                }),
-                source_transaction_id: None,
-                http_version: None,
-            }),
-        )
-        .await;
-
-        assert_eq!(response.status(), super::StatusCode::BAD_REQUEST);
-        let body = response_body_json(response).await;
-        assert!(body
-            .get("error")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .contains("request host is an IP address"));
-        assert!(session.store.snapshot(Some(10)).await.is_empty());
-
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[tokio::test]
     async fn replay_send_rejects_preview_truncated_request_before_sending() {
         let data_dir = std::env::temp_dir().join(format!(
             "sniper-test-replay-send-truncated-{}",
@@ -25388,9 +25179,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fuzzer_run_never_sends_a_payload_that_makes_the_host_an_ip_address() {
+    async fn fuzzer_run_never_sends_a_payload_that_makes_the_host_invalid() {
         let data_dir = std::env::temp_dir().join(format!(
-            "sniper-test-fuzzer-expanded-ip-target-{}",
+            "sniper-test-fuzzer-expanded-host-{}",
             uuid::Uuid::new_v4()
         ));
         let config = AppConfig {
@@ -25423,7 +25214,7 @@ mod tests {
                     body_encoding: BodyEncoding::Utf8,
                     preview_truncated: false,
                 },
-                payloads: vec!["127.0.0.1".to_string()],
+                payloads: vec!["a/b".to_string()],
                 source_transaction_id: None,
                 http_version: None,
                 target: Some(RequestTargetOverride {
@@ -25442,7 +25233,7 @@ mod tests {
         let attack = wait_for_fuzzer_attack_end(&session, started.id).await;
         let note = attack.results[0].note.as_deref().unwrap_or_default();
         assert!(note.starts_with("Not sent:"), "{note}");
-        assert!(note.contains("request host is an IP address"), "{note}");
+        assert!(note.contains("invalid request host"), "{note}");
         assert_eq!(attack.results[0].transaction_id, None);
         assert!(session.store.snapshot(Some(10)).await.is_empty());
 

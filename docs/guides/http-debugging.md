@@ -456,9 +456,8 @@ character per byte in Replay and Intercept, as Burp's Raw view shows it. Change
 does not read local files, so a part given as `@file` or `<file` stays empty.
 
 `--host`, `--port` and `--scheme` on `replay open` and `replay update` change
-where the request goes without touching its `Host:` header. If the captured host
-is an IP address, as everywhere in this guide, they are refused with
-`Replay target override is not supported when the request host is an IP address`.
+where the request goes without touching its `Host:` header. A request whose
+`Host:` is an IP address reaches another target over HTTP/1.1 only.
 
 A request read with `--request-file` or `--stdin` has no scheme of its own.
 `--scheme`, or the scheme of a URL given to `--host`, sets it and is not an

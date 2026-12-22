@@ -293,7 +293,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 对于 multipart 文件上传等非文本正文，Replay 和 Intercept 会按每字节一个字符显示（与 Burp 的 Raw 视图一致）。原地修改 `filename="a.png"`，其余未动字节会原封不动发出。空白 Replay 标签页和标签菜单中的 **Import cURL** 支持解析 `-F` 表单；它不读取本地文件，因此 `@file` 或 `<file` 形式的分段内容会保持为空。
 
-在 `replay open` 和 `replay update` 上传入 `--host`、`--port`、`--scheme` 可在不改动请求 `Host:` 头的情况下修改连接目的地。若捕获请求的主机是 IP 地址（如本指南所有示例），目标覆盖会被拒绝并报错 `Replay target override is not supported when the request host is an IP address`。
+在 `replay open` 和 `replay update` 上传入 `--host`、`--port`、`--scheme` 可在不改动请求 `Host:` 头的情况下修改连接目的地。`Host:` 为 IP 地址的请求只能通过 HTTP/1.1 发往其他目标。
 
 通过 `--request-file` 或 `--stdin` 读入的请求本身不含协议方案（scheme）。此时传入 `--scheme`，或给 `--host` 传入带协议的 URL，只是补全协议而非覆盖目标。只要 `--host` 和 `--port` 与请求中的 `Host:` 头一致，这类请求就可以通过明文 HTTP 发往 `127.0.0.1`。
 

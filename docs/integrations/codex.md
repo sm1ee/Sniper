@@ -78,8 +78,7 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 
 **"Open that request in Replay and send it again."** `replay open` returns a
 tab `id` for `replay send`. A target override changes only the connection
-target, not the `Host:` header in the request text. It is refused when the
-captured request's host is an IP address.
+target, not the `Host:` header in the request text.
 
 Findings and event logs are read-only: `findings list`,
 `findings get --id <uuid>`, `findings count` and `event-log list` need no

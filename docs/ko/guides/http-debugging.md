@@ -293,7 +293,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 멀티파트 파일 업로드 같은 바이너리 본문은 Replay와 Intercept에서 Burp Raw 뷰처럼 1바이트당 1문자로 보인다. `filename="a.png"`만 고치면 건드리지 않은 바이트는 그대로 전송된다. 빈 Replay 탭과 탭 메뉴의 **Import cURL**은 `-F` 폼을 읽지만 로컬 파일은 읽지 않으므로 `@file`이나 `<file` 파트는 비어 있다.
 
-`replay open`과 `replay update`의 `--host`, `--port`, `--scheme`은 요청 원문의 `Host:` 헤더를 건드리지 않고 연결 대상만 바꾼다. 캡처된 호스트가 IP 주소일 때는 `Replay target override is not supported when the request host is an IP address` 오류로 거절된다.
+`replay open`과 `replay update`의 `--host`, `--port`, `--scheme`은 요청 원문의 `Host:` 헤더를 건드리지 않고 연결 대상만 바꾼다. `Host:`가 IP 주소인 요청은 HTTP/1.1로만 다른 대상에 보낼 수 있다.
 
 `--request-file`이나 `--stdin`으로 읽은 요청에는 스킴이 없다. 이때 `--scheme`이나 `--host` URL의 스킴은 오버라이드가 아니라 스킴 지정으로 처리되므로, `--host`와 `--port`가 `Host:` 헤더와 일치하면 `127.0.0.1` 평문 HTTP로도 보낼 수 있다.
 

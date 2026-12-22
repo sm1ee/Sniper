@@ -293,7 +293,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 マルチパートアップロードのファイルなど非テキストボディは、ReplayとInterceptでBurpのRawビューと同様に1バイト1文字として表示されます。`filename="a.png"` などを直接書き換えても、触れていないバイトはそのまま送信されます。空のReplayタブやタブメニューの **Import cURL** は `-F` フォームを読み取りますが、ローカルファイルは読まないため `@file` や `<file` で指定されたパートは空になります。
 
-`replay open` や `replay update` の `--host`、`--port`、`--scheme` は、`Host:` ヘッダーを変えずに送信先だけを変更します。このガイドのように元のホストがIPアドレスの場合は `Replay target override is not supported when the request host is an IP address` で拒否されます。
+`replay open` や `replay update` の `--host`、`--port`、`--scheme` は、`Host:` ヘッダーを変えずに送信先だけを変更します。`Host:` がIPアドレスのリクエストを別の送信先へ送れるのはHTTP/1.1だけです。
 
 `--request-file` や `--stdin` で読み込むリクエストにはスキームが含まれません。`--scheme` または `--host` に渡したURLのスキームでそれを指定でき、これはターゲット上書きとは見なされません。`--host` と `--port` がリクエストの `Host:` ヘッダーと一致していれば、`127.0.0.1` への平文HTTP送信も可能です。
 
