@@ -29,6 +29,8 @@ pub const MAX_CONNECTIONS: usize = 256;
 /// to the hosts left alone, and they must not crowd out listeners' connections.
 pub const MAX_PASSTHROUGH_RECORDS: usize = MAX_CONNECTIONS / 4;
 pub const MAX_ACTIVE: usize = 32;
+const ACCEPT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
+const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 pub const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 pub const MAX_CHUNKS: usize = 4096;
 // Base64 of a full capture, chunk metadata, and intercept previews, with room.
@@ -2266,8 +2268,8 @@ impl TcpCapture {
             settings.local_port
         );
         let mut running = self.running.lock().await;
-        // A listener can exit on accept failure without an explicit stop. Reap
-        // only completed owners, under the same lock used for start/stop, so
+        // A stop cancelled while it waited leaves its worker here. Reap only
+        // completed owners, under the same lock used for start/stop, so
         // concurrent starts cannot overlap or detach an in-flight shutdown.
         running.retain(|_, worker| !worker.task.is_finished());
         anyhow::ensure!(
@@ -2479,6 +2481,7 @@ impl TcpCapture {
     ) {
         let mut tasks = JoinSet::new();
         let (children_stop, children_receiver) = watch::channel(false);
+        let mut accept_retry_delay = ACCEPT_RETRY_INITIAL_DELAY;
         // Occupied admission slots of every listener, including tasks finishing
         // persistence; each listener admits at most MAX_ACTIVE of its own.
         loop {
@@ -2489,7 +2492,29 @@ impl TcpCapture {
                     self.active_count.fetch_sub(1, Ordering::Relaxed);
                 },
                 accepted = listener.accept(), if tasks.len() < MAX_ACTIVE => {
-                    let Ok((client, peer)) = accepted else { break; };
+                    let (client, peer) = match accepted {
+                        Ok(accepted) => {
+                            accept_retry_delay = ACCEPT_RETRY_INITIAL_DELAY;
+                            accepted
+                        }
+                        Err(error) => {
+                            // The process can be out of descriptors for a moment, as for
+                            // the proxy's listener. Ending here would cut every connection
+                            // this one carries and leave its port closed.
+                            tracing::warn!(
+                                ?error,
+                                retry_delay_ms = accept_retry_delay.as_millis(),
+                                "TCP relay accept failed; retrying"
+                            );
+                            tokio::select! {
+                                biased;
+                                _ = stop.changed() => break,
+                                _ = tokio::time::sleep(accept_retry_delay) => {}
+                            }
+                            accept_retry_delay = (accept_retry_delay * 2).min(ACCEPT_RETRY_MAX_DELAY);
+                            continue;
+                        }
+                    };
                     // IPv4 on a dual-stack socket arrives v4-mapped; record it as IPv4.
                     let peer = std::net::SocketAddr::new(peer.ip().to_canonical(), peer.port());
                     if settings.remote && !client_allowed(peer.ip(), &settings.allowed_clients) {
@@ -4809,7 +4834,7 @@ mod tests {
             ..Default::default()
         };
         let (stop, _receiver) = watch::channel(false);
-        // Model the completed owner left behind when serve exits on accept failure.
+        // Model the completed owner a cancelled stop left behind.
         let task = tokio::spawn(async {});
         tokio::time::timeout(Duration::from_secs(5), async {
             while !task.is_finished() {
@@ -4835,6 +4860,77 @@ mod tests {
         assert!(capture.status().await.enabled);
         capture.stop().await.unwrap();
         assert!(capture.running.lock().await.is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_moment_without_file_descriptors_does_not_end_a_listener() {
+        // The limit is the whole process's, so it is lowered in one that runs
+        // this test alone.
+        if std::env::var_os("SNIPER_TCP_TEST_DESCRIPTORS").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tcp_capture::tests::a_moment_without_file_descriptors_does_not_end_a_listener",
+                    "--nocapture",
+                ])
+                .env("SNIPER_TCP_TEST_DESCRIPTORS", "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        // The soft limit to go back to.
+        fn limit_descriptors(to: libc::rlim_t) -> libc::rlim_t {
+            unsafe {
+                let mut limit = std::mem::zeroed::<libc::rlimit>();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                let before = std::mem::replace(&mut limit.rlim_cur, to);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+                before
+            }
+        }
+        #[tokio::main(flavor = "current_thread")]
+        async fn run() {
+            let (capture, port) = relaying().await;
+            let address = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let mut open = send_to(port, b"before").await;
+            assert_eq!(read_back(&mut open, 6).await, b"before");
+            // Made while there were descriptors and connected when there are
+            // none, so that only the accept lacks one. macOS drops a connection
+            // it could not accept and Linux keeps it, so each try needs its own.
+            let mut waiting =
+                std::array::from_fn::<_, 6, _>(|_| tokio::net::TcpSocket::new_v4().unwrap())
+                    .into_iter();
+
+            let limit = limit_descriptors(0);
+            let refused = waiting.next().unwrap().connect(address).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let running = capture.status().await.listeners[0].running;
+            limit_descriptors(limit);
+            assert!(running, "the listener ended with the failed accept");
+            open.write_all(b"still").await.unwrap();
+            assert_eq!(read_back(&mut open, 5).await, b"still");
+            assert_eq!(echo_through(port, b"after").await, b"after");
+            drop((open, refused));
+            while capture.status().await.active_count > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            // Enough failures for the wait between two tries to have grown.
+            let limit = limit_descriptors(0);
+            let mut refused = Vec::new();
+            for socket in waiting {
+                refused.push(socket.connect(address).await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            let stopped = tokio::time::timeout(Duration::from_millis(300), capture.stop()).await;
+            limit_descriptors(limit);
+            stopped
+                .expect("a stop does not wait for the next try")
+                .unwrap();
+            std::fs::remove_dir_all(&capture.directory).unwrap();
+        }
+        run();
     }
     #[tokio::test]
     async fn start_does_not_reap_an_unfinished_worker_after_cancelled_stop() {
