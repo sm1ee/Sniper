@@ -335,8 +335,8 @@ pub struct BrowserSettingsSnapshot {
     /// must be dropped, not fail the parse and discard every other setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preferred: Option<String>,
-    /// A browser starts with the newest sign-ins among Sniper's browsers of
-    /// the same kind; see `LaunchContext::share_sign_ins`.
+    /// A browser starts with the sign-ins of all of Sniper's browsers of the
+    /// same kind; see `LaunchContext::share_sign_ins`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub share_sign_ins: bool,
 }

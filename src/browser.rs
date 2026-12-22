@@ -736,10 +736,10 @@ pub struct LaunchContext<'a> {
     /// session with its own port. It is the way in from another machine, so
     /// whether a driver port may be opened is read from it.
     pub main_proxy_addr: SocketAddr,
-    /// A browser starts with the cookies of whichever of Sniper's browsers of
-    /// the same kind saved them last, so signing in once, in any of them,
-    /// serves every session. Off unless the user chose it: testing as two
-    /// users needs the browsers kept apart.
+    /// A browser starts with the cookies of all of Sniper's browsers of the
+    /// same kind, so signing in once, in any of them, serves every session.
+    /// Off unless the user chose it: testing as two users needs the browsers
+    /// kept apart.
     pub share_sign_ins: bool,
 }
 
@@ -792,8 +792,8 @@ pub struct LaunchedBrowser {
     pub color: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color_name: Option<&'static str>,
-    /// The browser started with the newest cookies among Sniper's browsers of
-    /// the same kind, as they were on disk then.
+    /// The browser started with cookies of Sniper's other browsers of the same
+    /// kind, as they were on disk then.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sign_ins_copied: bool,
     /// What an agent needs to drive it. Absent when the driver has nothing to offer
@@ -1123,20 +1123,16 @@ async fn launch_at(
                 };
                 // Here, once no browser holds the profile: one that runs has
                 // the files open, and the copy would be lost when it quits.
-                let from = if ctx.share_sign_ins && !request.fresh {
-                    newest_sign_ins(&profiles_root, kind, &profile)
-                } else {
-                    None
-                };
-                let sign_ins_copied = from.is_some_and(|from| {
-                    copy_sign_ins(&from, &profile).unwrap_or_else(|error| {
-                        warnings.push(format!(
-                            "could not copy the sign-ins of another {} profile: {error}",
-                            kind.name()
-                        ));
-                        false
-                    })
-                });
+                let sign_ins_copied = ctx.share_sign_ins
+                    && !request.fresh
+                    && share_sign_ins(&signed_in_profiles(&profiles_root, kind), &profile)
+                        .unwrap_or_else(|error| {
+                            warnings.push(format!(
+                                "could not copy the sign-ins of another {} profile: {error}",
+                                kind.name()
+                            ));
+                            false
+                        });
                 let own_port = driver.own_port();
                 // Guard `own_port` before spawning so remote proxy clients
                 // cannot reach it during the `read_port` wait window.
@@ -1587,9 +1583,9 @@ fn paint_profile(profile: &Path, color: u32) -> io::Result<()> {
     crate::platform::rename(&temporary, &path)
 }
 
-/// Where in a profile its cookies are kept: `Default/Network` on Windows,
-/// where Chromium moved them so its network service can run sandboxed, and
-/// `Default` elsewhere.
+/// Where in a profile its cookies are kept: `Default/Network` where Chromium
+/// moved them so its network service can run sandboxed (Windows, and macOS in
+/// newer versions), `Default` elsewhere.
 fn cookie_store(profile: &Path) -> Option<PathBuf> {
     let default = PathBuf::from("Default");
     [default.join("Network"), default]
@@ -1597,11 +1593,10 @@ fn cookie_store(profile: &Path) -> Option<PathBuf> {
         .find(|dir| profile.join(dir).join("Cookies").is_file())
 }
 
-/// The profile whose sign-ins a browser about to start on `profile` takes:
-/// of the main and the session profiles of `kind`, the one whose browser
-/// saved its cookies last. None when that is `profile` itself. A throwaway
-/// profile is clean on purpose, so it is never one.
-fn newest_sign_ins(profiles_root: &Path, kind: BrowserKind, profile: &Path) -> Option<PathBuf> {
+/// The profiles of `kind` that hold cookies, the one whose browser saved them
+/// last first: the main one and each session's. A throwaway profile is clean
+/// on purpose, so it is never one.
+fn signed_in_profiles(profiles_root: &Path, kind: BrowserKind) -> Vec<PathBuf> {
     let saved = |profile: &Path| {
         let store = profile.join(cookie_store(profile)?);
         ["Cookies", "Cookies-journal", "Cookies-wal"]
@@ -1615,13 +1610,114 @@ fn newest_sign_ins(profiles_root: &Path, kind: BrowserKind, profile: &Path) -> O
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("session-"))
         .map(|entry| entry.path().join(kind.name()));
-    let (newest, from) = std::iter::once(profiles_root.join(kind.name()))
+    let mut profiles: Vec<_> = std::iter::once(profiles_root.join(kind.name()))
         .chain(sessions)
-        .filter_map(|candidate| Some((saved(&candidate)?, candidate)))
-        .max_by_key(|(saved, _)| *saved)?;
-    saved(profile)
-        .is_none_or(|own| own < newest)
-        .then_some(from)
+        .filter_map(|profile| Some((saved(&profile)?, profile)))
+        .collect();
+    profiles.sort_by_key(|(saved, _)| std::cmp::Reverse(*saved));
+    profiles.into_iter().map(|(_, profile)| profile).collect()
+}
+
+/// Gives a browser about to start on `profile` the cookies of every one of
+/// `from`, as `signed_in_profiles` lists them. Where they cannot be merged it
+/// gets those of the first alone. Whether it got any.
+fn share_sign_ins(from: &[PathBuf], profile: &Path) -> io::Result<bool> {
+    if from.iter().all(|from| from == profile) {
+        return Ok(false);
+    }
+    merge_sign_ins(from, profile).or_else(|error| {
+        warn!(%error, "could not merge the browsers' cookies; taking the newest store alone");
+        if from[0] == profile {
+            return Ok(false);
+        }
+        copy_sign_ins(&from[0], profile)
+    })
+}
+
+/// SQLite's own command, which macOS has and a Linux system may. Windows has
+/// none, and there each profile encrypts its cookies with a key of its own, so
+/// those of two profiles cannot be in one store.
+const SQLITE_PATH: &str = "/usr/bin/sqlite3";
+
+/// Puts the cookies of all of `from` into `profile`: where two hold the same
+/// one, the one updated last. The store saved last alone is not enough, as any
+/// page sets cookies: it is often that of a browser that never signed in.
+fn merge_sign_ins(from: &[PathBuf], profile: &Path) -> io::Result<bool> {
+    // In the profile, so the copies are as private as the store they become.
+    let work = profile.join("sniper-sign-ins");
+    let merged = merge_cookies(from, &work).and_then(|added| {
+        if added == 0 && from[0] == profile {
+            return Ok(false);
+        }
+        copy_sign_ins(&work.join("0"), profile)
+    });
+    let _ = fs::remove_dir_all(&work);
+    merged
+}
+
+/// Adds the cookies of the rest of `from` to a copy of the first one's store,
+/// in `work/0`. How many cookies that added or replaced.
+fn merge_cookies(from: &[PathBuf], work: &Path) -> io::Result<u64> {
+    ignore_missing(fs::remove_dir_all(work))?;
+    // A browser that runs has its store open, so each is read from a copy.
+    let mut stores = Vec::new();
+    for (index, from) in from.iter().enumerate() {
+        let copy = PathBuf::from(index.to_string());
+        match copy_sign_ins(from, &work.join(&copy)) {
+            Err(error) if index == 0 => return Err(error),
+            // One of the others that cannot be read is left out.
+            Err(_) => {}
+            Ok(_) => stores
+                .extend(cookie_store(&work.join(&copy)).map(|dir| copy.join(dir).join("Cookies"))),
+        }
+    }
+    let (first, others) = stores.split_first().ok_or(io::ErrorKind::NotFound)?;
+    let sqlite = |script: &str| -> io::Result<String> {
+        let path = work.join("merge.sql");
+        fs::write(&path, script)?;
+        let output = Command::new(SQLITE_PATH)
+            // Not the person's `.sqliterc`, which can change what is printed.
+            .args(["-batch", "-init", "/dev/null"])
+            .arg(first)
+            .current_dir(work)
+            .stdin(fs::File::open(&path)?)
+            .output()?;
+        if !output.stderr.is_empty() {
+            let error = String::from_utf8_lossy(&output.stderr);
+            warn!(%error, "some of the browsers' cookies could not be read");
+        }
+        String::from_utf8(output.stdout).map_err(io::Error::other)
+    };
+    // By name: a store Chromium brought up to date from an older version may
+    // have its columns in another order.
+    let columns =
+        sqlite("SELECT group_concat('\"' || name || '\"') FROM pragma_table_info('cookies');")?;
+    let columns = columns.trim();
+    let newer = columns.replace("\",\"", "\",excluded.\"");
+    let mut script = String::new();
+    // Read from a file, the script goes on after a store that is not readable.
+    // A store of another version may encrypt its cookies another way.
+    for store in others {
+        script.push_str(&format!(
+            "ATTACH '{}' AS other;
+             INSERT INTO cookies ({columns}) SELECT {columns} FROM other.cookies
+               WHERE (SELECT value FROM other.meta WHERE key = 'version')
+                 = (SELECT value FROM main.meta WHERE key = 'version')
+               ON CONFLICT DO UPDATE SET ({columns}) = (excluded.{newer})
+               WHERE excluded.last_update_utc > cookies.last_update_utc;
+             DETACH other;\n",
+            store.display()
+        ));
+    }
+    script.push_str("SELECT total_changes(); PRAGMA quick_check;");
+    let result = sqlite(&script)?;
+    match result.trim().split_once('\n') {
+        Some((added, "ok")) => added.parse().map_err(io::Error::other),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the merged cookie store is not sound",
+        )),
+    }
 }
 
 /// Gives a browser about to start on `profile` the sign-ins of `from`, a
@@ -1633,8 +1729,10 @@ fn copy_sign_ins(from: &Path, profile: &Path) -> io::Result<bool> {
     let Some(store) = cookie_store(from) else {
         return Ok(false);
     };
-    // The same browser reads it where `from` has it.
-    let (to, store) = (profile.join(&store), from.join(store));
+    // Where the profile has one already: a browser updated to keep it elsewhere
+    // moves it there itself, over any that is there. Else where `from` has it.
+    let to = profile.join(cookie_store(profile).unwrap_or_else(|| store.clone()));
+    let store = from.join(store);
     fs::create_dir_all(&to)?;
     // The journal or log of a store being written holds part of it, so it
     // goes with it; one the profile kept from its own last run would be read
@@ -1652,8 +1750,21 @@ fn copy_sign_ins(from: &Path, profile: &Path) -> io::Result<bool> {
     copy_cookie_key(from, profile)?;
     // The browser is started to restore its last session, which keeps the
     // cookies; the tabs that session left would come back with them.
-    ignore_missing(fs::remove_dir_all(profile.join("Default").join("Sessions")))?;
+    if !brings_tabs_back(profile) {
+        for tabs in ["Sessions", "Sessions_Encrypted"] {
+            ignore_missing(fs::remove_dir_all(profile.join("Default").join(tabs)))?;
+        }
+    }
     Ok(true)
+}
+
+/// Whether the person set the browser to continue where it left off.
+fn brings_tabs_back(profile: &Path) -> bool {
+    fs::read(profile.join("Default").join("Preferences"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        // The last session, and the last session with pages of their choice.
+        .is_some_and(|prefs| matches!(prefs["session"]["restore_on_startup"].as_i64(), Some(1 | 6)))
 }
 
 /// On Windows the key a profile's cookies are encrypted with is the
@@ -4206,9 +4317,11 @@ mod tests {
             r#"{"os_crypt":{"encrypted_key":"own key"},"browser":{"kept":true}}"#,
         )
         .unwrap();
-        let tabs = session.join("Default").join("Sessions");
-        fs::create_dir_all(&tabs).unwrap();
-        fs::write(tabs.join("Session_1"), "tabs").unwrap();
+        for tabs in ["Sessions", "Sessions_Encrypted"] {
+            let tabs = session.join("Default").join(tabs);
+            fs::create_dir_all(&tabs).unwrap();
+            fs::write(tabs.join("Session_1"), "tabs").unwrap();
+        }
         (root, main, session)
     }
 
@@ -4236,10 +4349,13 @@ mod tests {
         assert_eq!(state["os_crypt"]["encrypted_key"], "main key");
         assert_eq!(state["browser"]["kept"], true);
         assert!(state.get("other").is_none(), "only the key is taken");
-        assert!(
-            !session.join("Default").join("Sessions").exists(),
-            "the browser is started to restore its last session, and its own tabs are not wanted"
-        );
+        for tabs in ["Sessions", "Sessions_Encrypted"] {
+            assert!(
+                !session.join("Default").join(tabs).exists(),
+                "the browser is started to restore its last session, and its own tabs are not \
+                 wanted: {tabs}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4316,40 +4432,219 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    // A browser updated to keep its cookies in `Default/Network` moves them
+    // there when it starts, over what is there already.
+    #[test]
+    fn a_profile_not_moved_yet_gets_the_store_where_its_browser_will_take_it_from() {
+        let root = std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4()));
+        let (from, own) = (root.join("a"), root.join("b"));
+        saved_sign_ins(&from, "updated", 0);
+        fs::create_dir_all(from.join("Default").join("Network")).unwrap();
+        fs::rename(
+            from.join("Default").join("Cookies"),
+            from.join("Default").join("Network").join("Cookies"),
+        )
+        .unwrap();
+        let store = saved_sign_ins(&own, "own", 0);
+
+        assert!(copy_sign_ins(&from, &own).unwrap());
+
+        assert_eq!(fs::read_to_string(store).unwrap(), "updated");
+        assert!(!own.join("Default").join("Network").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     // Signing in once, in any of them, is what sharing is for.
     #[test]
-    fn sign_ins_come_from_the_browser_of_the_kind_that_saved_them_last() {
+    fn sign_ins_come_from_every_browser_of_the_kind_the_last_saved_first() {
         let root = std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4()));
         let main = root.join("ego");
-        let (a, b, c) = (
+        let (a, b) = (
             root.join("session-a").join("ego"),
             root.join("session-b").join("ego"),
-            root.join("session-c").join("ego"),
         );
         saved_sign_ins(&main, "main", 300);
         saved_sign_ins(&a, "a", 10);
         saved_sign_ins(&b, "b", 100);
+        fs::create_dir_all(root.join("session-c").join("ego").join("Default")).unwrap();
         saved_sign_ins(&root.join("session-c").join("chrome"), "chrome", 1);
         saved_sign_ins(&root.join(format!("fresh-{}", Uuid::new_v4())), "clean", 0);
 
         assert_eq!(
-            newest_sign_ins(&root, BrowserKind::Ego, &b),
-            Some(a.clone())
+            signed_in_profiles(&root, BrowserKind::Ego),
+            [a, b, main],
+            "not one of another kind, one with no cookies yet, or a throwaway"
         );
+        assert!(signed_in_profiles(&root, BrowserKind::Aside).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Runs `sql` on the cookie store of `profile`, and gives what it prints.
+    #[cfg(unix)]
+    fn cookie_sql(profile: &Path, sql: &str) -> String {
+        let output = Command::new("/usr/bin/sqlite3")
+            .arg(profile.join("Default").join("Cookies"))
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// A cookie store like Chromium's, saved `age` seconds ago: each cookie's
+    /// name, its value, and when it was last updated. False where there is no
+    /// `sqlite3` to make one with.
+    #[cfg(unix)]
+    fn signed_in(profile: &Path, age: u64, cookies: &[(&str, &str, u32)]) -> bool {
+        if !Path::new("/usr/bin/sqlite3").exists() {
+            return false;
+        }
+        fs::create_dir_all(profile.join("Default")).unwrap();
+        let rows: String = cookies
+            .iter()
+            .map(|(name, value, updated)| {
+                format!(
+                    "INSERT INTO cookies VALUES('example.com','{name}','{value}','/',{updated});"
+                )
+            })
+            .collect();
+        cookie_sql(
+            profile,
+            &format!(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO meta VALUES('version','24');
+                 CREATE TABLE cookies(host_key TEXT NOT NULL, name TEXT NOT NULL,
+                   value TEXT NOT NULL, path TEXT NOT NULL, last_update_utc INTEGER NOT NULL);
+                 CREATE UNIQUE INDEX cookies_unique_index ON cookies(host_key, name, path);
+                 {rows}"
+            ),
+        );
+        fs::File::options()
+            .write(true)
+            .open(profile.join("Default").join("Cookies"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+        true
+    }
+
+    /// The cookies of `profile`, `name=value` in order of their names.
+    #[cfg(unix)]
+    fn cookies_of(profile: &Path) -> String {
+        cookie_sql(
+            profile,
+            "SELECT group_concat(pair, ' ') FROM
+               (SELECT name || '=' || value AS pair FROM cookies ORDER BY name);",
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn of_a_cookie_two_browsers_hold_the_one_updated_last_is_taken() {
+        let root = std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4()));
+        let (first, second, own) = (root.join("a"), root.join("b"), root.join("c"));
+        if !signed_in(&first, 0, &[("login", "old", 10), ("visits", "9", 90)]) {
+            return;
+        }
+        signed_in(&second, 0, &[("login", "new", 20), ("visits", "1", 1)]);
+        signed_in(&own, 0, &[("mine", "kept", 5)]);
+
+        assert!(share_sign_ins(&[first.clone(), second, own.clone()], &own).unwrap());
+
+        assert_eq!(cookies_of(&own), "login=new mine=kept visits=9");
         assert_eq!(
-            newest_sign_ins(&root, BrowserKind::Ego, &c),
-            Some(a.clone())
+            cookies_of(&first),
+            "login=old visits=9",
+            "another browser's store is only read"
         );
-        assert_eq!(
-            newest_sign_ins(&root, BrowserKind::Ego, &main),
-            Some(a.clone())
+        assert!(!own.join("sniper-sign-ins").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // Chromium changes how it encrypts a cookie from one version to the next.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_of_another_version_and_one_that_cannot_be_read_are_left_out() {
+        let root = std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4()));
+        let (first, broken, older, last) = (
+            root.join("a"),
+            root.join("b"),
+            root.join("c"),
+            root.join("d"),
         );
-        assert_eq!(
-            newest_sign_ins(&root, BrowserKind::Ego, &a),
-            None,
-            "its own are the newest, so it keeps them"
-        );
-        assert_eq!(newest_sign_ins(&root, BrowserKind::Aside, &a), None);
+        if !signed_in(&first, 0, &[("login", "a", 10)]) {
+            return;
+        }
+        saved_sign_ins(&broken, "no store at all", 0);
+        signed_in(&older, 0, &[("login", "c", 99)]);
+        cookie_sql(&older, "UPDATE meta SET value = '23';");
+        signed_in(&last, 0, &[("more", "d", 1)]);
+        let own = root.join("e");
+
+        let from = [first, broken, root.join("gone"), older, last];
+        assert!(share_sign_ins(&from, &own).unwrap());
+
+        assert_eq!(cookies_of(&own), "login=a more=d");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stores_are_merged_wherever_each_version_of_the_browser_keeps_its_own() {
+        let root = std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4()));
+        let (first, second, own) = (root.join("a"), root.join("b"), root.join("c"));
+        if !signed_in(&first, 0, &[("visits", "9", 90)]) {
+            return;
+        }
+        signed_in(&second, 0, &[("login", "b", 10)]);
+        let moved = second.join("Default").join("Network");
+        fs::create_dir_all(&moved).unwrap();
+        fs::rename(
+            second.join("Default").join("Cookies"),
+            moved.join("Cookies"),
+        )
+        .unwrap();
+
+        assert!(share_sign_ins(&[first, second], &own).unwrap());
+
+        assert_eq!(cookies_of(&own), "login=b visits=9");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_that_has_every_cookie_already_starts_as_it_was_left() {
+        let root = std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4()));
+        let (own, other) = (root.join("a"), root.join("b"));
+        if !signed_in(&own, 0, &[("login", "new", 20), ("mine", "kept", 5)]) {
+            return;
+        }
+        signed_in(&other, 0, &[("login", "old", 10)]);
+        let tabs = own.join("Default").join("Sessions");
+        fs::create_dir_all(&tabs).unwrap();
+
+        assert!(!share_sign_ins(&[own.clone(), other], &own).unwrap());
+
+        assert_eq!(cookies_of(&own), "login=new mine=kept");
+        assert!(tabs.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_browser_set_to_continue_where_it_left_off_keeps_its_tabs() {
+        let (root, main, session) = sign_in_profiles();
+        let default = session.join("Default");
+        for (at_start, kept) in [(1, true), (5, false)] {
+            fs::write(
+                default.join("Preferences"),
+                format!(r#"{{"session":{{"restore_on_startup":{at_start}}}}}"#),
+            )
+            .unwrap();
+
+            assert!(copy_sign_ins(&main, &session).unwrap());
+
+            assert_eq!(default.join("Sessions").exists(), kept, "{at_start}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5742,6 +6037,42 @@ mod tests {
             assert!(!again.sign_ins_copied);
             assert!(!restores_last_session(&wait_for(&out).await));
             assert_eq!(fs::read_to_string(&store).unwrap(), "store of a");
+        }
+
+        // The browser that saved its cookies last is often one that never signed
+        // in: any page sets cookies.
+        #[tokio::test]
+        async fn a_sign_in_reaches_the_next_browser_whichever_saved_its_cookies_last() {
+            let fixture = Fixture::new();
+            if !signed_in(&fixture.profile("ego"), 300, &[("login", "main", 10)]) {
+                return;
+            }
+            signed_in(
+                &fixture.profile("session-a").join("ego"),
+                5,
+                &[("visits", "1", 50)],
+            );
+            let exe = fixture.open_browser("");
+            let session = Uuid::new_v4();
+            let mut ctx = fixture
+                .build(
+                    "127.0.0.1:18081",
+                    Duration::from_secs(30),
+                    Duration::from_millis(50),
+                )
+                .for_session(session, PROXY.parse().unwrap());
+            ctx.share_sign_ins = true;
+
+            let launched = launch_at(&ctx, BrowserKind::Ego, &exe, LaunchRequest::default())
+                .await
+                .unwrap();
+
+            assert!(launched.sign_ins_copied);
+            assert_eq!(launched.warnings, Vec::<String>::new());
+            assert_eq!(
+                cookies_of(&PathBuf::from(&launched.profile_dir)),
+                "login=main visits=1"
+            );
         }
 
         // The active session's browser is one of them.

@@ -140,9 +140,11 @@ se desinstaló, recurre a ese orden y lo indica en `warnings`.
 Un navegador abierto para una sesión que no es la activa tiene un perfil
 propio, así que empieza sin sesión iniciada. **Share sign-ins** en el menú de
 **Open browser** (`capture browser share-sign-ins --enabled true --yes`) hace
-que un navegador empiece con las cookies más recientes de los navegadores de
-Sniper del mismo tipo: basta con iniciar sesión una vez, en cualquiera de ellos,
-para que el siguiente que se abra la tenga.
+que un navegador empiece con las cookies de todos los navegadores de Sniper del
+mismo tipo: basta con iniciar sesión una vez, en cualquiera de ellos, para que
+el siguiente que se abra la tenga. Si varios tienen la misma cookie, se usa la
+que se actualizó más tarde. En Windows, y en Linux sin el comando `sqlite3`,
+solo se usan las del navegador que guardó sus cookies por última vez.
 A diferencia de las dos casillas, este interruptor se guarda.
 La copia se hace al arrancar el navegador, desde las cookies en disco, que
 Chromium escribe cada 30 segundos aproximadamente; un inicio de sesión
