@@ -1,7 +1,7 @@
 //! `sniper-cli replay send` leaves the response in the tab it was sent from. The
-//! workspace that tab is in is saved by others too, the window first of all. The
-//! request has gone out by the time the CLI saves, so that may cost neither the
-//! tab its response nor the other writer its change.
+//! workspace that tab is in is saved by others too, the window first of all, and
+//! has a size limit. The request has gone out by the time the CLI saves, so
+//! neither may cost the tab its response, nor another writer its change.
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 /// What the window saves once a request has gone out, before the CLI hears of it.
 type Meanwhile = Arc<Mutex<Option<fn(&mut Value)>>>;
+
+const LARGE: usize = 4 * 1024 * 1024;
 
 struct Fixture {
     dir: PathBuf,
@@ -53,8 +55,12 @@ async fn save_as_the_window(api: &str, change: impl FnOnce(&mut Value)) {
 
 impl Fixture {
     async fn start() -> Self {
-        let (upstream, upstream_server) =
-            serve(axum::Router::new().fallback(|| async { "small" })).await;
+        let (upstream, upstream_server) = serve(
+            axum::Router::new()
+                .route("/large", axum::routing::get(|| async { "x".repeat(LARGE) }))
+                .fallback(|| async { "small" }),
+        )
+        .await;
         let dir = std::env::temp_dir().join(format!("sniper-replay-result-{}", Uuid::new_v4()));
         let state = Arc::new(
             AppState::new(AppConfig {
@@ -63,7 +69,7 @@ impl Fixture {
                 ui_addr: "127.0.0.1:0".parse().unwrap(),
                 max_entries: 100,
                 max_transaction_entries: 100,
-                body_preview_bytes: 1024,
+                body_preview_bytes: 2 * LARGE,
             })
             .unwrap(),
         );
@@ -206,6 +212,37 @@ async fn an_edit_of_the_tab_while_its_request_was_out_stays() {
         .starts_with("GET /sent"));
     assert_eq!(entry["target_host"], "127.0.0.1");
     assert_eq!(entry["response_record"]["id"], record["id"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_response_reaches_its_tab_when_the_workspace_is_nearly_full() {
+    let fixture = Fixture::start().await;
+    fixture.open("large", "/large").await;
+    fixture.open("small", "/small").await;
+    let small = fixture.send("small").await;
+    fixture.send("large").await;
+    // As ten sends leave it: the tab's response, and one for each in its history.
+    save_as_the_window(&fixture.api, |workspace| {
+        let tab = &mut workspace["replay"]["tabs"][0];
+        let entry = tab["history_entries"][0].clone();
+        tab["history_entries"] = json!(vec![entry; 10]);
+        tab["history_index"] = json!(9);
+    })
+    .await;
+
+    let record = fixture.send("large").await;
+    assert_eq!(record["workspace_save_error"], Value::Null);
+    let workspace = workspace(&fixture.api).await;
+    let [large, other] = [0, 1].map(|index| &workspace["replay"]["tabs"][index]);
+    assert_eq!(large["response_record"]["id"], record["id"]);
+    let entries = large["history_entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 11, "every request stays");
+    assert!(entries.iter().all(|entry| entry["request"].is_object()));
+    let kept = entries
+        .iter()
+        .filter(|entry| entry["response_record"].is_object());
+    assert!(kept.count() >= 8, "no more goes than has to");
+    assert_eq!(other["response_record"]["id"], small["id"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

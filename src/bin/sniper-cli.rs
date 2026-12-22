@@ -4006,6 +4006,7 @@ async fn post_workspace_state(
 ) -> Result<WorkspaceStateSnapshot> {
     const PATH: &str = "/api/workspace-state";
     prepare_cli_workspace_save(workspace, explicit_session_id);
+    bound_workspace_for_save(workspace)?;
     let response = api
         .client
         .post(api.url(PATH))
@@ -4106,6 +4107,54 @@ async fn change_workspace<T>(
         }
     }
     bail!("others kept saving the workspace at the same time, so this change is not in it")
+}
+
+// The window's limits, WORKSPACE_SAVE_SAFE_BYTES and _RECORD_SAFE_BYTES in
+// web/app.js: a little under the server's, 48 MB for a workspace and 16 MB for
+// one response in it.
+const WORKSPACE_SAVE_SAFE_BYTES: usize = 46 * 1024 * 1024;
+const WORKSPACE_SAVE_RECORD_SAFE_BYTES: usize = 15 * 1024 * 1024;
+
+/// Drops the largest responses, and only as many as it takes, since past either
+/// limit the server refuses the whole save. Every request stays, and HTTP
+/// history has the responses. The newest goes last, being what the person looks
+/// for in its tab, and the tab's own copy of it after the one in its history.
+fn bound_workspace_for_save(workspace: &mut WorkspaceStateSnapshot) -> Result<()> {
+    fn size(value: &impl Serialize) -> Result<usize> {
+        let encoded = serde_json::to_vec(value).context("failed to measure workspace state")?;
+        Ok(encoded.len())
+    }
+    let mut total = size(workspace)?;
+    if total <= WORKSPACE_SAVE_RECORD_SAFE_BYTES {
+        return Ok(());
+    }
+    let mut responses = Vec::new();
+    for tab in &mut workspace.replay.tabs {
+        let history = tab.history_entries.iter_mut();
+        for response in history
+            .map(|entry| &mut entry.response_record)
+            .chain([&mut tab.response_record])
+        {
+            if let Some(record) = response {
+                responses.push((size(record)?, record.started_at, response));
+            }
+        }
+    }
+    let newest = responses.iter().map(|(_, started_at, _)| *started_at).max();
+    responses.sort_by_key(|(bytes, started_at, _)| {
+        let fits = *bytes <= WORKSPACE_SAVE_RECORD_SAFE_BYTES;
+        (
+            fits && Some(*started_at) == newest,
+            std::cmp::Reverse(*bytes),
+        )
+    });
+    for (bytes, _, response) in responses {
+        if bytes > WORKSPACE_SAVE_RECORD_SAFE_BYTES || total > WORKSPACE_SAVE_SAFE_BYTES {
+            *response = None;
+            total -= bytes;
+        }
+    }
+    Ok(())
 }
 
 fn prepare_cli_workspace_save(
@@ -22046,6 +22095,52 @@ mod tests {
         assert_eq!(target.scheme, "https");
         assert_eq!(target.host, "new.example");
         assert_eq!(target.port, "8443");
+    }
+
+    #[test]
+    fn cli_workspace_save_drops_only_the_largest_responses_and_the_newest_last() {
+        const MB: usize = 1024 * 1024;
+        fn response(bytes: usize, second: u32) -> Option<sniper::model::TransactionRecord> {
+            let record = serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "started_at": format!("2026-01-01T00:00:{second:02}Z"),
+                "method": "GET", "scheme": "http", "host": "example.com", "path": "/",
+                "status": 200, "request": {},
+                "response": { "body_preview": "x".repeat(bytes) },
+            });
+            Some(serde_json::from_value(record).unwrap())
+        }
+        // Which of a tab's responses a save keeps: its history's, then its own.
+        fn kept(history: Vec<Option<sniper::model::TransactionRecord>>) -> Vec<bool> {
+            let mut tab = ReplayTabState::default();
+            for response_record in history {
+                tab.history_entries.push(ReplayHistoryEntryState {
+                    response_record,
+                    ..Default::default()
+                });
+            }
+            tab.response_record = tab.history_entries.pop().unwrap().response_record;
+            let mut workspace = WorkspaceStateSnapshot::default();
+            workspace.replay.tabs.push(tab);
+            super::bound_workspace_for_save(&mut workspace).unwrap();
+            let tab = &workspace.replay.tabs[0];
+            let history = tab.history_entries.iter();
+            history
+                .map(|entry| entry.response_record.is_some())
+                .chain([tab.response_record.is_some()])
+                .collect()
+        }
+
+        // One response over what the server takes goes, whatever the total and
+        // however new it is.
+        assert_eq!(
+            kept(vec![response(MB, 1), response(15 * MB, 2)]),
+            [true, false]
+        );
+        // Over the total the largest goes, and the newest stays although it is
+        // the largest of all.
+        let full = [(12, 1), (13, 2), (9, 3), (14, 4)].map(|(mb, at)| response(mb * MB, at));
+        assert_eq!(kept(full.into()), [true, false, true, true]);
     }
 
     #[test]
