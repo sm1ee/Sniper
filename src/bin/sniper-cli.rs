@@ -4087,6 +4087,27 @@ async fn load_workspace_state(
         .await
 }
 
+/// Saves one change of the workspace. The window saves it too, and so does any
+/// other `sniper-cli`, so when one did in between, the change is made again on
+/// what it saved. Giving up does not say to try again: the change can be what
+/// came of a request, and that would send it twice.
+async fn change_workspace<T>(
+    api: &ApiClient,
+    session_id: Option<Uuid>,
+    change: impl Fn(&mut WorkspaceStateSnapshot) -> Result<T>,
+) -> Result<T> {
+    for _ in 0..5 {
+        let mut workspace = load_workspace_state(api, session_id).await?;
+        let result = change(&mut workspace)?;
+        match post_workspace_state(api, &mut workspace, session_id).await {
+            Ok(_) => return Ok(result),
+            Err(error) if is_workspace_conflict(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    bail!("others kept saving the workspace at the same time, so this change is not in it")
+}
+
 fn prepare_cli_workspace_save(
     workspace: &mut WorkspaceStateSnapshot,
     explicit_session_id: Option<Uuid>,
@@ -13761,16 +13782,16 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 .await
         }
         ReplayCommand::Send(args) => {
-            let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            let tab = find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?.clone();
-            ensure_http_replay_tab(&tab, &args.tab_id)?;
+            let workspace = load_workspace_state(&api, args.session_id).await?;
+            let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
+            ensure_http_replay_tab(tab, &args.tab_id)?;
             let parsed_request = parse_editable_raw_request_with_version(
                 &tab.request_text,
                 tab.base_request.as_ref(),
             )?;
-            let http_version = replay_send_http_version(&tab, &parsed_request);
+            let http_version = replay_send_http_version(tab, &parsed_request);
             let request = parsed_request.request;
-            let target = replay_send_target_for_tab(&tab, &request)?;
+            let target = replay_send_target_for_tab(tab, &request)?;
             let payload = ReplaySendPayload {
                 session_id: workspace.session_id,
                 expected_active_session_id: expected_active_session_for_implicit_write(
@@ -13794,18 +13815,20 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 }
             };
 
-            store_replay_result(
-                find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?,
-                tab.request_text,
-                request,
-                target.as_ref(),
-                record.clone(),
-                replay_error.clone().unwrap_or_default(),
-            );
-
-            let workspace_save_error = post_workspace_state(&api, &mut workspace, args.session_id)
-                .await
-                .err();
+            let workspace_save_error = change_workspace(&api, workspace.session_id, |workspace| {
+                store_replay_result(
+                    find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?,
+                    tab,
+                    request.clone(),
+                    target.as_ref(),
+                    record.clone(),
+                    replay_error.clone().unwrap_or_default(),
+                );
+                Ok(())
+            })
+            .await
+            .err()
+            .map(|error| anyhow!("the request was sent, but its tab does not show it: {error}"));
             if let Some(error) = replay_error {
                 let mut output = json!({
                     "error": error.clone(),
@@ -14278,7 +14301,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             print_json_with_session(&snapshot.fuzzer, workspace.session_id)
         }
         FuzzerCommand::Run(args) => {
-            let mut workspace = load_workspace_state(&api, args.session_id).await?;
+            let workspace = load_workspace_state(&api, args.session_id).await?;
             let parsed_template = parse_fuzzer_template(
                 &workspace.fuzzer.request_text,
                 workspace.fuzzer.base_request.as_ref(),
@@ -14314,12 +14337,15 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     },
                 )
                 .await?;
-            workspace.fuzzer.attack_record_id = Some(started.id);
-            workspace.fuzzer.attack_record = None;
-            workspace.fuzzer.notice.clear();
-            let workspace_save_error = post_workspace_state(&api, &mut workspace, args.session_id)
-                .await
-                .err();
+            let workspace_save_error = change_workspace(&api, workspace.session_id, |workspace| {
+                workspace.fuzzer.attack_record_id = Some(started.id);
+                workspace.fuzzer.attack_record = None;
+                workspace.fuzzer.notice.clear();
+                Ok(())
+            })
+            .await
+            .err()
+            .map(|error| anyhow!("the attack was started, but Fuzzer does not show it: {error}"));
 
             if args.r#async {
                 let mut async_output = json!({
@@ -16789,33 +16815,44 @@ fn replay_tab_target_as_request(tab: &ReplayTabState) -> Option<EditableRequest>
     })
 }
 
-/// Leaves what was sent, and what came back, in the tab it was sent from.
+/// Leaves what was sent, and what came back, in the tab it was sent from. `sent`
+/// is that tab as it was sent. One that was edited while the request was out
+/// keeps the edit, and has the exchange in its history alone, as in the window.
 fn store_replay_result(
     tab: &mut ReplayTabState,
-    request_text: String,
+    sent: &ReplayTabState,
     request: EditableRequest,
     target: Option<&RequestTargetOverride>,
     record: TransactionRecord,
     notice: String,
 ) {
-    tab.base_request = Some(request.clone());
-    if let Some(target) = target {
-        tab.target_scheme = target.scheme.clone();
-        tab.target_host = target.host.clone();
-        tab.target_port = target.port.clone();
-    }
-    tab.response_record = Some(record.clone());
-    tab.notice = notice.clone();
-    let history_entry = ReplayHistoryEntryState {
-        request: Some(request),
-        request_text,
-        http_version_mode: tab.http_version_mode.clone(),
-        response_record: Some(record),
-        notice,
-        target_scheme: tab.target_scheme.clone(),
-        target_host: tab.target_host.clone(),
-        target_port: tab.target_port.clone(),
+    let mut history_entry = ReplayHistoryEntryState {
+        request: Some(request.clone()),
+        request_text: sent.request_text.clone(),
+        http_version_mode: sent.http_version_mode.clone(),
+        response_record: Some(record.clone()),
+        notice: notice.clone(),
+        target_scheme: sent.target_scheme.clone(),
+        target_host: sent.target_host.clone(),
+        target_port: sent.target_port.clone(),
     };
+    if let Some(target) = target {
+        history_entry.target_scheme = target.scheme.clone();
+        history_entry.target_host = target.host.clone();
+        history_entry.target_port = target.port.clone();
+    }
+    if tab.request_text == sent.request_text
+        && tab.target_scheme == sent.target_scheme
+        && tab.target_host == sent.target_host
+        && tab.target_port == sent.target_port
+    {
+        tab.base_request = Some(request);
+        tab.target_scheme = history_entry.target_scheme.clone();
+        tab.target_host = history_entry.target_host.clone();
+        tab.target_port = history_entry.target_port.clone();
+        tab.response_record = Some(record);
+        tab.notice = notice;
+    }
     push_replay_history_entry(tab, history_entry);
 }
 

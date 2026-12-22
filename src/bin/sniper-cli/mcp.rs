@@ -785,22 +785,11 @@ impl Tools {
         })
     }
 
-    /// Saves one change of the workspace. The window saves it too, so when it
-    /// did in between, the change is made again on what it saved.
     async fn change_workspace<T>(
         &self,
         change: impl Fn(&mut WorkspaceStateSnapshot) -> Result<T>,
     ) -> Result<T> {
-        for _ in 0..5 {
-            let mut workspace = load_workspace_state(&self.api, Some(self.session)).await?;
-            let result = change(&mut workspace)?;
-            match post_workspace_state(&self.api, &mut workspace, Some(self.session)).await {
-                Ok(_) => return Ok(result),
-                Err(error) if is_workspace_conflict(&error) => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        bail!("the Replay tabs are being changed at the same time: try again")
+        change_workspace(&self.api, Some(self.session), change).await
     }
 
     async fn replay_open(&self, open: ReplayOpen) -> Result<String> {
@@ -936,7 +925,7 @@ impl Tools {
         // What goes out is the tab as it is once the person has pressed Send:
         // they may have edited it while it waited.
         let mut tries = 0;
-        let (text, going, sent) = loop {
+        let (tab, going, sent) = loop {
             let (workspace, tab) = self.own_tab(send.tab).await?;
             let going = outgoing(&tab)?;
             let payload = ReplaySendPayload {
@@ -950,7 +939,7 @@ impl Tools {
             };
             match self.api.send_replay(&payload, Some(&grant)).await {
                 Err(error) if tries < 5 && is_workspace_conflict(&error) => tries += 1,
-                sent => break (tab.request_text, going, sent?),
+                sent => break (tab, going, sent?),
             }
         };
         let (record, notice) = match sent {
@@ -964,7 +953,7 @@ impl Tools {
             .change_workspace(|workspace| {
                 store_replay_result(
                     find_replay_tab_mut(&mut workspace.replay, &tab.id)?,
-                    text.clone(),
+                    &tab,
                     going.request.clone(),
                     going.target.as_ref(),
                     record.clone(),
@@ -991,7 +980,7 @@ impl Tools {
             bail!("{sent}\n{notice}");
         }
         let mut answer = format!("{sent}\n\n");
-        if text != asked {
+        if tab.request_text != asked {
             answer += &format!(
                 "The person changed it first. This was sent:\n{}\n\n",
                 self.request_text(&going.request, 0).await?
