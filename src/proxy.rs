@@ -2969,6 +2969,15 @@ struct RejectedRequestIdentity {
 }
 
 impl RejectedRequestIdentity {
+    fn of_editable(request: &EditableRequest) -> Self {
+        Self {
+            method: request.method.clone(),
+            scheme: request.scheme.clone(),
+            host: request.host.clone(),
+            path: request.path.clone(),
+        }
+    }
+
     fn from_request(
         method: &Method,
         uri: &Uri,
@@ -3129,12 +3138,7 @@ async fn refuse_outside_scope(
     let refused = record_noted_http_rejection(
         state,
         session,
-        RejectedRequestIdentity {
-            method: request.method.clone(),
-            scheme: request.scheme.clone(),
-            host: request.host.clone(),
-            path: request.path.clone(),
-        },
+        RejectedRequestIdentity::of_editable(request),
         &header_map_from_records(&request.headers),
         &[],
         Some(request_http_version),
@@ -4258,8 +4262,16 @@ async fn forward_http_request(
     // Match & Replace rewrote the request target/host so a remote proxy client
     // cannot pivot into Sniper's own listeners via a post-guard rewrite.
     if intercept_edited || original_request_capture.is_some() {
-        if let Some(refusal) =
-            check_post_mutation_guards(&state, &session, peer_addr.ip(), &forwarded_request).await
+        if let Some(refusal) = refuse_mutated_request(
+            &state,
+            &session,
+            peer_addr.ip(),
+            &forwarded_request,
+            request_http_version,
+            started_at,
+            started,
+        )
+        .await
         {
             return refusal;
         }
@@ -4482,8 +4494,16 @@ async fn forward_websocket_request(
     let original_request_capture = ws_intercept_original.or(match_replace_original);
     // Intercept or a rule may have changed where it goes, as for HTTP.
     if original_request_capture.is_some() {
-        if let Some(refusal) =
-            check_post_mutation_guards(&state, &session, peer_addr.ip(), &forwarded_request).await
+        if let Some(refusal) = refuse_mutated_request(
+            &state,
+            &session,
+            peer_addr.ip(),
+            &forwarded_request,
+            request_http_version,
+            started_at,
+            started,
+        )
+        .await
         {
             return refusal;
         }
@@ -7189,40 +7209,73 @@ fn normalize_h2_cookie_headers_if_needed(
     headers
 }
 
+/// Answers and lists a request that Intercept or a rule changed into one that
+/// must not be sent, or cannot be.
+async fn refuse_mutated_request(
+    state: &Arc<AppState>,
+    session: &Arc<SessionContext>,
+    peer_ip: std::net::IpAddr,
+    request: &EditableRequest,
+    request_http_version: Version,
+    started_at: chrono::DateTime<Utc>,
+    started: Instant,
+) -> Option<Response<Body>> {
+    let (status, message) = check_post_mutation_guards(state, session, peer_ip, request).await?;
+    let identity = RejectedRequestIdentity::of_editable(request);
+    let headers = header_map_from_records(&request.headers);
+    let version = Some(request_http_version);
+    let context = "changed request";
+    // One that is wrong in itself is the operator's own, and listed each time.
+    let refused = if status == StatusCode::BAD_REQUEST {
+        record_http_rejection(
+            state,
+            session,
+            identity,
+            &headers,
+            &request.body_bytes(),
+            version,
+            started_at,
+            started,
+            status,
+            message,
+            context,
+        )
+        .await
+    } else {
+        refuse_http_once(
+            state, session, identity, &headers, version, started_at, started, status, message,
+            context,
+        )
+        .await
+    };
+    Some(refused)
+}
+
 async fn check_post_mutation_guards(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
     peer_ip: std::net::IpAddr,
     forwarded_request: &EditableRequest,
-) -> Option<Response<Body>> {
+) -> Option<(StatusCode, String)> {
     let dialed_uri = match build_uri_from_request(forwarded_request, None) {
         Ok(uri) => uri,
         Err(error) => {
             // Fail-closed: if the mutated request cannot form a valid dial
             // URI, refuse before dialing rather than bypassing the guards.
-            return Some(text_response_for_method(
-                StatusCode::BAD_REQUEST,
-                error.to_string(),
-                &forwarded_request.method,
-            ));
+            return Some((StatusCode::BAD_REQUEST, error.to_string()));
         }
     };
     if remote_client_reaches_guarded(state, peer_ip, &dialed_uri).await
         || remote_client_reaches_relay(state, session, peer_ip, &dialed_uri).await
     {
-        return Some(text_response_for_method(
-            StatusCode::FORBIDDEN,
-            REMOTE_GUARDED_MESSAGE.to_string(),
-            &forwarded_request.method,
-        ));
+        return Some((StatusCode::FORBIDDEN, REMOTE_GUARDED_MESSAGE.to_string()));
     }
     if let Some(proxy_addr) = own_proxy_listener_for(state, session, &dialed_uri).await {
-        return Some(text_response_for_method(
+        return Some((
             StatusCode::LOOP_DETECTED,
             format!(
                 "Request targets Sniper's own proxy listener ({proxy_addr}); refusing to forward to avoid a proxy loop."
             ),
-            &forwarded_request.method,
         ));
     }
     // Also check the effective `Host` header when it differs from the
@@ -7243,19 +7296,14 @@ async fn check_post_mutation_guards(
             if remote_client_reaches_guarded(state, peer_ip, &host_uri).await
                 || remote_client_reaches_relay(state, session, peer_ip, &host_uri).await
             {
-                return Some(text_response_for_method(
-                    StatusCode::FORBIDDEN,
-                    REMOTE_GUARDED_MESSAGE.to_string(),
-                    &forwarded_request.method,
-                ));
+                return Some((StatusCode::FORBIDDEN, REMOTE_GUARDED_MESSAGE.to_string()));
             }
             if let Some(proxy_addr) = own_proxy_listener_for(state, session, &host_uri).await {
-                return Some(text_response_for_method(
+                return Some((
                     StatusCode::LOOP_DETECTED,
                     format!(
                         "Request targets Sniper's own proxy listener ({proxy_addr}); refusing to forward to avoid a proxy loop."
                     ),
-                    &forwarded_request.method,
                 ));
             }
         }
@@ -14045,7 +14093,7 @@ mod tests {
         let res = check_post_mutation_guards(&state, &session, local_peer, &invalid)
             .await
             .expect("invalid mutated host must fail closed");
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(res.0, StatusCode::BAD_REQUEST);
 
         // 2. Dialed host targeting Sniper's own proxy listener must be refused
         //    with 508 even when the Host header names a benign external domain.
@@ -14065,7 +14113,7 @@ mod tests {
         let res = check_post_mutation_guards(&state, &session, local_peer, &loop_req)
             .await
             .expect("dialed own proxy listener must be refused");
-        assert_eq!(res.status(), StatusCode::LOOP_DETECTED);
+        assert_eq!(res.0, StatusCode::LOOP_DETECTED);
 
         // 3. Remote client rewritten to dial Sniper's UI listener must get 403.
         let ui_req = EditableRequest {
@@ -14084,7 +14132,7 @@ mod tests {
         let res = check_post_mutation_guards(&state, &session, remote_peer, &ui_req)
             .await
             .expect("remote client targeting UI must be refused");
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(res.0, StatusCode::FORBIDDEN);
 
         // 4. The same for the port of a relay that listens on this machine.
         let _relay = state
@@ -14095,7 +14143,7 @@ mod tests {
         let res = check_post_mutation_guards(&state, &session, remote_peer, &relay_req)
             .await
             .expect("remote client targeting a relay must be refused");
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(res.0, StatusCode::FORBIDDEN);
         let local = check_post_mutation_guards(&state, &session, local_peer, &relay_req).await;
         assert!(local.is_none());
 

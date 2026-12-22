@@ -1628,3 +1628,31 @@ async fn nothing_is_recorded_while_capture_is_paused() {
     assert_eq!(rows(&state, 1).await.len(), 1);
     let _ = std::fs::remove_dir_all(&state.config.data_dir);
 }
+
+#[tokio::test]
+async fn a_request_that_a_rule_makes_unsendable_is_listed() {
+    let (state, proxy, _serving) = start_proxy("unsendable").await;
+    let session = state.session().await;
+    let rule = replace_rule("request", "path", "/orders", "/or ders");
+    session
+        .match_replace
+        .replace_all(vec![serde_json::from_value(rule).unwrap()])
+        .await;
+    for upgrade in ["", "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"] {
+        let request = format!("GET http://127.0.0.1:9/orders HTTP/1.1\r\nHost: 127.0.0.1:9\r\n{upgrade}\r\n");
+        let mut stream = send_through(proxy, request).await;
+        let answer = read_until(&mut stream, "\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+    }
+    let records = rows(&state, 2).await;
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert_eq!((record.status, &*record.path), (Some(400), "/or ders"));
+        assert!(
+            record.notes[0].contains("Proxy rejected request"),
+            "{:?}",
+            record.notes
+        );
+    }
+    let _ = std::fs::remove_dir_all(&state.config.data_dir);
+}
