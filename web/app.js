@@ -9442,7 +9442,7 @@ function clearHttpHistoryLoadedRowsForPendingQuery() {
   renderHistory();
 }
 
-function mergeHistoryItems(items, { prepend = false, live = false } = {}) {
+function mergeHistoryItems(items, { prepend = false, live = false, background = false } = {}) {
   applyPendingAnnotationsToItems(items);
   const newItems = [];
   const seen = new Set();
@@ -9466,7 +9466,7 @@ function mergeHistoryItems(items, { prepend = false, live = false } = {}) {
   if (state.historyPaging) {
     state.historyPaging._trimmedTailOnLastMerge = false;
   }
-  trimHistoryCache(prepend ? "recent" : "older", { live });
+  trimHistoryCache(prepend ? "recent" : "older", { keepSelection: live || background });
   rebuildHistoryItemIndex();
   state._itemsVersion += 1;
   invalidateVisibleEntriesCache();
@@ -9509,7 +9509,7 @@ function replaceHistoryItemsForGap(items, { live = false, newer = false } = {}) 
   state._itemsVersion += 1;
   invalidateVisibleEntriesCache();
   if (live) {
-    keepLiveEvictedSelection();
+    keepEvictedSelection(true);
   } else {
     moveHistorySelectionIfMissing("first");
   }
@@ -9517,7 +9517,7 @@ function replaceHistoryItemsForGap(items, { live = false, newer = false } = {}) 
   return freshItems.length;
 }
 
-function trimHistoryCache(prefer = "recent", { live = false } = {}) {
+function trimHistoryCache(prefer = "recent", { keepSelection = false } = {}) {
   const overflow = state.items.length - HTTP_HISTORY_MAX_LOADED_ITEMS;
   if (overflow <= 0) {
     refreshHistoryPagingCursorFromItems();
@@ -9538,13 +9538,12 @@ function trimHistoryCache(prefer = "recent", { live = false } = {}) {
   }
 
   state._connectCount = state.items.reduce((count, item) => count + (item.method === "CONNECT" ? 1 : 0), 0);
-  // Live capture evicts rows nobody touched. Moving the selection for it swapped
-  // the inspector to a record the person never chose and scrolled the list to it,
-  // and once the replacement sat at the edge being trimmed, it happened again on
-  // every request. Paging, including the backfill an arrow key at the last loaded
-  // row sets off, keeps the fallback: that is how the key lands on the next row.
-  if (live) {
-    keepLiveEvictedSelection();
+  // Live capture and scrolling evict rows nobody touched. Moving the selection for
+  // it swapped the inspector to a record the person never chose and scrolled the
+  // list to it, and once the replacement sat at the edge being trimmed, it happened
+  // again on every request. A page an arrow key asked for keeps the fallback.
+  if (keepSelection) {
+    keepEvictedSelection(prefer === "recent");
   } else {
     reconcileHistorySelectionAfterTrim(removed, prefer === "older" ? "first" : "last");
   }
@@ -9552,12 +9551,12 @@ function trimHistoryCache(prefer = "recent", { live = false } = {}) {
   return removed.length;
 }
 
-// Live capture pushed the selected record out of the loaded rows. It still
-// exists, so it stays selected and the inspector keeps showing it; this notes that
-// it now sits just past the last loaded row, which is where arrow keys resume.
-function keepLiveEvictedSelection() {
+// The selected record was pushed out of the loaded rows. It still exists, so it
+// stays selected and the inspector keeps showing it; this notes whether it now sits
+// just past the last loaded row, which is where arrow keys resume.
+function keepEvictedSelection(pastEnd) {
   if (state.selectedId && !state.items.some((item) => item.id === state.selectedId)) {
-    state._selectionPastEndId = state.selectedId;
+    state._selectionPastEndId = pastEnd ? state.selectedId : null;
   }
 }
 
@@ -9627,7 +9626,7 @@ async function loadMoreTransactions({ background = false } = {}) {
     }
     const pageItems = jsonArray(page.items);
     updateHistoryPagingCursor(pageItems);
-    const added = mergeHistoryItems(pageItems);
+    const added = mergeHistoryItems(pageItems, { background });
     const hadMore = paging.hasMore;
     paging.offset = canUseSequenceCursorForHistoryPaging()
       ? state.items.length
@@ -9697,7 +9696,7 @@ async function loadNewerTransactions({ background = false } = {}) {
       if (removalGeneration === (paging.localRemovalGeneration || 0)) break;
     }
     const pageItems = jsonArray(page.items);
-    const added = mergeHistoryItems(pageItems, { prepend: true });
+    const added = mergeHistoryItems(pageItems, { prepend: true, background });
     if (afterSequence != null) {
       // Only the server knows if any are left: a filter can match other rows
       // there than here.
@@ -14966,7 +14965,9 @@ async function moveHistorySelection(offset) {
   if (currentIndex === -1 && state.selectedId && state._selectionPastEndId === state.selectedId) {
     currentIndex = offset > 0 ? visibleEntries.length - 1 : visibleEntries.length;
   }
-  const fallbackIndex = offset > 0 ? 0 : visibleEntries.length - 1;
+  // Scrolling down left the selected record above the loaded rows.
+  const aboveLoaded = state.historyPaging?.trimmedHeadCount > 0 && state.selectedId && !getHistoryItem(state.selectedId);
+  const fallbackIndex = offset > 0 || aboveLoaded ? 0 : visibleEntries.length - 1;
   if (offset > 0
     && currentIndex === visibleEntries.length - 1
     && state.historyPaging?.hasMore

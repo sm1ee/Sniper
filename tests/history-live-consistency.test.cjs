@@ -31,7 +31,7 @@ function fixture(items = [row(1)]) {
   const requests = [], detailRenders = [], renders = [], pending = [], refreshes = [];
   const c = loadFunctions([
     "flushTransactionDeltas", "applyLiveSummaryUpdate", "summaryMatchesActiveHistoryFilters",
-    "canMergeRecentTransactions", "mergeHistoryItems", "trimHistoryCache", "keepLiveEvictedSelection",
+    "canMergeRecentTransactions", "mergeHistoryItems", "trimHistoryCache", "keepEvictedSelection",
     "reconcileHistorySelectionAfterTrim", "moveHistorySelectionIfMissing", "getVisibleEntries",
     "invalidateVisibleEntriesCache", "rebuildHistoryItemIndex", "getHistoryItem", "getHistoryItemIndex",
     "selectHistoryTransaction", "loadTransactionDetail", "canReuseSelectedHistoryRecord", "historyRecordSummarySignature",

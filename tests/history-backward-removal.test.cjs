@@ -27,7 +27,7 @@ function fixture(sortKey = 'host', sortDirection = 'asc', rowCount = 9, pageSize
     'isKnownCount', 'jsonArray', 'canUseSequenceCursorForHistoryPaging',
     'adjustHistoryPagingAfterLocalRemoval', 'refreshHistoryPagingCursorFromItems',
     'updateHistoryPagingCursor', 'loadMoreTransactions', 'loadNewerTransactions',
-    'mergeHistoryItems', 'trimHistoryCache', 'reconcileHistorySelectionAfterTrim',
+    'mergeHistoryItems', 'trimHistoryCache', 'keepEvictedSelection', 'reconcileHistorySelectionAfterTrim',
     'rebuildHistoryItemIndex', 'getHistoryItem', 'renderHistory',
     'countHiddenConnectItems', 'describeHttpFilters', 'isSessionEmpty', 'emptySessionMessage', 'historyEmptyMessage',
     'flushPendingAnnotations',

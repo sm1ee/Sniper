@@ -27,7 +27,7 @@ function fixture({ size = 5, total = 12 } = {}) {
   const timers = [];
   const c = loadFunctions([
     "flushTransactionDeltas", "scheduleIncrementalRefresh", "replaceHistoryItemsForGap",
-    "mergeHistoryItems", "trimHistoryCache", "keepLiveEvictedSelection",
+    "mergeHistoryItems", "trimHistoryCache", "keepEvictedSelection",
     "reconcileHistorySelectionAfterTrim", "moveHistorySelectionIfMissing",
     "moveHistorySelection", "selectHistoryTransaction", "canReuseSelectedHistoryRecord",
     "historyRecordSummarySignature", "loadMoreTransactions", "fetchTransactionPage",
@@ -139,11 +139,16 @@ test("arrow keys continue from a selection live capture pushed out", async () =>
   assert.equal(down.state.selectedId, "http-5", "down loads the next page and lands just below it");
 });
 
-test("a backfill that evicts the selection still moves it, as keyboard paging relies on", async () => {
-  const f = fixture({ size: 5, total: 20 });
-  await f.select("http-0");            // the first row; an older page will push it out
-  await f.c.loadMoreTransactions({ background: true });
-  assert.equal(f.c.getHistoryItem("http-0"), null);
-  assert.notEqual(f.state.selectedId, "http-0", "the paging fallback ran");
-  assert.ok(f.c.getHistoryItem(f.state.selectedId), "and chose a loaded row");
+test("scrolling down past the selection leaves it alone, and a key then takes the first loaded row", async () => {
+  for (const key of [1, -1]) {
+    const f = fixture({ size: 5, total: 20 });
+    await f.select("http-0");            // the first row; an older page will push it out
+    f.selections.length = 0;
+    await f.c.loadMoreTransactions({ background: true });
+    assert.equal(f.c.getHistoryItem("http-0"), null);
+    assert.equal(f.state.selectedId, "http-0");
+    assert.deepEqual(f.selections, []);
+    await f.c.moveHistorySelection(key);
+    assert.equal(f.state.selectedId, f.state.items[0].id);
+  }
 });

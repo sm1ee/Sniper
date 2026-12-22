@@ -422,7 +422,7 @@ test("prop: head trim -> gap replacement -> cursor refresh -> loadNewerTransacti
       prepareHistoryItem: () => {},
       rebuildHistoryItemIndex: () => {},
       invalidateVisibleEntriesCache: () => {},
-      keepLiveEvictedSelection: () => {},
+      keepEvictedSelection: () => {},
       moveHistorySelectionIfMissing: () => {},
       reconcileHistorySelectionAfterTrim: () => {},
       adjustHistoryScrollAfterHeadTrim: () => {},

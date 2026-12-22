@@ -40,7 +40,7 @@ function createFixture(sortKey = "host", sortDirection = "asc") {
     "updateHistoryPagingCursor",
     "loadMoreTransactions",
     "mergeHistoryItems",
-    "trimHistoryCache",
+    "trimHistoryCache", "keepEvictedSelection",
     "reconcileHistorySelectionAfterTrim",
     "rebuildHistoryItemIndex",
     "getHistoryItem",

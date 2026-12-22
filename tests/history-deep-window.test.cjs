@@ -62,7 +62,7 @@ function fixture({ total, sortKey = "index" }) {
     "loadTransactions", "fetchTransactionPage", "createHistoryPagingState", "resetHistoryScrollPosition",
     "renderHistory", "renderHistoryVirtual", "scheduleHistoryBackfill", "clearHistoryBackfill",
     "loadMoreTransactions", "loadNewerTransactions", "mergeHistoryItems", "replaceHistoryItemsForGap",
-    "trimHistoryCache", "adjustHistoryScrollAfterHeadTrim", "holdHistoryScroll", "heldHistoryRange", "keepLiveEvictedSelection",
+    "trimHistoryCache", "adjustHistoryScrollAfterHeadTrim", "holdHistoryScroll", "heldHistoryRange", "keepEvictedSelection",
     "reconcileHistorySelectionAfterTrim", "moveHistorySelectionIfMissing", "rebuildHistoryItemIndex",
     "getHistoryItem", "jsonArray", "canUseSequenceCursorForHistoryPaging", "canMergeRecentTransactions",
     "updateHistoryPagingCursor", "refreshHistoryPagingCursorFromItems", "isKnownCount", "getVisibleEntries",
