@@ -17,6 +17,8 @@ use crate::model::{
 const MAX_WEBSOCKET_BROADCAST_CAPACITY: usize = 4096;
 const DEFAULT_WEBSOCKET_LIST_LIMIT: usize = 5_000;
 const WEBSOCKET_CAPTURE_PREVIEW_BYTES: usize = 64 * 1024;
+const SAVED_FRAMES_MIN: usize = 1_000;
+const SAVED_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct WebSocketStore {
     max_entries: usize,
@@ -417,13 +419,26 @@ impl WebSocketStore {
     }
 
     pub async fn snapshot(&self, limit: Option<usize>) -> Vec<WebSocketSessionRecord> {
-        self.snapshot_with_frame_limit(limit, None).await
+        self.snapshot_with(limit, WebSocketSessionEntry::to_record)
+            .await
     }
 
-    pub async fn snapshot_with_frame_limit(
+    /// What a full save writes; see `saved_frame_count`.
+    pub(crate) async fn snapshot_to_save(
         &self,
         limit: Option<usize>,
-        frame_limit: Option<usize>,
+    ) -> Vec<WebSocketSessionRecord> {
+        self.snapshot_with(limit, |session| {
+            let kept = saved_frame_count(session.frames.iter());
+            session.to_record_with_frame_window(Some(kept), None)
+        })
+        .await
+    }
+
+    async fn snapshot_with(
+        &self,
+        limit: Option<usize>,
+        record: impl Fn(&WebSocketSessionEntry) -> WebSocketSessionRecord,
     ) -> Vec<WebSocketSessionRecord> {
         let inner = self.inner.read().await;
         let limit = limit.unwrap_or(self.max_entries).min(self.max_entries);
@@ -449,7 +464,7 @@ impl WebSocketStore {
                 closed_remaining -= 1;
                 true
             })
-            .map(|session| session.to_record_with_frame_window(frame_limit, None))
+            .map(record)
             .collect()
     }
 
@@ -604,6 +619,23 @@ fn frame_window(
         Some(limit) if end > limit => frames.iter().take(end).skip(end - limit).cloned().collect(),
         _ => frames.iter().take(end).cloned().collect(),
     }
+}
+
+/// How many of its newest frames a saved WebSocket keeps: all that fit in
+/// `SAVED_FRAME_BYTES`, since every full save writes them again, and
+/// `SAVED_FRAMES_MIN` however large they are.
+pub(crate) fn saved_frame_count<'a>(
+    frames: impl DoubleEndedIterator<Item = &'a WebSocketFrameRecord>,
+) -> usize {
+    let mut bytes = 0;
+    frames
+        .rev()
+        .enumerate()
+        .take_while(|(newer, frame)| {
+            bytes += frame.body_preview.len();
+            *newer < SAVED_FRAMES_MIN || bytes <= SAVED_FRAME_BYTES
+        })
+        .count()
 }
 
 pub(crate) fn trim_frame_overflow(
@@ -1934,30 +1966,16 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn snapshot_with_frame_limit_persists_only_tail_frames() {
-        let store = WebSocketStore::new(10, 10);
-        store
-            .open(session(vec![
-                frame(1),
-                frame(2),
-                frame(3),
-                frame(4),
-                frame(5),
-            ]))
-            .await;
-
-        let snapshot = store.snapshot_with_frame_limit(None, Some(2)).await;
-
-        assert_eq!(
-            snapshot[0]
-                .frames
-                .iter()
-                .map(|frame| frame.index)
-                .collect::<Vec<_>>(),
-            vec![4, 5]
-        );
-        assert_eq!(store.get(snapshot[0].id).await.unwrap().frames.len(), 5);
+    #[test]
+    fn a_save_keeps_all_small_frames_and_the_newest_large_ones() {
+        for (bytes, kept) in [(100, 3_000), (32 * 1024, 2_048), (128 * 1024, 1_000)] {
+            let frame = WebSocketFrameRecord {
+                body_preview: "x".repeat(bytes),
+                ..frame(1)
+            };
+            let frames = std::iter::repeat_n(&frame, 3_000);
+            assert_eq!(super::saved_frame_count(frames), kept, "{bytes} bytes each");
+        }
     }
 
     #[tokio::test]

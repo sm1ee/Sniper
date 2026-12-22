@@ -34,7 +34,9 @@ use crate::{
         normalize_storage_sequences, transaction_journal_checkpoint_path, NullableStringPatch,
         TransactionJournalEntry, TransactionStore,
     },
-    websocket::{sessions_with_live_preserved, trim_frame_overflow, WebSocketStore},
+    websocket::{
+        saved_frame_count, sessions_with_live_preserved, trim_frame_overflow, WebSocketStore,
+    },
     workspace::{
         transform_saved_replay_tab, validate_workspace_serialized_size, SavedReplayTabOperation,
         WorkspacePersistCommit, WorkspaceReplaceError, WorkspaceTransformError,
@@ -71,7 +73,6 @@ const PARALLEL_TRANSACTION_PARSE_MIN_BYTES: usize = 8 * 1024 * 1024;
 const TRANSACTION_JOURNAL_FILE: &str = "transactions.journal";
 const WEBSOCKET_JOURNAL_FILE: &str = "websockets.journal";
 const MAX_SESSION_NAME_BYTES: usize = 256;
-const MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION: usize = 1_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionMetadata {
@@ -1806,10 +1807,7 @@ impl SessionContext {
         }
         let websockets = self
             .websockets
-            .snapshot_with_frame_limit(
-                Some(self.max_entries),
-                Some(MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION),
-            )
+            .snapshot_to_save(Some(self.max_entries))
             .await;
         let state = self.build_state_snapshot(workspace).await;
         // The two big sections are the only ones that need the full document
@@ -5048,10 +5046,14 @@ fn replay_websocket_journal(
     }
     replay_result.can_compact = valid_prefix_len > 0 && !replay_result.has_unresolved_delta;
     if replay_result.mutated_snapshot {
+        for record in &mut snapshot.websockets {
+            let kept = saved_frame_count(record.frames.iter());
+            trim_frame_overflow(&mut record.frames, kept);
+        }
         snapshot.websockets = sessions_with_live_preserved(
             std::mem::take(&mut snapshot.websockets),
             max_entries,
-            MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION,
+            usize::MAX,
         );
     }
     Ok(replay_result)
@@ -5080,18 +5082,7 @@ fn apply_websocket_journal_entry(
             {
                 return WebSocketJournalApplyResult::Noop;
             }
-            if record
-                .frames
-                .iter()
-                .any(|existing| existing.index == frame.index)
-            {
-                return WebSocketJournalApplyResult::Noop;
-            }
             record.frames.push(frame);
-            trim_frame_overflow(
-                &mut record.frames,
-                MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION,
-            );
             WebSocketJournalApplyResult::Mutated
         }
         WebSocketJournalEntry::Close {
@@ -6116,7 +6107,7 @@ mod tests {
             std::env::temp_dir().join(format!("sniper-peer-eligibility-{}", Uuid::new_v4())),
             32,
             32,
-            super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION,
+            32,
             super::StoredSessionSnapshot {
                 scanner_config: ScannerConfig {
                     enabled: false,
@@ -7392,14 +7383,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_persist_caps_websocket_frames_to_tail_window() {
+    async fn a_full_save_keeps_every_frame_a_websocket_holds() {
         let data_dir = std::env::temp_dir().join(format!(
             "sniper-session-websocket-persist-cap-{}",
             uuid::Uuid::new_v4()
         ));
         let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 2_000).unwrap();
         let websocket_id = Uuid::new_v4();
-        let total_frames = super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION + 507;
+        let total_frames = 1_507;
         let frames = (0..total_frames)
             .map(|index| WebSocketFrameRecord {
                 index,
@@ -7446,27 +7437,17 @@ mod tests {
         let loaded = registry.load_context(active.id()).unwrap();
         let restored = loaded.websockets.get(websocket_id).await.unwrap();
 
-        assert_eq!(
-            restored.frames.len(),
-            super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION
-        );
-        assert_eq!(
-            restored.frames[0].index,
-            total_frames - super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION
-        );
-        assert_eq!(restored.frames.last().unwrap().index, total_frames - 1);
+        assert_eq!(restored.frames.len(), total_frames);
+        assert_eq!(restored.frames[0].index, 0);
         let summary = restored.summary();
         assert_eq!(summary.frame_count, total_frames);
-        assert_eq!(
-            summary.retained_frame_count,
-            super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION
-        );
+        assert_eq!(summary.retained_frame_count, total_frames);
 
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
-    async fn websocket_journal_replay_keeps_capped_snapshot_tail_order() {
+    async fn websocket_journal_replay_does_not_repeat_or_reorder_what_was_saved() {
         let data_dir = std::env::temp_dir().join(format!(
             "sniper-session-websocket-journal-tail-order-{}",
             uuid::Uuid::new_v4()
@@ -7474,7 +7455,7 @@ mod tests {
         let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 2_000).unwrap();
         let storage_dir = registry.session_storage_path(active.id()).unwrap();
         let websocket_id = Uuid::new_v4();
-        let total_frames = super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION + 507;
+        let total_frames = 1_507;
         let frames = (0..total_frames)
             .map(|index| WebSocketFrameRecord {
                 index,
@@ -7487,7 +7468,7 @@ mod tests {
                 preview_truncated: false,
             })
             .collect::<Vec<_>>();
-        let tail_start = total_frames - super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION;
+        let tail_start = 507;
         let snapshot_record = WebSocketSessionRecord {
             id: websocket_id,
             sequence: 0,
@@ -7534,10 +7515,7 @@ mod tests {
         let loaded = registry.load_context(active.id()).unwrap();
         let restored = loaded.websockets.get(websocket_id).await.unwrap();
 
-        assert_eq!(
-            restored.frames.len(),
-            super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION
-        );
+        assert_eq!(restored.frames.len(), 1_000);
         assert_eq!(restored.frames[0].index, tail_start);
         assert_eq!(restored.frames.last().unwrap().index, total_frames - 1);
         assert!(restored
@@ -10846,7 +10824,7 @@ mod tests {
             storage_dir.clone(),
             100,
             100,
-            super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION,
+            100,
             snapshot,
         );
 
