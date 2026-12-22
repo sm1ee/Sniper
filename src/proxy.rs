@@ -3054,6 +3054,13 @@ impl ListedRefusals {
     }
 }
 
+/// Whether this refusal gets a row: the first time only. While capture is
+/// paused nothing does, and the first one after it is still the first.
+async fn lists_refusal(session: &SessionContext, method: &str, host: &str, path: &str) -> bool {
+    session.runtime.http_capture_enabled().await
+        && session.listed_refusals.first(method, host, path)
+}
+
 /// What the one row of a refusal says after its reason, so that a person who
 /// sees the client still asking knows where the other rows are.
 const REPEATS_NOT_LISTED: &str = "Repeats of it are not listed.";
@@ -3073,10 +3080,7 @@ async fn refuse_http_once(
     message: String,
     context: &'static str,
 ) -> Response<Body> {
-    if !session
-        .listed_refusals
-        .first(&identity.method, &identity.host, &identity.path)
-    {
+    if !lists_refusal(session, &identity.method, &identity.host, &identity.path).await {
         return synthetic_error_response_for_method(status, &message, state, &identity.method).0;
     }
     let note = format!("Proxy rejected request: {message} {REPEATS_NOT_LISTED}");
@@ -3116,7 +3120,7 @@ async fn refuse_outside_scope(
         .err()?
         .to_string();
     let status = StatusCode::FORBIDDEN;
-    if !session.listed_refusals.first("", &message, "request") {
+    if !lists_refusal(session, "", &message, "request").await {
         return Some(
             synthetic_error_response_for_method(status, &message, state, &request.method).0,
         );
@@ -3177,7 +3181,7 @@ async fn refuse_connect_once(
         .authority()
         .map(|authority| authority.to_string())
         .unwrap_or_else(|| uri.path().trim().to_string());
-    if !session.listed_refusals.first("CONNECT", &target, "") {
+    if !lists_refusal(session, "CONNECT", &target, "").await {
         return synthetic_error_response(status, &message, state).0;
     }
     let note = format!("Proxy rejected CONNECT: {message} {REPEATS_NOT_LISTED}");
@@ -3926,11 +3930,15 @@ async fn serve_passthrough_tunnel(
         Some(Version::HTTP_11),
     );
     let record_id = record.id;
-    let (insert_outcome, _record_protection) = session
-        .store
-        .insert_in_progress(with_client_address(record))
-        .await;
-    persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
+    let mut _record_protection = None;
+    if session.runtime.http_capture_enabled().await {
+        let (insert_outcome, protection) = session
+            .store
+            .insert_in_progress(with_client_address(record))
+            .await;
+        _record_protection = Some(protection);
+        persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
+    }
 
     // Its bytes are kept in TCP history, still undecrypted.
     let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
@@ -5386,12 +5394,16 @@ async fn persist_transaction_insert_outcome(
     }
 }
 
+/// Lists what the proxy made of a client's request, unless capture is paused.
 async fn insert_and_persist_quiet(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
     record: TransactionRecord,
     context: &'static str,
 ) {
+    if !session.runtime.http_capture_enabled().await {
+        return;
+    }
     let insert_outcome = insert_transaction_quiet(session, record, context).await;
     persist_transaction_insert_outcome(state, session, insert_outcome).await;
 }
@@ -6245,9 +6257,11 @@ impl StreamedRecordContext {
                 )
                 .await;
                 scan_record_for_session(&self.state, &self.session, scan_record);
-                forget_persist_context_if_clean(self.session.id(), self.persist_generation);
-                return;
             }
+            // No row to finish: it was cleared or deleted while the response
+            // ran, and stays so.
+            forget_persist_context_if_clean(self.session.id(), self.persist_generation);
+            return;
         }
         store_record_and_scan(&self.state, &self.session, record).await;
         forget_persist_context_if_clean(self.session.id(), self.persist_generation);
@@ -9619,6 +9633,32 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let record = session.store.get(rows[0].id).await.unwrap();
         assert!(record.observed_socket_peer.is_none());
+        drain_proxy_connections(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_row_cleared_while_its_response_runs_does_not_come_back() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-cleared-stream");
+        let session = state.session().await;
+        let response = synthetic_peer_response(200, reqwest::Body::from("synthetic"));
+        let peer_capture = SocketPeerCapture::Disabled.freeze(&session).await;
+        let mut context =
+            synthetic_stream_context(state.clone(), session.clone(), &response, &peer_capture);
+        context.insert_provisional_record().await;
+        assert!(session
+            .store
+            .get(context.record_id.unwrap())
+            .await
+            .is_some());
+        session.store.delete_all().await.unwrap();
+        context.store(b"synthetic".to_vec(), 9).await;
+        let rows = session
+            .store
+            .list(&crate::store::ListFilters::default())
+            .await;
+        assert!(rows.is_empty(), "{rows:?}");
         drain_proxy_connections(Duration::from_secs(1)).await;
         let _ = std::fs::remove_dir_all(data_dir);
     }

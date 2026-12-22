@@ -1575,3 +1575,56 @@ async fn a_replace_rule_leaves_event_streams_and_large_downloads_flowing() {
     );
     let _ = std::fs::remove_dir_all(&state.config.data_dir);
 }
+
+#[tokio::test]
+async fn nothing_is_recorded_while_capture_is_paused() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            read_until(&mut socket, "\r\n\r\n").await;
+            let refused =
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(refused).await;
+        }
+    });
+    let (state, proxy, _serving) = start_proxy("paused-rows").await;
+    let session = state.session().await;
+    let update = |capture: bool| RuntimeSettingsUpdate {
+        http_capture_enabled: Some(capture),
+        scope_patterns: Some(vec!["127.0.0.1".to_string()]),
+        block_out_of_scope: Some(true),
+        passthrough_hosts: Some(vec!["127.0.0.2".to_string()]),
+        ..Default::default()
+    };
+    session.runtime.update(update(false)).await.unwrap();
+    let outside = "GET http://outside.example.com/ HTTP/1.1\r\nHost: outside.example.com\r\nConnection: close\r\n\r\n";
+    let requests = [
+        outside.to_string(),
+        // Two Host headers are refused.
+        format!("GET http://{address}/ HTTP/1.1\r\nHost: {address}\r\nHost: a.example.com\r\nConnection: close\r\n\r\n"),
+        format!("GET http://{address}/socket HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"),
+        format!("CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+        "CONNECT user@127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n".to_string(),
+    ];
+    for request in requests {
+        let mut stream = send_through(proxy, request.clone()).await;
+        let answer = read_until(&mut stream, "\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 "), "{request}: {answer}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let listed: Vec<_> = rows(&state, 0)
+        .await
+        .iter()
+        .map(|row| (row.method.clone(), row.path.clone()))
+        .collect();
+    assert_eq!(listed, []);
+
+    // A refusal is listed once for a host. One that nobody could see is not it.
+    session.runtime.update(update(true)).await.unwrap();
+    let mut stream = send_through(proxy, outside.to_string()).await;
+    read_until(&mut stream, "\r\n\r\n").await;
+    assert_eq!(rows(&state, 1).await.len(), 1);
+    let _ = std::fs::remove_dir_all(&state.config.data_dir);
+}
