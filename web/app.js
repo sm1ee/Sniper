@@ -3971,6 +3971,7 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
   const previousActiveId = state.activeReplayTabId;
   const added = [];
   let activeUpdated = false;
+  let activeResultUpdated = false;
   let updated = false;
   for (const tab of incoming) {
     if (!tab?.id) continue;
@@ -4010,10 +4011,15 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
         }
       }
     }
-    if (replayTabHasUncommittedEditorState(existing)) continue;
-    if (adoptExternalReplayResult(existing, tab)) {
+    // Its own result is on the way.
+    if (isReplayTabSending(existing.id)) continue;
+    const resultOnly = replayTabHasUncommittedEditorState(existing);
+    if (adoptExternalReplayResult(existing, tab, { resultOnly })) {
       updated = true;
-      if (existing.id === previousActiveId) activeUpdated = true;
+      if (existing.id === previousActiveId) {
+        if (resultOnly) activeResultUpdated = true;
+        else activeUpdated = true;
+      }
     }
   }
   state.replayTabs = [...state.replayTabs.filter((tab) => !removed.has(tab.id)), ...added];
@@ -4055,10 +4061,18 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
   if (!added.length && !updated && !removed.size) return;
   if (state.activeReplayTabId !== previousActiveId || activeUpdated) {
     renderReplay({ preserveTabStrip: !!state.replayRenamingTabId });
-  } else if (!state.replayRenamingTabId) {
+  } else {
     // Keep unsynced editor text, binary bytes, cursor and modal state intact.
+    if (activeResultUpdated) {
+      const tab = getActiveReplayTab();
+      renderReplayResponseOnly(tab);
+      renderReplayViewTabs();
+      // Not syncReplayToolbar: it would put back a target still being typed.
+      els.replayBackButton.disabled = !canNavigateReplayHistory(tab, -1);
+      els.replayForwardButton.disabled = !canNavigateReplayHistory(tab, 1);
+    }
     // A surviving rename refreshes the strip when it is committed/cancelled.
-    renderReplayTabs();
+    if (!state.replayRenamingTabId) renderReplayTabs();
   }
   if (typeof agentController !== "undefined") {
     agentController?.tabsChanged();
@@ -4091,15 +4105,22 @@ function replayTabHasUncommittedEditorState(tab) {
 // appends to a tab that already exists here, so the "new tab" test above misses
 // it entirely and the result only appeared after a reload.
 //
-// Only the result is taken: the request editor, the draft request and the target
-// fields stay exactly as the operator left them. That split is the whole reason
-// the old code refused to touch a known tab, and it still holds — someone else's
-// send must never overwrite an edit in progress.
-function adoptExternalReplayResult(existing, incoming) {
+// With `resultOnly`, for a tab with an edit under way, only the result is taken:
+// the request editor, the draft request and the target fields stay exactly as the
+// operator left them. That split is the whole reason the old code refused to touch
+// a known tab, and it still holds — someone else's send must never overwrite an
+// edit in progress.
+function adoptExternalReplayResult(existing, incoming, { resultOnly = false } = {}) {
   if (existing.type === "websocket" || incoming.type === "websocket") return false;
 
-  const labelAdopted = adoptExternalReplayLabel(existing, incoming);
-  const requestAdopted = adoptExternalReplayRequest(existing, incoming) || labelAdopted;
+  const labelAdopted = !resultOnly && adoptExternalReplayLabel(existing, incoming);
+  const requestAdopted = (!resultOnly && adoptExternalReplayRequest(existing, incoming)) || labelAdopted;
+  const baseline = workspaceReplayTabsById(workspaceSaveCommittedSnapshot).get(existing.id);
+  // A write about something else carries the result as last saved here. Taking
+  // that would drop a newer one this window has not saved yet.
+  if (baseline && !workspaceSnapshotValueChanged(replayTabResultShape(incoming), replayTabResultShape(baseline))) {
+    return requestAdopted;
+  }
   const entries = Array.isArray(incoming.history_entries) ? incoming.history_entries : [];
   const sameLength = entries.length === (existing.historyEntries?.length || 0);
   const sameResponse = (incoming.response_record?.id ?? null) === (existing.responseRecord?.id ?? null);
@@ -4121,7 +4142,6 @@ function adoptExternalReplayResult(existing, incoming) {
   );
   existing.responseRecord = incoming.response_record || null;
   existing.notice = incoming.notice || "";
-  const baseline = workspaceReplayTabsById(workspaceSaveCommittedSnapshot).get(existing.id);
   if (baseline) {
     const adopted = snapshotHttpReplayTab(existing);
     for (const key of ["history_entries", "history_index", "response_record", "notice"]) {
@@ -4147,6 +4167,11 @@ function adoptExternalReplayLabel(existing, incoming) {
   if (local === next) return false;
   existing.customLabel = next;
   return true;
+}
+
+function replayTabResultShape(tab) {
+  const shape = (part) => [part?.response_record?.id ?? null, part?.notice || ""];
+  return [shape(tab), tab?.history_index ?? null, (tab?.history_entries || []).map(shape)];
 }
 
 function replayTabRequestShape(tab) {
@@ -11747,8 +11772,8 @@ function bindAgentPanel() {
     document,
     request: fetch.bind(window),
     // `shown` is the tab a card shows. It is stored even when nothing changed
-    // here: adoptExternalWorkspace leaves a tab with an edit under way as it is,
-    // and Send is for the request on the card.
+    // here: adoptExternalWorkspace leaves the request of a tab with an edit under
+    // way as it is, and Send is for the request on the card.
     save(shown) {
       if (shown) workspaceSaveDirty = true;
       return flushWorkspaceState();

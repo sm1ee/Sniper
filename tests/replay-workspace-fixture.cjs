@@ -9,7 +9,7 @@ const functions = [
   "adoptExternalWorkspace", "replayTabHasUncommittedEditorState", "adoptExternalReplayResult",
   "readFuzzerWorkspace", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "fuzzerWorkspaceChanged",
   "fuzzerWorkspaceAttackRecordId",
-  "adoptExternalReplayLabel", "adoptExternalReplayRequest", "replayTabRequestShape",
+  "adoptExternalReplayLabel", "adoptExternalReplayRequest", "replayTabRequestShape", "replayTabResultShape",
   "snapshotHttpReplayTab", "snapshotWorkspaceState", "workspaceReplayTabsById", "workspaceSnapshotValueChanged",
   "cloneWorkspaceSnapshotForBaseline", "hydrateReplayTab", "hydrateRepeaterHistoryEntry", "normalizeReplayTabCustomLabel",
   "normalizeReplayHttpVersion", "normalizeReplayHttpVersionMode", "replayHttpVersionFromText", "replayHttpVersionState",
@@ -18,7 +18,7 @@ const functions = [
   "cloneEditableRequest", "normalizedHeaders", "cloneTransactionRecord", "createDefaultEditableRequest",
   "buildEditableRawRequest", "mergeHeaders", "headerNameEquals", "replayRequestTextsEquivalent",
   "replayRequestEditorText", "replayEditorShowsDraft", "prettyFormat", "prettyJsonText",
-  "getRepeaterTargetConfig", "getActiveReplayTab", "getReplayTabVisualOrder", "isReplayTabSending", "sessionQueryPath",
+  "getRepeaterTargetConfig", "getActiveReplayTab", "getReplayTabVisualOrder", "isReplayTabSending", "canNavigateReplayHistory", "sessionQueryPath",
   "createReplayTab", "ensureRepeaterTab", "currentSessionId", "workspaceSnapshotMatchesActiveSession",
   "closeRepeaterTab", "preserveActiveHttpReplayDraftBeforeNavigation", "preserveActiveHttpReplayDraftBeforeSessionChange",
   "getRenderedHttpReplayDraftOwner", "isPreservedHttpReplayVersionSource",
@@ -46,7 +46,8 @@ function fixture() {
   };
   let uuid = 0, timer = 0, editor = null;
   const els = { replayRequestHighlight: { innerText: "" }, replayRequestEditor: { value: "" },
-    replayHostInput: { value: "" }, replayPortInput: { value: "" }, replaySchemeSelect: { value: "https" } };
+    replayHostInput: { value: "" }, replayPortInput: { value: "" }, replaySchemeSelect: { value: "https" },
+    replayBackButton: { disabled: true }, replayForwardButton: { disabled: true } };
   for (const input of [els.replayHostInput, els.replayPortInput]) {
     input.attributes = {};
     input.setAttribute = (name, value) => { input.attributes[name] = String(value); };
@@ -98,6 +99,8 @@ function fixture() {
   }
   context.renderReplay = options => { renders.push({ kind: "full", options }); context.ensureRepeaterTab(); syncDom(); };
   context.renderReplayTabs = () => renders.push({ kind: "strip" });
+  context.renderReplayResponseOnly = tab => renders.push({ kind: "response", id: tab.responseRecord?.id });
+  context.renderReplayViewTabs = () => {};
   function tab(label, pinned = false) {
     return context.createReplayTab({ customLabel: label, pinned,
       baseRequest: { scheme: "https", host: "example.com", method: "GET", path: `/${label}`, headers: [], body: "", body_encoding: "utf8", preview_truncated: false },
