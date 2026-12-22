@@ -1201,6 +1201,7 @@ struct TransactionQuery {
     limit: Option<usize>,
     offset: Option<usize>,
     before_sequence: Option<u64>,
+    after_sequence: Option<u64>,
     sort_key: Option<String>,
     sort_direction: Option<String>,
     in_scope_only: Option<bool>,
@@ -1301,6 +1302,7 @@ fn transaction_list_filters(
         limit: query.limit,
         offset: query.offset,
         before_sequence: query.before_sequence,
+        after_sequence: query.after_sequence,
         sort_key: query.sort_key,
         sort_direction: normalize_sort_direction(query.sort_direction.as_deref()),
         scope_patterns,
@@ -1445,12 +1447,17 @@ fn validate_transaction_sort_key(sort_key: Option<&str>) -> std::result::Result<
 }
 
 fn validate_transaction_cursor_sort(query: &TransactionQuery) -> std::result::Result<(), String> {
-    if query.before_sequence.is_none() {
-        return Ok(());
-    }
+    let cursor = match (query.before_sequence, query.after_sequence) {
+        (None, None) => return Ok(()),
+        (Some(_), Some(_)) => {
+            return Err("before_sequence cannot be combined with after_sequence".to_string())
+        }
+        (Some(_), None) => "before_sequence",
+        (None, Some(_)) => "after_sequence",
+    };
 
     if query.offset.is_some() {
-        return Err("before_sequence cannot be combined with offset".to_string());
+        return Err(format!("{cursor} cannot be combined with offset"));
     }
 
     let sort_key = query
@@ -1462,7 +1469,9 @@ fn validate_transaction_cursor_sort(query: &TransactionQuery) -> std::result::Re
     let sort_direction = normalize_sort_direction(query.sort_direction.as_deref())
         .unwrap_or_else(|| "desc".to_string());
     if sort_key != "index" || sort_direction != "desc" {
-        return Err("before_sequence requires sort_key=index and sort_direction=desc".to_string());
+        return Err(format!(
+            "{cursor} requires sort_key=index and sort_direction=desc"
+        ));
     }
 
     Ok(())
@@ -14257,6 +14266,7 @@ mod tests {
             "/api/transactions-page?before_sequence=42&sort_key=index&sort_direction=asc",
             "/api/transactions-page?before_sequence=42&offset=0",
             "/api/transactions-page?before_sequence=42&offset=1",
+            "/api/transactions-page?before_sequence=42&after_sequence=7",
         ] {
             let (status, body) =
                 api_route_response(state.clone(), reqwest::Method::GET, path, None).await;

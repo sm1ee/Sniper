@@ -122,7 +122,9 @@ const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
 });
 const HISTORY_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const HTTP_HISTORY_PAGE_SIZE = 5000;
-const HTTP_HISTORY_MAX_LOADED_ITEMS = HTTP_HISTORY_PAGE_SIZE;
+// Two pages: with one, each page read put out all the rows on screen, and the
+// list went back and forth between the two. The server gives this many at once.
+const HTTP_HISTORY_MAX_LOADED_ITEMS = 2 * HTTP_HISTORY_PAGE_SIZE;
 const HTTP_HISTORY_BACKFILL_DELAY_MS = 80;
 const HTTP_HISTORY_SCROLL_PREFETCH_ROWS = 120;
 const HTTP_HISTORY_POLL_FALLBACK_MS = 30000;
@@ -6516,11 +6518,13 @@ function isCurrentHistoryQuerySignature(querySignature) {
   return querySignature === historyQuerySignature();
 }
 
-function buildTransactionsPageUrl({ limit, offset = 0, beforeSequence = null, queryState = createHistoryQueryState() } = {}) {
+function buildTransactionsPageUrl({ limit, offset = 0, beforeSequence = null, afterSequence = null, queryState = createHistoryQueryState() } = {}) {
   const params = new URLSearchParams();
   params.set("limit", String(limit ?? HTTP_HISTORY_PAGE_SIZE));
   if (beforeSequence != null) {
     params.set("before_sequence", String(beforeSequence));
+  } else if (afterSequence != null) {
+    params.set("after_sequence", String(afterSequence));
   } else {
     params.set("offset", String(offset));
   }
@@ -6584,9 +6588,10 @@ async function fetchTransactionPage(offsetOrOptions = 0) {
   const queryState = options.queryState || createHistoryQueryState();
   const querySignature = options.querySignature || historyQuerySignature(queryState);
   const response = await fetch(buildTransactionsPageUrl({
-    limit: state.historyPaging.pageSize,
+    limit: options.limit ?? state.historyPaging.pageSize,
     offset: options.offset ?? 0,
     beforeSequence: options.beforeSequence ?? null,
+    afterSequence: options.afterSequence ?? null,
     queryState,
   }));
   if (!isCurrent()) return null;
@@ -6669,6 +6674,17 @@ function adjustHistoryPagingAfterLocalRemoval(removedCount = 1, options = {}) {
     : Math.max(state.items.length, (Number(paging.offset) || 0) - count);
 }
 
+// Where the server finds the rows of a scrolled list again. By number their
+// place is fixed; in another order it is counted from the start.
+function heldHistoryRange(held) {
+  if (!held) return { offset: 0 };
+  const range = { limit: Math.max(held.count, HTTP_HISTORY_PAGE_SIZE) };
+  if (!held.head) return { ...range, offset: 0 };
+  return canUseSequenceCursorForHistoryPaging()
+    ? { ...range, beforeSequence: sequenceCursorAfter(held.newest) }
+    : { ...range, offset: held.head };
+}
+
 async function loadTransactions(preserveSelection = true, options = {}) {
   _historyFullLoadInFlight += 1;
   try {
@@ -6676,6 +6692,12 @@ async function loadTransactions(preserveSelection = true, options = {}) {
     const querySignature = historyQuerySignature(queryState);
     const previousQuerySignature = state.historyPaging?.querySignature || "";
     const queryChanged = Boolean(previousQuerySignature) && previousQuerySignature !== querySignature;
+    // A reload of a list that is scrolled down reads the rows it holds again,
+    // and not the first page: that put the reader, and the selection, at the top.
+    const held = preserveSelection && !queryChanged && !options.resetScroll && state.items.length
+      && (state.historyPaging.trimmedHeadCount > 0 || state.items.length > state.historyPaging.pageSize)
+      ? { count: state.items.length, head: state.historyPaging.trimmedHeadCount, newest: state.items[0].sequence }
+      : null;
     clearHistoryBackfill();
     state.historyPaging = createHistoryPagingState();
     state.historyPaging.generation = ++_historyPagingGeneration;
@@ -6695,7 +6717,7 @@ async function loadTransactions(preserveSelection = true, options = {}) {
     try {
       while (true) {
         const annotationGeneration = state.historyPaging.annotationMutationGeneration || 0;
-        page = await fetchTransactionPage({ offset: 0, queryState, querySignature });
+        page = await fetchTransactionPage({ ...heldHistoryRange(held), queryState, querySignature });
         if (
           !page
           || state.historyPaging.generation !== generation
@@ -6730,13 +6752,15 @@ async function loadTransactions(preserveSelection = true, options = {}) {
 
     // Preserve in-flight annotation changes (optimistic updates)
     applyPendingAnnotationsToItems(freshItems);
+    if (held) holdHistoryScroll();
     state.items = freshItems;
     state._itemsVersion += 1;
     state.historyListError = "";
     // Pre-compute search haystacks and CONNECT count to avoid first-search latency
     precomputeItemIndexes();
     updateHistoryPagingCursor(freshItems);
-    state.historyPaging.offset = freshItems.length;
+    state.historyPaging.trimmedHeadCount = held?.head || 0;
+    state.historyPaging.offset = freshItems.length + (canUseSequenceCursorForHistoryPaging() ? 0 : held?.head || 0);
     state.historyPaging.total = page.total ?? freshItems.length;
     state.historyPaging.filteredTotal = page.filtered_total ?? null;
     state.historyPaging.hiddenConnectTotal = page.hidden_connect_total ?? null;
@@ -9366,6 +9390,7 @@ function resetHistoryScrollPosition() {
   if (shell) {
     shell.scrollTop = 0;
   }
+  state._historyScrollAnchor = null;
 }
 
 function consumeHistoryLoadOptions() {
@@ -9432,6 +9457,7 @@ function mergeHistoryItems(items, { prepend = false, live = false } = {}) {
   if (!newItems.length) return 0;
 
   if (prepend) {
+    holdHistoryScroll({ live });
     state.items = newItems.concat(state.items);
   } else {
     state.items.push(...newItems);
@@ -9447,7 +9473,19 @@ function mergeHistoryItems(items, { prepend = false, live = false } = {}) {
   return newItems.length;
 }
 
-function replaceHistoryItemsForGap(items, { live = false } = {}) {
+// Rows are about to come in above the ones on screen. The next render puts the
+// row at the top of the view back where it is, so nothing moves under the reader
+// or the pointer. At the top of the list, live rows show as they come in.
+function holdHistoryScroll({ live = false } = {}) {
+  const shell = els.historyTable?.closest(".history-table-shell");
+  if (!shell || state._historyScrollAnchor) return;
+  const rowHeight = measuredHistoryRowHeight || HISTORY_ROW_HEIGHT;
+  const index = Math.floor(shell.scrollTop / rowHeight);
+  const id = live && index === 0 ? null : state._historyEntries?.[index]?.item.id;
+  if (id) state._historyScrollAnchor = { id, offset: shell.scrollTop - index * rowHeight };
+}
+
+function replaceHistoryItemsForGap(items, { live = false, newer = false } = {}) {
   applyPendingAnnotationsToItems(items);
   const seen = new Set();
   const freshItems = [];
@@ -9463,9 +9501,9 @@ function replaceHistoryItemsForGap(items, { live = false } = {}) {
   state.items = freshItems;
   state._connectCount = connectCount;
   if (state.historyPaging) {
-    // Replacing from server offset 0 re-anchors the loaded window at the newest
-    // row, so any previously trimmed head rows no longer precede state.items[0].
-    state.historyPaging.trimmedHeadCount = 0;
+    // Rows from server offset 0 start at the newest, so none precede them. How
+    // many precede others is not known; the read upwards ends when none are left.
+    state.historyPaging.trimmedHeadCount = newer ? 1 : 0;
   }
   rebuildHistoryItemIndex();
   state._itemsVersion += 1;
@@ -9636,10 +9674,16 @@ async function loadNewerTransactions({ background = false } = {}) {
   try {
     let page;
     let newerOffset;
+    let afterSequence;
     while (true) {
       const removalGeneration = paging.localRemovalGeneration || 0;
       newerOffset = Math.max(0, paging.trimmedHeadCount - paging.pageSize);
-      page = await fetchTransactionPage({ offset: newerOffset, queryState, querySignature });
+      afterSequence = usesSequenceCursor ? state.items[0]?.sequence : null;
+      page = await fetchTransactionPage({
+        ...(afterSequence == null ? { offset: newerOffset } : { afterSequence }),
+        queryState,
+        querySignature,
+      });
       if (
         !page
         || state.historyPaging !== paging
@@ -9654,18 +9698,20 @@ async function loadNewerTransactions({ background = false } = {}) {
     }
     const pageItems = jsonArray(page.items);
     const added = mergeHistoryItems(pageItems, { prepend: true });
-    if (usesSequenceCursor) {
-      paging.trimmedHeadCount = Math.max(0, paging.trimmedHeadCount - pageItems.length);
+    if (afterSequence != null) {
+      // Only the server knows if any are left: a filter can match other rows
+      // there than here.
+      paging.trimmedHeadCount = page.has_more ? Math.max(1, paging.trimmedHeadCount - pageItems.length) : 0;
       paging.offset = state.items.length;
     } else {
       paging.trimmedHeadCount = newerOffset;
-      paging.offset = paging.trimmedHeadCount + state.items.length;
+      paging.offset = state.items.length + (usesSequenceCursor ? 0 : newerOffset);
+      paging.hasMore = Boolean(page.has_more) || paging.trimmedTailCount > 0;
+      paging.fullyLoaded = !paging.hasMore;
     }
     paging.total = page.total ?? paging.total;
     paging.filteredTotal = page.filtered_total ?? paging.filteredTotal;
     if (page.hidden_connect_total != null) paging.hiddenConnectTotal = page.hidden_connect_total;
-    paging.hasMore = Boolean(page.has_more) || paging.trimmedTailCount > 0;
-    paging.fullyLoaded = !paging.hasMore;
     if (added || !background) {
       shouldRenderAfterLoad = true;
     }
@@ -9755,7 +9801,7 @@ function applyTransactionDeltaEvent(event, sessionId = currentSessionId()) {
     state.historyDirty = true;
     return true;
   }
-  if (!canMergeRecentTransactions() || _searchActiveUntil > Date.now()) {
+  if (!canMergeRecentTransactions()) {
     return false;
   }
 
@@ -9800,10 +9846,11 @@ function flushTransactionDeltas() {
     state.historyDirty = true;
     return;
   }
-  if (!canMergeRecentTransactions() || _searchActiveUntil > Date.now()) {
+  if (!canMergeRecentTransactions()) {
     scheduleIncrementalRefresh();
     return;
   }
+  const typing = _searchActiveUntil > Date.now();
 
   // Only the newest summary per record counts: a streamed response is listed when
   // it starts and changes when its body finishes, often within one flush.
@@ -9821,8 +9868,14 @@ function flushTransactionDeltas() {
     const existing = getHistoryItem(summary.id);
     if (existing) {
       applyLiveSummaryUpdate(existing, summary);
-      if (!summaryMatchesActiveHistoryFilters(existing)) removed.push(existing);
+      if (!typing && !summaryMatchesActiveHistoryFilters(existing)) removed.push(existing);
       updated += 1;
+      continue;
+    }
+    // New rows wait for the search to settle. A change to a listed one cannot:
+    // it is told once, and the reads that follow leave listed rows as they are.
+    if (typing) {
+      scheduleIncrementalRefresh();
       continue;
     }
     totalAdded += 1;
@@ -9834,12 +9887,10 @@ function flushTransactionDeltas() {
     fresh.push(summary);
   }
 
-  if (fresh.length && state.historyPaging?.trimmedHeadCount > 0 && canUseSequenceCursorForHistoryPaging()) {
-    scheduleIncrementalRefresh();
-    fresh.length = 0;
-    totalAdded = 0;
-    hiddenConnectAdded = 0;
-  }
+  // The rows on screen are older ones, and more than these are missing between.
+  // Count them; scrolling up reads them.
+  const above = state.historyPaging?.trimmedHeadCount > 0 ? fresh.splice(0).length : 0;
+  if (above) state.historyPaging.trimmedHeadCount += above;
 
   if (removed.length) {
     const inputs = typeof document === "undefined" ? [] : document.querySelectorAll("input.note-inline-input");
@@ -9872,7 +9923,7 @@ function flushTransactionDeltas() {
   if (state.historyPaging) {
     state.historyPaging.total += totalAdded;
     if (isKnownCount(state.historyPaging.filteredTotal)) {
-      state.historyPaging.filteredTotal += added;
+      state.historyPaging.filteredTotal += added + above;
     }
     if (isKnownCount(state.historyPaging.hiddenConnectTotal)) {
       state.historyPaging.hiddenConnectTotal += hiddenConnectAdded;
@@ -10128,6 +10179,14 @@ function scheduleIncrementalRefresh() {
         || !isCurrentHistoryQuerySignature(refreshQuerySignature)
         || state.historyPaging?.querySignature !== refreshQuerySignature
       ) {
+        return;
+      }
+      if (state.historyPaging.trimmedHeadCount > 0 && canUseSequenceCursorForHistoryPaging()) {
+        // The rows on screen are older ones, and these are not next to them.
+        if (page.total != null && page.total !== state.historyPaging.total) {
+          state.historyPaging.total = page.total;
+          renderHistory();
+        }
         return;
       }
       const recent = jsonArray(page.items);
@@ -13389,7 +13448,7 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
       return false;
     }
 
-    replaceHistoryItemsForGap(pageItems);
+    replaceHistoryItemsForGap(pageItems, { newer: true });
     if (page.total != null) paging.total = page.total;
     if (page.filtered_total != null) paging.filteredTotal = page.filtered_total;
     if (page.hidden_connect_total != null) paging.hiddenConnectTotal = page.hidden_connect_total;
@@ -14745,6 +14804,9 @@ function renderHistoryVirtual() {
 
   const shell = els.historyTable.closest(".history-table-shell");
   if (!shell) return;
+  const anchor = state._historyScrollAnchor;
+  state._historyScrollAnchor = null;
+  const anchorIndex = anchor ? entries.findIndex((entry) => entry.item.id === anchor.id) : -1;
 
   const viewportHeight = shell.clientHeight;
   const totalCount = entries.length;
@@ -14757,7 +14819,8 @@ function renderHistoryVirtual() {
   for (let attempt = 0; attempt < 2; attempt++) {
     const rowHeight = getHistoryRowHeight();
     const maxScrollTop = Math.max(0, headerHeight + totalCount * rowHeight - viewportHeight);
-    const scrollTop = Math.max(0, Math.min(requestedScrollTop, maxScrollTop));
+    const wantedScrollTop = anchorIndex < 0 ? requestedScrollTop : anchorIndex * rowHeight + anchor.offset;
+    const scrollTop = Math.max(0, Math.min(wantedScrollTop, maxScrollTop));
     const startIdx = Math.max(0, Math.floor(scrollTop / rowHeight) - HISTORY_BUFFER_ROWS);
     const endIdx = Math.min(totalCount, Math.ceil((scrollTop + viewportHeight) / rowHeight) + HISTORY_BUFFER_ROWS);
     const topPadding = startIdx * rowHeight;

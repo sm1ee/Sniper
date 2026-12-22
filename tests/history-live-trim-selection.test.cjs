@@ -110,15 +110,14 @@ test("later requests leave it alone too, instead of moving it again each time", 
 });
 
 test("the incremental refresh's live gap path leaves the selection alone", async () => {
-  // Paged far past the newest rows, so the refresh's newest 50 cannot overlap the
-  // loaded window and it replaces the window instead of merging into it.
+  // The window missed more than the refresh's newest 50, so they cannot overlap
+  // it and replace it instead of merging into it.
   const f = fixture({ size: 5, total: 70 });
   f.state.items = f.records.slice(60, 65);
-  f.state.historyPaging.trimmedHeadCount = 60;
   f.c.rebuildHistoryItemIndex();
   await f.select("http-62");
-  f.capture();
-  assert.equal(f.timers.length, 1, "the capture was handed to the incremental refresh");
+  f.records.unshift({ id: "live-71", sequence: 71, method: "GET", host: "example.com", path: "/" });
+  f.c.scheduleIncrementalRefresh();
   await f.timers[0]();
   assert.equal(f.c.getHistoryItem("http-62"), null, "the gap replaced the loaded window");
   assert.ok(f.c.getHistoryItem("live-71"), "with the newest rows");

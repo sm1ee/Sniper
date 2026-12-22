@@ -40,6 +40,11 @@ function fixture(sortKey = 'host', sortDirection = 'asc', rowCount = 9, pageSize
     isCurrentHistoryQuerySignature: () => true,
     async fetchTransactionPage(options) {
       requests.push({ ...options });
+      if (options.afterSequence != null) {
+        // The rows next to the cursor on its newer side.
+        const newer = records.filter(row => row.sequence > options.afterSequence);
+        return { items: newer.slice(-pageSize), total: rowCount, filtered_total: null, has_more: newer.length > pageSize };
+      }
       const available = options.beforeSequence == null ? records : records.filter(row => row.sequence < options.beforeSequence);
       const offset = options.offset || 0;
       const items = available.slice(offset, offset + pageSize);
@@ -179,7 +184,7 @@ for (const [key, direction, pageSize] of [['host', 'asc', 3], ['index', 'desc', 
     releasePage();
     await loadingNewer;
     assert.equal(f.requests.length, requestsBeforeLoad + 2, 'changed filter membership requires exactly one fresh backward read');
-    assert.deepEqual(f.requests.slice(-2).map(request => request.offset), [0, 0]);
+    if (key === 'host') assert.deepEqual(f.requests.slice(-2).map(request => request.offset), [0, 0]);
     assert.equal(f.state.historyPaging.filteredTotal, pageSize * 3 - 2, 'retry must replace stale filtered counts');
     assert.equal(f.ids().includes(id), false,
       `A backward-page response captured before the annotation save must not resurrect ${id} after it no longer matches only-notes`);

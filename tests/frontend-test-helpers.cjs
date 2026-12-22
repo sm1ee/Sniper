@@ -81,6 +81,12 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => rawBodyCallers.includes(name))) {
     names = [...new Set([...names, "binaryBodyText", "binaryBodyBase64"])];
   }
+  // Rows that come in above the list, and a reload of it, keep the place in it.
+  if (names.includes("mergeHistoryItems") && !("holdHistoryScroll" in globals)) names = [...new Set([...names, "holdHistoryScroll"])];
+  if (names.includes("loadTransactions")) {
+    names = [...new Set([...names, ...["holdHistoryScroll", "heldHistoryRange", "sequenceCursorAfter", "canUseSequenceCursorForHistoryPaging"]
+      .filter(name => !(name in globals))])];
+  }
   // The count on the Findings tab also tells how much of it the list holds.
   if (names.includes("updateFindingsBadge")) names = [...new Set([...names, "updateFindingsLimitNote"])];
   // The lists read on a timer write their rows through one function.

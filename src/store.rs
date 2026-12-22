@@ -33,6 +33,8 @@ pub struct ListFilters {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub before_sequence: Option<u64>,
+    /// The page next to this record on its newer side, not the newest page.
+    pub after_sequence: Option<u64>,
     pub sort_key: Option<String>,
     pub sort_direction: Option<String>,
     pub scope_patterns: Vec<String>,
@@ -69,6 +71,7 @@ pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
         || filters.limit.is_some_and(|limit| limit != 0)
         || filters.offset.is_some()
         || filters.before_sequence.is_some()
+        || filters.after_sequence.is_some()
         || filters.sort_key.is_some()
         || filters.sort_direction.is_some()
         || !filters.scope_patterns.is_empty()
@@ -1735,7 +1738,14 @@ impl TransactionStore {
                 Some(offset.saturating_add(limit).saturating_add(1))
             };
 
-            let iter: Box<dyn Iterator<Item = &CachedSummary> + '_> = if descending {
+            // From the cursor up, so that the page has no gap to the rows a
+            // list already holds, however many came since.
+            let upwards = descending && filters.after_sequence.is_some();
+            let iter: Box<dyn Iterator<Item = &CachedSummary> + '_> = if upwards {
+                let after = filters.after_sequence.map(|after| after.saturating_add(1));
+                let start = newest_scan_end(summaries, after).min(scan_end);
+                Box::new(summaries.range(start..scan_end))
+            } else if descending {
                 Box::new(summaries.range(..scan_end).rev())
             } else {
                 Box::new(summaries.iter())
@@ -1788,16 +1798,18 @@ impl TransactionStore {
                 }
             }
             let has_more = limit != 0 && matched_count > offset.saturating_add(items.len());
+            if upwards {
+                items.reverse();
+            }
+            let whole = exhausted && before_sequence.is_none() && !upwards;
 
             return TransactionListPage {
                 has_more,
                 items,
                 total,
-                filtered_total: (exhausted && before_sequence.is_none()).then_some(matched_count),
-                hidden_connect_total: (filters.hide_connect
-                    && exhausted
-                    && before_sequence.is_none())
-                .then_some(hidden_connect_count),
+                filtered_total: whole.then_some(matched_count),
+                hidden_connect_total: (filters.hide_connect && whole)
+                    .then_some(hidden_connect_count),
                 offset,
                 limit,
             };
@@ -5142,6 +5154,12 @@ fn matches_filters_with_scope<'a>(
         if summary.sequence >= before {
             return false;
         }
+    }
+    if filters
+        .after_sequence
+        .is_some_and(|after| summary.sequence <= after)
+    {
+        return false;
     }
 
     if let Some(m) = method {
@@ -12508,6 +12526,27 @@ pub(crate) mod tests {
             vec!["1.local", "0.local"]
         );
         assert!(!final_page.has_more);
+
+        // Back up from the oldest page: the rows next to it, not the newest.
+        let mut newest = final_page.items[0].sequence;
+        for (hosts, has_more) in [
+            (["4.local", "3.local", "2.local"], true),
+            (["7.local", "6.local", "5.local"], false),
+        ] {
+            let page = store
+                .list_page(&ListFilters {
+                    limit: Some(3),
+                    after_sequence: Some(newest),
+                    sort_key: Some("index".into()),
+                    sort_direction: Some("desc".into()),
+                    ..Default::default()
+                })
+                .await;
+            let shown: Vec<_> = page.items.iter().map(|item| item.host.as_str()).collect();
+            assert_eq!(shown, hosts);
+            assert_eq!((page.has_more, page.filtered_total), (has_more, None));
+            newest = page.items[0].sequence;
+        }
     }
 
     #[tokio::test]

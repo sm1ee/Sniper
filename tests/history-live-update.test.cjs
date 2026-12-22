@@ -33,7 +33,7 @@ function fixture(items = []) {
     "historyRecordSummarySignature", "applyPendingAnnotationsToItems",
   ], {
     state, _pendingTransactionSummaries: pending, _historyFullLoadInFlight: false, _searchActiveUntil: 0,
-    console, Date,
+    console, Date, els: {},
     isHttpHistoryVisible: () => true, canMergeRecentTransactions: () => true,
     summaryMatchesActiveHistoryFilters: () => true, canUseSequenceCursorForHistoryPaging: () => false,
     isKnownCount: (value) => Number.isFinite(value),
