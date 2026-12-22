@@ -7,6 +7,9 @@ import sys
 LOG = os.environ["STAND_IN_LOG"]
 MODELS = {"gpt-new": ("low", ["low", "high"]), "gpt-old": ("medium", ["medium", "max"]), "gpt-hidden": ("low", ["low"])}
 model, effort, turn = "gpt-old", "max", 0
+# The person has Daybreak, and it covers one model: not theirs, nor the default.
+DAYBREAK = os.path.exists(os.path.join(os.path.dirname(LOG), "daybreak"))
+experimental = False
 
 
 def log(entry):
@@ -40,6 +43,8 @@ def listed(cursor):
     row = {"id": name, "displayName": name.upper(), "hidden": name == "gpt-hidden", "isDefault": at == 0}
     row["defaultReasoningEffort"] = level
     row["supportedReasoningEfforts"] = [{"reasoningEffort": level, "description": ""} for level in levels]
+    if DAYBREAK:
+        row["availableAccessPrograms"] = {"cyber": ["standard", "daybreakBlue"] if name == "gpt-old" else ["standard"]}
     return {"data": [row], "nextCursor": str(min(at + 1, len(MODELS) - 1))}
 
 
@@ -53,8 +58,12 @@ for line in sys.stdin:
     if "id" not in message or method is None:
         continue
     reply = lambda **reply: say(id=message["id"], **reply)
-    if method == "config/read":
-        reply(result={"config": {"model": "gpt-old", "model_reasoning_effort": "max", "mcp_servers": {"mine": {}}}})
+    if method == "initialize":
+        experimental = (params.get("capabilities") or {}).get("experimentalApi") is True
+        reply(result={})
+    elif method == "config/read":
+        mine = {"model": "gpt-new", "daybreak": True} if DAYBREAK else {"model": "gpt-old"}
+        reply(result={"config": {**mine, "model_reasoning_effort": "max", "mcp_servers": {"mine": {}}}})
     elif method == "model/list":
         reply(result=listed(params.get("cursor")))
     elif method == "thread/start":
@@ -62,6 +71,8 @@ for line in sys.stdin:
     elif method == "turn/interrupt":
         reply(result={})
         ends("interrupted")
+    elif "cyberAccessProgram" in params and not experimental:
+        reply(error={"message": "turn/start.cyberAccessProgram requires experimentalApi capability"})
     elif method == "turn/start":
         turn += 1
         text = params["input"][0]["text"].splitlines()[-1]

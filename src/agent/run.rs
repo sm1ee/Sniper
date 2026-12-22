@@ -100,6 +100,9 @@ pub struct Model {
     /// The level it runs at when none is chosen, where the program says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The program for security work that a turn on it asks for: Daybreak.
+    #[serde(skip)]
+    access: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,6 +145,7 @@ pub struct Turn {
     text: String,
     model: Option<String>,
     effort: Option<String>,
+    access: Option<String>,
 }
 
 /// The variables a program starts with, and where the programs are looked for.
@@ -373,17 +377,16 @@ impl Programs {
             Kind::Codex => list.model,
             Kind::Claude => None,
         });
-        let effort = effort.or_else(|| {
-            let own = list
-                .models
-                .into_iter()
-                .find(|row| Some(&row.id) == model.as_ref());
-            own?.effort
-        });
+        let own = list
+            .models
+            .into_iter()
+            .find(|row| Some(&row.id) == model.as_ref());
+        let (own_effort, access) = own.map_or((None, None), |row| (row.effort, row.access));
         Turn {
             text,
             model,
-            effort,
+            effort: effort.or(own_effort),
+            access,
         }
     }
 }
@@ -880,6 +883,9 @@ impl Codex {
         if let Some(effort) = turn.effort {
             params["effort"] = json!(effort);
         }
+        if let Some(access) = turn.access {
+            params["cyberAccessProgram"] = json!(access);
+        }
         json!({ "id": Self::THREAD + self.requests, "method": "turn/start", "params": params })
     }
 
@@ -887,11 +893,15 @@ impl Codex {
         json!({
             "id": Self::INITIALIZE,
             "method": "initialize",
-            "params": { "clientInfo": {
-                "name": "sniper",
-                "title": "Sniper",
-                "version": env!("CARGO_PKG_VERSION"),
-            } },
+            "params": {
+                "clientInfo": {
+                    "name": "sniper",
+                    "title": "Sniper",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                // For `cyberAccessProgram` in a turn.
+                "capabilities": { "experimentalApi": true },
+            },
         })
     }
 
@@ -1105,6 +1115,7 @@ async fn claude_list(talk: &mut Talk) -> Option<List> {
                 .then(|| effort.to_string()),
                 efforts,
                 id,
+                access: None,
             }
         })
         .collect();
@@ -1139,10 +1150,20 @@ async fn codex_list(talk: &mut Talk, folder: &Path) -> Option<List> {
     }
     let is_set = |row: &Value| text_of(row, "/id") == set;
     rows.retain(|row| row["hidden"] != true || is_set(row));
+    // With Daybreak on in Codex, a model it does not cover still refuses
+    // security work, so only the covered ones are offered.
+    let access = |row: &Value| {
+        let programs = texts(&row["availableAccessPrograms"]["cyber"]);
+        let mut programs = programs.into_iter().filter(|name| name != "standard");
+        programs.next().filter(|_| config["daybreak"] == true)
+    };
+    let daybreak = rows.iter().any(|row| access(row).is_some());
+    rows.retain(|row| !daybreak || access(row).is_some());
     let model = rows
         .iter()
         .find(|row| is_set(row))
         .or_else(|| rows.iter().find(|row| row["isDefault"] == true))
+        .or_else(|| rows.first().filter(|_| daybreak))
         .map(|row| text_of(row, "/id").to_string());
     let set_effort = text_of(&config, "/model_reasoning_effort");
     let mut models: Vec<Model> = Vec::new();
@@ -1167,6 +1188,7 @@ async fn codex_list(talk: &mut Talk, folder: &Path) -> Option<List> {
             effort: effort.map(str::to_string),
             efforts,
             id,
+            access: access(row),
         });
     }
     Some(List { models, model })
@@ -1822,6 +1844,7 @@ mod tests {
             name: name.to_string(),
             efforts: efforts.iter().map(|level| level.to_string()).collect(),
             effort: effort.map(str::to_string),
+            access: None,
         };
         assert_eq!(claude.model.as_deref(), Some("opus"));
         assert_eq!(
@@ -1853,6 +1876,31 @@ mod tests {
         assert_eq!(again.models, codex.models);
         std::fs::remove_file(it.dir.join("broken")).unwrap();
         assert_eq!(it.list(Kind::Codex).await.error, None);
+    }
+
+    #[tokio::test]
+    async fn daybreak_leaves_the_models_it_covers_and_is_asked_for() {
+        let it = Fixture::new();
+        let asked = |log: &[Value]| -> Vec<Value> {
+            log.iter()
+                .filter(|line| line["method"] == "turn/start")
+                .map(|line| line["params"]["cyberAccessProgram"].clone())
+                .collect()
+        };
+        it.list(Kind::Codex).await;
+        it.write(Kind::Codex, "Hello").unwrap();
+        assert_eq!(it.answer().await.last(), Some(&agent("gpt-old max")));
+        assert_eq!(asked(&it.log()), [Value::Null], "a person without it");
+
+        let it = Fixture::new();
+        std::fs::write(it.dir.join("daybreak"), "").unwrap();
+        let codex = it.list(Kind::Codex).await;
+        let ids: Vec<&str> = codex.models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["gpt-old"], "the others refuse security work");
+        assert_eq!(codex.model.as_deref(), Some("gpt-old"));
+        it.write(Kind::Codex, "Hello").unwrap();
+        assert_eq!(it.answer().await.last(), Some(&agent("gpt-old max")));
+        assert_eq!(asked(&it.log()), [json!("daybreakBlue")]);
     }
 
     #[tokio::test]

@@ -51,4 +51,6 @@ whether two requests had the same one.
 token that no header in the session has carried, that is shorter than 16
 characters, or that is written another way, such as percent-encoded.
 
-The provider's rules apply too: a model can refuse security work.
+The provider's rules apply too: a model can refuse security work. If your OpenAI
+account has Daybreak and it is on in Codex, the panel lists only the models that
+it covers and asks for it with every message.
