@@ -201,6 +201,26 @@ test("a slow read that finishes after a newer one cannot replace its answer", as
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), false);
 });
 
+// Adopting it ends the reads that began before it: they answer for the session
+// that was there.
+test("what belongs to a session is read once its workspace is there, or could not be read", async () => {
+  for (const settle of ["resolve", "reject"]) {
+    const f = fixture();
+    let workspace;
+    f.context.loadWorkspaceState = () => new Promise((resolve, reject) => { workspace = { resolve, reject }; });
+    f.context.console = { ...console, error: () => {} };
+    const started = f.context.init();
+    await nextTurn();
+    const own = ["loadIntercepts", "loadResponseIntercepts", "loadInterceptRules", "loadMatchReplaceRules", "loadSequences", "loadTargetSiteMap"];
+    assert.deepEqual(own.filter((name) => f.calls.includes(name)), []);
+    assert.ok(f.calls.includes("loadEventLog"), "the others do not wait");
+    workspace[settle](new Error("no answer"));
+    await started;
+    assert.deepEqual(own.filter((name) => f.calls.includes(name)), own);
+    assert.ok(f.calls.includes("connectEvents"));
+  }
+});
+
 test("startup read failure is caught without failing application initialization or revealing Update", async () => {
   const f = fixture();
   await f.context.init();

@@ -987,18 +987,13 @@ async function init() {
   if (!shouldLoadInitialWebsocketHistory) {
     state.websocketHistoryDirty = true;
   }
-  const loads = [
-    loadWorkspaceState(),
+  const workspace = loadWorkspaceState();
+  const loads = Promise.allSettled([
+    workspace,
     shouldLoadInitialHttpHistory ? loadTransactions(false) : Promise.resolve(),
-    loadIntercepts(false),
-    loadResponseIntercepts(false),
-    loadInterceptRules(),
     shouldLoadInitialWebsocketHistory ? loadWebsockets(false) : Promise.resolve(),
     loadEventLog(),
-    loadMatchReplaceRules(),
-    loadSequences(),
-    loadTargetSiteMap(),
-  ];
+  ]);
   loadAppVersionInfo().catch((error) => console.error(error));
   // Checked again every hour, not only at launch: an app left open for days
   // never heard of a release made after it started. The server asks GitHub at
@@ -1006,8 +1001,18 @@ async function init() {
   window.setInterval(() => {
     loadAppVersionInfo().catch((error) => console.error(error));
   }, 60 * 60 * 1000);
-  const results = await Promise.allSettled(loads);
-  for (const result of results) {
+  // These drop an answer they asked for before the workspace was adopted, and
+  // nothing asks again: the saved sequences and rules were then not listed.
+  await workspace.catch(() => {});
+  const ownLoads = Promise.allSettled([
+    loadIntercepts(false),
+    loadResponseIntercepts(false),
+    loadInterceptRules(),
+    loadMatchReplaceRules(),
+    loadSequences(),
+    loadTargetSiteMap(),
+  ]);
+  for (const result of [...await loads, ...await ownLoads]) {
     if (result.status === "rejected") {
       console.error("init load failed:", result.reason);
     }
