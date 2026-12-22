@@ -299,6 +299,8 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 `--label`은 Replay 탭에 이름을 붙여 여러 요청을 테스트할 때 구분한다(`replay update --tab-id <tab-id> --label "closed orders" --yes`). `--label ""`은 이름을 비운다. 라벨만 바꾸는 업데이트는 저장된 WebSocket 탭에서도 동작하며 요청을 보내지 않는다. 공백은 하나로 합쳐지고 최대 80자다. 요청이나 대상 옵션과 함께 `--label`을 쓰려면 HTTP 탭이어야 한다.
 
+같은 명령의 `--group`은 탭을 그 이름의 그룹에 넣는다. 없는 이름이면 그룹이 새로 생긴다(`replay open --request-file login.txt --group "login" --yes`). `--group ""`은 탭을 그룹에서 뺀다. HTTP 탭에만 쓸 수 있다. 앱에서는 탭을 우클릭해 그룹으로 옮기거나 끌어다 넣고, 그룹 이름을 클릭해 접는다. Cmd+클릭(Windows와 Linux는 Ctrl+클릭)이나 Shift+클릭으로 여러 탭을 골라 함께 옮긴다.
+
 ## 디스크의 세션 저장 위치
 
 세션은 캡처 트래픽, 스코프, Replay 탭, 설정을 따로 보관한다. 기본 경로는 `~/.sniper`이며 `SNIPER_DATA_DIR`로 바꿀 수 있다. `session list`가 각 세션의 `storage_path`를 보여 준다. 새 세션은 빈 상태로 만들어져 바로 활성 세션이 된다. 모든 도구 왼쪽의 세션 목록에서 클릭 한 번으로 세션을 열고 상단 바 왼쪽 버튼으로 목록을 숨긴다. 세션 이름은 Session 화면에서 이름을 더블클릭하거나, 목록에서 우클릭 → Rename session 후 Enter를 누르거나, `session rename --id <id> --name <name> --yes`로 바꾼다.

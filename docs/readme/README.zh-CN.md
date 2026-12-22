@@ -108,7 +108,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 | **Scan ▸ Recon** | 按会话发现端点：支持限定作用域的爬虫、urlscan 和 Wayback，外部服务逐一授权确认，支持设置上限 |
 | **Scan ▸ Active Scan** | Nuclei 社区模板：已启用的模板直接检查已捕获的作用域内流量，不发出请求；手动扫描将所选模板发往指定目标 |
 | **Known vulnerabilities** | 前端库已知漏洞通告：每日拉取一次 retire.js、CISA KEV 和 FIRST EPSS 数据并在本地匹配检测到的版本，以 Info 发现项和 Service Map 标记呈现，作为待复核线索 |
-| **Replay** | 编辑并重发任意已捕获请求，覆盖目标主机与端口，渲染响应。**Fields** 无需 schema 即可解析 Protobuf、MessagePack、CBOR 和 gRPC 正文，并可直接编辑 Protobuf、MessagePack 和 CBOR 请求字段。文件上传等非文本正文采用单字符对应单字节方式编辑（与 Burp 的 Raw 视图一致），未改动的字节原样发送。**Import cURL** 支持解析 `-F` 表单 |
+| **Replay** | 编辑并重发任意已捕获请求，覆盖目标主机与端口，渲染响应。相关标签页可归入可折叠的分组。**Fields** 无需 schema 即可解析 Protobuf、MessagePack、CBOR 和 gRPC 正文，并可直接编辑 Protobuf、MessagePack 和 CBOR 请求字段。文件上传等非文本正文采用单字符对应单字节方式编辑（与 Burp 的 Raw 视图一致），未改动的字节原样发送。**Import cURL** 支持解析 `-F` 表单 |
 | **Fuzzer** | 向标记位置批量发送 payload 列表（Sniper 或 Battering ram 模式），也支持文件上传等二进制正文内部位置；后台运行并显示进度，支持 **Stop**、请求间隔延迟和命中响应即停 |
 | **Tools** | 编解码、哈希、JWT 检查器及数据转换 |
 | **Sessions** | 独立工作区，各自保存记录、Scope 和状态，常驻各工具左侧：单击即可切换查看，行内显示流量来源、待处理拦截数以及运行中或已完成的任务。单个会话可启用独立代理端口，与其他会话并行抓包，并拥有独立的浏览器和 TCP 监听器。列表支持分组、置顶和排序，行名称下方可自选展示内容：域名、最后捕获时间、创建时间、请求数 |

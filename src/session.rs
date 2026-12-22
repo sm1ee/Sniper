@@ -10056,6 +10056,7 @@ mod tests {
                     ],
                     active_tab_id: Some("tab-1".to_string()),
                     tab_sequence: 2,
+                    ..ReplayWorkspaceState::default()
                 },
                 fuzzer: FuzzerWorkspaceState {
                     base_request: Some(request.clone()),

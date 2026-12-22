@@ -299,6 +299,8 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 `replay open` や `replay update` の `--label` でタブ名を付けられます。複数リクエストを送るエージェントが用途を記録するのに使えます（例：`replay update --tab-id <tab-id> --label "closed orders" --yes`）。`--label ""` で名前を消せます。ラベルのみの更新は保存済みWebSocketタブにも使え、リクエストは送信しません。ラベルの連続空白は圧縮され、最大80文字です。リクエストやターゲットのオプションと併用する場合はHTTPタブである必要があります。
 
+同じコマンドの `--group` は、その名前のグループにタブを入れます。新しい名前ならグループが作られます（例：`replay open --request-file login.txt --group "login" --yes`）。`--group ""` でグループから外します。対象はHTTPタブだけです。アプリでは、タブを右クリックしてグループに移すかドラッグして入れ、グループ名をクリックして折りたたみます。Cmd+クリック（WindowsとLinuxはCtrl+クリック）やShift+クリックで複数のタブを選ぶと、まとめて移せます。
+
 ## セッションの保存場所
 
 セッションごとにキャプチャ済みトラフィック、スコープ、Replayタブ、設定が分かれます。保存先はデータディレクトリ配下（既定は `~/.sniper`、または `SNIPER_DATA_DIR`）です。`session list` で各セッションの `storage_path` を確認できます。新規セッションは空で作成され、直ちにアクティブになります。全ツールの左にあるセッション一覧からワンクリックで表示でき、トップバー左端のボタンで折りたためます。名前を変えるにはSession画面でセッション名をダブルクリックするか、一覧で右クリックして **Rename session** を選びEnterを押すか、`session rename --id <id> --name <name> --yes` を実行します。

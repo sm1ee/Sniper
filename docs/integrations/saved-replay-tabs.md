@@ -37,10 +37,10 @@ conflict changes nothing. Only HTTP tabs are accepted, including legacy tabs
 with an empty or missing type.
 
 - Close removes the tab and its history. If it was active, its previous neighbor
-  (pinned tabs first, then tabs sniper-cli opened) becomes active, else the next
-  one, else none.
+  (pinned tabs first, then tabs sniper-cli opened that are in no group) becomes
+  active, else the next one, else none.
 - Duplicate copies the tab into a new unpinned tab with a fresh UUID, with
-  `opened_by` set, and leaves focus alone.
+  `opened_by` set and in the same `group`, and leaves focus alone.
 - Set-pinned changes the flag. Repeating a value does not toggle it, but still
   advances the revision.
 
@@ -54,7 +54,8 @@ is set), else `Claude` when Claude Code runs it (`CLAUDECODE=1`), else absent,
 which the server records as `CLI`. The server also writes them on a whole-workspace save with
 `client_id: "sniper-cli"`: a tab it adds gets `opened_by`, a tab of the
 person's it changes gets `changed_by`, and marks already stored are kept even
-when an older sniper-cli leaves the fields out.
+when an older sniper-cli leaves the fields out. A tab's `group`, the name of the
+group it is in, is kept the same way; `""` takes the tab out.
 
 A success returns exactly `session_id`, the new `revision` and `active_tab_id`,
 plus `closed_tab_id` (close), `tab_id` and `pinned` (set-pinned), or

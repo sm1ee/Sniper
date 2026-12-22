@@ -108,7 +108,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 | **Scan ▸ Recon** | 범위 지정 크롤러, urlscan, Wayback으로 세션별 엔드포인트를 찾는다. 외부 서비스마다 동의를 따로 받고 요청 한도도 정한다 |
 | **Scan ▸ Active Scan** | Nuclei 커뮤니티 템플릿. 켜 둔 패시브 템플릿은 외부 요청 없이 범위 내 트래픽만 검사하고 수동 스캔은 고른 템플릿을 지정한 대상에만 보낸다 |
 | **Known vulnerabilities** | 감지된 프론트엔드 라이브러리 버전의 취약점 권고. retire.js, CISA KEV, FIRST EPSS 파일을 하루 한 번 받아 로컬에서 대조해 Info finding과 Service Map 배지로 띄운다 |
-| **Replay** | 잡힌 요청을 고쳐 다시 보내고 호스트·포트를 바꿔 응답을 렌더링한다. **Fields**는 스키마 없이 Protobuf, MessagePack, CBOR, gRPC 본문을 읽고 Protobuf·MessagePack·CBOR 요청 필드를 편집한다. 파일 업로드 같은 바이너리 본문은 Burp Raw 뷰처럼 1바이트당 1문자로 편집하며 건드리지 않은 바이트는 그대로 보낸다. **Import cURL**은 `-F` 폼도 읽는다 |
+| **Replay** | 잡힌 요청을 고쳐 다시 보내고 호스트·포트를 바꿔 응답을 렌더링한다. 관련 탭은 그룹으로 묶어 접을 수 있다. **Fields**는 스키마 없이 Protobuf, MessagePack, CBOR, gRPC 본문을 읽고 Protobuf·MessagePack·CBOR 요청 필드를 편집한다. 파일 업로드 같은 바이너리 본문은 Burp Raw 뷰처럼 1바이트당 1문자로 편집하며 건드리지 않은 바이트는 그대로 보낸다. **Import cURL**은 `-F` 폼도 읽는다 |
 | **Fuzzer** | 지정한 위치에 payload 목록을 보낸다(Sniper / Battering ram). 파일 업로드 같은 바이너리 본문 내부에도 넣을 수 있고 백그라운드 진행률, Stop, 요청 간 지연, 응답 일치 시 중지를 지원한다 |
 | **Tools** | 디코드, 인코드, 해시, JWT 인스펙터, 데이터 변환 |
 | **Sessions** | 기록·스코프·상태를 분리한 작업 공간. 모든 도구 옆 목록에서 클릭 한 번으로 전환하고 수신 포트, 보류 요청, 실행 중·완료된 작업을 바로 본다. 세션마다 전용 프록시 포트, 전용 브라우저, TCP 리스너를 따로 띄워 동시에 캡처한다. 그룹·고정·정렬과 행 하단 표시 항목(도메인, 마지막 캡처, 생성 시각, 요청 수)을 고를 수 있다 |

@@ -1279,7 +1279,8 @@ summary {
 }
 
 .session-sidebar-create input,
-.session-sidebar .session-name-input {
+.session-sidebar .session-name-input,
+.session-context-menu .context-menu-field {
   display: block;
   width: 100%;
   /* As tall as the row it takes the place of. */
@@ -1294,7 +1295,8 @@ summary {
 }
 
 .session-sidebar-create input:focus,
-.session-sidebar .session-name-input:focus {
+.session-sidebar .session-name-input:focus,
+.session-context-menu .context-menu-field:focus {
   outline: none;
   box-shadow: 0 0 0 1px var(--point-soft);
 }
@@ -1415,7 +1417,8 @@ summary {
    holds a folder for each group and one, Default, for the sessions in none.
    A name folds what is under it, and the + beside a folder makes a session
    in it. */
-.session-sidebar-list {
+.session-sidebar-list,
+.replay-tab-rows {
   --folder-shut: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1.8 4.4a1.3 1.3 0 0 1 1.3-1.3h3.1l1.5 1.6h5.2a1.3 1.3 0 0 1 1.3 1.3v5.6a1.3 1.3 0 0 1-1.3 1.3H3.1a1.3 1.3 0 0 1-1.3-1.3z' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round'/%3E%3C/svg%3E");
   --folder-open: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1.8 11.6V4.4a1.3 1.3 0 0 1 1.3-1.3h3.1l1.5 1.6h4.6a1.3 1.3 0 0 1 1.3 1.3v1M1.8 11.6l1.7-3.8a1.3 1.3 0 0 1 1.2-.8h9.5l-2 4.9a1.3 1.3 0 0 1-1.2.8H3.1a1.3 1.3 0 0 1-1.3-1.1z' fill='none' stroke='black' stroke-width='1.3' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
@@ -5577,8 +5580,80 @@ body.pane-resizing-y {
   background: transparent;
 }
 
-.replay-tab.dragging > * {
+.replay-tab-group.dragging {
+  outline: 1px solid var(--point-border);
+  outline-offset: -1px;
+  background: transparent;
+}
+
+.replay-tab.dragging > *,
+.replay-tab-group.dragging > * {
   visibility: hidden;
+}
+
+/* Selected with the open tab, to be moved together. */
+.replay-tab.selected {
+  border-color: var(--point-border);
+}
+
+.replay-tab-rows.drag-selected .replay-tab.selected:not(.dragging) {
+  opacity: 0.4;
+}
+
+/* A group of tabs: a tray under its name and its tabs, as high as one tab so
+   that the row is. A folded one is its name, and the open tab if it is in it. */
+.replay-tab-group {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  flex-wrap: inherit;
+  gap: 4px;
+  min-width: 0;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.replay-tab-rows.wrap .replay-tab-group {
+  max-width: 100%;
+}
+
+/* The folder the session list draws a group as: open while its tabs are
+   drawn, shut when it is folded. */
+.replay-tab-group-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 180px;
+  min-height: 26px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.replay-tab-group-name::before {
+  content: "";
+  flex: none;
+  width: 14px;
+  height: 14px;
+  background: currentColor;
+  -webkit-mask: var(--folder-shut) center / contain no-repeat;
+  mask: var(--folder-shut) center / contain no-repeat;
+}
+
+.replay-tab-group-name[aria-expanded="true"]::before {
+  -webkit-mask: var(--folder-open) center / contain no-repeat;
+  mask: var(--folder-open) center / contain no-repeat;
+}
+
+.replay-tab-group-name:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
 }
 
 .replay-tab-button,
@@ -5711,7 +5786,7 @@ body.pane-resizing-y {
 
 /* Who opened the tab, before its name. The name keeps the room it has on any
    other tab. */
-.replay-tab.agent .replay-tab-button {
+.replay-tab-button[data-actor] {
   max-width: 240px;
 }
 
@@ -6826,6 +6901,12 @@ button.utility-button.replay-tab-add {
 
 .session-context-menu .context-menu-item.danger:hover {
   background: rgba(190, 90, 90, 0.1);
+}
+
+/* The menu while it asks for a name. */
+.session-context-menu .context-menu-field {
+  width: 180px;
+  margin: 2px 6px;
 }
 
 .mini-table .history-row.selected > td:first-child {

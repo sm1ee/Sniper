@@ -622,6 +622,9 @@ const state = {
   activeReplayTabId: null,
   replayTabSequence: 0,
   replayRenamingTabId: null,
+  replayFoldedGroups: [],
+  // The tabs a menu or a drag takes together. Not saved.
+  replaySelectedTabIds: [],
   replayMessageViews: { request: "pretty", response: "pretty" },
   interceptEditorSeedId: null,
   interceptInScopeOnly: false,
@@ -2200,6 +2203,21 @@ function bindEvents() {
   els.newReplayTabButton.addEventListener("click", () => {
     openBlankReplayTab();
   });
+  // Groups are wired on the strip, which outlives what is drawn in it.
+  els.replayTabStrip.addEventListener("click", (event) => {
+    const name = event.target.closest(".replay-tab-group-name");
+    if (name) toggleReplayTabGroup(name.parentElement.dataset.replayTabGroup);
+  });
+  els.replayTabStrip.addEventListener("contextmenu", (event) => {
+    const id = event.target.closest(".replay-tab")?.dataset.replayTabId;
+    const group = event.target.closest(".replay-tab-group")?.dataset.replayTabGroup;
+    // A name being typed keeps the browser's own menu.
+    if ((!id && !group) || event.target.closest("input")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (id) showReplayTabMenu(event, id);
+    else showReplayTabGroupMenu(event, group);
+  });
   els.replayTabsWrapInput.addEventListener("change", () => {
     state.replayTabsWrap = els.replayTabsWrapInput.checked;
     els.replayTabStrip.classList.toggle("wrap", state.replayTabsWrap);
@@ -3013,7 +3031,7 @@ function bindEvents() {
       !(event.target instanceof Element && event.target.closest(".replay-tab-name-input"))
     ) {
       event.preventDefault();
-      const visualOrder = getReplayTabVisualOrder();
+      const visualOrder = shownReplayTabs();
       const idx = visualOrder.findIndex((t) => t.id === state.activeReplayTabId);
       const len = visualOrder.length;
       const next = event.shiftKey ? (idx - 1 + len) % len : (idx + 1) % len;
@@ -3770,6 +3788,8 @@ function applyWorkspaceState(snapshot) {
     : [];
 
   state.replayTabs = tabs;
+  state.replayFoldedGroups = Array.isArray(replayWS.folded_groups) ? [...replayWS.folded_groups] : [];
+  state.replaySelectedTabIds = [];
   state.replayTabSequence = Math.max(
     Number.isFinite(replayWS.tab_sequence) ? replayWS.tab_sequence : 0,
     ...tabs.map((tab) => tab.sequence || 0),
@@ -3957,9 +3977,9 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
     if (baseline && baseline.type !== "websocket"
       && existing.type !== "websocket" && tab.type !== "websocket") {
       // The CLI's marks merge the same way: sniper-cli sets them, a person
-      // clears them by taking the tab or selecting it.
+      // clears them by taking the tab or selecting it. Both set its group.
       const name = (value) => value || null;
-      for (const [field, key, value] of [["pinned", "pinned", Boolean], ["openedBy", "opened_by", name], ["changedBy", "changed_by", name]]) {
+      for (const [field, key, value] of [["pinned", "pinned", Boolean], ["openedBy", "opened_by", name], ["changedBy", "changed_by", name], ["group", "group", (value) => value || ""]]) {
         const next = value(tab[key]);
         if (value(existing[field]) === value(baseline[key]) || value(existing[field]) === next) {
           if (value(existing[field]) !== next) {
@@ -3988,9 +4008,17 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
     previousSequence, snapshot.replay?.tab_sequence || 0,
     ...added.map((tab) => tab.sequence || 0),
   );
-  if (workspaceSaveCommittedSnapshot?.replay) {
-    workspaceSaveCommittedSnapshot.replay.tabs = workspaceSaveCommittedSnapshot.replay.tabs
-      .filter((tab) => !removed.has(tab.id));
+  const committedReplay = workspaceSaveCommittedSnapshot?.replay;
+  if (committedReplay) {
+    committedReplay.tabs = committedReplay.tabs.filter((tab) => !removed.has(tab.id));
+    // Another window's folding is taken unless some was done here since.
+    const folded = snapshot.replay.folded_groups || [];
+    if (!workspaceSnapshotValueChanged(state.replayFoldedGroups, committedReplay.folded_groups)
+      && workspaceSnapshotValueChanged(state.replayFoldedGroups, folded)) {
+      state.replayFoldedGroups = [...folded];
+      committedReplay.folded_groups = [...folded];
+      updated = true;
+    }
   }
   if (fuzzerChanged && !fuzzerConflict) {
     applyFuzzerWorkspace(incomingFuzzer, sessionId, { keepShownRun: true });
@@ -4179,6 +4207,7 @@ function hydrateReplayTab(tab) {
       customLabel: normalizeReplayTabCustomLabel(tab.custom_label || ""),
       pinned: !!tab.pinned,
       openedBy: tab.opened_by || null, changedBy: tab.changed_by || null,
+      group: tab.group || "",
       label: `WS ${tab.ws_host || "draft"}`,
       wsScheme,
       wsHost: tab.ws_host || "",
@@ -4229,6 +4258,7 @@ function hydrateReplayTab(tab) {
     customLabel: normalizeReplayTabCustomLabel(tab.custom_label || ""),
     pinned: !!tab.pinned,
     openedBy: tab.opened_by || null, changedBy: tab.changed_by || null,
+    group: tab.group || "",
     baseRequest: fallbackRequest,
     sourceTransactionId: tab.source_transaction_id || null,
     notice: tab.notice || "",
@@ -4392,6 +4422,7 @@ function snapshotHttpReplayTab(tab) {
     custom_label: tab.customLabel || "",
     pinned: !!tab.pinned,
     opened_by: tab.openedBy || null, changed_by: tab.changedBy || null,
+    group: tab.group || "",
     base_request: tab.baseRequest ? cloneEditableRequest(tab.baseRequest) : null,
     source_transaction_id: tab.sourceTransactionId || null,
     notice: tab.notice || "",
@@ -4437,6 +4468,7 @@ function snapshotWorkspaceState(options = {}) {
         custom_label: tab.customLabel || "",
         pinned: !!tab.pinned,
         opened_by: tab.openedBy || null, changed_by: tab.changedBy || null,
+        group: tab.group || "",
         ws_scheme: tab.wsScheme || "wss",
         ws_host: tab.wsHost || "",
         ws_port: tab.wsPort || defaultWsPortForScheme(tab.wsScheme),
@@ -4481,6 +4513,7 @@ function snapshotWorkspaceState(options = {}) {
       tabs: replayTabs.map((tab) => replayTabSnapshots.get(tab.id)),
       active_tab_id: state.activeReplayTabId,
       tab_sequence: state.replayTabSequence,
+      folded_groups: [...state.replayFoldedGroups],
     },
     fuzzer: snapshotFuzzerWorkspace(state),
   };
@@ -5514,6 +5547,7 @@ function compactWorkspaceUnloadSnapshot(snapshot, options = {}) {
       tabs,
       active_tab_id: activeTabId,
       tab_sequence: replay.tab_sequence || state.replayTabSequence || 0,
+      folded_groups: replay.folded_groups || [],
     },
     keepalive: {
       replay_tabs_complete: !options.activeOnly && !replayTabIdFilter,
@@ -5612,6 +5646,7 @@ function compactWorkspaceUnloadReplayTab(tab, options = {}, liveTab = null) {
       custom_label: tab.custom_label || "",
       pinned: !!tab.pinned,
       opened_by: tab.opened_by || null, changed_by: tab.changed_by || null,
+      group: tab.group || "",
       ws_scheme: tab.ws_scheme || "wss",
       ws_host: tab.ws_host || "",
       ws_port: tab.ws_port || defaultWsPortForScheme(tab.ws_scheme),
@@ -5650,6 +5685,7 @@ function compactWorkspaceUnloadReplayTab(tab, options = {}, liveTab = null) {
     custom_label: tab.custom_label || "",
     pinned: !!tab.pinned,
     opened_by: tab.opened_by || null, changed_by: tab.changed_by || null,
+    group: tab.group || "",
     base_request: compactWorkspaceUnloadEditableRequest(tab.base_request, options),
     source_transaction_id: tab.source_transaction_id || null,
     notice: tab.notice || "",
@@ -5875,6 +5911,8 @@ function resetSessionScopedUiState() {
   state.activeReplayTabId = null;
   state.replayTabSequence = 0;
   state.replayRenamingTabId = null;
+  state.replayFoldedGroups = [];
+  state.replaySelectedTabIds = [];
   state.fuzzerRunToken = (state.fuzzerRunToken || 0) + 1;
   state._fuzzerPayloadImportStatus = null;
   state.fuzzerRunning = false;
@@ -23865,6 +23903,7 @@ function duplicateActiveReplayTab() {
       frameWindowStart: tab.wsFrameWindowStart,
       framesTruncated: !!tab.wsFramesTruncated,
       customLabel: tab.customLabel || "",
+      group: tab.group,
     });
     return;
   }
@@ -23891,6 +23930,7 @@ function duplicateActiveReplayTab() {
     requestText,
     httpVersionMode: replayHttpVersionState(request, requestText, tab.httpVersionMode),
     customLabel: tab.customLabel || "",
+    group: tab.group,
     responseRecord: cloneTransactionRecord(tab.responseRecord),
     targetScheme: target.scheme,
     targetHost: target.host,
@@ -24000,6 +24040,7 @@ function createReplayTab(seed = {}) {
     id: generateUuid(),
     sequence: state.replayTabSequence,
     customLabel: normalizeReplayTabCustomLabel(seed.customLabel || ""),
+    group: seed.group || "",
     pinned: !!seed.pinned,
     baseRequest,
     sourceTransactionId: seed.sourceTransactionId || null,
@@ -24035,22 +24076,187 @@ function getActiveReplayTab() {
   return state.replayTabs.find((tab) => tab.id === state.activeReplayTabId) || null;
 }
 
-// The rows top to bottom: pinned, an agent's, then the rest.
+// The strip's rows, top to bottom: pinned, an agent's, then the rest with
+// every group.
+function replayTabRow(tab) {
+  return tab.pinned ? "pinned" : tab.openedBy && !tab.group ? "agent" : "tabs";
+}
+
 function getReplayTabVisualOrder() {
-  const row = (tab) => (tab.pinned ? 0 : tab.openedBy ? 1 : 2);
-  return [...state.replayTabs].sort((a, b) => row(a) - row(b));
+  const rows = ["pinned", "agent", "tabs"];
+  return [...state.replayTabs].sort((a, b) => rows.indexOf(replayTabRow(a)) - rows.indexOf(replayTabRow(b)));
+}
+
+// The tabs that are on the strip: a folded group shows the open one alone.
+function shownReplayTabs() {
+  return getReplayTabVisualOrder().filter((tab) => tab.pinned || tab.id === state.activeReplayTabId
+    || !state.replayFoldedGroups.includes(tab.group));
+}
+
+// ─── Replay tab groups ───
+
+// A group is the tabs that carry its name, drawn as one box where the first of
+// them is. The CLI, a copy and an unpin leave a tab elsewhere in the list, so
+// they are put side by side before the strip is drawn. A group that has ended
+// is no longer folded, or a new one of that name would hide its tabs at once.
+function gatherReplayTabGroups() {
+  const first = new Map();
+  const place = new Map(state.replayTabs.map((tab, index) => {
+    if (!tab.group || tab.pinned) return [tab, index];
+    if (!first.has(tab.group)) first.set(tab.group, index);
+    return [tab, first.get(tab.group)];
+  }));
+  state.replayTabs.sort((a, b) => place.get(a) - place.get(b));
+  state.replayFoldedGroups = state.replayFoldedGroups.filter((name) => first.has(name));
+}
+
+// Not a pinned one, which is on the pinned row until it is unpinned.
+function replayGroupTabs(name) {
+  return state.replayTabs.filter((tab) => tab.group === name && !tab.pinned);
+}
+
+function toggleReplayTabGroup(name) {
+  const folded = state.replayFoldedGroups;
+  state.replayFoldedGroups = folded.includes(name) ? folded.filter((other) => other !== name) : [...folded, name];
+  scheduleWorkspaceStateSave();
+  renderReplayTabs({ keepScroll: true });
+}
+
+// Puts tabs in a group, or in none when there is no name. They go to its end,
+// and a new group is where the first of them was. Out of a group, a tab is
+// beside it.
+function moveReplayTabsToGroup(ids, name) {
+  const tabs = getReplayTabVisualOrder().filter((tab) => ids.includes(tab.id) && (tab.pinned || tab.group !== name));
+  // Each goes right behind the group, so the last one goes first.
+  if (!name) tabs.reverse();
+  for (const tab of tabs) {
+    const beside = replayGroupTabs(name || tab.group).filter((other) => other !== tab).at(-1);
+    if (beside?.group && !(tab.pinned && !name)) moveReplayTabBeside(tab.id, beside.id, true);
+    tab.group = name;
+    if (name) tab.pinned = false;
+  }
+  state.replaySelectedTabIds = [];
+  scheduleWorkspaceStateSave();
+  renderReplayTabs({ keepScroll: true });
+}
+
+// The name of a group that is there joins the two, and no name ends it.
+function renameReplayTabGroup(from, to) {
+  for (const tab of state.replayTabs) {
+    if (tab.group === from) tab.group = to;
+  }
+  state.replayFoldedGroups = state.replayFoldedGroups.map((name) => (name === from ? to : name));
+  scheduleWorkspaceStateSave();
+  renderReplayTabs({ keepScroll: true });
+}
+
+function closeReplayTabGroup(name) {
+  const tabs = replayGroupTabs(name);
+  showConfirmDialog(`Close ${tabs.length} tab${tabs.length === 1 ? "" : "s"} in "${name}"? Their Replay history is deleted.`, () => {
+    // The open one last, or each tab beside it would be opened in its turn.
+    const isOpen = (tab) => tab.id === state.activeReplayTabId;
+    tabs.sort((a, b) => isOpen(a) - isOpen(b));
+    return Promise.all(tabs.map((tab) => closeRepeaterTab(tab.id))).catch(handleWorkspaceActionError);
+  }, { title: "Close group", confirmLabel: "Close tabs" });
+}
+
+// Cmd- or Ctrl-click selects one more tab beside the open one, Shift-click
+// every tab from the open one to it, and a plain click ends the selection.
+// True when the click opens no tab.
+function selectReplayTabs(id, event) {
+  const selected = state.replaySelectedTabIds.filter((other) => replayTabById(other));
+  const toggles = event.metaKey || event.ctrlKey;
+  if (event.shiftKey) {
+    const shown = shownReplayTabs().map((tab) => tab.id);
+    const ends = [shown.indexOf(state.activeReplayTabId), shown.indexOf(id)];
+    state.replaySelectedTabIds = shown.slice(Math.min(...ends), Math.max(...ends) + 1);
+  } else if (toggles) {
+    const from = selected.length ? selected : [state.activeReplayTabId];
+    state.replaySelectedTabIds = from.includes(id) ? from.filter((other) => other !== id) : [...from, id];
+  } else if (selected.length) {
+    state.replaySelectedTabIds = [];
+  } else {
+    return false;
+  }
+  renderReplayTabs({ keepScroll: true });
+  return !!(event.shiftKey || toggles) || id === state.activeReplayTabId;
+}
+
+// What the menu and a drag of a tab take: all the selected when it is one.
+function replayTabsWith(id) {
+  return state.replaySelectedTabIds.includes(id) ? state.replaySelectedTabIds : [id];
+}
+
+function showReplayTabMenu(event, id) {
+  const ids = replayTabsWith(id);
+  // A pinned tab is not in its group while it is pinned.
+  const groupOf = (tab) => (tab.pinned ? "" : tab.group || "");
+  const own = new Set(state.replayTabs.filter((tab) => ids.includes(tab.id)).map(groupOf));
+  const groups = [...new Set(state.replayTabs.map(groupOf))].filter(Boolean).sort((a, b) => a.localeCompare(b));
+  openReplayStripMenu(event, [
+    ...groups.filter((name) => own.size > 1 || !own.has(name))
+      .map((name) => [`Move to ${name}`, () => moveReplayTabsToGroup(ids, name)]),
+    ["New group…", (click) => askReplayGroupName(click, "", (name) => moveReplayTabsToGroup(ids, name))],
+    ...(groups.some((name) => own.has(name)) ? [["Remove from group", () => moveReplayTabsToGroup(ids, "")]] : []),
+  ]);
+}
+
+function showReplayTabGroupMenu(event, name) {
+  openReplayStripMenu(event, [
+    ["Rename group", (click) => askReplayGroupName(click, name, (next) => renameReplayTabGroup(name, next))],
+    ["Ungroup", () => renameReplayTabGroup(name, "")],
+    ["Close group", () => closeReplayTabGroup(name)],
+  ]);
+}
+
+// Each item is its label and what a click on it does. The click then reaches
+// the document, which closes the menu.
+function openReplayStripMenu(event, items) {
+  closeSessionContextMenu();
+  const menu = document.createElement("div");
+  menu.className = "context-menu session-context-menu";
+  menu.innerHTML = items.map(([label], index) => `<button class="context-menu-item" data-action="${index}">${escapeHtml(label)}</button>`).join("");
+  document.body.appendChild(menu);
+  const size = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(event.clientX, window.innerWidth - size.width - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(event.clientY, window.innerHeight - size.height - 4))}px`;
+  sessionContextMenuEl = menu;
+  menu.addEventListener("click", (click) => {
+    const item = items[click.target.closest("[data-action]")?.dataset.action];
+    if (item) item[1](click);
+    else click.stopPropagation();
+  });
+}
+
+// The menu becomes a field for a group's name. A field on the strip would go
+// when the strip is drawn again, as it is at every send.
+function askReplayGroupName(click, name, save) {
+  click.stopPropagation();
+  sessionContextMenuEl.innerHTML = `<input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="Group name" maxlength="80" aria-label="Group name" spellcheck="false" autocomplete="off">`;
+  const input = sessionContextMenuEl.querySelector("input");
+  input.addEventListener("keydown", (event) => {
+    event.stopPropagation();
+    if (event.isComposing || event.keyCode === 229) return;
+    const next = event.key === "Enter" ? normalizeReplayTabCustomLabel(input.value) : "";
+    if (event.key === "Escape" || next) closeSessionContextMenu();
+    if (next) save(next);
+  });
+  input.focus();
+  input.select();
 }
 
 // ─── Replay tab drag reorder ───
 
 // Pinned tabs sit on their own row above the others, so which row a tab is
 // dropped on says whether it is pinned: dragging between the rows pins or
-// unpins it, the way dragging within a row reorders it.
+// unpins it, the way dragging within a row reorders it. Dropped in a group it
+// joins it, and beside one it is in none. A group dragged by its name is its
+// first tab here, and its slot is the whole box.
 let replayTabDragId = null;
 
 function clearReplayTabDropSlot() {
-  els.replayTabStrip?.classList.remove("tab-dragging", "pin-zone", "agent-drag");
-  els.replayTabStrip?.querySelectorAll(".replay-tab").forEach((element) => {
+  els.replayTabStrip?.classList.remove("tab-dragging", "pin-zone", "agent-drag", "drag-selected");
+  els.replayTabStrip?.querySelectorAll(".dragging").forEach((element) => {
     element.classList.remove("dragging");
   });
 }
@@ -24064,21 +24270,26 @@ function animateReplayTabStrip(mutate) {
     mutate();
     return;
   }
-  const tabs = Array.from(strip.querySelectorAll(".replay-tab"));
-  const before = tabs.map((tab) => tab.getBoundingClientRect());
+  const boxes = Array.from(strip.querySelectorAll(".replay-tab, .replay-tab-group"));
+  const before = boxes.map((box) => box.getBoundingClientRect());
   mutate();
   if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-  tabs.forEach((tab, index) => {
-    // Vertical too: wrapped rows and the pinned row move tabs between lines.
-    const after = tab.getBoundingClientRect();
-    const dx = before[index].left - after.left;
-    const dy = before[index].top - after.top;
+  // Vertical too: wrapped rows and the pinned row move tabs between lines.
+  const moves = new Map(boxes.map((box, index) => {
+    const after = box.getBoundingClientRect();
+    return [box, [before[index].left - after.left, before[index].top - after.top]];
+  }));
+  moves.forEach(([left, top], box) => {
+    // A group carries its tabs, so they are played back within it alone.
+    const [groupLeft, groupTop] = moves.get(box.parentElement) || [0, 0];
+    const dx = left - groupLeft;
+    const dy = top - groupTop;
     if (!dx && !dy) return;
     // Web Animations rather than a transition on an inline transform: releasing
     // one of those needs requestAnimationFrame, which does not run while the
     // window is hidden or occluded — the strip would stay frozen mid-slide with
     // the tabs offset. This also leaves no inline styles to clean up.
-    tab.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], {
+    box.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], {
       duration: 180,
       easing: "cubic-bezier(0.2, 0, 0, 1)",
     });
@@ -24108,26 +24319,54 @@ function moveReplayTabBeside(draggedId, targetId, placeAfter) {
 // already sitting where the operator dropped it.
 function commitReplayTabDrag() {
   const draggedId = replayTabDragId;
-  const tab = replayTabById(draggedId);
-  const slot = els.replayTabStrip?.querySelector(".replay-tab.dragging");
+  const slot = els.replayTabStrip?.querySelector(".dragging");
   let moved = false;
-  let previousPinned = null;
-  if (tab && slot) {
-    const before = slot.previousElementSibling?.dataset?.replayTabId;
-    const after = slot.nextElementSibling?.dataset?.replayTabId;
-    if (before) moved = moveReplayTabBeside(draggedId, before, true);
-    else if (after) moved = moveReplayTabBeside(draggedId, after, false);
-    const rowName = slot.parentElement?.dataset?.replayTabRow;
-    const pinned = rowName === "pinned";
-    if (!!tab.pinned !== pinned) {
-      previousPinned = !!tab.pinned;
-      tab.pinned = pinned;
+  const repinned = [];
+  if (replayTabById(draggedId) && slot) {
+    const wholeGroup = slot.dataset?.replayTabGroup;
+    const ids = wholeGroup ? replayGroupTabs(wholeGroup).map((tab) => tab.id) : replayTabsWith(draggedId);
+    const { replayTabRow: row, replayTabGroup: group } = slot.parentElement?.dataset || {};
+    // The nearest tab on that side of the slot that stays where it is. A group
+    // stands there for its tabs, from its end after one and its start before.
+    const neighbour = (side, end) => {
+      for (let element = slot[side]; element; element = element[side]) {
+        const { replayTabId: id, replayTabGroup: name } = element.dataset;
+        const tabs = name ? replayGroupTabs(name) : [replayTabById(id)];
+        const found = tabs.filter((tab) => tab && !ids.includes(tab.id)).at(end);
+        if (found) return found.id;
+      }
+      return null;
+    };
+    const before = neighbour("previousElementSibling", -1);
+    const after = !before && neighbour("nextElementSibling", 0);
+    // A folded group has no tab on the strip to be put beside: its last is.
+    let beside = before || after
+      || (group && replayGroupTabs(group).filter((tab) => !ids.includes(tab.id)).at(-1)?.id);
+    let placeAfter = !after;
+    for (const tab of getReplayTabVisualOrder().filter((other) => ids.includes(other.id))) {
+      if (beside) moved = moveReplayTabBeside(tab.id, beside, placeAfter) || moved;
+      beside = tab.id;
+      placeAfter = true;
+      if (wholeGroup) continue;
+      const pinned = row === "pinned";
+      if (!!tab.pinned !== pinned) {
+        repinned.push([tab, !!tab.pinned]);
+        tab.pinned = pinned;
+      }
+      // Pinned, a tab keeps its group for when it is unpinned.
+      const next = group || (pinned && tab.group) || "";
+      if ((tab.group || "") !== next) {
+        tab.group = next;
+        moved = true;
+      }
+      // Taken out of the CLI's row, the tab is the person's. A group still
+      // says who opened it.
+      if (tab.openedBy && row !== "agent" && !group) {
+        tab.openedBy = null;
+        moved = true;
+      }
     }
-    // Taken out of the CLI's row, the tab is the person's.
-    if (tab.openedBy && rowName !== "agent") {
-      tab.openedBy = null;
-      moved = true;
-    }
+    state.replaySelectedTabIds = [];
   }
   replayTabDragId = null;
   clearReplayTabDropSlot();
@@ -24135,8 +24374,8 @@ function commitReplayTabDrag() {
   // drag has to be put back too.
   renderReplayTabs({ keepScroll: true });
   // A pin changed by dragging saves the way the pin button does.
-  if (previousPinned !== null) persistReplayTabMetadataEdit(tab, "pinned", previousPinned);
-  else if (moved) scheduleWorkspaceStateSave();
+  for (const [tab, previousPinned] of repinned) persistReplayTabMetadataEdit(tab, "pinned", previousPinned);
+  if (moved && !repinned.length) scheduleWorkspaceStateSave();
 }
 
 // Which row the pointer is aiming at. The rows shown are read in their
@@ -24168,12 +24407,22 @@ function replayTabDropRow(event) {
   return target;
 }
 
-// The tab that should follow the dropped one in this row: the first one on a
-// line below the pointer, or on its line and right of it. The pointer's height
-// is held inside the row's lines so that the bar's padding, or the + button
-// past the end, still lands on the nearest line.
-function replayTabDropAnchor(row, slot, event) {
-  const run = Array.from(row.querySelectorAll(".replay-tab")).filter((element) => element !== slot);
+// A tab goes into the group it is held over, and beside it at the group's very
+// edges, or there would be no way to put one between two groups.
+function replayTabDropPlace(row, slot, event) {
+  const group = event.target.closest?.(".replay-tab-group");
+  if (!group || !row.contains(group) || slot.dataset.replayTabGroup) return row;
+  const box = group.getBoundingClientRect();
+  return event.clientX < box.left + 8 || event.clientX > box.right - 8 ? row : group;
+}
+
+// The tab or group that should follow the dropped one in this row or group:
+// the first one on a line below the pointer, or on its line and right of it.
+// The pointer's height is held inside the row's lines so that the bar's
+// padding, or the + button past the end, still lands on the nearest line.
+function replayTabDropAnchor(place, slot, event) {
+  const run = Array.from(place.querySelectorAll(":scope > .replay-tab, :scope > .replay-tab-group"))
+    .filter((element) => element !== slot);
   const bounds = run.map((element) => element.getBoundingClientRect());
   const centers = bounds.map((box) => (box.top + box.bottom) / 2);
   const y = Math.min(Math.max(event.clientY, Math.min(...centers)), Math.max(...centers));
@@ -24196,16 +24445,18 @@ function wireReplayTabStripDragCleanup() {
     if (!replayTabDragId) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
-    const slot = els.replayTabStrip?.querySelector(".replay-tab.dragging");
-    const row = slot && replayTabDropRow(event);
+    const slot = els.replayTabStrip?.querySelector(".dragging");
+    // A group has only its own row to go to.
+    const row = slot && (slot.dataset.replayTabGroup ? slot.parentElement : replayTabDropRow(event));
     if (!row) return;
+    const place = replayTabDropPlace(row, slot, event);
     // Scanning the row's tabs beats looking at whatever is under the pointer:
     // past the last tab, over the + button, or in the bar's padding there is
     // nothing under it, and the drag would just stop moving — which is what "I
     // dragged it to the end and it stayed put" was.
-    const anchor = replayTabDropAnchor(row, slot, event);
-    if (slot.parentElement !== row || slot.nextElementSibling !== anchor) {
-      animateReplayTabStrip(() => row.insertBefore(slot, anchor));
+    const anchor = replayTabDropAnchor(place, slot, event);
+    if (slot.parentElement !== place || slot.nextElementSibling !== anchor) {
+      animateReplayTabStrip(() => place.insertBefore(slot, anchor));
     }
   });
 
@@ -24225,16 +24476,20 @@ function wireReplayTabStripDragCleanup() {
   });
 }
 
-function wireReplayTabDragReorder(tabElement, id) {
+// `element` is a tab, or a group with the id of its first.
+function wireReplayTabDragReorder(element, id) {
   wireReplayTabStripDragCleanup();
-  tabElement.addEventListener("dragstart", (event) => {
+  element.addEventListener("dragstart", (event) => {
+    // A tab's own drag bubbles to its group.
+    if (event.target !== element) return;
     replayTabDragId = id;
     // Emptying the tab has to wait a tick: the browser takes the drag image from
     // the element as it is at the end of this handler, and an already-emptied
     // one gives it nothing to carry.
     setTimeout(() => {
       if (replayTabDragId !== id) return;
-      tabElement.classList.add("dragging");
+      element.classList.add("dragging");
+      if (element.dataset.replayTabGroup) return;
       // With nothing pinned the pinned row is hidden, so the drag opens a pin
       // zone for it — beside the tabs, not on a row above them: a new row would
       // push every tab down a line under the still pointer, which would then
@@ -24242,8 +24497,10 @@ function wireReplayTabDragReorder(tabElement, id) {
       els.replayTabStrip.classList.add("tab-dragging");
       els.replayTabStrip.classList.toggle("pin-zone", !els.replayTabStrip.querySelector(".replay-tab.pinned"));
       // An agent's tab can go back to its row, so the row stays up even when
-      // the tab was the only one on it.
-      els.replayTabStrip.classList.toggle("agent-drag", tabElement.classList.contains("agent"));
+      // the tab was the only one on it, or is in a group.
+      const tab = replayTabById(id);
+      els.replayTabStrip.classList.toggle("agent-drag", !!tab?.openedBy && !tab.pinned);
+      els.replayTabStrip.classList.toggle("drag-selected", replayTabsWith(id).length > 1);
     }, 0);
     event.dataTransfer.effectAllowed = "move";
     // Firefox will not start a drag without data on the transfer, but the type
@@ -24253,7 +24510,7 @@ function wireReplayTabDragReorder(tabElement, id) {
     event.dataTransfer.setData("application/x-sniper-replay-tab", id);
   });
 
-  tabElement.addEventListener("dragend", () => {
+  element.addEventListener("dragend", () => {
     // A committed drop already cleared this; only a cancelled drag gets here
     // with the preview still in the DOM.
     if (!replayTabDragId) return;
@@ -24274,6 +24531,9 @@ function renderReplayTabs(options = {}) {
     ? focused?.closest?.(".replay-tab")?.dataset.replayTabId : null;
   const focusedControl = [".replay-tab-button", ".replay-tab-pin-btn", ".replay-tab-close"]
     .find((selector) => focused?.matches?.(selector));
+  const focusedGroup = focused?.matches?.(".replay-tab-group-name")
+    ? focused.parentElement.dataset.replayTabGroup : null;
+  gatherReplayTabGroups();
   const sortedTabs = getReplayTabVisualOrder();
   // What the CLI changed on the tab in front of the person is seen.
   const shownTab = state.activeTool === "replay"
@@ -24302,13 +24562,14 @@ function renderReplayTabs(options = {}) {
   const tabMarkup = (tab) => {
     const isActive = tab.id === state.activeReplayTabId;
     const active = isActive ? "active" : "";
-    const row = tab.pinned ? "pinned" : tab.openedBy ? "agent" : "";
+    const selected = state.replaySelectedTabIds.includes(tab.id) ? "selected" : "";
+    const row = replayTabRow(tab);
     const changedBy = tab.changedBy ? escapeHtml(`Changed by ${tab.changedBy}`) : "";
     const agentDot = changedBy
       ? `<span class="replay-tab-agent-dot" role="img" aria-label="${changedBy}" title="${changedBy}"></span>` : "";
     // Who opened it shows before its name, drawn by CSS so the name can be
     // replaced alone and a click on it still selects the tab.
-    const actor = row === "agent" ? ` data-actor="${escapeHtml(tab.openedBy)}"` : "";
+    const actor = tab.openedBy && !tab.pinned ? ` data-actor="${escapeHtml(tab.openedBy)}"` : "";
     const pinBtnState = tab.pinned ? "on" : (!isActive ? "idle" : "");
     const pinHiddenAttrs = pinBtnState === "idle" ? 'tabindex="-1"' : "";
     const pinLabel = tab.pinned ? "Unpin tab" : "Pin tab";
@@ -24323,7 +24584,7 @@ function renderReplayTabs(options = {}) {
     // the browser letting you select text inside the input.
     const dragAttr = state.replayRenamingTabId === tab.id ? "" : ' draggable="true"';
     return `
-      <div class="replay-tab ${active} ${row}" data-replay-tab-id="${tab.id}"${dragAttr}>
+      <div class="replay-tab ${active} ${selected} ${row}" data-replay-tab-id="${tab.id}"${dragAttr}>
         ${pinBtn}
         ${agentDot}
         ${labelControl}
@@ -24331,15 +24592,30 @@ function renderReplayTabs(options = {}) {
       </div>
     `.trim();
   };
+  const shownTabs = shownReplayTabs();
+  const groupMarkup = (name) => {
+    const tabs = replayGroupTabs(name);
+    const label = escapeHtml(name);
+    // Not draggable around a name that is being edited, like the tab itself.
+    const dragAttr = tabs.some((tab) => tab.id === state.replayRenamingTabId) ? "" : ' draggable="true"';
+    return `<div class="replay-tab-group" role="group" aria-label="${label}" data-replay-tab-group="${label}"${dragAttr}>`
+      + `<button class="replay-tab-group-name" type="button" title="${label}\n${tabs.length} tab${tabs.length === 1 ? "" : "s"}"`
+      + ` aria-expanded="${!state.replayFoldedGroups.includes(name)}">${label}</button>`
+      + `${tabs.filter((tab) => shownTabs.includes(tab)).map(tabMarkup).join("")}</div>`;
+  };
   // The pinned and agent rows render with nothing in them when they have no
   // tabs, so that :empty hides them and a drag can still drop into them.
-  const pinnedTabs = sortedTabs.filter((tab) => tab.pinned);
-  const agentTabs = sortedTabs.filter((tab) => !tab.pinned && tab.openedBy);
-  const otherTabs = sortedTabs.filter((tab) => !tab.pinned && !tab.openedBy);
+  const [pinnedTabs, agentTabs, otherTabs] = ["pinned", "agent", "tabs"]
+    .map((row) => sortedTabs.filter((tab) => replayTabRow(tab) === row));
+  // A group's tabs are side by side: the first of them draws it.
+  const lastRow = otherTabs.map((tab, index) => {
+    if (!tab.group) return tabMarkup(tab);
+    return tab.group === otherTabs[index - 1]?.group ? "" : groupMarkup(tab.group);
+  });
   els.replayTabStrip.innerHTML =
     `<div class="replay-tab-list replay-tab-list-pinned" data-replay-tab-row="pinned" aria-label="Pinned tabs">${pinnedTabs.map(tabMarkup).join("")}</div>`
     + `<div class="replay-tab-list replay-tab-list-agent" data-replay-tab-row="agent" aria-label="Opened from sniper-cli">${agentTabs.map(tabMarkup).join("")}</div>`
-    + `<div class="replay-tab-list" data-replay-tab-row="tabs">${otherTabs.map(tabMarkup).join("")}</div>`;
+    + `<div class="replay-tab-list" data-replay-tab-row="tabs">${lastRow.join("")}</div>`;
   // With no tab row to start a last line, the row above it shares its line
   // with + and the gear. Set here rather than with :has(), so the layout holds
   // while a drag moves a tab between the rows.
@@ -24352,7 +24628,8 @@ function renderReplayTabs(options = {}) {
     wireReplayTabDragReorder(tabElement, id);
     tabElement.addEventListener("pointerdown", (event) => {
       const editingId = state.replayRenamingTabId;
-      if (!editingId || event.target.closest(".replay-tab-name-input")) {
+      // The other buttons open no tab: losing the focus ends the rename.
+      if (!editingId || event.button || event.target.closest(".replay-tab-name-input")) {
         return;
       }
       const actionTabElement = event.target.closest(".replay-tab");
@@ -24381,7 +24658,7 @@ function renderReplayTabs(options = {}) {
       commitReplayTabRename(editingId, editingInput?.value || "");
       if (pinButton) {
         toggleReplayTabPin(actionTabId);
-      } else if (tabButton && state.activeReplayTabId !== actionTabId) {
+      } else if (tabButton && !selectReplayTabs(actionTabId, event) && state.activeReplayTabId !== actionTabId) {
         state.activeReplayTabId = actionTabId;
         state.replayRenamingTabId = null;
         scheduleWorkspaceStateSave();
@@ -24459,7 +24736,8 @@ function renderReplayTabs(options = {}) {
         nameInput.select();
       });
     }
-    tabElement.querySelector(".replay-tab-button")?.addEventListener("click", () => {
+    tabElement.querySelector(".replay-tab-button")?.addEventListener("click", (event) => {
+      if (selectReplayTabs(id, event)) return;
       if (state.activeReplayTabId === id) {
         beginReplayTabRename(id);
         return;
@@ -24479,6 +24757,9 @@ function renderReplayTabs(options = {}) {
       closeRepeaterTab(id).catch(handleWorkspaceActionError);
     });
   });
+  els.replayTabStrip.querySelectorAll(".replay-tab-group").forEach((group) => {
+    wireReplayTabDragReorder(group, replayGroupTabs(group.dataset.replayTabGroup)[0]?.id);
+  });
 
   els.replayTabStrip.querySelectorAll(".replay-tab-list").forEach((row, index) => {
     row.scrollLeft = rowScroll[index]?.left || 0;
@@ -24491,16 +24772,18 @@ function renderReplayTabs(options = {}) {
 
   // Rebuilding the strip detaches its focused button. Keep keyboard actions on
   // their logical control, without taking focus from an editor or newer dialog.
-  if (focusedTabId && focusedControl && state.activeTool === "replay"
+  if ((focusedTabId && focusedControl || focusedGroup) && state.activeTool === "replay"
     && !state.replayRenamingTabId && !getActiveModalAction()
     && (document.activeElement === document.body || document.activeElement === focused && !focused.isConnected)) {
     const tabElement = Array.from(els.replayTabStrip.querySelectorAll(".replay-tab"))
       .find((element) => element.dataset.replayTabId === focusedTabId);
     const activeElement = Array.from(els.replayTabStrip.querySelectorAll(".replay-tab"))
       .find((element) => element.dataset.replayTabId === state.activeReplayTabId);
+    const groupName = focusedGroup && Array.from(els.replayTabStrip.querySelectorAll(".replay-tab-group"))
+      .find((element) => element.dataset.replayTabGroup === focusedGroup)?.querySelector(".replay-tab-group-name");
     const canFocus = (element) => element?.isConnected && !element.disabled && element.tabIndex >= 0
       && element.getClientRects().length && window.getComputedStyle(element).visibility !== "hidden";
-    const target = [tabElement?.querySelector(focusedControl), tabElement?.querySelector(".replay-tab-button"),
+    const target = [groupName, tabElement?.querySelector(focusedControl), tabElement?.querySelector(".replay-tab-button"),
       activeElement?.querySelector(".replay-tab-button"), els.newReplayTabButton].find(canFocus);
     target?.focus({ preventScroll: true });
   }
@@ -24773,7 +25056,7 @@ async function closeRepeaterTab(id, pendingRename = null) {
   const closeOwner = { generation, sessionId };
   const originalIds = state.replayTabs.map((tab) => tab.id);
   const previousActiveId = state.activeReplayTabId;
-  const visualOrderBeforeClose = getReplayTabVisualOrder().map((tab) => tab.id);
+  const visualOrderBeforeClose = shownReplayTabs().map((tab) => tab.id);
   const visualIndex = visualOrderBeforeClose.indexOf(id);
   const currentIndex = state.replayTabs.findIndex((tab) => tab.id === id);
   if (currentIndex === -1) {
@@ -25370,7 +25653,7 @@ function cloneReplayTabState(tab) {
       sequence: tab.sequence,
       customLabel: normalizeReplayTabCustomLabel(tab.customLabel || ""),
       pinned: !!tab.pinned,
-      openedBy: tab.openedBy || null, changedBy: tab.changedBy || null,
+      openedBy: tab.openedBy || null, changedBy: tab.changedBy || null, group: tab.group || "",
       label: tab.label || `WS ${tab.wsHost || "draft"}`,
       wsScheme: tab.wsScheme || "wss",
       wsHost: tab.wsHost || "",
@@ -25413,7 +25696,7 @@ function cloneReplayTabState(tab) {
     sequence: tab.sequence,
     customLabel: normalizeReplayTabCustomLabel(tab.customLabel || ""),
     pinned: !!tab.pinned,
-    openedBy: tab.openedBy || null, changedBy: tab.changedBy || null,
+    openedBy: tab.openedBy || null, changedBy: tab.changedBy || null, group: tab.group || "",
     baseRequest: tab.baseRequest ? cloneEditableRequest(tab.baseRequest) : createDefaultEditableRequest(),
     sourceTransactionId: tab.sourceTransactionId || null,
     notice: tab.notice || "",
@@ -25451,6 +25734,7 @@ function snapshotReplayTabsState() {
     activeReplayTabId: state.activeReplayTabId,
     replayTabSequence: state.replayTabSequence,
     replayRenamingTabId: state.replayRenamingTabId,
+    replayFoldedGroups: state.replayFoldedGroups,
   };
 }
 
@@ -25459,6 +25743,7 @@ function restoreReplayTabsState(snapshot) {
     return;
   }
   state.replayTabs = snapshot.tabs.map(cloneReplayTabState).filter(Boolean);
+  state.replayFoldedGroups = snapshot.replayFoldedGroups || [];
   state.activeReplayTabId = state.replayTabs.some((tab) => tab.id === snapshot.activeReplayTabId)
     ? snapshot.activeReplayTabId
     : state.replayTabs[0]?.id ?? null;
@@ -31225,6 +31510,7 @@ function createWsReplayTab(seed = {}) {
     type: "websocket",
     sequence: state.replayTabSequence,
     customLabel: normalizeReplayTabCustomLabel(seed.customLabel || ""),
+    group: seed.group || "",
     label: `WS ${seed.host || "draft"}`,
     wsScheme: seed.scheme || "wss",
     wsHost: seed.host || "",

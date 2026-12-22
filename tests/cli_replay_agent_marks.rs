@@ -252,3 +252,61 @@ async fn a_cli_that_predates_the_marks_neither_misses_nor_erases_them() {
     assert_eq!(Fixture::tab(&list, &claudes)["opened_by"], "Claude");
     assert_eq!(Fixture::tab(&list, &olds)["opened_by"], "CLI");
 }
+
+/// An agent puts the tabs of one task in a group, so that they are one place
+/// on the strip and not a tab beside every other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_puts_a_tab_in_a_group_and_takes_it_out() {
+    let fixture = Fixture::start().await;
+    let opened = fixture
+        .command(
+            &[("CLAUDECODE", "1")],
+            &["replay", "open", "--group", "  sign   up ", "--yes"],
+        )
+        .await;
+    let opened = opened.get("data").unwrap_or(&opened);
+    assert_eq!(opened["group"], "sign up", "the name's rule is the label's");
+    let claudes = opened["id"].as_str().unwrap().to_string();
+    let mine = save_as_the_ui(&fixture, 50).await;
+    let update = |id: &str, more: &[&str]| {
+        let mut args = vec!["replay", "update", "--tab-id"];
+        args.push(id);
+        args.extend_from_slice(more);
+        args.push("--yes");
+        args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()
+    };
+    for args in [
+        // A name and a group together, and a group alone.
+        update(&mine, &["--label", "Found", "--group", "sign up"]),
+        update(&claudes, &["--group", "admin"]),
+    ] {
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        fixture.command(&[], &args).await;
+    }
+    let list = fixture.command(&[], &["replay", "list"]).await;
+    assert_eq!(Fixture::tab(&list, &mine)["group"], "sign up");
+    assert_eq!(Fixture::tab(&list, &mine)["custom_label"], "Found");
+    assert_eq!(Fixture::tab(&list, &mine)["changed_by"], "CLI");
+    assert_eq!(Fixture::tab(&list, &claudes)["group"], "admin");
+
+    // A tab the CLI changes otherwise, and every other tab, stay in theirs.
+    let args = update(&mine, &["--host", "www.example.com"]);
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    fixture.command(&[], &args).await;
+    let args = update(&claudes, &["--group", ""]);
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    fixture.command(&[], &args).await;
+    let list = fixture.command(&[], &["replay", "list"]).await;
+    assert_eq!(Fixture::tab(&list, &mine)["group"], "sign up");
+    assert_eq!(Fixture::tab(&list, &claudes)["group"], "");
+
+    let copied = fixture
+        .command(&[], &["replay", "duplicate", "--tab-id", &mine, "--yes"])
+        .await;
+    let copy = copied.get("data").unwrap_or(&copied)["new_tab_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let list = fixture.command(&[], &["replay", "list"]).await;
+    assert_eq!(Fixture::tab(&list, &copy)["group"], "sign up");
+}

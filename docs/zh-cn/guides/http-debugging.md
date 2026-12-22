@@ -299,6 +299,8 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 在 `replay open` 和 `replay update` 中使用 `--label` 可以给标签页命名，方便连续发送多个测试请求的 Agent 标注每条请求的用途：`replay update --tab-id <tab-id> --label "closed orders" --yes`。传入 `--label ""` 清除名称。仅修改标签名的操作也适用于已保存的 WebSocket 标签页，不会发送请求。标签名会折叠连续空白并限制在 80 个字符以内。将 `--label` 与请求正文或目标参数合用时，目标必须是 HTTP 标签页。
 
+同样的命令加上 `--group` 会把标签页放进该名称的分组，名称不存在时会新建分组：`replay open --request-file login.txt --group "login" --yes`。传入 `--group ""` 会把标签页移出分组。仅支持 HTTP 标签页。在应用中，右键点击标签页即可移入分组，也可以直接拖进去；点击分组名可折叠。用 Cmd+点击（Windows 和 Linux 为 Ctrl+点击）或 Shift+点击可选中多个标签页一起移动。
+
 ## 会话在磁盘上的存储位置
 
 每个会话独立保存捕获流量、Scope、Replay 标签页与设置。会话存放在数据目录下：默认为 `~/.sniper`，或由 `SNIPER_DATA_DIR` 指定。`session list` 显示每个会话的 `storage_path`。新建会话初始为空，并立即成为活动会话。位于各工具左侧的会话列表支持单击打开会话，顶栏最左端的按钮可将其收起。重命名会话可在 Session 页面双击名称，或在列表中右键选择 **Rename session** 后按回车，也可执行 `session rename --id <id> --name <name> --yes`。

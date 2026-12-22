@@ -26,7 +26,7 @@ test("the CLI's tabs render on a row of their own under who opened them, and a p
   let markup = "";
   const state = {
     replayTabs: [{ id: "a", changedBy: "Codex" }, { id: "g", openedBy: "Claude" }, { id: "x", openedBy: '<b "x">' }],
-    activeReplayTabId: "a", replayRenamingTabId: null,
+    activeReplayTabId: "a", replayRenamingTabId: null, replayFoldedGroups: [], replaySelectedTabIds: [],
   };
   const context = loadFunctions(["renderReplayTabs", "getReplayTabVisualOrder", "escapeHtml"], {
     state,
@@ -93,7 +93,7 @@ test("no line separates a tab's pin from its name", () => {
 test("with no tab of the person's, the agent's row shares its line with + and the gear", () => {
   const classes = new Set();
   const state = { replayTabs: [{ id: "p", pinned: true }, { id: "g", openedBy: "Claude" }],
-    activeReplayTabId: "g", replayRenamingTabId: null };
+    activeReplayTabId: "g", replayRenamingTabId: null, replayFoldedGroups: [], replaySelectedTabIds: [] };
   const context = loadFunctions(["renderReplayTabs", "getReplayTabVisualOrder"], {
     state,
     els: { replayTabStrip: {
@@ -129,7 +129,7 @@ test("a person's tab cannot be put among an agent's, but an agent's can stay the
 function drop(tabs, draggedId, rowName) {
   const calls = { persisted: [], saves: 0 };
   const context = loadFunctions(["commitReplayTabDrag", "moveReplayTabBeside", "replayTabById"], {
-    state: { replayTabs: tabs }, els: {},
+    state: { replayTabs: tabs, replayFoldedGroups: [], replaySelectedTabIds: [] }, els: {},
     clearReplayTabDropSlot() {}, renderReplayTabs() {},
     persistReplayTabMetadataEdit: (tab, field, previous) => calls.persisted.push([tab.id, field, previous]),
     scheduleWorkspaceStateSave: () => calls.saves++,
@@ -170,7 +170,7 @@ test("the tab in front of the person loses its dot, and that is saved", () => {
   let saves = 0;
   const state = {
     replayTabs: [{ id: "a", changedBy: "Codex" }, { id: "b", changedBy: "Codex" }],
-    activeReplayTabId: "a", replayRenamingTabId: null, activeTool: "history",
+    activeReplayTabId: "a", replayRenamingTabId: null, replayFoldedGroups: [], replaySelectedTabIds: [], activeTool: "history",
   };
   const context = loadFunctions(["renderReplayTabs", "getReplayTabVisualOrder"], {
     state, scheduleWorkspaceStateSave: () => saves++,

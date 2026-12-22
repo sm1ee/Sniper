@@ -1985,6 +1985,19 @@ pub(crate) fn validate_workspace_state(
             MAX_WORKSPACE_REPLAY_ACTIVE_TAB_ID_BYTES,
         )?;
     }
+    if snapshot.replay.folded_groups.len() > MAX_WORKSPACE_REPLAY_TABS {
+        return Err(format!(
+            "workspace has too many folded replay groups: {}",
+            snapshot.replay.folded_groups.len()
+        ));
+    }
+    let tab_groups = snapshot.replay.tabs.iter().flat_map(|tab| &tab.group);
+    if tab_groups
+        .chain(&snapshot.replay.folded_groups)
+        .any(|group| group.chars().count() > 80)
+    {
+        return Err("replay tab group name is too long".to_string());
+    }
     for tab in &snapshot.replay.tabs {
         if tab.id.trim().is_empty() {
             return Err("replay tab id is required".to_string());
@@ -3962,6 +3975,7 @@ fn merge_workspace_keepalive_snapshot(
         .replay
         .tab_sequence
         .max(incoming.replay.tab_sequence);
+    current.replay.folded_groups = incoming.replay.folded_groups;
 
     let mut incoming_payload_tab_ids = HashSet::new();
     let mut skipped_new_tab_ids = HashSet::new();
@@ -14773,6 +14787,55 @@ mod tests {
     }
 
     #[test]
+    fn workspace_validation_bounds_replay_groups() {
+        let mut snapshot = WorkspaceStateSnapshot::default();
+        snapshot.replay.tabs.push(ReplayTabState {
+            id: "grouped-tab".to_string(),
+            sequence: 1,
+            group: Some("로".repeat(80)),
+            ..ReplayTabState::default()
+        });
+        snapshot.replay.folded_groups = vec!["로".repeat(80)];
+        assert!(super::validate_workspace_state(&snapshot).is_ok());
+
+        let mut long_name = snapshot.clone();
+        long_name.replay.tabs[0].group = Some("로".repeat(81));
+        assert!(super::validate_workspace_state(&long_name).is_err());
+        let mut long_folded = snapshot.clone();
+        long_folded.replay.folded_groups = vec!["로".repeat(81)];
+        assert!(super::validate_workspace_state(&long_folded).is_err());
+        snapshot.replay.folded_groups =
+            vec!["login".to_string(); super::MAX_WORKSPACE_REPLAY_TABS + 1];
+        assert!(super::validate_workspace_state(&snapshot).is_err());
+    }
+
+    #[test]
+    fn workspace_keepalive_carries_replay_groups_and_what_is_folded() {
+        let tab = |group: &str| ReplayTabState {
+            id: "tab".to_string(),
+            sequence: 1,
+            group: Some(group.to_string()),
+            ..ReplayTabState::default()
+        };
+        let snapshot = |tab: ReplayTabState, folded: &str| WorkspaceStateSnapshot {
+            replay: ReplayWorkspaceState {
+                tabs: vec![tab],
+                active_tab_id: Some("tab".to_string()),
+                tab_sequence: 1,
+                folded_groups: vec![folded.to_string()],
+            },
+            ..WorkspaceStateSnapshot::default()
+        };
+        let merged = super::merge_workspace_keepalive_snapshot(
+            snapshot(tab("login"), "login"),
+            snapshot(tab("admin"), "admin"),
+            super::WorkspaceKeepaliveMetadata::default(),
+        );
+        assert_eq!(merged.replay.tabs[0].group.as_deref(), Some("admin"));
+        assert_eq!(merged.replay.folded_groups, ["admin"]);
+    }
+
+    #[test]
     fn workspace_validation_rejects_truncated_websocket_marker_on_http_tab() {
         let mut snapshot = WorkspaceStateSnapshot::default();
         snapshot.replay.tabs.push(ReplayTabState {
@@ -14845,6 +14908,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..crate::workspace::ReplayWorkspaceState::default()
             },
             fuzzer: FuzzerWorkspaceState {
                 request_text: "FUZZ /old HTTP/1.1".to_string(),
@@ -14873,6 +14937,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..crate::workspace::ReplayWorkspaceState::default()
             },
             fuzzer: FuzzerWorkspaceState::default(),
             expected_active_session_id: None,
@@ -14920,6 +14985,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -14929,6 +14995,7 @@ mod tests {
                 active_tab_id: None,
                 tab_sequence: 2,
                 tabs: Vec::new(),
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -14977,6 +15044,7 @@ mod tests {
                     ws_frames_truncated: true,
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -14995,6 +15063,7 @@ mod tests {
                     ws_frames_truncated: false,
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15034,6 +15103,7 @@ mod tests {
                     ws_frame_window_start: Some(1),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15052,6 +15122,7 @@ mod tests {
                     ws_frames_complete: Some(false),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15104,6 +15175,7 @@ mod tests {
                     ws_frame_window_start: Some(1),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15132,6 +15204,7 @@ mod tests {
                     ws_frames_complete: Some(false),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15181,6 +15254,7 @@ mod tests {
                     ws_frame_window_start: Some(1),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15209,6 +15283,7 @@ mod tests {
                     ws_frames_truncated: false,
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15253,6 +15328,7 @@ mod tests {
                     ws_frames_truncated: true,
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15266,6 +15342,7 @@ mod tests {
                     request_text: "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15324,6 +15401,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15354,6 +15432,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15406,6 +15485,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15419,6 +15499,7 @@ mod tests {
                     request_text: "GET /active-edited HTTP/1.1\r\n\r\n".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15466,6 +15547,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15479,6 +15561,7 @@ mod tests {
                     request_text: "GET /active-edited HTTP/1.1\r\n\r\n".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15670,6 +15753,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15688,6 +15772,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15721,6 +15806,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15740,6 +15826,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15769,6 +15856,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15785,6 +15873,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15837,6 +15926,7 @@ mod tests {
                     history_index: Some(7),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15883,6 +15973,7 @@ mod tests {
                     ws_frames_complete: Some(false),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15934,6 +16025,7 @@ mod tests {
                     ws_frames_complete: Some(false),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15985,6 +16077,7 @@ mod tests {
                     ws_frames_complete: Some(true),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -16024,6 +16117,7 @@ mod tests {
                     ws_editor_text: "hello".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -16058,6 +16152,7 @@ mod tests {
                     ws_message_type: "text".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -16076,6 +16171,7 @@ mod tests {
                     ws_message_type: "binary".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -16133,6 +16229,7 @@ mod tests {
                     history_index: Some(0),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             fuzzer: FuzzerWorkspaceState {
                 base_request: Some(test_editable_request("/fuzz-large")),
@@ -16165,6 +16262,7 @@ mod tests {
                     history_entries_complete: Some(true),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             fuzzer: FuzzerWorkspaceState {
                 base_request: Some(test_editable_request("/fuzz-truncated")),

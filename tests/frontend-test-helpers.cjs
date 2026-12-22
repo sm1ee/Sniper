@@ -69,6 +69,13 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["sessionSidebarLayout", "sidebarDropTarget", "dropSidebarSession"].includes(name))) {
     names = [...new Set([...names, "sessionSortOrder"])];
   }
+  // The Replay strip draws its tabs by row and by group, and whatever picks the
+  // next tab picks one that is on it.
+  const stripCallers = ["renderReplayTabs", "getReplayTabVisualOrder", "closeRepeaterTab", "commitReplayTabDrag", "showReplayTabMenu"];
+  if (names.some(name => stripCallers.includes(name))) {
+    names = [...new Set([...names, ...["getReplayTabVisualOrder", "replayTabRow", "shownReplayTabs", "gatherReplayTabGroups",
+      "replayGroupTabs", "replayTabsWith", "selectReplayTabs"].filter(name => !(name in globals))])];
+  }
   // Intercept shows a held binary body as bytes through the raw build and parse.
   const rawBodyCallers = ["buildEditableRawRequest", "parseEditableRawRequest", "buildEditableRawResponse", "parseEditableRawResponse"];
   if (names.some(name => rawBodyCallers.includes(name))) {

@@ -41,7 +41,7 @@ function fixture() {
   const requests = [], toasts = [], notices = [], renders = [], beacons = [], timers = new Map();
   const state = {
     activeSession: { id: "session-a" }, workspaceRevision: 10, replayTabs: [], replayTabSequence: 0,
-    activeReplayTabId: null, replayRenamingTabId: null, replayMessageViews: { request: "raw" },
+    activeReplayTabId: null, replayRenamingTabId: null, replayFoldedGroups: [], replaySelectedTabIds: [], replayMessageViews: { request: "raw" },
     fuzzerRequestText: "GET /local-fuzzer HTTP/1.1", fuzzerPayloadsText: "local", fuzzerNotice: "local notice",
   };
   let uuid = 0, timer = 0, editor = null;

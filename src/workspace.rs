@@ -67,6 +67,9 @@ pub struct ReplayWorkspaceState {
     pub tabs: Vec<ReplayTabState>,
     pub active_tab_id: Option<String>,
     pub tab_sequence: usize,
+    /// The groups of tabs that are folded to their name on the strip.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folded_groups: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -121,6 +124,11 @@ pub struct ReplayTabState {
     /// until viewed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_by: Option<String>,
+    /// The name of the group it is in: a group is the tabs that carry one
+    /// name. Empty is none. Absent is a writer that knows of no groups, and
+    /// such a CLI must not end them all with its next save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     // WebSocket tab fields
     #[serde(default)]
     pub ws_scheme: String,
@@ -238,11 +246,12 @@ pub(crate) enum WorkspaceTransformError<E> {
 /// What sniper-cli sends as its workspace `client_id`.
 pub const CLI_WORKSPACE_CLIENT_ID: &str = "sniper-cli";
 
-/// Replay's rows, top to bottom: pinned, the CLI's, then the rest.
+/// Replay's rows, top to bottom: pinned, the CLI's, then the rest, with every
+/// group.
 fn replay_row(tab: &ReplayTabState) -> u8 {
     if tab.pinned {
         0
-    } else if tab.opened_by.is_some() {
+    } else if tab.opened_by.is_some() && tab.group.as_deref().unwrap_or_default().is_empty() {
         1
     } else {
         2
@@ -253,7 +262,8 @@ fn replay_row(tab: &ReplayTabState) -> u8 {
 /// and a person's tab it changes is changed by `actor`. A CLI that predates
 /// the marks saves the tabs without them, so a CLI save keeps every mark
 /// already stored; only the app clears one, when a person takes or views the
-/// tab.
+/// tab. The same goes for a tab's group, which a CLI that knows of groups
+/// clears by an empty name, and for what is folded, which is the app's alone.
 pub(crate) fn mark_cli_replay_tabs(
     next: &mut WorkspaceStateSnapshot,
     current: &WorkspaceStateSnapshot,
@@ -265,6 +275,9 @@ pub(crate) fn mark_cli_replay_tabs(
         .iter()
         .map(|tab| (tab.id.as_str(), tab))
         .collect();
+    next.replay
+        .folded_groups
+        .clone_from(&current.replay.folded_groups);
     for tab in &mut next.replay.tabs {
         let Some(before) = stored.get(tab.id.as_str()) else {
             tab.opened_by = Some(actor.to_string());
@@ -276,6 +289,9 @@ pub(crate) fn mark_cli_replay_tabs(
         }
         if tab.changed_by.is_none() {
             tab.changed_by.clone_from(&before.changed_by);
+        }
+        if tab.group.is_none() {
+            tab.group.clone_from(&before.group);
         }
         // ponytail: serializes each stored tab once per CLI save; CLI saves
         // are one per command, so a field-wise comparison is not worth it.
@@ -1160,6 +1176,45 @@ mod saved_http_tab_tests {
             transform_saved_replay_tab(&current, "first", SavedReplayTabOperation::Close, "CLI")
                 .unwrap();
         assert_eq!(closed.replay.active_tab_id.as_deref(), Some("last"));
+    }
+
+    #[test]
+    fn a_grouped_tab_is_on_the_last_row_whoever_opened_it() {
+        let mut current = fixture();
+        // Rows: pinned | first, middle, last (an agent's, in a group).
+        current.replay.tabs[2].opened_by = Some("Claude".into());
+        current.replay.tabs[2].group = Some("login".into());
+        current.replay.active_tab_id = Some("first".into());
+        let close = |current: &WorkspaceStateSnapshot| {
+            transform_saved_replay_tab(current, "first", SavedReplayTabOperation::Close, "CLI")
+                .unwrap()
+                .replay
+                .active_tab_id
+        };
+        assert_eq!(close(&current).as_deref(), Some("pinned"));
+        // Taken out of it, an agent's tab is on the agent's row again.
+        current.replay.tabs[2].group = Some(String::new());
+        assert_eq!(close(&current).as_deref(), Some("last"));
+    }
+
+    #[test]
+    fn a_cli_save_that_leaves_groups_out_keeps_them() {
+        let mut current = fixture();
+        current.replay.folded_groups = vec!["login".into()];
+        current.replay.tabs[0].group = Some("login".into());
+        current.replay.tabs[2].group = Some("login".into());
+        // An older CLI knows of no groups. This one takes a tab out of its
+        // group by an empty name.
+        let mut next = current.clone();
+        next.replay.folded_groups.clear();
+        next.replay.tabs[0].group = None;
+        next.replay.tabs[2].group = Some(String::new());
+        mark_cli_replay_tabs(&mut next, &current, "CLI");
+        assert_eq!(next.replay.tabs[0].group.as_deref(), Some("login"));
+        assert_eq!(next.replay.tabs[0].changed_by, None);
+        assert_eq!(next.replay.tabs[2].group.as_deref(), Some(""));
+        assert_eq!(next.replay.tabs[2].changed_by.as_deref(), Some("CLI"));
+        assert_eq!(next.replay.folded_groups, ["login"]);
     }
 
     #[test]

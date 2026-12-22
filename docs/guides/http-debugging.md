@@ -472,6 +472,13 @@ clears the name. A label-only update also works on a saved WebSocket tab and
 sends no request. Labels collapse whitespace and are limited to 80 characters.
 `--label` with request or target options needs an HTTP tab.
 
+`--group` on the same commands puts the tab in the group of that name, and a new
+name starts one: `replay open --request-file login.txt --group "login" --yes`.
+`--group ""` takes the tab out. It needs an HTTP tab. In the app, right-click a
+tab to move it to a group, or drag it in, and click the group's name to fold it.
+Cmd-click (Ctrl-click on Windows and Linux) or Shift-click selects several tabs
+to move together.
+
 ## Where sessions live on disk
 
 A session holds its own captured traffic, scope, replay tabs and settings.

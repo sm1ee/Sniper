@@ -2983,6 +2983,9 @@ struct ReplayOpenArgs {
     /// Tab name shown in the Replay tab strip
     #[arg(long)]
     label: Option<String>,
+    /// Group of tabs to open it in, by name; a new name starts a group
+    #[arg(long)]
+    group: Option<String>,
 }
 
 #[derive(Args, Debug, Default, Serialize)]
@@ -2999,7 +3002,7 @@ struct ReplayOpenArgs {
     ),
     group(
         ArgGroup::new("update_input")
-            .args(["request_file", "stdin", "scheme", "host", "port", "label"])
+            .args(["request_file", "stdin", "scheme", "host", "port", "label", "group"])
             .required(true)
             .multiple(true)
     )
@@ -3022,6 +3025,9 @@ struct ReplayUpdateArgs {
     /// Tab name shown in the Replay tab strip; an empty value clears it
     #[arg(long)]
     label: Option<String>,
+    /// Group of tabs to move it to, by name; an empty value takes it out
+    #[arg(long)]
+    group: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -7250,6 +7256,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "host",
             "port",
             "label",
+            "group",
         ],
         "fuzzer.set_template" => &[
             "session_id",
@@ -7271,6 +7278,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "host",
             "port",
             "label",
+            "group",
         ],
         "replay.send" => &["tab_id", "session_id"],
         "fuzzer.set_payloads" => &["session_id", "payloads", "payload", "file", "stdin"],
@@ -9393,6 +9401,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     host: call_optional(operation, input, "host")?,
                     port: call_optional(operation, input, "port")?,
                     label: call_optional(operation, input, "label")?,
+                    group: call_optional(operation, input, "group")?,
                 }),
             }
         }
@@ -9403,6 +9412,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let host = call_optional(operation, input, "host")?;
             let port = call_optional(operation, input, "port")?;
             let label = call_optional(operation, input, "label")?;
+            let group = call_optional(operation, input, "group")?;
             validate_call_at_most_one(
                 operation,
                 "request_source",
@@ -9418,6 +9428,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     ("host", host.is_some()),
                     ("port", port.is_some()),
                     ("label", label.is_some()),
+                    ("group", group.is_some()),
                 ],
             )?;
             Command::Replay {
@@ -9430,6 +9441,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     host,
                     port,
                     label,
+                    group,
                 }),
             }
         }
@@ -11554,6 +11566,7 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
                     host: args.host,
                     port: args.port,
                     label: None,
+                    group: None,
                 },
             )
             .await?;
@@ -13518,6 +13531,7 @@ fn replay_update_is_label_only(args: &ReplayUpdateArgs) -> bool {
         && args.scheme.is_none()
         && args.host.is_none()
         && args.port.is_none()
+        && args.group.is_none()
 }
 
 fn saved_configuration_write_client() -> Result<reqwest::Client> {
@@ -13600,6 +13614,7 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                     host: args.host,
                     port: args.port,
                     label: args.label,
+                    group: args.group,
                 },
             )
             .await?;
@@ -13614,6 +13629,9 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             ensure_http_replay_tab(tab, &args.tab_id)?;
             if let Some(label) = args.label.as_deref() {
                 tab.custom_label = normalize_replay_tab_label(label);
+            }
+            if let Some(group) = args.group.as_deref() {
+                tab.group = Some(normalize_replay_tab_label(group));
             }
             let explicit_target_update =
                 args.scheme.is_some() || args.host.is_some() || args.port.is_some();
@@ -16572,6 +16590,7 @@ struct ReplayOpenInput {
     host: Option<String>,
     port: Option<String>,
     label: Option<String>,
+    group: Option<String>,
 }
 
 /// A request read from a file or stdin, or the placeholder `replay open` starts
@@ -16606,6 +16625,7 @@ async fn open_replay_tab(
         host,
         port,
         label,
+        group,
     } = input;
     let mut workspace = load_workspace_state(api, session_id).await?;
     let (mut base_request, source_transaction_id, request_text) = resolve_request_source(
@@ -16630,6 +16650,7 @@ async fn open_replay_tab(
             .as_deref()
             .map(normalize_replay_tab_label)
             .unwrap_or_default(),
+        group: group.as_deref().map(normalize_replay_tab_label),
         base_request,
         source_transaction_id,
         notice: String::new(),
@@ -25052,6 +25073,32 @@ mod tests {
             let payload = cli_error_payload(operation, &error);
             assert_eq!(payload.code, "INVALID_INPUT", "{operation}: {error}");
         }
+    }
+
+    #[test]
+    fn call_takes_a_replay_tabs_group() {
+        let opened = command_from_operation_input("replay.open", &json!({"group": "login"}));
+        assert!(matches!(
+            opened.unwrap(),
+            Command::Replay { command: ReplayCommand::Open(args) } if args.group.as_deref() == Some("login")
+        ));
+        // On its own it is an update, and an empty name takes the tab out.
+        let updated =
+            command_from_operation_input("replay.update", &json!({"tab_id": "tab-1", "group": ""}));
+        assert!(matches!(
+            updated.unwrap(),
+            Command::Replay { command: ReplayCommand::Update(args) }
+                if args.group.as_deref() == Some("") && !super::replay_update_is_label_only(&args)
+        ));
+        let labelled = super::ReplayUpdateArgs {
+            label: Some("Found".into()),
+            group: Some("login".into()),
+            ..super::ReplayUpdateArgs::default()
+        };
+        assert!(
+            !super::replay_update_is_label_only(&labelled),
+            "a label's own route sets no group"
+        );
     }
 
     #[test]

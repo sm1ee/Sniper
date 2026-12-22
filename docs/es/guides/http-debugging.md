@@ -499,6 +499,13 @@ pestaña WebSocket guardada y no envía ninguna petición. Las etiquetas colapsa
 espacios y tienen un límite de 80 caracteres. Usar `--label` junto con opciones
 de petición o destino requiere una pestaña HTTP.
 
+`--group` en los mismos comandos pone la pestaña en el grupo con ese nombre, y un
+nombre nuevo crea uno: `replay open --request-file login.txt --group "login" --yes`.
+`--group ""` la saca. Requiere una pestaña HTTP. En la app, haz clic derecho en
+una pestaña para moverla a un grupo, o arrástrala dentro, y haz clic en el nombre
+del grupo para plegarlo. Cmd+clic (Ctrl+clic en Windows y Linux) o Mayús+clic
+selecciona varias pestañas para moverlas juntas.
+
 ## Dónde viven las sesiones en disco
 
 Cada sesión guarda su propio tráfico capturado, Scope, pestañas de Replay y
