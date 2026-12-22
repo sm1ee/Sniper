@@ -12390,6 +12390,25 @@ function updateFindingsBadge() {
     ? `${count} findings retained (oldest are dropped past this limit)`
     : "";
   els.findingsBadge.classList.toggle("hidden", count === 0);
+  updateFindingsLimitNote();
+}
+
+// The filters and the search see only the findings loadFindings read, so say
+// beside them when there are more: a High filter that lists none is not proof.
+function updateFindingsLimitNote() {
+  const bar = els.findingsFilterSearch?.parentElement;
+  if (!bar) return;
+  let note = bar.querySelector(".findings-limit-note");
+  if (findingsData.length < FINDINGS_LIST_LIMIT || findingsBadgeCount <= findingsData.length) {
+    note?.remove();
+    return;
+  }
+  if (!note) {
+    note = document.createElement("span");
+    note.className = "findings-limit-note recon-help";
+    bar.append(note);
+  }
+  note.textContent = `Newest ${findingsData.length.toLocaleString()} of ${findingsBadgeCount.toLocaleString()}`;
 }
 
 function shouldPollFindingsBadge(now = Date.now()) {
