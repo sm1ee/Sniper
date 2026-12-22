@@ -5,15 +5,15 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use aes::cipher::{AsyncStreamCipher, KeyIvInit};
+use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use cfb_mode::Decryptor as CfbDecryptor;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use rand::Rng;
-use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, EncodeRsaPublicKey};
+use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey};
+use rsa::pkcs8::EncodePublicKey;
 use rsa::sha2::Sha256;
 use rsa::Oaep;
 use serde::{Deserialize, Serialize};
@@ -778,10 +778,11 @@ async fn register_interactsh(
             .map_err(|e| format!("RSA keygen failed: {e}"))?;
         let pub_key = rsa::RsaPublicKey::from(&priv_key);
 
-        // 2. Export public key as PKCS1 PEM
+        // 2. Export the public key as the server reads it, with Go's
+        // x509.ParsePKIXPublicKey, which refuses a PKCS1 key.
         let pem_doc = pub_key
-            .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
-            .map_err(|e| format!("PKCS1 PEM export failed: {e}"))?;
+            .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
+            .map_err(|e| format!("public key PEM export failed: {e}"))?;
         let pem_b64 = BASE64.encode(pem_doc.as_bytes());
 
         // 3. Generate correlation_id (20 hex chars) and random secret_key
@@ -805,7 +806,7 @@ async fn register_interactsh(
         .json(&body)
         .timeout(Duration::from_secs(15));
     if !token.is_empty() {
-        req = req.header("Authorization", format!("Bearer {token}"));
+        req = req.header("Authorization", token);
     }
 
     let resp = req
@@ -847,7 +848,7 @@ async fn deregister_interactsh(
         .json(&body)
         .timeout(Duration::from_secs(10));
     if !token.is_empty() {
-        req = req.header("Authorization", format!("Bearer {token}"));
+        req = req.header("Authorization", token);
     }
 
     match req.send().await {
@@ -957,7 +958,7 @@ async fn poll_interactsh(
 
     let mut req = client.get(&url).timeout(Duration::from_secs(15));
     if !token.is_empty() {
-        req = req.header("Authorization", format!("Bearer {token}"));
+        req = req.header("Authorization", token);
     }
 
     let resp = match req.send().await {
@@ -1056,7 +1057,6 @@ async fn poll_interactsh(
         }
     };
 
-    // Decrypt each data entry: base64 decode -> AES-CFB decrypt -> parse JSON
     let callbacks: Vec<_> = data
         .iter()
         .filter_map(|entry| decrypt_interactsh_entry(entry, &aes_key_bytes))
@@ -1070,7 +1070,8 @@ async fn poll_interactsh(
     }
 }
 
-/// Decrypt a single base64-encoded Interactsh data entry using AES-256-CFB.
+/// Decrypts and reads one entry of a poll: base64 of a 16-byte IV and the
+/// ciphertext. The key's length tells which AES the server took.
 fn decrypt_interactsh_entry(entry: &str, aes_key: &[u8]) -> Option<OastCallback> {
     let encrypted = match BASE64.decode(entry) {
         Ok(b) => b,
@@ -1079,72 +1080,51 @@ fn decrypt_interactsh_entry(entry: &str, aes_key: &[u8]) -> Option<OastCallback>
             return None;
         }
     };
-
     if encrypted.len() < 16 {
         debug!("Interactsh: encrypted data entry too short for IV");
         return None;
     }
-
-    // IV is first 16 bytes, rest is ciphertext
-    let (iv_bytes, ciphertext) = encrypted.split_at(16);
-
-    decrypt_interactsh_entry_with_key(iv_bytes, ciphertext, aes_key)
-}
-
-fn decrypt_interactsh_entry_with_key(
-    iv: &[u8],
-    ciphertext: &[u8],
-    key: &[u8],
-) -> Option<OastCallback> {
-    let mut plaintext = ciphertext.to_vec();
-
-    // Interactsh servers may negotiate 128-, 192-, or 256-bit AES keys;
-    // padding a shorter key into AES-256 produces a different key schedule.
-    match key.len() {
-        16 => {
-            let decryptor = match CfbDecryptor::<Aes128>::new_from_slices(key, iv) {
-                Ok(d) => d,
-                Err(e) => {
-                    debug!(error = %e, "Interactsh: AES-128-CFB init failed");
-                    return None;
-                }
-            };
-            decryptor.decrypt(&mut plaintext);
-        }
-        24 => {
-            let decryptor = match CfbDecryptor::<Aes192>::new_from_slices(key, iv) {
-                Ok(d) => d,
-                Err(e) => {
-                    debug!(error = %e, "Interactsh: AES-192-CFB init failed");
-                    return None;
-                }
-            };
-            decryptor.decrypt(&mut plaintext);
-        }
-        32 => {
-            let decryptor = match CfbDecryptor::<Aes256>::new_from_slices(key, iv) {
-                Ok(d) => d,
-                Err(e) => {
-                    debug!(error = %e, "Interactsh: AES-256-CFB init failed");
-                    return None;
-                }
-            };
-            decryptor.decrypt(&mut plaintext);
-        }
+    let (iv, ciphertext) = encrypted.split_at(16);
+    let plaintexts = match aes_key.len() {
+        16 => interactsh_plaintexts::<Aes128>(aes_key, iv, ciphertext),
+        24 => interactsh_plaintexts::<Aes192>(aes_key, iv, ciphertext),
+        32 => interactsh_plaintexts::<Aes256>(aes_key, iv, ciphertext),
         other => {
             debug!(key_len = other, "Interactsh: unsupported AES key length");
             return None;
         }
-    }
+    }?;
+    plaintexts
+        .iter()
+        .find_map(|plaintext| parse_interactsh_interaction(plaintext))
+}
 
-    let json_str = match String::from_utf8(plaintext) {
-        Ok(s) => s,
-        Err(e) => {
-            debug!(error = %e, "Interactsh: decrypted data not valid UTF-8");
-            return None;
+/// The text by AES-CTR, as servers encrypt since v1.3.0, and by AES-CFB, as
+/// they did before. Nothing in an answer says which; the wrong one is not JSON.
+fn interactsh_plaintexts<C: BlockEncrypt + KeyInit>(
+    key: &[u8],
+    iv: &[u8],
+    ciphertext: &[u8],
+) -> Option<[Vec<u8>; 2]> {
+    let cipher = C::new_from_slice(key).ok()?;
+    let mut counter = u128::from_be_bytes(iv.try_into().ok()?);
+    let mut before = iv;
+    let [mut ctr, mut cfb] = [(); 2].map(|()| Vec::with_capacity(ciphertext.len()));
+    // Both XOR the text with encrypted blocks: of a counter that starts at the
+    // IV, or of the ciphertext one block back.
+    for chunk in ciphertext.chunks(16) {
+        for (text, input) in [(&mut ctr, &counter.to_be_bytes()[..]), (&mut cfb, before)] {
+            let mut block = aes::cipher::Block::<C>::clone_from_slice(input);
+            cipher.encrypt_block(&mut block);
+            text.extend(chunk.iter().zip(block).map(|(byte, key)| byte ^ key));
         }
-    };
+        counter = counter.wrapping_add(1);
+        before = chunk;
+    }
+    Some([ctr, cfb])
+}
 
+fn parse_interactsh_interaction(json: &[u8]) -> Option<OastCallback> {
     // Parse the interaction JSON
     #[derive(Deserialize)]
     struct Interaction {
@@ -1166,7 +1146,7 @@ fn decrypt_interactsh_entry_with_key(
         timestamp: String,
     }
 
-    let mut interaction: Interaction = match serde_json::from_str(&json_str) {
+    let mut interaction: Interaction = match serde_json::from_slice(json) {
         Ok(i) => i,
         Err(e) => {
             debug!(error = %e, "Interactsh: interaction JSON parse failed");
@@ -2094,6 +2074,8 @@ mod tests {
         private_key: &rsa::RsaPrivateKey,
         interactions: &[serde_json::Value],
     ) -> serde_json::Value {
+        use aes::cipher::{AsyncStreamCipher, KeyIvInit};
+
         let aes_key = [0x44_u8; 32];
         let iv = [0x11_u8; 16];
         let data: Vec<String> = interactions
@@ -2159,6 +2141,38 @@ mod tests {
             );
             server.abort();
         }
+    }
+
+    /// The server's own reading of what a client sends: it parses the key with
+    /// Go's `x509.ParsePKIXPublicKey` and compares the header with its token.
+    #[tokio::test]
+    async fn a_real_interactsh_server_takes_the_registration_and_its_token() {
+        use rsa::pkcs8::DecodePublicKey;
+
+        let (url, server) = serve_interactsh(|request| {
+            let (head, body) = request.split_once("\r\n\r\n").unwrap();
+            if !head
+                .to_ascii_lowercase()
+                .contains("authorization: token\r\n")
+            {
+                return ("401 Unauthorized", "{}".to_string());
+            }
+            if !request.starts_with("POST /register ") {
+                return ("200 OK", r#"{"data":null}"#.to_string());
+            }
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let pem = BASE64.decode(body["public-key"].as_str().unwrap()).unwrap();
+            match rsa::RsaPublicKey::from_public_key_pem(std::str::from_utf8(&pem).unwrap()) {
+                Ok(_) => ("200 OK", "{}".to_string()),
+                Err(error) => ("400 Bad Request", error.to_string()),
+            }
+        })
+        .await;
+
+        let client = reqwest::Client::new();
+        let registration = register_interactsh(&url, "token", &client).await;
+        assert!(registration.is_ok(), "{:?}", registration.err());
+        server.abort();
     }
 
     #[tokio::test]
@@ -3238,9 +3252,25 @@ mod tests {
         assert!(generate_payload(&store).await.is_none());
     }
 
+    // Servers encrypt with AES-CTR since v1.3.0. The sample is of `openssl enc
+    // -aes-256-ctr`, with an IV whose counter wraps at the second block.
+    #[test]
+    fn decrypt_interactsh_entry_reads_what_a_current_server_sends() {
+        let entry = concat!(
+            "/////////////////////2y6iC9y9tJUx8sgobKSM6z3A+9/Kpgt/eZwg2t2FmbJ8EcNmwj2",
+            "lWJTjXGTsCuRMRUfGPCDOy13jfBtCr+NGjs0vvlecJ2o9cf8oWWI99kZZdZms1wGZjWyZ3lf",
+            "9wOmsCR+OormlTvhJkwbpRFd8NQRibmeBEWgcEdIB/7YNUEsoXJaqOYl1qsNWRuzSO396nBa",
+            "U0xCLZvyf4ruGzoFLmFf390=",
+        );
+        let callback = decrypt_interactsh_entry(entry, &[0x44; 32]).unwrap();
+        assert_eq!(callback.protocol, "dns");
+        assert_eq!(callback.raw_data, "longer than one block of the cipher");
+        assert_eq!(callback.remote_addr, "192.0.2.10");
+    }
+
     #[test]
     fn decrypt_interactsh_entry_supports_aes_128_192_and_256_keys() {
-        use aes::cipher::AsyncStreamCipher;
+        use aes::cipher::{AsyncStreamCipher, KeyIvInit};
         use cfb_mode::Encryptor as CfbEncryptor;
 
         let iv = [0x11u8; 16];
