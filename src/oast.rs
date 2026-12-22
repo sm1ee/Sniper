@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use url::{form_urlencoded, Url};
 use uuid::Uuid;
 
-use crate::{session::SessionContext, state::AppState};
+use crate::{event_log::EventLevel, session::SessionContext, state::AppState};
 
 const MAX_OAST_BROADCAST_CAPACITY: usize = 4096;
 const MAX_OAST_POLL_BODY_BYTES: usize = 1_048_576;
@@ -162,6 +162,24 @@ struct PendingInteractshDeregistration {
     correlation_id: String,
     secret_key: String,
     token: String,
+}
+
+/// What a poll of an OAST server brought.
+#[derive(Default)]
+struct OastPoll {
+    callbacks: Vec<OastCallback>,
+    /// The server no longer has the registration it was polled with, and the
+    /// store has dropped it.
+    unregistered: bool,
+}
+
+impl From<Vec<OastCallback>> for OastPoll {
+    fn from(callbacks: Vec<OastCallback>) -> Self {
+        Self {
+            callbacks,
+            ..Self::default()
+        }
+    }
 }
 
 // ── OastStore ──
@@ -422,6 +440,19 @@ impl OastStore {
 
     async fn clear_registration(&self) {
         *self.registration.write().await = RegistrationState::None;
+    }
+
+    /// Clears the registration with this id, and not one made meanwhile.
+    async fn forget_registration(&self, id: &str) -> bool {
+        let mut registration = self.registration.write().await;
+        let found = matches!(
+            &*registration,
+            RegistrationState::Interactsh { correlation_id, .. } if correlation_id == id
+        );
+        if found {
+            *registration = RegistrationState::None;
+        }
+        found
     }
 }
 
@@ -901,7 +932,7 @@ async fn poll_interactsh(
     private_key: &rsa::RsaPrivateKey,
     token: &str,
     client: &reqwest::Client,
-) -> Vec<OastCallback> {
+) -> OastPoll {
     let url = oast_endpoint_url(
         base_url,
         "poll",
@@ -919,18 +950,28 @@ async fn poll_interactsh(
             // The error names the URL it was sent to, and this one carries the
             // registration's secret in its query.
             debug!(error = %e.without_url(), "Interactsh poll request failed");
-            return vec![];
+            return OastPoll::default();
         }
     };
 
+    // What the server says to an id it does not have: it forgets the ones
+    // nobody polls for a while, and all of them when it restarts. Any other
+    // refusal, such as 401 for the token or a proxy's 404, may pass, and the
+    // key that reads the callbacks of this registration must outlive it.
+    if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+        return OastPoll {
+            unregistered: true,
+            ..OastPoll::default()
+        };
+    }
     if !resp.status().is_success() {
         debug!(status = %resp.status(), "Interactsh poll non-200");
-        return vec![];
+        return OastPoll::default();
     }
 
     let text = match read_limited_oast_poll_body(resp, "interactsh").await {
         Some(text) => text,
-        None => return vec![],
+        None => return OastPoll::default(),
     };
 
     #[derive(Deserialize)]
@@ -945,13 +986,13 @@ async fn poll_interactsh(
         Ok(p) => p,
         Err(e) => {
             debug!(error = %e, "Interactsh poll response parse failed");
-            return vec![];
+            return OastPoll::default();
         }
     };
 
     let data = match poll_resp.data {
         Some(d) if !d.is_empty() => d,
-        _ => return vec![],
+        _ => return OastPoll::default(),
     };
     if data.len() > MAX_OAST_POLL_CALLBACKS {
         debug!(
@@ -965,7 +1006,7 @@ async fn poll_interactsh(
         Some(k) if !k.is_empty() => k,
         _ => {
             debug!("Interactsh poll: no aes_key in response");
-            return vec![];
+            return OastPoll::default();
         }
     };
 
@@ -974,7 +1015,7 @@ async fn poll_interactsh(
         Ok(b) => b,
         Err(e) => {
             debug!(error = %e, "Interactsh: failed to base64-decode aes_key");
-            return vec![];
+            return OastPoll::default();
         }
     };
 
@@ -983,7 +1024,7 @@ async fn poll_interactsh(
         Ok(k) => k,
         Err(e) => {
             debug!(error = %e, "Interactsh: RSA-OAEP decrypt of aes_key failed");
-            return vec![];
+            return OastPoll::default();
         }
     };
 
@@ -997,7 +1038,7 @@ async fn poll_interactsh(
         }
     }
 
-    callbacks
+    callbacks.into()
 }
 
 /// Decrypt a single base64-encoded Interactsh data entry using AES-256-CFB.
@@ -1394,7 +1435,9 @@ pub fn start_oast_poller(store: Arc<OastStore>) -> tokio::task::JoinHandle<()> {
             let clear_generation = store.clear_generation();
             let callbacks = match config.provider {
                 OastProvider::Interactsh => {
-                    poll_interactsh_from_store(&store, &config, &client).await
+                    poll_interactsh_from_store(&store, &config, &client)
+                        .await
+                        .callbacks
                 }
                 OastProvider::Boast => poll_boast(&config.server_url, &client).await,
                 OastProvider::Custom => poll_custom(&config, &client).await,
@@ -1440,6 +1483,7 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
     let mut prev_url: Option<String> = None;
     let mut prev_token: Option<String> = None;
     let mut prev_store: Option<Arc<OastStore>> = None;
+    let mut unregistered_session: Option<Uuid> = None;
 
     loop {
         let session = state.session().await;
@@ -1622,12 +1666,12 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
 
         drop(operation_guard.take());
         let clear_generation = session.oast.clear_generation();
-        let callbacks = match config.provider {
+        let poll = match config.provider {
             OastProvider::Interactsh => {
                 poll_interactsh_from_store(&session.oast, &config, &client).await
             }
-            OastProvider::Boast => poll_boast(&config.server_url, &client).await,
-            OastProvider::Custom => poll_custom(&config, &client).await,
+            OastProvider::Boast => poll_boast(&config.server_url, &client).await.into(),
+            OastProvider::Custom => poll_custom(&config, &client).await.into(),
         };
         let operation_guard = operation_lock.lock().await;
         if !state.sessions.contains_session(session.id()) {
@@ -1655,6 +1699,14 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
         }
         let interval = Duration::from_secs(latest_config.polling_interval_secs.max(1));
 
+        // A server that refuses each new registration too gets one line, not
+        // one a round.
+        if poll.unregistered && unregistered_session != Some(session.id()) {
+            log_unregistered(&session).await;
+        }
+        unregistered_session = poll.unregistered.then(|| session.id());
+
+        let callbacks = poll.callbacks;
         if !callbacks.is_empty() {
             info!(
                 count = callbacks.len(),
@@ -1694,6 +1746,19 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
     }
 }
 
+async fn log_unregistered(session: &Arc<SessionContext>) {
+    session
+        .event_log
+        .push(
+            EventLevel::Warn,
+            "oast",
+            "OAST registration lost",
+            "The Interactsh server no longer has this session's registration, so Sniper makes a new one. Payloads generated before bring no more callbacks; generate them again.",
+        )
+        .await;
+    session.schedule_state_persist();
+}
+
 async fn oast_config_from_session_runtime(session: &SessionContext) -> OastConfig {
     let runtime = session.runtime.snapshot().await;
     OastConfig {
@@ -1725,7 +1790,11 @@ pub(crate) async fn poll_session_interactsh(
         return;
     }
     let generation = session.oast.clear_generation();
-    let callbacks = poll_interactsh_from_store(&session.oast, &config, client).await;
+    let poll = poll_interactsh_from_store(&session.oast, &config, client).await;
+    if poll.unregistered {
+        log_unregistered(session).await;
+    }
+    let callbacks = poll.callbacks;
     if callbacks.is_empty() {
         return;
     }
@@ -1766,12 +1835,13 @@ impl OastStore {
     }
 }
 
-/// Poll Interactsh using the registration state stored in OastStore.
+/// Poll Interactsh using the registration state stored in OastStore,
+/// which goes when the server no longer has it.
 async fn poll_interactsh_from_store(
     store: &OastStore,
     config: &OastConfig,
     client: &reqwest::Client,
-) -> Vec<OastCallback> {
+) -> OastPoll {
     // Snapshot matching registration state and release the read lock before the
     // network request so concurrent config updates cannot block for 15s.
     let snapshot = {
@@ -1799,9 +1869,9 @@ async fn poll_interactsh_from_store(
         }
     };
     let Some((correlation_id, secret_key, private_key)) = snapshot else {
-        return vec![];
+        return OastPoll::default();
     };
-    poll_interactsh(
+    let mut poll = poll_interactsh(
         &config.server_url,
         &correlation_id,
         &secret_key,
@@ -1809,7 +1879,11 @@ async fn poll_interactsh_from_store(
         &config.token,
         client,
     )
-    .await
+    .await;
+    if poll.unregistered {
+        poll.unregistered = store.forget_registration(&correlation_id).await;
+    }
+    poll
 }
 
 /// Deregister the current Interactsh session (if any) from the store.
@@ -1883,6 +1957,199 @@ mod tests {
             let _ = socket.write_all(response.as_bytes()).await;
         });
         format!("http://{addr}")
+    }
+
+    /// An Interactsh server on loopback. `answer` gives the status line and
+    /// the body for a request.
+    async fn serve_interactsh(
+        answer: impl Fn(&str) -> (&'static str, String) + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = String::new();
+                let mut buffer = [0_u8; 8192];
+                // A request with a body is JSON, whose end is its brace.
+                while !(request.contains("\r\n\r\n")
+                    && (request.starts_with("GET ") || request.ends_with('}')))
+                {
+                    match socket.read(&mut buffer).await {
+                        Ok(read) if read > 0 => {
+                            request.push_str(&String::from_utf8_lossy(&buffer[..read]))
+                        }
+                        _ => break,
+                    }
+                }
+                let (status, body) = answer(&request);
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    /// A state whose session uses the Interactsh server at `server_url` and
+    /// has the registration `cid-old` with it.
+    async fn state_with_interactsh(server_url: &str) -> Arc<AppState> {
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 10_000,
+                max_transaction_entries: 100,
+                body_preview_bytes: 4096,
+                data_dir: std::env::temp_dir()
+                    .join(format!("sniper-test-oast-interactsh-{}", Uuid::new_v4())),
+            })
+            .unwrap(),
+        );
+        let session = state.session().await;
+        session
+            .runtime
+            .update(RuntimeSettingsUpdate {
+                oast_enabled: Some(true),
+                oast_server_url: Some(server_url.to_string()),
+                oast_provider: Some(OastProvider::Interactsh),
+                oast_polling_interval_secs: Some(1),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        session
+            .oast
+            .update_config(oast_config_from_session_runtime(&session).await)
+            .await;
+        session
+            .oast
+            .set_registration(RegistrationState::Interactsh {
+                server_url: server_url.to_string(),
+                token: String::new(),
+                correlation_id: "cid-old".to_string(),
+                secret_key: "secret".to_string(),
+                private_key: rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap(),
+            })
+            .await;
+        state
+    }
+
+    async fn oast_events(session: &SessionContext) -> Vec<String> {
+        let events = session.event_log.list(None).await;
+        events
+            .into_iter()
+            .filter(|event| event.source == "oast")
+            .map(|event| format!("{}: {}", event.title, event.message))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_of_the_registration_itself_drops_it() {
+        for (status, kept) in [
+            ("200 OK", true),
+            ("400 Bad Request", false),
+            ("401 Unauthorized", true),
+            ("403 Forbidden", true),
+            ("404 Not Found", true),
+            ("429 Too Many Requests", true),
+            ("500 Internal Server Error", true),
+            ("502 Bad Gateway", true),
+        ] {
+            let (url, server) =
+                serve_interactsh(move |_| (status, r#"{"data":null}"#.to_string())).await;
+            let store = OastStore::new(16);
+            store.pretend_interactsh(&url, "cid").await;
+            let config = store.get_config().await;
+
+            let _ = poll_interactsh_from_store(&store, &config, &reqwest::Client::new()).await;
+
+            assert_eq!(
+                store.get_registration_info().await.is_some(),
+                kept,
+                "after a poll answered {status}"
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn state_poller_registers_again_once_the_server_forgot_the_registration() {
+        let (url, server) = serve_interactsh(|request| {
+            if request.starts_with("GET /poll?id=cid-old&") {
+                (
+                    "400 Bad Request",
+                    r#"{"error":"could not get interactions: could not get correlation-id from cache"}"#
+                        .to_string(),
+                )
+            } else {
+                ("200 OK", r#"{"data":null}"#.to_string())
+            }
+        })
+        .await;
+        let state = state_with_interactsh(&url).await;
+        let session = state.session().await;
+        let poller = start_oast_poller_for_state(state.clone());
+
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                let registration = session.oast.get_registration_info().await;
+                if registration.is_some_and(|(id, _)| id != "cid-old") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a session whose registration the server forgot should register again");
+
+        let events = oast_events(&session).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].contains("Payloads"), "{events:?}");
+        poller.abort();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
+    }
+
+    #[tokio::test]
+    async fn state_poller_keeps_its_pace_when_the_server_refuses_every_poll() {
+        let registered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = registered.clone();
+        let (url, server) = serve_interactsh(move |request| {
+            if request.starts_with("POST /register ") {
+                seen.lock().unwrap().push(std::time::Instant::now());
+                ("200 OK", "{}".to_string())
+            } else {
+                ("400 Bad Request", "{}".to_string())
+            }
+        })
+        .await;
+        let state = state_with_interactsh(&url).await;
+        let session = state.session().await;
+        let poller = start_oast_poller_for_state(state.clone());
+
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while registered.lock().unwrap().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a refused registration should be tried again");
+
+        for pair in registered.lock().unwrap().windows(2) {
+            let between = pair[1] - pair[0];
+            assert!(between >= Duration::from_millis(900), "{between:?}");
+        }
+        let events = oast_events(&session).await;
+        assert_eq!(events.len(), 1, "one line, not one a round: {events:?}");
+        poller.abort();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
     }
 
     #[test]
