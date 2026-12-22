@@ -69,7 +69,7 @@ test("Intercept is one labelled switch whose state is aria-checked", () => {
   assert.match(html, /<h2 id="interceptTitle">Intercept<\/h2>/);
   assert.match(html, /<button class="switch" id="interceptStatus" type="button" role="switch" aria-checked="false" aria-labelledby="interceptTitle"><\/button>/);
   const attributes = {};
-  const state = { runtime: { intercept_enabled: true } };
+  const state = { runtime: { intercept_enabled: true, intercept_scope_only: false }, interceptInScopeOnly: false };
   const c = loadFunctions(["renderInterceptStatus"], {
     state, els: { interceptStatus: { setAttribute: (name, value) => { attributes[name] = value; } } },
   });
@@ -78,6 +78,20 @@ test("Intercept is one labelled switch whose state is aria-checked", () => {
   state.runtime.intercept_enabled = false;
   c.renderInterceptStatus();
   assert.equal(attributes["aria-checked"], "false");
+});
+
+// In scope kept its old look, and the queue left out a request that was held.
+test("In scope that another client changed is shown, and the queues follow it", () => {
+  const drawn = [];
+  const state = { runtime: { intercept_scope_only: false }, interceptInScopeOnly: true };
+  const c = loadFunctions(["renderInterceptStatus"], {
+    state, els: { interceptStatus: { setAttribute() {} } },
+    document: { getElementById: () => ({ classList: { toggle: (name, on) => drawn.push([name, on]) } }) },
+    applyInterceptScopeFilterLocally: async () => { drawn.push(state.interceptInScopeOnly); },
+  });
+  c.renderInterceptStatus();
+  c.renderInterceptStatus();
+  assert.deepEqual(drawn, [["active", false], false], "once, not on every read");
 });
 
 // The switch forwarded both queues itself after turning Intercept off, which

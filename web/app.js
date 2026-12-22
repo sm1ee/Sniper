@@ -14591,6 +14591,13 @@ function renderInspectorPanels() {
 
 function renderInterceptStatus() {
   els.interceptStatus.setAttribute("aria-checked", String(Boolean(state.runtime?.intercept_enabled)));
+  // Another client can change In scope too. The queues leave out what is outside
+  // Scope while it is on, so a request held after that change was not listed.
+  const scopeOnly = state.runtime?.intercept_scope_only ?? true;
+  if (scopeOnly === state.interceptInScopeOnly) return;
+  state.interceptInScopeOnly = scopeOnly;
+  document.getElementById("interceptInScopeToggle")?.classList.toggle("active", scopeOnly);
+  applyInterceptScopeFilterLocally().catch((error) => console.error(error));
 }
 
 // The UI listener is normally loopback-only. When it is not, say so wherever the
