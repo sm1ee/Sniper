@@ -3903,7 +3903,6 @@ input.switch-input:focus-visible {
   align-items: center;
   min-width: 0;
   flex: 1 1 160px;
-  max-width: 420px;
 }
 
 .pane-search input {
@@ -3923,9 +3922,20 @@ input.switch-input:focus-visible {
   box-shadow: 0 0 0 1px var(--point-soft);
 }
 
-.pane-footer > span:last-child {
-  flex: 1 1 auto;
+.pane-footer > span {
+  flex: 0 0 auto;
   white-space: nowrap;
+}
+
+.pane-footer > span:empty {
+  display: none;
+}
+
+/* Who sent a held request, and what is unusual about it, can be longer than
+   the pane is wide. */
+.pane-footer > #interceptMeta {
+  flex: 0 1 auto;
+  white-space: normal;
   text-align: right;
 }
 
@@ -5403,20 +5413,22 @@ body.pane-resizing-y {
   color: var(--text);
 }
 
+/* No fixed least width: beside the agent's panel it left Forward and the count
+   at the right of Intercept behind that panel. */
 .split-panel {
-  grid-template-columns: minmax(320px, 0.92fr) minmax(360px, 1.08fr);
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
 }
 
 .split-panel-tight {
-  grid-template-columns: minmax(320px, 1fr) minmax(320px, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 }
 
 .websocket-workbench {
   display: grid;
   grid-template-columns:
-    minmax(360px, var(--websocket-left-pane-width, 0.96fr))
+    minmax(min(360px, 50%), var(--websocket-left-pane-width, 0.96fr))
     10px
-    minmax(320px, 1.04fr);
+    minmax(min(320px, 40%), 1.04fr);
   min-height: 0;
 }
 
@@ -10115,7 +10127,7 @@ button.utility-button.replay-tab-add {
 .service-map-filter-summary { color: var(--text-dim); font-size: var(--font-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 280px; }
 .service-map-search { margin-left: auto; max-width: 260px; min-width: 150px; flex: 1; }
 .service-map-alert { color: var(--text-soft); font-size: var(--font-xs); padding: 0 4px; overflow-wrap: anywhere; }
-.service-map-content { display: grid; grid-template-columns: minmax(360px, 1fr) 10px clamp(260px, var(--service-map-detail-width, max(280px, 34%)), calc(100% - 372px)); gap: 12px 1px; min-width: 0; min-height: 0; }
+.service-map-content { display: grid; grid-template-columns: minmax(min(360px, 50%), 1fr) 10px clamp(min(260px, 46%), var(--service-map-detail-width, max(280px, 34%)), calc(100% - 372px)); gap: 12px 1px; min-width: 0; min-height: 0; }
 .service-map-resizer { min-width: 10px; }
 .service-map-graph, .service-map-detail, .service-map-api-catalog { border: 1px solid var(--line-strong); border-radius: var(--radius-lg); min-width: 0; min-height: 0; background: var(--panel); }
 .service-map-graph { display: flex; flex-direction: column; overflow: hidden; }
@@ -10364,7 +10376,7 @@ button.utility-button.replay-tab-add {
 .service-map-workspace button:focus-visible { outline: 2px solid var(--point); outline-offset: 3px; }
 .target-tab:focus-visible { outline: 2px solid var(--point); outline-offset: -2px; }
 @media (max-width: 1000px) {
-  .service-map-content { grid-template-columns: minmax(280px, 1fr) 10px clamp(260px, var(--service-map-detail-width, max(260px, 38%)), calc(100% - 292px)); }
+  .service-map-content { grid-template-columns: minmax(min(280px, 50%), 1fr) 10px clamp(min(260px, 46%), var(--service-map-detail-width, max(260px, 38%)), calc(100% - 292px)); }
   .target-passive-label { display: none; }
   .service-map-detail-header { flex-wrap: wrap; }
 }
@@ -10871,9 +10883,8 @@ button.utility-button.replay-tab-add {
 .packet-viewer .pane-header .packet-inspect { margin: 0 0 0 8px; flex: 0 0 auto; }
 .packet-viewer .pane-header .packet-inspect select { width: 74px; min-height: 22px; padding: 2px 18px 2px 6px; text-overflow: ellipsis; }
 .packet-viewer .pane-footer { flex-wrap: nowrap; gap: 8px; min-height: 34px; padding: 4px 10px; }
-.packet-viewer .pane-search { flex: 1 1 100px; min-width: 0; max-width: none; }
+.packet-viewer .pane-search { flex: 1 1 100px; }
 .packet-viewer .pane-search input { min-height: 24px; padding: 4px 8px; font-size: var(--font-xs); }
-.packet-viewer .pane-footer > span:last-child { flex: 0 0 auto; white-space: nowrap; text-align: right; }
 .packet-viewer .render-view { flex: 1 1 0; min-height: 0; }
 .packet-notice { margin: 4px 8px; font-size: var(--font-xs); color: var(--text-dim); }
 .packet-capture-info { margin-left: auto; flex: 0 0 auto; font-size: var(--font-xs); }
