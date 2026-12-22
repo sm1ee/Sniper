@@ -2923,7 +2923,7 @@ fn parse_service_map_evidence_id(value: &str) -> std::result::Result<String, Str
     ),
     group(
         ArgGroup::new("scope_action")
-            .args(["patterns", "file", "stdin", "clear", "excludes", "clear_excludes"])
+            .args(["patterns", "file", "stdin", "clear", "excludes", "clear_excludes", "block_out_of_scope"])
             .multiple(true)
             .required(true)
     )
@@ -2949,6 +2949,10 @@ struct TargetSetScopeArgs {
     /// Clear all excluded scope patterns.
     #[arg(long)]
     clear_excludes: bool,
+    /// Send nothing from the session to a host outside scope: true or false.
+    /// With no pattern set, nothing is outside.
+    #[arg(long, action = ArgAction::Set)]
+    block_out_of_scope: Option<bool>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -4110,15 +4114,18 @@ async fn runtime_write_session_ids(
 struct ScopeOutput {
     scope_patterns: Vec<String>,
     excluded_scope_patterns: Vec<String>,
+    block_out_of_scope: bool,
 }
 
-/// What `scope get-scope` and `scope set-scope` print: the two lists and the
-/// session they are of, so that the next command can name the same session.
+/// What `scope get-scope` and `scope set-scope` print: the two lists, whether
+/// the session blocks what is outside them, and the session they are of, so
+/// that the next command can name the same session.
 fn scope_output(runtime: RuntimeSettingsSnapshot, session_id: Option<Uuid>) -> Result<Value> {
     json_value_with_session(
         &ScopeOutput {
             scope_patterns: runtime.scope_patterns,
             excluded_scope_patterns: runtime.excluded_scope_patterns,
+            block_out_of_scope: runtime.block_out_of_scope,
         },
         session_id,
     )
@@ -4141,6 +4148,8 @@ struct RuntimeUpdatePayload {
     scope_patterns: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     excluded_scope_patterns: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_out_of_scope: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -4552,8 +4561,8 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.replay", "capture http replay --id <uuid>", "Open a captured HTTP transaction in Replay.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.fuzzer", "capture http fuzzer --id <uuid>", "Seed the Fuzzer from a captured HTTP transaction.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.annotate", "capture http annotate --id <uuid>", "Set or clear a transaction note/color.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","note":"interesting"})]);
-        ("scope.get", "scope get-scope", "Read the active scope patterns.", Read, false, &[], vec![json!({})]);
-        ("scope.set", "scope set-scope", "Replace or clear active scope patterns.", Write, false, &[], vec![json!({"patterns":["*.example.com"]})]);
+        ("scope.get", "scope get-scope", "Read the active scope patterns, and whether requests to hosts outside them are blocked.", Read, false, &[], vec![json!({})]);
+        ("scope.set", "scope set-scope", "Replace or clear active scope patterns. block_out_of_scope true makes the session send nothing to a host outside them, whatever sends it; with no pattern set nothing is outside.", Write, false, &[], vec![json!({"patterns":["*.example.com"]}), json!({"block_out_of_scope":true})]);
         ("replay.list", "replay list", "List Replay tabs.", Read, false, &[], vec![json!({})]);
         ("replay.open", "replay open", "Open a new Replay tab.", Write, false, &[], vec![json!({"transaction_id":"00000000-0000-0000-0000-000000000000"})]);
         ("replay.update", "replay update --tab-id <id>", "Update an HTTP Replay request or target, or change only the saved label of an HTTP or WebSocket tab. Label-only updates preserve all other saved tab fields and use workspace revision checks.", Write, false, &["tab_id"], vec![json!({"tab_id":"tab-1","host":"example.com"}), json!({"tab_id":"11111111-1111-4111-8111-111111111111","label":"Saved conversation"})]);
@@ -7267,6 +7276,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "excludes",
             "exclude",
             "clear_excludes",
+            "block_out_of_scope",
         ],
         "replay.list" => &["session_id"],
         "replay.close" | "replay.duplicate" => &["tab_id", "session_id"],
@@ -7844,6 +7854,9 @@ fn command_api_preview(command: &Command) -> Result<Value> {
                     body.insert("excluded_scope_patterns".to_string(), json!([]));
                 } else if !args.excludes.is_empty() {
                     body.insert("excluded_scope_patterns".to_string(), json!(args.excludes));
+                }
+                if let Some(block) = args.block_out_of_scope {
+                    body.insert("block_out_of_scope".to_string(), json!(block));
                 }
                 api_preview("POST", "/api/runtime", Some(Value::Object(body)))
             }
@@ -9357,6 +9370,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let stdin = call_bool(operation, input, "stdin")?;
             let excludes = call_string_list(operation, input, "excludes", "exclude")?;
             let clear_excludes = call_bool(operation, input, "clear_excludes")?;
+            let block_out_of_scope = call_optional(operation, input, "block_out_of_scope")?;
             validate_call_at_most_one(
                 operation,
                 "scope_source",
@@ -9385,6 +9399,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     ("stdin", stdin),
                     ("clear_excludes", clear_excludes),
                     ("excludes", !excludes.is_empty()),
+                    ("block_out_of_scope", block_out_of_scope.is_some()),
                 ],
             )?;
             Command::Scope {
@@ -9396,6 +9411,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     stdin,
                     excludes,
                     clear_excludes,
+                    block_out_of_scope,
                 }),
             }
         }
@@ -13493,9 +13509,18 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
                         websocket_capture_enabled: None,
                         scope_patterns,
                         excluded_scope_patterns,
+                        block_out_of_scope: args.block_out_of_scope,
                     },
                 )
                 .await?;
+            // A Sniper without this setting ignores it and answers 200, and
+            // the caller would go on to test as if other hosts were safe.
+            if args
+                .block_out_of_scope
+                .is_some_and(|asked| asked != runtime.block_out_of_scope)
+            {
+                bail!("this Sniper cannot block requests outside scope; update the app");
+            }
             print_json(&scope_output(runtime, session_id)?)
         }
     }
@@ -14652,6 +14677,7 @@ async fn handle_intercept(api: ApiClient, command: InterceptCommand) -> Result<(
                         websocket_capture_enabled: None,
                         scope_patterns: None,
                         excluded_scope_patterns: None,
+                        block_out_of_scope: None,
                     },
                 )
                 .await?;
@@ -20907,6 +20933,7 @@ mod tests {
             websocket_capture_enabled: None,
             scope_patterns: None,
             excluded_scope_patterns: None,
+            block_out_of_scope: None,
         };
 
         let value = serde_json::to_value(payload).unwrap();
@@ -25995,6 +26022,13 @@ mod tests {
             body(&["--exclude", "b.example.com", "--clear-excludes"]),
             Err(clap::error::ErrorKind::ArgumentConflict)
         );
+        // The switch goes alone and leaves both lists as they are.
+        for block in [true, false] {
+            assert_eq!(
+                body(&["--block-out-of-scope", &block.to_string()]),
+                Ok(json!({"session_id": null, "block_out_of_scope": block}))
+            );
+        }
     }
 
     #[test]
@@ -27362,6 +27396,14 @@ mod tests {
         let clear_preview = super::command_api_preview(&clear_excludes).unwrap();
         assert_eq!(clear_preview["body"]["excluded_scope_patterns"], json!([]));
 
+        let switch =
+            command_from_operation_input("scope.set", &json!({"block_out_of_scope": false}))
+                .unwrap();
+        assert_eq!(
+            super::command_api_preview(&switch).unwrap()["body"],
+            json!({"session_id": null, "block_out_of_scope": false})
+        );
+
         let conflict = command_from_operation_input(
             "scope.set",
             &json!({"exclude": "cdn.example.com", "clear_excludes": true}),
@@ -27448,6 +27490,7 @@ mod tests {
             json!({
                 "scope_patterns": ["*.example.com"],
                 "excluded_scope_patterns": ["cdn.example.com"],
+                "block_out_of_scope": false,
                 "session_id": session_id,
             })
         );

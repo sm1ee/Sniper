@@ -19,6 +19,7 @@ sniper-cli capture browser open --yes
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
+sniper-cli scope set-scope --block-out-of-scope true --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -28,6 +29,10 @@ sniper-cli --output compact tcp list --contains PING
 ```
 
 TCP・UDPリレーは `sniper-cli tcp` 配下にあります。詳細は [TCP・UDPリレーガイド](../../guides/tcp-relay.md) を参照してください。
+
+## Scope外リクエストのブロック
+
+`scope set-scope --block-out-of-scope true` はScope画面の **Block requests outside Scope** スイッチと同じです。既定はオフで、セッションごとに保存され、Scopeが空なら何も止めません。オンにすると、ブラウザ、Replay、Fuzzer、スキャン、Recon、TCP・UDPリレーのいずれもScope外のホストへ接続しません。除外したホストも対象外として扱います。止めたリクエストには理由を付けて403を返し、ホストごとに最初の1件をHistoryに残します。止めたトンネルはEvent logに残ります。オンにする前から開いている接続は切りません。
 
 ## セッションごとのプロキシポート
 

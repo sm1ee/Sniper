@@ -584,6 +584,9 @@ pub async fn start(
         ));
     }
     let upstream = session.runtime.upstream_proxy().await;
+    upstream
+        .check_destination(scope.target.host_str().unwrap_or_default())
+        .map_err(|refusal| api_error(StatusCode::BAD_REQUEST, &refusal.to_string()))?;
     let crawler = upstream
         .apply(
             reqwest::Client::builder()
@@ -1187,6 +1190,19 @@ async fn crawl(
         }
         url.set_fragment(None);
         if !scope.contains(&url) || !seen.insert(url.to_string()) {
+            continue;
+        }
+        if session
+            .runtime
+            .upstream_proxy()
+            .await
+            .check_destination(url.host_str().unwrap_or_default())
+            .is_err()
+        {
+            let warning = "A host outside Scope was not requested: the session blocks those.";
+            if !report.warnings.iter().any(|item| item == warning) {
+                report.warnings.push(warning.into());
+            }
             continue;
         }
         if request.max_requests != 0 && report.requests >= request.max_requests {
@@ -1942,6 +1958,29 @@ mod tests {
         assert!(endpoints
             .iter()
             .any(|endpoint| endpoint.method == "POST" && endpoint.evidence[0].kind == "candidate"));
+
+        // The session's own Scope bounds a crawl too while it blocks.
+        session
+            .runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                excluded_scope_patterns: Some(vec!["127.0.0.1".into()]),
+                block_out_of_scope: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let blocked = crawl(
+            &session,
+            Uuid::new_v4(),
+            &request,
+            &scope,
+            &client,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert_eq!(blocked.requests, 0);
+        assert!(blocked.warnings[0].contains("outside Scope"));
+        assert_eq!(requested.lock().unwrap().len(), paths.len());
         server.abort();
         let _ = server.await;
         // The debounced writer may still own this isolated directory; unlike a

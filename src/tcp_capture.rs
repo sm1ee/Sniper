@@ -672,13 +672,27 @@ fn targets_self_listener(address: std::net::SocketAddr, settings: &TcpSettings) 
     }
 }
 
+/// Refuses a listener's target outside a Scope that blocks, before its name is
+/// looked up.
+fn check_scope(
+    settings: &TcpSettings,
+    proxy: Option<&crate::upstream_proxy::UpstreamProxy>,
+) -> Result<(), TcpFailure> {
+    match proxy.map(|proxy| proxy.check_destination(&settings.target_host)) {
+        Some(Err(_)) => Err(TcpFailure::OutsideScope),
+        _ => Ok(()),
+    }
+}
+
 /// The socket a UDP flow reaches its target from. A target that resolves to
 /// the listener itself or a guarded Sniper port is refused. Tries every
 /// resolved address so IPv6-first DNS falls back to IPv4 when needed.
 async fn open_udp_upstream(
     settings: &TcpSettings,
+    proxy: Option<&crate::upstream_proxy::UpstreamProxy>,
     guarded: &[std::net::SocketAddr],
 ) -> Result<tokio::net::UdpSocket, TcpFailure> {
+    check_scope(settings, proxy)?;
     let addresses: Vec<_> = connection_stage(
         tokio::net::lookup_host((settings.target_host.as_str(), settings.target_port)),
         Duration::from_secs(10),
@@ -1002,6 +1016,8 @@ pub enum TcpFailure {
     /// A client on another device aimed at Sniper's own UI, proxy or a browser
     /// it drives, which trust connections from this machine.
     GuardedTarget,
+    /// The session blocks requests outside Scope, and the target is outside it.
+    OutsideScope,
     #[serde(other)]
     Unknown,
 }
@@ -2642,7 +2658,8 @@ impl TcpCapture {
         let idle = *self.udp_idle.lock().unwrap();
         let guarded = self.guarded_for_peer(peer.ip());
         let relay = async {
-            let upstream = open_udp_upstream(&settings, &guarded).await?;
+            let proxy = self.upstream_proxy().await;
+            let upstream = open_udp_upstream(&settings, proxy.as_ref(), &guarded).await?;
             if let Some(id) = id {
                 if let Some(r) = self.history.lock().unwrap().records.get_mut(&id) {
                     r.status = "open".into();
@@ -3479,6 +3496,7 @@ async fn open_upstream(
     proxy: Option<&crate::upstream_proxy::UpstreamProxy>,
     guarded: &[std::net::SocketAddr],
 ) -> Result<(TcpStream, bool), TcpFailure> {
+    check_scope(settings, proxy)?;
     if let Some(proxy) = proxy.filter(|proxy| routes_through(proxy, &settings.target_host)) {
         // The proxy resolves the name, as for HTTP through a chain
         // (`name_resolves_to_own_listener`), so it is not looked up here. A

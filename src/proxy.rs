@@ -718,11 +718,19 @@ pub async fn try_send_replay_request_for_session(
     let request = build_replay_exchange_request(&request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
     let upstream_insecure = session.runtime.upstream_insecure().await;
+    let upstream_proxy = session.runtime.upstream_proxy().await;
+    // A target override connects elsewhere than the request says, and its name
+    // is looked up as the client is built.
+    let dialled =
+        replay_dial_target(&request, target.as_ref()).map_err(ReplaySendError::without_record)?;
+    upstream_proxy
+        .check_destination(dialled.as_ref().map_or(&request.host, |(host, _)| host))
+        .map_err(|refusal| ReplaySendError::without_record(refusal.into()))?;
     let requested_http_version = parse_replay_http_version(http_version.as_deref())
         .map_err(ReplaySendError::without_record)?;
     let client = build_replay_client(
         upstream_insecure,
-        &session.runtime.upstream_proxy().await,
+        &upstream_proxy,
         &request,
         target.as_ref(),
         requested_http_version,
@@ -1117,6 +1125,7 @@ pub(crate) async fn fetch_render_resource(
         .build()
         .context("failed to build render resource client")?;
     let mut current_url = url::Url::parse(url).context("invalid render resource URL")?;
+    proxy.check_destination(current_url.host_str().unwrap_or_default())?;
     let mut response = client
         .get(current_url.as_str())
         .send()
@@ -1156,6 +1165,7 @@ pub(crate) async fn fetch_render_resource(
         if loops_back {
             break;
         }
+        proxy.check_destination(next_url.host_str().unwrap_or_default())?;
         current_url = next_url;
         response = client
             .get(current_url.as_str())
@@ -1702,6 +1712,32 @@ async fn handle_connect(
             .await;
         }
     }
+    // Only a tunnel that is never read is refused here. One that Sniper reads
+    // ends in Sniper: each request in it is refused with an answer the browser
+    // shows, and History lists it whole.
+    let passthrough = session.runtime.is_passthrough(&target).await;
+    if passthrough {
+        if let Err(refusal) = session
+            .runtime
+            .upstream_proxy()
+            .await
+            .check_destination(&target)
+        {
+            log_blocked_tunnel(&session, &refusal).await;
+            return refuse_connect_once(
+                &state,
+                &session,
+                request.uri(),
+                request.headers(),
+                started_at,
+                started,
+                StatusCode::FORBIDDEN,
+                refusal.to_string(),
+                request_http_version,
+            )
+            .await;
+        }
+    }
     let request_capture = MessageRecord::from_headers_and_body(
         request.headers(),
         &[],
@@ -1728,7 +1764,7 @@ async fn handle_connect(
                 warn!(?error, "special host TLS handler failed");
             }
         });
-    } else if session.runtime.is_passthrough(&target).await {
+    } else if passthrough {
         let authority = target
             .parse::<Authority>()
             .expect("validated CONNECT authority");
@@ -2913,14 +2949,14 @@ impl RejectedRequestIdentity {
 }
 
 /// The refusals of Sniper's own making that this run has listed in a session's
-/// history: a request for what another machine may not reach, and one that
-/// would loop. A client asks for the same thing again and again with nobody
-/// at it. A program pointed straight at the proxy port, as if a server were
+/// history: a request for what another machine may not reach, one that would
+/// loop, and one outside a Scope that blocks. A client asks for the same thing
+/// again and again with nobody at it. A program pointed straight at the proxy port, as if a server were
 /// there, polls it every few seconds, and each refusal as a row filled the
 /// history without end. Such a refusal is listed once, and what repeats it is
 /// answered and not listed. A request that is wrong in itself is the
 /// operator's own and is listed each time. Not saved: a restart lists each
-/// once more.
+/// once more, and so does a cleared history or a changed Scope.
 #[derive(Default)]
 pub struct ListedRefusals(std::sync::Mutex<std::collections::HashSet<(String, String, String)>>);
 
@@ -2940,6 +2976,14 @@ impl ListedRefusals {
                 host.to_ascii_lowercase(),
                 path.to_string(),
             ))
+    }
+
+    /// Lists each refusal once more.
+    pub(crate) fn forget(&self) {
+        self.0
+            .lock()
+            .expect("listed refusals lock poisoned")
+            .clear();
     }
 }
 
@@ -2984,6 +3028,69 @@ async fn refuse_http_once(
         context,
     )
     .await
+}
+
+/// Refuses a request whose target is outside a Scope that blocks. Asked after
+/// Intercept and Match & Replace, which may name another target. Listed once
+/// for a host, whatever the path: one page asks such a host for many files.
+async fn refuse_outside_scope(
+    state: &Arc<AppState>,
+    session: &Arc<SessionContext>,
+    request: &EditableRequest,
+    request_http_version: Version,
+    started_at: chrono::DateTime<Utc>,
+    started: Instant,
+) -> Option<Response<Body>> {
+    let message = session
+        .runtime
+        .upstream_proxy()
+        .await
+        .check_destination(&request.host)
+        .err()?
+        .to_string();
+    let status = StatusCode::FORBIDDEN;
+    if !session.listed_refusals.first("", &message, "request") {
+        return Some(
+            synthetic_error_response_for_method(status, &message, state, &request.method).0,
+        );
+    }
+    let note = format!("Proxy rejected request: {message} {REPEATS_NOT_LISTED}");
+    let refused = record_noted_http_rejection(
+        state,
+        session,
+        RejectedRequestIdentity {
+            method: request.method.clone(),
+            scheme: request.scheme.clone(),
+            host: request.host.clone(),
+            path: request.path.clone(),
+        },
+        &header_map_from_records(&request.headers),
+        &[],
+        Some(request_http_version),
+        started_at,
+        started,
+        status,
+        message,
+        note,
+        "outside Scope",
+    )
+    .await;
+    Some(refused)
+}
+
+/// Says once for a host, in the Event log, that a tunnel to it was blocked.
+/// Such a tunnel has no request to list, and the History screen hides CONNECT.
+async fn log_blocked_tunnel(
+    session: &SessionContext,
+    refusal: &crate::upstream_proxy::OutsideScope,
+) {
+    let message = refusal.to_string();
+    if session.listed_refusals.first("", &message, "tunnel") {
+        session
+            .event_log
+            .push(EventLevel::Warn, "proxy", "Blocked outside Scope", message)
+            .await;
+    }
 }
 
 /// `refuse_http_once`, for a tunnel.
@@ -3310,6 +3417,10 @@ async fn dial_tunnel_target(
 ) -> Result<(tokio::net::TcpStream, bool)> {
     let proxy = session.runtime.upstream_proxy().await;
     let host = authority.host().trim_matches(['[', ']']);
+    if let Err(refusal) = proxy.check_destination(host) {
+        log_blocked_tunnel(session, &refusal).await;
+        return Err(refusal.into());
+    }
     let via_proxy = proxy.enabled && !proxy.bypasses(host);
     let stream = proxy
         .connect(host, authority.port_u16().unwrap_or(443))
@@ -4074,6 +4185,18 @@ async fn forward_http_request(
             return refusal;
         }
     }
+    if let Some(refusal) = refuse_outside_scope(
+        &state,
+        &session,
+        &forwarded_request,
+        request_http_version,
+        started_at,
+        started,
+    )
+    .await
+    {
+        return refusal;
+    }
 
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
@@ -4268,6 +4391,18 @@ async fn forward_websocket_request(
         )
         .await;
     let original_request_capture = ws_intercept_original.or(match_replace_original);
+    if let Some(refusal) = refuse_outside_scope(
+        &state,
+        &session,
+        &forwarded_request,
+        request_http_version,
+        started_at,
+        started,
+    )
+    .await
+    {
+        return refusal;
+    }
 
     if !is_websocket_upgrade_editable(&forwarded_request) {
         let response_method = forwarded_request.method.clone();

@@ -95,6 +95,7 @@ given change, including the parts that are easy to miss.
 | Transaction storage, filtering, sorting | `src/store.rs` |
 | Opening a pre-wired browser | `src/browser.rs` (launch, SPKI trust, profile, which browser `auto` picks), `launch_browser` and `set_browser_preference` in `src/api.rs`, the saved default in `src/ui_settings.rs`, `capture browser` in `src/bin/sniper-cli.rs`, the launcher in `web/` (one component mounted by `[data-browser-launcher]`). A browser for a session with its own port: `browser_launch_target` in `src/api.rs`, `LaunchContext::for_session`, and the profiles in `browser-profiles/session-<id>/`, which `recover_driver_ports` and `sweep_session_profiles` read. The cookies a browser starts with when sign-ins are shared: `signed_in_profiles` and `share_sign_ins` (`src/browser.rs`), switched by `share_sign_ins` in `src/ui_settings.rs` |
 | Scope matching | `src/scope.rs` — **the only matcher**; do not add a second one |
+| Keeping requests outside Scope from leaving | `check_destination` in `src/upstream_proxy.rs` decides; `block_out_of_scope` in `src/runtime.rs`; `refuse_outside_scope` and `log_blocked_tunnel` in `src/proxy.rs` show it; the switch is `renderTargetScopeBlock` in `web/app.js`, `scope set-scope --block-out-of-scope` in `src/bin/sniper-cli.rs`; `tests/scope_block.rs` |
 | Intercept queues | `src/intercept.rs` |
 | TCP and UDP relay, its history, intercept and replay | `src/tcp_capture.rs`, `src/tcp_capture/history_io.rs`, `web/tcp-capture.js`; its listener form sits in Capture ▸ Settings (`web/index.html`); CONNECT tunnels reach it from `serve_connect_tunnel` in `src/proxy.rs`; `sniper-cli tcp` in `src/bin/sniper-cli.rs`. Which session a change reaches, and when a session's listeners run: `tcp_session` and `change_tcp_listeners` in `src/state.rs`; the list's `tcp:9000` token is `SessionActivity.tcp` (`src/session.rs`) drawn by `sessionSidebarRow` (`web/app.js`) |
 | Frontend | `web/app.js`, `web/index.html`, `web/styles.css` |
@@ -110,6 +111,10 @@ Changes that must land in more than one place:
   them.
 - **Scope semantics** are shared by the history filter, intercept, and the site
   map. Change `src/scope.rs` and all three follow.
+- **A new way for a session to send** must go through
+  `UpstreamProxy::connect` or ask `UpstreamProxy::check_destination` for the
+  host it is about to reach, again after each redirect. A session can block
+  what is outside its Scope, and a way that does not ask sends past that.
 - **A session has one writable context.** A session port holds it, and every
   API write to that session resolves to the same `Arc`
   (`AppState::session_port_context`). Do not load a context for a session

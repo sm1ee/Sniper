@@ -370,6 +370,7 @@ fn prop_upstream_proxy_validation_credentials_and_bypass_parity() {
             password: String::new(),
             bypass_hosts: Vec::new(),
             own_listeners: Default::default(),
+            blocks_outside: None,
         };
         assert!(
             bad_proxy.validate().is_err(),
@@ -389,6 +390,7 @@ fn prop_upstream_proxy_validation_credentials_and_bypass_parity() {
             password: pass,
             bypass_hosts: vec!["*.internal.example.com".into(), "[::1]".into()],
             own_listeners: Default::default(),
+            blocks_outside: None,
         };
         proxy
             .validate()
@@ -450,6 +452,7 @@ fn prop_upstream_proxy_validation_credentials_and_bypass_parity() {
             password: String::new(),
             bypass_hosts: Vec::new(),
             own_listeners: own.clone(),
+            blocks_outside: None,
         };
         assert!(
             loop_proxy.apply(reqwest::Client::builder()).is_err(),

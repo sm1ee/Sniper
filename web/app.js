@@ -812,7 +812,7 @@ for (const id of `
   matchReplaceSearch matchReplaceReplace matchReplaceReplaceEnabled matchReplaceAnnotationNote
   matchReplaceAnnotationColor matchReplaceAnnotation matchReplaceRegex matchReplaceCaseSensitive
   saveMatchReplaceRuleButton addMatchReplaceRuleButton deleteMatchReplaceRuleButton
-  targetScopeEditor targetScopeExcludeEditor saveTargetScopeButton targetTree
+  targetScopeEditor targetScopeExcludeEditor targetScopeBlock saveTargetScopeButton targetTree
   fuzzerRequestHighlight fuzzerRequestEditor fuzzerPayloadsEditor fuzzerMeta
   fuzzerRetryWorkspaceButton fuzzerResultStatus fuzzerResultMinBytes fuzzerResultMaxBytes
   fuzzerResultMinMs fuzzerResultMaxMs fuzzerResultSort fuzzerResultDirection
@@ -2322,6 +2322,7 @@ function bindEvents() {
     state.targetScopeEditorSessionId = currentSessionId();
     els.saveTargetScopeButton.classList.remove("hidden");
   });
+  els.targetScopeBlock.addEventListener("change", saveTargetScopeBlock);
   els.startFuzzerButton.addEventListener("click", () => {
     runFuzzerAttack().catch((error) => {
       console.error("Fuzzer start error:", error);
@@ -18703,6 +18704,7 @@ function renderTarget() {
     state.targetScopeEditorSessionId = sessionId;
   }
   els.saveTargetScopeButton.classList.toggle("hidden", !state.targetScopeDirty);
+  renderTargetScopeBlock();
 
   const siteMap = Array.isArray(state.targetSiteMap) ? state.targetSiteMap : [];
   const liveHosts = new Set(siteMap.map((host) => String(host.host || "")));
@@ -20141,6 +20143,38 @@ async function deleteSelectedMatchReplaceRule() {
   renderMatchReplaceRules();
   const saved = await saveMatchReplaceRules();
   if (saved !== false) showToast("Rule deleted");
+}
+
+// With both saved lists empty every host is in Scope, so there is nothing to
+// block: the switch reads off and waits for a host, whatever is saved.
+function renderTargetScopeBlock() {
+  const runtime = state.runtime;
+  const hasScope = Boolean(runtime?.scope_patterns?.length || runtime?.excluded_scope_patterns?.length);
+  els.targetScopeBlock.disabled = !hasScope;
+  els.targetScopeBlock.checked = hasScope && Boolean(runtime.block_out_of_scope);
+  els.targetScopeBlock.title = hasScope ? "" : "Save an in-scope or excluded host first";
+}
+
+async function saveTargetScopeBlock() {
+  const sessionId = currentSessionId();
+  const previous = state.runtime;
+  const next = els.targetScopeBlock.checked;
+  state.runtime = { ...previous, block_out_of_scope: next };
+  try {
+    const response = await postRuntimeSettings("/api/runtime", {
+      session_id: sessionId,
+      expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
+      block_out_of_scope: next,
+    });
+    await requireOkResponse(response, "Failed to save scope.");
+    const runtime = await response.json();
+    if (sessionId === currentSessionId()) state.runtime = runtime;
+  } catch (error) {
+    console.error(error);
+    if (sessionId === currentSessionId()) state.runtime = previous;
+    showToast(error?.message || "Failed to save scope.", "error");
+  }
+  renderTargetScopeBlock();
 }
 
 async function saveTargetScope(options = {}) {

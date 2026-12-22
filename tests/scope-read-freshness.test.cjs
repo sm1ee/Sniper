@@ -21,13 +21,13 @@ function fixture() {
     runtime: runtime(), targetSiteMap: paths('cached'), targetExpandedHosts: new Set(['cached.example.com']),
     targetScopeDraft: 'same.example.com', targetScopeExcludeDraft: '', targetScopeDirty: false,
     targetScopeEditorSessionId: 'session-a', targetScopeDraftVersion: 0, targetScopeSaveToken: 0 };
-  const els = { targetScopeEditor: { value: 'same.example.com' }, targetScopeExcludeEditor: { value: '' },
+  const els = { targetScopeEditor: { value: 'same.example.com' }, targetScopeExcludeEditor: { value: '' }, targetScopeBlock: {},
     targetTree: { innerHTML: '', dataset: {}, querySelectorAll: () => [] },
     targetShell: { classList: { contains: () => false } },
     saveTargetScopeButton: { classList: { toggle(name, hidden) { if (name === 'hidden') state.scopeSaveHidden = hidden; } } } };
   const context = loadFunctions(['currentSessionId', 'expectedActiveSessionIdForWrite', 'sessionQueryPath',
     'postRuntimeSettings', 'formatScopePatternsText', 'syncTargetScopeDraft', 'loadRuntimeSettings',
-    'loadTargetSiteMap', 'saveTargetScope', 'renderTarget'], {
+    'loadTargetSiteMap', 'saveTargetScope', 'renderTarget', 'renderTargetScopeBlock'], {
     state, els, workspaceStateGeneration: 0, document: { activeElement: null, body: {} },
     escapeHtml: String, formatTimestamp: String, formatStatus: String,
     fetch(url, options) { const request = { url, options, ...deferred() }; requests.push(request); return request.promise; },

@@ -51,6 +51,10 @@ pub struct RuntimeSettingsSnapshot {
     /// own when that list is empty, so excluding works without first including.
     #[serde(default)]
     pub excluded_scope_patterns: Vec<String>,
+    /// Whether Sniper sends nothing to a host outside Scope; see
+    /// `UpstreamProxy::check_destination`.
+    #[serde(default)]
+    pub block_out_of_scope: bool,
     #[serde(default)]
     pub passthrough_hosts: Vec<String>,
     #[serde(default = "default_upstream_insecure")]
@@ -176,6 +180,7 @@ impl Default for RuntimeSettingsSnapshot {
             http_history_retention_revision: Some(0),
             scope_patterns: Vec::new(),
             excluded_scope_patterns: Vec::new(),
+            block_out_of_scope: false,
             passthrough_hosts: Vec::new(),
             upstream_insecure: true,
             intercept_scope_only: true,
@@ -255,6 +260,8 @@ pub struct RuntimeSettingsUpdate {
     pub scope_patterns: Option<Vec<String>>,
     #[serde(default)]
     pub excluded_scope_patterns: Option<Vec<String>>,
+    #[serde(default)]
+    pub block_out_of_scope: Option<bool>,
     pub passthrough_hosts: Option<Vec<String>>,
     pub upstream_insecure: Option<bool>,
     pub intercept_scope_only: Option<bool>,
@@ -355,6 +362,10 @@ impl RuntimeSettings {
         if let Some(scope_patterns) = update.scope_patterns {
             candidate.scope_patterns =
                 normalize_bounded_scope_patterns("scope pattern", scope_patterns)?;
+        }
+
+        if let Some(block_out_of_scope) = update.block_out_of_scope {
+            candidate.block_out_of_scope = block_out_of_scope;
         }
 
         if let Some(passthrough_hosts) = update.passthrough_hosts {
@@ -469,12 +480,19 @@ impl RuntimeSettings {
         self.inner.read().await.upstream_insecure
     }
 
-    /// The chain with its bypass list attached, ready for `apply` and `connect`.
+    /// The chain with its bypass list and what Scope blocks attached, ready for
+    /// `check_destination`, `apply` and `connect`.
     pub async fn upstream_proxy(&self) -> crate::upstream_proxy::UpstreamProxy {
         let current = self.inner.read().await;
         crate::upstream_proxy::UpstreamProxy {
             bypass_hosts: current.upstream_bypass_hosts.clone(),
             own_listeners: self.own_listeners(),
+            blocks_outside: current.block_out_of_scope.then(|| {
+                (
+                    current.scope_patterns.clone(),
+                    current.excluded_scope_patterns.clone(),
+                )
+            }),
             ..current.upstream_proxy.clone()
         }
     }
@@ -1089,5 +1107,48 @@ mod tests {
             serde_json::json!(["direct.test", "*.lan.test"])
         );
         assert!(json["upstream_proxy"].get("bypass_hosts").is_none());
+    }
+
+    #[tokio::test]
+    async fn scope_decides_the_destination_only_while_it_blocks() {
+        let settings = RuntimeSettings::new();
+        let set = |include: &[&str], exclude: &[&str], block: Option<bool>| {
+            let list = |hosts: &[&str]| Some(hosts.iter().map(|host| host.to_string()).collect());
+            settings.update(RuntimeSettingsUpdate {
+                scope_patterns: list(include),
+                excluded_scope_patterns: list(exclude),
+                block_out_of_scope: block,
+                ..RuntimeSettingsUpdate::default()
+            })
+        };
+        let blocked = |host: &'static str| {
+            let settings = &settings;
+            async move {
+                let proxy = settings.upstream_proxy().await;
+                proxy.check_destination(host).is_err()
+            }
+        };
+        set(&["*.example.com"], &[], None).await.unwrap();
+        assert!(!blocked("other.test").await, "off until it is turned on");
+        set(&[], &[], Some(true)).await.unwrap();
+        assert!(!blocked("other.test").await, "no Scope, no outside");
+
+        set(&["*.example.com"], &["log.example.com"], None)
+            .await
+            .unwrap();
+        for host in ["other.test", "other.test:8443", "log.example.com", ""] {
+            assert!(blocked(host).await, "{host}");
+        }
+        for host in ["example.com", "API.example.com:8443", "sniper", "sniper:80"] {
+            assert!(!blocked(host).await, "{host}");
+        }
+        let proxy = settings.upstream_proxy().await;
+        let error = proxy.connect("other.test", 443).await.unwrap_err();
+        assert!(error.is::<crate::upstream_proxy::OutsideScope>());
+
+        // Beside the chain and not in its JSON, like the bypass list.
+        let json = serde_json::to_value(settings.snapshot().await).unwrap();
+        assert_eq!(json["block_out_of_scope"], true);
+        assert!(json["upstream_proxy"].get("blocks_outside").is_none());
     }
 }

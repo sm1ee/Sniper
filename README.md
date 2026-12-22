@@ -138,7 +138,7 @@ Defaults: the proxy on `127.0.0.1:8080`, the headless server's UI on `127.0.0.1:
 | **Fuzzer** | Payload lists sent at marked positions (Sniper or Battering ram), also inside a binary body such as a file upload, in the background with progress, Stop, a delay between requests and a stop on matching responses |
 | **Tools** | Decode, encode, hash, JWT inspector, data transformations |
 | **Sessions** | Separate workspaces, each with its own records, scope and state, listed beside every tool: one click shows a session, and its row shows where it receives from, held requests and running or finished jobs. A session can capture through a proxy port of its own while the others capture too, with its own browser and TCP listeners. The list groups, pins and sorts sessions, and you choose what a row shows under the name: domains, last capture, created, requests |
-| **Scope** | Host and wildcard filters beside the captured hosts and paths |
+| **Scope** | Host and wildcard filters beside the captured hosts and paths, and a switch that keeps requests to any other host from leaving |
 | **Map** | A passive Service Map of captured origins, how they relate, and the APIs they serve |
 | **Agent** | Runs your Claude Code or Codex in a panel beside the session. It reads the traffic and prepares requests in Replay; you allow each send, or let it send inside Scope ([guide](docs/integrations/agent-panel.md)) |
 | **Themes** | 12 themes: 7 dark, 5 light |

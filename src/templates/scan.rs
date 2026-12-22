@@ -683,8 +683,13 @@ pub async fn start(
     let (oast, metas, oast_unavailable) = with_oast(&session, metas).await;
     let planned = metas.iter().map(|meta| meta.requests).sum::<usize>() * targets.len();
     // The operator named these targets, as they do in Replay and Recon; Scope
-    // bounds only what Sniper sends on its own, the auto scan.
+    // bounds only what Sniper sends on its own, the auto scan, unless the
+    // session blocks what is outside it.
+    let upstream = session.runtime.upstream_proxy().await;
     for target in &targets {
+        upstream
+            .check_destination(&target.authority)
+            .map_err(|refusal| bad_request(refusal.to_string()))?;
         if crate::proxy::targets_own_listener(&state, &session, &target.scheme, &target.authority)
             .await
         {
@@ -1642,6 +1647,10 @@ impl Run {
     /// on its list; for a scan the operator started, one of the targets they
     /// named, so a redirect cannot carry it to a host they did not.
     async fn may_send(&self, authority: &str) -> bool {
+        let upstream = self.session.runtime.upstream_proxy().await;
+        if upstream.check_destination(authority).is_err() {
+            return false;
+        }
         match &self.extra_hosts {
             Some(_) => {
                 // Settings can narrow the auto scan's permission while it
@@ -4174,6 +4183,17 @@ mod tests {
 
     #[tokio::test]
     async fn an_auto_scan_rechecks_scope_after_waiting_for_its_rate_slot() {
+        a_host_leaves_scope_while_paced(Some(Vec::new()), false).await;
+    }
+
+    // Scope bounds a scan the operator started only while the session blocks
+    // what is outside it.
+    #[tokio::test]
+    async fn a_running_scan_stops_when_the_session_starts_to_block_its_target() {
+        a_host_leaves_scope_while_paced(None, true).await;
+    }
+
+    async fn a_host_leaves_scope_while_paced(extra_hosts: Option<Vec<String>>, block: bool) {
         let (address, log, server) = site(1, false).await;
         let state = scan_state("paced-scope", &["127.0.0.1"]).await;
         let session = state.session().await;
@@ -4202,7 +4222,7 @@ mod tests {
             oast: None,
             templates: vec![template],
             targets: vec![target],
-            extra_hosts: Some(Vec::new()),
+            extra_hosts,
             keep_all: true,
             client: crate::proxy::build_template_scan_client(false, &Default::default()).unwrap(),
             apply_match_replace: false,
@@ -4233,6 +4253,7 @@ mod tests {
             .runtime
             .update(crate::runtime::RuntimeSettingsUpdate {
                 excluded_scope_patterns: Some(vec!["127.0.0.1".into()]),
+                block_out_of_scope: Some(block),
                 ..Default::default()
             })
             .await

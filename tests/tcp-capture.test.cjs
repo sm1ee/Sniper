@@ -325,7 +325,7 @@ test("a new listener's bind conflict is shown and nothing is retried",async()=>{
 });
 
 test("failure labels are fixed, contextual and unknown-safe", () => {
-  for (const [code, label] of [["guarded_target","Target is Sniper itself"],["tls_failed","TLS handshake failed"],["proxy_failed","Upstream proxy failed"],["resolution_timeout","Name lookup timed out"],["resolution_failed","Name lookup failed"],["connect_timeout","Connection timed out"],["connection_refused","Connection refused"],["connect_failed","Connection failed"],["self_target","Target is this listener"],["relay_failed","Stream interrupted"],["storage_failed","History storage failed"]]) {
+  for (const [code, label] of [["guarded_target","Target is Sniper itself"],["outside_scope","Target is outside Scope"],["tls_failed","TLS handshake failed"],["proxy_failed","Upstream proxy failed"],["resolution_timeout","Name lookup timed out"],["resolution_failed","Name lookup failed"],["connect_timeout","Connection timed out"],["connection_refused","Connection refused"],["connect_failed","Connection failed"],["self_target","Target is this listener"],["relay_failed","Stream interrupted"],["storage_failed","History storage failed"]]) {
     assert.equal(tcp.statusLabel({status:"failed",failure:code}),"Failed · "+label);
     assert.equal(tcp.statusLabel({status:"stopped",failure:code}),"Stopped");
   }

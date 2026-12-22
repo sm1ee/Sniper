@@ -143,7 +143,7 @@ ventana en `127.0.0.1:23001`.
 | **Fuzzer** | Listas de payloads enviadas en posiciones marcadas (Sniper o Battering ram), incluso dentro de un cuerpo binario como una subida de archivo, en segundo plano con progreso, Stop, retardo entre peticiones y parada al coincidir una respuesta |
 | **Tools** | Decodificación, codificación, hashes, inspector de JWT y transformaciones de datos |
 | **Sessions** | Espacios de trabajo separados, cada uno con sus registros, Scope y estado, listados junto a cada herramienta: un clic muestra una sesión y su fila indica desde dónde recibe, peticiones retenidas y tareas activas o terminadas. Una sesión puede capturar por un puerto propio mientras las demás también capturan, con su propio navegador y listeners TCP. La lista agrupa, fija y ordena sesiones, y permite elegir qué mostrar bajo el nombre: dominios, última captura, fecha de creación o peticiones |
-| **Scope** | Filtros de hosts y comodines junto a los hosts y rutas capturados |
+| **Scope** | Filtros de hosts y comodines junto a los hosts y rutas capturados, y un interruptor que impide que salgan peticiones a cualquier otro host |
 | **Map** | Service Map pasivo de los orígenes capturados, cómo se relacionan y las APIs que exponen |
 | **Agent** | Ejecuta tu Claude Code o Codex en un panel junto a la sesión. Lee el tráfico y prepara peticiones en Replay; tú permites cada envío, o dejas que envíe dentro de Scope ([guía](../integrations/agent-panel.md)) |
 | **Themes** | 12 temas: 7 oscuros, 5 claros |

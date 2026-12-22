@@ -11,7 +11,7 @@
     ["connect_failed", "Connection failed"], ["self_target", "Target is this listener"],
     ["relay_failed", "Stream interrupted"], ["storage_failed", "History storage failed"],
     ["proxy_failed", "Upstream proxy failed"], ["tls_failed", "TLS handshake failed"],
-    ["guarded_target", "Target is Sniper itself"]
+    ["guarded_target", "Target is Sniper itself"], ["outside_scope", "Target is outside Scope"]
   ]);
   // Where a connection without a listener came from, for the Listener column.
   const SOURCE_LABELS = new Map([["connect", "Proxy"], ["passthrough", "Passthrough"], ["replay", "Replay"]]);

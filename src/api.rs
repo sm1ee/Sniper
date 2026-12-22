@@ -44,7 +44,7 @@ use crate::{
     match_replace::{MatchReplaceRule, MatchReplaceRulesPayload},
     model::{BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, RequestTargetOverride},
     proxy,
-    runtime::RuntimeSettingsUpdate,
+    runtime::{RuntimeSettingsSnapshot, RuntimeSettingsUpdate},
     runtime_state::{self, RuntimeStateSnapshot},
     scanner::{scanner_config_token, validate_scanner_config, ScannerConfigSnapshot},
     sequence::{self, SequenceDefinition},
@@ -4666,6 +4666,16 @@ async fn update_runtime_settings(
         Ok(snapshot) => snapshot,
         Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     };
+    let scope = |runtime: &RuntimeSettingsSnapshot| {
+        (
+            runtime.block_out_of_scope,
+            runtime.scope_patterns.clone(),
+            runtime.excluded_scope_patterns.clone(),
+        )
+    };
+    if scope(&previous) != scope(&snapshot) {
+        session.listed_refusals.forget();
+    }
     session
         .event_log
         .push(
@@ -4673,10 +4683,11 @@ async fn update_runtime_settings(
             "runtime",
             "Runtime settings updated",
             format!(
-                "intercept={}, websocket_capture={}, scope_entries={}",
+                "intercept={}, websocket_capture={}, scope_entries={}, block_out_of_scope={}",
                 snapshot.intercept_enabled,
                 snapshot.websocket_capture_enabled,
-                snapshot.scope_patterns.len()
+                snapshot.scope_patterns.len(),
+                snapshot.block_out_of_scope
             ),
         )
         .await;
@@ -8102,6 +8113,7 @@ async fn clear_transactions(
             Ok(removed) => removed,
             Err(error) => return saved_transaction_delete_error(error),
         };
+        session.listed_refusals.forget();
         // Even when nothing was removed: clearing again after a failed purge finds
         // nothing to delete, and is the only way left to take it off disk.
         let purged = state

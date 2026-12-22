@@ -66,7 +66,7 @@ function targetFixture(hosts = ["one.example.com", "two.example.com"]) {
   };
   const els = {
     targetShell: node(), targetScopeEditor: node(), targetScopeExcludeEditor: node(),
-    saveTargetScopeButton: node(),
+    targetScopeBlock: node(), saveTargetScopeButton: node(),
   };
   const tree = node({ parentElement: els.targetShell, buttons: [] });
   tree.querySelectorAll = selector => {
@@ -109,7 +109,7 @@ function targetFixture(hosts = ["one.example.com", "two.example.com"]) {
     targetScopeEditorSessionId: null, targetSiteMap: [], targetExpandedHosts: new Set(),
   };
   const context = loadFunctions([
-    "renderTarget", "syncTargetScopeDraft", "formatScopePatternsText", "escapeHtml",
+    "renderTarget", "renderTargetScopeBlock", "syncTargetScopeDraft", "formatScopePatternsText", "escapeHtml",
   ], {
     document, els, state,
     window: { getComputedStyle: value => ({ visibility: value.visibility }) },
