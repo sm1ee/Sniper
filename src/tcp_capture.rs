@@ -1415,6 +1415,10 @@ enum Bound {
     Udp(tokio::net::UdpSocket),
 }
 
+/// Since when a UDP flow has waited for a datagram from either side; `None`
+/// while it connects or has one to pass on, which Intercept may be holding.
+type IdleSince = Arc<std::sync::Mutex<Option<std::time::Instant>>>;
+
 /// What a listener does with a connection it accepted.
 enum Admission {
     Refused,
@@ -2600,7 +2604,7 @@ impl TcpCapture {
         let socket = Arc::new(socket);
         let mut flows: std::collections::HashMap<
             std::net::SocketAddr,
-            (u64, tokio::sync::mpsc::Sender<Vec<u8>>),
+            (u64, tokio::sync::mpsc::Sender<Vec<u8>>, IdleSince),
         > = std::collections::HashMap::new();
         let mut next_flow_id = 0u64;
         let mut tasks = JoinSet::new();
@@ -2613,7 +2617,7 @@ impl TcpCapture {
                 Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                     self.active_count.fetch_sub(1, Ordering::Relaxed);
                     if let Ok((peer, flow_id)) = done {
-                        if flows.get(&peer).is_some_and(|(id, _)| *id == flow_id) {
+                        if flows.get(&peer).is_some_and(|(id, _, _)| *id == flow_id) {
                             flows.remove(&peer);
                         }
                     }
@@ -2626,7 +2630,8 @@ impl TcpCapture {
                         continue;
                     }
                     let mut datagram = buffer[..length].to_vec();
-                    if let Some((_, flow)) = flows.get(&peer) {
+                    if let Some((_, flow, idle_since)) = flows.get(&peer) {
+                        *idle_since.lock().unwrap() = None;
                         match flow.try_send(datagram) {
                             // A flow that cannot keep up loses the datagram, as UDP may.
                             Ok(()) | Err(TrySendError::Full(_)) => continue,
@@ -2636,18 +2641,28 @@ impl TcpCapture {
                             }
                         }
                     }
-                    if tasks.len() >= MAX_ACTIVE {
-                        continue;
+                    if flows.len() >= MAX_ACTIVE {
+                        // The flow idle longest gives up its place: a client with a new
+                        // port for each query, as in DNS, leaves one behind each time.
+                        // Without its sender a flow ends as one idle for `udp_idle` does.
+                        let idlest = flows
+                            .iter()
+                            .map(|(peer, (_, _, since))| (*since.lock().unwrap(), *peer))
+                            .filter(|(since, _)| since.is_some())
+                            .min();
+                        let Some((_, idlest)) = idlest else { continue };
+                        flows.remove(&idlest);
                     }
                     next_flow_id = next_flow_id.wrapping_add(1);
                     let flow_id = next_flow_id;
                     let (sender, receiver) = tokio::sync::mpsc::channel(256);
                     let _ = sender.try_send(datagram);
-                    flows.insert(peer, (flow_id, sender));
+                    let idle_since = IdleSince::default();
+                    flows.insert(peer, (flow_id, sender, idle_since.clone()));
                     let flow = self.clone();
                     let (socket, settings, stop) = (socket.clone(), settings.clone(), children_receiver.clone());
                     tasks.spawn(async move {
-                        flow.udp_flow(socket, peer, settings, receiver, stop).await;
+                        flow.udp_flow(socket, peer, settings, receiver, idle_since, stop).await;
                         (peer, flow_id)
                     });
                     self.active_count.fetch_add(1, Ordering::Relaxed);
@@ -2660,13 +2675,15 @@ impl TcpCapture {
         }
     }
     /// One client's datagrams to the target and its replies back, until the
-    /// flow is idle for `udp_idle`, closed, or its listener stops.
+    /// flow is idle for `udp_idle`, gives its place to another client, is
+    /// closed, or its listener stops.
     async fn udp_flow(
         self: Arc<Self>,
         listener: Arc<tokio::net::UdpSocket>,
         reply_to: std::net::SocketAddr,
         settings: TcpSettings,
         mut datagrams: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        idle_since: IdleSince,
         mut stop: watch::Receiver<bool>,
     ) {
         let peer = std::net::SocketAddr::new(reply_to.ip().to_canonical(), reply_to.port());
@@ -2713,9 +2730,11 @@ impl TcpCapture {
             }
             let mut buffer = vec![0u8; 65536];
             loop {
+                *idle_since.lock().unwrap() = Some(std::time::Instant::now());
                 tokio::select! {
                     datagram = datagrams.recv() => {
                         let Some(datagram) = datagram else { return Ok(()) };
+                        *idle_since.lock().unwrap() = None;
                         let Some((ticket, selected)) = self.hold(id, Direction::ClientToServer, &datagram).await? else { continue };
                         let bytes = selected.as_deref().unwrap_or(&datagram);
                         upstream.send(bytes).await.map_err(|_| TcpFailure::RelayFailed)?;
@@ -2740,6 +2759,7 @@ impl TcpCapture {
                             }
                             Err(_) => return Err(TcpFailure::RelayFailed),
                         };
+                        *idle_since.lock().unwrap() = None;
                         let reply = buffer[..length].to_vec();
                         let Some((ticket, selected)) = self.hold(id, Direction::ServerToClient, &reply).await? else { continue };
                         let bytes = selected.as_deref().unwrap_or(&reply);
@@ -6955,6 +6975,76 @@ mod tests {
         turn_off(&capture).await;
         client.send(b"kept").await.unwrap();
         assert_eq!(reply(&client).await.unwrap(), b"kept");
+        capture.stop().await.unwrap();
+    }
+    /// The status of the flow of `client`.
+    async fn flow_of(capture: &TcpCapture, client: &tokio::net::UdpSocket) -> String {
+        let peer = client.local_addr().unwrap().to_string();
+        let flows = capture.summaries().await;
+        let flow = flows.iter().find(|flow| flow.peer == peer);
+        flow.map_or("none", |flow| &flow.status).to_string()
+    }
+    #[tokio::test]
+    async fn a_udp_client_past_the_limit_takes_the_place_of_the_idlest() {
+        let capture = temporary();
+        let port = udp_listener(&capture, udp_echo().await).await;
+        let mut clients = Vec::new();
+        for _ in 0..MAX_ACTIVE {
+            let client = udp_client(port).await;
+            client.send(b"query").await.unwrap();
+            assert_eq!(reply(&client).await.unwrap(), b"query");
+            clients.push(client);
+        }
+        // The first one asks again, which leaves the second idle longest.
+        clients[0].send(b"again").await.unwrap();
+        assert_eq!(reply(&clients[0]).await.unwrap(), b"again");
+        let late = udp_client(port).await;
+        late.send(b"late").await.unwrap();
+        assert_eq!(reply(&late).await.as_deref(), Some(&b"late"[..]));
+        let ended = wait_saved(&capture, 1).await;
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].peer, clients[1].local_addr().unwrap().to_string());
+        assert_eq!(
+            (ended[0].status.as_str(), ended[0].failure),
+            ("closed", None)
+        );
+        assert_eq!(ended[0].server_bytes, 5);
+        let flows = capture.summaries().await;
+        let open = flows.iter().filter(|flow| flow.status == "open").count();
+        assert_eq!(open, MAX_ACTIVE);
+        // A client that lost its place gets another when it speaks again.
+        clients[1].send(b"back").await.unwrap();
+        assert_eq!(reply(&clients[1]).await.unwrap(), b"back");
+        capture.stop().await.unwrap();
+    }
+    #[tokio::test]
+    async fn a_udp_flow_with_a_held_datagram_keeps_its_place() {
+        let capture = temporary();
+        let port = udp_listener(&capture, udp_echo().await).await;
+        let hold = |value: &str| InterceptFilter {
+            kind: FilterKind::Text,
+            value: value.into(),
+        };
+        holding(&capture, Some(hold("held")));
+        let mut clients = Vec::new();
+        for sent in std::iter::once(&b"held"[..]).chain([&b"query"[..]; MAX_ACTIVE - 1]) {
+            let client = udp_client(port).await;
+            client.send(sent).await.unwrap();
+            if clients.is_empty() {
+                wait_paused(&capture, 1).await;
+            } else {
+                assert_eq!(reply(&client).await.unwrap(), sent);
+            }
+            clients.push(client);
+        }
+        let late = udp_client(port).await;
+        late.send(b"late").await.unwrap();
+        assert_eq!(reply(&late).await.as_deref(), Some(&b"late"[..]));
+        wait_saved(&capture, 1).await;
+        assert_eq!(flow_of(&capture, &clients[0]).await, "open");
+        assert_eq!(flow_of(&capture, &clients[1]).await, "closed");
+        assert_eq!(capture.release_all(DecisionAction::Forward).await, 1);
+        assert_eq!(reply(&clients[0]).await.unwrap(), b"held");
         capture.stop().await.unwrap();
     }
     #[tokio::test]

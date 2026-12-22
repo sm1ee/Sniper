@@ -354,6 +354,13 @@ test('active cap shows waiting admission, preserves controls and clears after sl
   await pollStatus(f,{...status,active_count:32,active_limit:32});
   assert.equal(f.get('tcpListenerStatus').textContent,'No listeners');
 });
+test('a UDP listener at its cap makes no client wait', async()=>{
+  const f=fixture(), udp={...runningStatus.listeners[0],settings:{...runningStatus.listeners[0].settings,protocol:"udp"}};
+  await pollStatus(f,{...runningStatus,listeners:[udp],active_count:32,active_limit:32});
+  assert.equal(f.get('tcpListenerStatus').textContent,'1 listening');
+  await pollStatus(f,{...runningStatus,listeners:[udp,...runningStatus.listeners],active_count:64,active_limit:64});
+  assert.equal(f.get('tcpListenerStatus').textContent,'64 of 64 connections; new ones wait');
+});
 test('session switch clears active cap and rejects late status', async()=>{
   const f=fixture(); await pollStatus(f,{...runningStatus,active_count:32,active_limit:32});
   const poll=f.controller.refresh(),index=f.requests.length-2;

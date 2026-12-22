@@ -39,7 +39,7 @@ listener records into, and each session with a port of its own open.
 | Setting | What it does |
 |---|---|
 | **TLS** | Off relays bytes as they are. **Decrypt** answers a client's TLS with a certificate from Sniper's CA and reaches the target over TLS, so the record holds plain text; a client that does not start TLS is relayed as it is. **TLS to target** adds TLS towards the target only. |
-| **Protocol** | **UDP** keeps one flow per client address, one chunk per datagram; a flow ends after 60 s without one. |
+| **Protocol** | **UDP** keeps one flow per client address, one chunk per datagram; a flow ends after 60 s without one. A listener keeps 32 at a time; the next client takes the place of the flow idle longest, never of one with a datagram held. |
 | **Other devices** | Listens on every interface for the addresses and CIDR networks listed; anyone else is refused and counted. Sniper's own ports stay out of reach, and the list may not be empty. |
 
 Connections go through the upstream proxy when it is on, except to this machine
