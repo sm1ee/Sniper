@@ -399,8 +399,9 @@ impl AgentSettingsSnapshot {
             agent: Kind::parse(self.agent.as_deref()?)?,
             model: self.model.clone(),
             effort: self.effort.clone(),
-            // Not kept: it costs more, so each session is asked for it.
+            // Not kept: they cost more, so each session is asked for them.
             fast: None,
+            helpers: None,
         })
     }
 }
@@ -1391,10 +1392,11 @@ mod tests {
             model: Some("gpt-old".into()),
             effort: Some("high".into()),
             fast: Some(true),
+            helpers: Some(true),
         };
         store.set_agent_choice(&choice).await.unwrap();
         // Another session does not start with what costs more.
-        choice.fast = None;
+        (choice.fast, choice.helpers) = (None, None);
         loaded.display_settings.theme = "paper".into();
         store.replace_snapshot(loaded).await.unwrap();
         drop(store);

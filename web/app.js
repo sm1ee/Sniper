@@ -11895,6 +11895,7 @@ function bindAgentPanel() {
       return flushWorkspaceState();
     },
     fail: handleWorkspaceActionError,
+    copy: copyTextToClipboard,
     menu: showChoiceMenu,
     pick: showModelPicker,
     pointed: agentPointedAt,

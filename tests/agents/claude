@@ -91,13 +91,23 @@ for line in sys.stdin:
         say(type="control_response", response=body)
         continue
     text = message["message"]["content"].splitlines()[-1]
-    tools = ["mcp__sniper__history_search"] + (["Bash"] if "shell" in text else [])
+    tools = ["mcp__sniper__history_search"] + (["Bash"] if text == "shell" else [])
+    tools += ["Task"] if "Agent" in sys.argv else []
     say(type="system", subtype="init", tools=tools, mcp_servers=[{"name": "sniper", "status": "connected"}], **speed())
     if "die" in text:
         sys.exit("Something broke.")
     elif "fail" in text:
         say(type="assistant", error="authentication_failed", message={"id": "e", "content": [{"type": "text", "text": "Not logged in"}]})
         result(is_error=True, result="Not logged in")
+    elif "helper" in text:
+        # What the helper does carries the number of the call that started it.
+        call = {"type": "tool_use", "id": "t", "name": "Agent", "input": {"description": "Look at the orders"}}
+        say(type="assistant", message={"id": "h", "content": [call]}, parent_tool_use_id=None)
+        tool = {"type": "tool_use", "id": "u", "name": "Bash" if "shell" in text else "mcp__sniper__history_search"}
+        for part in (tool, {"type": "text", "text": "Found one"}):
+            say(type="assistant", message={"id": "k", "content": [part]}, parent_tool_use_id="t")
+        answer(f"{model} {effort}")
+        result()
     elif "wait" in text:
         answer("Working on it")
         waiting = True

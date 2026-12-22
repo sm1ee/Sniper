@@ -294,6 +294,9 @@ impl AppState {
             sessions.contains_session(id)
         });
 
+        // What an agent program wrote for a Sniper that did not end by itself.
+        let _ = std::fs::remove_dir_all(config.data_dir.join(crate::agent::KEPT));
+
         let saved_operations = Arc::new(SavedOperationLedger::new(&config.data_dir));
         let own_listeners = crate::session_ports::OwnListeners::default();
         own_listeners.set_main(config.proxy_addr);
@@ -2252,6 +2255,7 @@ impl AppState {
     /// only the active one loses it.
     pub async fn stop_background_jobs(&self) -> Result<()> {
         self.agents.stop_all();
+        self.agents.forgotten().await;
         self.stop_tcp_captures_for_shutdown().await?;
         let mut contexts: Vec<_> = self
             .session_contexts

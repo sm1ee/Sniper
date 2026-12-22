@@ -53,6 +53,10 @@ pub struct Act {
     /// Asks in "Send in Scope" too: a scan sends thousands of requests, and
     /// Recon can tell others the name of the target.
     pub always_asks: bool,
+    /// Asks in every mode: it moves traffic to another place, or deletes. What
+    /// the agent reads comes from the servers it tests, and could talk it into
+    /// either.
+    pub risky: bool,
 }
 
 /// Where a request goes, without what it says there.
@@ -157,6 +161,11 @@ impl Act {
 
     fn on(mut self, screen: &'static str) -> Self {
         self.screen = Some(screen);
+        self
+    }
+
+    fn risky(mut self) -> Self {
+        self.risky = true;
         self
     }
 
@@ -299,7 +308,12 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot) -> Act {
         fields.remove("intercept_enabled");
     }
     let others = fields(&rest);
-    match (names_scope, intercept, others.is_empty()) {
+    let mut set = body.as_object().into_iter().flatten();
+    let elsewhere = set.any(|(name, value)| {
+        !value.is_null() && (name.starts_with("upstream_") || name == "oast_server_url")
+    });
+    let risky = !scope.is_empty() || elsewhere;
+    let mut act = match (names_scope, intercept, others.is_empty()) {
         (true, None, true) if scope.is_empty() => Act::free(""),
         (true, None, true) => {
             let emptied = body["scope_patterns"].as_array().is_some_and(Vec::is_empty)
@@ -329,7 +343,9 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot) -> Act {
                 .detail(scope + &intercept + &others)
                 .on("capture-settings")
         }
-    }
+    };
+    act.risky = risky;
+    act
 }
 
 fn rule_line(rule: &MatchReplaceRule) -> String {
@@ -735,7 +751,9 @@ fn of_the_relay(
             .on("tcp")
     };
     Ok(match (method.as_str(), rest) {
-        ("POST", ["listeners"]) => plain("Add a TCP listener?", "Add", "Added a TCP listener"),
+        ("POST", ["listeners"]) => {
+            plain("Add a TCP listener?", "Add", "Added a TCP listener").risky()
+        }
         ("PUT", ["listeners", id]) => {
             // As it is kept, so that what it leaves out does not show as a change.
             let next: TcpListenerInput = read(body)?;
@@ -746,6 +764,7 @@ fn of_the_relay(
             let port = port.map(|line| format!("{line}\n")).unwrap_or_default();
             plain("Change a TCP listener?", "Apply", "Changed a TCP listener")
                 .detail(port + &difference(&now, &Value::from(next), ""))
+                .risky()
         }
         ("DELETE", ["listeners", id]) => {
             plain("Remove a TCP listener?", "Remove", "Removed a TCP listener")
@@ -813,7 +832,7 @@ pub async fn read_act(
         .collect();
     let plain =
         |title: &str, button, done: &str| Act::asks(title, button, done).detail(fields(body));
-    Ok(match (method.as_str(), segments.as_slice()) {
+    let mut act = match (method.as_str(), segments.as_slice()) {
         ("POST", ["runtime"]) => settings(body, &session.runtime.snapshot().await),
         ("POST", ["match-replace"]) => {
             let next: Vec<MatchReplaceRule> = read(&body["rules"])?;
@@ -832,6 +851,7 @@ pub async fn read_act(
             )
             .detail(detail)
             .on("replace")
+            .risky()
         }
 
         ("PATCH", ["transactions", id, "annotations"]) => {
@@ -881,7 +901,8 @@ pub async fn read_act(
             "Apply",
             "Changed how many requests History keeps",
         )
-        .on("capture-settings"),
+        .on("capture-settings")
+        .risky(),
         ("POST", ["transactions", "upstream-peer-settings"]) => plain(
             "Change whether the server's address is recorded?",
             "Apply",
@@ -995,7 +1016,8 @@ pub async fn read_act(
             "Clear",
             "Cleared the OAST callbacks",
         )
-        .on("oast"),
+        .on("oast")
+        .risky(),
 
         ("POST", ["replay", "tabs", "duplicate"]) => Act::free(""),
         ("POST", ["replay", "tabs", "set-pinned"]) => Act::free(""),
@@ -1071,5 +1093,7 @@ pub async fn read_act(
         .again("names and groups of sessions"),
         (_, ["tcp", rest @ ..]) => of_the_relay(session, method, rest, body)?,
         _ => return Err(NOT_FOR_THE_AGENT.to_string()),
-    })
+    };
+    act.risky |= method == Method::DELETE;
+    Ok(act)
 }

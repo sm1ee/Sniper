@@ -85,8 +85,8 @@ works.
   replays a conversation, and keeps one record per connection under the
   session's `tcp-history/`.
 - `src/agent.rs`, `src/agent/run.rs`, `web/agent.js`: the agent beside a
-  session. Sniper runs the installed Claude Code or Codex with its own tools
-  switched off; it reaches Sniper through `sniper-cli mcp` with a token of that
+  session. Sniper runs the installed Claude Code, Codex, OMP or OpenCode with its
+  own tools switched off; it reaches Sniper through `sniper-cli mcp` with a token of that
   run. The server decides what may be sent, by the session's setting, Scope and
   the person's answer, and looks again just before sending. See
   [Agent panel](integrations/agent-panel.md).

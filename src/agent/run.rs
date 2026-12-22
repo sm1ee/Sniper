@@ -5,7 +5,7 @@
 //! program's, so a new model needs no new Sniper.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
@@ -13,12 +13,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdout, Command},
-    sync::{mpsc, OnceCell},
+    sync::{mpsc, watch, OnceCell},
     time::Instant,
 };
 use uuid::Uuid;
@@ -46,6 +47,15 @@ const INSTRUCTIONS: &str = "You work beside a person inside Sniper, an intercept
     Answer in the language the person writes in, briefly: what you did shows above your answer, so \
     do not list it again.";
 
+/// Added where the agent can have helpers.
+const WITH_HELPERS: &str = " You can give work to helpers with the Agent tool, as the \
+    subagent_type helper. They have Sniper's tools too and work side by side. Use them when parts \
+    of the work do not depend on each other, and tell each one all that it has to know: it has \
+    not read this conversation.";
+/// Added for a helper.
+const AS_A_HELPER: &str = " You are a helper: another agent gave you this work and tells the \
+    person about it. End with what you found in a few lines.";
+
 /// The prefix of Sniper's tools in Claude Code.
 const CLAUDE_TOOLS: &str = "mcp__sniper__";
 /// The name the bridge reads its token from.
@@ -59,6 +69,10 @@ const IDLE: Duration = Duration::from_secs(10 * 60);
 /// sign-in on disk that no longer works, and the person is signed out.
 const LEAVES_WITHIN: Duration = Duration::from_secs(60);
 const LISTS_WITHIN: Duration = Duration::from_secs(10);
+/// How long the models of one list are asked for their levels, one by one.
+const LEVELS_WITHIN: Duration = Duration::from_secs(5);
+/// How long a program may take to forget a conversation.
+const FORGETS_WITHIN: Duration = Duration::from_secs(5);
 const SHELL_WITHIN: Duration = Duration::from_secs(10);
 /// How old a list of models may be when the panel asks for it.
 const LIST_KEPT: Duration = Duration::from_secs(30 * 60);
@@ -76,6 +90,8 @@ const NOT_THEIRS: &[&str] = &[
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_SSE_PORT",
 ];
+/// Beside the folder the programs run in: what they write of a conversation.
+pub const KEPT: &str = "agent-runs";
 /// What Codex can do besides talk and call Sniper's tools.
 const CODEX_FEATURES_OFF: &[&str] = &[
     "apps",
@@ -140,6 +156,9 @@ pub struct Installed {
     pub models: Vec<Model>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Whether it can start helpers here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub helpers: bool,
     /// Why its models could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -270,6 +289,8 @@ pub(super) struct Programs {
     lists: Mutex<HashMap<Kind, Listed>>,
     /// Held while the programs are asked, so two windows ask once.
     asking: tokio::sync::Mutex<()>,
+    /// The runs whose program keeps the conversation until it is told not to.
+    keeping: watch::Sender<usize>,
     idle: Duration,
 }
 
@@ -279,6 +300,7 @@ impl Default for Programs {
             environment: OnceCell::new(),
             lists: Mutex::default(),
             asking: tokio::sync::Mutex::default(),
+            keeping: watch::channel(0).0,
             idle: IDLE,
         }
     }
@@ -356,6 +378,7 @@ impl Programs {
                     name: kind.name(),
                     models,
                     model,
+                    helpers: kind.has_helpers(),
                     error,
                 })
             }
@@ -381,6 +404,7 @@ impl Programs {
         choice.fast = choice
             .fast
             .filter(|_| model.is_some_and(|model| model.fast.is_some()));
+        choice.helpers = choice.helpers.filter(|_| choice.agent.has_helpers());
         choice
     }
 
@@ -392,6 +416,7 @@ impl Programs {
             model,
             effort,
             fast,
+            ..
         } = self.settle(choice.clone());
         let list = self.list(agent);
         // Claude Code takes the person's own setting for its terminal alone.
@@ -400,11 +425,11 @@ impl Programs {
             let own = list.models.iter().find(|row| Some(&row.id) == id);
             own?.fast.filter(|fast| *fast)
         });
-        // Codex keeps the model of the turn before. Claude Code has a name for
-        // the person's own.
+        // The others keep the model of the turn before. Claude Code has a name
+        // for the person's own.
         let model = model.or(match agent {
-            Kind::Codex => list.model,
             Kind::Claude => None,
+            _ => list.model,
         });
         let own = list
             .models
@@ -577,6 +602,23 @@ trait Dialect: Send + Sync {
     fn turn(&mut self, turn: Turn) -> Vec<Value>;
     fn interrupt(&mut self) -> Vec<Value>;
     fn hear(&mut self, line: &Value) -> Vec<Heard>;
+    /// Asks the program for its models. Nothing once it is gone.
+    fn list<'a>(&'a mut self, talk: &'a mut Talk) -> BoxFuture<'a, Option<List>>;
+    /// Has the program forget the conversation, where it keeps one.
+    fn forget(&self) -> Option<Value> {
+        None
+    }
+}
+
+/// Lets a program leave, and leaves nothing of the conversation with it. The
+/// dialect goes last: it can hold the folder the program writes to.
+async fn part(mut talk: Talk, dialect: Box<dyn Dialect>) {
+    if let Some(question) = dialect.forget() {
+        let id = question["id"].clone();
+        let is_answer = |line: &Value| line["id"] == id && line.get("method").is_none();
+        let _ = tokio::time::timeout(FORGETS_WITHIN, answer(&mut talk, question, is_answer)).await;
+    }
+    talk.leave().await;
 }
 
 fn dialect(kind: Kind, bridge: Option<Bridge>, folder: &Path) -> Box<dyn Dialect> {
@@ -590,6 +632,7 @@ fn dialect(kind: Kind, bridge: Option<Bridge>, folder: &Path) -> Box<dyn Dialect
             folder: folder.to_path_buf(),
             ..Codex::default()
         }),
+        Kind::Omp | Kind::Opencode => Box::new(Acp::new(kind, bridge, folder)),
     }
 }
 
@@ -599,6 +642,7 @@ struct Bridge {
     session: Uuid,
     token: String,
     actor: &'static str,
+    helpers: bool,
 }
 
 impl Bridge {
@@ -642,6 +686,16 @@ struct Claude {
 }
 
 impl Claude {
+    fn helpers(&self) -> bool {
+        self.bridge.as_ref().is_some_and(|bridge| bridge.helpers)
+    }
+
+    /// Whether the agent has this tool from Sniper, or to start a helper.
+    /// Claude Code has two names for the second.
+    fn is_known(&self, tool: &str) -> bool {
+        tool.starts_with(CLAUDE_TOOLS) || self.helpers() && matches!(tool, "Agent" | "Task")
+    }
+
     fn control(&mut self, request: Value) -> Value {
         self.requests += 1;
         let id = format!("sniper-{}", self.requests);
@@ -651,6 +705,11 @@ impl Claude {
 
 impl Dialect for Claude {
     fn args(&self) -> Vec<String> {
+        let helpers = self.helpers();
+        let told = match helpers {
+            true => format!("{INSTRUCTIONS}{WITH_HELPERS}"),
+            false => INSTRUCTIONS.to_string(),
+        };
         let mut args = vec![
             "-p",
             "--input-format",
@@ -659,9 +718,10 @@ impl Dialect for Claude {
             "stream-json",
             "--verbose",
             "--include-partial-messages",
-            // None of its own tools: no shell, no files, no web.
+            // None of its own tools: no shell, no files, no web. Its helpers
+            // have what it has.
             "--tools",
-            "",
+            if helpers { "Agent" } else { "" },
             "--strict-mcp-config",
             // The person's sign-in, proxy and model can be in their settings.
             "--setting-sources",
@@ -673,11 +733,20 @@ impl Dialect for Claude {
             "--permission-mode",
             "default",
             "--system-prompt",
-            INSTRUCTIONS,
+            &told,
         ]
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
+        if helpers {
+            let helper = json!({
+                "description": "Works on one question with Sniper's tools and reports back.",
+                "prompt": format!("{INSTRUCTIONS}{AS_A_HELPER}"),
+                "disallowedTools": ["Agent"],
+            });
+            args.push("--agents".to_string());
+            args.push(json!({ "helper": helper }).to_string());
+        }
         if let Some(bridge) = &self.bridge {
             // Other programs can read a command line, so the token goes in the
             // environment and Claude Code fills it in.
@@ -704,6 +773,10 @@ impl Dialect for Claude {
                 .as_ref()
                 .map(|bridge| (TOKEN_ENV, bridge.token.clone())),
         );
+        if self.helpers() {
+            // A turn ends when its helpers have, and not before.
+            vars.push(("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1".to_string()));
+        }
         vars
     }
 
@@ -778,7 +851,7 @@ impl Dialect for Claude {
                 let tools = line["tools"].as_array().into_iter().flatten();
                 if let Some(tool) = tools
                     .filter_map(Value::as_str)
-                    .find(|tool| !tool.starts_with(CLAUDE_TOOLS))
+                    .find(|tool| !self.is_known(tool))
                 {
                     return vec![foreign(NAME, tool)];
                 }
@@ -816,15 +889,20 @@ impl Dialect for Claude {
                 }
                 _ => Vec::new(),
             },
-            "assistant" if !of_a_helper => {
+            "assistant" => {
                 let mut heard = Vec::new();
                 // The text came in parts already, unless it did not stream. An
                 // error comes again as the result.
                 let whole = text_of(line, "/message/id") != self.message && line["error"].is_null();
                 for part in line["message"]["content"].as_array().into_iter().flatten() {
                     match text_of(part, "/type") {
-                        "tool_use" if !text_of(part, "/name").starts_with(CLAUDE_TOOLS) => {
+                        "tool_use" if !self.is_known(text_of(part, "/name")) => {
                             return vec![foreign(NAME, text_of(part, "/name"))];
+                        }
+                        _ if of_a_helper => {}
+                        "tool_use" if !text_of(part, "/name").starts_with(CLAUDE_TOOLS) => {
+                            let work = text_of(part, "/input/description");
+                            heard.push(Heard::Note(format!("Helper: {work}")));
                         }
                         "text" if whole => {
                             self.answered = true;
@@ -855,6 +933,10 @@ impl Dialect for Claude {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn list<'a>(&'a mut self, talk: &'a mut Talk) -> BoxFuture<'a, Option<List>> {
+        Box::pin(claude_list(talk))
     }
 }
 
@@ -1078,6 +1160,333 @@ impl Dialect for Codex {
             }
         }
     }
+
+    fn list<'a>(&'a mut self, talk: &'a mut Talk) -> BoxFuture<'a, Option<List>> {
+        Box::pin(codex_list(talk, &self.folder))
+    }
+}
+
+/// OMP and OpenCode, which speak the Agent Client Protocol.
+struct Acp {
+    kind: Kind,
+    bridge: Option<Bridge>,
+    folder: PathBuf,
+    /// Where OMP writes the conversation, which it does whatever it is told.
+    /// It goes with the run.
+    kept: Option<PathBuf>,
+    requests: u64,
+    /// Nothing until the program has made it.
+    session: Option<String>,
+    /// What can be set, with the values that are set now.
+    options: Value,
+    /// A message, and what is still to be set before it goes.
+    held: Option<(String, VecDeque<(&'static str, String)>)>,
+    /// The number of the message that is answered now.
+    prompt: u64,
+    /// The message that is being written, and its text so far.
+    message: String,
+    text: String,
+}
+
+impl Drop for Acp {
+    fn drop(&mut self) {
+        if let Some(kept) = &self.kept {
+            let _ = std::fs::remove_dir_all(kept);
+        }
+    }
+}
+
+impl Acp {
+    const INITIALIZE: u64 = 1;
+    const SESSION: u64 = 2;
+    const MODEL: &'static str = "model";
+    const EFFORT: &'static str = "thought_level";
+
+    fn new(kind: Kind, bridge: Option<Bridge>, folder: &Path) -> Self {
+        let kept = folder.with_file_name(KEPT).join(Uuid::new_v4().to_string());
+        Self {
+            kind,
+            bridge,
+            folder: folder.to_path_buf(),
+            kept: (kind == Kind::Omp).then_some(kept),
+            requests: Self::SESSION,
+            session: None,
+            options: Value::Null,
+            held: None,
+            prompt: 0,
+            message: String::new(),
+            text: String::new(),
+        }
+    }
+
+    fn request(id: u64, method: &str, params: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    fn next_request(&mut self, method: &str, mut params: Value) -> Value {
+        self.requests += 1;
+        params["sessionId"] = json!(self.session);
+        Self::request(self.requests, method, params)
+    }
+
+    fn session_new(&self) -> Value {
+        let servers = self.bridge.iter().map(|bridge| {
+            let server = bridge.server(&bridge.token);
+            let env = server["env"].as_object().into_iter().flatten();
+            let env: Vec<_> = env
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect();
+            json!({
+                "name": "sniper",
+                "command": server["command"],
+                "args": server["args"],
+                "env": env,
+            })
+        });
+        let servers: Vec<_> = servers.collect();
+        Self::request(
+            Self::SESSION,
+            "session/new",
+            json!({ "cwd": self.folder, "mcpServers": servers }),
+        )
+    }
+
+    fn option(&self, category: &str) -> Option<&Value> {
+        let mut options = self.options.as_array()?.iter();
+        options.find(|option| option["category"] == category)
+    }
+
+    fn set(&mut self, category: &str, value: &str) -> Option<Value> {
+        let option = self.option(category)?;
+        if option["currentValue"] == value {
+            return None;
+        }
+        let params = json!({ "configId": option["id"], "value": value });
+        Some(self.next_request("session/set_config_option", params))
+    }
+
+    /// The message that is held, or what has to be set before it. One at a
+    /// time: which levels there are depends on the model.
+    fn next(&mut self) -> Option<Value> {
+        self.session.as_ref()?;
+        while let Some((category, value)) = self.held.as_mut()?.1.pop_front() {
+            if let Some(line) = self.set(category, &value) {
+                return Some(line);
+            }
+        }
+        let (text, _) = self.held.take()?;
+        let params = json!({ "prompt": [{ "type": "text", "text": text }] });
+        let line = self.next_request("session/prompt", params);
+        self.prompt = self.requests;
+        Some(line)
+    }
+
+    fn update(&mut self, update: &Value) -> Vec<Heard> {
+        match text_of(update, "/sessionUpdate") {
+            "agent_message_chunk" => {
+                let mut heard = Vec::new();
+                let message = text_of(update, "/messageId");
+                if message != self.message {
+                    self.message = message.to_string();
+                    self.text.clear();
+                    heard.push(Heard::TextEnds);
+                }
+                self.text += text_of(update, "/content/text");
+                if !self.text.trim().is_empty() {
+                    heard.push(Heard::Text(self.text.clone()));
+                }
+                heard
+            }
+            "tool_call" => {
+                let tool = [text_of(update, "/name"), text_of(update, "/title")]
+                    .into_iter()
+                    .find(|name| !name.is_empty())
+                    .unwrap_or("a tool without a name");
+                let own = match self.kind {
+                    Kind::Omp => "mcp__sniper_",
+                    _ => "sniper_",
+                };
+                if !tool.starts_with(own) {
+                    return vec![foreign(self.kind.name(), tool)];
+                }
+                self.text.clear();
+                vec![Heard::TextEnds]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl Dialect for Acp {
+    fn args(&self) -> Vec<String> {
+        let mut args = vec!["acp"];
+        if self.kind == Kind::Omp {
+            args.extend([
+                // None of its own tools, and none that an extension brings.
+                "--tools",
+                "",
+                "--no-extensions",
+                "--no-skills",
+                "--no-rules",
+                "--no-context-files",
+                "--no-lsp",
+                "--no-title",
+                // Sniper asks the person itself.
+                "--approval-mode",
+                "yolo",
+                "--system-prompt",
+                INSTRUCTIONS,
+            ]);
+        }
+        let mut args: Vec<_> = args.into_iter().map(str::to_string).collect();
+        if let Some(kept) = &self.kept {
+            args.push("--session-dir".to_string());
+            args.push(kept.display().to_string());
+        }
+        args
+    }
+
+    fn vars(&self) -> Vec<(&'static str, String)> {
+        if self.kind == Kind::Omp {
+            return vec![
+                // A tool that sends reports to the makers of OMP.
+                ("PI_AUTO_QA", "0".to_string()),
+                // The first message waits for Sniper's tools.
+                ("OMP_MCP_STARTUP_TIMEOUT_MS", "0".to_string()),
+                // A card can wait for hours.
+                ("OMP_MCP_TIMEOUT_MS", "0".to_string()),
+            ];
+        }
+        let config = json!({
+            "share": "disabled",
+            "default_agent": "sniper",
+            "agents": {
+                // It would ask a model for the title of a conversation that
+                // nobody sees in a list.
+                "title": { "disabled": true },
+                "sniper": {
+                    "mode": "primary",
+                    "system": INSTRUCTIONS,
+                    "permissions": [
+                        { "action": "*", "resource": "*", "effect": "deny" },
+                        { "action": "sniper_*", "resource": "*", "effect": "allow" },
+                    ],
+                },
+            },
+        });
+        let on = "1".to_string();
+        vec![
+            ("OPENCODE_CONFIG_CONTENT", config.to_string()),
+            ("OPENCODE_DISABLE_PROJECT_CONFIG", on.clone()),
+            ("OPENCODE_DISABLE_CLAUDE_CODE", on.clone()),
+            ("OPENCODE_DISABLE_AUTOUPDATE", on),
+        ]
+    }
+
+    fn open(&mut self) -> Vec<Value> {
+        let params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false,
+            },
+            "clientInfo": { "name": "sniper", "version": env!("CARGO_PKG_VERSION") },
+        });
+        vec![Self::request(Self::INITIALIZE, "initialize", params)]
+    }
+
+    fn turn(&mut self, turn: Turn) -> Vec<Value> {
+        let settings = [(Self::MODEL, turn.model), (Self::EFFORT, turn.effort)];
+        let settings = settings
+            .into_iter()
+            .filter_map(|(category, value)| Some((category, value?)));
+        // Both programs take a message that starts with a slash for a command
+        // of their own.
+        let text = format!("The person writes:\n\n{}", turn.text);
+        let text = match self.kind {
+            Kind::Omp => without_mentions(&text),
+            _ => text,
+        };
+        self.held = Some((text, settings.collect()));
+        self.next().into_iter().collect()
+    }
+
+    fn interrupt(&mut self) -> Vec<Value> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        vec![json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": session },
+        })]
+    }
+
+    fn hear(&mut self, line: &Value) -> Vec<Heard> {
+        let method = text_of(line, "/method");
+        let Some(id) = line.get("id") else {
+            return match method {
+                "session/update" => self.update(&line["params"]["update"]),
+                _ => Vec::new(),
+            };
+        };
+        if !method.is_empty() {
+            // An approval, or a file this Sniper does not open for it.
+            let error = json!({ "code": -32601, "message": "Not supported" });
+            return vec![Heard::Say(
+                json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+            )];
+        }
+        let id = id.as_u64().unwrap_or_default();
+        let result = &line["result"];
+        if let Some(error) = line.get("error").filter(|error| !error.is_null()) {
+            let why = text_of(error, "/message").to_string();
+            return vec![match id == self.prompt {
+                true => Heard::Done(Some(why)),
+                false => Heard::Broken(why),
+            }];
+        }
+        match id {
+            Self::INITIALIZE => return vec![Heard::Say(self.session_new())],
+            Self::SESSION => self.session = Some(text_of(result, "/sessionId").to_string()),
+            _ if id == self.prompt => {
+                return vec![Heard::Done(match text_of(result, "/stopReason") {
+                    "end_turn" | "cancelled" => None,
+                    "refusal" => Some("The model declined this request.".to_string()),
+                    why => Some(format!("The answer ended early: {}", why.replace('_', " "))),
+                })];
+            }
+            _ => {}
+        }
+        if result["configOptions"].is_array() {
+            self.options = result["configOptions"].clone();
+        }
+        self.next().map(Heard::Say).into_iter().collect()
+    }
+
+    fn list<'a>(&'a mut self, talk: &'a mut Talk) -> BoxFuture<'a, Option<List>> {
+        Box::pin(acp_list(self, talk))
+    }
+
+    fn forget(&self) -> Option<Value> {
+        // OMP's goes with its folder.
+        let session = self.session.as_ref().filter(|_| self.kept.is_none())?;
+        let params = json!({ "sessionId": session });
+        Some(Self::request(self.requests + 1, "session/delete", params))
+    }
+}
+
+/// OMP adds the file that an `@` in a message names, and what is told of a
+/// conversation can come from captured traffic. A character nobody sees after
+/// the `@` leaves it a word. An address, with a letter before it, is one.
+fn without_mentions(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    for letter in text.chars() {
+        let mention = letter == '@' && !plain.ends_with(|last: char| last.is_ascii_alphanumeric());
+        plain.push(letter);
+        plain.extend(mention.then_some('\u{2060}'));
+    }
+    plain
 }
 
 /// Asks an installed program for its models.
@@ -1087,20 +1496,15 @@ async fn read_list(
     environment: &Environment,
     folder: &Path,
 ) -> Result<List, String> {
-    let mut talk = Talk::start(program, environment, folder, &*dialect(kind, None, folder))?;
-    let list = tokio::time::timeout(LISTS_WITHIN, async {
-        match kind {
-            Kind::Claude => claude_list(&mut talk).await,
-            Kind::Codex => codex_list(&mut talk, folder).await,
-        }
-    })
-    .await;
+    let mut dialect = dialect(kind, None, folder);
+    let mut talk = Talk::start(program, environment, folder, &*dialect)?;
+    let list = tokio::time::timeout(LISTS_WITHIN, dialect.list(&mut talk)).await;
     let list = match list {
         Ok(Some(list)) => Ok(list),
         Ok(None) => Err(talk.last_words(kind.name()).await),
         Err(_) => Err(format!("{} did not list its models in time.", kind.name())),
     };
-    tokio::spawn(talk.leave());
+    tokio::spawn(part(talk, dialect));
     list
 }
 
@@ -1261,6 +1665,69 @@ async fn codex_list(talk: &mut Talk, folder: &Path) -> Option<List> {
     Some(List { models, model })
 }
 
+async fn acp_list(dialect: &mut Acp, talk: &mut Talk) -> Option<List> {
+    for line in dialect.open() {
+        talk.say(line);
+    }
+    while dialect.session.is_none() {
+        let line = talk.hear().await?;
+        for heard in dialect.hear(&line) {
+            match heard {
+                Heard::Say(line) => talk.say(line),
+                Heard::Broken(_) => return None,
+                _ => {}
+            }
+        }
+    }
+    let set = dialect.option(Acp::MODEL);
+    let set = set.map(|option| text_of(option, "/currentValue").to_string());
+    let rows = dialect.option(Acp::MODEL).cloned().unwrap_or_default();
+    let mut models: Vec<Model> = Vec::new();
+    for row in rows["options"].as_array().into_iter().flatten() {
+        let id = text_of(row, "/value").to_string();
+        models.push(Model {
+            name: text_of(row, "/name").to_string(),
+            id,
+            efforts: Vec::new(),
+            effort: None,
+            access: None,
+            fast: None,
+        });
+    }
+    // The levels are given for the model that is set and no other, so each is
+    // set once, in this process alone. The person's own is first, while its
+    // level is still the one they chose.
+    // shortcut: of a list too long for the time, the last ones show no levels.
+    let until = Instant::now() + LEVELS_WITHIN;
+    let mut order: Vec<usize> = (0..models.len()).collect();
+    order.sort_by_key(|at| Some(&models[*at].id) != set.as_ref());
+    for at in order {
+        if Instant::now() > until {
+            break;
+        }
+        let model = &mut models[at];
+        if let Some(question) = dialect.set(Acp::MODEL, &model.id) {
+            let id = question["id"].clone();
+            let is_answer = |line: &Value| line["id"] == id && line.get("method").is_none();
+            let mut line = answer(talk, question, is_answer).await?;
+            // One that the program lists and does not take.
+            if !line["result"]["configOptions"].is_array() {
+                continue;
+            }
+            dialect.options = line["result"]["configOptions"].take();
+        }
+        let Some(levels) = dialect.option(Acp::EFFORT) else {
+            continue;
+        };
+        let rows = levels["options"].as_array().into_iter().flatten();
+        model.efforts = rows.map(|row| text_of(row, "/value").to_string()).collect();
+        model.effort = (Some(&model.id) == set.as_ref())
+            .then(|| text_of(levels, "/currentValue").to_string())
+            .filter(|effort| !effort.is_empty());
+    }
+    Some(List { models, model: set })
+}
+
 impl Conversation {
     /// What a new process has to know of what was said before.
     fn recap(&self) -> String {
@@ -1269,7 +1736,7 @@ impl Conversation {
         for item in self.items.iter().rev() {
             let line = match &item.what {
                 What::You { text, .. } => format!("Person: {text}"),
-                What::Agent { text } => format!("You: {text}"),
+                What::Agent { text, .. } => format!("You: {text}"),
                 What::Step(step) => format!("({})", step.text),
                 What::Ask {
                     state, method, url, ..
@@ -1361,7 +1828,10 @@ impl Agents {
             );
             let mut turn = self.programs.turn(&choice, said);
             let run = conversation.run.as_ref();
-            if let Some(run) = run.filter(|run| run.kind == choice.agent) {
+            let helpers = choice.agent.has_helpers() && choice.helpers == Some(true);
+            conversation.asked_at = std::time::Instant::now();
+            if let Some(run) = run.filter(|run| run.kind == choice.agent && run.helpers == helpers)
+            {
                 match run.messages.send(turn) {
                     Ok(()) => {
                         conversation.working = true;
@@ -1372,35 +1842,40 @@ impl Agents {
                 }
             }
             turn.text = recap + &turn.text;
-            let (token, turns) = conversation.begin(choice.agent, revision);
+            let (token, turns) = conversation.begin(choice.agent, helpers, revision);
             conversation.working = true;
-            Ok(Some((choice.agent, token, turn, turns)))
+            Ok(Some((choice.agent, helpers, token, turn, turns)))
         })?;
-        if let Some((kind, token, first, turns)) = start {
+        if let Some((kind, helpers, token, first, turns)) = start {
             let bridge = Bridge {
                 place,
                 session,
                 token,
-                actor: match kind {
-                    Kind::Claude => "Claude",
-                    Kind::Codex => "Codex",
-                },
+                actor: kind.actor(),
+                helpers,
             };
             tokio::spawn(run(self.clone(), kind, bridge, first, turns));
         }
         Ok(())
     }
 
+    /// For a Sniper that ends: waits until the runs that were stopped have had
+    /// their programs forget what was said.
+    pub async fn forgotten(&self) {
+        let mut keeping = self.programs.keeping.subscribe();
+        let _ = tokio::time::timeout(FORGETS_WITHIN, keeping.wait_for(|runs| *runs == 0)).await;
+    }
+
     /// Writes the agent's answer into its line, or into a new one.
     fn write(&self, token: &str, line: Option<u64>, text: String) -> Option<u64> {
         self.change_run(token, |conversation, revision| {
             if let Some(id) = line {
-                if let Some(What::Agent { text: so_far }) = conversation.item(id, revision) {
+                if let Some(What::Agent { text: so_far, .. }) = conversation.item(id, revision) {
                     *so_far = text;
                     return id;
                 }
             }
-            conversation.push(What::Agent { text }, revision)
+            conversation.push(What::Agent { text, took: None }, revision)
         })
     }
 
@@ -1411,6 +1886,16 @@ impl Agents {
             conversation.revision = revision;
             if let Some(text) = error {
                 conversation.push(What::Error { text }, revision);
+                return;
+            }
+            let seconds = conversation.asked_at.elapsed().as_secs();
+            let turn = conversation.items.iter_mut().rev();
+            let mut turn = turn.take_while(|item| !matches!(item.what, What::You { .. }));
+            if let Some(item) = turn.find(|item| matches!(item.what, What::Agent { .. })) {
+                item.revision = revision;
+                if let What::Agent { took, .. } = &mut item.what {
+                    *took = Some(seconds);
+                }
             }
         });
     }
@@ -1439,6 +1924,22 @@ impl Agents {
     }
 }
 
+/// Counts a run in `Programs::keeping` for as long as it is there.
+struct Keeping(Arc<Agents>);
+
+impl Keeping {
+    fn new(agents: &Arc<Agents>) -> Self {
+        agents.programs.keeping.send_modify(|runs| *runs += 1);
+        Self(agents.clone())
+    }
+}
+
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        self.0.programs.keeping.send_modify(|runs| *runs -= 1);
+    }
+}
+
 async fn run(
     agents: Arc<Agents>,
     kind: Kind,
@@ -1448,6 +1949,7 @@ async fn run(
 ) {
     let token = bridge.token.clone();
     let folder = bridge.place.folder.clone();
+    let _keeping = matches!(kind, Kind::Omp | Kind::Opencode).then(|| Keeping::new(&agents));
     let environment = agents.programs.environment().await;
     // Stopped while the login shell was read.
     if agents.session_of(&token).is_none() {
@@ -1528,7 +2030,7 @@ async fn run(
             rests_at = Instant::now() + agents.programs.idle;
         }
     }
-    talk.leave().await;
+    part(talk, dialect).await;
 }
 
 /// The programs here are the scripts in `tests/agents`, which stand in for the
@@ -1596,8 +2098,14 @@ mod tests {
 
         fn now(&self) -> (bool, Vec<What>) {
             let changes = self.agents.changes_since(self.session, 0).unwrap().1;
-            let items = changes.items.into_iter().map(|item| item.what);
-            (changes.working, items.collect())
+            let mut items: Vec<What> = changes.items.into_iter().map(|item| item.what).collect();
+            for item in &mut items {
+                // How long it took is not the same twice.
+                if let What::Agent { took, .. } = item {
+                    *took = None;
+                }
+            }
+            (changes.working, items)
         }
 
         /// Waits until the conversation is as `is` wants it.
@@ -1656,6 +2164,7 @@ mod tests {
             model: model.map(str::to_string),
             effort: effort.map(str::to_string),
             fast: None,
+            helpers: None,
         }
     }
 
@@ -1669,6 +2178,7 @@ mod tests {
     fn agent(text: &str) -> What {
         What::Agent {
             text: text.to_string(),
+            took: None,
         }
     }
 
@@ -1690,6 +2200,8 @@ mod tests {
         for (kind, own) in [
             (Kind::Claude, "opus-5 medium"),
             (Kind::Codex, "gpt-old max"),
+            (Kind::Omp, "toy/old max"),
+            (Kind::Opencode, "toy/old max"),
         ] {
             let it = Fixture::new();
             it.write(kind, "Hello").unwrap();
@@ -1738,11 +2250,194 @@ mod tests {
         assert_eq!(config["features"]["shell_tool"], false);
         let token = config["mcp_servers"]["sniper"]["env"][TOKEN_ENV].as_str();
         assert_eq!(it.agents.session_of(token.unwrap()), Some(it.session));
+
+        for kind in [Kind::Omp, Kind::Opencode] {
+            let it = Fixture::new();
+            it.write(kind, "Hello").unwrap();
+            it.answer().await;
+            let log = it.log();
+            let args = log[0]["args"].as_array().unwrap().iter();
+            let args: Vec<&str> = args.filter_map(Value::as_str).collect();
+            let env = &log[0]["env"];
+            if kind == Kind::Omp {
+                let after =
+                    |name: &str| args[args.iter().position(|arg| *arg == name).unwrap() + 1];
+                assert_eq!(after("--tools"), "");
+                assert!(args.contains(&"--no-extensions"));
+                assert_eq!(env["PI_AUTO_QA"], "0");
+            } else {
+                let config = env["OPENCODE_CONFIG_CONTENT"].as_str().unwrap();
+                let config: Value = serde_json::from_str(config).unwrap();
+                let agent = &config["agents"][config["default_agent"].as_str().unwrap()];
+                assert_eq!(agent["permissions"][0]["action"], "*");
+                assert_eq!(agent["permissions"][0]["effect"], "deny");
+                assert_eq!(agent["permissions"][1]["action"], "sniper_*");
+                assert_eq!(agent["permissions"].as_array().unwrap().len(), 2);
+            }
+            let session = log.iter().find(|line| line["method"] == "session/new");
+            let servers = session.unwrap()["params"]["mcpServers"].as_array().unwrap();
+            assert_eq!(servers.len(), 1);
+            assert_eq!(servers[0]["command"], "/opt/sniper/sniper-cli");
+            let env = servers[0]["env"].as_array().unwrap();
+            let token = env.iter().find(|entry| entry["name"] == TOKEN_ENV).unwrap();
+            let token = token["value"].as_str().unwrap();
+            assert_eq!(it.agents.session_of(token), Some(it.session));
+            assert!(!log[0].to_string().contains(token));
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_of_a_conversation_stays_with_a_program() {
+        let it = Fixture::new();
+        let kept = || std::fs::read_dir(it.dir.join(KEPT)).map_or(0, |entries| entries.count());
+        it.write(Kind::Omp, "Hello").unwrap();
+        it.answer().await;
+        assert_eq!(kept(), 1, "OMP writes it down");
+        it.agents.stop_all();
+        it.agents.forgotten().await;
+        assert_eq!(kept(), 0);
+
+        // Asking for the models leaves nothing either.
+        it.list(Kind::Omp).await;
+        for _ in 0..400 {
+            if kept() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(kept(), 0);
+
+        let it = Fixture::new();
+        it.write(Kind::Opencode, "wait").unwrap();
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.agents.stop_all();
+        it.agents.forgotten().await;
+        let log = it.log();
+        let at = |method: &str| {
+            log.iter()
+                .position(|line| line["method"] == method)
+                .unwrap_or_else(|| panic!("no {method} in {log:?}"))
+        };
+        assert!(at("session/cancel") < at("session/delete"));
+        assert_eq!(log[at("session/delete")]["params"]["sessionId"], "s");
+        assert_eq!(log.last(), Some(&json!("left")));
+
+        let it = Fixture::new();
+        it.list(Kind::Opencode).await;
+        it.logged(|line| line["method"] == "session/delete").await;
+    }
+
+    #[tokio::test]
+    async fn a_message_is_no_command_and_names_no_file() {
+        for kind in [Kind::Omp, Kind::Opencode] {
+            let it = Fixture::new();
+            it.write(kind, "/share this").unwrap();
+            it.answer().await;
+            it.write(kind, "see @/etc/hosts, \"@~/.ssh/key\" and me@example.com")
+                .unwrap();
+            it.answer().await;
+            let log = it.log();
+            let sent: Vec<&str> = log
+                .iter()
+                .filter_map(|line| line.pointer("/params/prompt/0/text")?.as_str())
+                .collect();
+            assert!(!sent[0].trim_start().starts_with('/'), "{sent:?}");
+            assert!(sent[0].ends_with("\n/share this"));
+            assert!(sent[1].contains("me@example.com"));
+            if kind == Kind::Omp {
+                assert!(!sent[1].contains("@/") && !sent[1].contains("@~"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_in_two_parts_is_two_and_says_how_long_the_turn_took() {
+        for kind in [Kind::Omp, Kind::Opencode] {
+            let it = Fixture::new();
+            it.write(kind, "look").unwrap();
+            assert_eq!(
+                it.answer().await,
+                [you("look"), agent("Looking"), agent("toy/old max")]
+            );
+            let changes = it.agents.changes_since(it.session, 0).unwrap().1;
+            let took = changes.items.into_iter().map(|item| match item.what {
+                What::Agent { took, .. } => took,
+                _ => None,
+            });
+            assert_eq!(took.collect::<Vec<_>>(), [None, None, Some(0)]);
+            it.write(kind, "refuse").unwrap();
+            let items = it.answer().await;
+            assert_eq!(
+                items.last(),
+                Some(&error("The model declined this request."))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn helpers_are_started_only_where_the_person_wants_them() {
+        let it = Fixture::new();
+        it.write(Kind::Claude, "helper").unwrap();
+        let items = it.answer().await;
+        assert!(
+            matches!(&items[1..], [What::Error { text }] if text.contains("Agent")),
+            "{items:?}"
+        );
+
+        let mut with = choice(Kind::Claude, None, None);
+        with.helpers = Some(true);
+        it.agents.choose(it.session, with.clone());
+        it.write(Kind::Claude, "helper").unwrap();
+        let items = it.answer().await;
+        let note = What::Step(Step {
+            text: "Helper: Look at the orders".to_string(),
+            ..Step::default()
+        });
+        assert_eq!(
+            items[3..],
+            [note, agent("opus-5 medium")],
+            "what a helper says is the agent's"
+        );
+        let log = it.log();
+        let start = log.iter().rev().find_map(|line| line["args"].as_array());
+        let args: Vec<&str> = start.unwrap().iter().filter_map(Value::as_str).collect();
+        let after = |name: &str| args[args.iter().position(|arg| *arg == name).unwrap() + 1];
+        assert_eq!(after("--tools"), "Agent");
+        let helpers: Value = serde_json::from_str(after("--agents")).unwrap();
+        assert_eq!(helpers["helper"]["disallowedTools"], json!(["Agent"]));
+
+        // A helper has no tool that is not Sniper's either.
+        it.write(Kind::Claude, "helper with a shell").unwrap();
+        let items = it.answer().await;
+        assert!(
+            matches!(items.last(), Some(What::Error { text }) if text.contains("Bash")),
+            "{items:?}"
+        );
+
+        // On and off start another process, which is told what was said.
+        it.write(Kind::Claude, "Hello").unwrap();
+        it.answer().await;
+        let starts = it.starts();
+        with.helpers = Some(false);
+        it.agents.choose(it.session, with.clone());
+        it.write(Kind::Claude, "Hello").unwrap();
+        it.answer().await;
+        assert_eq!(it.starts(), starts + 1);
+        // No program but this one has them.
+        with.agent = Kind::Codex;
+        with.helpers = Some(true);
+        assert_eq!(it.agents.choose(it.session, with).helpers, None);
     }
 
     #[tokio::test]
     async fn another_tool_ends_the_run() {
-        for (kind, tool) in [(Kind::Claude, "Bash"), (Kind::Codex, "commandExecution")] {
+        for (kind, tool) in [
+            (Kind::Claude, "Bash"),
+            (Kind::Codex, "commandExecution"),
+            (Kind::Omp, "bash"),
+            (Kind::Opencode, "bash"),
+        ] {
             let it = Fixture::new();
             it.write(kind, "shell").unwrap();
             let items = it.answer().await;
@@ -1792,7 +2487,9 @@ mod tests {
             assert!(!working);
             assert_eq!(items.last(), Some(&stopped()));
             it.logged(|line| {
-                line["method"] == "turn/interrupt" || line["request"]["subtype"] == "interrupt"
+                line["method"] == "turn/interrupt"
+                    || line["method"] == "session/cancel"
+                    || line["request"]["subtype"] == "interrupt"
             })
             .await;
             it.logged(|line| line == "left").await;
@@ -1805,7 +2502,8 @@ mod tests {
             let log = it.log();
             let last = log.iter().rev().find_map(|line| {
                 let text = line.pointer("/message/content");
-                text.or_else(|| line.pointer("/params/input/0/text"))?
+                text.or_else(|| line.pointer("/params/input/0/text"))
+                    .or_else(|| line.pointer("/params/prompt/0/text"))?
                     .as_str()
             });
             let last = last.unwrap();
@@ -1903,6 +2601,28 @@ mod tests {
         it.write(Kind::Claude, "Hello").unwrap();
         let items = it.answer().await;
         assert_eq!(items.last(), Some(&error("Model 'gone' not found")));
+
+        for kind in [Kind::Omp, Kind::Opencode] {
+            let it = Fixture::new();
+            it.list(kind).await;
+            let lists = it.starts();
+            for (model, effort, answered) in [
+                (Some("toy/new"), Some("high"), "toy/new high"),
+                (Some("toy/new"), Some("low"), "toy/new low"),
+                // It has no such level, and keeps the one the program gives.
+                (Some("toy/plain"), Some("high"), "toy/plain None"),
+                (None, None, "toy/old max"),
+            ] {
+                it.agents.choose(it.session, choice(kind, model, effort));
+                it.write(kind, "Hello").unwrap();
+                assert_eq!(it.answer().await.last(), Some(&agent(answered)));
+            }
+            assert_eq!(it.starts(), lists + 1);
+            it.choose(kind, "gone", None);
+            it.write(kind, "Hello").unwrap();
+            let items = it.answer().await;
+            assert_eq!(items.last(), Some(&error("Model 'gone' not found")));
+        }
     }
 
     #[tokio::test]
@@ -1926,7 +2646,7 @@ mod tests {
                 let kept = it.agents.choose(it.session, wanted).fast;
                 it.write(kind, "Hello").unwrap();
                 match it.answer().await.pop() {
-                    Some(What::Agent { text }) => {
+                    Some(What::Agent { text, .. }) => {
                         (kept, text.ends_with(" fast") || text.ends_with(" priority"))
                     }
                     other => panic!("{other:?}"),
@@ -2028,7 +2748,7 @@ mod tests {
         let it = Fixture::new();
         let folder = it.dir.join("folder");
         let known = it.agents.installed(false, &folder).await;
-        assert_eq!(known.len(), 2);
+        assert_eq!(known.len(), Kind::ALL.len());
         assert!(known.iter().all(|agent| agent.models.is_empty()));
         assert_eq!(
             it.starts(),
@@ -2075,7 +2795,20 @@ mod tests {
                 model("gpt-old", "GPT-OLD", &["medium", "max"], Some("max"), None),
             ]
         );
-        assert_eq!(it.starts(), 2, "a list is kept");
+        for kind in [Kind::Omp, Kind::Opencode] {
+            let listed = it.list(kind).await;
+            assert_eq!(listed.model.as_deref(), Some("toy/old"));
+            let old = &["medium", "max"];
+            assert_eq!(
+                listed.models,
+                [
+                    model("toy/new", "NEW", &["low", "high"], None, None),
+                    model("toy/old", "OLD", old, Some("max"), None),
+                    model("toy/plain", "PLAIN", &[], None, None),
+                ]
+            );
+        }
+        assert_eq!(it.starts(), 4, "a list is kept");
 
         // A program that was updated knows other models.
         for listed in it.agents.programs.lists.lock().unwrap().values_mut() {
@@ -2083,7 +2816,7 @@ mod tests {
             listed.file = None;
         }
         it.list(Kind::Codex).await;
-        assert_eq!(it.starts(), 4, "both are read again");
+        assert_eq!(it.starts(), 8, "each is read again");
 
         // An old list is read again, and stays when that fails.
         for listed in it.agents.programs.lists.lock().unwrap().values_mut() {

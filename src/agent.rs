@@ -1,5 +1,5 @@
 //! The agent that works beside a session: what was said, what it may send,
-//! and the request that waits for the person.
+//! and the requests that wait for the person.
 //!
 //! The agent is a program of its own, and reaches Sniper only through
 //! `sniper-cli mcp`. What it may send is decided here and not in that
@@ -9,6 +9,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Mutex, MutexGuard},
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,7 @@ pub mod hidden;
 mod run;
 
 use acts::{Act, Destination};
-pub use run::{Installed, Model, Place, Turn};
+pub use run::{Installed, Model, Place, Turn, KEPT};
 
 /// The programs the panel can talk to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,10 +34,12 @@ pub use run::{Installed, Model, Place, Turn};
 pub enum Kind {
     Claude,
     Codex,
+    Omp,
+    Opencode,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 2] = [Kind::Claude, Kind::Codex];
+    pub const ALL: [Kind; 4] = [Kind::Claude, Kind::Codex, Kind::Omp, Kind::Opencode];
 
     pub fn parse(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.id() == id)
@@ -46,6 +49,8 @@ impl Kind {
         match self {
             Kind::Claude => "claude",
             Kind::Codex => "codex",
+            Kind::Omp => "omp",
+            Kind::Opencode => "opencode",
         }
     }
 
@@ -53,11 +58,28 @@ impl Kind {
         match self {
             Kind::Claude => "Claude Code",
             Kind::Codex => "Codex",
+            Kind::Omp => "OMP",
+            Kind::Opencode => "OpenCode",
         }
+    }
+
+    /// The name on what it makes in Sniper, as `sniper-cli` gives it.
+    fn actor(self) -> &'static str {
+        match self {
+            Kind::Claude => "Claude",
+            kind => kind.name(),
+        }
+    }
+
+    /// Whether helpers of it can be held to Sniper's tools, and to the turn
+    /// that started them.
+    fn has_helpers(self) -> bool {
+        self == Kind::Claude
     }
 }
 
-/// Which program answers, with which model, how much effort and whether fast.
+/// Which program answers, with which model, how much effort, whether fast and
+/// whether it may start helpers.
 /// What is left out is as the person set it in that program.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
@@ -68,6 +90,8 @@ pub struct Choice {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helpers: Option<bool>,
 }
 
 /// The request a message is about, by its number in History or in Replay's
@@ -101,6 +125,8 @@ pub enum Mode {
     Ask,
     /// Whatever goes to a host in Scope.
     Scope,
+    /// Everything but what is out of Scope and what is risky.
+    Any,
 }
 
 /// Where a request goes, as Scope has it.
@@ -210,6 +236,9 @@ pub enum What {
     /// What the agent answered.
     Agent {
         text: String,
+        /// The seconds the turn took, on the answer that ended it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        took: Option<u64>,
     },
     Step(Step),
     /// A request that waits for the person, or did.
@@ -303,15 +332,9 @@ enum Asked {
     Waits(u64, oneshot::Receiver<Option<Uuid>>),
 }
 
-/// The permission to send one request.
-struct Grant {
-    id: Uuid,
-    /// The person gave it, and not the mode.
-    by_person: bool,
-}
-
 struct Run {
     kind: Kind,
+    helpers: bool,
     /// Names the run on every call it makes. Dropped with it, so what is left
     /// of a stopped run can do nothing.
     token: String,
@@ -324,12 +347,17 @@ struct Conversation {
     mode: Mode,
     choice: Option<Choice>,
     working: bool,
+    /// When the person wrote what it works on.
+    asked_at: Instant,
     items: Vec<Item>,
     /// The last change of anything but the items.
     revision: u64,
     run: Option<Run>,
-    waiting: Option<Waiting>,
-    grant: Option<Grant>,
+    /// The cards that wait: helpers work side by side.
+    waiting: Vec<Waiting>,
+    /// The permissions to send one request each, and whether the person gave
+    /// it and not the mode.
+    grants: HashMap<Uuid, bool>,
     /// What the person said not to ask about again: hosts, which are in small
     /// letters, and kinds of changes, which are not.
     no_ask: HashSet<String>,
@@ -342,11 +370,12 @@ impl Conversation {
             mode,
             choice: None,
             working: false,
+            asked_at: Instant::now(),
             items: Vec::new(),
             revision,
             run: None,
-            waiting: None,
-            grant: None,
+            waiting: Vec::new(),
+            grants: HashMap::new(),
             no_ask: HashSet::new(),
         }
     }
@@ -381,7 +410,7 @@ impl Conversation {
                     .to_string(),
             ),
             (_, Reach::Outside) => Decision::Refuse(request.out_of_scope()),
-            (Mode::Scope, Reach::Inside) => Decision::Send,
+            (Mode::Scope, Reach::Inside) | (Mode::Any, _) => Decision::Send,
             _ if matches!(request.method.as_str(), "GET" | "HEAD")
                 && request.hosts.iter().all(|host| self.no_ask.contains(host)) =>
             {
@@ -398,7 +427,7 @@ impl Conversation {
         if self.mode == Mode::Look {
             return Decision::Refuse(
                 "This session is set to Look only, so nothing is changed or sent. The person can \
-                 choose Ask first below the message box."
+                 choose more above the conversation."
                     .to_string(),
             );
         }
@@ -408,7 +437,9 @@ impl Conversation {
             return Decision::Refuse(going[at].out_of_scope());
         }
         let inside = !going.is_empty() && reaches(Reach::Unset).is_none();
-        if self.mode == Mode::Scope && inside && !act.always_asks {
+        if self.mode == Mode::Scope && inside && !act.always_asks
+            || self.mode == Mode::Any && !act.risky
+        {
             return Decision::Send;
         }
         match act.again {
@@ -419,27 +450,38 @@ impl Conversation {
 
     /// Starts a run, and ends the one before it. The receiver gets what the
     /// person writes, and closes when the run is to end.
-    fn begin(&mut self, kind: Kind, revision: u64) -> (String, mpsc::UnboundedReceiver<Turn>) {
+    fn begin(
+        &mut self,
+        kind: Kind,
+        helpers: bool,
+        revision: u64,
+    ) -> (String, mpsc::UnboundedReceiver<Turn>) {
         self.stop(revision);
         let token = Uuid::new_v4().simple().to_string();
         let (messages, receiver) = mpsc::unbounded_channel();
         self.run = Some(Run {
             kind,
+            helpers,
             token: token.clone(),
             messages,
         });
         (token, receiver)
     }
 
-    /// Ends the run: its process, its token and the request that waits.
+    /// Ends the run: its process, its token and the requests that wait.
     fn stop(&mut self, revision: u64) {
         self.run = None;
-        self.grant = None;
+        self.grants.clear();
         self.working = false;
         self.revision = revision;
-        if let Some(waiting) = self.waiting.take() {
+        for waiting in std::mem::take(&mut self.waiting) {
             self.settle(waiting.item, AskState::Ended, revision);
         }
+    }
+
+    fn take_waiting(&mut self, item: u64) -> Option<Waiting> {
+        let at = self.waiting.iter().position(|card| card.item == item)?;
+        Some(self.waiting.remove(at))
     }
 }
 
@@ -547,7 +589,7 @@ impl Agents {
             conversation.revision = revision;
             // The card would offer what the send then refuses.
             if mode == Mode::Look {
-                if let Some(waiting) = conversation.waiting.take() {
+                for waiting in std::mem::take(&mut conversation.waiting) {
                     conversation.settle(waiting.item, AskState::Skipped, revision);
                     let _ = waiting.answer.send(None);
                 }
@@ -561,7 +603,7 @@ impl Agents {
             sessions
                 .entry(session)
                 .or_insert_with(|| Conversation::new(Mode::default(), revision))
-                .begin(kind, revision)
+                .begin(kind, false, revision)
         })
     }
 
@@ -623,19 +665,13 @@ impl Agents {
             Decision::Refuse(why) => Err(why),
             Decision::Send => {
                 let id = Uuid::new_v4();
-                conversation.grant = Some(Grant {
-                    id,
-                    by_person: false,
-                });
+                conversation.grants.insert(id, false);
                 Ok(Asked::Settled(id))
-            }
-            Decision::Ask if conversation.waiting.is_some() => {
-                Err("Another request waits for the person.".to_string())
             }
             Decision::Ask => {
                 let item = conversation.push(card, revision);
                 let (answer, answered) = oneshot::channel();
-                conversation.waiting = Some(Waiting {
+                conversation.waiting.push(Waiting {
                     item,
                     about,
                     answer,
@@ -679,7 +715,7 @@ impl Agents {
             let Some(conversation) = sessions.get_mut(&session) else {
                 return false;
             };
-            let Some(waiting) = conversation.waiting.take_if(|waiting| waiting.item == item) else {
+            let Some(waiting) = conversation.take_waiting(item) else {
                 return false;
             };
             if matches!(answer, Answer::Skip) {
@@ -691,10 +727,7 @@ impl Agents {
                 conversation.no_ask.extend(waiting.about);
             }
             let id = Uuid::new_v4();
-            conversation.grant = Some(Grant {
-                id,
-                by_person: true,
-            });
+            conversation.grants.insert(id, true);
             conversation.settle(item, AskState::Sent, revision);
             let _ = waiting.answer.send(Some(id));
             true
@@ -741,13 +774,12 @@ impl Agents {
         decide: impl FnOnce(&Conversation) -> Decision,
     ) -> Result<Kind, String> {
         self.change_run(token, |conversation, _| {
-            let taken = conversation
-                .grant
-                .take_if(|held| Some(held.id) == grant)
+            let by_person = grant
+                .and_then(|grant| conversation.grants.remove(&grant))
                 .ok_or("Nothing is sent without asking first.")?;
             match decide(conversation) {
                 Decision::Refuse(why) => Err(why),
-                Decision::Ask if !taken.by_person => {
+                Decision::Ask if !by_person => {
                     Err("The person has to allow this request now. Ask again.".to_string())
                 }
                 _ => Ok(conversation
@@ -813,11 +845,7 @@ impl Drop for ClosesCard<'_> {
         let item = self.item;
         self.agents
             .change_run(self.token, |conversation, revision| {
-                if conversation
-                    .waiting
-                    .take_if(|waiting| waiting.item == item)
-                    .is_some()
-                {
+                if conversation.take_waiting(item).is_some() {
                     conversation.settle(item, AskState::Ended, revision);
                 }
             });
@@ -931,6 +959,10 @@ mod tests {
             (Mode::Scope, &set, "other.example.com", "refuse"),
             (Mode::Scope, &unset, "shop.example.com", "ask"),
             (Mode::Scope, &excluded, "shop.example.com", "refuse"),
+            (Mode::Any, &set, "shop.example.com", "send"),
+            (Mode::Any, &unset, "shop.example.com", "send"),
+            (Mode::Any, &set, "other.example.com", "refuse"),
+            (Mode::Any, &excluded, "shop.example.com", "refuse"),
         ];
         for (mode, scope, host, expected) in table {
             let conversation = Conversation::new(mode, 0);
@@ -965,6 +997,10 @@ mod tests {
             always_asks: true,
             ..act(shop)
         };
+        let risky = Act {
+            risky: true,
+            ..act(&[])
+        };
         for (mode, scope, act, expected) in [
             (Mode::Look, &set, act(&[]), "refuse"),
             (Mode::Look, &set, act(shop), "refuse"),
@@ -978,7 +1014,12 @@ mod tests {
             (Mode::Scope, &set, act(shop), "send"),
             (Mode::Scope, &unset, act(shop), "ask"),
             (Mode::Scope, &set, act(both), "refuse"),
-            (Mode::Scope, &set, scan, "ask"),
+            (Mode::Scope, &set, scan.clone(), "ask"),
+            (Mode::Any, &set, act(&[]), "send"),
+            (Mode::Any, &unset, act(shop), "send"),
+            (Mode::Any, &set, act(both), "refuse"),
+            (Mode::Any, &set, scan, "send"),
+            (Mode::Any, &unset, risky, "ask"),
         ] {
             let conversation = Conversation::new(mode, 0);
             let decision = match conversation.decide_act(&act, scope) {
@@ -1225,6 +1266,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_requests_wait_side_by_side() {
+        let agents = std::sync::Arc::new(Agents::default());
+        let session = Uuid::new_v4();
+        let (token, _messages) = agents.begin(session, Kind::Claude);
+        let unset = scope(&[], &[]);
+        let get = outgoing("GET", "shop.example.com");
+        let ask = || {
+            let (agents, token) = (agents.clone(), token.clone());
+            let (get, unset) = (get.clone(), unset.clone());
+            tokio::spawn(async move { agents.ask(&token, "tab".to_string(), get, &unset).await })
+        };
+        let (first, second) = (ask(), ask());
+        while items(&agents, session).len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert!(agents.answer(session, 2, Answer::Send));
+        assert!(agents.answer(session, 1, Answer::Send));
+        let grants = [first.await.unwrap(), second.await.unwrap()].map(Result::unwrap);
+        for grant in grants {
+            let take = || agents.take_grant(&token, session, Some(grant), &get, &unset);
+            assert!(take().is_ok());
+            assert!(take().is_err(), "each goes once");
+        }
+
+        let (first, second) = (ask(), ask());
+        while items(&agents, session).len() < 4 {
+            tokio::task::yield_now().await;
+        }
+        agents.set_mode(session, Mode::Look);
+        for card in [first, second] {
+            assert!(card.await.unwrap().unwrap_err().contains("skipped"));
+        }
+    }
+
+    #[tokio::test]
     async fn a_card_closes_when_its_asker_is_gone() {
         let agents = std::sync::Arc::new(Agents::default());
         let session = Uuid::new_v4();
@@ -1232,10 +1308,6 @@ mod tests {
         let get = outgoing("GET", "shop.example.com");
         let unset = scope(&[], &[]);
         let (task, card) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
-        let second = agents
-            .ask(&token, "tab".to_string(), get.clone(), &unset)
-            .await;
-        assert!(second.unwrap_err().contains("Another request"));
 
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());

@@ -66,9 +66,10 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
       const body = options && JSON.parse(options.body);
       calls.push(body ? [url, body] : url);
       const why = refuse[url];
-      return { ok: !why, text: async () => why || "", json: async () => (url.startsWith("/api/agent/choice") ? { agent: body.agent, model: body.model, effort: body.effort, fast: body.fast } : agents) };
+      return { ok: !why, text: async () => why || "", json: async () => (url.startsWith("/api/agent/choice") ? { agent: body.agent, model: body.model, effort: body.effort, fast: body.fast, helpers: body.helpers } : agents) };
     },
     async save(tab) { calls.push(tab ? "save " + tab : "save"); },
+    async copy(text) { if (refuse.copy) throw new Error(refuse.copy); calls.push("copy " + text); },
     fail: (error) => failures.push(error.message),
     menu: (anchor, sections) => menus.push(sections),
     pick: (anchor, programs) => picks.push(programs),
@@ -542,6 +543,60 @@ test("Fast is offered where the model has it, and is on only when the person cho
   const own = fixture({ agents });
   await own.controller.start();
   assert.equal(label(own), "Medium · Fast");
+});
+
+test("the answer that ends a turn can be copied, and says how long the turn took", async () => {
+  const f = fixture();
+  const done = () => f.get("agentLog").all((node) => node.className === "agent-done");
+  f.say([{ id: 1, kind: "you", text: "Look" }, { id: 2, kind: "agent", text: "Looking" }, { id: 3, kind: "agent", text: "It is **open**" }]);
+  assert.equal(done().length, 0, "not while it works");
+  for (const [took, label] of [[0, "0s"], [49, "49s"], [192, "3m 12s"], [3870, "1h 4m"]]) {
+    f.say([{ id: 3, kind: "agent", text: "It is **open**", took }], { working: false });
+    assert.deepEqual(done().map((node) => node.textContent), [label]);
+  }
+  const [copy] = done()[0].children;
+  assert.equal(copy.attributes["aria-label"], "Copy");
+  copy.fire("click");
+  await settle();
+  assert.deepEqual(f.calls, ["copy It is **open**"], "as the agent wrote it");
+  assert.ok(copy.classList.contains("is-copied"));
+
+  const refused = fixture({ refuse: { copy: "Not allowed" } });
+  refused.say([{ id: 1, kind: "agent", text: "Hi", took: 1 }], { working: false });
+  refused.get("agentLog").all((node) => node.className === "agent-copy")[0].fire("click");
+  await settle();
+  assert.deepEqual(refused.failures, ["Not allowed"]);
+});
+
+test("subagents are switched where the program has them", async () => {
+  const agents = structuredClone(AGENTS);
+  agents.agents[0].helpers = true;
+  const f = fixture({ agents });
+  await f.controller.start();
+  const menu = async () => {
+    f.get("agentMode").fire("click");
+    await settle();
+    return f.menus.at(-1).map(({ label, rows }) => [label, ...rows.map((row) => (row.on ? "✓ " : "") + row.label)]);
+  };
+  const may = ["The agent may", "Look only", "✓ Ask before sending", "Send in Scope", "Ask before risky changes"];
+  assert.deepEqual(await menu(), [may, ["Subagents", "✓ Off", "On"]]);
+  f.menus.at(-1)[1].rows[1].pick();
+  await settle();
+  assert.deepEqual(f.posts(), [["/api/agent/choice", { session_id: "s1", agent: "claude", helpers: true }]]);
+  assert.deepEqual((await menu())[1], ["Subagents", "Off", "✓ On"]);
+  f.menus.at(-1)[0].rows[3].pick();
+  await settle();
+  assert.deepEqual(f.posts().at(-1), ["/api/agent/settings", { session_id: "s1", mode: "any" }]);
+  f.say([], { choice: { agent: "codex" } });
+  assert.deepEqual(await menu(), [may]);
+});
+
+test("every program the panel can name has a glyph", () => {
+  const rust = fs.readFileSync(path.join(__dirname, "../src/agent.rs"), "utf8").replace(/\r\n/g, "\n");
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").toLowerCase();
+  const ids = [...rust.match(/pub fn id\(self\)[^]*?\n    \}/)[0].matchAll(/=> "(\w+)"/g)].map(([, id]) => id);
+  assert.equal(ids.length, 4);
+  for (const id of ids) assert.match(css, new RegExp(`\\[data-actor="${id}" i\\] \\{\\s*--actor-glyph`), id);
 });
 
 test("what comes next is offered after a turn that sent something", async () => {

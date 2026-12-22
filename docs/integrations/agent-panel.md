@@ -1,12 +1,17 @@
 # Agent panel
 
-The panel runs the Claude Code or Codex on your computer beside a session. You
-ask about the traffic or say what to do, and it reads History, sends the requests
-you allow and uses the rest of Sniper for you.
+The panel runs a coding agent that is on your computer beside a session. You ask
+about the traffic or say what to do, and it reads History, sends the requests you
+allow and uses the rest of Sniper for you.
 
-Install [Claude Code](https://claude.com/claude-code) or
-[Codex](https://developers.openai.com/codex/cli) and sign in to it first. The
-speech bubble in the top bar opens the panel. With neither program installed
+Install one of these and sign in to it first:
+
+- [Claude Code](https://claude.com/claude-code)
+- [Codex](https://developers.openai.com/codex/cli)
+- [OMP](https://omp.sh)
+- [OpenCode](https://opencode.ai)
+
+The speech bubble in the top bar opens the panel. With none of them installed
 there is no button.
 
 ## Asking
@@ -17,9 +22,10 @@ Shift+Enter starts a new line. A line such as *Sent GET /orders/1002 200* opens
 that request in History, and *Changed Scope* opens Scope.
 
 What you write while the agent works goes when it is done. Esc in the field, or
-the square button, stops it.
+the square button, stops it. Under a finished answer is a button that copies it
+and the time it took.
 
-The model and the effort are under the field. The model's button lists both
+The model and the effort are under the field. The model's button lists the
 programs with their models, and typing searches them all. The lists come from the
 programs themselves: a model that is missing there comes with an update of the
 program (`claude update`). Until you choose, it uses what you have set in the
@@ -32,6 +38,11 @@ has it, and **Medium · Fast** on the button says that it is on. It is on when y
 choose it for a session, or when you have it on in the program, and other
 sessions do not take it over. When Claude Code cannot answer fast, because of
 your plan for one, the panel says so and the answer comes at standard speed.
+
+**Subagents**, in the menu above the conversation, lets Claude Code give parts of
+the work to helpers that work at the same time. They have the same tools and the
+same limits, and use up your plan sooner. It is off until you turn it on for a
+session. The other programs have no such switch.
 
 ## What it can do
 
@@ -62,6 +73,7 @@ another session. For those it tells you that you can, in the app.
 | **Look only** | Never | Never | Never |
 | **Ask before sending** (default) | Asks | Asks | Never |
 | **Send in Scope** | Sends | Asks | Never |
+| **Ask before risky changes** | Sends | Sends | Never |
 
 A request that waits is a card with the address and the request. **Edit** opens
 its Replay tab, and **Send** sends what the tab holds then. **Don't ask again**
@@ -76,6 +88,15 @@ Fuzzer, a sequence, a scan and Recon: all of them have to go where the agent may
 send. A scan and Recon show a card in **Send in Scope** too. **Stop** ends the
 program's run, and nothing is sent after it.
 
+**Ask before risky changes** shows no card for a send, a scan or most changes.
+With no Scope set, the agent can send to any host. A card still comes for what
+moves traffic to another place, and for what deletes: a page the agent reads could
+try to talk it into either.
+
+- Scope, the upstream proxy, Replace rules, TCP listeners and the OAST server
+- Deleting requests, sessions, rules or sequences, and how many requests History
+  keeps
+
 ## What leaves your computer
 
 What the agent reads goes to the company behind its model, under your account
@@ -86,6 +107,10 @@ whether two requests had the same one.
 **The rest of a URL or a body is sent as it is**, personal data included. So is a
 token that no header in the session has carried, that is shorter than 16
 characters, or that is written another way, such as percent-encoded.
+
+Sniper keeps the conversation until you quit. OMP and OpenCode also save each
+one, so Sniper has OpenCode delete it and removes OMP's file when the program
+ends. If Sniper is killed, OpenCode's copy stays in its list of sessions.
 
 The provider's rules apply too: a model can refuse security work. If your OpenAI
 account has Daybreak and it is on in Codex, the models that it covers show it

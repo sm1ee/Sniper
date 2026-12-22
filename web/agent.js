@@ -1,12 +1,17 @@
 (function (root) {
   "use strict";
-  const MODES = [["look", "Look only"], ["ask", "Ask before sending"], ["scope", "Send in Scope"]];
+  const MODES = [["look", "Look only"], ["ask", "Ask before sending"], ["scope", "Send in Scope"], ["any", "Ask before risky changes"]];
   const EFFORTS = { xhigh: "Extra high" };
   // Offered after a turn that sent something.
   const NEXT = ["Write up as finding", "Check other endpoints"];
   // Characters of a request in its card; the Replay tab has the rest.
   const CARD_TEXT = 6000;
 
+  const duration = (seconds) => {
+    const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60;
+    if (hours) return `${hours}h ${minutes}m`;
+    return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+  };
   const effortLabel = (level) => EFFORTS[level] || level.charAt(0).toUpperCase() + level.slice(1);
 
   // The agent's words as nodes. They can repeat captured traffic, so nothing
@@ -192,12 +197,29 @@
       entry.node.replaceChildren(...parts);
     }
 
+    // Below the answer a turn ended with: the text as the agent wrote it, and
+    // how long the person waited for it.
+    function doneLine(item) {
+      const copy = button("agent-copy", "", async () => {
+        try {
+          await app.copy(item.text);
+        } catch (error) {
+          return app.fail(error);
+        }
+        copy.classList.toggle("is-copied", true);
+        root.setTimeout(() => copy.classList.toggle("is-copied", false), 1500);
+      });
+      copy.title = "Copy";
+      copy.setAttribute("aria-label", "Copy");
+      return make("div", "agent-done", [copy, make("span", "", duration(item.took))]);
+    }
+
     function draw(entry) {
       const { item, node } = entry;
       if (["ask", "allow"].includes(item.kind)) return drawCard(entry);
       node.className = "agent-" + item.kind;
       if (item.kind === "agent") {
-        node.replaceChildren(...prose(item.text, make));
+        node.replaceChildren(...prose(item.text, make), ...(item.took === undefined ? [] : [doneLine(item)]));
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
         node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
       } else {
@@ -454,10 +476,17 @@
     }
 
     toggle.addEventListener("click", () => open(!isOpen()));
-    const modeMenu = () => [{
-      label: "The agent may",
-      rows: MODES.map(([key, label]) => ({ label, on: key === mode, pick: () => tell("settings", { mode: key }) })),
-    }];
+    function modeMenu() {
+      const may = {
+        label: "The agent may",
+        rows: MODES.map(([key, label]) => ({ label, on: key === mode, pick: () => tell("settings", { mode: key }) })),
+      };
+      if (!chosenAgent()?.helpers) return [may];
+      const row = (label, helpers) => ({
+        label, on: helpers === !!chosen().helpers, pick: () => choose({ ...chosen(), agent: chosenAgent().id, helpers }),
+      });
+      return [may, { label: "Subagents", rows: [row("Off", false), row("On", true)] }];
+    }
     const moreMenu = () => [{ rows: [{ label: "New conversation", pick: () => tell("new") }] }];
     for (const [id, sections] of [["agentMode", modeMenu], ["agentMore", moreMenu], ["agentEffort", effortMenu]]) {
       $(id).addEventListener("click", (event) => {

@@ -1535,6 +1535,48 @@ summary {
   background: var(--panel-code);
 }
 
+.agent-done {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-dim);
+  font-size: var(--font-xs);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.agent-copy {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-left: -5px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+}
+
+.agent-copy:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+
+.agent-copy::before {
+  --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M6.8 5.5h5.4a1.3 1.3 0 0 1 1.3 1.3v5.4a1.3 1.3 0 0 1-1.3 1.3H6.8a1.3 1.3 0 0 1-1.3-1.3V6.8a1.3 1.3 0 0 1 1.3-1.3zM3.5 10.5a1 1 0 0 1-1-1V3.8a1.3 1.3 0 0 1 1.3-1.3h5.7a1 1 0 0 1 1 1' fill='none' stroke='black' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  content: "";
+  width: 14px;
+  height: 14px;
+  background: currentColor;
+  -webkit-mask: var(--glyph) center / contain no-repeat;
+  mask: var(--glyph) center / contain no-repeat;
+}
+
+.agent-copy.is-copied::before {
+  --glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 8.5l3.2 3.2L13 5' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
 .agent-table {
   overflow-x: auto;
 }
@@ -1937,7 +1979,7 @@ summary {
   font-size: var(--font-2xs);
 }
 
-.session-actor:is([data-actor="Claude" i], [data-actor="Codex" i]) {
+.session-actor:is([data-actor="Claude" i], [data-actor="Codex" i], [data-actor="OMP" i], [data-actor="OpenCode" i]) {
   display: inline-block;
   width: 1em;
   height: 1em;
@@ -1947,7 +1989,7 @@ summary {
   mask: var(--actor-glyph) center / contain no-repeat;
 }
 
-.session-actor:is([data-actor="Claude" i], [data-actor="Codex" i])::before {
+.session-actor:is([data-actor="Claude" i], [data-actor="Codex" i], [data-actor="OMP" i], [data-actor="OpenCode" i])::before {
   content: none;
 }
 
@@ -6365,12 +6407,12 @@ body.pane-resizing-y {
   font-size: var(--font-2xs);
 }
 
-/* Claude and Codex show as a one-colour glyph in the name's colour, the way a
+/* These programs show as a one-colour glyph in the name's colour, the way a
    menu bar icon takes the bar's; any other name stays text. The glyphs are
-   generic shapes, not the vendors' logos: both brands' guidelines forbid using
-   or recolouring their marks without permission. The spark names Claude, it is
+   generic shapes, not the vendors' logos: brand guidelines forbid using or
+   recolouring their marks without permission. The spark names Claude, it is
    not a sign for AI. */
-.replay-tab-button:is([data-actor="Claude" i], [data-actor="Codex" i])::before {
+.replay-tab-button:is([data-actor="Claude" i], [data-actor="Codex" i], [data-actor="OMP" i], [data-actor="OpenCode" i])::before {
   display: inline-block;
   width: 1em;
   height: 1em;
@@ -6394,6 +6436,14 @@ body.pane-resizing-y {
   --actor-glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.5 4l4 4-4 4M8 12h5.5' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
+[data-actor="OMP" i] {
+  --actor-glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.5 4h11M5.5 4v8.5M10.5 4v6.5a2 2 0 0 0 2 2' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+[data-actor="OpenCode" i] {
+  --actor-glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M5.5 4l-4 4 4 4M10.5 4l4 4-4 4' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
 .replay-tab-button[data-actor="Claude" i]::before {
   content: "";
   content: "" / "Opened by Claude";
@@ -6402,6 +6452,16 @@ body.pane-resizing-y {
 .replay-tab-button[data-actor="Codex" i]::before {
   content: "";
   content: "" / "Opened by Codex";
+}
+
+.replay-tab-button[data-actor="OMP" i]::before {
+  content: "";
+  content: "" / "Opened by OMP";
+}
+
+.replay-tab-button[data-actor="OpenCode" i]::before {
+  content: "";
+  content: "" / "Opened by OpenCode";
 }
 
 /* A tab of the person's that sniper-cli changed since they last looked at it. */

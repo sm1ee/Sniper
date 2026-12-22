@@ -8819,6 +8819,7 @@ async fn last_agent_choice(state: &AppState, agents: &[Installed]) -> Option<Cho
                 model: None,
                 effort: None,
                 fast: None,
+                helpers: None,
             })
         })
 }
@@ -11853,6 +11854,58 @@ mod tests {
             detail,
             "− shop.example.com\nEvery host counts as in scope then.\n"
         );
+    }
+
+    #[tokio::test]
+    async fn what_is_risky_is_asked_about_when_nothing_else_is() {
+        let it = AgentActs::new("sniper-route-agent-any").await;
+        it.state.agents.set_mode(it.session, Mode::Any);
+        let settings = |mut body: serde_json::Value| {
+            body["session_id"] = serde_json::json!(it.session);
+            body
+        };
+        let intercept = settings(serde_json::json!({ "intercept_enabled": true }));
+        let (status, text) = it.at_once("POST", "/api/runtime", intercept).await;
+        assert_eq!(status, 200, "{text}");
+        for change in [
+            serde_json::json!({ "scope_patterns": ["shop.example.com"] }),
+            serde_json::json!({ "excluded_scope_patterns": ["static.example.com"] }),
+            serde_json::json!({ "block_out_of_scope": true }),
+            serde_json::json!({ "upstream_insecure": true }),
+            serde_json::json!({ "upstream_bypass_hosts": ["shop.example.com"] }),
+            // Among other settings it is one as well.
+            serde_json::json!({ "scope_patterns": ["a.example.com"], "intercept_enabled": false }),
+        ] {
+            let (_, _, status, _) = it
+                .asked(
+                    "POST",
+                    "/api/runtime",
+                    settings(change),
+                    super::Answer::Skip,
+                )
+                .await;
+            assert_eq!(status, 403);
+        }
+        let of_session = format!("?session_id={}", it.session);
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/match-replace",
+                settings(serde_json::json!({ "rules": [{
+                    "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+                    "target": "any", "search": "a", "replace": "b", "regex": false,
+                    "case_sensitive": false,
+                }] })),
+            ),
+            (
+                "DELETE",
+                &*format!("/api/transactions{of_session}"),
+                serde_json::Value::Null,
+            ),
+        ] {
+            let (_, _, status, _) = it.asked(method, path, body, super::Answer::Skip).await;
+            assert_eq!(status, 403);
+        }
     }
 
     #[tokio::test]
