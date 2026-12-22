@@ -84,6 +84,10 @@ function loadFunctions(names, globals = {}) {
   // The lists read on a timer write their rows through one function.
   const rowWriters = ["renderFindings", "renderFindingsVirtual", "renderOastCallbacks", "renderIntercepts", "renderResponseIntercepts"];
   if (names.some(name => rowWriters.includes(name)) && !("writeRows" in globals)) names = [...new Set([...names, "writeRows"])];
+  // The Settings form is filled through one function, which knows what was typed.
+  if (names.some(name => ["renderProxySettings", "renderOastSettingsControls"].includes(name))) {
+    names = [...new Set([...names, "fillProxySetting"])];
+  }
   // The two Intercept queues say when each message was held.
   if (names.some(name => ["renderIntercepts", "renderResponseIntercepts"].includes(name)) && !("formatHeldTime" in globals)) {
     names = [...new Set([...names, "formatHeldTime"])];

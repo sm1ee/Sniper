@@ -150,6 +150,12 @@ test('a failed history read still connects the new session: its stream, its agen
   assert.deepEqual(read, ['loadIntercepts', 'loadInterceptRules', 'loadWebsockets', 'loadTargetSiteMap']);
 });
 
+test('a switch lets the new session fill every Capture setting, typed in or not', async () => {
+  const f = fixture(); f.state.proxySettingsFilled = new Map([[{ value: 'typed for the old session' }, { key: 'value', value: '' }]]);
+  const { pending } = await f.begin(); assert.equal(f.state.proxySettingsFilled, null);
+  f.succeed(0, f.snapshot()); await pending;
+});
+
 test('retired pre-load callbacks cannot change newly loaded destination', async () => {
   const f = fixture(), old = f.cv(), payload = f.els.fuzzerPayloadsEditor;
   const listeners = old.view.state.facet(CM.EditorView.updateListener);

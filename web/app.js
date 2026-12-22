@@ -677,6 +677,7 @@ const state = {
   fuzzerRunToken: 0,
   fuzzerResultsWorkflow: null,
   oastTokenClearPending: false,
+  proxySettingsFilled: null,
   _cachedVisibleEntries: null,
   _cachedVisibleEntriesKey: "",
   _visibleEntriesSearchCache: null,
@@ -2088,6 +2089,7 @@ function bindEvents() {
   });
   onClickWithProgress(els.reloadProxySettingsButton, () => {
     state.oastTokenClearPending = false;
+    state.proxySettingsFilled = null;
     return loadSettings()
       .then(renderProxySettings)
       .catch((error) => console.error(error));
@@ -3349,7 +3351,6 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
   if (previousActiveSessionId !== currentSessionId()) resetFindingsUiState();
   if (typeof reconController !== "undefined") reconController?.syncSession();
   if (typeof templatesController !== "undefined") templatesController?.syncSession();
-  state.oastTokenClearPending = false;
   // Sync intercept scope pill with server state
   const interceptScopePill = document.getElementById("interceptInScopeToggle");
   if (interceptScopePill) {
@@ -5957,6 +5958,7 @@ function resetSessionScopedUiState() {
   state.targetSiteMap = [];
   if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.reset();
   resetOastUiState();
+  state.proxySettingsFilled = null;
   state.targetScopeDraft = "";
   state.targetScopeExcludeDraft = "";
   state.targetScopeDirty = false;
@@ -17563,6 +17565,18 @@ function renderHistoryRetentionSettings() {
   els.historyRetentionStatus.textContent = parts.join(" ");
 }
 
+// Puts a saved value in a field of the Settings form. A field that no longer
+// holds what was last put in it was changed here, and keeps the change until it
+// is saved or reverted, or the window shows another session.
+function fillProxySetting(input, saved) {
+  if (!input) return;
+  const filled = state.proxySettingsFilled ||= new Map();
+  const key = typeof saved === "boolean" ? "checked" : "value";
+  if (filled.has(input) && input[key] !== filled.get(input).value && input[key] !== saved) return;
+  if (input[key] !== saved) input[key] = saved;
+  filled.set(input, { key, value: input[key] });
+}
+
 function renderProxySettings() {
   if (els.upstreamPeerSection) renderUpstreamPeerSettings();
   if (els.historyRetentionSection) renderHistoryRetentionSettings();
@@ -17580,28 +17594,19 @@ function renderProxySettings() {
   const startup = state.settings.startup;
   const chain = state.runtime.upstream_proxy || {};
   state.proxySettingsShown = proxySettingsFromRuntime(state.runtime);
-  document.getElementById("proxyChainEnabled").checked = Boolean(chain.enabled);
+  fillProxySetting(document.getElementById("proxyChainEnabled"), Boolean(chain.enabled));
   for (const [id, key] of [["proxyChainUrl", "url"], ["proxyChainUsername", "username"], ["proxyChainPassword", "password"]]) {
-    const input = document.getElementById(id);
-    if (document.activeElement !== input) input.value = chain[key] || "";
+    fillProxySetting(document.getElementById(id), chain[key] || "");
   }
-  els.proxySettingIntercept.checked = Boolean(state.runtime.intercept_enabled);
-  els.proxySettingWebsocketCapture.checked = Boolean(state.runtime.websocket_capture_enabled);
-  els.proxySettingUpstreamInsecure.checked = state.runtime.upstream_insecure !== false;
-  if (document.activeElement !== els.proxySettingScopePatterns) {
-    els.proxySettingScopePatterns.value = (state.runtime.scope_patterns || []).join("\n");
-  }
-  if (document.activeElement !== els.proxySettingPassthroughHosts) {
-    els.proxySettingPassthroughHosts.value = (state.runtime.passthrough_hosts || []).join("\n");
-  }
-  if (document.activeElement !== els.proxyChainBypassHosts) {
-    els.proxyChainBypassHosts.value = (state.runtime.upstream_bypass_hosts || []).join("\n");
-  }
-  if (startup && document.activeElement !== els.proxySettingBindHost) {
-    els.proxySettingBindHost.value = startup.proxy_bind_host;
-  }
-  if (startup && document.activeElement !== els.proxySettingPort) {
-    els.proxySettingPort.value = String(startup.proxy_port);
+  fillProxySetting(els.proxySettingIntercept, Boolean(state.runtime.intercept_enabled));
+  fillProxySetting(els.proxySettingWebsocketCapture, Boolean(state.runtime.websocket_capture_enabled));
+  fillProxySetting(els.proxySettingUpstreamInsecure, state.runtime.upstream_insecure !== false);
+  fillProxySetting(els.proxySettingScopePatterns, (state.runtime.scope_patterns || []).join("\n"));
+  fillProxySetting(els.proxySettingPassthroughHosts, (state.runtime.passthrough_hosts || []).join("\n"));
+  fillProxySetting(els.proxyChainBypassHosts, (state.runtime.upstream_bypass_hosts || []).join("\n"));
+  if (startup) {
+    fillProxySetting(els.proxySettingBindHost, startup.proxy_bind_host);
+    fillProxySetting(els.proxySettingPort, String(startup.proxy_port));
   }
   els.proxySettingsProxyAddr.textContent = state.settings.proxy_addr;
   els.proxySettingsNextProxyAddr.textContent = startup?.proxy_addr || state.settings.proxy_addr;
@@ -17709,17 +17714,14 @@ function renderOastSettingsControls(options = {}) {
   const oastUrlHint = document.getElementById("oastServerUrlHint");
   const oastTokenField = document.getElementById("oastTokenField");
   const tokenConfigured = state.runtime.oast_token === OAST_TOKEN_REDACTION;
-  if (hydrateValues && oastEnabled) oastEnabled.checked = Boolean(state.runtime.oast_enabled);
-  if (hydrateValues && oastProvider && document.activeElement !== oastProvider) {
-    oastProvider.value = state.runtime.oast_provider || "custom";
+  if (hydrateValues) {
+    fillProxySetting(oastEnabled, Boolean(state.runtime.oast_enabled));
+    fillProxySetting(oastProvider, state.runtime.oast_provider || "custom");
+    fillProxySetting(oastUrl, state.runtime.oast_server_url || "");
+    fillProxySetting(oastToken, "");
+    fillProxySetting(oastInterval, String(state.runtime.oast_polling_interval_secs || 5));
   }
-  if (hydrateValues && oastUrl && document.activeElement !== oastUrl) oastUrl.value = state.runtime.oast_server_url || "";
-  if (hydrateValues && oastToken && document.activeElement !== oastToken) {
-    oastToken.value = "";
-    oastToken.placeholder = tokenConfigured
-      ? "Token configured; leave blank to keep it"
-      : "Optional token";
-  } else if (oastToken) {
+  if (oastToken) {
     oastToken.placeholder = tokenConfigured
       ? "Token configured; leave blank to keep it"
       : "Optional token";
@@ -17733,9 +17735,6 @@ function renderOastSettingsControls(options = {}) {
     els.proxySettingOastTokenHint.textContent = state.oastTokenClearPending
       ? "Token will be cleared when settings are saved."
       : "";
-  }
-  if (hydrateValues && oastInterval && document.activeElement !== oastInterval) {
-    oastInterval.value = state.runtime.oast_polling_interval_secs || 5;
   }
   // Update UI based on provider
   const prov = oastProvider?.value || state.runtime.oast_provider || "custom";
@@ -22756,6 +22755,9 @@ async function toggleIntercept() {
 
 async function saveProxySettings() {
   const sessionId = currentSessionId();
+  // Accepted, these are what the form was filled with. What is typed while the
+  // save runs is not part of it.
+  const submitted = new Map([...(state.proxySettingsFilled || [])].map(([input, { key }]) => [input, { key, value: input[key] }]));
   const scopePatterns = els.proxySettingScopePatterns.value
     .split("\n")
     .map((line) => line.trim())
@@ -22842,7 +22844,6 @@ async function saveProxySettings() {
     runtimeUpdate.oast_token = oastTokenValue;
   }
 
-  const tokenWillBeUpdated = Object.prototype.hasOwnProperty.call(runtimeUpdate, "oast_token");
   let startupResult = currentStartup;
   if (startupChanged) {
     const startupResponse = await fetch("/api/startup-settings", {
@@ -22878,7 +22879,7 @@ async function saveProxySettings() {
         console.error(reloadError);
       }
     }
-    throw new Error(message);
+    throw new Error(startupChanged ? `The listen address was saved, but the other settings were not. ${message}`.trim() : message);
   }
   const runtimeResult = await runtimeResponse.json();
   if (sessionId !== currentSessionId()) {
@@ -22887,6 +22888,7 @@ async function saveProxySettings() {
   if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.scopeChanged?.(state.runtime, runtimeResult);
   state.runtime = runtimeResult;
   state.oastTokenClearPending = false;
+  state.proxySettingsFilled = submitted;
   if (startupResult) {
     state.settings.startup = startupResult;
   }
@@ -22901,12 +22903,6 @@ async function saveProxySettings() {
 
   renderInterceptStatus();
   renderProxySettings();
-  if (tokenWillBeUpdated) {
-    const oastTokenInput = document.getElementById("proxySettingOastToken");
-    if (oastTokenInput) {
-      oastTokenInput.value = "";
-    }
-  }
   invalidateVisibleEntriesCache();
   scheduleRefresh();
   return startupResult;

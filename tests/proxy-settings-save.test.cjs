@@ -234,3 +234,116 @@ test("a rebind redraws what prints the proxy's port, with the listener up", asyn
   assert.equal(f.posts[0].url, "/api/startup-settings");
   assert.deepEqual(drawn, [["127.0.0.1:8090", true]]);
 });
+
+// The production loader and Save over a server that keeps what it accepts and
+// refuses an upstream proxy with credentials in its address.
+function serverFixture() {
+  const f = fixture();
+  const REFUSED = "Proxy address must be http://host:port; enter credentials separately";
+  const server = { ...f.state.settings, runtime: { ...f.state.runtime, oast_token: "********" }, active_session: { id: "s-1" }, proxy_online: true };
+  const other = loadFunctions(["loadSettings", "_applySettings", "renderProxySettings", "renderOastSettingsControls", "proxySettingsFromRuntime",
+    "saveProxySettings", "syncCaptureSettingsForm", "proxySettingsDirty", "proxySettingsFormValues", "postRuntimeSettings", "currentSessionId",
+    "strictIntegerInRange", "isValidIpLiteral", "normalizeIpLiteralForSettings", "validateOastServerUrlForSettings"], {
+    ...Object.fromEntries(["renderUpstreamPeerSettings", "renderHistoryRetentionSettings", "renderInterceptStatus", "invalidateVisibleEntriesCache",
+      "scheduleRefresh", "syncHttpCapturePill", "updateProxyStatusIndicator", "updateRemoteUiIndicator", "renderDashboard", "renderSessionFeed",
+      "resetFindingsUiState"].map(name => [name, () => {}])),
+    state: f.state, els: f.c.els, document: f.document, localStorage: { getItem: () => null }, OAST_TOKEN_REDACTION: "********",
+    formatSize: String, formatTimestamp: String, escapeHtml: String, expectedActiveSessionIdForWrite: (id) => id,
+    sessionQueryPath: (path) => path, URL, WorkspaceSessionMismatchError: class extends Error {},
+    fetch: async (url, init) => {
+      if (!init) return { ok: true, json: async () => structuredClone(server) };
+      const body = JSON.parse(init.body);
+      f.posts.push({ url, body });
+      if (url === "/api/startup-settings") {
+        const { proxy_bind_host, proxy_port } = body, proxy_addr = `${proxy_bind_host}:${proxy_port}`;
+        server.startup = { proxy_bind_host, proxy_port, proxy_addr, active_proxy_addr: proxy_addr, rebound: true };
+        return { ok: true, json: async () => structuredClone(server.startup) };
+      }
+      if (body.upstream_proxy?.url.includes("@")) return { ok: false, text: async () => REFUSED };
+      const { session_id, expected_active_session_id, ...changes } = body;
+      if ("oast_token" in changes) changes.oast_token &&= "********";
+      await f.saving?.();
+      Object.assign(server.runtime, changes);
+      return { ok: true, json: async () => structuredClone(server.runtime) };
+    },
+  });
+  Object.assign(f, { c: other, server, REFUSED });
+  f.value = (id) => f.element(id).value;
+  const start = appSource.indexOf("  onClickWithProgress(els.reloadProxySettingsButton");
+  other.onClickWithProgress = (_button, action) => { f.revert = action; };
+  vm.runInContext(appSource.slice(start, appSource.indexOf("  const captureSettings =", start)), other);
+  return f;
+}
+
+test("a refused save keeps everything that was typed", async () => {
+  const f = serverFixture(); await f.c.loadSettings();
+  f.element("proxySettingScopePatterns").value = "app.example.com\napi.example.com\n";
+  f.element("proxySettingPassthroughHosts").value = "pinned.example.com";
+  f.element("proxyChainEnabled").checked = true;
+  f.element("proxyChainUrl").value = "http://user:pass@proxy.example.com:3128";
+  f.element("proxySettingOastInterval").value = "9";
+  f.state.oastTokenClearPending = true;
+  await assert.rejects(f.c.saveProxySettings(), { message: f.REFUSED });
+  assert.equal(f.value("proxySettingScopePatterns"), "app.example.com\napi.example.com\n");
+  assert.equal(f.value("proxySettingPassthroughHosts"), "pinned.example.com");
+  assert.equal(f.element("proxyChainEnabled").checked, true);
+  assert.equal(f.value("proxyChainUrl"), "http://user:pass@proxy.example.com:3128");
+  assert.equal(f.value("proxySettingOastInterval"), "9");
+  assert.equal(f.state.oastTokenClearPending, true, "Clear is a change as well");
+  assert.equal(f.c.proxySettingsDirty(), true, "Save and Revert stay");
+  // Corrected and saved, the form shows what the server keeps.
+  f.element("proxyChainUrl").value = "http://proxy.example.com:3128";
+  await f.c.saveProxySettings();
+  assert.equal(f.value("proxySettingScopePatterns"), "app.example.com\napi.example.com");
+  assert.deepEqual(f.server.runtime.passthrough_hosts, ["pinned.example.com"]);
+  assert.equal(f.server.runtime.oast_token, "");
+  assert.equal(f.c.proxySettingsDirty(), false);
+});
+
+test("a save that is refused in part says which part was saved", async () => {
+  const f = serverFixture(); await f.c.loadSettings();
+  f.element("proxySettingPort").value = "8090";
+  f.element("proxyChainUrl").value = "http://user:pass@proxy.example.com:3128";
+  await assert.rejects(f.c.saveProxySettings(), (error) => {
+    assert.match(error.message, /listen address was saved/);
+    assert.ok(error.message.endsWith(f.REFUSED), error.message);
+    return true;
+  });
+  assert.equal(f.value("proxySettingPort"), "8090");
+  assert.equal(f.value("proxyChainUrl"), "http://user:pass@proxy.example.com:3128");
+  f.element("proxyChainUrl").value = "";
+  assert.equal(f.c.proxySettingsDirty(), false, "the saved address is no longer a change");
+  // It is saved once: a later change elsewhere is shown, not put back.
+  f.server.startup = { ...f.server.startup, proxy_port: 9000 };
+  await f.c.loadSettings();
+  assert.equal(f.value("proxySettingPort"), "9000");
+});
+
+test("a new read of the settings keeps what was typed and shows what others changed", async () => {
+  const f = serverFixture(); await f.c.loadSettings();
+  f.element("proxySettingScopePatterns").value = "typed.example.com";
+  f.element("proxySettingUpstreamInsecure").checked = false;
+  Object.assign(f.server.runtime, { intercept_enabled: true, passthrough_hosts: ["agent.example.com"], scope_patterns: ["other.example.com"] });
+  await f.c.loadSettings();
+  assert.equal(f.value("proxySettingScopePatterns"), "typed.example.com");
+  assert.equal(f.element("proxySettingUpstreamInsecure").checked, false);
+  assert.equal(f.element("proxySettingIntercept").checked, true);
+  assert.equal(f.value("proxySettingPassthroughHosts"), "agent.example.com");
+  await f.c.saveProxySettings();
+  const { session_id, expected_active_session_id, ...sent } = f.posts[0].body;
+  assert.deepEqual(sent, { upstream_insecure: false, scope_patterns: ["typed.example.com"] });
+});
+
+test("Revert drops what was typed, and typing during a save is not part of it", async () => {
+  const f = serverFixture(); await f.c.loadSettings();
+  f.element("proxySettingScopePatterns").value = "typed.example.com"; f.element("proxySettingPort").value = "8090";
+  await f.revert();
+  assert.equal(f.value("proxySettingScopePatterns"), "app.example.com"); assert.equal(f.value("proxySettingPort"), "8080");
+  assert.equal(f.c.proxySettingsDirty(), false);
+  f.element("proxySettingScopePatterns").value = "saved.example.com";
+  f.saving = () => { f.element("proxySettingPassthroughHosts").value = "later.example.com"; };
+  await f.c.saveProxySettings();
+  assert.deepEqual(f.server.runtime.scope_patterns, ["saved.example.com"]);
+  assert.equal(f.value("proxySettingPassthroughHosts"), "later.example.com");
+  assert.equal(f.c.proxySettingsDirty(), true);
+});
