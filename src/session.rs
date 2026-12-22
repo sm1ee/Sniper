@@ -748,6 +748,9 @@ pub struct SessionContext {
     metadata: Arc<RwLock<SessionMetadata>>,
     mutation_lock: Arc<AsyncMutex<()>>,
     persist_lock: Arc<AsyncMutex<()>>,
+    /// Each full save holds a clone until the journals are empty, so the count
+    /// says whether one is under way.
+    full_save: Arc<()>,
     confirmed_transaction_compaction_sequence: Arc<AtomicU64>,
     /// Held through the write, not just the debounce: a slow disk must not
     /// accumulate a new context-owning task every debounce interval.
@@ -937,6 +940,7 @@ impl SessionContext {
             metadata: Arc::new(RwLock::new(metadata)),
             mutation_lock: Arc::new(AsyncMutex::new(())),
             persist_lock: Arc::new(AsyncMutex::new(())),
+            full_save: Arc::new(()),
             confirmed_transaction_compaction_sequence: Arc::new(AtomicU64::new(0)),
             state_persist_scheduled: AtomicBool::new(false),
             state_persist_dirty: AtomicBool::new(false),
@@ -1277,11 +1281,24 @@ impl SessionContext {
     }
 
     pub async fn persist_mutation_locked(&self) -> Result<SessionMetadata> {
+        // Taken before the lock, which a WebSocket frame may hold: once that
+        // frame is written, it looks for a save under way.
+        let full_save = Arc::clone(&self.full_save);
         let persist_guard = self.owned_persist_guard().await;
         // A request queued behind session deletion must not recreate its root.
         ensure_existing_private_session_dir(&self.storage_dir)?;
-        self.persist_with_workspace_snapshot_locked(self.workspace.snapshot().await, persist_guard)
-            .await
+        self.persist_with_workspace_snapshot_locked(
+            self.workspace.snapshot().await,
+            persist_guard,
+            full_save,
+        )
+        .await
+    }
+
+    /// Whether a full save is waiting to start or running. The journals it is
+    /// to empty still count in `journal_replay_bytes` until it ends.
+    pub fn full_save_under_way(&self) -> bool {
+        Arc::strong_count(&self.full_save) > 1
     }
 
     pub async fn open_websocket_capture(&self, record: WebSocketSessionRecord) -> Result<()> {
@@ -1349,15 +1366,16 @@ impl SessionContext {
         })
     }
 
-    /// Bytes the next load would have to replay from the transaction journal:
-    /// the active file plus the checkpoint, which holds rotated entries until a
-    /// snapshot write discards them. Rewriting the session snapshot is what
-    /// compacts both, so this is the signal for when that rewrite is worth its
-    /// cost.
-    pub fn transaction_journal_replay_bytes(&self) -> u64 {
+    /// Bytes the next load would have to replay: the transaction journal, its
+    /// checkpoint, which holds rotated entries until a snapshot write discards
+    /// them, and the WebSocket journal. Rewriting the session snapshot is what
+    /// compacts them all, so this is the signal for when that rewrite is worth
+    /// its cost.
+    pub fn journal_replay_bytes(&self) -> u64 {
         let journal = transaction_journal_path(&self.storage_dir);
         let checkpoint = transaction_journal_checkpoint_path(&journal);
-        [journal, checkpoint]
+        let websockets = websocket_journal_path(&self.storage_dir);
+        [journal, checkpoint, websockets]
             .iter()
             .filter_map(|path| fs::metadata(path).ok())
             .map(|metadata| metadata.len())
@@ -1674,7 +1692,7 @@ impl SessionContext {
     /// full save copied the whole of transactions.ndjson for each, gigabytes on
     /// a large session for one intercept toggle; captured traffic is durable
     /// through its journal, and a full save still compacts that once it grows
-    /// (TRANSACTION_JOURNAL_COMPACT_BYTES).
+    /// (JOURNAL_COMPACT_BYTES).
     pub async fn persist_state_mutation_locked(&self) -> Result<SessionMetadata> {
         let persist_guard = self.owned_persist_guard().await;
         // A request queued behind session deletion must not recreate its root.
@@ -1731,6 +1749,7 @@ impl SessionContext {
         &self,
         workspace: WorkspaceStateSnapshot,
         persist_guard: OwnedMutexGuard<()>,
+        full_save: Arc<()>,
     ) -> Result<SessionMetadata> {
         validate_workspace_serialized_size(&workspace)
             .map_err(anyhow::Error::msg)
@@ -1805,6 +1824,7 @@ impl SessionContext {
         // cannot rotate its checkpoint or replace its source underneath it.
         let (metadata, _persist_guard) = tokio::task::spawn_blocking(move || -> Result<_> {
             let _persist_guard = persist_guard;
+            let _full_save = full_save;
             ensure_existing_private_session_dir(&storage_dir)?;
             let mut prepared = prepare_transactions_file_streaming(
                 &transactions_file,
@@ -6527,7 +6547,7 @@ mod tests {
     }
 
     #[test]
-    fn transaction_journal_replay_bytes_counts_the_checkpoint_too() {
+    fn journal_replay_bytes_counts_every_journal_a_load_replays() {
         let data_dir = std::env::temp_dir().join(format!(
             "sniper-journal-replay-bytes-{}",
             uuid::Uuid::new_v4()
@@ -6540,11 +6560,19 @@ mod tests {
         // threshold — a checkpoint holds rotated entries until a snapshot write
         // discards it, so counting only the active file understates the load cost.
         std::fs::write(&journal, vec![b'a'; 300]).unwrap();
-        assert_eq!(active.transaction_journal_replay_bytes(), 300);
+        assert_eq!(active.journal_replay_bytes(), 300);
         std::fs::write(&checkpoint, vec![b'b'; 45]).unwrap();
-        assert_eq!(active.transaction_journal_replay_bytes(), 345);
+        assert_eq!(active.journal_replay_bytes(), 345);
         std::fs::remove_file(&journal).unwrap();
-        assert_eq!(active.transaction_journal_replay_bytes(), 45);
+        assert_eq!(active.journal_replay_bytes(), 45);
+        // WebSocket frames are replayed too, and the same full save empties
+        // their journal.
+        std::fs::write(
+            super::websocket_journal_path(active.storage_dir()),
+            vec![b'c'; 7],
+        )
+        .unwrap();
+        assert_eq!(active.journal_replay_bytes(), 52);
 
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -12565,7 +12593,7 @@ mod tests {
         let storage_dir = active.storage_dir().to_path_buf();
         let session_id = active.id();
         assert_eq!(active.store.len().await, 3);
-        assert_eq!(active.transaction_journal_replay_bytes(), 0);
+        assert_eq!(active.journal_replay_bytes(), 0);
         drop(active);
         drop(registry);
 
@@ -12618,7 +12646,7 @@ mod tests {
         }
         active.persist().await.unwrap();
         let session_id = active.id();
-        assert_eq!(active.transaction_journal_replay_bytes(), 0);
+        assert_eq!(active.journal_replay_bytes(), 0);
         drop(active);
         drop(registry);
 
@@ -12943,7 +12971,7 @@ mod tests {
                     .body_preview,
                 "fixture request body 2"
             );
-            assert!(session.transaction_journal_replay_bytes() > 0);
+            assert!(session.journal_replay_bytes() > 0);
             std::fs::remove_dir(failed_path).unwrap();
             drop(session);
             drop(registry);
@@ -13469,7 +13497,7 @@ mod tests {
         entered.await.unwrap();
         save.abort();
         assert!(save.await.unwrap_err().is_cancelled());
-        assert!(session.transaction_journal_replay_bytes() > 0);
+        assert!(session.journal_replay_bytes() > 0);
         let next = deletion_test_record(2);
         let next_id = next.id;
         session.store.insert(next).await;

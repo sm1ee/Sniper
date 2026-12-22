@@ -4600,7 +4600,6 @@ async fn forward_websocket_request(
             }
             Err(_aborted) => {
                 close_aborted_live_websocket_relay(
-                    &state,
                     &session,
                     relay_id,
                     captured_websocket_id,
@@ -5028,7 +5027,7 @@ async fn update_transaction_record_quiet(
             // the journal, so the snapshot rewrite is not what makes it durable —
             // it only compacts the journal. Doing it unconditionally here meant
             // every streamed response rewrote the whole session document.
-            if transaction_journal_compaction_due(session) {
+            if journal_compaction_due(session) {
                 persist_session_quiet(state, session).await;
             }
             true
@@ -5062,7 +5061,7 @@ async fn persist_transaction_insert_outcome(
 ) {
     if outcome.immediate_snapshot_required() {
         persist_session_immediate_quiet(state, session).await;
-    } else if transaction_journal_compaction_due(session) {
+    } else if journal_compaction_due(session) {
         persist_session_quiet(state, session).await;
     }
 }
@@ -5205,14 +5204,14 @@ impl ExchangeMeta {
     }
 }
 
-/// How much transaction journal (active file plus checkpoint) may pile up before a
-/// full session snapshot is rewritten to compact it.
+/// How much journal (transactions, their checkpoint and WebSocket frames) may
+/// pile up before a full session snapshot is rewritten to compact it.
 ///
 /// 64 MiB replays in roughly 80 ms at the measured 0.8 GB/s JSON parse rate, and
 /// is about 5,000 records at the average record size of a real session. Raising it
 /// makes the expensive snapshot rewrites rarer, at the cost of a slower load and a
 /// longer window of non-journaled state (event log entries) to lose in a crash.
-pub(crate) const TRANSACTION_JOURNAL_COMPACT_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const JOURNAL_COMPACT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Persists only the small components, to state.json. For changes that are not a
 /// captured transaction — an intercept enqueue, a websocket open, a scanner
@@ -5221,11 +5220,12 @@ fn persist_session_state_quiet(session: &Arc<SessionContext>) {
     session.schedule_state_persist();
 }
 
-/// The journal is only emptied by a full snapshot rewrite, so that rewrite has to
-/// be driven by how much the journal has accumulated. Every other trigger made it
-/// fire on essentially every request.
-fn transaction_journal_compaction_due(session: &SessionContext) -> bool {
-    session.transaction_journal_replay_bytes() >= TRANSACTION_JOURNAL_COMPACT_BYTES
+/// The journals are only emptied by a full snapshot rewrite, so that rewrite has
+/// to be driven by how much they have accumulated. Every other trigger made it
+/// fire on essentially every request, or every WebSocket frame. A rewrite under
+/// way has yet to empty them, and asking then got a second one right behind it.
+fn journal_compaction_due(session: &SessionContext) -> bool {
+    !session.full_save_under_way() && session.journal_replay_bytes() >= JOURNAL_COMPACT_BYTES
 }
 
 #[cfg(test)]
@@ -7782,7 +7782,6 @@ fn claim_live_websocket_relay_close_persist(relay_id: Uuid) -> bool {
 }
 
 async fn close_aborted_live_websocket_relay(
-    state: &Arc<AppState>,
     session: &Arc<SessionContext>,
     relay_id: Uuid,
     captured_websocket_id: Option<Uuid>,
@@ -7810,7 +7809,6 @@ async fn close_aborted_live_websocket_relay(
             "failed to journal captured WebSocket abort close"
         );
     }
-    persist_session_quiet(state, session).await;
     forget_live_websocket_relay(relay_id);
 }
 
@@ -8601,8 +8599,10 @@ async fn append_captured_websocket_frame(
     frame: WebSocketFrameRecord,
 ) {
     match session.append_websocket_capture_frame(id, frame).await {
-        Ok(true) => mark_session_persist_pending(state, session),
-        Ok(false) => {}
+        Ok(true) if journal_compaction_due(session) => {
+            mark_session_persist_pending(state, session);
+        }
+        Ok(_) => {}
         Err(error) => warn!(
             ?error,
             websocket_id = %id,
@@ -8794,7 +8794,7 @@ async fn relay_websocket_session(
                 close_note.unwrap_or_else(|| "WebSocket relay finished.".to_string()),
             )
             .await;
-        persist_session_quiet(&state, &session).await;
+        persist_session_state_quiet(&session);
     }
 
     Ok(())
@@ -9728,6 +9728,24 @@ mod tests {
         }
     }
 
+    fn websocket_record(id: Uuid) -> WebSocketSessionRecord {
+        WebSocketSessionRecord {
+            id,
+            sequence: 0,
+            started_at: Utc::now(),
+            closed_at: None,
+            duration_ms: None,
+            scheme: "wss".to_string(),
+            host: "example.test".to_string(),
+            path: "/ws".to_string(),
+            status: Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
+            request: MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 1024),
+            response: None,
+            frames: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
     fn captured_transaction(host: &str) -> TransactionRecord {
         TransactionRecord::http(
             Utc::now(),
@@ -9939,6 +9957,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // Only a full save empties `websockets.journal`, so frames still ask for
+    // one, but not before there is a journal worth emptying.
+    #[tokio::test]
+    async fn websocket_frames_ask_for_a_full_save_once_the_journal_is_large() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-ws-journal-large");
+        let session = state.session().await;
+        let websocket_id = Uuid::new_v4();
+        session
+            .open_websocket_capture(websocket_record(websocket_id))
+            .await
+            .unwrap();
+
+        append_captured_websocket_frame(&state, &session, websocket_id, ws_text_frame(0)).await;
+        assert!(!session_has_pending_persist(session.id()));
+
+        std::fs::File::options()
+            .write(true)
+            .open(session.storage_dir().join("websockets.journal"))
+            .unwrap()
+            .set_len(JOURNAL_COMPACT_BYTES)
+            .unwrap();
+        append_captured_websocket_frame(&state, &session, websocket_id, ws_text_frame(1)).await;
+        assert!(session_has_pending_persist(session.id()));
+        flush_pending_session_persists(state.as_ref())
+            .await
+            .unwrap();
+
+        assert_eq!(session.journal_replay_bytes(), 0);
+        let reloaded = state.sessions.load_context(session.id()).unwrap();
+        let durable = reloaded.websockets.get(websocket_id).await.unwrap();
+        assert_eq!(durable.frames.len(), 2);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Captures go on while a full save runs, and the journal it has yet to
+    // empty still counts. Each one asked again, and every save of a large
+    // session was followed by a second one two seconds later.
+    #[tokio::test]
+    async fn a_capture_during_a_full_save_does_not_ask_for_another() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-save-under-way");
+        let session = state.session().await;
+        std::fs::File::options()
+            .write(true)
+            .open(session.storage_dir().join("transactions.journal"))
+            .unwrap()
+            .set_len(JOURNAL_COMPACT_BYTES)
+            .unwrap();
+        assert!(journal_compaction_due(&session));
+
+        let (entered, resume) =
+            session.pause_next_snapshot(crate::session::SnapshotTestPhase::Prepared);
+        let saving = Arc::clone(&session);
+        let saving = tokio::spawn(async move { saving.persist().await });
+        entered.await.unwrap();
+        assert!(session.journal_replay_bytes() >= JOURNAL_COMPACT_BYTES);
+        assert!(!journal_compaction_due(&session));
+        resume.send(()).unwrap();
+        saving.await.unwrap().unwrap();
+
+        assert_eq!(session.journal_replay_bytes(), 0);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn journaled_capture_does_not_schedule_full_session_persist() {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
@@ -10053,7 +10134,7 @@ mod tests {
         // schedule a full snapshot rewrite: at the retention cap every insert
         // evicts, so treating it as a trigger rewrote the entire session document
         // (1.35 GB on a real session) every PERSIST_DEBOUNCE. The journal stays
-        // uncompacted until it reaches TRANSACTION_JOURNAL_COMPACT_BYTES.
+        // uncompacted until it reaches JOURNAL_COMPACT_BYTES.
         assert!(!session_has_pending_persist(session_id));
         let storage_dir = state.session_storage_path(session_id).unwrap();
         let journal_len = std::fs::metadata(storage_dir.join("transactions.journal"))
@@ -10727,23 +10808,9 @@ mod tests {
         let session = state.session().await;
         let websocket_id = Uuid::new_v4();
         session
-            .websockets
-            .open(WebSocketSessionRecord {
-                id: websocket_id,
-                sequence: 0,
-                started_at: Utc::now(),
-                closed_at: None,
-                duration_ms: None,
-                scheme: "wss".to_string(),
-                host: "example.test".to_string(),
-                path: "/ws".to_string(),
-                status: Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
-                request: MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 1024),
-                response: None,
-                frames: Vec::new(),
-                notes: Vec::new(),
-            })
-            .await;
+            .open_websocket_capture(websocket_record(websocket_id))
+            .await
+            .unwrap();
         let relay_id = Uuid::new_v4();
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
@@ -10755,7 +10822,6 @@ mod tests {
         );
 
         close_aborted_live_websocket_relay(
-            &state,
             &session,
             relay_id,
             Some(websocket_id),
@@ -10764,9 +10830,6 @@ mod tests {
         )
         .await;
         forget_live_websocket_relay_unless_close_pending(relay_id);
-        flush_pending_session_persists(state.as_ref())
-            .await
-            .expect("pending websocket close persist should flush");
 
         let live = session.websockets.get(websocket_id).await.unwrap();
         assert!(live.closed_at.is_some());

@@ -1230,3 +1230,82 @@ async fn a_passthrough_tunnel_lands_in_tcp_history() {
     );
     handle.abort();
 }
+
+// A full save rewrites all captured traffic: gigabytes on a large session. A
+// WebSocket's frames and its end are in `websockets.journal` already, and a
+// page with a heartbeat made Sniper rewrite that file every two seconds.
+#[tokio::test]
+async fn a_websocket_does_not_rewrite_the_saved_traffic() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (state, proxy, handle) = start_proxy("websocket-save").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (socket, _) = upstream.accept().await.unwrap();
+        let mut echo = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(Ok(message)) = echo.next().await {
+            if message.is_text() {
+                echo.send(message).await.unwrap();
+            }
+        }
+    });
+    state.persist_active_session().await.unwrap();
+    let session = state.session().await;
+    let saved = session.storage_dir().join("transactions.ndjson");
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&saved)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    let tunnel = open_tunnel(proxy, target).await;
+    let (mut socket, _) = tokio_tungstenite::client_async(format!("ws://{target}/live"), tunnel)
+        .await
+        .unwrap();
+    socket.send(Message::text("beat")).await.unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Message::text("beat"),
+        "the relay carries the frame both ways"
+    );
+    socket.close(None).await.unwrap();
+    let mut closed = false;
+    for _ in 0..400 {
+        let list = session.websockets.list(None).await;
+        closed = list.first().is_some_and(|item| item.closed_at.is_some());
+        if closed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(closed, "the relay records its end");
+    // Runs any full save that was asked for.
+    let flushed = flush_pending_session_persists(state.as_ref()).await;
+
+    assert_eq!(
+        std::fs::metadata(&saved).unwrap().modified().unwrap(),
+        old,
+        "the saved traffic was written again"
+    );
+    flushed.unwrap();
+    let reloaded = state.sessions.load_context(session.id()).unwrap();
+    let id = reloaded.websockets.list(None).await[0].id;
+    let record = reloaded.websockets.get(id).await.unwrap();
+    assert!(record.closed_at.is_some());
+    assert!(
+        !record.notes.iter().any(|note| note.contains("restarted")),
+        "the end came from the journal: {:?}",
+        record.notes
+    );
+    let beats = record
+        .frames
+        .iter()
+        .filter(|frame| frame.body_preview == "beat")
+        .count();
+    assert_eq!(beats, 2, "{:?}", record.frames);
+    handle.abort();
+}

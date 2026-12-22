@@ -156,7 +156,8 @@ A change to the small components (settings, rules, the event log) is saved
 with `AppState::persist_session_state_mutation_locked`, which writes
 `state.json` alone. The full save rewrites `transactions.ndjson` and is for
 journal compaction, session switches, shutdown and purging deleted traffic; on
-a large session it takes seconds, so a settings change must not go through it.
+a large session it takes seconds, so a settings change must not go through it,
+nor anything a journal already holds, such as a WebSocket frame.
 
 The invariants:
 

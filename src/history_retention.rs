@@ -333,7 +333,7 @@ pub(crate) fn start_worker(session: &Arc<SessionContext>, environment: Retention
             // still cleans up promptly, and so do trimmed bodies worth a rewrite.
             let revision = session.runtime.history_retention_config().await.1;
             if compacted_revision == Some(revision)
-                && trimmed_bytes < crate::proxy::TRANSACTION_JOURNAL_COMPACT_BYTES
+                && trimmed_bytes < crate::proxy::JOURNAL_COMPACT_BYTES
             {
                 compact_after = None;
                 continue;
