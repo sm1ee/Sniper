@@ -33215,8 +33215,7 @@ function renderWsFrameDetail() {
 
   // Try to pretty-print JSON
   try {
-    const parsed = JSON.parse(text);
-    text = JSON.stringify(parsed, null, 2);
+    text = prettyJsonText(text);
   } catch (_e) { /* not JSON */ }
 
   els.wsFrameDetailView.innerHTML = renderCodeHtml(text, "pretty", "response");
