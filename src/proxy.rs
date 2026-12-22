@@ -4879,7 +4879,7 @@ async fn forward_websocket_request(
         )
         .await;
 
-    let mut captured_websocket_id = capture_enabled.then(Uuid::new_v4);
+    let captured_websocket_id = capture_enabled.then(Uuid::new_v4);
 
     if let Some(id) = captured_websocket_id {
         if let Err(error) = session
@@ -4905,7 +4905,7 @@ async fn forward_websocket_request(
                 websocket_id = %id,
                 "failed to journal captured WebSocket open"
             );
-            captured_websocket_id = None;
+            mark_session_persist_pending(&state, &session);
         }
     }
     persist_session_state_quiet(&session);
@@ -4939,13 +4939,12 @@ async fn forward_websocket_request(
                     "websocket relay failed"
                 );
                 if let Some(id) = captured_websocket_id {
-                    let close_note = Some(format!("Relay error: {error}"));
                     match session
                         .close_websocket_capture(
                             id,
                             Utc::now(),
                             started.elapsed().as_millis() as u64,
-                            close_note.clone(),
+                            Some(format!("Relay error: {error}")),
                         )
                         .await
                     {
@@ -4962,22 +4961,14 @@ async fn forward_websocket_request(
                                 websocket_id = %id,
                                 "failed to journal relay error close for captured WebSocket"
                             );
-                            session
-                                .websockets
-                                .close(
-                                    id,
-                                    Utc::now(),
-                                    started.elapsed().as_millis() as u64,
-                                    close_note,
-                                )
-                                .await;
-                            persist_session_state_quiet(&session);
+                            mark_session_persist_pending(&state, &session);
                         }
                     }
                 }
             }
             Err(_aborted) => {
                 close_aborted_live_websocket_relay(
+                    &state,
                     &session,
                     relay_id,
                     captured_websocket_id,
@@ -8316,6 +8307,7 @@ fn claim_live_websocket_relay_close_persist(relay_id: Uuid) -> bool {
 }
 
 async fn close_aborted_live_websocket_relay(
+    state: &Arc<AppState>,
     session: &Arc<SessionContext>,
     relay_id: Uuid,
     captured_websocket_id: Option<Uuid>,
@@ -8342,6 +8334,7 @@ async fn close_aborted_live_websocket_relay(
             websocket_id = %websocket_id,
             "failed to journal captured WebSocket abort close"
         );
+        mark_session_persist_pending(state, session);
     }
     forget_live_websocket_relay(relay_id);
 }
@@ -9137,11 +9130,14 @@ async fn append_captured_websocket_frame(
             mark_session_persist_pending(state, session);
         }
         Ok(_) => {}
-        Err(error) => warn!(
-            ?error,
-            websocket_id = %id,
-            "failed to journal captured WebSocket frame"
-        ),
+        Err(error) => {
+            warn!(
+                ?error,
+                websocket_id = %id,
+                "failed to journal captured WebSocket frame"
+            );
+            mark_session_persist_pending(state, session);
+        }
     }
 }
 
@@ -9318,6 +9314,7 @@ async fn relay_websocket_session(
                 websocket_id = %id,
                 "failed to journal captured WebSocket close"
             );
+            mark_session_persist_pending(&state, &session);
         }
         session
             .event_log
@@ -10584,6 +10581,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // A frame that the journal did not take is in memory alone.
+    #[tokio::test]
+    async fn a_websocket_frame_asks_for_a_full_save_when_the_disk_is_full() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-ws-full-disk");
+        let session = state.session().await;
+        let id = Uuid::new_v4();
+        session
+            .open_websocket_capture(websocket_record(id))
+            .await
+            .unwrap();
+        let journal = session.storage_dir().join("websockets.journal");
+        let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+        full_disks().push(journal.clone());
+        append_captured_websocket_frame(&state, &session, id, ws_text_frame(0)).await;
+        full_disks().retain(|full| *full != journal);
+
+        assert!(session_has_pending_persist(session.id()));
+        flush_pending_session_persists(state.as_ref())
+            .await
+            .unwrap();
+        let reloaded = state.sessions.load_context(session.id()).unwrap();
+        assert_eq!(reloaded.websockets.get(id).await.unwrap().frames.len(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // Captures go on while a full save runs, and the journal it has yet to
     // empty still counts. Each one asked again, and every save of a large
     // session was followed by a second one two seconds later.
@@ -11419,6 +11441,7 @@ mod tests {
         );
 
         close_aborted_live_websocket_relay(
+            &state,
             &session,
             relay_id,
             Some(websocket_id),

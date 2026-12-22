@@ -4692,22 +4692,23 @@ fn start_transaction_journal_writer(
             drop(file);
             let _ = ready_tx.send(Ok(()));
 
+            // Set while the file ends in half a line that could not be cut off.
+            let mut whole_len = None;
             while let Ok(command) = rx.recv() {
                 #[cfg(windows)]
                 let mut file = match open_private_append_file(&journal_path) {
                     Ok(file) => file,
                     Err(error) => {
+                        // The command goes with its acknowledgement, which
+                        // tells who sent it that nothing was written.
                         warn!(?error, path = %journal_path.display(), "failed to reopen session journal");
-                        return;
+                        continue;
                     }
                 };
                 match command {
                     TransactionJournalCommand::Append { line, ack } => {
-                        let result = file
-                            .write_all(&line)
-                            .and_then(|()| file.flush())
-                            .and_then(|()| crate::platform::sync_journal(&file));
-                        let failed = result.is_err();
+                        let result =
+                            append_journal(&mut file, &journal_path, &line, &mut whole_len);
                         if let Err(error) = &result {
                             warn!(?error, path = %journal_path.display(), "failed to append transaction journal entry");
                         }
@@ -4715,9 +4716,6 @@ fn start_transaction_journal_writer(
                         drop(file);
                         if let Some(ack) = ack {
                             let _ = ack.send(result);
-                        }
-                        if failed {
-                            return;
                         }
                     }
                     #[cfg(test)]
@@ -4727,17 +4725,15 @@ fn start_transaction_journal_writer(
                         return;
                     }
                     TransactionJournalCommand::Rotate { ack } => {
-                        let result = rotate_transaction_journal_file(&mut file, &journal_path);
+                        let result = cut_torn_line(&journal_path, &mut whole_len).and_then(|()| {
+                            rotate_transaction_journal_file(&mut file, &journal_path)
+                        });
                         if let Err(error) = &result {
                             warn!(?error, path = %journal_path.display(), "failed to rotate transaction journal");
                         }
-                        let failed = result.is_err();
                         #[cfg(windows)]
                         drop(file);
                         let _ = ack.send(result);
-                        if failed {
-                            return;
-                        }
                     }
                 }
             }
@@ -4760,6 +4756,51 @@ fn start_transaction_journal_writer(
             None
         }
     }
+}
+
+/// The journals whose disk is full, for a test: an append writes half of what
+/// it was given and fails.
+#[cfg(test)]
+pub(crate) static FULL_DISKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Appends whole lines to a journal, or none of them. A full disk can take half
+/// a line, and a replay ends there, so what follows it would be lost. The file
+/// is cut back to `whole_len`, now or, if that fails too, before the next line.
+pub(crate) fn append_journal(
+    file: &mut fs::File,
+    path: &Path,
+    lines: &[u8],
+    whole_len: &mut Option<u64>,
+) -> io::Result<()> {
+    cut_torn_line(path, whole_len)?;
+    let len = file.metadata()?.len();
+    let result = (|| {
+        #[cfg(test)]
+        if FULL_DISKS.lock().unwrap().iter().any(|full| full == path) {
+            file.write_all(&lines[..lines.len() / 2])?;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        file.write_all(lines)?;
+        file.flush()?;
+        crate::platform::sync_journal(file)
+    })();
+    if result.is_err() {
+        *whole_len = Some(len);
+        let _ = cut_torn_line(path, whole_len);
+    }
+    result
+}
+
+/// Through a handle of its own: Windows does not cut a file by one that only
+/// appends.
+fn cut_torn_line(path: &Path, whole_len: &mut Option<u64>) -> io::Result<()> {
+    if let Some(len) = *whole_len {
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        file.set_len(len)?;
+        file.sync_all()?;
+        *whole_len = None;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -9807,6 +9848,61 @@ pub(crate) mod tests {
             .send(Err(io::Error::other("injected failed append")))
             .is_err());
         assert!(store.get(id).await.is_some());
+    }
+
+    // The disk was full for a moment. The writer stopped for good then: until a
+    // restart each row asked for a full save, and no row could be deleted.
+    #[tokio::test]
+    async fn the_journal_goes_on_after_a_full_disk() {
+        let dir = std::env::temp_dir().join(format!("sniper-full-disk-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = TransactionStore::from_records_with_journal(Vec::new(), journal.clone(), None);
+        let first = test_record("example.com");
+        let journaled = |outcome: TransactionInsertOutcome| !outcome.immediate_snapshot_required();
+        assert!(journaled(store.insert(first.clone()).await));
+
+        FULL_DISKS.lock().unwrap().push(journal.clone());
+        assert!(!journaled(store.insert(test_record("example.com")).await));
+        // Half a line that cannot be cut off yet either.
+        let open = fs::metadata(&journal).unwrap().permissions();
+        let mut read_only = open.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&journal, read_only).unwrap();
+        assert!(!journaled(store.insert(test_record("example.com")).await));
+        fs::set_permissions(&journal, open).unwrap();
+        FULL_DISKS.lock().unwrap().retain(|full| *full != journal);
+
+        assert!(journaled(store.insert(test_record("example.com")).await));
+        assert_eq!(store.delete_ids(&[first.id]).await.unwrap(), 1);
+        // No half line is left, which would end the replay there.
+        let kinds: Vec<String> = fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["type"].to_string()
+            })
+            .collect();
+        assert_eq!(kinds, ["\"insert\"", "\"insert\"", "\"delete\""]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_journal_goes_on_after_a_failed_rotation() {
+        let dir = std::env::temp_dir().join(format!("sniper-failed-rotate-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = TransactionStore::from_records_with_journal(Vec::new(), journal.clone(), None);
+        store.insert(test_record("example.com")).await;
+        let checkpoint = transaction_journal_checkpoint_path(&journal);
+        fs::create_dir(&checkpoint).unwrap();
+        assert!(store.snapshot_for_persistence(None).await.is_err());
+        fs::remove_dir(&checkpoint).unwrap();
+
+        let outcome = store.insert(test_record("example.com")).await;
+        assert!(!outcome.immediate_snapshot_required());
+        let snapshot = store.snapshot_for_persistence(None).await.unwrap();
+        assert!(snapshot.journal_rotation_confirmed);
+        assert_eq!(fs::read_to_string(&checkpoint).unwrap().lines().count(), 2);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

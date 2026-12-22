@@ -1309,14 +1309,18 @@ impl SessionContext {
         Arc::strong_count(&self.full_save) > 1
     }
 
+    /// Like a frame and a close, recorded in memory even when it fails. What the
+    /// journal did not take is saved by the next full save, which the caller
+    /// asks for.
     pub async fn open_websocket_capture(&self, record: WebSocketSessionRecord) -> Result<()> {
         let _persist_guard = self.persist_lock.lock().await;
-        self.append_websocket_journal_entry(&WebSocketJournalEntry::Open {
-            record: record.clone(),
-        })
-        .await?;
+        let journaled = self
+            .append_websocket_journal_entry(&WebSocketJournalEntry::Open {
+                record: record.clone(),
+            })
+            .await;
         self.websockets.open(record).await;
-        Ok(())
+        journaled
     }
 
     pub async fn append_websocket_capture_frame(
@@ -1328,12 +1332,14 @@ impl SessionContext {
         if !self.websockets.contains(id).await {
             return Ok(false);
         }
-        self.append_websocket_journal_entry(&WebSocketJournalEntry::Frame {
-            id,
-            frame: frame.clone(),
-        })
-        .await?;
-        Ok(self.websockets.append_frame(id, frame).await)
+        let journaled = self
+            .append_websocket_journal_entry(&WebSocketJournalEntry::Frame {
+                id,
+                frame: frame.clone(),
+            })
+            .await;
+        let appended = self.websockets.append_frame(id, frame).await;
+        journaled.map(|()| appended)
     }
 
     pub async fn close_websocket_capture(
@@ -1347,17 +1353,19 @@ impl SessionContext {
         if !self.websockets.contains(id).await {
             return Ok(false);
         }
-        self.append_websocket_journal_entry(&WebSocketJournalEntry::Close {
-            id,
-            closed_at,
-            duration_ms,
-            note: note.clone(),
-        })
-        .await?;
-        Ok(self
+        let journaled = self
+            .append_websocket_journal_entry(&WebSocketJournalEntry::Close {
+                id,
+                closed_at,
+                duration_ms,
+                note: note.clone(),
+            })
+            .await;
+        let closed = self
             .websockets
             .close(id, closed_at, duration_ms, note)
-            .await)
+            .await;
+        journaled.map(|()| closed)
     }
 
     async fn append_websocket_journal_entry(&self, entry: &WebSocketJournalEntry) -> Result<()> {
@@ -4804,44 +4812,45 @@ fn start_websocket_journal_writer(
             drop(file);
             let _ = ready_tx.send(Ok(()));
 
+            // Set while the file ends in half a line that could not be cut off.
+            let mut whole_len = None;
             while let Ok(command) = rx.recv() {
                 #[cfg(windows)]
                 let mut file = match open_private_append_file(&journal_path) {
                     Ok(file) => file,
                     Err(error) => {
+                        // The command goes with its acknowledgement, which
+                        // tells who sent it that nothing was written.
                         warn!(?error, path = %journal_path.display(), "failed to reopen session journal");
-                        return;
+                        continue;
                     }
                 };
                 match command {
                     WebSocketJournalCommand::Append { line, ack } => {
-                        let result = file
-                            .write_all(&line)
-                            .and_then(|()| file.flush())
-                            .and_then(|()| crate::platform::sync_journal(&file));
-                        let failed = result.is_err();
+                        let result = crate::store::append_journal(
+                            &mut file,
+                            &journal_path,
+                            &line,
+                            &mut whole_len,
+                        );
                         if let Err(error) = &result {
                             warn!(?error, path = %journal_path.display(), "failed to append websocket journal entry");
                         }
                         #[cfg(windows)]
                         drop(file);
                         let _ = ack.send(result);
-                        if failed {
-                            return;
-                        }
                     }
                     WebSocketJournalCommand::Clear { ack } => {
                         let result = crate::platform::truncate_journal(&file, &journal_path);
-                        if let Err(error) = &result {
-                            warn!(?error, path = %journal_path.display(), "failed to clear websocket journal");
+                        match &result {
+                            Ok(()) => whole_len = None,
+                            Err(error) => {
+                                warn!(?error, path = %journal_path.display(), "failed to clear websocket journal");
+                            }
                         }
-                        let failed = result.is_err();
                         #[cfg(windows)]
                         drop(file);
                         let _ = ack.send(result);
-                        if failed {
-                            return;
-                        }
                     }
                 }
             }
@@ -7056,6 +7065,75 @@ mod tests {
                 .unwrap();
         assert_eq!(disk_snapshot.websockets.len(), 1);
         assert_eq!(disk_snapshot.websockets[0].frames.len(), 1);
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The disk was full for a moment. The writer stopped for good then, and
+    // until a restart no WebSocket was recorded, in memory or on disk.
+    #[tokio::test]
+    async fn websocket_capture_goes_on_after_a_full_disk() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "sniper-session-websocket-full-disk-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let journal = super::websocket_journal_path(active.storage_dir());
+        let frame = |index: usize| WebSocketFrameRecord {
+            index,
+            captured_at: Utc::now(),
+            direction: WebSocketFrameDirection::ClientToServer,
+            kind: WebSocketFrameKind::Text,
+            body_preview: format!("frame-{index}"),
+            body_encoding: BodyEncoding::Utf8,
+            body_size: 7,
+            preview_truncated: false,
+        };
+        let id = Uuid::new_v4();
+        let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+
+        full_disks().push(journal.clone());
+        // Not journaled, which the caller has to know, but recorded.
+        assert!(active
+            .open_websocket_capture(WebSocketSessionRecord {
+                id,
+                sequence: 0,
+                started_at: Utc::now(),
+                closed_at: None,
+                duration_ms: None,
+                scheme: "wss".to_string(),
+                host: "example.com".to_string(),
+                path: "/socket".to_string(),
+                status: Some(101),
+                request: MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 1024),
+                response: None,
+                frames: Vec::new(),
+                notes: Vec::new(),
+            })
+            .await
+            .is_err());
+        assert!(active
+            .append_websocket_capture_frame(id, frame(0))
+            .await
+            .is_err());
+        full_disks().retain(|full| *full != journal);
+        assert!(active
+            .append_websocket_capture_frame(id, frame(1))
+            .await
+            .unwrap());
+        assert!(active
+            .close_websocket_capture(id, Utc::now(), 1, None)
+            .await
+            .unwrap());
+
+        let live = active.websockets.get(id).await.unwrap();
+        assert_eq!(live.frames.len(), 2);
+        assert!(live.closed_at.is_some());
+        active.persist().await.unwrap();
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+        let saved = registry.load_context(active.id()).unwrap();
+        let saved = saved.websockets.get(id).await.unwrap();
+        assert_eq!(saved.frames.len(), 2);
 
         let _ = std::fs::remove_dir_all(data_dir);
     }
