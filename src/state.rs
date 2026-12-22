@@ -179,6 +179,8 @@ pub struct AppState {
     own_listeners: crate::session_ports::OwnListeners,
     /// WebSocket replay connections.
     pub ws_replay: Arc<WsReplayStore>,
+    /// The agent beside each session.
+    pub agents: Arc<crate::agent::Agents>,
     /// Stable owner token for runtime-state writes from this app process.
     pub runtime_instance_id: uuid::Uuid,
     /// Session-keyed so an uncertain read-only workspace commit remains gated
@@ -333,6 +335,7 @@ impl AppState {
             session_ports,
             own_listeners,
             ws_replay: Arc::new(WsReplayStore::new()),
+            agents: Arc::default(),
             runtime_instance_id,
             workspace_retention_uncertain: Arc::new(Default::default()),
             retention_persistence_uncertain: Arc::new(Default::default()),
@@ -2157,6 +2160,7 @@ impl AppState {
                     .await
                     .context("session delete writer panicked")??;
             state.ws_replay.remove_session(id).await;
+            state.agents.forget(id);
             // The number goes with the session and is given to no other. A
             // failed save leaves it held, which only keeps it unused.
             if let Err(error) = state.session_ports.forget(id).await {
@@ -2247,6 +2251,7 @@ impl AppState {
     /// shutdown. A switched-away session may still own a job, so persisting
     /// only the active one loses it.
     pub async fn stop_background_jobs(&self) -> Result<()> {
+        self.agents.stop_all();
         self.stop_tcp_captures_for_shutdown().await?;
         let mut contexts: Vec<_> = self
             .session_contexts

@@ -1,0 +1,959 @@
+//! The agent that works beside a session: what was said, what it may send,
+//! and the request that waits for the person.
+//!
+//! The agent is a program of its own, and reaches Sniper only through
+//! `sniper-cli mcp`. What it may send is decided here and not in that
+//! program's permission settings, so the limits are the same for every agent.
+//! Nothing here is written to disk.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Mutex, MutexGuard},
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
+
+use crate::{
+    model::{EditableRequest, RequestTargetOverride},
+    scope::{is_host_in_scope, normalize_host_for_matching},
+};
+
+/// The programs the panel can talk to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Claude,
+    Codex,
+}
+
+impl Kind {
+    pub fn id(self) -> &'static str {
+        match self {
+            Kind::Claude => "claude",
+            Kind::Codex => "codex",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Claude => "Claude Code",
+            Kind::Codex => "Codex",
+        }
+    }
+}
+
+/// What the agent may send. What it reads has no limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Nothing.
+    Look,
+    /// What the person lets through, one request at a time.
+    #[default]
+    Ask,
+    /// Whatever goes to a host in Scope.
+    Scope,
+}
+
+/// Where a request goes, as Scope has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    Inside,
+    Outside,
+    /// No Scope is set. Every host counts as in it then, which vouches for none.
+    Unset,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Send,
+    Ask,
+    /// Why not, for the agent to read.
+    Refuse(String),
+}
+
+/// A request the agent wants to send, by what the limits look at.
+#[derive(Clone, Debug)]
+pub struct Outgoing {
+    method: String,
+    url: String,
+    /// Each host it names or connects to. A server behind a shared front is
+    /// reached by the name in the request, so both have to be in Scope.
+    hosts: Vec<String>,
+}
+
+impl Outgoing {
+    pub fn new(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> Self {
+        let mut hosts = vec![normalize_host_for_matching(&request.host)];
+        let named = request
+            .headers
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case("host"))
+            .map(|header| header.value.as_str());
+        for host in named.chain(target.map(|target| target.host.as_str())) {
+            let host = normalize_host_for_matching(host);
+            if !host.is_empty() && !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        Self {
+            method: request.method.clone(),
+            url: format!("{}://{}{}", request.scheme, request.host, request.path),
+            hosts,
+        }
+    }
+
+    fn reach(&self, scope: &(Vec<String>, Vec<String>)) -> Reach {
+        let (include, exclude) = scope;
+        if !self
+            .hosts
+            .iter()
+            .all(|host| is_host_in_scope(host, include, exclude))
+        {
+            Reach::Outside
+        } else if include.is_empty() {
+            Reach::Unset
+        } else {
+            Reach::Inside
+        }
+    }
+}
+
+/// A line of the panel.
+#[derive(Clone, Debug, Serialize)]
+pub struct Item {
+    pub id: u64,
+    #[serde(skip)]
+    revision: u64,
+    #[serde(flatten)]
+    pub what: What,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum What {
+    /// What the person wrote.
+    You { text: String },
+    /// What the agent answered.
+    Agent { text: String },
+    /// What the agent did, and the History row or Replay tab it leads to.
+    Step {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        record_id: Option<Uuid>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
+    },
+    /// A request that waits for the person, or did.
+    Ask {
+        tab_id: String,
+        method: String,
+        url: String,
+        host: String,
+        state: AskState,
+    },
+    /// Why a run ended, in the agent's words.
+    Error { text: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskState {
+    Waiting,
+    Sent,
+    Skipped,
+    /// The run ended first.
+    Ended,
+}
+
+/// What a window that shows a session has to draw again.
+#[derive(Clone, Debug, Serialize)]
+pub struct Changes {
+    /// Another id is another conversation: what the window shows is over.
+    pub conversation: Uuid,
+    pub mode: Mode,
+    pub working: bool,
+    pub items: Vec<Item>,
+}
+
+/// The person's answer to a request that waits.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    Send,
+    /// Send it, and further GET and HEAD requests to its host without asking.
+    SendAndStopAsking,
+    Skip,
+}
+
+struct Waiting {
+    item: u64,
+    hosts: Vec<String>,
+    /// The permission to send, or nothing when the person skips.
+    answer: oneshot::Sender<Option<Uuid>>,
+}
+
+enum Asked {
+    Settled(Uuid),
+    Waits(u64, oneshot::Receiver<Option<Uuid>>),
+}
+
+/// The permission to send one request.
+struct Grant {
+    id: Uuid,
+    /// The person gave it, and not the mode.
+    by_person: bool,
+}
+
+struct Run {
+    kind: Kind,
+    /// Names the run on every call it makes. Dropped with it, so what is left
+    /// of a stopped run can do nothing.
+    token: String,
+    /// What the person writes. The process ends when this closes.
+    messages: mpsc::UnboundedSender<String>,
+}
+
+struct Conversation {
+    id: Uuid,
+    mode: Mode,
+    working: bool,
+    items: Vec<Item>,
+    /// The last change of anything but the items.
+    revision: u64,
+    run: Option<Run>,
+    waiting: Option<Waiting>,
+    grant: Option<Grant>,
+    /// Hosts the person said not to ask about again.
+    no_ask: HashSet<String>,
+}
+
+impl Conversation {
+    fn new(mode: Mode, revision: u64) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            mode,
+            working: false,
+            items: Vec::new(),
+            revision,
+            run: None,
+            waiting: None,
+            grant: None,
+            no_ask: HashSet::new(),
+        }
+    }
+
+    fn push(&mut self, what: What, revision: u64) -> u64 {
+        let id = self.items.len() as u64 + 1;
+        self.items.push(Item { id, revision, what });
+        id
+    }
+
+    fn item(&mut self, id: u64, revision: u64) -> Option<&mut What> {
+        let item = self
+            .items
+            .get_mut(usize::try_from(id).ok()?.checked_sub(1)?)?;
+        item.revision = revision;
+        Some(&mut item.what)
+    }
+
+    fn settle(&mut self, item: u64, state: AskState, revision: u64) {
+        if let Some(What::Ask { state: current, .. }) = self.item(item, revision) {
+            *current = state;
+        }
+    }
+
+    fn decide(&self, request: &Outgoing, scope: &(Vec<String>, Vec<String>)) -> Decision {
+        match (self.mode, request.reach(scope)) {
+            (Mode::Look, _) => Decision::Refuse(
+                "This session is set to Look only, so nothing is sent. The Replay tab stays open \
+                 for the person."
+                    .to_string(),
+            ),
+            (_, Reach::Outside) => Decision::Refuse(format!(
+                "Outside Scope, so nothing is sent: {}. Only the person can change Scope.",
+                request.hosts.join(", ")
+            )),
+            (Mode::Scope, Reach::Inside) => Decision::Send,
+            _ if matches!(request.method.as_str(), "GET" | "HEAD")
+                && request.hosts.iter().all(|host| self.no_ask.contains(host)) =>
+            {
+                Decision::Send
+            }
+            _ => Decision::Ask,
+        }
+    }
+
+    /// Ends the run: its process, its token and the request that waits.
+    fn stop(&mut self, revision: u64) {
+        self.run = None;
+        self.grant = None;
+        self.working = false;
+        self.revision = revision;
+        if let Some(waiting) = self.waiting.take() {
+            self.settle(waiting.item, AskState::Ended, revision);
+        }
+    }
+}
+
+const RUN_ENDED: &str = "This agent run has ended.";
+
+/// One agent for each session.
+pub struct Agents {
+    sessions: Mutex<HashMap<Uuid, Conversation>>,
+    /// Counts the changes of every conversation, and wakes who shows one.
+    revision: watch::Sender<u64>,
+}
+
+impl Default for Agents {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::default(),
+            revision: watch::channel(0).0,
+        }
+    }
+}
+
+impl Agents {
+    fn sessions(&self) -> MutexGuard<'_, HashMap<Uuid, Conversation>> {
+        self.sessions.lock().unwrap()
+    }
+
+    /// Runs one change under the lock, and wakes the windows after it.
+    fn change<T>(&self, change: impl FnOnce(&mut HashMap<Uuid, Conversation>, u64) -> T) -> T {
+        let mut sessions = self.sessions();
+        let revision = *self.revision.borrow() + 1;
+        let result = change(&mut sessions, revision);
+        self.revision.send_replace(revision);
+        result
+    }
+
+    /// The same for the conversation a run belongs to. Nothing for a run that
+    /// ended: what it still says is nobody's.
+    fn change_run<T>(
+        &self,
+        token: &str,
+        change: impl FnOnce(&mut Conversation, u64) -> T,
+    ) -> Option<T> {
+        self.change(|sessions, revision| {
+            let conversation = sessions.values_mut().find(|conversation| {
+                conversation
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.token == token)
+            })?;
+            Some(change(conversation, revision))
+        })
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    /// What changed in a session's conversation after `seen`, and the revision
+    /// to ask with next time.
+    pub fn changes_since(&self, session: Uuid, seen: u64) -> Option<(u64, Changes)> {
+        let sessions = self.sessions();
+        let revision = *self.revision.borrow();
+        let conversation = sessions.get(&session)?;
+        let items: Vec<Item> = conversation
+            .items
+            .iter()
+            .filter(|item| item.revision > seen)
+            .cloned()
+            .collect();
+        if items.is_empty() && conversation.revision <= seen {
+            return None;
+        }
+        Some((
+            revision,
+            Changes {
+                conversation: conversation.id,
+                mode: conversation.mode,
+                working: conversation.working,
+                items,
+            },
+        ))
+    }
+
+    /// The session a run belongs to.
+    pub fn session_of(&self, token: &str) -> Option<Uuid> {
+        self.run_of(token).map(|(session, _)| session)
+    }
+
+    pub fn run_of(&self, token: &str) -> Option<(Uuid, Kind)> {
+        self.sessions().iter().find_map(|(session, conversation)| {
+            let run = conversation.run.as_ref()?;
+            (run.token == token).then_some((*session, run.kind))
+        })
+    }
+
+    pub fn set_mode(&self, session: Uuid, mode: Mode) {
+        self.change(|sessions, revision| {
+            let conversation = sessions
+                .entry(session)
+                .or_insert_with(|| Conversation::new(mode, revision));
+            conversation.mode = mode;
+            conversation.revision = revision;
+            // The card would offer what the send then refuses.
+            if mode == Mode::Look {
+                if let Some(waiting) = conversation.waiting.take() {
+                    conversation.settle(waiting.item, AskState::Skipped, revision);
+                    let _ = waiting.answer.send(None);
+                }
+            }
+        })
+    }
+
+    /// Starts a run, and ends the one before it. The receiver gets what the
+    /// person writes, and closes when the run is to end.
+    pub fn begin(&self, session: Uuid, kind: Kind) -> (String, mpsc::UnboundedReceiver<String>) {
+        let token = Uuid::new_v4().simple().to_string();
+        let (messages, receiver) = mpsc::unbounded_channel();
+        self.change(|sessions, revision| {
+            let conversation = sessions
+                .entry(session)
+                .or_insert_with(|| Conversation::new(Mode::default(), revision));
+            conversation.stop(revision);
+            conversation.run = Some(Run {
+                kind,
+                token: token.clone(),
+                messages,
+            });
+        });
+        (token, receiver)
+    }
+
+    /// Adds a line the bridge reports: what the agent did.
+    pub fn step(&self, token: &str, text: String, record_id: Option<Uuid>, tab_id: Option<String>) {
+        self.change_run(token, |conversation, revision| {
+            conversation.push(
+                What::Step {
+                    text,
+                    record_id,
+                    tab_id,
+                },
+                revision,
+            )
+        });
+    }
+
+    /// Asks to send a tab. Comes back at once when the mode and Scope settle
+    /// it, and otherwise when the person has. The error is for the agent.
+    pub async fn ask(
+        &self,
+        token: &str,
+        tab_id: String,
+        request: Outgoing,
+        scope: &(Vec<String>, Vec<String>),
+    ) -> Result<Uuid, String> {
+        let asked = self.change_run(token, |conversation, revision| {
+            match conversation.decide(&request, scope) {
+                Decision::Refuse(why) => Err(why),
+                Decision::Send => {
+                    let id = Uuid::new_v4();
+                    conversation.grant = Some(Grant {
+                        id,
+                        by_person: false,
+                    });
+                    Ok(Asked::Settled(id))
+                }
+                Decision::Ask if conversation.waiting.is_some() => {
+                    Err("Another request waits for the person.".to_string())
+                }
+                Decision::Ask => {
+                    let item = conversation.push(
+                        What::Ask {
+                            tab_id,
+                            method: request.method,
+                            url: request.url,
+                            host: request.hosts[0].clone(),
+                            state: AskState::Waiting,
+                        },
+                        revision,
+                    );
+                    let (answer, answered) = oneshot::channel();
+                    conversation.waiting = Some(Waiting {
+                        item,
+                        hosts: request.hosts,
+                        answer,
+                    });
+                    Ok(Asked::Waits(item, answered))
+                }
+            }
+        });
+        let (item, answered) = match asked.unwrap_or_else(|| Err(RUN_ENDED.to_string()))? {
+            Asked::Settled(grant) => return Ok(grant),
+            Asked::Waits(item, answered) => (item, answered),
+        };
+        let _closes = ClosesCard {
+            agents: self,
+            token,
+            item,
+        };
+        match answered.await {
+            Ok(Some(grant)) => Ok(grant),
+            Ok(None) => Err("The person skipped this request. Nothing was sent.".to_string()),
+            Err(_) => Err(RUN_ENDED.to_string()),
+        }
+    }
+
+    /// The person's answer to a card. False when nothing waits under it.
+    pub fn answer(&self, session: Uuid, item: u64, answer: Answer) -> bool {
+        self.change(|sessions, revision| {
+            let Some(conversation) = sessions.get_mut(&session) else {
+                return false;
+            };
+            let Some(waiting) = conversation.waiting.take_if(|waiting| waiting.item == item) else {
+                return false;
+            };
+            if matches!(answer, Answer::Skip) {
+                conversation.settle(item, AskState::Skipped, revision);
+                let _ = waiting.answer.send(None);
+                return true;
+            }
+            if matches!(answer, Answer::SendAndStopAsking) {
+                conversation.no_ask.extend(waiting.hosts);
+            }
+            let id = Uuid::new_v4();
+            conversation.grant = Some(Grant {
+                id,
+                by_person: true,
+            });
+            conversation.settle(item, AskState::Sent, revision);
+            let _ = waiting.answer.send(Some(id));
+            true
+        })
+    }
+
+    /// Uses up the permission to send, just before the request goes out. The
+    /// tab, Scope and the mode can have changed since it was given, so they
+    /// are looked at again as they are now. The error is for the agent.
+    pub fn take_grant(
+        &self,
+        token: &str,
+        session: Uuid,
+        grant: Option<Uuid>,
+        request: &Outgoing,
+        scope: &(Vec<String>, Vec<String>),
+    ) -> Result<Kind, String> {
+        if self.session_of(token) != Some(session) {
+            return Err(RUN_ENDED.to_string());
+        }
+        self.change_run(token, |conversation, _| {
+            let taken = conversation
+                .grant
+                .take_if(|held| Some(held.id) == grant)
+                .ok_or("Nothing is sent without asking first.")?;
+            match conversation.decide(request, scope) {
+                Decision::Refuse(why) => Err(why),
+                Decision::Ask if !taken.by_person => {
+                    Err("The person has to allow this request now. Ask again.".to_string())
+                }
+                _ => Ok(conversation
+                    .run
+                    .as_ref()
+                    .map_or(Kind::Claude, |run| run.kind)),
+            }
+        })
+        .unwrap_or_else(|| Err(RUN_ENDED.to_string()))
+    }
+
+    /// Ends a session's run. What was said stays.
+    pub fn stop(&self, session: Uuid) {
+        self.change(|sessions, revision| {
+            if let Some(conversation) = sessions.get_mut(&session) {
+                conversation.stop(revision);
+            }
+        })
+    }
+
+    pub fn stop_all(&self) {
+        self.change(|sessions, revision| {
+            for conversation in sessions.values_mut() {
+                conversation.stop(revision);
+            }
+        })
+    }
+
+    /// Ends the run and forgets what was said. The mode stays.
+    pub fn new_conversation(&self, session: Uuid) {
+        self.change(|sessions, revision| {
+            if let Some(conversation) = sessions.get_mut(&session) {
+                *conversation = Conversation::new(conversation.mode, revision);
+            }
+        })
+    }
+
+    /// For a session that is gone.
+    pub fn forget(&self, session: Uuid) {
+        self.change(|sessions, _| sessions.remove(&session));
+    }
+}
+
+/// Closes a card whose asker is gone: an agent that gave up on the call, or a
+/// bridge that died.
+struct ClosesCard<'a> {
+    agents: &'a Agents,
+    token: &'a str,
+    item: u64,
+}
+
+impl Drop for ClosesCard<'_> {
+    fn drop(&mut self) {
+        let item = self.item;
+        self.agents
+            .change_run(self.token, |conversation, revision| {
+                if conversation
+                    .waiting
+                    .take_if(|waiting| waiting.item == item)
+                    .is_some()
+                {
+                    conversation.settle(item, AskState::Ended, revision);
+                }
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{BodyEncoding, HeaderRecord};
+
+    type Scope = (Vec<String>, Vec<String>);
+
+    fn scope(include: &[&str], exclude: &[&str]) -> Scope {
+        let owned = |hosts: &[&str]| hosts.iter().map(|host| host.to_string()).collect();
+        (owned(include), owned(exclude))
+    }
+
+    fn request(method: &str, host: &str) -> EditableRequest {
+        EditableRequest {
+            scheme: "https".to_string(),
+            host: host.to_string(),
+            method: method.to_string(),
+            path: "/orders/1002".to_string(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        }
+    }
+
+    fn outgoing(method: &str, host: &str) -> Outgoing {
+        Outgoing::new(&request(method, host), None)
+    }
+
+    fn items(agents: &Agents, session: Uuid) -> Vec<What> {
+        agents
+            .changes_since(session, 0)
+            .map(|(_, changes)| changes.items.into_iter().map(|item| item.what).collect())
+            .unwrap_or_default()
+    }
+
+    fn card_state(agents: &Agents, session: Uuid) -> Option<AskState> {
+        items(agents, session)
+            .into_iter()
+            .rev()
+            .find_map(|what| match what {
+                What::Ask { state, .. } => Some(state),
+                _ => None,
+            })
+    }
+
+    /// Runs `ask` until its card is up. The id is the card's.
+    async fn asking(
+        agents: &std::sync::Arc<Agents>,
+        session: Uuid,
+        token: &str,
+        request: Outgoing,
+        scope: Scope,
+    ) -> (tokio::task::JoinHandle<Result<Uuid, String>>, u64) {
+        let (task_agents, token) = (agents.clone(), token.to_string());
+        let mut changed = agents.subscribe();
+        let task = tokio::spawn(async move {
+            task_agents
+                .ask(&token, "tab".to_string(), request, &scope)
+                .await
+        });
+        loop {
+            let card = agents.changes_since(session, 0).and_then(|(_, changes)| {
+                changes.items.into_iter().find(|item| {
+                    matches!(
+                        item.what,
+                        What::Ask {
+                            state: AskState::Waiting,
+                            ..
+                        }
+                    )
+                })
+            });
+            if let Some(card) = card {
+                return (task, card.id);
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), changed.changed())
+                .await
+                .expect("the card comes up")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn the_mode_and_scope_say_what_is_sent() {
+        let set = scope(&["shop.example.com"], &[]);
+        let unset = scope(&[], &[]);
+        let excluded = scope(&[], &["shop.example.com"]);
+        let table = [
+            (Mode::Look, &set, "shop.example.com", "refuse"),
+            (Mode::Look, &unset, "shop.example.com", "refuse"),
+            (Mode::Ask, &set, "shop.example.com", "ask"),
+            (Mode::Ask, &set, "other.example.com", "refuse"),
+            (Mode::Ask, &unset, "shop.example.com", "ask"),
+            (Mode::Ask, &excluded, "shop.example.com", "refuse"),
+            (Mode::Scope, &set, "shop.example.com", "send"),
+            (Mode::Scope, &set, "shop.example.com:8443", "send"),
+            (Mode::Scope, &set, "other.example.com", "refuse"),
+            (Mode::Scope, &unset, "shop.example.com", "ask"),
+            (Mode::Scope, &excluded, "shop.example.com", "refuse"),
+        ];
+        for (mode, scope, host, expected) in table {
+            let conversation = Conversation::new(mode, 0);
+            let decision = match conversation.decide(&outgoing("GET", host), scope) {
+                Decision::Send => "send",
+                Decision::Ask => "ask",
+                Decision::Refuse(_) => "refuse",
+            };
+            assert_eq!(decision, expected, "{mode:?} {scope:?} {host}");
+        }
+    }
+
+    #[test]
+    fn every_host_a_request_names_has_to_be_in_scope() {
+        let set = scope(&["shop.example.com"], &[]);
+        let conversation = Conversation::new(Mode::Scope, 0);
+        let to = |host: &str| RequestTargetOverride {
+            scheme: "https".to_string(),
+            host: host.to_string(),
+            port: "443".to_string(),
+        };
+        let plain = request("GET", "shop.example.com");
+        let mut named = plain.clone();
+        named.headers = vec![HeaderRecord {
+            name: "HOST".to_string(),
+            value: "other.example.com".to_string(),
+        }];
+
+        let decide = |request: &EditableRequest, target: Option<&RequestTargetOverride>| {
+            conversation.decide(&Outgoing::new(request, target), &set)
+        };
+        assert_eq!(
+            decide(&plain, Some(&to("shop.example.com"))),
+            Decision::Send
+        );
+        assert_eq!(decide(&plain, Some(&to(""))), Decision::Send);
+        for refused in [
+            decide(&plain, Some(&to("other.example.com"))),
+            decide(
+                &request("GET", "other.example.com"),
+                Some(&to("shop.example.com")),
+            ),
+            decide(&named, None),
+        ] {
+            assert!(matches!(refused, Decision::Refuse(_)), "{refused:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_the_person_and_goes_once() {
+        let agents = std::sync::Arc::new(Agents::default());
+        let session = Uuid::new_v4();
+        let (token, _messages) = agents.begin(session, Kind::Codex);
+        let unset = scope(&[], &[]);
+        let get = outgoing("GET", "shop.example.com");
+
+        let (task, card) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
+        assert!(!agents.answer(session, card + 1, Answer::Send));
+        assert!(agents.answer(session, card, Answer::Send));
+        let grant = task.await.unwrap().unwrap();
+        assert_eq!(card_state(&agents, session), Some(AskState::Sent));
+
+        let take = |grant| agents.take_grant(&token, session, grant, &get, &unset);
+        assert!(take(None).is_err());
+        assert!(take(Some(Uuid::new_v4())).is_err());
+        assert!(agents
+            .take_grant(&token, Uuid::new_v4(), Some(grant), &get, &unset)
+            .is_err());
+        assert_eq!(take(Some(grant)), Ok(Kind::Codex));
+        assert!(take(Some(grant)).is_err(), "a grant is good once");
+        assert!(!agents.answer(session, card, Answer::Send));
+    }
+
+    #[tokio::test]
+    async fn a_skipped_request_is_not_sent() {
+        let agents = std::sync::Arc::new(Agents::default());
+        let session = Uuid::new_v4();
+        let (token, _messages) = agents.begin(session, Kind::Claude);
+        let get = outgoing("GET", "shop.example.com");
+        let (task, card) = asking(&agents, session, &token, get, scope(&[], &[])).await;
+        assert!(agents.answer(session, card, Answer::Skip));
+        assert!(task.await.unwrap().unwrap_err().contains("skipped"));
+        assert_eq!(card_state(&agents, session), Some(AskState::Skipped));
+    }
+
+    #[tokio::test]
+    async fn what_changed_while_the_card_waited_counts() {
+        let agents = std::sync::Arc::new(Agents::default());
+        let session = Uuid::new_v4();
+        let (token, _messages) = agents.begin(session, Kind::Claude);
+        let unset = scope(&[], &[]);
+        let get = outgoing("GET", "shop.example.com");
+
+        // Scope, and the host the person typed into the tab.
+        let set = scope(&["shop.example.com"], &[]);
+        for (request, now) in [
+            (&get, scope(&["other.example.com"], &[])),
+            (&outgoing("GET", "other.example.com"), set.clone()),
+        ] {
+            let (task, card) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
+            assert!(agents.answer(session, card, Answer::Send));
+            let grant = task.await.unwrap().unwrap();
+            let refused = agents.take_grant(&token, session, Some(grant), request, &now);
+            assert!(refused.unwrap_err().contains("Scope"));
+        }
+
+        // Look only closes the card.
+        let (task, _) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
+        agents.set_mode(session, Mode::Look);
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(card_state(&agents, session), Some(AskState::Skipped));
+
+        // What the mode allowed, and no longer does, needs the person.
+        agents.set_mode(session, Mode::Scope);
+        let grant = agents
+            .ask(&token, "tab".to_string(), get.clone(), &set)
+            .await
+            .unwrap();
+        agents.set_mode(session, Mode::Ask);
+        assert!(agents
+            .take_grant(&token, session, Some(grant), &get, &set)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_host_the_person_allowed_is_not_asked_about_again() {
+        let agents = std::sync::Arc::new(Agents::default());
+        let session = Uuid::new_v4();
+        let (token, _messages) = agents.begin(session, Kind::Claude);
+        let unset = scope(&[], &[]);
+        let get = outgoing("GET", "shop.example.com");
+        let (task, card) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
+        assert!(agents.answer(session, card, Answer::SendAndStopAsking));
+        task.await.unwrap().unwrap();
+
+        let decide = |method: &str, host: &str, scope: &Scope| {
+            agents.sessions()[&session].decide(&outgoing(method, host), scope)
+        };
+        assert_eq!(
+            decide("GET", "shop.example.com:8443", &unset),
+            Decision::Send
+        );
+        assert_eq!(decide("HEAD", "shop.example.com", &unset), Decision::Send);
+        assert_eq!(decide("POST", "shop.example.com", &unset), Decision::Ask);
+        assert_eq!(decide("GET", "other.example.com", &unset), Decision::Ask);
+        assert!(matches!(
+            decide(
+                "GET",
+                "shop.example.com",
+                &scope(&["other.example.com"], &[])
+            ),
+            Decision::Refuse(_)
+        ));
+
+        // It ends with the conversation. The mode does not.
+        agents.set_mode(session, Mode::Scope);
+        agents.new_conversation(session);
+        assert_eq!(decide("GET", "shop.example.com", &unset), Decision::Ask);
+        assert_eq!(agents.sessions()[&session].mode, Mode::Scope);
+    }
+
+    #[tokio::test]
+    async fn stop_ends_the_card_the_token_and_the_process() {
+        let agents = std::sync::Arc::new(Agents::default());
+        let session = Uuid::new_v4();
+        let (token, mut messages) = agents.begin(session, Kind::Claude);
+        let unset = scope(&[], &[]);
+        let get = outgoing("GET", "shop.example.com");
+        let (task, card) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
+
+        agents.stop(session);
+        assert!(task.await.unwrap().unwrap_err().contains("ended"));
+        assert_eq!(card_state(&agents, session), Some(AskState::Ended));
+        assert!(!agents.answer(session, card, Answer::Send));
+        assert_eq!(agents.session_of(&token), None);
+        assert_eq!(messages.recv().await, None, "the process is told to end");
+        agents.step(&token, "Read GET /late".to_string(), None, None);
+        assert_eq!(items(&agents, session).len(), 1, "a late line is dropped");
+
+        // A grant does not outlive its run either.
+        let (token, _messages) = agents.begin(session, Kind::Claude);
+        let (task, card) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
+        agents.answer(session, card, Answer::Send);
+        let grant = task.await.unwrap().unwrap();
+        let (next, _messages) = agents.begin(session, Kind::Claude);
+        for token in [&token, &next] {
+            assert!(agents
+                .take_grant(token, session, Some(grant), &get, &unset)
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_closes_when_its_asker_is_gone() {
+        let agents = std::sync::Arc::new(Agents::default());
+        let session = Uuid::new_v4();
+        let (token, _messages) = agents.begin(session, Kind::Claude);
+        let get = outgoing("GET", "shop.example.com");
+        let unset = scope(&[], &[]);
+        let (task, card) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
+        let second = agents
+            .ask(&token, "tab".to_string(), get.clone(), &unset)
+            .await;
+        assert!(second.unwrap_err().contains("Another request"));
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(card_state(&agents, session), Some(AskState::Ended));
+        assert!(!agents.answer(session, card, Answer::Send));
+        let (_task, next) = asking(&agents, session, &token, get, unset).await;
+        assert!(next > card);
+    }
+
+    #[test]
+    fn a_window_gets_what_it_has_not_seen() {
+        let agents = Agents::default();
+        let (session, other) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(agents.changes_since(session, 0).is_none());
+        let (token, _messages) = agents.begin(session, Kind::Claude);
+        let (other_token, _other_messages) = agents.begin(other, Kind::Claude);
+        agents.step(&token, "Read GET /me".to_string(), None, None);
+        let (seen, first) = agents.changes_since(session, 0).unwrap();
+        assert_eq!(first.items.len(), 1);
+
+        agents.step(&other_token, "Read GET /other".to_string(), None, None);
+        assert!(agents.changes_since(session, seen).is_none());
+        agents.step(&token, "Read GET /orders".to_string(), None, None);
+        let (seen, second) = agents.changes_since(session, seen).unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].id, 2);
+        assert_eq!(second.conversation, first.conversation);
+
+        agents.new_conversation(session);
+        let (_, third) = agents.changes_since(session, seen).unwrap();
+        assert_ne!(third.conversation, first.conversation);
+        assert!(third.items.is_empty());
+        agents.forget(session);
+        assert!(agents.changes_since(session, 0).is_none());
+    }
+}

@@ -35,6 +35,7 @@ use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::{
+    agent::{Answer, Mode, Outgoing},
     browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest},
     config::{StartupSettingsUpdate, StartupSettingsView},
     event_log::{EventLevel, EventLogEntry},
@@ -589,7 +590,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             "/api/match-replace",
             get(list_match_replace_rules).post(update_match_replace_rules),
         )
-        .route("/api/findings", get(list_findings))
+        .route("/api/findings", get(list_findings).post(add_finding))
         .route("/api/findings/count", get(count_findings))
         .route("/api/findings/:id", get(get_finding))
         .route("/api/findings/clear", post(clear_findings))
@@ -721,7 +722,17 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/replay/ws-snapshot/:id", get(ws_replay_snapshot))
         .route("/api/replay/ws-frames/:id", get(ws_replay_frames))
         .route("/api/events", get(events))
+        .route("/api/agent/settings", post(set_agent_settings))
+        .route("/api/agent/answer", post(answer_agent))
+        .route("/api/agent/stop", post(stop_agent))
+        .route("/api/agent/new", post(new_agent_conversation))
+        .route("/api/agent/ask", post(agent_ask))
+        .route("/api/agent/step", post(agent_step))
         .fallback(any(spa_or_api_not_found))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            agent_run_guard,
+        ))
         .layer(middleware::from_fn(local_api_write_guard))
         .layer(middleware::from_fn_with_state(
             access_control,
@@ -866,6 +877,44 @@ async fn local_api_write_guard(request: Request, next: Next) -> Response {
                 "cross-origin writes to the local Sniper API are blocked",
             )
                 .into_response();
+        }
+    }
+    next.run(request).await
+}
+
+/// The run a call comes from, as `sniper-cli mcp` names it.
+fn agent_token(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-sniper-agent")?.to_str().ok()
+}
+
+/// Holds a run of the agent to what its tools do: it reads, and writes only
+/// here. A run that was stopped does neither.
+async fn agent_run_guard(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(token) = request.headers().get("x-sniper-agent") {
+        if token
+            .to_str()
+            .ok()
+            .and_then(|token| state.agents.session_of(token))
+            .is_none()
+        {
+            return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
+        }
+        let writes = !matches!(*request.method(), Method::GET | Method::HEAD);
+        if writes
+            && !matches!(
+                request.uri().path(),
+                "/api/agent/ask"
+                    | "/api/agent/step"
+                    | "/api/replay/send"
+                    | "/api/workspace-state"
+                    | "/api/findings"
+            )
+        {
+            return (StatusCode::FORBIDDEN, "The agent cannot do this.").into_response();
         }
     }
     next.run(request).await
@@ -5071,6 +5120,77 @@ async fn get_finding(
     }
 }
 
+#[derive(Deserialize)]
+struct AddFindingPayload {
+    session_id: Uuid,
+    record_id: Uuid,
+    title: String,
+    severity: crate::scanner::Severity,
+    detail: String,
+    #[serde(default)]
+    evidence: String,
+}
+
+/// A finding the agent of the Agent panel wrote. The scanner makes the others.
+async fn add_finding(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AddFindingPayload>,
+) -> Response {
+    let Some((session_id, kind)) =
+        agent_token(&headers).and_then(|token| state.agents.run_of(token))
+    else {
+        return (StatusCode::FORBIDDEN, "Only the agent writes findings.").into_response();
+    };
+    if session_id != payload.session_id {
+        return (StatusCode::FORBIDDEN, "The agent works in another session.").into_response();
+    }
+    let title = payload.title.trim();
+    if title.is_empty()
+        || [title, &payload.detail, &payload.evidence]
+            .iter()
+            .any(|text| text.len() > crate::scanner::MAX_SCANNER_FIELD_BYTES)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "The title is empty or a text is too long.",
+        )
+            .into_response();
+    }
+    let session =
+        ok_or_return!(resolve_session_for_optional_id(&state, Some(payload.session_id)).await);
+    let _operation_guard =
+        ok_or_return!(guard_session_write_operation(&state, &session, false).await);
+    let Some(record) = session.store.get(payload.record_id).await else {
+        return (StatusCode::NOT_FOUND, "History does not have that request.").into_response();
+    };
+    let finding = crate::scanner::ScannerFinding {
+        id: Uuid::new_v4(),
+        record_id: record.id,
+        found_at: chrono::Utc::now(),
+        rule_id: format!("{}{}", crate::scanner::AGENT_RULE_PREFIX, kind.id()),
+        severity: payload.severity,
+        category: crate::scanner::AGENT_CATEGORY.to_string(),
+        title: title.to_string(),
+        detail: payload.detail,
+        evidence: payload.evidence,
+        scheme: record.scheme,
+        host: record.host,
+        path: record.path,
+        location: None,
+    };
+    let id = finding.id;
+    if !session.scanner.push(finding).await {
+        return (
+            StatusCode::CONFLICT,
+            "Findings already has this one for this endpoint.",
+        )
+            .into_response();
+    }
+    session.schedule_state_persist();
+    (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response()
+}
+
 async fn clear_findings(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionWriteQuery>,
@@ -5206,15 +5326,12 @@ async fn rescan_findings(
         .scanner
         .snapshot(Some(state.config.max_entries))
         .await;
-    // Rows captured during the rescan were scanned as they arrived, and a
-    // Template Scan's findings came from requests a rescan does not send.
+    // Rows captured during the rescan were scanned as they arrived.
     let mut findings: Vec<_> = previous
         .iter()
         .filter(|finding| {
             (finding.found_at >= started_at && !scanned.contains(&finding.record_id))
-                || finding
-                    .rule_id
-                    .starts_with(crate::templates::ACTIVE_RULE_PREFIX)
+                || finding.outlives_rescan()
         })
         .cloned()
         .collect();
@@ -8468,6 +8585,7 @@ async fn get_sequence_run(
 
 async fn send_replay(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<ReplaySendPayload>,
 ) -> Response {
     let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
@@ -8507,6 +8625,23 @@ async fn send_replay(
             return response;
         }
     };
+    let sent_from = match agent_token(&headers) {
+        None => proxy::SentFrom::Replay,
+        Some(token) => {
+            let grant = headers
+                .get("x-sniper-agent-grant")
+                .and_then(|value| Uuid::parse_str(value.to_str().ok()?).ok());
+            let request = Outgoing::new(&payload.request, payload.target.as_ref());
+            let scope = session.runtime.scope_lists().await;
+            match state
+                .agents
+                .take_grant(token, session.id(), grant, &request, &scope)
+            {
+                Ok(agent) => proxy::SentFrom::Agent(agent.name()),
+                Err(why) => return (StatusCode::FORBIDDEN, why).into_response(),
+            }
+        }
+    };
     match proxy::try_send_replay_request_for_session(
         state,
         session,
@@ -8514,7 +8649,7 @@ async fn send_replay(
         payload.target,
         payload.source_transaction_id,
         http_version,
-        proxy::SentFrom::Replay,
+        sent_from,
     )
     .await
     {
@@ -8528,6 +8663,120 @@ async fn send_replay(
         )
             .into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentSessionPayload {
+    session_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentSettingsPayload {
+    session_id: Uuid,
+    mode: Mode,
+}
+
+async fn set_agent_settings(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentSettingsPayload>,
+) -> Response {
+    if !state.sessions.contains_session(payload.session_id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    state.agents.set_mode(payload.session_id, payload.mode);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentAnswerPayload {
+    session_id: Uuid,
+    /// The card's item.
+    item: u64,
+    answer: Answer,
+}
+
+async fn answer_agent(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentAnswerPayload>,
+) -> Response {
+    if state
+        .agents
+        .answer(payload.session_id, payload.item, payload.answer)
+    {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (StatusCode::CONFLICT, "This request no longer waits.").into_response()
+    }
+}
+
+async fn stop_agent(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentSessionPayload>,
+) -> Response {
+    state.agents.stop(payload.session_id);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn new_agent_conversation(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentSessionPayload>,
+) -> Response {
+    state.agents.new_conversation(payload.session_id);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentAskPayload {
+    tab_id: String,
+    request: EditableRequest,
+    target: Option<RequestTargetOverride>,
+}
+
+/// Asks to send a Replay tab, and holds the call until the person has
+/// answered. A caller that leaves takes its card with it.
+async fn agent_ask(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AgentAskPayload>,
+) -> Response {
+    let Some((token, session_id)) =
+        agent_token(&headers).and_then(|token| Some((token, state.agents.session_of(token)?)))
+    else {
+        return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
+    };
+    let session = ok_or_return!(resolve_session_for_required_id(&state, Some(session_id)).await);
+    let scope = session.runtime.scope_lists().await;
+    // Not held while the person thinks.
+    drop(session);
+    let request = Outgoing::new(&payload.request, payload.target.as_ref());
+    match state
+        .agents
+        .ask(token, payload.tab_id, request, &scope)
+        .await
+    {
+        Ok(grant) => Json(serde_json::json!({ "grant": grant })).into_response(),
+        Err(why) => (StatusCode::FORBIDDEN, why).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentStepPayload {
+    text: String,
+    record_id: Option<Uuid>,
+    tab_id: Option<String>,
+}
+
+async fn agent_step(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AgentStepPayload>,
+) -> Response {
+    if let Some(token) = agent_token(&headers) {
+        state
+            .agents
+            .step(token, payload.text, payload.record_id, payload.tab_id);
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn intercept_action_error_status(error: &anyhow::Error) -> StatusCode {
@@ -9278,6 +9527,11 @@ async fn events(
     let mut workspace_receiver = session.workspace.subscribe();
     let latest_sequence = session.store.latest_event_sequence();
     let mut retention_event_boundary = 0;
+    // Marked, so that what was said before the window came is sent first.
+    let mut agent_receiver = state.agents.subscribe();
+    agent_receiver.mark_changed();
+    let mut agent_seen = 0;
+    let mut agent_due = tokio::time::Instant::now();
 
     let stream = stream! {
         let mut session_check = tokio::time::interval(Duration::from_millis(500));
@@ -9409,6 +9663,21 @@ async fn events(
                             continue;
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                // An answer comes a few letters at a time, and each change
+                // carries the whole line: ten times a second is enough.
+                result = async {
+                    tokio::time::sleep_until(agent_due).await;
+                    agent_receiver.changed().await
+                } => {
+                    if result.is_err() { break; }
+                    if let Some((seen, changes)) = state.agents.changes_since(session_id, agent_seen) {
+                        agent_seen = seen;
+                        agent_due = tokio::time::Instant::now() + Duration::from_millis(100);
+                        if let Ok(payload) = serde_json::to_string(&changes) {
+                            yield Ok(Event::default().event("agent").data(payload));
+                        }
                     }
                 }
                 _ = session_check.tick() => {
@@ -10981,6 +11250,222 @@ mod tests {
             assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{addr}: {body}");
         }
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// A running API, for calls that carry headers or that overlap.
+    async fn serve_api(state: Arc<AppState>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, super::router(state)).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// The card that waits, as soon as there is one.
+    async fn waiting_card(state: &AppState, session: Uuid) -> u64 {
+        let mut changed = state.agents.subscribe();
+        loop {
+            let waits = state
+                .agents
+                .changes_since(session, 0)
+                .and_then(|(_, changes)| {
+                    changes.items.into_iter().find(|item| {
+                        matches!(
+                            item.what,
+                            crate::agent::What::Ask {
+                                state: crate::agent::AskState::Waiting,
+                                ..
+                            }
+                        )
+                    })
+                });
+            if let Some(item) = waits {
+                return item.id;
+            }
+            tokio::time::timeout(Duration::from_secs(5), changed.changed())
+                .await
+                .expect("the card comes up")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_sends_only_what_it_was_let_send() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_state("sniper-route-agent-send");
+        let session = state.session().await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let base = serve_api(state.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (token, _messages) = state.agents.begin(session.id(), crate::agent::Kind::Claude);
+        let mut request = test_editable_request("/orders/1002");
+        request.scheme = "http".to_string();
+        request.host = upstream.to_string();
+        let ask = serde_json::json!({ "tab_id": "tab", "request": request });
+        let send = serde_json::json!({ "session_id": session.id(), "request": request });
+        let call = |path: &str, grant: Option<&str>, body: &serde_json::Value| {
+            let mut call = client
+                .post(format!("{base}{path}"))
+                .header("x-sniper-agent", &token)
+                .json(body);
+            if let Some(grant) = grant {
+                call = call.header("x-sniper-agent-grant", grant);
+            }
+            async move {
+                let response = call.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+
+        // Not without asking, and not by another way.
+        let (status, body) = call("/api/replay/send", None, &send).await;
+        assert_eq!((status, body.contains("asking")), (403, true), "{body}");
+        for path in ["/api/fuzzer/attacks", "/api/runtime", "/api/agent/settings"] {
+            let (status, body) = call(path, None, &send).await;
+            assert_eq!((status, body.as_str()), (403, "The agent cannot do this."));
+        }
+        assert!(session.store.list(&Default::default()).await.is_empty());
+
+        // The person lets it through, once.
+        let asked = tokio::spawn(call("/api/agent/ask", None, &ask));
+        let answer = serde_json::json!({
+            "session_id": session.id(),
+            "item": waiting_card(&state, session.id()).await,
+            "answer": "send",
+        });
+        for expected in [204, 409] {
+            let (status, _) = api_route_json(
+                state.clone(),
+                reqwest::Method::POST,
+                "/api/agent/answer",
+                answer.clone(),
+            )
+            .await;
+            assert_eq!(status.as_u16(), expected);
+        }
+        let (status, body) = asked.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        let grant: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let grant = grant["grant"].as_str().unwrap();
+        let (status, body) = call("/api/replay/send", Some(grant), &send).await;
+        assert_eq!(status, 200, "{body}");
+        let record: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(record["status"], 200);
+        assert_eq!(record["notes"], serde_json::json!(["Sent by the agent."]));
+        let log = session.event_log.list(Some(1)).await;
+        assert_eq!(log[0].source, "agent");
+        assert!(log[0].message.starts_with("Claude Code: "), "{log:?}");
+        let (status, _) = call("/api/replay/send", Some(grant), &send).await;
+        assert_eq!(status, 403);
+
+        // Scope is asked of the session, whatever the person set before.
+        session
+            .runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                scope_patterns: Some(vec!["shop.example.com".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (status, body) = call("/api/agent/ask", None, &ask).await;
+        assert_eq!((status, body.contains("Outside Scope")), (403, true));
+
+        // A stopped run reads nothing either.
+        let read = |token: &str| {
+            let call = client
+                .get(format!("{base}/api/sessions"))
+                .header("x-sniper-agent", token);
+            async move { call.send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(read(&token).await, 200);
+        state.agents.stop(session.id());
+        assert_eq!(read(&token).await, 403);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_hangs_up_takes_its_card_with_it() {
+        let (state, data_dir) = test_state("sniper-route-agent-hang-up");
+        let session = state.session().await;
+        let base = serve_api(state.clone()).await;
+        let (token, _messages) = state.agents.begin(session.id(), crate::agent::Kind::Codex);
+        let mut request = test_editable_request("/");
+        request.host = "shop.example.com".to_string();
+        let asked = tokio::spawn(
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(format!("{base}/api/agent/ask"))
+                .header("x-sniper-agent", token)
+                .json(&serde_json::json!({ "tab_id": "tab", "request": request }))
+                .send(),
+        );
+        let card = waiting_card(&state, session.id()).await;
+        asked.abort();
+        let mut changed = state.agents.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), changed.changed())
+            .await
+            .expect("the card closes")
+            .unwrap();
+        assert!(!state.agents.answer(session.id(), card, super::Answer::Send));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_window_is_sent_what_the_agent_says() {
+        let (state, data_dir) = test_state("sniper-route-agent-events");
+        let session = state.session().await.id();
+        let (token, _messages) = state.agents.begin(session, crate::agent::Kind::Codex);
+        let step = |text: &str| state.agents.step(&token, text.to_string(), None, None);
+        step("Read GET /me");
+        let mut body = super::events(
+            State(state.clone()),
+            Query(super::EventsQuery {
+                session_id: Some(session),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .into_body();
+        async fn next_change(body: &mut axum::body::Body) -> serde_json::Value {
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                    .await
+                    .expect("a change is sent")
+                    .unwrap()
+                    .unwrap();
+                let bytes = frame.into_data().unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                if text.contains("event: agent\n") {
+                    let data = text.lines().find_map(|line| line.strip_prefix("data: "));
+                    return serde_json::from_str(data.unwrap()).unwrap();
+                }
+            }
+        }
+
+        // What was said before the window came, and then only what is new.
+        let first = next_change(&mut body).await;
+        assert_eq!(first["mode"], "ask");
+        assert_eq!(
+            first["items"],
+            serde_json::json!([{ "id": 1, "kind": "step", "text": "Read GET /me" }])
+        );
+        step("Read GET /orders");
+        step("Read GET /orders/1001");
+        let second = next_change(&mut body).await;
+        let mut texts: Vec<_> = second["items"].as_array().unwrap().clone();
+        if texts.len() < 2 {
+            let third = next_change(&mut body).await;
+            texts.extend(third["items"].as_array().unwrap().iter().cloned());
+        }
+        let ids: Vec<_> = texts
+            .iter()
+            .map(|item| item["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, [2, 3]);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -14056,7 +14541,7 @@ mod tests {
     async fn scanner_config_acknowledges_bound_snapshot_without_changing_findings() {
         let (state, path) = scanner_test_state();
         let session = state.session().await;
-        let finding = ScannerFinding {
+        let finding = crate::scanner::ScannerFinding {
             id: Uuid::new_v4(),
             record_id: Uuid::new_v4(),
             found_at: Utc::now(),
@@ -23013,6 +23498,7 @@ mod tests {
         let replay = |state: &Arc<AppState>, path: &str, body: &str| {
             super::send_replay(
                 State(state.clone()),
+                HeaderMap::new(),
                 Json(super::ReplaySendPayload {
                     session_id: Some(viewed),
                     expected_active_session_id: None,
@@ -23233,6 +23719,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(Uuid::new_v4()),
                 expected_active_session_id: None,
@@ -23279,6 +23766,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: None,
                 expected_active_session_id: None,
@@ -23330,6 +23818,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(original_id),
                 expected_active_session_id: Some(original_id),
@@ -23390,6 +23879,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(inactive.id),
                 expected_active_session_id: Some(active_id),
@@ -23448,6 +23938,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(session.id()),
                 expected_active_session_id: None,
@@ -23501,6 +23992,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(session.id()),
                 expected_active_session_id: None,
@@ -23557,6 +24049,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(session.id()),
                 expected_active_session_id: None,
@@ -23617,6 +24110,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(session_id),
                 expected_active_session_id: None,
@@ -23690,6 +24184,7 @@ mod tests {
 
         let response_task = tokio::spawn(super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(session_id),
                 expected_active_session_id: None,
@@ -23750,6 +24245,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(Uuid::new_v4()),
                 expected_active_session_id: None,

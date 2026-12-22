@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
+pub mod agent;
 pub mod api;
 pub mod browser;
 pub mod certificate;

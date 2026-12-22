@@ -907,6 +907,7 @@ pub(crate) fn project_record_for_catalog(
                 || note == crate::model::TEMPLATE_SCAN_NOTE
                 || note == crate::model::LEGACY_TEMPLATE_SCAN_NOTE
                 || note == crate::model::FUZZER_NOTE
+                || note == crate::model::AGENT_NOTE
         }),
         client_address: record.client_address,
         initiated: false,

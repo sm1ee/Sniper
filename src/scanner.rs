@@ -18,6 +18,9 @@ use uuid::Uuid;
 use crate::model::{BodyEncoding, MessageRecord, TransactionRecord};
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
+/// Rule ids and category of the findings the agent of the Agent panel wrote.
+pub const AGENT_RULE_PREFIX: &str = "agent:";
+pub const AGENT_CATEGORY: &str = "agent";
 pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
@@ -303,6 +306,14 @@ pub struct FindingLocation {
 }
 
 impl ScannerFinding {
+    /// A rescan sends nothing and asks nobody, so it cannot find again what an
+    /// Active Scan or the agent found.
+    pub fn outlives_rescan(&self) -> bool {
+        [crate::templates::ACTIVE_RULE_PREFIX, AGENT_RULE_PREFIX]
+            .iter()
+            .any(|prefix| self.rule_id.starts_with(prefix))
+    }
+
     pub fn summary(&self) -> FindingSummary {
         FindingSummary {
             id: self.id,
@@ -539,11 +550,9 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         crate::service_map::path_group(path).unwrap_or_else(|| path.to_string())
     };
     // A scan's evidence can be a random value it sent and saw reflected; the
-    // template and the endpoint it matched are the issue.
-    if finding
-        .rule_id
-        .starts_with(crate::templates::ACTIVE_RULE_PREFIX)
-    {
+    // template and the endpoint it matched are the issue. An agent quotes
+    // another part of the response each time.
+    if finding.outlives_rescan() {
         return endpoint();
     }
     if !finding.rule_id.is_empty() {

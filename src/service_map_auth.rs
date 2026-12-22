@@ -120,10 +120,21 @@ pub fn detect(record: &TransactionRecord) -> Vec<AuthSignal> {
     found
 }
 
+/// Whether a word names the scheme in front of a credential. Another first word
+/// may be the credential itself.
+pub fn is_scheme(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    matches!(
+        word.as_str(),
+        "basic" | "bearer" | "digest" | "negotiate" | "ntlm" | "aws4-hmac-sha256"
+    ) || SCHEMES.iter().any(|(spelling, _)| *spelling == word)
+}
+
 /// A header that carries an API key or token by name: one of the fixed names,
 /// or a vendor's own spelling of one (`x-airbnb-api-key`, `phantom-token`).
-/// A CSRF or CAPTCHA token says nothing about who sent the request.
-fn api_key_header(name: &str) -> bool {
+/// A CSRF or CAPTCHA token says nothing about who sent the request. The name is
+/// in lower case.
+pub fn api_key_header(name: &str) -> bool {
     API_KEY_HEADERS.contains(&name)
         || (["api-key", "apikey", "api_key", "-token", "_token"]
             .iter()

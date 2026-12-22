@@ -55,6 +55,9 @@ use sniper::{
 use url::Url;
 use uuid::Uuid;
 
+#[path = "sniper-cli/mcp.rs"]
+mod mcp;
+
 #[derive(Debug, Clone, Args, Serialize)]
 struct SessionIdArgs {
     #[arg(long)]
@@ -344,6 +347,9 @@ enum Command {
         #[command(subcommand)]
         command: AutoReplaceCommand,
     },
+    /// Sniper's tools for the agent of the Agent panel, which starts this.
+    #[command(hide = true)]
+    Mcp(SessionIdArgs),
 }
 
 #[derive(Args, Debug)]
@@ -3699,11 +3705,14 @@ fn api_client_builder() -> reqwest::ClientBuilder {
         }
     });
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(value) =
-        actor.and_then(|name| reqwest::header::HeaderValue::from_str(name.trim()).ok())
-    {
-        headers.insert("x-sniper-actor", value);
-    }
+    let mut say = |header: &'static str, value: Option<String>| {
+        let value = value.and_then(|text| reqwest::header::HeaderValue::from_str(text.trim()).ok());
+        if let Some(value) = value {
+            headers.insert(header, value);
+        }
+    };
+    say("x-sniper-actor", actor);
+    say("x-sniper-agent", env::var(mcp::TOKEN_ENV).ok());
     reqwest::Client::builder()
         .no_proxy()
         .default_headers(headers)
@@ -3789,11 +3798,18 @@ impl ApiClient {
             .await
     }
 
-    async fn send_replay(&self, payload: &ReplaySendPayload) -> Result<ReplaySendApiResult> {
+    /// `grant` is the person's permission, which only the agent of the panel needs.
+    async fn send_replay(
+        &self,
+        payload: &ReplaySendPayload,
+        grant: Option<&str>,
+    ) -> Result<ReplaySendApiResult> {
         let path = "/api/replay/send";
-        let response = self
-            .long_client
-            .post(self.url(path))
+        let mut request = self.long_client.post(self.url(path));
+        if let Some(grant) = grant {
+            request = request.header("x-sniper-agent-grant", grant);
+        }
+        let response = request
             .json(payload)
             .send()
             .await
@@ -4014,6 +4030,13 @@ fn workspace_conflict_message(current: &WorkspaceStateSnapshot) -> String {
     )
 }
 
+/// Whether another writer saved the workspace between the read and this save.
+fn is_workspace_conflict(error: &anyhow::Error) -> bool {
+    error
+        .to_string()
+        .contains("workspace state revision conflict")
+}
+
 fn workspace_state_conflict_detail(path: &str, status: StatusCode, message: String) -> String {
     if let Ok(body) = serde_json::from_str::<StructuredApiErrorBody>(&message) {
         if body
@@ -4228,6 +4251,7 @@ impl Command {
             Command::Intercept { command } => command.operation_name(),
             Command::Websocket { command } => command.operation_name(),
             Command::AutoReplace { command } => command.operation_name(),
+            Command::Mcp(_) => "mcp",
         }
     }
 
@@ -7391,7 +7415,7 @@ fn dry_run_command(command: &Command) -> Result<Value> {
 
 fn command_input_preview(command: &Command) -> Value {
     match command {
-        Command::Manifest => json!({}),
+        Command::Manifest | Command::Mcp(_) => json!({}),
         Command::Schema { kind, operation } => json!({ "kind": kind, "operation": operation }),
         Command::Examples { operation } => json!({ "operation": operation }),
         Command::Call(args) => json!({ "operation": args.operation, "input": args.input }),
@@ -7681,7 +7705,7 @@ fn oast_input_preview(command: &OastCommand) -> Value {
 fn command_api_preview(command: &Command) -> Result<Value> {
     let api = match command {
         Command::Manifest | Command::Schema { .. } | Command::Examples { .. } => Value::Null,
-        Command::Call { .. } => Value::Null,
+        Command::Call { .. } | Command::Mcp(_) => Value::Null,
         Command::Skills { .. } => json!({ "local": true }),
         Command::Session { command } => match command {
             SessionCommand::List => api_preview("GET", "/api/sessions", None),
@@ -10327,6 +10351,7 @@ async fn run(cli: Cli) -> Result<()> {
             return run_saved_call(api_override, args, dry_run, yes).await;
         }
         Command::Call(args) => command_from_call_args(args)?,
+        Command::Mcp(args) => return mcp::serve(api_override, args.session_id).await,
         command => command,
     };
 
@@ -10448,7 +10473,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Manifest | Command::Schema { .. } | Command::Examples { .. } => {
                     unreachable!()
                 }
-                Command::Call { .. } => unreachable!(),
+                Command::Call { .. } | Command::Mcp(_) => unreachable!(),
                 Command::History { command } => handle_history(api, command).await,
                 Command::Intercept { command } => handle_intercept(api, command).await,
                 Command::Websocket { command } => handle_websocket(api, command).await,
@@ -13710,20 +13735,19 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             let http_version = replay_send_http_version(&tab, &parsed_request);
             let request = parsed_request.request;
             let target = replay_send_target_for_tab(&tab, &request)?;
-            let replay_result = api
-                .send_replay(&ReplaySendPayload {
-                    session_id: workspace.session_id,
-                    expected_active_session_id: expected_active_session_for_implicit_write(
-                        &workspace,
-                        args.session_id,
-                    ),
-                    expected_workspace_revision: Some(workspace.revision),
-                    request: request.clone(),
-                    target: target.clone(),
-                    source_transaction_id: tab.source_transaction_id,
-                    http_version,
-                })
-                .await?;
+            let payload = ReplaySendPayload {
+                session_id: workspace.session_id,
+                expected_active_session_id: expected_active_session_for_implicit_write(
+                    &workspace,
+                    args.session_id,
+                ),
+                expected_workspace_revision: Some(workspace.revision),
+                request: request.clone(),
+                target: target.clone(),
+                source_transaction_id: tab.source_transaction_id,
+                http_version,
+            };
+            let replay_result = api.send_replay(&payload, None).await?;
             let (record, replay_error) = match replay_result {
                 ReplaySendApiResult::Success(record) => (record, None),
                 ReplaySendApiResult::StoredError(body) => {
@@ -13734,26 +13758,14 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 }
             };
 
-            let tab_mut = find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?;
-            tab_mut.base_request = Some(request.clone());
-            if let Some(target) = target.as_ref() {
-                tab_mut.target_scheme = target.scheme.clone();
-                tab_mut.target_host = target.host.clone();
-                tab_mut.target_port = target.port.clone();
-            }
-            tab_mut.response_record = Some(record.clone());
-            tab_mut.notice = replay_error.clone().unwrap_or_default();
-            let history_entry = ReplayHistoryEntryState {
-                request: Some(request),
-                request_text: tab_mut.request_text.clone(),
-                http_version_mode: tab_mut.http_version_mode.clone(),
-                response_record: Some(record.clone()),
-                notice: replay_error.clone().unwrap_or_default(),
-                target_scheme: tab_mut.target_scheme.clone(),
-                target_host: tab_mut.target_host.clone(),
-                target_port: tab_mut.target_port.clone(),
-            };
-            push_replay_history_entry(tab_mut, history_entry);
+            store_replay_result(
+                find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?,
+                tab.request_text,
+                request,
+                target.as_ref(),
+                record.clone(),
+                replay_error.clone().unwrap_or_default(),
+            );
 
             let workspace_save_error = post_workspace_state(&api, &mut workspace, args.session_id)
                 .await
@@ -16663,22 +16675,27 @@ async fn open_replay_tab(
         history_index: None,
         ..Default::default()
     };
-    // Refuse before pushing: past the cap the server rejects every
-    // workspace-state save, which strands the UI in a save-retry loop that
-    // even deleting tabs cannot clear.
-    if workspace.replay.tabs.len() >= sniper::workspace::MAX_WORKSPACE_REPLAY_TABS {
-        bail!(
-            "workspace already has {} replay tabs (limit {}); close some before opening more",
-            workspace.replay.tabs.len(),
-            sniper::workspace::MAX_WORKSPACE_REPLAY_TABS
-        );
-    }
-    workspace.replay.tab_sequence = sequence;
+    push_replay_tab(&mut workspace.replay, tab.clone())?;
     workspace.replay.active_tab_id = Some(tab.id.clone());
-    workspace.replay.tabs.push(tab.clone());
     let snapshot = post_workspace_state(api, &mut workspace, session_id).await?;
     let tab = find_replay_tab(&snapshot.replay, &tab.id)?;
     Ok((workspace.session_id, tab.clone()))
+}
+
+/// Refuses before pushing: past the cap the server rejects every
+/// workspace-state save, which strands the UI in a save-retry loop that
+/// even deleting tabs cannot clear.
+fn push_replay_tab(replay: &mut ReplayWorkspaceState, tab: ReplayTabState) -> Result<()> {
+    if replay.tabs.len() >= sniper::workspace::MAX_WORKSPACE_REPLAY_TABS {
+        bail!(
+            "workspace already has {} replay tabs (limit {}); close some before opening more",
+            replay.tabs.len(),
+            sniper::workspace::MAX_WORKSPACE_REPLAY_TABS
+        );
+    }
+    replay.tab_sequence = tab.sequence;
+    replay.tabs.push(tab);
+    Ok(())
 }
 
 // Same rule as the UI's tab rename (`normalizeReplayTabCustomLabel`), so a label
@@ -16735,6 +16752,36 @@ fn replay_tab_target_as_request(tab: &ReplayTabState) -> Option<EditableRequest>
         body_encoding: BodyEncoding::Utf8,
         preview_truncated: false,
     })
+}
+
+/// Leaves what was sent, and what came back, in the tab it was sent from.
+fn store_replay_result(
+    tab: &mut ReplayTabState,
+    request_text: String,
+    request: EditableRequest,
+    target: Option<&RequestTargetOverride>,
+    record: TransactionRecord,
+    notice: String,
+) {
+    tab.base_request = Some(request.clone());
+    if let Some(target) = target {
+        tab.target_scheme = target.scheme.clone();
+        tab.target_host = target.host.clone();
+        tab.target_port = target.port.clone();
+    }
+    tab.response_record = Some(record.clone());
+    tab.notice = notice.clone();
+    let history_entry = ReplayHistoryEntryState {
+        request: Some(request),
+        request_text,
+        http_version_mode: tab.http_version_mode.clone(),
+        response_record: Some(record),
+        notice,
+        target_scheme: tab.target_scheme.clone(),
+        target_host: tab.target_host.clone(),
+        target_port: tab.target_port.clone(),
+    };
+    push_replay_history_entry(tab, history_entry);
 }
 
 fn push_replay_history_entry(tab: &mut ReplayTabState, entry: ReplayHistoryEntryState) {

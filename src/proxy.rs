@@ -632,6 +632,8 @@ pub async fn send_replay_request_for_session(
 pub enum SentFrom {
     Replay,
     Fuzzer,
+    /// The agent beside the session, by its name.
+    Agent(&'static str),
 }
 
 #[derive(Debug)]
@@ -721,6 +723,7 @@ pub async fn try_send_replay_request_for_session(
         match sent_from {
             SentFrom::Replay => crate::model::REPLAY_NOTE,
             SentFrom::Fuzzer => crate::model::FUZZER_NOTE,
+            SentFrom::Agent(_) => crate::model::AGENT_NOTE,
         }
         .to_string(),
     );
@@ -773,15 +776,16 @@ pub async fn try_send_replay_request_for_session(
         return Err(ReplaySendError::with_record(message, record));
     }
 
-    if sent_from == SentFrom::Replay {
+    let sent = format!("{} {}{}", record.method, record.host, record.path);
+    let line = match sent_from {
+        SentFrom::Replay => Some(("replay", sent)),
+        SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
+        SentFrom::Fuzzer => None,
+    };
+    if let Some((source, message)) = line {
         session
             .event_log
-            .push(
-                EventLevel::Info,
-                "replay",
-                "Request sent",
-                format!("{} {}{}", record.method, record.host, record.path),
-            )
+            .push(EventLevel::Info, source, "Request sent", message)
             .await;
     }
     store_record_and_scan_unconditionally(&state, &session, record.clone()).await;
