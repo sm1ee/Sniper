@@ -2296,6 +2296,35 @@ impl SessionRegistry {
             repair_registry = true;
         }
 
+        // The registry has the counts of each session's last full save. What it
+        // took in after that is in its journals alone if Sniper was killed.
+        let active_session_id = registry.active_session_id;
+        for session in &mut registry.sessions {
+            let storage_dir = session_dir(&root_dir, session.id);
+            if session.id == active_session_id || !has_journaled_traffic(&storage_dir) {
+                continue;
+            }
+            match load_session_snapshot_read_only(
+                &storage_dir,
+                max_entries,
+                max_transaction_entries,
+            ) {
+                Ok(snapshot) => {
+                    repair_registry |= update_metadata_counts_from_snapshot(
+                        session,
+                        &snapshot,
+                        max_entries,
+                        max_transaction_entries,
+                    );
+                }
+                Err(error) => warn!(
+                    ?error,
+                    session_id = %session.id,
+                    "could not count what a session took in after its last save"
+                ),
+            }
+        }
+
         if repair_registry {
             write_json(&registry_path, &registry)?;
         }
@@ -4719,6 +4748,17 @@ fn load_session_snapshot_with_mode(
     snapshot.compactable_websocket_journal = websocket_replay_result.can_compact;
     snapshot.unresolved_websocket_journal = websocket_replay_result.has_unresolved_delta;
     Ok(snapshot)
+}
+
+fn has_journaled_traffic(storage_dir: &Path) -> bool {
+    let journal = transaction_journal_path(storage_dir);
+    [
+        transaction_journal_checkpoint_path(&journal),
+        journal,
+        websocket_journal_path(storage_dir),
+    ]
+    .iter()
+    .any(|path| fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0))
 }
 
 pub(crate) fn move_corrupt_session_file_aside(path: &Path, label: &str) -> Result<()> {
@@ -8980,6 +9020,73 @@ mod tests {
             drop(registry);
             std::fs::remove_dir_all(data_dir).unwrap();
         }
+    }
+
+    // The list said 0 requests for a session whose rows were all in its
+    // journal, until somebody opened it.
+    #[tokio::test]
+    async fn after_a_crash_the_list_counts_what_the_journals_hold() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-crash-counts-{}", Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let shop = registry.create_session(Some("shop".into())).unwrap();
+        let session = registry.load_context(shop.id).unwrap();
+        let saved: Vec<_> = (0..3).map(deletion_test_record).collect();
+        for record in &saved {
+            session.store.insert(record.clone()).await;
+        }
+        registry
+            .update_metadata(session.persist().await.unwrap())
+            .unwrap();
+        // Since the last save: four more, one of them deleted, and one of the
+        // saved ones changed.
+        let later: Vec<_> = (3..7).map(deletion_test_record).collect();
+        for record in &later {
+            session.store.insert(record.clone()).await;
+        }
+        session
+            .store
+            .delete_ids(&[later[0].id, saved[0].id])
+            .await
+            .unwrap();
+        session
+            .store
+            .update_annotations_durable(saved[1].id, None, Some(Some("note".into())))
+            .await
+            .unwrap();
+        session
+            .open_websocket_capture(WebSocketSessionRecord {
+                id: Uuid::new_v4(),
+                sequence: 0,
+                started_at: Utc::now(),
+                closed_at: None,
+                duration_ms: None,
+                scheme: "wss".to_string(),
+                host: "example.com".to_string(),
+                path: "/socket".to_string(),
+                status: Some(101),
+                request: MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 1024),
+                response: None,
+                frames: Vec::new(),
+                notes: Vec::new(),
+            })
+            .await
+            .unwrap();
+        // Killed here: nothing else is written.
+        std::mem::forget(session);
+        drop(active);
+        drop(registry);
+
+        let (registry, _active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+
+        let listed = |registry: &SessionRegistry| registry.summary(shop.id).unwrap();
+        assert_eq!(listed(&registry).request_count, 5);
+        assert_eq!(listed(&registry).websocket_count, 1);
+        let opened = registry.load_context(shop.id).unwrap();
+        assert_eq!(opened.store.len().await, 5);
+        assert_eq!(listed(&registry).request_count, 5);
+        assert_eq!(listed(&registry).websocket_count, 1);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]
