@@ -35877,7 +35877,12 @@ function requestFormatExportBlockedReason(parsed, format) {
   }
   // They take dot segments out of the path, and a browser and .NET read \ as /.
   const path = (rawPathFromUrlString(parsed.url) || "").split("?", 1)[0];
-  if (/\/(?:\.|%2e){1,2}(?=\/|$)/i.test(path) || (format !== "python" && path.includes("\\"))) {
+  // Python's requests escapes \ and a % that stands alone, and with it every
+  // other %. It takes the escape off a letter, a digit and -._~.
+  const changed = format === "python"
+    ? /\\|%(?![0-9a-f]{2})|%(?:2[de]|3\d|4[1-9a-f]|5[0-9af]|6[1-9a-f]|7[0-9ae])/i.test(rawPathFromUrlString(parsed.url) || "")
+    : path.includes("\\");
+  if (changed || /\/(?:\.|%2e){1,2}(?=\/|$)/i.test(path)) {
     return `${label} cannot send this path as it is. Use cURL export instead.`;
   }
   // These APIs use header maps or combine field values. Neither can preserve
@@ -36203,10 +36208,10 @@ function parseCurlCommand(text) {
     let error = "";
     switch (name) {
       case "":
-        if (url) unread.push(flag);
-        else url = flag;
+      case "url":
+        if (url) unread.push(name ? value : flag);
+        else url = name ? value : flag;
         break;
-      case "url": url = value; break;
       case "request": method = value; methodExplicit = true; break;
       case "head":
         if (!methodExplicit) method = "HEAD";
@@ -36319,7 +36324,9 @@ function parseCurlCommand(text) {
     path = requestTarget || `${pathAsIs ? rawPath : pathWithoutDotSegments(rawPath)}${query}`
       .replace(/[^\x21-\x7e]+/g, encodeURIComponent);
     if (!credentials && (parsed.username || parsed.password)) {
-      credentials = decodeURIComponent(`${parsed.username}:${parsed.password}`);
+      credentials = `${parsed.username}:${parsed.password}`.replace(/(?:%[0-9a-f]{2})+/gi, (escaped) => {
+        try { return decodeURIComponent(escaped); } catch (_) { return escaped; }
+      });
     }
   } catch (_) { return null; }
   if (bearer) ensureHeader("Authorization", `Bearer ${bearer}`);

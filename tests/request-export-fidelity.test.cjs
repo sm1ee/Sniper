@@ -21,10 +21,17 @@ test("a path that Python, fetch and PowerShell would change is left to cURL", ()
       assert.equal(c.requestFormatExportBlockedReason(get(path), format),
         `${label} cannot send this path as it is. Use cURL export instead.`, `${format} ${path}`);
     }
-    assert.equal(c.requestFormatExportBlockedReason(get("/a/b?next=/%2e%2e/c"), format), "");
+    assert.equal(c.requestFormatExportBlockedReason(get("/a/b?next=/../c"), format), "");
   }
   // A browser and .NET read \ as /.
-  assert.equal(c.requestFormatExportBlockedReason(get("/a\\b"), "python"), "");
+  // requests writes \ as %5C, and takes the escape off a letter, a digit and -._~.
+  assert.match(c.requestFormatExportBlockedReason(get("/a\\b"), "python"), /as it is/);
+  assert.match(c.requestFormatExportBlockedReason(get("/%61dmin"), "python"), /as it is/);
+  assert.match(c.requestFormatExportBlockedReason(get("/a?id=%31"), "python"), /as it is/);
+  // One % alone makes it escape every other one too: %20 becomes %2520.
+  assert.match(c.requestFormatExportBlockedReason(get("/a?q=%20&r=100%"), "python"), /as it is/);
+  assert.equal(c.requestFormatExportBlockedReason(get("/%61dmin"), "fetch"), "");
+  assert.equal(c.requestFormatExportBlockedReason(get("/a%2Fb?q=%20%26&r=100%25"), "python"), "");
   assert.match(c.requestFormatExportBlockedReason(get("/a\\b"), "fetch"), /as it is/);
   assert.match(c.requestFormatExportBlockedReason(get("/a\\b"), "powershell"), /as it is/);
   assert.equal(c.requestFormatExportBlockedReason(get("/a?x=\\b"), "fetch"), "");

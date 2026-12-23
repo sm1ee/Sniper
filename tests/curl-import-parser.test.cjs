@@ -327,3 +327,19 @@ test('-F sets POST unless a method is given, keeps a given Content-Type and refu
   assert.ok(c.parseCurlCommand('curl https://example.com/upload -d x=1 -F a=b').error);
   assert.ok(c.parseCurlCommand('curl https://example.com/upload -I -F a=b').error, 'curl refuses HEAD with a form');
 });
+
+test('credentials in the URL with a bare % are taken as curl takes them', () => {
+  const { c } = fixture();
+  const basic = (command) => atob(headers(parsed(c, command), 'authorization')[0].split(' ')[1]);
+  assert.equal(basic("curl 'https://user:50%off@example.com/'"), 'user:50%off');
+  assert.equal(basic("curl 'https://user:a%40b%zz@example.com/'"), 'user:a@b%zz');
+});
+
+test('a second URL is named, whichever way the two are given', () => {
+  const { c } = fixture();
+  for (const command of ['curl https://example.com/a --url https://example.com/b', 'curl --url https://example.com/a --url https://example.com/b', 'curl https://example.com/a https://example.com/b']) {
+    const result = parsed(c, command);
+    assert.equal(result.path, '/a', command);
+    assert.match(result.notice, /https:\/\/example\.com\/b/, command);
+  }
+});
