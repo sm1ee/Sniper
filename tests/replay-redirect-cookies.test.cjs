@@ -87,3 +87,10 @@ test("cookies of one name are apart when their domain or path is", async () => {
   // Many servers read only the first, and a browser puts the longest path there.
   assert.equal(await cookieTo(from, "/admin", ["sid=1; Path=/", "sid=2; Path=/admin"]), "base=1; sid=2; sid=1");
 });
+
+test("an Expires that is no date does not remove a cookie", async () => {
+  for (const expires of ["0", "-1", "1970-01-01 00:00:00"]) {
+    assert.equal(await cookieTo(SHOP, "/show", [`sid=new; Expires=${expires}`]), "base=1; sid=new", expires);
+  }
+  assert.equal(await cookieTo(SHOP, "/show", ["base=x; Expires=Thu, 01-Jan-1970 00:00:01 GMT"]), undefined);
+});

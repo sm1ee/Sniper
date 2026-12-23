@@ -26496,9 +26496,11 @@ async function followRedirect() {
       : currentUrl.pathname.replace(/\/[^/]*$/, "") || "/";
     const below = path.endsWith("/") ? path : `${path}/`;
     if (redirectUrl.pathname !== path && !redirectUrl.pathname.startsWith(below)) continue;
+    // "0" is a date to Date.parse, and none to a browser, which wants a month's name and a time.
+    const expires = attributes.get("expires");
     const gone = /^-?\d+$/.test(attributes.get("max-age"))
       ? Number(attributes.get("max-age")) <= 0
-      : Date.parse(attributes.get("expires")) <= Date.now();
+      : /[a-z]{3}.*\d:\d+:\d/i.test(expires) && Date.parse(expires) <= Date.now();
     // Which domain and path the request's own one has is not known.
     cookieMap.delete(cookieName(cookie));
     const key = [cookieName(cookie), domain, path].join(";");
