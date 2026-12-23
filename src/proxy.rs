@@ -7106,6 +7106,17 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
 }
 
 /// gRPC itself, over HTTP/2. gRPC-Web is a request and an answer like any other.
+/// hyper tells of a stream that its server gave up with CANCEL or NO_ERROR as
+/// of one that ended. A gRPC answer says itself whether it is whole.
+fn lacks_its_status(response: &reqwest::Response) -> bool {
+    response.version() == Version::HTTP_2
+        && response.status() == StatusCode::OK
+        && is_grpc(response.headers())
+        && !response.headers().contains_key("grpc-status")
+}
+
+const NO_STATUS: &str = "the server ended the call without its status";
+
 fn is_grpc(headers: &HeaderMap) -> bool {
     let kind = headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes);
     kind.and_then(|kind| kind.strip_prefix(b"application/grpc"))
@@ -7605,6 +7616,7 @@ async fn stream_upstream_response_body(
     // client if they do not end the stream. A server that resets the stream
     // behind them hides their end, so the next frame is asked for too.
     let has_status = response.headers().contains_key("grpc-status");
+    let lacks_its_status = lacks_its_status(&response);
     let mut rest = reqwest::Body::from(response);
     let mut ended = ahead.is_none() && rest.is_end_stream();
     if has_status && ahead.is_none() && !ended {
@@ -7689,6 +7701,14 @@ async fn stream_upstream_response_body(
                         }
                         Some(Err(error)) => {
                             let message = format!("{CUT_OFF_NOTE} {}", error_chain(&error));
+                            notes.push(message.clone());
+                            let _ = tx.send(Err(std::io::Error::other(message))).await;
+                            break;
+                        }
+                        None if lacks_its_status
+                            && !context.response_trailers.contains_key("grpc-status") =>
+                        {
+                            let message = format!("{CUT_OFF_NOTE} {NO_STATUS}");
                             notes.push(message.clone());
                             let _ = tx.send(Err(std::io::Error::other(message))).await;
                             break;
@@ -7810,6 +7830,7 @@ async fn read_ahead(
     wait: Option<Duration>,
 ) -> (Bytes, Result<Option<HeaderMap>>) {
     let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
+    let lacks_its_status = lacks_its_status(response);
     let started = tokio::time::Instant::now();
     let mut body = BytesMut::new();
     let mut trailers = HeaderMap::new();
@@ -7826,6 +7847,9 @@ async fn read_ahead(
                 Ok(chunk) => body.extend_from_slice(chunk.as_ref()),
                 Err(frame) => trailers.extend(frame.into_trailers().unwrap_or_default()),
             },
+            Ok(None) if lacks_its_status && !trailers.contains_key("grpc-status") => {
+                break Err(anyhow!(NO_STATUS))
+            }
             Ok(None) => break Ok(Some(trailers)),
             Err(error) if close_delimited && is_unexpected_eof(&error) => break Ok(Some(trailers)),
             Err(error) => break Err(anyhow!(error_chain(&error))),

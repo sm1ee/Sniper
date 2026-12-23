@@ -819,3 +819,40 @@ async fn the_original_of_a_call_has_its_body_too() {
         assert_eq!(original.body_bytes(), said, "{}", record.path);
     }
 }
+
+// A server that is stopped in the middle of an answer resets it, and hyper
+// tells of that as of an ordinary end.
+#[tokio::test]
+async fn an_answer_that_a_server_gave_up_is_no_whole_one() {
+    fn given_up(stream: u32) -> Vec<u8> {
+        let said = frame(0, 0, stream, &message("one"));
+        [head(0, stream, &ANSWER), said, reset(stream, 8)].concat()
+    }
+    let origin = origin_by_hand(given_up).await;
+    let (state, proxy) = start_proxy("grpc-cut").await;
+    let mut channel = speak_http2(tunnel(proxy, origin).await).await;
+    let mut ask = unary(origin, "Unary");
+    let uri = ask.uri().to_string().replace("https:", "http:");
+    *ask.uri_mut() = uri.parse().unwrap();
+    let answer = soon("the answer", channel.send_request(ask)).await.unwrap();
+    let mut answer = answer.into_body();
+    assert_eq!(next(&mut answer).await, message("one"));
+    let end = soon("the end", answer.frame()).await;
+    assert!(matches!(end, Some(Err(_))), "{end:?}");
+    let noted = |record: &TransactionRecord| !record.notes.join("").contains("still");
+    let record = record_that(&state, "/echo.Echo/Unary", noted).await;
+    assert!(record.cut_off().is_some(), "{:?}", record.notes);
+
+    // Replay reads the same answer.
+    let request = EditableRequest::from_message_record(
+        &record.scheme,
+        &record.host,
+        &record.method,
+        &record.path,
+        &record.request,
+    );
+    let sent = send_replay_request(state, request, None, None, Some("HTTP/2".into()));
+    let replayed = soon("the answer", sent).await.unwrap();
+    assert_eq!(replayed.status, Some(200));
+    assert!(replayed.cut_off().is_some(), "{:?}", replayed.notes);
+}
