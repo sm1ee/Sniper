@@ -57,6 +57,30 @@ function replay(tab) {
   return c;
 }
 
+// A key pressed in the Agent panel or in a name of the session list is theirs.
+function intercept() {
+  const start = appSource.indexOf('state.activeProxyTab === "intercept"\n    ) {\n      if (state.interceptQueueTab');
+  const from = appSource.lastIndexOf("\n    if (", start), end = appSource.indexOf("\n    }\n", start) + 7;
+  assert.ok(start > 0 && from > 0, "missing shortcut block");
+  const c = vm.createContext({ state: { activeTool: "proxy", activeProxyTab: "intercept", selectedInterceptRecord: {} }, sent: 0,
+    forwardSelectedIntercept: async () => { c.sent += 1; } });
+  vm.runInContext(`function shortcut(event) {${appSource.slice(from, end)}\n}`, c);
+  c.press = (extra) => c.shortcut({ metaKey: true, key: "Enter", preventDefault() {}, ...extra });
+  return c;
+}
+
+test("Cmd+Enter beside the tool sends and forwards nothing", () => {
+  const beside = { closest: (selector) => /#agentPanel/.test(selector) && /#sessionSidebar/.test(selector) };
+  const inside = { closest: () => null };
+  for (const c of [replay({ id: "tab-1" }), intercept()]) {
+    c.press({ target: beside });
+    c.press({ target: inside, defaultPrevented: true });
+    assert.equal(c.sent, 0);
+    c.press({ target: inside });
+    assert.equal(c.sent, 1);
+  }
+});
+
 test("Cmd+Enter in Replay sends the open HTTP tab", () => {
   const c = replay({ id: "tab-1" });
   assert.equal(c.press(), true);

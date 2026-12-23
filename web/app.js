@@ -2890,10 +2890,13 @@ function bindEvents() {
       }
     }
 
+    // One pressed in the Agent panel or in the session list is not for the tool.
     if (
+      !event.defaultPrevented &&
       (event.metaKey || event.ctrlKey) &&
       !event.altKey &&
       event.key === "Enter" &&
+      !event.target?.closest?.("#agentPanel, #sessionSidebar") &&
       state.activeTool === "proxy" &&
       state.activeProxyTab === "intercept"
     ) {
@@ -2939,6 +2942,7 @@ function bindEvents() {
       !event.shiftKey &&
       !event.altKey &&
       event.key === "Enter" &&
+      !event.target?.closest?.("#agentPanel, #sessionSidebar") &&
       state.activeTool === "replay" &&
       getActiveReplayTab() &&
       getActiveReplayTab().type !== "websocket"
