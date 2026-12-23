@@ -4,6 +4,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -87,14 +88,21 @@ struct ReadTab {
     current: bool,
 }
 
+/// Where the rounds of this run of Sniper have their files. It stays when they
+/// end: a script that sees it and not its file knows that its round is over.
+static ROUNDS: LazyLock<PathBuf> =
+    LazyLock::new(|| std::env::temp_dir().join(format!("sniper-rounds-{}", Uuid::new_v4())));
+
 /// A file that is there for as long as a round may go on. ego runs the script
 /// elsewhere, where the end of its command need not reach, so the script looks
 /// for this before each step.
 struct Leave(PathBuf);
 
 impl Leave {
-    fn new(name: &str) -> std::io::Result<Self> {
-        let path = std::env::temp_dir().join(name);
+    fn new() -> std::io::Result<Self> {
+        // Something may have cleared the temporary files since the last round.
+        std::fs::create_dir_all(&*ROUNDS)?;
+        let path = ROUNDS.join(Uuid::new_v4().to_string());
         std::fs::File::create_new(&path).map(|_| Self(path))
     }
 }
@@ -122,9 +130,10 @@ async fn run(
     };
     // Unknown to the pages, which could have a line of theirs printed.
     let mark = format!("sniper-{} ", Uuid::new_v4().simple());
-    let leave = Leave::new(mark.trim()).map_err(|_| "Sniper cannot write a temporary file.")?;
+    let leave = Leave::new().map_err(|_| "Sniper cannot write a temporary file.")?;
     let given = json!({
         "mark": mark,
+        "folder": ROUNDS.to_string_lossy(),
         "leave": leave.0.to_string_lossy(),
         "space": drive.space,
         "creates": matches!(round.steps.first(), Some(Step::Goto { .. })),
@@ -750,13 +759,17 @@ mod tests {
         };
         let mut drive = Drive::default();
         ego.does(&mut drive, &[goto(SHOP)]).await;
-        // One that cannot see the file does nothing, and says so.
-        ego.change(|state| state["blind"] = json!(true));
-        let outcome = ego.does(&mut drive, &[click(false)]).await;
-        let why = "The round was stopped.".to_string();
-        assert_eq!((outcome.done, outcome.failed), (0, Some(why)));
+        // One that cannot see Sniper's folder is not held up by it.
+        ego.change(|state| {
+            state["blind"] = json!(true);
+            state["shows"] = json!("Order 7");
+        });
+        let wait = Step::Wait {
+            text: Some("Order 7".to_string()),
+        };
+        let outcome = ego.does(&mut drive, &[click(false), wait]).await;
+        assert_eq!((outcome.done, outcome.failed), (2, None));
         ego.change(|state| state["blind"] = json!(false));
-        ego.does(&mut drive, &[]).await;
         ego.change(|state| {
             state["finished"] = json!(false);
             state["elsewhere"] = json!(true);

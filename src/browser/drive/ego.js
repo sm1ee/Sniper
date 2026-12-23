@@ -3,6 +3,9 @@
 // agent wrote, and what runs in a page is a fixed function.
 const given = "GIVEN";
 const { existsSync } = await import("node:fs");
+// Whether the round may go on. Where ego keeps the script from Sniper's folder
+// that is not told, so it does.
+const goesOn = () => !existsSync(given.folder) || existsSync(given.leave);
 
 const say = (answer) => console.log(given.mark + JSON.stringify(answer));
 const acts = ["back", "reload", "click", "type", "select", "press", "hover"];
@@ -180,7 +183,7 @@ function mayRead(url) {
 async function shows(text) {
   const words = (text) => text.split(/\s+/).join(" ").trim().toLowerCase();
   const says = () => ({ text: document.body?.innerText ?? "", url: location.href });
-  for (const until = Date.now() + 15000; Date.now() < until && existsSync(given.leave); ) {
+  for (const until = Date.now() + 15000; Date.now() < until && goesOn(); ) {
     // A page that was left for another one gives nothing.
     const shown = await evaluate(tab.page, says).catch((error) => {
       if (error?.message === given.slow) throw error;
@@ -398,9 +401,8 @@ async function round() {
   console.log(given.mark + "begun");
   const answer = { done: 0, failed: null, notes, dialogs, page: null };
   for (const step of given.steps) {
-    // The person stopped it, or it took too long. Nobody hears the answer then,
-    // so whoever does has an ego that cannot see the file.
-    if (!existsSync(given.leave)) return { ...answer, failed: "The round was stopped." };
+    // The person stopped it, or it took too long.
+    if (!goesOn()) return { ...answer, failed: "The round was stopped." };
     try {
       answer.failed = (await run(step)) ?? null;
     } catch (error) {
