@@ -22,7 +22,7 @@ function fixture(kind) {
     matchReplaceAnnotationNote: input(''), matchReplaceAnnotationColor: input(''), matchReplaceRegex: { checked: false }, matchReplaceCaseSensitive: { checked: false } };
   const context = loadFunctions(['currentSessionId', 'expectedActiveSessionIdForWrite', 'sessionWritePath',
     'sessionQueryPath', 'saveTargetScope', 'postRuntimeSettings', 'saveMatchReplaceRules', 'formatScopePatternsText', 'jsonArray',
-    'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'getSelectedMatchReplaceRule', 'flushTargetScopeDraft', 'flushMatchReplaceDraft',
+    'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'getSelectedMatchReplaceRule', 'flushTargetScopeDraft', 'flushMatchReplaceDraft',
     'loadTargetSiteMap', 'syncTargetScopeDraft', 'deleteSelectedMatchReplaceRule', 'canLeaveSessionAfterDraftPreflight',
     'preserveActiveHttpReplayDraftBeforeSessionChange', 'getRenderedHttpReplayDraftOwner', 'saveMatchReplaceSwitch',
     'matchReplaceRuleUnsaved'], {

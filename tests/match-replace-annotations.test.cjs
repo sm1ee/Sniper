@@ -27,7 +27,7 @@ function fixture(rules = [rule()], pending = false) {
   matchReplaceEmpty: { classList: classes() }, matchReplaceEditorPath: {}, matchReplaceEditorTitle: {},
   deleteMatchReplaceRuleButton: {}, saveMatchReplaceRuleButton: {} });
   const requests = [], toasts = [];
-  const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'syncMatchReplaceEditor',
+  const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor',
     'createNewMatchReplaceRule', 'updateMatchReplaceSaveState', 'matchReplaceRuleUnsaved', 'untouchedNewMatchReplaceRule',
     'saveMatchReplaceSwitch', 'saveMatchReplaceRules', 'loadMatchReplaceRules', 'jsonArray',
     ...helpers.filter(name => appSource.includes(`function ${name}(`))], {

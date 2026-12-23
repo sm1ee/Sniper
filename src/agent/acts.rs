@@ -355,16 +355,22 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
     let name = |value: Value| value.as_str().unwrap_or_default().replace('_', " ");
     let place = [
         name(serde_json::to_value(&rule.scope).unwrap_or_default()),
-        name(serde_json::to_value(&rule.target).unwrap_or_default()),
+        match rule.adds_header() {
+            true => "new header".to_string(),
+            false => name(serde_json::to_value(&rule.target).unwrap_or_default()),
+        },
     ]
     .join(" ");
     let mut line = format!(
-        "{}{place}: {} → {}",
+        "{}{place}: {}{}",
         match rule.description.trim() {
             "" => String::new(),
             description => format!("{description}, "),
         },
-        rule.search,
+        match rule.adds_header() {
+            true => String::new(),
+            false => format!("{} → ", rule.search),
+        },
         match rule.replace.as_str() {
             "" => "(nothing)",
             replace => replace,

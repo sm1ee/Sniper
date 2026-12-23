@@ -8265,6 +8265,12 @@ button.utility-button.replay-tab-add {
   gap: 8px 16px;
 }
 
+/* A rule that adds a header has nothing to find and marks nothing. */
+#matchReplaceForm:has(option[value="new_header"]:checked)
+  :is(.match-replace-search-group, .match-replace-annotation, .match-replace-replace-head .mini-toggle) {
+  display: none;
+}
+
 .match-replace-replace-head {
   display: flex;
   align-items: center;

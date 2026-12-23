@@ -30,6 +30,11 @@ A rule with a note or color and Replace on is a replacement rule, and an empty
 replacement still deletes the matched text. An annotation-only rule with neither
 a note nor a color does nothing. An empty search matches nothing.
 
+To add a header, use the target `header_name`, an empty `search`, and the whole
+header as `replace`, for example `X-Test: 1`. In the editor this is the target
+**New header**. A message that already has that header with that value stays as
+it is.
+
 ## Order
 
 Rules run in saved order. The last matching color wins, and response colors come

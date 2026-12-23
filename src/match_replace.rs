@@ -100,6 +100,32 @@ impl MatchReplaceRule {
         self.annotation_only_enabled.is_none() && self.enabled
     }
 
+    /// A rule for header names with nothing to find adds the header written as
+    /// its replacement. Kept in the fields there are, so that an older Sniper
+    /// reads the rule: to it the rule does nothing.
+    pub(crate) fn adds_header(&self) -> bool {
+        matches!(self.target, MatchReplaceTarget::HeaderName) && self.search.is_empty()
+    }
+
+    /// The header to add. None when the message has it: what Replay sends again
+    /// went through the rules before.
+    fn new_header(&self, headers: &[HeaderRecord]) -> Option<HeaderRecord> {
+        if !self.adds_header() {
+            return None;
+        }
+        let (name, value) = self.replace.split_once(':')?;
+        let (name, value) = (name.trim(), value.trim());
+        let there = |header: &HeaderRecord| {
+            header.name.eq_ignore_ascii_case(name) && header.value.trim() == value
+        };
+        (valid_header_name(name) && valid_header_value(value) && !headers.iter().any(there)).then(
+            || HeaderRecord {
+                name: name.to_string(),
+                value: value.to_string(),
+            },
+        )
+    }
+
     fn has_annotation(&self) -> bool {
         self.annotation_note
             .as_ref()
@@ -503,6 +529,11 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderName
         ) {
+            if let Some(header) = rule.new_header(&request.headers) {
+                request.headers.push(header);
+                headers_changed = true;
+                matched = true;
+            }
             for header in &mut request.headers {
                 if let Some(value) = replace_text_compiled(&header.name, &rule, compiled.as_ref()) {
                     if valid_header_name(&value) {
@@ -683,6 +714,12 @@ pub(crate) fn apply_response_rules_with_bodyless(
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderName
         ) {
+            if let Some(header) = rule.new_header(&headers) {
+                headers.push(header);
+                raw_header_values.push(None);
+                headers_changed = true;
+                matched = true;
+            }
             for header in &mut headers {
                 if let Some(value) = replace_text_compiled(&header.name, &rule, compiled.as_ref()) {
                     if valid_header_name(&value) {
@@ -1028,6 +1065,52 @@ mod tests {
             regex: false,
             case_sensitive: true,
         }
+    }
+
+    #[test]
+    fn a_header_name_rule_with_nothing_to_find_adds_its_header_once() {
+        let rule = |scope, replace: &str| MatchReplaceRule {
+            enabled: true,
+            annotation_only_enabled: None,
+            annotation_note: None,
+            annotation_color: None,
+            search: String::new(),
+            replace: replace.into(),
+            ..annotation_rule(scope, MatchReplaceTarget::HeaderName)
+        };
+        let request: EditableRequest = serde_json::from_value(serde_json::json!({
+            "scheme": "https", "host": "example.com", "method": "POST", "path": "/",
+            "headers": [{"name": "Host", "value": "example.com"}],
+            "body": "hello", "body_encoding": "utf8", "preview_truncated": false
+        }))
+        .unwrap();
+        let add = |request, replace: &str| {
+            apply_request_rules(request, vec![rule(MatchReplaceScope::Request, replace)])
+        };
+
+        let applied = add(request.clone(), "X-Test:  a: b ");
+        let last = applied.request.headers.last().unwrap();
+        assert_eq!(
+            (last.name.as_str(), last.value.as_str()),
+            ("X-Test", "a: b")
+        );
+        assert!(applied.traffic_changed);
+        // A send from Replay goes through the rules again.
+        let again = add(applied.request.clone(), "x-test: a: b");
+        assert_eq!(again.request.headers.len(), applied.request.headers.len());
+        assert!(!again.traffic_changed);
+        for text in ["", "X-Test", ": a", "X Test: a", "X-Test: a\r\nX-Two: b"] {
+            let applied = add(request.clone(), text);
+            assert_eq!(applied.request.headers.len(), 1, "{text:?}");
+            assert!(!applied.traffic_changed);
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-raw", http::HeaderValue::from_bytes(b"\xff").unwrap());
+        let applied =
+            apply_response_header_rules(headers, &[rule(MatchReplaceScope::Response, "X-Test: 1")]);
+        assert_eq!(applied.headers["x-test"], "1");
+        assert_eq!(applied.headers["x-raw"].as_bytes(), b"\xff");
     }
 
     // Exact pre-feature fields: unknown action fields are discarded by old typed clients.

@@ -18835,12 +18835,13 @@ function renderMatchReplaceRules() {
     ? state.matchReplaceRules
         .map((rule, index) => {
           const active = rule.id === state.selectedMatchReplaceRuleId ? "selected" : "";
-          const controlContext = escapeHtml(`rule ${index + 1}: ${rule.scope} / ${rule.target}`);
+          const target = matchReplaceRuleAddsHeader(rule) ? "new_header" : rule.target;
+          const controlContext = escapeHtml(`rule ${index + 1}: ${rule.scope} / ${target}`);
           return `
             <tr class="history-row ${active}" data-id="${rule.id}">
               <td><label class="mini-toggle"><input type="checkbox" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /><span class="mini-toggle-track"></span></label></td>
               <td>${escapeHtml(rule.scope)}</td>
-              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(rule.target)}</button></td>
+              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(target)}</button></td>
               <td class="text-truncate" title="${escapeHtml(rule.search || "")}">${escapeHtml(rule.search || "—")}</td>
               <td class="text-truncate" title="${escapeHtml(matchReplaceRuleActions(rule))}">${escapeHtml(matchReplaceRuleActions(rule))}</td>
               <td>${rule.regex ? "✓" : ""}</td>
@@ -18905,7 +18906,7 @@ function renderMatchReplaceRules() {
 
   els.matchReplaceEditorTitle.textContent = matchReplaceRuleTitle(selected);
   els.matchReplaceScope.value = selected.scope;
-  els.matchReplaceTarget.value = selected.target;
+  els.matchReplaceTarget.value = matchReplaceRuleAddsHeader(selected) ? "new_header" : selected.target;
   els.matchReplaceSearch.value = selected.search;
   els.matchReplaceReplace.value = selected.replace;
   els.matchReplaceReplaceEnabled.checked = selected.annotation_only_enabled == null;
@@ -20337,8 +20338,14 @@ function matchReplaceRulesPayload(rules) {
   });
 }
 
+// A rule for header names with nothing to find adds its replacement as a header.
+function matchReplaceRuleAddsHeader(rule) {
+  return rule.target === "header_name" && !rule.search && rule.annotation_only_enabled == null;
+}
+
 function matchReplaceRuleTitle(rule) {
   if (!state.matchReplaceSavedRules.some((saved) => saved.id === rule.id)) return "New rule";
+  if (matchReplaceRuleAddsHeader(rule) && rule.replace) return rule.replace;
   if (!rule.search) return "Edit rule";
   return rule.annotation_only_enabled == null ? `${rule.search} → ${rule.replace || "∅"}` : rule.search;
 }
@@ -20387,7 +20394,9 @@ function matchReplaceRuleUnsaved(rule, savedRules) {
 // term; a rule without one matches nothing. Unsaved rows are marked.
 function updateMatchReplaceSaveState() {
   const selected = getSelectedMatchReplaceRule();
-  els.saveMatchReplaceRuleButton.disabled = !selected?.search
+  const ready = selected?.search
+    || (selected && matchReplaceRuleAddsHeader(selected) && /^\s*[!#$%&'*+.^_`|~\w-]+\s*:/.test(selected.replace));
+  els.saveMatchReplaceRuleButton.disabled = !ready
     || !state.matchReplaceRules.some(matchReplaceRuleUnsaved);
   els.matchReplaceTableBody.querySelectorAll("tr[data-id]").forEach((row) => {
     const rule = state.matchReplaceRules.find((item) => item.id === row.dataset.id);
@@ -20467,20 +20476,22 @@ function syncMatchReplaceEditor() {
     return;
   }
 
-  const replaceEnabled = els.matchReplaceReplaceEnabled.checked;
+  // The fields New header hides keep what is in them, for the way back.
+  const addsHeader = els.matchReplaceTarget.value === "new_header";
+  const replaceEnabled = addsHeader || els.matchReplaceReplaceEnabled.checked;
   const activity = matchReplaceRuleActivity(rule);
   const next = {
     enabled: replaceEnabled ? activity : false,
     annotation_only_enabled: replaceEnabled ? null : activity,
-    annotation_note: els.matchReplaceAnnotationNote.value || null,
-    annotation_color: els.matchReplaceAnnotationColor.value || null,
+    annotation_note: (!addsHeader && els.matchReplaceAnnotationNote.value) || null,
+    annotation_color: (!addsHeader && els.matchReplaceAnnotationColor.value) || null,
     description: "",
     scope: els.matchReplaceScope.value,
-    target: els.matchReplaceTarget.value,
-    search: els.matchReplaceSearch.value,
+    target: addsHeader ? "header_name" : els.matchReplaceTarget.value,
+    search: addsHeader ? "" : els.matchReplaceSearch.value,
     replace: els.matchReplaceReplace.value,
-    regex: els.matchReplaceRegex.checked,
-    case_sensitive: els.matchReplaceCaseSensitive.checked,
+    regex: !addsHeader && els.matchReplaceRegex.checked,
+    case_sensitive: !addsHeader && els.matchReplaceCaseSensitive.checked,
   };
   const changed = rule.enabled !== next.enabled
     || (rule.annotation_only_enabled ?? null) !== next.annotation_only_enabled

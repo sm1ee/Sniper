@@ -34,7 +34,7 @@ function fixture(saved = []) {
     deleteMatchReplaceRuleButton: { disabled: false }, saveMatchReplaceRuleButton: { disabled: false },
   };
   const requests = [];
-  const c = loadFunctions(["renderMatchReplaceRules", "getSelectedMatchReplaceRule", "syncMatchReplaceEditor", "matchReplaceRuleActivity", "setMatchReplaceRuleActivity", "canonicalMatchReplaceRule", "matchReplaceRulesPayload", "matchReplaceRuleActions", "matchReplaceRuleTitle", "getMatchReplaceSaveOwner", "beginMatchReplaceWrite", "matchReplaceWriteIsCurrent", "acknowledgeMatchReplaceRules", "finishMatchReplaceWrite",
+  const c = loadFunctions(["renderMatchReplaceRules", "getSelectedMatchReplaceRule", "matchReplaceRuleAddsHeader", "syncMatchReplaceEditor", "matchReplaceRuleActivity", "setMatchReplaceRuleActivity", "canonicalMatchReplaceRule", "matchReplaceRulesPayload", "matchReplaceRuleActions", "matchReplaceRuleTitle", "getMatchReplaceSaveOwner", "beginMatchReplaceWrite", "matchReplaceWriteIsCurrent", "acknowledgeMatchReplaceRules", "finishMatchReplaceWrite",
     "createNewMatchReplaceRule", "updateMatchReplaceSaveState", "matchReplaceRuleUnsaved",
     "untouchedNewMatchReplaceRule", "saveMatchReplaceSwitch", "jsonArray"], {
     state, els, TextEncoder, HTTP_COLOR_TAG_OPTIONS: new Set(["red", "orange", "yellow", "green", "blue", "purple"]), workspaceStateGeneration: 0, escapeHtml: (value) => String(value).replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`), generateUuid: () => "new-rule",
@@ -119,6 +119,32 @@ test("a button whose state depends on the work can set it once progress has ende
   click({});
   await tick();
   assert.equal(button.disabled, true, "nothing is left to save, so Save stays off");
+});
+
+test("New header takes the header alone, and Save waits for a name and a value", () => {
+  const f = fixture();
+  f.c.createNewMatchReplaceRule();
+  f.els.matchReplaceRegex.checked = true;
+  f.els.matchReplaceReplaceEnabled.checked = false;
+  f.edit("matchReplaceSearch", "left over");
+  f.edit("matchReplaceTarget", "new_header");
+  for (const text of ["", "X-Test", "X Test: 1", ": 1"]) {
+    f.edit("matchReplaceReplace", text);
+    assert.equal(f.els.saveMatchReplaceRuleButton.disabled, true, text);
+  }
+  f.edit("matchReplaceReplace", "X-Test: 1");
+  assert.equal(f.els.saveMatchReplaceRuleButton.disabled, false);
+  const { target, search, replace, regex, enabled } = f.c.matchReplaceRulesPayload(f.state.matchReplaceRules)[0];
+  assert.deepEqual({ target, search, replace, regex, enabled },
+    { target: "header_name", search: "", replace: "X-Test: 1", regex: false, enabled: true });
+});
+
+test("a saved rule that adds a header reads as one", () => {
+  const f = fixture([rule("a", { target: "header_name", search: "", replace: "X-Test: 1" })]);
+  f.c.renderMatchReplaceRules();
+  assert.equal(f.els.matchReplaceTarget.value, "new_header");
+  assert.equal(f.els.matchReplaceEditorTitle.textContent, "X-Test: 1");
+  assert.match(f.els.matchReplaceTableBody.innerHTML, />new_header</);
 });
 
 test("only a new rule with nothing typed in it counts as untouched", () => {
