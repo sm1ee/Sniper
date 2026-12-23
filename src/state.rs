@@ -158,6 +158,8 @@ pub struct AppState {
     proxy_listener_status: Arc<AtomicU64>,
     active_session: Arc<RwLock<Arc<SessionContext>>>,
     app_version_cache: Arc<RwLock<Option<CachedAppVersionInfo>>>,
+    /// Why the update that ended the run before this one failed.
+    update_failure: Option<String>,
     update_in_progress: Arc<AtomicBool>,
     /// Checked under session_activation_lock so no TCP listener can start after
     /// shutdown takes its final snapshot, including on existing API keep-alives.
@@ -320,6 +322,7 @@ impl AppState {
             config.data_dir.join(crate::session::SESSIONS_DIR),
         ));
 
+        let update_failure = take_update_failure(&config.data_dir);
         let saved_operations = Arc::new(SavedOperationLedger::new(&config.data_dir));
         let own_listeners = crate::session_ports::OwnListeners::default();
         own_listeners.set_main(config.proxy_addr);
@@ -345,6 +348,7 @@ impl AppState {
             proxy_listener_status: Arc::new(AtomicU64::new(proxy_listener_status_word(0, false))),
             active_session: Arc::new(RwLock::new(active_session)),
             app_version_cache: Arc::new(RwLock::new(None)),
+            update_failure,
             update_in_progress: Arc::new(AtomicBool::new(false)),
             tcp_shutdown: Arc::new(AtomicBool::new(false)),
             active_proxy_addr: Arc::new(RwLock::new(active_proxy_addr)),
@@ -2724,17 +2728,16 @@ impl AppState {
 
     pub async fn app_version_info(&self) -> AppVersionInfo {
         let cached = self.app_version_cache.read().await.clone();
-        if let Some(cached) = cached.as_ref() {
-            if cached.checked_at.elapsed() < APP_VERSION_CACHE_TTL {
-                return cached.info.clone();
-            }
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|cached| cached.checked_at.elapsed() < APP_VERSION_CACHE_TTL);
+        let mut info = cached.map(|cached| cached.info);
+        if !fresh {
+            info = self.check_app_version_now().await.ok().or(info);
         }
-
-        match self.check_app_version_now().await {
-            Ok(info) => info,
-            Err(_) => cached
-                .map(|cached| cached.info)
-                .unwrap_or_else(AppVersionInfo::current_only),
+        AppVersionInfo {
+            update_failure: self.update_failure.clone(),
+            ..info.unwrap_or_else(AppVersionInfo::current_only)
         }
     }
 
@@ -3270,6 +3273,9 @@ pub struct AppVersionInfo {
     pub self_update_supported: bool,
     pub releases_url: String,
     pub latest_release_url: Option<String>,
+    /// Why the update before this start failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_failure: Option<String>,
 }
 
 impl AppVersionInfo {
@@ -3281,6 +3287,7 @@ impl AppVersionInfo {
             self_update_supported: cfg!(target_os = "macos"),
             releases_url: APP_RELEASES_URL.to_string(),
             latest_release_url: None,
+            update_failure: None,
         }
     }
 }
@@ -3760,11 +3767,24 @@ case "$expected_version" in
   v*|V*) expected_version="${expected_version#?}" ;;
 esac
 expected_team="$6"
+# Without a UTF-8 locale, as after a start from Finder, ps writes every letter
+# that is not ASCII as an escape, and the path below is never found in it.
+LC_ALL=en_US.UTF-8
+export LC_ALL
 backup="${bundle}.previous.$$"
 bundle_parent="$(/usr/bin/dirname "$bundle")"
 backup_name="$(/usr/bin/basename "$backup")"
 log_installer() {
   echo "sniper-installer: $1"
+}
+# The last line is what the next start tells the person.
+give_up() {
+  log_installer "update failed: $1"
+  rm -rf "$tmp"
+  if [ -d "$bundle" ]; then
+    /usr/bin/open "$bundle"
+  fi
+  exit 1
 }
 sniper_app_path_shape_ok() {
   candidate="$1"
@@ -3778,7 +3798,8 @@ sniper_app_path_shape_ok() {
 sniper_app_identity_ok_if_present() {
   candidate="$1"
   info_plist="$candidate/Contents/Info.plist"
-  if [ ! -f "$info_plist" ]; then
+  # One that cannot be read is that of a copy cut short, not of another program.
+  if [ ! -f "$info_plist" ] || ! /usr/bin/plutil -lint -s "$info_plist"; then
     return 0
   fi
   candidate_bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info_plist" 2>/dev/null || true)"
@@ -3815,7 +3836,9 @@ remove_sniper_backup_dir() {
 }
 matching_sniper_pids() {
   sniper_executable="$bundle/Contents/MacOS/Sniper"
-  /bin/ps -axww -o pid= -o command= | /usr/bin/awk -v exe="$sniper_executable" '
+  # Through the environment: awk -v reads a backslash as an escape.
+  /bin/ps -axww -o pid= -o command= | SNIPER_EXECUTABLE="$sniper_executable" /usr/bin/awk '
+    BEGIN { exe=ENVIRON["SNIPER_EXECUTABLE"] }
     {
       pid=$1
       sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", $0)
@@ -3857,6 +3880,7 @@ while kill -0 "$pid" 2>/dev/null; do
   wait_attempts=$((wait_attempts + 1))
   if [ "$wait_attempts" -ge 150 ]; then
     log_installer "timed out waiting for old process $pid"
+    log_installer "update failed: Sniper did not quit in time."
     rm -rf "$tmp"
     exit 1
   fi
@@ -3865,18 +3889,17 @@ done
 sleep 0.5
 if [ -e "$backup" ]; then
   if ! remove_sniper_backup_dir "$backup"; then
-    rm -rf "$tmp"
-    exit 1
+    give_up "$backup is in the way."
   fi
 fi
 if [ -e "$bundle" ]; then
   if ! mv "$bundle" "$backup"; then
     log_installer "failed to move existing app bundle to backup"
-    rm -rf "$tmp"
-    exit 1
+    give_up "Sniper.app could not be replaced. It may be locked."
   fi
 fi
 log_installer "installing staged app"
+reason="The new version could not be copied."
 if /usr/bin/ditto "$staged" "$bundle" && /usr/bin/codesign --verify --deep --strict "$bundle"; then
   installed_bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Contents/Info.plist" 2>/dev/null || true)"
   installed_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Contents/Info.plist" 2>/dev/null || true)"
@@ -3900,32 +3923,52 @@ if /usr/bin/ditto "$staged" "$bundle" && /usr/bin/codesign --verify --deep --str
       exit 0
     fi
     log_installer "launch health check failed"
+    reason="The new version did not start."
   else
     log_installer "installed app validation failed"
+    reason="The new version did not pass its check."
   fi
 else
   log_installer "failed to copy or verify staged app"
 fi
 if [ -e "$bundle" ]; then
   if ! remove_sniper_app_dir "$bundle"; then
-    rm -rf "$tmp"
-    exit 1
+    give_up "$reason The version before it is in $backup."
   fi
 fi
 if [ -e "$backup" ]; then
   if mv "$backup" "$bundle"; then
     log_installer "restored previous app bundle after update failure"
-    /usr/bin/codesign --verify --deep --strict "$bundle" && /usr/bin/open "$bundle" || true
   else
     log_installer "failed to restore previous app bundle"
-    rm -rf "$tmp"
-    exit 1
+    give_up "$reason The version before it is in $backup."
   fi
 fi
-rm -rf "$tmp"
 log_installer "self-update installer failed"
-exit 1
+give_up "$reason"
 "#
+}
+
+/// Why the last update failed, from the installer's log, when its last line
+/// says so. Installers before this one ended without a reason.
+fn failed_update_reason(log: &str) -> Option<&str> {
+    log.trim_end()
+        .lines()
+        .last()?
+        .strip_prefix("sniper-installer: update failed: ")
+}
+
+/// The same once: the log then says that it was told.
+fn take_update_failure(data_dir: &Path) -> Option<String> {
+    let path = self_update_installer_log_path(data_dir);
+    let log = fs::read(&path).ok()?;
+    let reason = failed_update_reason(&String::from_utf8_lossy(&log))?.to_owned();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .and_then(|mut log| writeln!(log, "told"))
+        .ok()?;
+    Some(reason)
 }
 
 fn verify_app_signature(app_path: &Path, label: &str) -> Result<()> {
@@ -4201,17 +4244,17 @@ fn proxy_url_targets_loopback(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        browser_sends_to, ensure_release_is_newer, find_update_app_bundle,
+        browser_sends_to, ensure_release_is_newer, failed_update_reason, find_update_app_bundle,
         find_update_app_bundle_in_mounts, native_release_asset_arch,
         open_self_update_installer_log, parse_codesign_team_identifier,
         parse_hdiutil_attach_output, proxy_url_targets_loopback,
         release_asset_archs_match_binary_archs, release_asset_matches_arch,
         release_proxy_env_targets_loopback, release_query_failure, release_update_available,
         select_release_dmg_asset, self_update_bundle_is_writable, self_update_installer_log_path,
-        signing_team_update_verdict, update_installer_script, validate_downloaded_update_size,
-        validate_self_update_app_bundle_path, AppState, GitHubAsset, GitHubRelease,
-        UpdateArtifactGuard, CODESIGN_PATH, DITTO_PATH, HDIUTIL_PATH, LIPO_PATH, PLIST_BUDDY_PATH,
-        SH_PATH, SPCTL_PATH,
+        signing_team_update_verdict, take_update_failure, update_installer_script,
+        validate_downloaded_update_size, validate_self_update_app_bundle_path, AppState,
+        GitHubAsset, GitHubRelease, UpdateArtifactGuard, CODESIGN_PATH, DITTO_PATH, HDIUTIL_PATH,
+        LIPO_PATH, PLIST_BUDDY_PATH, SH_PATH, SPCTL_PATH,
     };
     #[cfg(target_os = "macos")]
     use super::{verify_app_identity, EXPECTED_APP_BUNDLE_IDENTIFIER, EXPECTED_APP_EXECUTABLE};
@@ -8157,6 +8200,158 @@ mod tests {
         assert!(script.contains("sleep 2"));
         assert!(script.contains("v*|V*) expected_version="));
         assert!(script.contains("v*|V*) installed_version="));
+    }
+
+    /// Runs the installer over made-up bundles in a folder with a Korean name,
+    /// without a locale, as after a start from Finder. `open` only notes what
+    /// it was given. Returns the log, the opened path and the folder.
+    #[cfg(target_os = "macos")]
+    fn run_update_installer(
+        prepare: impl FnOnce(&std::path::Path, &std::path::Path),
+    ) -> (String, String, std::path::PathBuf) {
+        let folder =
+            std::env::temp_dir().join(format!("sniper-installer-보안-{}", uuid::Uuid::new_v4()));
+        let app = |place: &str, version: &str| {
+            let bundle = folder.join(place).join("Sniper.app");
+            let contents = bundle.join("Contents");
+            std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+            std::fs::copy("/usr/bin/true", contents.join("MacOS/Sniper")).unwrap();
+            write_test_info_plist(&bundle, "com.sm1ee.sniper", "Sniper", version);
+            bundle
+        };
+        let (bundle, staged) = (app("installed", "0.1.0"), app("tmp/staged", "0.2.0"));
+        prepare(&bundle, &staged);
+        let open = folder.join("open");
+        std::fs::write(
+            &open,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\necho \"$last\" > '{}'\n",
+                folder.join("opened").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let output = std::process::Command::new(super::SH_PATH)
+            .env_clear()
+            .arg("-c")
+            .arg(update_installer_script().replace("/usr/bin/open", &open.display().to_string()))
+            // No process has this number, so there is none to wait for.
+            .args(["sniper-installer", "99999999"])
+            .args([&staged, &bundle, &folder.join("tmp")])
+            .args(["v0.2.0", ""])
+            .output()
+            .unwrap();
+        let opened = std::fs::read_to_string(folder.join("opened")).unwrap_or_default();
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            opened.trim_end().to_owned(),
+            folder,
+        )
+    }
+
+    // `ps` writes the letters of such a path as escapes without a UTF-8
+    // locale, so the new version was never found and always taken back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_installer_finds_a_process_under_any_path() {
+        use std::os::unix::process::CommandExt as _;
+
+        let bundle = format!("/tmp/보안 도구\\n{}/Sniper.app", uuid::Uuid::new_v4());
+        let mut running = std::process::Command::new("/bin/sleep")
+            .arg0(format!("{bundle}/Contents/MacOS/Sniper"))
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let script = update_installer_script();
+        let functions = &script[..script.find("log_installer \"waiting for").unwrap()];
+        let output = std::process::Command::new(super::SH_PATH)
+            .env_clear()
+            .arg("-c")
+            .arg(format!("{functions}\nmatching_sniper_pids"))
+            .args(["sniper-installer", "1", "/staged", &bundle, "/tmp", "1", ""])
+            .output()
+            .unwrap();
+        running.kill().unwrap();
+        running.wait().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            running.id().to_string(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // An update that failed left nothing on the screen, and after some
+    // failures no Sniper either.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_update_opens_the_old_version_and_says_why() {
+        let version = |bundle: &std::path::Path| {
+            std::fs::read_to_string(bundle.join("Contents/Info.plist")).unwrap_or_default()
+        };
+        for (case, prepare) in [
+            (
+                "a copy cut short",
+                (|_: &std::path::Path, staged: &std::path::Path| {
+                    std::fs::write(staged.join("Contents/Info.plist"), "<?xml").unwrap()
+                }) as fn(&std::path::Path, &std::path::Path),
+            ),
+            ("a locked app", |bundle, _| {
+                assert!(std::process::Command::new("/usr/bin/chflags")
+                    .arg("uchg")
+                    .arg(bundle)
+                    .status()
+                    .unwrap()
+                    .success())
+            }),
+        ] {
+            let (log, opened, folder) = run_update_installer(prepare);
+            let bundle = folder.join("installed/Sniper.app");
+            let _ = std::process::Command::new("/usr/bin/chflags")
+                .arg("nouchg")
+                .arg(&bundle)
+                .status();
+            assert!(version(&bundle).contains("0.1.0"), "{case}: {log}");
+            assert_eq!(opened, bundle.display().to_string(), "{case}: {log}");
+            assert_eq!(
+                std::fs::read_dir(folder.join("installed")).unwrap().count(),
+                1,
+                "{case}: {log}"
+            );
+            assert!(failed_update_reason(&log).is_some(), "{case}: {log}");
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+
+    #[test]
+    fn a_failed_update_is_told_once() {
+        use std::io::Write as _;
+
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-update-failure-{}", uuid::Uuid::new_v4()));
+        assert_eq!(take_update_failure(&data_dir), None);
+        let path = self_update_installer_log_path(&data_dir);
+        let mut log = open_self_update_installer_log(&path).unwrap();
+        writeln!(
+            log,
+            "sniper-installer: update failed: The new version did not start."
+        )
+        .unwrap();
+        assert_eq!(
+            take_update_failure(&data_dir).as_deref(),
+            Some("The new version did not start.")
+        );
+        assert_eq!(take_update_failure(&data_dir), None);
+        // The next update that works says nothing of the one before it.
+        writeln!(log, "sniper-installer: update failed: Again.").unwrap();
+        writeln!(
+            log,
+            "sniper-installer: update installed and launched successfully"
+        )
+        .unwrap();
+        assert_eq!(take_update_failure(&data_dir), None);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]

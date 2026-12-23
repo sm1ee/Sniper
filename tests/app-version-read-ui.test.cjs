@@ -190,6 +190,17 @@ test("a check that lands during an update leaves the Update button to the update
   assert.equal(f.els.openUpdateButton.title, "42%");
 });
 
+// The installer works after Sniper has closed: only the next start can say it.
+test("a failed update is told once", async () => {
+  const f = fixture(), toasts = [];
+  f.context.showToast = (...toast) => toasts.push(toast);
+  f.context.updateFailureTold = false;
+  const failed = { ...AVAILABLE, update_failure: "The new version did not start." };
+  await f.read(failed);
+  await f.read(failed);
+  assert.deepEqual(toasts, [["Did not update. The new version did not start.", "error", 12000]]);
+});
+
 test("a slow read that finishes after a newer one cannot replace its answer", async () => {
   const f = fixture();
   const older = f.context.loadAppVersionInfo();

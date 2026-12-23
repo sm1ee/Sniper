@@ -3403,6 +3403,7 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
 // The hourly check and Check for Updates… can overlap, so reads are numbered
 // and a slow one cannot replace a newer one's answer.
 let appVersionReadGeneration = 0;
+let updateFailureTold = false;
 
 async function loadAppVersionInfo({ refresh = false } = {}) {
   const generation = ++appVersionReadGeneration;
@@ -3416,6 +3417,11 @@ async function loadAppVersionInfo({ refresh = false } = {}) {
   state.appVersion = info;
   els.appVersionLabel.textContent = `v${state.appVersion.current_version}`;
   els.appVersionLabel.title = `Current version ${state.appVersion.current_version}`;
+  // The installer works after Sniper has closed, so it is this start that can say it.
+  if (info.update_failure && !updateFailureTold) {
+    updateFailureTold = true;
+    showToast(`Did not update. ${info.update_failure}`, "error", 12000);
+  }
 
   // An update in progress owns the button: a check landing mid-download must
   // not hide it or replace the percentage in its tooltip.
