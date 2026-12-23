@@ -2585,6 +2585,84 @@ async fn a_finding_the_agent_wrote_outlives_a_rescan() {
         .contains("#9"));
 }
 
+// Sniper sends both requests itself, and the agent is told what it saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finding_with_a_control_is_checked_as_it_is_written() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    fixture.capture("/orders/1001").await;
+    let (tools, _messages) = fixture.agent();
+    let finding = |title: &str, shows: Value| {
+        json!({
+            "request": 1, "title": title, "severity": "high", "detail": "No owner check.",
+            "control": 2, "shows": shows,
+        })
+    };
+    let shows = json!([{ "text": "order 1002" }]);
+    let sent = || fixture.seen.lock().unwrap().len();
+    let before = sent();
+
+    for (shows, why) in [
+        (
+            json!([{ "status": 200 }]),
+            "The control request gives the same.",
+        ),
+        (
+            json!([{ "text": format!("{HIDDEN} 1]") }]),
+            "Leave out of `shows` what is hidden from you.",
+        ),
+    ] {
+        let refused = tools.call("finding_add", finding("Any order", shows));
+        assert_eq!(refused.await.unwrap_err(), why);
+    }
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    assert!(!list.contains("Any order"), "{list}");
+
+    let skipped = finding("Any order can be read", shows.clone());
+    let (_, told) = fixture
+        .asked(&tools, "finding_add", skipped, Answer::Skip)
+        .await;
+    let told = told.unwrap();
+    assert!(told.starts_with("It is in Findings now. It was not checked: The person skipped"));
+    assert_eq!(sent(), before);
+
+    let allowed = finding("The order of another user", shows);
+    let (card, told) = fixture
+        .asked(&tools, "finding_add", allowed, Answer::Send)
+        .await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}")
+    };
+    let shop = &fixture.shop;
+    assert_eq!(
+        title,
+        "Send 4 requests to check “The order of another user”?"
+    );
+    assert_eq!(
+        detail,
+        format!(
+            "3 × GET http://{shop}/orders/1002\n1 × GET http://{shop}/orders/1001, the control"
+        )
+    );
+    assert_eq!(told.unwrap(), "It is in Findings now. Reproduced 3 of 3.");
+    assert_eq!(sent(), before + 4);
+
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    let line = list.lines().find(|line| line.contains("of another user"));
+    let id = line.unwrap().split_whitespace().next().unwrap();
+    let read = tools.call("findings_read", json!({ "id": id })).await;
+    let read = read.unwrap();
+    let (_, rest) = read.split_once("\nReproduced 3 of 3. ").expect(&read);
+    let id = rest.split_once("with id ").unwrap().1;
+    let id = id.split_whitespace().next().unwrap();
+    let retest = json!({ "operation": "findings.retest", "input": { "id": id } });
+    let (_, told) = fixture.asked(&tools, "action", retest, Answer::Send).await;
+    let told = told.unwrap();
+    assert!(told.contains("Still there"), "{told}");
+    assert_eq!(sent(), before + 8);
+    assert_eq!(fixture.last_step().screen.as_deref(), Some("findings"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
     let fixture = Fixture::start().await;

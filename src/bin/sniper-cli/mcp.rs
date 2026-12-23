@@ -19,6 +19,7 @@ use sniper::{
     },
     browser::drive,
     model::MessageRecord,
+    recheck::Shows,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
     service_map_auth::mask,
     sign_ins,
@@ -247,13 +248,44 @@ fn tool_list() -> Vec<Value> {
         tool(
             "finding_add",
             false,
-            "Writes a finding to Findings. Only for what a response has shown.",
+            "Writes a finding to Findings. Only for what a response has shown. With `control` and `shows` \
+             Sniper then sends both requests again and says whether the finding holds, so give them \
+             where you can.",
             json!({
                 "request": number("The captured request that shows it."),
                 "title": text("The problem in one line."),
                 "severity": { "type": "string", "enum": ["info", "low", "medium", "high", "critical"] },
                 "detail": text("What is wrong, how to repeat it, and what an attacker gets."),
                 "evidence": text("The part of the response that shows it."),
+                "control": number(
+                    "The captured request where the bug must not show: the same request signed out, with \
+                     another id or with a harmless value.",
+                ),
+                "shows": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "description": "What the response of `request` has and that of `control` does not. All of it has to be there. Nothing that is hidden from you.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "minProperties": 1,
+                        "maxProperties": 1,
+                        "properties": {
+                            "status": number("The status, such as 200."),
+                            "text": text("A text of the body, letter by letter."),
+                            "header": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["name", "value"],
+                                "properties": {
+                                    "name": text("Such as Location."),
+                                    "value": text("A text of its value."),
+                                },
+                            },
+                        },
+                    },
+                },
             }),
             &["request", "title", "severity", "detail"],
         ),
@@ -555,6 +587,8 @@ struct FindingAdd {
     detail: String,
     #[serde(default)]
     evidence: String,
+    control: Option<u64>,
+    shows: Option<Vec<Shows>>,
 }
 
 #[derive(Deserialize)]
@@ -1186,8 +1220,19 @@ impl Tools {
                 &finding.evidence,
             ),
         };
+        let mut check = String::new();
+        if let Some(it) = &finding.check {
+            check = match &it.last {
+                Some(last) => format!("\n{}", last.says),
+                None => "\nNot checked".to_string(),
+            };
+            check += &format!(
+                ". action findings.retest with id {} sends it again.",
+                finding.id
+            );
+        }
         Ok(format!(
-            "{}{request}\n\n{}\n\nEvidence:\n{evidence}",
+            "{}{request}{check}\n\n{}\n\nEvidence:\n{evidence}",
             finding_text(&finding.summary()),
             finding.detail,
         ))
@@ -1195,6 +1240,13 @@ impl Tools {
 
     async fn finding_add(&self, add: FindingAdd) -> Result<String> {
         let record = self.record(add.request).await?;
+        let control = match add.control {
+            Some(number) => Some(self.record(number).await?.id),
+            None => None,
+        };
+        if json!(add.shows).to_string().contains(HIDDEN) {
+            bail!("Leave out of `shows` what is hidden from you.");
+        }
         let finding = json!({
             "session_id": self.session,
             "record_id": record.id,
@@ -1202,15 +1254,31 @@ impl Tools {
             "severity": add.severity,
             "detail": add.detail,
             "evidence": add.evidence,
+            "control_id": control,
+            "shows": add.shows,
         });
-        self.api.post_status("/api/findings", &finding).await?;
+        let request = self.api.client.post(self.api.url("/api/findings"));
+        let added: Value = self.told(request.json(&finding)).await?;
         self.step(
             &format!("Added the finding “{}”", add.title),
             Some(record.id),
             None,
         )
         .await;
-        Ok("It is in Findings now.".to_string())
+        let mut told = "It is in Findings now.".to_string();
+        if control.is_some() {
+            let id = added["id"].as_str().unwrap_or_default();
+            let path = format!("/api/findings/{id}/retest");
+            let path = session_query_path(&path, Some(self.session));
+            // It waits for the person, and then for four answers.
+            let _alone = self.sending.lock().await;
+            let request = self.api.long_client.post(self.api.url(&path));
+            told += &match self.told::<Checked>(request).await {
+                Ok(checked) => format!(" {}.", checked.says),
+                Err(why) => format!(" It was not checked: {why}"),
+            };
+        }
+        Ok(told)
     }
 
     async fn browser_read(&self, read: BrowserRead) -> Result<String> {

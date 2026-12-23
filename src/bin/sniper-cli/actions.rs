@@ -23,7 +23,9 @@ const NOT_OFFERED: &[&str] = &[
     "examples",
     "skills.",
     "saved.",
-    "findings.",
+    "findings.list",
+    "findings.get",
+    "findings.count",
     "session.reveal",
     "templates.library.download",
     "templates.library.import",
@@ -64,6 +66,8 @@ const NOT_TAKEN: &[&str] = &[
     "token",
     "token_stdin",
     "agent",
+    // The server takes it from the person alone.
+    "once",
     "r#async",
 ];
 
@@ -101,6 +105,10 @@ const LIST_ROWS: usize = 100;
 /// agent reads instead.
 const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     (" Requires --yes.", ""),
+    (
+        "goes out once and only with once",
+        "is sent again by the person alone",
+    ),
     (", separate from --yes", ""),
     ("; repeat --id in the legacy command", ""),
     ("`--page`", "`page`"),
