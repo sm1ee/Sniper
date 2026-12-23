@@ -757,7 +757,7 @@ for (const id of `
   proxyStatusLabel remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
   historyMeta historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
-  replayTabSettings replayTabsWrapInput replayEmptyState replayEmptyNewTabButton
+  replayTabSettings replayTabsWrapInput proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
@@ -976,8 +976,6 @@ async function init() {
   hydrateFilterForm();
   syncHttpInScopePill();
   syncHttpCapturePill();
-  const aclInit = document.getElementById("proxySettingAutoContentLength");
-  if (aclInit) aclInit.checked = localStorage.getItem("sniper_auto_content_length") !== "false";
   await loadUiSettings();
   // The list was drawn as shown before the saved settings arrived. Revealed
   // only now, it starts in their state instead of sliding there.
@@ -2134,7 +2132,8 @@ function bindEvents() {
   els.historyRetentionCancel?.addEventListener("click", cancelHistoryRetentionSettings);
   els.historyRetentionRefresh?.addEventListener("click", loadHistoryRetentionSettings);
   document.getElementById("proxySettingAutoContentLength")?.addEventListener("change", (e) => {
-    localStorage.setItem("sniper_auto_content_length", e.target.checked);
+    state.autoContentLength = e.target.checked;
+    scheduleUiSettingsSave();
   });
 
   // Pane context menu (right-click on Request/Response code-view)
@@ -17973,10 +17972,6 @@ function renderProxySettings() {
   els.proxySettingsUiAddr.textContent = state.settings.ui_addr;
   els.proxySettingsCaptureCap.textContent = formatSize(state.settings.body_preview_bytes);
   els.proxySettingsBootstrap.textContent = state.settings.certificate.special_host_https;
-  // Auto Content-Length (local UI setting, not server-side)
-  const aclEl = document.getElementById("proxySettingAutoContentLength");
-  if (aclEl) aclEl.checked = localStorage.getItem("sniper_auto_content_length") !== "false";
-
   renderOastSettingsControls({ hydrateValues: true });
 
   els.proxySettingsDataDir.textContent = state.settings.data_dir;
@@ -28433,6 +28428,8 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   state.sessionRowDetails = Array.isArray(snapshot?.session_row_details) ? strings(snapshot.session_row_details) : ["domains"];
   els.replayTabStrip?.classList?.toggle("wrap", state.replayTabsWrap);
   if (els.replayTabsWrapInput) els.replayTabsWrapInput.checked = state.replayTabsWrap;
+  state.autoContentLength = snapshot?.auto_content_length !== false;
+  if (els.proxySettingAutoContentLength) els.proxySettingAutoContentLength.checked = state.autoContentLength;
   state.websocketStackHeight = sanitizeWebsocketStackHeight(snapshot?.websocket_stack_height);
   state.wsReplayLeftWidth = sanitizeWsReplayLeftWidth(snapshot?.ws_replay_left_width);
   state.wsReplayFrameDetailHeight = sanitizeWsReplayFrameDetailHeight(snapshot?.ws_replay_frame_detail_height);
@@ -28520,6 +28517,7 @@ function snapshotUiSettings() {
     websocket_in_scope_only: Boolean(state.websocketInScopeOnly),
     websocket_live_only: Boolean(state.websocketLiveOnly),
     replay_tabs_wrap: state.replayTabsWrap === true,
+    auto_content_length: state.autoContentLength !== false,
     session_sidebar_hidden: state.sessionSidebarHidden === true,
     session_sidebar_width: state.sessionSidebarWidth > 0 ? state.sessionSidebarWidth : null,
     session_groups_collapsed: state.sessionGroupsCollapsed,
@@ -28573,7 +28571,7 @@ function mergeWindowPreferences(saved) {
   if (els.searchInput) state.query = els.searchInput.value.trim();
   const local = snapshotUiSettings();
   const preferences = Object.keys(local).filter((key) => key.startsWith("session_"));
-  preferences.push("active_tool", "active_proxy_tab");
+  preferences.push("active_tool", "active_proxy_tab", "auto_content_length");
   // Leave network access to the saved setting.
   const display = ["theme", "size_px", "ui_font", "mono_font", "findings_color"];
   // A partial acknowledgement cannot distinguish an edit from a missing default.

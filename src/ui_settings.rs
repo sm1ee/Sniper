@@ -458,6 +458,9 @@ pub struct AppUiSettingsSnapshot {
     /// Replay's tabs wrap onto as many rows as they need, as Burp's "Wrapped"
     /// tab view does, rather than scrolling along one.
     pub replay_tabs_wrap: bool,
+    /// An edit of a body in Replay or Intercept writes its Content-Length. Off
+    /// to send a wrong one on purpose.
+    pub auto_content_length: bool,
     /// The session list beside the workspace is put away.
     pub session_sidebar_hidden: bool,
     /// The groups of the session list that are folded shut, by name.
@@ -529,6 +532,7 @@ impl Default for AppUiSettingsSnapshot {
             websocket_in_scope_only: false,
             websocket_live_only: false,
             replay_tabs_wrap: false,
+            auto_content_length: true,
             session_sidebar_hidden: false,
             session_groups_collapsed: Vec::new(),
             session_sections_collapsed: Vec::new(),
@@ -614,6 +618,7 @@ impl AppUiSettingsSnapshot {
         sanitized.websocket_in_scope_only = self.websocket_in_scope_only;
         sanitized.websocket_live_only = self.websocket_live_only;
         sanitized.replay_tabs_wrap = self.replay_tabs_wrap;
+        sanitized.auto_content_length = self.auto_content_length;
         sanitized.session_sidebar_hidden = self.session_sidebar_hidden;
         sanitized.session_groups_collapsed = sanitize_group_names(self.session_groups_collapsed);
         sanitized.session_sections_collapsed = ["pinned", "sessions", "default"]
@@ -2045,6 +2050,7 @@ mod tests {
         snapshot.websocket_in_scope_only = true;
         snapshot.websocket_live_only = true;
         snapshot.replay_tabs_wrap = true;
+        snapshot.auto_content_length = false;
         snapshot.session_sidebar_hidden = true;
         snapshot.session_groups_collapsed = vec![" acme ".into(), "acme".into(), "a\nb".into()];
         snapshot.session_group_order = vec!["beta".into(), "acme".into(), "beta".into()];
@@ -2116,6 +2122,7 @@ mod tests {
         assert!(persisted.websocket_in_scope_only);
         assert!(persisted.websocket_live_only);
         assert!(persisted.replay_tabs_wrap);
+        assert!(!persisted.auto_content_length);
         assert!(persisted.session_sidebar_hidden);
         assert_eq!(persisted.session_groups_collapsed, ["acme"]);
         assert_eq!(persisted.session_group_order, ["beta", "acme"]);
@@ -2573,6 +2580,7 @@ mod tests {
         // Settings saved before findings were marked in HTTP history turn it on.
         assert_eq!(snapshot.display_settings.findings_color, "severity");
         assert!(snapshot.http_show_findings);
+        assert!(snapshot.auto_content_length);
         assert_eq!(snapshot.history_column_widths.get("host"), Some(&320));
         assert_eq!(snapshot.ws_column_widths.get("host"), Some(&260));
         assert_eq!(snapshot.history_column_order, vec!["host".to_string()]);

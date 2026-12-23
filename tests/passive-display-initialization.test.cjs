@@ -731,7 +731,7 @@ function windowSettings(revision, edits = {}) {
   return {
     ...snapshot(revision), client_id: "other", client_version: 1,
     session_sidebar_width: null, session_sidebar_hidden: false, session_sort: "manual",
-    session_groups_collapsed: [], session_sections_collapsed: [], session_row_details: ["domains"],
+    session_groups_collapsed: [], session_sections_collapsed: [], session_row_details: ["domains"], auto_content_length: true,
     session_order: [], session_group_order: [], session_default_after: "", session_pinned: [],
     ...edits,
   };
