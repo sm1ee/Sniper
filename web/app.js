@@ -7705,7 +7705,19 @@ function editInterceptRule(ruleId, { focusScope = false } = {}) {
     <button class="intercept-rule-save" type="button" data-rule-save="${rule.id}" aria-label="Save ${context}">&#10003;</button>
     <button class="intercept-rule-delete" type="button" data-rule-delete="${rule.id}" aria-label="Delete ${context}">&times;</button>
   `;
+  row.drawnValues = interceptRuleRowValues(row);
   if (focusScope) row.querySelector('[data-field="scope"]')?.focus();
+}
+
+function interceptRuleRowValues(row) {
+  const field = (name) => row.querySelector(`[data-field="${name}"]`)?.value?.trim() || "";
+  return {
+    enabled: Boolean(row.querySelector("[data-rule-toggle]")?.checked),
+    scope: field("scope") || "request",
+    host_pattern: field("host_pattern"),
+    path_pattern: field("path_pattern"),
+    method_filter: field("method_filter").split(",").map((m) => m.trim().toUpperCase()).filter(Boolean),
+  };
 }
 
 // Without saving. No redraw does it: one for another rule keeps this row open.
@@ -7718,32 +7730,35 @@ function closeInterceptRuleEdit(row) {
   document.querySelector(added ? "#addInterceptRuleButton" : `#interceptRulesList [data-rule-edit="${ruleId}"]`)?.focus();
 }
 
+async function patchInterceptRule(ruleId, changes, sessionId) {
+  const response = await fetch(sessionWritePath(`/api/intercept-rules/${ruleId}`, sessionId), {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(changes),
+  });
+  await requireOkResponse(response, "Failed to update intercept rule.");
+}
+
 async function saveInterceptRuleFromRow(ruleId) {
   const sessionId = currentSessionId();
   const container = document.getElementById("interceptRulesList");
   const row = container.querySelector(`[data-rule-id="${ruleId}"]`);
   if (!row) return;
-  const rule = listedInterceptRules().find((r) => r.id === ruleId);
-  if (!rule) return;
-  const methodInput = row.querySelector('[data-field="method_filter"]');
-  const hostInput = row.querySelector('[data-field="host_pattern"]');
-  const pathInput = row.querySelector('[data-field="path_pattern"]');
-  const scopeInput = row.querySelector('[data-field="scope"]');
-  const toggleInput = row.querySelector(`[data-rule-toggle="${ruleId}"]`);
-  const updated = {
-    id: ruleId,
-    enabled: toggleInput?.checked ?? rule.enabled,
-    scope: scopeInput?.value || rule.scope || "request",
-    host_pattern: hostInput?.value?.trim() || "",
-    path_pattern: pathInput?.value?.trim() || "",
-    method_filter: (methodInput?.value || "").split(",").map((m) => m.trim().toUpperCase()).filter(Boolean),
-  };
-  const response = await fetch(sessionWritePath("/api/intercept-rules", sessionId), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(updated),
-  });
-  await requireOkResponse(response, "Failed to save intercept rule.");
+  if (!listedInterceptRules().some((r) => r.id === ruleId)) return;
+  const values = interceptRuleRowValues(row);
+  if (state.newInterceptRule?.id === ruleId) {
+    const response = await fetch(sessionWritePath("/api/intercept-rules", sessionId), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: ruleId, ...values }),
+    });
+    await requireOkResponse(response, "Failed to save intercept rule.");
+  } else {
+    // Only what was changed in this row: sniper-cli can have changed the rest
+    // since it was drawn.
+    const changes = Object.entries(values).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(row.drawnValues[key]));
+    if (changes.length) await patchInterceptRule(ruleId, Object.fromEntries(changes), sessionId);
+  }
   if (sessionId !== currentSessionId()) {
     return;
   }
@@ -7768,12 +7783,7 @@ async function toggleInterceptRuleEnabled(ruleId, enabled) {
   const rule = (state.interceptRules || []).find((r) => r.id === ruleId);
   if (!rule) return;
   rule.enabled = enabled;
-  const response = await fetch(sessionWritePath("/api/intercept-rules", sessionId), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(rule),
-  });
-  await requireOkResponse(response, "Failed to update intercept rule.");
+  await patchInterceptRule(ruleId, { enabled }, sessionId);
   if (sessionId !== currentSessionId()) {
     return;
   }

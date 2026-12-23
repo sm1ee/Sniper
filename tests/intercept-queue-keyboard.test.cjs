@@ -385,7 +385,10 @@ function ruleListFixture(rules) {
       if (method === 'GET') return { ok: true, json: async () => structuredClone([...server.values()]) };
       if (f.refuse) return { ok: false };
       if (method === 'DELETE') server.delete(path.split('/').pop());
-      else { const rule = JSON.parse(body); posts.push(rule); server.set(rule.id, rule); }
+      else if (method === 'PATCH') {
+        const id = path.split('/').pop(), change = JSON.parse(body);
+        posts.push({ id, ...change }); server.set(id, { ...server.get(id), ...change });
+      } else { const rule = JSON.parse(body); posts.push(rule); server.set(rule.id, rule); }
       return { ok: true };
     } });
   const start = appSource.indexOf('  document.getElementById("interceptRulesList").addEventListener("click"');
@@ -449,6 +452,25 @@ test('Changing another rule, reading the rules again and a refused save keep the
   // A rule deleted elsewhere is gone, edited or not.
   f.c.editInterceptRule('rule-a'); f.server.delete('rule-a'); await f.c.loadInterceptRules();
   assert.equal(f.row('rule-a'), null);
+});
+
+// Save sent the row as it was drawn, so it turned a rule on again that
+// sniper-cli had turned off meanwhile.
+test('Save and the box of a rule write only what was changed there', async () => {
+  const f = ruleListFixture([{ ...ruleOf('rule-a', 'a.example.com'), enabled: true }, ruleOf('rule-b', 'b.example.com')]);
+  await f.c.loadInterceptRules(); f.c.editInterceptRule('rule-a');
+  f.row('rule-a').fields.path_pattern.value = '/person';
+  Object.assign(f.server.get('rule-a'), { enabled: false, host_pattern: 'cli.example.com' });
+  // Another rule's change reads the list again while this row stays open.
+  f.server.get('rule-b').host_pattern = 'cli-b.example.com';
+  await f.tick('rule-b', true);
+  await f.click('rule-a', { ruleSave: 'rule-a' });
+  assert.deepEqual(f.posts, [{ id: 'rule-b', enabled: true }, { id: 'rule-a', path_pattern: '/person' }]);
+  assert.deepEqual(f.server.get('rule-a'), { ...ruleOf('rule-a', 'cli.example.com'), path_pattern: '/person' });
+  assert.equal(f.server.get('rule-b').host_pattern, 'cli-b.example.com');
+  // Nothing changed, nothing written.
+  f.c.editInterceptRule('rule-a'); await f.click('rule-a', { ruleSave: 'rule-a' });
+  assert.equal(f.posts.length, 2); assert.deepEqual(f.row('rule-a').fields, {});
 });
 
 test('Inactive intercept rules dim summary text, not editable fields or native actions', () => {

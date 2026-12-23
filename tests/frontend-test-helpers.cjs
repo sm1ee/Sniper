@@ -224,6 +224,9 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => dragResizers.includes(name))) {
     names = [...new Set([...names, "startDragResize", "bindHorizontalWidthResizer"])];
   }
+  if (names.some(name => ["editInterceptRule", "saveInterceptRuleFromRow", "toggleInterceptRuleEnabled"].includes(name))) {
+    names = [...new Set([...names, "interceptRuleRowValues", "patchInterceptRule"])];
+  }
   // The edits of held messages go with the session they were typed in.
   if (names.includes("resetSessionScopedUiState")) context.clearInterceptDrafts ??= () => {};
   if (names.includes("runInterceptMenuAction")) {
