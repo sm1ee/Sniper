@@ -249,6 +249,23 @@ test("other code stays code, and what comes after a drawing keeps the log at its
   }
 });
 
+test("a picture of History is shown by its number, and one at any other address stays text", () => {
+  const f = fixture();
+  const others = "![a](http://example.com/p.png) ![b](data:image/png;base64,AAAA) ![c](/api/agent) ![d](#12/../3) ![e](#x) [f](#12)";
+  const text = "**Here: ![The *logo*](#12)**, ![](#12) " + others;
+  f.say([{ id: 1, kind: "agent", text }]);
+  const [first, second, ...more] = f.get("agentLog").all((node) => node.tag === "img");
+  assert.deepEqual([first, second].map((image) => image.src), Array(2).fill("/api/agent/captured/12?session_id=s1"));
+  assert.equal(more.length, 0);
+  assert.equal(f.shown()[0], text.replaceAll("**", ""), "until it is read, and when it is no picture");
+  first.fire("load");
+  assert.deepEqual(seen(f, "img"), [first]);
+  first.parent.fire("click");
+  assert.deepEqual(f.calls, ["show The *logo* /api/agent/captured/12?session_id=s1"]);
+  f.say([{ id: 1, kind: "agent", text: text + " more" }]);
+  assert.deepEqual(seen(f, "img"), [first], "and with the words that follow");
+});
+
 test("a card shows the tab as it is now, and Send saves it first", async () => {
   const f = fixture();
   f.say([card()]);

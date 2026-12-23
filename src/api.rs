@@ -738,6 +738,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/agent", get(list_agents))
         .route("/api/agent/message", post(message_agent))
         .route("/api/agent/picture/:id", get(agent_picture))
+        .route("/api/agent/captured/:number", get(agent_captured_picture))
         .route("/api/agent/choice", post(choose_agent))
         .route("/api/agent/settings", post(set_agent_settings))
         .route("/api/agent/answer", post(answer_agent))
@@ -9156,6 +9157,23 @@ async fn agent_picture(
     picture_response(state.agents.picture(query.session_id, id).await)
 }
 
+/// The picture that is the response to a request of History, by its number.
+async fn agent_captured_picture(
+    State(state): State<Arc<AppState>>,
+    Path(number): Path<u64>,
+    Query(query): Query<AgentPictureQuery>,
+) -> Response {
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, Some(query.session_id)).await);
+    let response = match session.store.numbered(number).await {
+        Some(record) => record
+            .response
+            .filter(|response| !response.preview_truncated),
+        None => None,
+    };
+    picture_response(response.map(|response| response.body_bytes()))
+}
+
 /// A picture as what its own bytes say it is, with nothing in it that a page
 /// opened at its address could run.
 fn picture_response(bytes: Option<Vec<u8>>) -> Response {
@@ -13613,6 +13631,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_picture_of_history_is_served_by_its_number_and_nothing_else_is() {
+        let (state, data_dir) = test_state("sniper-route-agent-captured");
+        let session = state.session().await;
+        let png = crate::agent::pictures::tests::png(1, 1);
+        let mut html = HeaderMap::new();
+        html.insert("content-type", "text/html".parse().unwrap());
+        // The second says it is a page, the third is one and says it is a
+        // picture, and the last was cut off.
+        let page = b"<svg onload='x()'></svg>".to_vec();
+        let mut image = HeaderMap::new();
+        image.insert("content-type", "image/png".parse().unwrap());
+        let none = HeaderMap::new();
+        let mut numbers = Vec::new();
+        for (headers, body, most) in [
+            (&none, &png, 1000),
+            (&html, &png, 1000),
+            (&image, &page, 1000),
+            (&none, &png, 20),
+        ] {
+            let mut record = test_replay_response_record("/logo", 200);
+            record.response = Some(MessageRecord::from_headers_and_body(headers, body, most));
+            let id = record.id;
+            session.store.insert(record).await;
+            numbers.push(session.store.get(id).await.unwrap().sequence);
+        }
+        let base = serve_api(state.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let get = |number: u64, session: Uuid| {
+            let url = format!("{base}/api/agent/captured/{number}?session_id={session}");
+            client.get(url).send()
+        };
+        for number in &numbers[..2] {
+            let response = get(*number, session.id()).await.unwrap();
+            assert_eq!(response.status(), 200, "{number}");
+            for (name, value) in [
+                ("content-type", "image/png"),
+                ("x-content-type-options", "nosniff"),
+                ("content-security-policy", "default-src 'none'; sandbox"),
+                ("cache-control", "no-store"),
+            ] {
+                assert_eq!(response.headers()[name], value, "{name}");
+            }
+            assert_eq!(response.bytes().await.unwrap(), png);
+        }
+        let mut refused = vec![(numbers[3] + 1, session.id()), (0, session.id())];
+        refused.extend(numbers[2..].iter().map(|number| (*number, session.id())));
+        refused.push((numbers[0], Uuid::new_v4()));
+        for (number, session) in refused {
+            let status = get(number, session).await.unwrap().status();
+            assert_eq!(status, 404, "{number}");
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn a_window_is_sent_how_many_oast_callbacks_there_are() {
         let (state, data_dir) = test_state("sniper-route-oast-events");
         let session = state.session().await;
@@ -14246,7 +14319,8 @@ mod tests {
             .unwrap();
 
         let picture = format!("api/agent/picture/{0}?session_id={0}", Uuid::new_v4());
-        for path in ["", picture.as_str()] {
+        let captured = format!("api/agent/captured/1?session_id={}", Uuid::new_v4());
+        for path in ["", picture.as_str(), captured.as_str()] {
             let response = client.get(format!("http://{addr}/{path}")).send();
             let status = response.await.unwrap().status();
             assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{path}");

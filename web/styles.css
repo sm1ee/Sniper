@@ -1829,25 +1829,35 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   color: var(--text);
 }
 
-/* What is drawn without a ground of its own is drawn for a white one. */
-.agent-drawing {
+.agent-shown {
   display: block;
-  width: 100%;
+  max-width: 100%;
+  margin: 4px 0;
   padding: 8px;
   border: 1px solid var(--line-strong);
   border-radius: 8px;
-  background: #fff;
+  background: var(--panel-code);
 }
 
-.agent-drawing:hover {
+.agent-shown:hover {
   border-color: var(--text-dim);
 }
 
-.agent-drawing img {
+.agent-shown img {
   display: block;
-  width: 100%;
+  max-width: 100%;
   max-height: 480px;
   object-fit: contain;
+}
+
+/* What is drawn without a ground of its own is drawn for a white one. */
+.agent-shown.is-drawing {
+  width: 100%;
+  background: #fff;
+}
+
+.agent-shown.is-drawing img {
+  width: 100%;
 }
 
 .agent-number {

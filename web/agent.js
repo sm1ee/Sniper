@@ -57,23 +57,27 @@
   // The agent's words as nodes. They can repeat captured traffic, so nothing
   // in them becomes markup, and a link or a picture stays text: following one
   // would tell its host what was read here. A number of a request is the one
-  // thing that leads somewhere: `number` makes its node.
-  function inline(text, make, number) {
-    const parts = text.split(/(`[^`\n]+`|\*\*(?:[^*]|\*(?!\*))+\*\*|#\d{1,9}(?!\w))/);
+  // thing that leads somewhere: `number` makes its node, and `picture` that of
+  // the picture its response is, which Sniper has already.
+  function inline(text, make, { number, picture } = {}) {
+    const parts = text.split(/(`[^`\n]+`|!\[[^\]\n]*\]\(#\d{1,9}\)|\*\*(?:[^*]|\*(?!\*))+\*\*|#\d{1,9}(?!\w))/);
     return parts.map((part, at) => {
       if (!part) return null;
       if (/^`[^`]+`$/.test(part)) return make("code", "", part.slice(1, -1));
-      if (/^\*\*[^]+\*\*$/.test(part)) return make("strong", "", inline(part.slice(2, -2), make, number));
+      if (/^\*\*[^]+\*\*$/.test(part)) return make("strong", "", inline(part.slice(2, -2), make, { number, picture }));
+      const [, words, of] = picture && part.match(/^!\[([^]*)\]\(#(\d+)\)$/) || [];
+      if (of) return picture(part, words, Number(of));
       if (number && /^#\d+$/.test(part) && /(?:^|[\s([,–-])$/.test(parts[at - 1])) return number(part);
       return make("span", "", part);
     }).filter(Boolean);
   }
 
-  // `number` and `code` make the nodes of a request's number and of a block of
-  // code, where these do something. `code` also gets the word after the fence,
-  // and nothing while the block is still being written.
-  function prose(text, make, { number, code = (text) => make("pre", "", text) } = {}) {
-    const words = (text) => inline(text, make, number);
+  // `number`, `picture` and `code` make the nodes of a request's number, of the
+  // picture it got, and of a block of code, where these do something. `code`
+  // also gets the word after the fence, and nothing while the block is still
+  // being written.
+  function prose(text, make, { number, picture, code = (text) => make("pre", "", text) } = {}) {
+    const words = (text) => inline(text, make, { number, picture });
     const lines = text.split("\n"), blocks = [];
     // A bar that belongs to a cell is written with a backslash.
     const cells = (line) => line.trim().replace(/\\\|/g, "\0").replace(/^\||\|$/g, "").split("|")
@@ -322,33 +326,46 @@
       return copy;
     }
     const codeBlock = (text) => make("div", "agent-code", [make("pre", "", text), copyButton(text)]);
-    // What the parts of an answer are here. A drawing stays the same node while
-    // the answer goes on, or it would be code again for a moment with each word.
-    const answers = (drawings) => ({
-      number: (part) => button("agent-number", part, () => app.openNumber(Number(part.slice(1))).catch(app.fail)),
-      code: (text, kind) => (kind === "svg" ? drawings.get(text) || drawings.set(text, drawing(text)).get(text) : codeBlock(text)),
-    });
+    // What the parts of an answer are here. An image stays the same node while
+    // the answer goes on, or it would be text again for a moment with each word.
+    function answers(images) {
+      let at = 0;
+      const kept = (text, made) => {
+        const key = at++ + text;
+        if (!images.has(key)) images.set(key, made());
+        return images.get(key);
+      };
+      return {
+        number: (part) => button("agent-number", part, () => app.openNumber(Number(part.slice(1))).catch(app.fail)),
+        picture: (part, words, number) => kept(part, () => shows(
+          make("span", "", part), "agent-shown", `/api/agent/captured/${number}?session_id=${session}`, words || "Image")),
+        code: (text, kind) => (kind === "svg" ? kept(text, () => drawing(text)) : codeBlock(text)),
+      };
+    }
 
     // A drawing the agent made. It is only ever the source of an image: there a
-    // browser runs nothing of it and reads nothing from elsewhere. It is code
-    // until it shows, and stays code when it is no drawing.
+    // browser runs nothing of it and reads nothing from elsewhere.
     function drawing(text) {
-      const code = codeBlock(text), image = make("img");
       // In a page a drawing goes without this name, in an image it does not.
       const whole = text.replace(/<svg(?![^>]*\sxmlns=)/, '<svg xmlns="http://www.w3.org/2000/svg"');
       const source = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(whole);
-      const shown = button("agent-drawing hidden", "", () => app.showImage(source, "Drawing", text));
-      shown.setAttribute("aria-label", "Drawing");
+      return make("div", "", [shows(codeBlock(text), "agent-shown is-drawing", source, "Drawing", text)]);
+    }
+
+    // An image in the place of `text` once it is read. What is none stays text.
+    function shows(text, className, source, ...name) {
+      const image = make("img"), shown = button(className + " hidden", "", () => app.showImage(source, ...name));
+      shown.setAttribute("aria-label", name[0]);
       shown.append(image);
       image.alt = "";
       image.addEventListener("load", () => {
         const follow = atEnd();
-        code.classList.toggle("hidden", true);
+        text.classList.toggle("hidden", true);
         shown.classList.toggle("hidden", false);
         if (follow) toEnd();
       });
       image.src = source;
-      return make("div", "", [code, shown]);
+      return make("span", "", [text, shown]);
     }
 
     // Small, and large with a click.
@@ -375,7 +392,7 @@
       if (item.kind === "agent") {
         // The answer a turn ended with can be copied as the agent wrote it.
         const done = item.took === undefined ? [] : [make("div", "agent-done", [copyButton(item.text)])];
-        node.replaceChildren(...prose(item.text, make, answers(entry.drawings ||= new Map())), ...done);
+        node.replaceChildren(...prose(item.text, make, answers(entry.images ||= new Map())), ...done);
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
         node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
       } else {

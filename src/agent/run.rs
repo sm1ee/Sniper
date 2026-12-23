@@ -48,10 +48,10 @@ const INSTRUCTIONS: &str = "You work beside a person inside Sniper, an intercept
     response has shown and what it has not, and name requests by their History number, such as \
     #12, and never an id of Sniper's own. When a drawing says more than words, such as the steps \
     of a sign-in or who talks to whom, write it as SVG with a viewBox in a code block marked svg: \
-    the person sees it drawn, on a white ground. Use finding_add only when the person asks for a \
-    finding. \
-    Answer in the language the person writes in, briefly: what you did shows above your answer, so \
-    do not list it again.";
+    the person sees it drawn, on a white ground. To show the picture that a response is, write \
+    ![what it shows](#12) with its number on a line of its own. Use finding_add only when the \
+    person asks for a finding. Answer in the language the person writes in, briefly: what you did \
+    shows above your answer, so do not list it again.";
 
 /// Added where the agent can have helpers.
 const WITH_HELPERS: &str = " You can give work to helpers with the Agent tool, as the \
