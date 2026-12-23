@@ -119,7 +119,14 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "binaryBodyText", "binaryBodyBase64"])];
   }
   // Rows that come in above the list, and a reload of it, keep the place in it.
-  if (names.includes("mergeHistoryItems") && !("holdHistoryScroll" in globals)) names = [...new Set([...names, "holdHistoryScroll"])];
+  if (names.includes("mergeHistoryItems")) {
+    names = [...new Set([...names, ...["holdHistoryScroll", "compareHistorySequence", "canUseSequenceCursorForHistoryPaging"]
+      .filter(name => !(name in globals))])];
+  }
+  if (names.includes("applyLiveSummaryUpdate") && !("observeAnnotationRevision" in globals)) {
+    names = [...new Set([...names, "observeAnnotationRevision"])];
+    context.annotationSaveVersion ??= 0;
+  }
   if (names.includes("loadTransactions")) {
     names = [...new Set([...names, ...["holdHistoryScroll", "heldHistoryRange", "sequenceCursorAfter", "canUseSequenceCursorForHistoryPaging"]
       .filter(name => !(name in globals))])];

@@ -15,6 +15,7 @@ const functionNames = [
   "moveHistorySelectionIfMissing",
   "rebuildHistoryItemIndex",
   "getHistoryItem",
+  "compareHistorySequence",
 ];
 const historyFunctions = functionNames.map((name) => {
   const declaration = source.match(new RegExp(`^function ${name}\\([^]*?^}`, "m"));
@@ -44,6 +45,7 @@ function createFixture(selectedId) {
     prepareHistoryItem() {},
     invalidateVisibleEntriesCache() {},
     refreshHistoryPagingCursorFromItems() {},
+    canUseSequenceCursorForHistoryPaging: () => true,
     adjustHistoryScrollAfterHeadTrim() {},
     async selectHistoryTransaction(id) {
       state.selectedId = id;

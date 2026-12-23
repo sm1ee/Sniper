@@ -5960,6 +5960,7 @@ function resetSessionScopedUiState() {
   state._historyRetentionEpoch = (state._historyRetentionEpoch || 0) + 1;
   state._historyRetentionEvents = null;
   state._historyDeletedIds = new Set();
+  state._historyNewestSequence = 0;
   state._historyRetentionClearedSelection = false;
   state._historyRetentionReconcile = false;
   workspaceLoaded = false;
@@ -9395,6 +9396,7 @@ function connectEvents() {
     // reuse low sequence values, so retire the previous stream's boundary.
     state._historyRetentionEvents = null;
     state._historyDeletedIds = new Set();
+    state._historyNewestSequence = 0;
     // A deletion may fall between the initial page and subscription, or while
     // disconnected. Reconcile even if the server cannot replay deleted IDs.
     invalidateHistoryAfterEventGap();
@@ -9616,7 +9618,10 @@ function mergeHistoryItems(items, { prepend = false, live = false, background = 
 
   if (prepend) {
     holdHistoryScroll({ live });
+    // A change to an older request can list it for the first time.
+    const between = canUseSequenceCursorForHistoryPaging() && newItems.at(-1).sequence < state.items[0]?.sequence;
     state.items = newItems.concat(state.items);
+    if (between) state.items.sort((left, right) => compareHistorySequence(right, left));
   } else {
     state.items.push(...newItems);
   }
@@ -10025,6 +10030,8 @@ function flushTransactionDeltas() {
     if (summary?.id && !state._historyDeletedIds?.has(summary.id)) latest.set(summary.id, summary);
   }
   const fresh = [];
+  const placed = [];
+  const newest = Math.max(state._historyNewestSequence || 0, state.items[0]?.sequence || 0);
   let totalAdded = 0;
   let hiddenConnectAdded = 0;
   let updated = 0;
@@ -10044,6 +10051,16 @@ function flushTransactionDeltas() {
       scheduleIncrementalRefresh();
       continue;
     }
+    // A change to a request is told as a new one is. One that is not listed did
+    // not match, or is on a page not read yet; the next read brings the counts.
+    if (summary.sequence <= newest) {
+      scheduleIncrementalRefresh();
+      const read = (!state.historyPaging?.hasMore || summary.sequence > state.items.at(-1)?.sequence)
+        && (!(state.historyPaging?.trimmedHeadCount > 0) || summary.sequence < state.items[0]?.sequence);
+      if (read && summaryMatchesActiveHistoryFilters(summary)) placed.push(summary);
+      continue;
+    }
+    state._historyNewestSequence = Math.max(state._historyNewestSequence || 0, summary.sequence || 0);
     totalAdded += 1;
     if (String(summary.method || "").toUpperCase() === "CONNECT") {
       if (summaryMatchesActiveHistoryFilters(summary, { includeConnect: true })) hiddenConnectAdded += 1;
@@ -10084,6 +10101,7 @@ function flushTransactionDeltas() {
     }
   }
 
+  fresh.push(...placed);
   fresh.sort((a, b) => Number(b.sequence ?? 0) - Number(a.sequence ?? 0));
   const added = mergeHistoryItems(fresh, { prepend: true, live: true });
   if (state.historyPaging) {
@@ -10115,20 +10133,29 @@ function flushTransactionDeltas() {
 
 // A summary for a row already listed means its record changed after it was
 // listed, most often a streamed response finishing. Dropping it left the row on
-// "0 B" and the streaming note for good. Only the record's own fields are taken:
-// annotations have their own save and acknowledgement path, which an event
-// racing an edit must not undo. A cleared field is omitted from a summary rather
-// than sent as null, so the system-note preview is reset, not merged.
+// "0 B" and the streaming note for good. A tag and a note come with it when they
+// are newer, from the CLI, the agent or another window; an edit of them under way
+// here has its own save and acknowledgement, which an event must not undo. A
+// cleared field is omitted from a summary rather than sent as null, so these are
+// reset, not merged.
 function applyLiveSummaryUpdate(item, summary) {
   const {
-    color_tag: _colorTag,
-    has_user_note: _hasUserNote,
-    annotation_revision: _annotationRevision,
+    color_tag: colorTag,
+    has_user_note: hasUserNote,
+    annotation_revision: annotationRevision,
     note_preview: notePreview,
     header_search_text: headerSearchText,
     ...record
   } = summary;
   Object.assign(item, record);
+  if (annotationRevision > (item.annotation_revision || 0)
+    && !state._pendingAnnotations?.has(item.id) && !state._annotationInFlight?.has(item.id)) {
+    observeAnnotationRevision(summary);
+    Object.assign(item, {
+      color_tag: colorTag ?? null, has_user_note: Boolean(hasUserNote),
+      note_preview: notePreview ?? null, annotation_revision: annotationRevision,
+    });
+  }
   if (!item.has_user_note) item.note_preview = notePreview ?? null;
   // Absent when the subscriber did not ask for header text, not only when empty.
   if (headerSearchText) item.header_search_text = headerSearchText;
