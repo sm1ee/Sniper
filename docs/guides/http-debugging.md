@@ -533,7 +533,8 @@ started. Pass `--api` when more than one instance is running.
 - Certificate-pinned apps reject the Sniper root. Add their hosts to
   **TLS passthrough** under **Capture ▸ Settings** to tunnel their traffic
   through unread. This holds for a client that connects to an address too, by
-  the name it asks for in TLS.
+  the name it asks for in TLS. An address in the list passes every name on it,
+  one in **Out of scope** too, because Sniper does not read that tunnel.
 - The MITM path speaks HTTP/1.1 to the client, so it is not the tool for an
   HTTP/2-specific problem.
 - `sniper-cli manifest` lists what the CLI covers. The in-scope history toggle and

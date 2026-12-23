@@ -338,6 +338,35 @@ async fn a_tunnel_to_another_host_carries_the_name_its_client_asks_for() {
         row.notes
     );
 
+    // One that ends in a reset is still one row, and so is a name that is
+    // refused as often as its client tries.
+    let connects = async || {
+        let session = state.session().await;
+        let rows = session.store.list(&ListFilters::default()).await;
+        rows.iter().filter(|row| row.method == "CONNECT").count()
+    };
+    let before = connects().await;
+    let reset = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reset_port = reset.local_addr().unwrap().port();
+    let reset_handle = tokio::spawn(async move {
+        let (mut stream, _) = reset.accept().await.unwrap();
+        stream.read_exact(&mut [0; 16]).await.unwrap();
+        // Closing with bytes left unread resets the connection.
+    });
+    let stream = connect("127.0.0.1", reset_port).await;
+    connector.connect(shop(), stream).await.unwrap_err();
+    reset_handle.await.unwrap();
+    runtime
+        .update(update(&["shop.example.com"], &["shop.example.com"]))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let stream = connect("127.0.0.1", port).await;
+        connector.connect(shop(), stream).await.unwrap_err();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(connects().await, before + 2);
+
     proxy_handle.abort();
     plain_handle.abort();
     upstream.handle.abort();

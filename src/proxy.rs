@@ -3825,11 +3825,14 @@ async fn serve_connect_tunnel(
                     let proxy = session.runtime.upstream_proxy().await;
                     if let Err(refusal) = proxy.check_asked_name(name) {
                         log_blocked_tunnel(&session, &refusal).await;
-                        return Err(refusal.into());
+                        if lists_refusal(&session, "CONNECT", &target, name).await {
+                            bail!("{refusal} {REPEATS_NOT_LISTED}");
+                        }
+                        return Ok(());
                     }
                     let upstream = dial_tunnel_target(&session, &authority).await?;
                     let (read, write) = tokio::io::split(client);
-                    return relay_passthrough_tunnel(
+                    let relayed = relay_passthrough_tunnel(
                         Box::new(tokio::io::join(
                             std::io::Cursor::new(heard).chain(read),
                             write,
@@ -3845,6 +3848,11 @@ async fn serve_connect_tunnel(
                         peer_addr,
                     )
                     .await;
+                    // The tunnel's own row says how it ended.
+                    if let Err(error) = relayed {
+                        warn!(%peer_addr, ?error, "passthrough tunnel failed");
+                    }
+                    return Ok(());
                 }
             }
             serve_https_mitm(
