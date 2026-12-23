@@ -51,6 +51,9 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => replaySizeCallers.includes(name))) {
     names = [...new Set([...names, "replayRequestSizeError", "canStoreReplayRequest", "replayRequestEditCandidate", "acceptReplayRequestEdit"])];
   }
+  if (names.includes("syncReplayRequestTextFromEditor")) {
+    names = [...new Set([...names, "followReplayRequestUrl", "replayRequestUrlTarget"])];
+  }
   // The parse and the Replay editor write a body's length into the request text.
   if (names.some(name => ["parseEditableRawRequest", "replayRequestEditCandidate"].includes(name))) {
     names = [...new Set([...names, "rawRequestWithContentLength"])];

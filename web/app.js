@@ -18695,11 +18695,34 @@ function syncReplayRequestTextFromEditor(shownText, validatedCandidate = null) {
   if (!replayRequestTextsEquivalent(previousText, nextText)) {
     clearReplayResponseForDraftChange(activeTab);
   }
+  followReplayRequestUrl(activeTab, previousText);
   syncReplayToolbar(activeTab);
   refreshReplayTabLabel(activeTab.id);
   updateReplaySearchPane("request", nextText, { scrollToFirst: false });
   globalThis.SniperProtobufFields?.sync();
   scheduleWorkspaceStateSave();
+}
+
+// The place that a whole URL in the request line names, once it can be sent.
+function replayRequestUrlTarget(tab, text) {
+  if (!/^\s*\S+\s+https?:\/\//i.test(text || "")) return null;
+  try {
+    const request = parseEditableRawRequest(text, tab.baseRequest || createDefaultEditableRequest());
+    return normalizeRepeaterTargetInput(request.host, "", request.scheme);
+  } catch (_error) {
+    return null;
+  }
+}
+
+// A whole URL that is typed is the target. One that was there before the edit
+// leaves the target that was set since.
+function followReplayRequestUrl(tab, previousText) {
+  const named = replayRequestUrlTarget(tab, tab.requestText);
+  const before = named && replayRequestUrlTarget(tab, previousText);
+  if (!named || (before && targetStatesEquivalent(named, before))) return;
+  tab.targetScheme = named.scheme;
+  tab.targetHost = named.host;
+  tab.targetPort = named.port;
 }
 
 function clearReplayResponseForDraftChange(tab) {
