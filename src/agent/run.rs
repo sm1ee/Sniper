@@ -3443,7 +3443,11 @@ mod tests {
                 it.write(kind, "wait");
                 it.until(|_, items| items.last() == Some(&agent("Working on it")))
                     .await;
+                let written = it.agents.written(it.session);
                 it.write(kind, words);
+                // The agent that waits for it has the browser again.
+                let now = it.agents.written(it.session);
+                assert_eq!(now, (written.0, written.1 + 1));
                 let unread = || {
                     let now = it.agents.changes_since(it.session, 0).unwrap().1.unread;
                     now.into_iter().map(|it| it.text).collect::<Vec<_>>()
@@ -3461,6 +3465,7 @@ mod tests {
                     "{items:?}"
                 );
                 assert_eq!(unread(), [""; 0]);
+                assert_eq!(it.agents.written(it.session), now);
                 assert_eq!(it.starts(), 1);
             }
         }
