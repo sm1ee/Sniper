@@ -40,3 +40,33 @@ test("the OAST status of a session the proxy does not record into says where cal
   }
   feed = "main";
 });
+
+// It counted the open tab's list alone, so a callback that came while another
+// tab was open, or before a restart, was nowhere to see.
+test("the OAST badge counts what the event stream says, whichever tab is open", () => {
+  const streams = [];
+  let hidden = true;
+  let session = "session-a";
+  const oastBadge = { textContent: "", classList: { toggle: (_name, on) => { hidden = on; } } };
+  const page = loadFunctions(["connectEvents", "updateOastBadge"], {
+    eventSource: null, workspaceStateGeneration: 1, targetServiceMapEventStreamReady: () => false,
+    currentSessionId: () => session,
+    sessionQueryPath: (path) => path,
+    state: { oastCallbacks: [] },
+    els: { oastBadge },
+    EventSource: function () {
+      const listeners = {};
+      this.addEventListener = (type, listener) => { listeners[type] = listener; };
+      this.say = (type, data) => listeners[type]?.({ data });
+      streams.push(this);
+    },
+  });
+  page.connectEvents();
+  streams[0].say("oast", "3");
+  assert.deepEqual([oastBadge.textContent, hidden], ["3", false]);
+  streams[0].say("oast", "0");
+  assert.deepEqual([oastBadge.textContent, hidden], ["", true]);
+  session = "session-b";
+  streams[0].say("oast", "7");
+  assert.equal(oastBadge.textContent, "", "of a session no longer on screen");
+});

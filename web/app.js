@@ -9432,6 +9432,11 @@ function connectEvents() {
     if (ownsHistoryEvents()) agentController?.apply(JSON.parse(event.data));
   });
 
+  // The callbacks themselves are read in their own tab alone.
+  eventSource.addEventListener("oast", (event) => {
+    if (ownsHistoryEvents()) updateOastBadge(Number(event.data));
+  });
+
   eventSource.addEventListener("retention_deleted", (event) => {
     if (!ownsHistoryEvents()) return;
     if (!applyHistoryRetentionDeletedEvent(event, eventSessionId)) scheduleRefresh();
@@ -14280,9 +14285,8 @@ function renderOastCallbacks() {
     : '<tr class="empty-row"><td colspan="4">No callbacks yet.</td></tr>');
 }
 
-function updateOastBadge() {
+function updateOastBadge(count = state.oastCallbacks.length) {
   if (!els.oastBadge) return;
-  const count = state.oastCallbacks.length;
   els.oastBadge.textContent = count > 0 ? String(count) : "";
   els.oastBadge.classList.toggle("hidden", count === 0);
 }

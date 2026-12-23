@@ -9918,6 +9918,7 @@ async fn events(
     agent_receiver.mark_changed();
     let mut agent_seen = 0;
     let mut agent_due = tokio::time::Instant::now();
+    let mut oast_told = None;
 
     let stream = stream! {
         let mut session_check = tokio::time::interval(Duration::from_millis(500));
@@ -10095,6 +10096,12 @@ async fn events(
                             .event("session_changed")
                             .data(active_session_id.to_string()));
                         break;
+                    }
+                    // The first tick tells it too, to a window that opens on
+                    // callbacks saved before, and a Clear from elsewhere shows.
+                    let count = session.oast.count().await;
+                    if oast_told.replace(count) != Some(count) {
+                        yield Ok(Event::default().event("oast").data(count.to_string()));
                     }
                 }
             }
@@ -13079,6 +13086,49 @@ mod tests {
             let (status, _) = post("/api/agent/message", session, message).await;
             assert_eq!(status, expected, "{text:?}");
         }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_window_is_sent_how_many_oast_callbacks_there_are() {
+        let (state, data_dir) = test_state("sniper-route-oast-events");
+        let session = state.session().await;
+        let mut body = super::events(
+            State(state.clone()),
+            Query(super::EventsQuery {
+                session_id: Some(session.id()),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .into_body();
+        let mut next_count = async || loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .expect("the count is sent");
+            let bytes = frame.unwrap().unwrap().into_data().unwrap();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if text.contains("event: oast\n") {
+                let data = text.lines().find_map(|line| line.strip_prefix("data: "));
+                return data.unwrap().parse::<usize>().unwrap();
+            }
+        };
+
+        assert_eq!(next_count().await, 0, "at first");
+        let callback = OastCallback {
+            id: Uuid::new_v4(),
+            received_at: Utc::now(),
+            protocol: "dns".to_string(),
+            remote_addr: "127.0.0.1:53".to_string(),
+            raw_data: String::new(),
+            correlation_id: "abc".to_string(),
+            delivered_once: false,
+            listing: None,
+        };
+        assert!(session.oast.push(callback).await);
+        assert_eq!(next_count().await, 1);
+        session.oast.clear().await;
+        assert_eq!(next_count().await, 0, "cleared from the CLI, for one");
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
