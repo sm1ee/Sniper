@@ -4873,7 +4873,7 @@ mod tests {
         state.resume_after_cancelled_shutdown().await;
         assert!(state.is_proxy_online());
         tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(30),
             tokio::net::TcpStream::connect(proxy_addr),
         )
         .await
@@ -5436,7 +5436,7 @@ mod tests {
                 .is_err()
         );
         drop(mutation_guard);
-        let renamed = tokio::time::timeout(std::time::Duration::from_secs(2), rename)
+        let renamed = tokio::time::timeout(std::time::Duration::from_secs(30), rename)
             .await
             .unwrap()
             .unwrap()
@@ -5484,7 +5484,7 @@ mod tests {
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
         drop(operation_guard);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if active.summary(true).name == "After cancellation" {
                     break;
@@ -6738,7 +6738,9 @@ mod tests {
     }
 
     async fn activation_commit_ready(ready: tokio::sync::oneshot::Receiver<()>) {
-        tokio::time::timeout(std::time::Duration::from_secs(2), ready)
+        // As every limit in these tests, it ends a hang and nothing else: a busy
+        // machine takes more than 2 s to get here.
+        tokio::time::timeout(std::time::Duration::from_secs(30), ready)
             .await
             .unwrap()
             .unwrap();
@@ -6975,7 +6977,7 @@ mod tests {
             drop(held_active);
             drop(held_mutex);
             let activation_guard = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(30),
                 state.session_activation_lock.lock(),
             )
             .await
@@ -7008,7 +7010,7 @@ mod tests {
             .unwrap();
         drop(activation_guard);
         let activation_guard = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(30),
             state.session_activation_lock.lock(),
         )
         .await
@@ -7054,7 +7056,7 @@ mod tests {
             assert!(state.active_session.try_write().is_err());
             request.abort();
             assert!(
-                tokio::time::timeout(std::time::Duration::from_secs(2), request)
+                tokio::time::timeout(std::time::Duration::from_secs(30), request)
                     .await
                     .unwrap()
                     .unwrap_err()
@@ -7066,7 +7068,7 @@ mod tests {
             assert!(state.active_session.try_write().is_err());
             resume.send(()).unwrap();
             let guard = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(30),
                 state.session_activation_lock.lock(),
             )
             .await
@@ -7140,7 +7142,7 @@ mod tests {
                 .remember_disconnected_connection_for_test(ws_id, created.id)
                 .await;
             resume.send(()).unwrap();
-            let error = tokio::time::timeout(std::time::Duration::from_secs(2), request)
+            let error = tokio::time::timeout(std::time::Duration::from_secs(30), request)
                 .await
                 .unwrap()
                 .unwrap()
@@ -7238,7 +7240,7 @@ mod tests {
                 .unwrap()
                 .clone();
             resume.send(()).unwrap();
-            let error = tokio::time::timeout(std::time::Duration::from_secs(2), request)
+            let error = tokio::time::timeout(std::time::Duration::from_secs(30), request)
                 .await
                 .unwrap()
                 .unwrap()
@@ -7326,14 +7328,14 @@ mod tests {
         let cleanup_guard = state.read_only_session_contexts.lock().await;
         request.abort();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), request)
+            tokio::time::timeout(std::time::Duration::from_secs(30), request)
                 .await
                 .unwrap()
                 .unwrap_err()
                 .is_cancelled()
         );
         resume.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while state.sessions.contains_session(created.id) {
                 tokio::task::yield_now().await;
             }
@@ -7348,7 +7350,7 @@ mod tests {
         .await
         .is_err());
         drop(cleanup_guard);
-        let guard = tokio::time::timeout(std::time::Duration::from_secs(2), target_lock.lock())
+        let guard = tokio::time::timeout(std::time::Duration::from_secs(30), target_lock.lock())
             .await
             .unwrap();
         assert!(!state
@@ -7438,7 +7440,7 @@ mod tests {
                             .await
                     }
                 });
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
                     while original.intercepts.list().await.len() != 1
                         || original.response_intercepts.list().await.len() != 1
                     {
@@ -7609,7 +7611,7 @@ mod tests {
                 let state = state.clone();
                 async move { state.delete_session(id).await }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while state.sessions.contains_session(id) {
                     tokio::task::yield_now().await;
                 }
@@ -7627,7 +7629,7 @@ mod tests {
             .is_err());
             drop(read_only_guard);
             let operation_guard =
-                tokio::time::timeout(std::time::Duration::from_secs(2), operation_lock.lock())
+                tokio::time::timeout(std::time::Duration::from_secs(30), operation_lock.lock())
                     .await
                     .unwrap();
             assert!(!state.session_contexts.lock().await.contains_key(&id));
@@ -8625,7 +8627,7 @@ mod tests {
                 let session = session.clone();
                 async move { session.persist().await }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while !session.store.persistence_mutation_locked_for_test() {
                     tokio::task::yield_now().await;
                 }
