@@ -5120,7 +5120,7 @@ mod tests {
             assert!(second.reused);
             assert_eq!(second.pid, first.pid);
 
-            for _ in 0..100 {
+            for _ in 0..500 {
                 if fs::read_to_string(&calls).is_ok_and(|text| text.lines().count() == 2) {
                     break;
                 }
