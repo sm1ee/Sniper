@@ -852,7 +852,7 @@
             <div class="modal-card scanner-settings-modal" role="dialog" aria-modal="true" aria-labelledby="scannerSettingsTitle">
               <header class="modal-header">
                 <h3 id="scannerSettingsTitle">Detection rules</h3>
-                <button class="utility-button" id="scannerSettingsClose" type="button" aria-label="Close detection rules">&times;</button>
+                <button class="modal-close" id="scannerSettingsClose" type="button" aria-label="Close">&times;</button>
               </header>
               <div class="scanner-settings-body">
                 <!-- Built-in rules -->
@@ -2150,7 +2150,7 @@
       <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="filterModalTitle">
         <header class="modal-header">
           <h2 id="filterModalTitle">Filter</h2>
-          <button class="modal-close" id="closeFilterModalButton" type="button">Close</button>
+          <button class="modal-close" id="closeFilterModalButton" type="button" aria-label="Close">&times;</button>
         </header>
 
         <div class="modal-body">
@@ -2215,7 +2215,7 @@
       <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="displaySettingsTitle">
         <header class="modal-header">
           <h2 id="displaySettingsTitle">Settings</h2>
-          <button class="modal-close" id="closeDisplaySettingsButton" type="button">Close</button>
+          <button class="modal-close" id="closeDisplaySettingsButton" type="button" aria-label="Close">&times;</button>
         </header>
 
         <div class="modal-body">
@@ -2406,13 +2406,11 @@
             <button class="sub-tab active" data-compare-tab="request" type="button">Request</button>
             <button class="sub-tab" data-compare-tab="response" type="button">Response</button>
           </div>
+          <button class="modal-close" id="closeCompareButton" type="button" aria-label="Close">&times;</button>
         </header>
         <div class="modal-body compare-body">
           <pre id="compareDiffView" class="simple-code-view compare-diff-view" tabindex="0"></pre>
         </div>
-        <footer class="modal-footer">
-          <button class="secondary-action" id="closeCompareButton" type="button">Close</button>
-        </footer>
       </div>
     </div>
 

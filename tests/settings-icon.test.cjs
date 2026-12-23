@@ -75,7 +75,16 @@ test("Detection rules SVG avoids an inline baseline without overriding toolbar d
   assert.ok(toolbar);
   assert.match(toolbar[1], /min-height:\s*var\(--control-h\);/);
   assert.match(toolbar[1], /padding:\s*4px 12px;/);
-  assert.match(css, /\.modal-close,\s*\.secondary-action\s*\{[^}]*color:\s*var\(--text\);/);
+  assert.match(css, /^\.secondary-action \{[^}]*color:\s*var\(--text\);/m);
+});
+
+test("every dialog closes with the same cross at the right of its head", () => {
+  const closes = [...html.matchAll(/<header class="modal-header">([^]*?)<\/header>/g)].map(([, head]) => head.trim())
+    .filter((head) => !head.includes("curlImportTitle"));
+  assert.equal(closes.length, 4);
+  // Import cURL has Cancel beside Import.
+  for (const head of closes) assert.match(head, /<button class="modal-close" id="\w+" type="button" aria-label="Close">&times;<\/button>$/);
+  assert.doesNotMatch(html, />Close<\/button>/);
 });
 
 // Icons came in four sizes and three line weights, and the gears were solid

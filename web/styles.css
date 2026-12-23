@@ -1118,7 +1118,6 @@ code {
 /* An updating button is not disabled, so its tooltip still shows; it just must not
    look pressable. */
 .utility-button:not(.is-updating):hover,
-.modal-close:hover,
 .secondary-action:hover {
   border-color: var(--line-strong);
   background: color-mix(in srgb, var(--text) 7%, transparent);
@@ -8851,7 +8850,6 @@ button.utility-button.replay-tab-add {
 }
 
 /* The buttons of a window are as tall as those of a panel. */
-.modal-header .modal-close,
 :is(.modal-actions, .modal-footer) :is(.primary-action, .secondary-action) {
   min-height: var(--control-h);
   padding: 4px 14px;
@@ -8859,7 +8857,6 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-xs);
 }
 
-.modal-close,
 .primary-action,
 .secondary-action {
   min-height: 40px;
@@ -8869,9 +8866,28 @@ button.utility-button.replay-tab-add {
   cursor: pointer;
 }
 
-.modal-close,
 .secondary-action {
   background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+}
+
+/* Every window closes at the same place, and its foot holds what decides. */
+.modal-close {
+  width: 26px;
+  height: 26px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.modal-close:hover {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
   color: var(--text);
 }
 
