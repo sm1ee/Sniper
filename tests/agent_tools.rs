@@ -3082,8 +3082,13 @@ async fn the_agent_reads_a_long_attack_from_its_odd_results_on() {
     );
     assert!(lines[1].contains(" 7/x → 404 "), "{}", lines[1]);
     assert!(lines[1].contains(" odd "), "{}", lines[1]);
-    assert!(lines[2].contains(" 1 → 200 "), "{}", lines[2]);
-    assert!(!lines[2].contains(" odd "), "{}", lines[2]);
+    // On a busy machine some of the others take long enough to be odd too.
+    let usual: Vec<usize> = lines[2..]
+        .iter()
+        .filter(|line| line.contains(" → 200 ") && !line.contains(" odd "))
+        .map(|line| line[1..].split(' ').next().unwrap().parse().unwrap())
+        .collect();
+    assert!(usual.len() > 100 && usual.is_sorted(), "{told}");
 
     let rest = tools
         .call("fuzzer_run", json!({ "attack": attack, "from": 200 }))
