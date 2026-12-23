@@ -2520,7 +2520,8 @@ impl Run {
                 finding.detail.push_str(heard);
             }
             let evidence = finding.evidence.clone();
-            self.session.scanner.push(finding).await;
+            let generation = self.session.scanner.clear_generation();
+            self.session.list_finding(finding, generation).await;
             self.update(|job| {
                 job.matched += 1;
                 if job.results.len() < MAX_RESULTS {
