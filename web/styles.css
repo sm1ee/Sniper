@@ -9631,6 +9631,10 @@ button.utility-button.replay-tab-add {
   max-width: 520px;
 }
 
+.toast-notice::before {
+  top: calc(50% - 4px);
+}
+
 .toast-notice button {
   flex: none;
   padding: 4px 10px;

@@ -30,7 +30,7 @@ function fixture() {
   let renders = 0;
   const renderSource = appSource.split('  // Render sort arrows in headers\n')[1].split('\n  els.dashboardSessionsBody.innerHTML')[0];
   const context = vm.createContext({ state, document, renderDashboard() { renders++; vm.runInContext(`{${renderSource}}`, context); } });
-  const bindingSource = appSource.split('  // Session table sort headers\n')[1].split('\n  onClickWithProgress(els.clearEventLogButton')[0];
+  const bindingSource = appSource.split('  // Session table sort headers\n')[1].split('\n  els.clearEventLogButton.addEventListener(')[0];
   vm.runInContext(bindingSource, context);
   context.renderDashboard();
   return { state, headers, document, render: context.renderDashboard, renders: () => renders };

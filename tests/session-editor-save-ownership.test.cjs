@@ -13,7 +13,7 @@ function fixture(kind) {
     target: 'any', search: '', replace: '', regex: false, case_sensitive: false };
   const state = { activeTool: 'target', activeTargetView: 'paths', activeSession: { id: 'session-a' }, runtime: {}, targetScopeDraft: 'example.com',
     targetScopeExcludeDraft: '', targetScopeDirty: true, targetScopeEditorSessionId: 'session-a',
-    targetScopeDraftVersion: 0, matchReplaceRules: [{ ...rule }], selectedMatchReplaceRuleId: rule.id,
+    targetScopeDraftVersion: 0, matchReplaceRules: [{ ...rule }], matchReplaceSavedRules: [], selectedMatchReplaceRuleId: rule.id,
     matchReplaceDirty: true, matchReplaceEditorSessionId: 'session-a', matchReplaceDraftVersion: 0 };
   const input = value => ({ value, listeners: {}, addEventListener(name, callback) { this.listeners[name] = callback; } });
   const els = { targetScopeEditor: input('example.com'), targetScopeExcludeEditor: input(''), saveTargetScopeButton: { classList: { remove() {}, toggle() {} } },
@@ -29,7 +29,7 @@ function fixture(kind) {
     state, els, TextEncoder, HTTP_COLOR_TAG_OPTIONS: new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']), workspaceStateGeneration: 0, workspaceSaveConflictPending: false, URLSearchParams,
     workspaceLoaded: false, renderedHttpReplayDraftOwner: null, getActiveReplayTab: () => null,
     requireOkResponse: async response => { if (!response.ok) throw response.error; },
-    showToast: (...args) => toasts.push(args), console: { error() {} },
+    showToast: (...args) => toasts.push(args), showActionToast: (...args) => toasts.push(args), console: { error() {} },
     updateMatchReplaceSaveState() {}, renderMatchReplaceRules: () => renders.push('rules'), renderTarget: () => renders.push('scope'),
     renderInterceptStatus() {}, renderProxySettings() {}, invalidateVisibleEntriesCache() {}, scheduleRefresh() {},
     fetch(url, options) { const request = { url, options, ...deferred() }; requests.push(request); return request.promise; },
@@ -227,6 +227,35 @@ for (const changed of [false, true]) test(`rules: Delete ${changed ? 'preserves 
   f.success(0); await deleting; assert.equal(f.toasts.length, 1);
   if (changed) { assert.match(f.toasts[0][0], earlierSaveMessage); assert.equal(f.draft(), true); assert.equal(f.dirty(), true); }
   else assert.equal(f.toasts[0][0], 'Rule deleted');
+});
+// One click took the rule for good.
+test('rules: Undo puts a deleted rule back in its place and saves it', async () => {
+  const f = fixture('rules'), deleted = { ...f.rule, id: 'synthetic-deleted', search: 'typed' };
+  const ids = () => JSON.parse(f.requests.at(-1).options.body).rules.map(rule => rule.id);
+  f.state.matchReplaceRules.unshift(deleted); f.state.selectedMatchReplaceRuleId = deleted.id;
+  f.state.matchReplaceSavedRules = [{ ...deleted }, { ...f.rule }];
+  const deleting = f.context.deleteSelectedMatchReplaceRule();
+  assert.deepEqual(ids(), [f.rule.id]); f.success(0); await deleting;
+  const [, label, undo] = f.toasts[0]; assert.equal(label, 'Undo');
+
+  f.state.activeSession = { id: 'session-b' };
+  await assert.rejects(undo(), /another session/); assert.equal(f.requests.length, 1);
+  f.state.activeSession = { id: 'session-a' };
+  const undoing = undo();
+  assert.deepEqual(ids(), [deleted.id, f.rule.id]);
+  assert.equal(f.state.selectedMatchReplaceRuleId, deleted.id); assert.equal(f.state.matchReplaceDirty, true, 'until it is saved');
+  f.success(1, [deleted, { ...f.rule }]); await undoing;
+  assert.equal(f.state.matchReplaceRules[0].search, 'typed'); assert.equal(f.state.matchReplaceDirty, false);
+  await undo(); assert.equal(f.requests.length, 2, 'it is there already');
+});
+test('rules: Undo leaves a rule that was not saved yet unsaved', async () => {
+  const f = fixture('rules'), typed = { ...f.rule, id: 'synthetic-typed', search: 'half ty' };
+  f.state.matchReplaceSavedRules = [{ ...f.rule }];
+  f.state.matchReplaceRules.unshift(typed); f.state.selectedMatchReplaceRuleId = typed.id;
+  const deleting = f.context.deleteSelectedMatchReplaceRule(); f.success(0); await deleting;
+  await f.toasts[0][2]();
+  assert.equal(f.requests.length, 1); assert.equal(f.state.matchReplaceDirty, true);
+  assert.equal(f.state.matchReplaceRules[0].search, 'half ty');
 });
 for (const kind of ['scope', 'rules']) for (const changed of [false, true]) {
   test(`${kind}: external reload ${changed ? 'stops on a retained newer edit' : 'keeps a rightful unchanged bypass save'}`, async () => {

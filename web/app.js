@@ -2068,11 +2068,22 @@ function bindEvents() {
     });
   });
 
-  onClickWithProgress(els.clearEventLogButton, () => {
-    return clearEventLog().catch((error) => {
-      console.error(error);
-      showToast(error?.message || "Failed to clear event log.", "error");
-    });
+  els.clearEventLogButton.addEventListener("click", () => {
+    const sessionId = currentSessionId();
+    showConfirmDialog(
+      "Remove every entry of the event log in this session?\nThis cannot be undone.",
+      () => {
+        if (sessionId !== currentSessionId()) {
+          showToast("The event log was not cleared because the session changed.", "error");
+          return;
+        }
+        return withButtonProgress(els.clearEventLogButton, () => clearEventLog().catch((error) => {
+          console.error(error);
+          showToast(error?.message || "Failed to clear event log.", "error");
+        }));
+      },
+      { title: "Clear event log", confirmLabel: "Clear" },
+    );
   });
 
   els.closeInspectorButton?.addEventListener("click", () => {
@@ -22136,12 +22147,29 @@ async function deleteSelectedMatchReplaceRule() {
     return;
   }
 
+  const sessionId = currentSessionId();
+  const index = state.matchReplaceRules.findIndex((rule) => rule.id === state.selectedMatchReplaceRuleId);
+  if (index < 0) return;
+  const rule = state.matchReplaceRules[index];
+  const unsaved = matchReplaceRuleUnsaved(rule);
   state.matchReplaceRules = state.matchReplaceRules.filter((rule) => rule.id !== state.selectedMatchReplaceRuleId);
   state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
   state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
   renderMatchReplaceRules();
   const saved = await saveMatchReplaceRules();
-  if (saved !== false) showToast("Rule deleted");
+  if (saved === false) return;
+  showActionToast("Rule deleted", "Undo", async () => {
+    if (sessionId !== currentSessionId()) throw new Error("The rule was not restored: it is in another session.");
+    if (state.matchReplaceRules.some((item) => item.id === rule.id)) return;
+    state.matchReplaceRules.splice(index, 0, rule);
+    state.selectedMatchReplaceRuleId = rule.id;
+    state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
+    // A save that fails leaves it in the list, not saved yet.
+    state.matchReplaceDirty = true;
+    state.matchReplaceEditorSessionId = sessionId;
+    renderMatchReplaceRules();
+    if (!unsaved) await saveMatchReplaceRules();
+  }, "toast-success", 8000);
 }
 
 // With both saved lists empty every host is in Scope, so there is nothing to
@@ -24008,9 +24036,19 @@ function addSequenceStep() {
 
 function removeSequenceStep(index) {
   if (!state.editingSequence) return;
-  state.editingSequence.steps.splice(index, 1);
+  const sequenceId = state.editingSequence.id;
+  const [step] = state.editingSequence.steps.splice(index, 1);
   markSequenceDraftDirty();
   renderSequencePanel();
+  showActionToast("Step deleted", "Undo", () => {
+    const editing = state.editingSequence;
+    if (editing?.id !== sequenceId) throw new Error("The step was not restored: its sequence is no longer open.");
+    if (editing.steps.some((item) => item.id === step.id)) return;
+    syncSequenceStepFromDom({ allowInvalidRequests: true });
+    editing.steps.splice(index, 0, step);
+    markSequenceDraftDirty();
+    renderSequencePanel();
+  }, "toast-success", 8000);
 }
 
 function moveSequenceStep(index, direction) {

@@ -21,17 +21,18 @@ function fixture(definitions, editing = null) {
     sequenceDirty: false, sequenceDraftVersion: 0,
   };
   let nextId = 0;
+  const toasts = [];
   const c = loadFunctions([
     "sequenceExtractionGuidance", "renderSequencePanel", "renderSequenceList", "sequenceDisplayName", "sequenceNameInputValue", "syncSequenceRunButton",
     "addSequenceStep", "removeSequenceStep", "markSequenceDraftDirty", "bumpSequenceDraftVersion", "escapeHtml",
   ], {
-    document, state, formatTimestamp: String, normalizeSequenceRunResult: () => null,
+    document, state, showActionToast: (...args) => toasts.push(args), syncSequenceStepFromDom() {}, formatTimestamp: String, normalizeSequenceRunResult: () => null,
     jsonArray: (value) => (Array.isArray(value) ? value : []),
     generateUuid: () => `synthetic-step-${++nextId}`, normalizeReplayHttpVersion: value => value,
     buildEditableRawRequest: request => `${request.method} ${request.path} HTTP/1.1`,
     fetch: () => assert.fail("empty guidance and local step edits must not send requests"),
   });
-  return { c, state, el: (id) => document.getElementById(id) };
+  return { c, state, toasts, el: (id) => document.getElementById(id) };
 }
 
 const hidden = (f, id) => f.el(id).classList.contains("hidden");
@@ -100,6 +101,28 @@ test("adding the first local step removes the cue and removing the final step re
   }
   assert.equal(f.state.sequenceDirty, true);
   assert.equal(f.state.sequenceDraftVersion, 4);
+});
+
+// The × sits beside the step that a click opens, and took it with its request.
+test("Undo puts a deleted step back in its place, in its own sequence only", () => {
+  const step = (id) => ({ id, label: id, request: {}, request_text: `GET /${id} HTTP/1.1`, extractions: [] });
+  const definition = { id: "seq-1", name: "Login", steps: ["a", "b", "c"].map(step) };
+  const f = fixture([definition], definition), ids = () => Array.from(f.state.editingSequence.steps, (one) => one.id).join();
+  f.c.removeSequenceStep(1);
+  assert.equal(ids(), "a,c");
+  const [message, label, undo] = f.toasts[0];
+  assert.deepEqual([message, label], ["Step deleted", "Undo"]);
+
+  f.state.editingSequence = { id: "seq-2", name: "Other", steps: [] };
+  assert.throws(undo, /no longer open/);
+  assert.equal(ids(), "");
+  // Save puts the server's copy in the place of the draft.
+  f.state.editingSequence = { ...definition, steps: [step("a"), step("c")] };
+  f.state.sequenceDirty = false;
+  undo(); undo();
+  assert.equal(ids(), "a,b,c");
+  assert.equal(f.state.editingSequence.steps[1].request_text, "GET /b HTTP/1.1");
+  assert.equal(f.state.sequenceDirty, true);
 });
 
 test("nonempty drafts retain escaped request and extraction markup with unchanged Run availability", () => {

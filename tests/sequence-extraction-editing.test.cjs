@@ -56,7 +56,7 @@ function fixture() {
   const c = loadFunctions(['sequenceExtractionGuidance', 'renderSequencePanel', 'renderSequenceList', 'sequenceDisplayName', 'sequenceNameInputValue', 'syncSequenceRunButton', 'addExtractionRule', 'removeExtractionRule', 'removeSequenceStep',
     'markSequenceDraftDirty', 'bumpSequenceDraftVersion', 'syncSequenceStepFromDom', 'escapeHtml'], {
     state, document, replayHttpVersionFromText: () => '', parseEditableRawRequest() { throw new Error('Invalid request'); }, formatTimestamp: String, normalizeReplayHttpVersion: () => '',
-    normalizeSequenceRunResult: () => null, jsonArray: value => Array.isArray(value) ? value : [],
+    showActionToast() {}, normalizeSequenceRunResult: () => null, jsonArray: value => Array.isArray(value) ? value : [],
   });
   c.renderSequencePanel();
   return { c, state, document, container, cards: () => cards };
