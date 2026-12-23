@@ -36,6 +36,8 @@ const NOT_OFFERED: &[&str] = &[
     "capture.http.search",
     "capture.http.replay",
     "capture.http.fuzzer",
+    // One it opened could not be driven: browser_do opens its own.
+    "capture.browser.open",
     "replay.open",
     "replay.send",
     "fuzzer.set_",
@@ -1518,14 +1520,19 @@ mod tests {
         for operation in [
             "scope.set(",
             "capture.intercept.on(",
-            "capture.browser.open(",
             "capture.http.unread(",
             "sequence.run(",
             "session.create(",
         ] {
             assert!(text.contains(operation), "{operation}");
         }
-        for operation in ["replay.send", "skills.install", "saved.v1", "schema"] {
+        for operation in [
+            "replay.send",
+            "capture.browser.open",
+            "skills.install",
+            "saved.v1",
+            "schema",
+        ] {
             assert!(offered(operation).is_err(), "{operation}");
         }
         for spec in manifest_operations() {

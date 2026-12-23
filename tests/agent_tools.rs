@@ -29,6 +29,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[path = "agents/devtools.rs"]
+mod devtools;
+
 const SESSION: &str = "4f1c9a7d2b8e60531122334455667788";
 const TOKEN: &str = "fixture-token-0123456789abcdef";
 const NEXT_SESSION: &str = "99887766554433221100ffeeddccbbaa";
@@ -464,6 +467,8 @@ async fn the_agent_gets_its_tools_only_from_the_panel() {
             "replay_open",
             "replay_send",
             "finding_add",
+            "browser_read",
+            "browser_do",
             "show",
             "sequence_save",
             "fuzzer_run",
@@ -2813,4 +2818,134 @@ async fn no_operation_shows_what_signs_in() {
     assert_hidden("the rules", &told.unwrap());
     let now = fixture.state.session().await.match_replace.snapshot().await;
     assert_eq!((now[0].enabled, &*now[0].replace), (false, SESSION));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_browser_is_read_freely_and_used_once_the_person_lets_it() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/me").await;
+    let (tools, _messages) = fixture.agent();
+    // Nothing is opened to read it, whatever this machine has installed.
+    let error = tools.call("browser_read", json!({})).await.unwrap_err();
+    assert!(!error.is_empty());
+
+    let mut page = devtools::Browser::sign_in("https://shop.example.com/");
+    page.nodes.push(json!({
+        "nodeId": "30", "backendDOMNodeId": 30, "childIds": [],
+        "role": { "value": "button" }, "name": { "value": format!("Copy {SESSION}") },
+    }));
+    page.nodes[0]["childIds"] = json!(["21", "7", "30"]);
+    let browser = devtools::Devtools::start(page).await;
+    let proxy = fixture.state.get_active_proxy_addr().await;
+    browser.runs_in(&fixture.dir, &proxy.to_string());
+    let ui = &fixture.state.ui_settings;
+    let chrome = Some("chrome".to_string());
+    ui.set_browser_preferred(chrome).await.unwrap();
+
+    let text = tools.call("browser_read", json!({})).await.unwrap();
+    assert!(text.contains("https://shop.example.com/\n"), "{text}");
+    assert!(text.contains("button \"Sign in\" @21"), "{text}");
+    assert!(text.contains(&format!("button \"Copy {HIDDEN}")), "{text}");
+    assert_hidden("browser_read", &text);
+    assert!(!text.contains(&browser.port.to_string()), "{text}");
+    assert_eq!(
+        fixture.last_step().text,
+        "Read the page of https://shop.example.com"
+    );
+
+    // The name of the button is the page's, not the agent's.
+    let click = json!({ "steps": [{ "do": "click", "target": "@21" }] });
+    let (card, answer) = fixture
+        .asked(&tools, "browser_do", click.clone(), Answer::Skip)
+        .await;
+    let What::Allow { title, .. } = card else {
+        panic!("{card:?}")
+    };
+    assert_eq!(title, "Click “Sign in” on shop.example.com?");
+    assert!(!answer.unwrap_err().is_empty());
+    assert!(browser.asked("Input.dispatchMouseEvent").is_empty());
+    let (_, answer) = fixture
+        .asked(&tools, "browser_do", click.clone(), Answer::Send)
+        .await;
+    let answer = answer.unwrap();
+    assert!(answer.contains("button \"Sign in\" @21"), "{answer}");
+    assert_eq!(browser.asked("Input.dispatchMouseEvent").len(), 3);
+    assert_eq!(
+        fixture.last_step().text,
+        "Clicked “Sign in” on shop.example.com"
+    );
+
+    // What the agent may not do needs no card to be refused.
+    let value = "[hidden by Sniper: value 1]";
+    for (step, why) in [
+        (
+            json!({ "do": "type", "target": "@7", "text": value }),
+            "does not know",
+        ),
+        (
+            json!({ "do": "click", "target": "@99" }),
+            "@99 is not on the page",
+        ),
+        (json!({ "do": "click", "target": "#pay" }), "Step 1"),
+        (json!({ "do": "drag" }), "goto"),
+    ] {
+        let steps = json!({ "steps": [step] });
+        let error = tools.call("browser_do", steps).await.unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
+    let scope = json!({ "session_id": fixture.session, "scope_patterns": ["shop.example.com"] });
+    let set = fixture.post("/api/runtime", &scope).await;
+    assert!(set.status().is_success());
+    let away = json!({ "steps": [{ "do": "goto", "url": "https://elsewhere.example.com/" }] });
+    let error = tools.call("browser_do", away).await.unwrap_err();
+    assert!(error.contains("Scope"), "{error}");
+    assert!(browser.asked("Page.navigate").is_empty());
+
+    fixture.state.agents.set_mode(fixture.session, Mode::Look);
+    let error = tools.call("browser_do", click).await.unwrap_err();
+    assert!(error.contains("Look only"), "{error}");
+    let text = tools.call("browser_read", json!({})).await.unwrap();
+    assert!(text.contains("button \"Sign in\" @21"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_page_comes_in_parts() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let mut page = devtools::Browser::sign_in("https://shop.example.com/");
+    let rows: Vec<_> = (100..900).map(|id| id.to_string()).collect();
+    page.nodes[0]["childIds"] = json!(rows);
+    page.nodes.extend(rows.iter().map(|id| {
+        json!({
+            "nodeId": id, "backendDOMNodeId": id.parse::<u64>().unwrap(), "childIds": [],
+            "role": { "value": "button" }, "name": { "value": format!("Order {id}") },
+        })
+    }));
+    let browser = devtools::Devtools::start(page).await;
+    let proxy = fixture.state.get_active_proxy_addr().await;
+    browser.runs_in(&fixture.dir, &proxy.to_string());
+    let ui = &fixture.state.ui_settings;
+    let chrome = Some("chrome".to_string());
+    ui.set_browser_preferred(chrome).await.unwrap();
+
+    let (mut whole, mut from) = (String::new(), 0);
+    loop {
+        let text = tools.call("browser_read", json!({ "from": from })).await;
+        let text = text.unwrap();
+        let (_, page) = text.split_once("\n\n").unwrap();
+        let Some((part, more)) = page.split_once("\n[") else {
+            whole += page;
+            break;
+        };
+        whole += part;
+        let next = more.split_once("from=").unwrap().1.trim_end_matches(']');
+        assert!(next.parse::<usize>().unwrap() > from);
+        from = next.parse().unwrap();
+    }
+    assert!(from > 0);
+    let lines: Vec<_> = whole.lines().collect();
+    let expected = rows.iter().map(|id| format!("button \"Order {id}\" @{id}"));
+    assert_eq!(lines, expected.collect::<Vec<_>>());
+    // It was read once: the marks are of one page.
+    assert_eq!(browser.asked("Accessibility.getFullAXTree").len(), 1);
 }

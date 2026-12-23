@@ -17,6 +17,7 @@ use sniper::{
         hidden::{named, Text, CUT},
         pictures,
     },
+    browser::drive,
     model::MessageRecord,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
     service_map_auth::{mask, signs_in},
@@ -250,6 +251,54 @@ fn tool_list() -> Vec<Value> {
                 "evidence": text("The part of the response that shows it."),
             }),
             &["request", "title", "severity", "detail"],
+        ),
+        tool(
+            "browser_read",
+            true,
+            "The page you have open in the browser, as text. What can be used has a mark such as @21.",
+            json!({
+                "from": number("Read on in the same text from this character."),
+                "tab": number("Another tab, by its number in the last answer."),
+            }),
+            &[],
+        ),
+        tool(
+            "browser_do",
+            false,
+            "Uses the browser step by step, opening it if need be, and gives the page it ends on, as browser_read does. \
+             The browser has the person's sign-ins, and the person may be asked first. \
+             Steps: goto (url), back, reload, click (target), type (target, text: replaces what is there), \
+             select (target, text: a value or label), press (text: a key such as Enter, Tab, Escape or ArrowDown; target if need be), \
+             hover (target), scroll (target, or text: up or down), wait (text: until the page shows it; without it, until the page is quiet), \
+             tab (text: its number), close, and hand_over, which gives the browser to the person and comes last. \
+             A target is a mark of the page you read last, so a round ends where the page becomes another one. \
+             A list that opens while a field is in use can close at the end of a round: choose from it in the same round, with keys.",
+            json!({
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": drive::STEPS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "do": {
+                                "type": "string",
+                                "enum": drive::VERBS,
+                            },
+                            "target": text("A mark, such as @21."),
+                            "text": text("What the step takes."),
+                            "url": text("An absolute URL, for goto."),
+                            "accept": {
+                                "type": "boolean",
+                                "description": "For click and press: answer OK to a dialog the step brings up. Otherwise the answer is Cancel.",
+                            },
+                        },
+                        "required": ["do"],
+                        "additionalProperties": false,
+                    },
+                },
+            }),
+            &["steps"],
         ),
     ];
     tools.extend(actions::tool_list());
@@ -488,6 +537,41 @@ struct FindingAdd {
     evidence: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserRead {
+    from: Option<usize>,
+    tab: Option<usize>,
+}
+
+/// The server says what is wrong with a step.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserDo {
+    steps: Value,
+}
+
+#[derive(Deserialize)]
+struct BrowserPage {
+    url: String,
+    title: String,
+    text: String,
+    next: usize,
+    total: usize,
+    tabs: Vec<BrowserTab>,
+    notes: Vec<String>,
+    done: usize,
+    failed: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BrowserTab {
+    number: usize,
+    title: String,
+    url: String,
+    current: bool,
+}
+
 fn input<T: DeserializeOwned>(params: &Value) -> Result<T> {
     let arguments = match &params["arguments"] {
         Value::Null => json!({}),
@@ -507,6 +591,8 @@ impl Tools {
             "replay_open" => self.replay_open(input(params)?).await,
             "replay_send" => self.replay_send(input(params)?).await,
             "finding_add" => self.finding_add(input(params)?).await,
+            "browser_read" => self.browser_read(input(params)?).await,
+            "browser_do" => self.browser_do(input(params)?).await,
             "show" => self.show(input(params)?).await,
             "sequence_save" => self.sequence_save(input(params)?).await,
             "fuzzer_run" => self.fuzzer_run(input(params)?).await,
@@ -1097,6 +1183,51 @@ impl Tools {
         Ok("It is in Findings now.".to_string())
     }
 
+    async fn browser_read(&self, read: BrowserRead) -> Result<String> {
+        let fields = [("from", read.from), ("tab", read.tab)];
+        let given = fields
+            .iter()
+            .filter_map(|(name, given)| given.map(|given| (name.to_string(), given.to_string())));
+        let mut query: Vec<_> = given.collect();
+        query.push(("session_id".to_string(), self.session.to_string()));
+        let path = format!("/api/browser/page?{}", encode_query(query));
+        let page: BrowserPage = self
+            .told(self.api.long_client.get(self.api.url(&path)))
+            .await?;
+        let whose = drive::origin(&page.url);
+        let step = format!(
+            "Read the page of {}",
+            whose.as_deref().unwrap_or("the browser")
+        );
+        self.step(&step, None, None).await;
+        Ok(page_text(&page, 0))
+    }
+
+    async fn browser_do(&self, wanted: BrowserDo) -> Result<String> {
+        if wanted.steps.to_string().contains(HIDDEN) {
+            bail!("The agent does not know this value. The person can type it.");
+        }
+        let steps = wanted.steps.as_array().map(Vec::len).unwrap_or_default();
+        let request = self
+            .api
+            .long_client
+            .post(self.api.url("/api/browser/page"))
+            .json(&json!({ "session_id": self.session, "steps": wanted.steps }));
+        // The server writes the step in the panel: it knows what was done.
+        Ok(page_text(&self.told(request).await?, steps))
+    }
+
+    /// An answer of the server, or its own words on why there is none.
+    async fn told<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T> {
+        let response = request.send().await.context("Sniper did not answer")?;
+        let done = response.status().is_success();
+        let text = response.text().await.context("Sniper did not answer")?;
+        if !done {
+            bail!(text);
+        }
+        serde_json::from_str(&text).context("Sniper's answer cannot be read")
+    }
+
     /// The first Replay tab that is meant, with the workspace it is in.
     async fn tab(
         &self,
@@ -1334,20 +1465,12 @@ impl Tools {
         struct Granted {
             grant: String,
         }
-        let response = self
+        let request = self
             .api
             .long_client
             .post(self.api.url("/api/agent/ask"))
-            .json(&json!({ "tab_id": tab, "request": going.request, "target": going.target }))
-            .send()
-            .await
-            .context("Sniper did not answer")?;
-        let granted = response.status().is_success();
-        let text = response.text().await.context("Sniper did not answer")?;
-        if !granted {
-            bail!(text);
-        }
-        Ok(serde_json::from_str::<Granted>(&text)?.grant)
+            .json(&json!({ "tab_id": tab, "request": going.request, "target": going.target }));
+        Ok(self.told::<Granted>(request).await?.grant)
     }
 }
 
@@ -1401,6 +1524,35 @@ fn page_rows(page: HistoryListResponse) -> Vec<TransactionSummary> {
     match page {
         HistoryListResponse::Items(items) | HistoryListResponse::Page { items, .. } => items,
     }
+}
+
+/// What a round in the browser came to, and the page it ended on.
+fn page_text(page: &BrowserPage, steps: usize) -> String {
+    let mut text = String::new();
+    if let Some(why) = &page.failed {
+        text += &format!("{} of {steps} steps are done. {why}\n", page.done);
+    }
+    for note in &page.notes {
+        text += &format!("{note}\n");
+    }
+    if !page.url.is_empty() {
+        text += &format!("{}\n{}\n", page.title, page.url);
+    }
+    if page.tabs.len() > 1 {
+        for tab in &page.tabs {
+            let now = if tab.current { " (this one)" } else { "" };
+            let title = cut(&tab.title, 100);
+            let url = cut(&tab.url, 200);
+            text += &format!("Tab {}{now}: {title} {url}\n", tab.number);
+        }
+    }
+    text += &format!("\n{}", page.text);
+    let more = page.total.saturating_sub(page.next);
+    if more > 0 {
+        let next = page.next;
+        text += &format!("\n[{more} more characters: browser_read with from={next}]");
+    }
+    text
 }
 
 fn row_text(row: &TransactionSummary) -> String {

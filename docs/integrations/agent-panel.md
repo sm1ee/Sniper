@@ -88,7 +88,7 @@ session. The other programs have no such switch.
 | Put shop.example.com in Scope | Shows a card with the new line, and changes Scope when you press **Apply** |
 | Show me the login request | Goes to it in History. It can go to every screen |
 | What differs between the answers to #12 and #15? | Reads only what changed, not both responses |
-| Open a browser at shop.example.com | Opens the browser Sniper picks, after a card |
+| Open shop.example.com and put a shirt in the cart | Opens a browser, reads the page, and clicks and types in it, after a card for each round |
 | Make a sequence of the login and the order | Saves both requests, with the token taken from the first response |
 | Try order numbers 1000 to 1050 | Runs them in the Fuzzer, after a card, and reads the results |
 | Hold requests to /pay | Adds an Intercept rule and turns Intercept on, after a card for each |
@@ -104,6 +104,35 @@ agent do that too. It sends nothing and changes nothing that waits on a card.
 
 The agent cannot read or write files, delete Findings, install templates, or work in
 another session. For those it tells you that you can, in the app.
+
+## Using a browser
+
+The agent can use a browser that Sniper opens: go to an address, click, type,
+choose, press keys, scroll and change tabs. It takes your default browser if that
+is ego lite, Chrome, Edge, Brave or Chromium. Aside and BrowserOS neo cannot be used
+this way, so it takes another one that is installed and says so. What the pages
+request is in History, as always.
+
+It sees a page as text: headings, links, buttons, and fields with what is in them.
+Of a password field it sees only how long the text is.
+
+**The browser's sign-ins are used.** What the agent does there, it does as you. A
+card says what a round does, such as *Click “Sign in” on shop.example.com?*, and
+takes the names from the page, not from the agent. When a page goes on to another
+site the round stops, and going on there is a new card.
+
+For a sign-in, a CAPTCHA or a code, the agent gives you the browser and says what to
+do. It leaves the browser alone until you write to it again.
+
+- It cannot take screenshots, pick or save files, or see what another site shows
+  in a frame of the page. In ego lite it does not see into frames at all.
+- It never closes a tab of yours, and opens an address in a tab of its own.
+- A page can send requests by itself, to any host. **Block requests outside Scope**
+  in Scope stops those too.
+- Chrome, Edge, Brave and Chromium open with a port for this. While such a browser is
+  open, programs on your computer can control it. The card for opening one says so.
+- If one of them is open already and Sniper cannot control it, the agent asks you to
+  quit it first. On macOS, closing its window is not enough.
 
 ## What it may send
 
@@ -125,7 +154,12 @@ Sniper checks this, not the agent, and checks again just before a request goes
 out. A request to Sniper itself is never sent, and neither is one that a Match &
 Replace rule would send to another host. The same goes for the requests of the
 Fuzzer, a sequence, a scan and Recon, and for TCP data that the agent sends or
-changes: all of them have to go where the agent may send. A scan, Recon and the browser show a card in **Send in Scope** too.
+changes: all of them have to go where the agent may send. In the browser that is the address
+it goes to, the site of the page it uses, and where a link it clicks leads. A scan,
+Recon and opening a browser show a card in **Send in Scope** too.
+
+**Look only** still lets it read the page that is open, scroll in it and give you
+the browser.
 
 A TCP or UDP listener passes on what it gets, so its port counts as Sniper itself.
 The target of a listener that the agent adds or changes has to be one that it may
@@ -164,11 +198,12 @@ The name stays, and so do labels and places to fill in, such as `{{token}}`.
 What a sequence or a scanner rule of its own takes out of a header is not shown to
 it either, because a part of a cookie does not look like one.
 
-**The rest of a URL or a body is sent as it is**, personal data included. So is a
-token under a name that does not tell, when no header in the session has carried it,
-when it is shorter than 16 characters, or when it is written another way there, such
-as percent-encoded. Outside a URL or a form, a password that is one capitalized
-word, several words, or not in Latin letters reads as a label and is sent too.
+**The rest of a URL, a body or a page in the browser is sent as it is**, personal
+data included. So is a token under a name that does not tell, when no header in the
+session has carried it, when it is shorter than 16 characters, or when it is written
+another way there, such as percent-encoded. Outside a URL or a form, a password that
+is one capitalized word, several words, or not in Latin letters reads as a label and
+is sent too.
 
 Binary data is shown as hex with its text beside it, 256 bytes at a time, and where
 something in it is hidden, as text or by its size alone. Nothing in such data may
