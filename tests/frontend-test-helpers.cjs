@@ -75,6 +75,10 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "replayTabBodyIsBinary", "replayDraftFromEditor", "replayDraftShown",
       "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "binaryBodyText", "binaryBodyBase64"])];
   }
+  // The same for a Sequence draft.
+  if (names.some(name => ["selectSequence", "createNewSequence", "openFirstSequence", "refreshSequences", "runCurrentSequence"].includes(name))) {
+    names = [...new Set([...names, ...["openSequenceDraft", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];
+  }
   // A Scope draft keeps which lists it began from, and its save names them.
   if (names.some(name => ["saveTargetScope", "renderTarget"].includes(name))) {
     names = [...new Set([...names, ...["scopeLists", "scopePatternLines", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];

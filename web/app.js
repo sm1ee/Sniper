@@ -5375,7 +5375,9 @@ async function drainWsReplayFramesBeforeHidden() {
 async function flushBeforeNativeClose({ closing = true } = {}) {
   await flushAllPendingAnnotations();
   await flushProxySettingsSaveBeforeClose();
-  await flushSequenceDraft({ preserveSelection: true });
+  if (await flushSequenceDraft({ preserveSelection: true }) === null) {
+    throw new Error("The open sequence was changed elsewhere. Reload it before closing again.");
+  }
   syncReplayDraftsBeforeWorkspaceClose();
   if (closing) await flushWsReplayTabsBeforeClose();
   await flushWorkspaceState();
@@ -23839,12 +23841,18 @@ async function loadSequences({ sessionId = currentSequenceSessionId() } = {}) {
 }
 
 // Another client changed them.
+function openSequenceDraft(definition) {
+  state.editingSequence = definition ? JSON.parse(JSON.stringify(definition)) : null;
+  // As it was stored: a save says what it may take the place of.
+  state.sequenceBegan = definition ? [definition] : null;
+}
+
 async function refreshSequences() {
   if (!(await loadSequences())) return;
   if (!state.sequenceDirty && !state.sequenceRunning) {
     const now = state.sequenceDefinitions.find((def) => def.id === state.selectedSequenceId);
     state.selectedSequenceId = now?.id || null;
-    state.editingSequence = now ? JSON.parse(JSON.stringify(now)) : null;
+    openSequenceDraft(now);
     bumpSequenceDraftVersion();
   }
   renderSequencePanel();
@@ -23903,7 +23911,7 @@ async function createNewSequence() {
     return false;
   }
   state.selectedSequenceId = def.id;
-  state.editingSequence = JSON.parse(JSON.stringify(def));
+  openSequenceDraft(def);
   state.sequenceDirty = false;
   bumpSequenceDraftVersion();
   state.sequenceRunResult = null;
@@ -23927,7 +23935,7 @@ async function selectSequence(id) {
   }
   state.selectedSequenceId = id;
   const def = state.sequenceDefinitions.find((d) => d.id === id);
-  state.editingSequence = def ? JSON.parse(JSON.stringify(def)) : null;
+  openSequenceDraft(def);
   state.sequenceDirty = false;
   bumpSequenceDraftVersion();
   state.sequenceRunResult = null;
@@ -24219,12 +24227,58 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
   }
 }
 
+// A step saved elsewhere, with what was changed of it here. The request goes
+// with its text, version and target.
+function sequenceStepWith(saved, draft, began) {
+  const differs = (part) => JSON.stringify(part(draft)) !== JSON.stringify(part(began));
+  const step = { ...saved };
+  if (differs((one) => [one.request_text ?? buildEditableRawRequest(one.request), one.target || null])) {
+    Object.assign(step, draft, { label: saved.label, extractions: saved.extractions });
+  }
+  if (differs((one) => one.label)) step.label = draft.label;
+  if (differs((one) => one.extractions)) step.extractions = draft.extractions;
+  return step;
+}
+
+// The sequence saved elsewhere, with the draft's own changes on top.
+async function reloadSequenceUnderDraft() {
+  const id = state.editingSequence?.id;
+  syncSequenceStepFromDom({ allowInvalidRequests: true });
+  if (!id || !(await loadSequences()) || state.editingSequence?.id !== id) return;
+  const saved = state.sequenceDefinitions.find((def) => def.id === id);
+  if (!saved) return;
+  const draft = state.editingSequence;
+  const [began] = state.sequenceBegan;
+  const find = (def, stepId) => def.steps.find((step) => step.id === stepId);
+  const edited = (step) => {
+    const before = find(began, step.id);
+    return !before || JSON.stringify(sequenceStepWith(before, step, before)) !== JSON.stringify(before);
+  };
+  const dirty = state.sequenceDirty;
+  openSequenceDraft(saved);
+  if (dirty) {
+    if (draft.name !== began.name) state.editingSequence.name = draft.name;
+    state.editingSequence.steps = [
+      ...saved.steps.filter((step) => find(draft, step.id) || !find(began, step.id)).map((step) => {
+        const mine = find(draft, step.id), before = find(began, step.id);
+        return JSON.parse(JSON.stringify(mine && before ? sequenceStepWith(step, mine, before) : step));
+      }),
+      ...draft.steps.filter((step) => !find(saved, step.id) && edited(step)),
+    ];
+  }
+  bumpSequenceDraftVersion();
+  renderSequencePanel();
+}
+
+// True once it is stored, false where a newer edit or another selection has
+// taken over, null where the server refused it for a change made elsewhere.
 async function saveCurrentSequence({
   render = true,
   preserveSelection = false,
   bypassExpectedActiveSessionGuard = false,
   sessionId: targetSessionId = null,
   skipPostSaveStateSync = false,
+  refusal = "",
 } = {}) {
   if (!state.editingSequence) return false;
   const workspaceSessionId = currentSessionId();
@@ -24234,16 +24288,29 @@ async function saveCurrentSequence({
   const savedId = state.editingSequence.id;
   const selectedBeforeSave = state.selectedSequenceId;
   const draftVersion = state.sequenceDraftVersion || 0;
-  const payload = JSON.parse(JSON.stringify(state.editingSequence));
-  payload.session_id = sessionId;
-  payload.expected_active_session_id = expectedActiveSessionIdForWrite(sessionId, {
-    bypassExpectedActiveSessionGuard,
-  });
+  const sent = JSON.parse(JSON.stringify(state.editingSequence));
+  const began = state.sequenceBegan;
+  if (began) state.sequenceBegan = [...began, sent];
   const response = await fetch("/api/sequences", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...sent,
+      session_id: sessionId,
+      expected_active_session_id: expectedActiveSessionIdForWrite(sessionId, {
+        bypassExpectedActiveSessionGuard,
+      }),
+      expected: began,
+    }),
   });
+  if (response.ok && state.sequenceBegan) state.sequenceBegan = savedOver(state.sequenceBegan, sent);
+  const refused = await changedElsewhere(response);
+  if (refused) {
+    if (workspaceSessionId === currentSessionId() && workspaceGeneration === workspaceStateGeneration) {
+      showChangedElsewhere(refusal || refused, reloadSequenceUnderDraft);
+    }
+    return null;
+  }
   if (!skipPostSaveStateSync && !isCurrentSequenceSession(sessionId)) {
     return false;
   }
@@ -24273,7 +24340,7 @@ async function saveCurrentSequence({
   }
   const saved = state.sequenceDefinitions.find((def) => def.id === savedId);
   if (saved && (!preserveSelection || state.selectedSequenceId === savedId)) {
-    state.editingSequence = JSON.parse(JSON.stringify(saved));
+    openSequenceDraft(saved);
     state.selectedSequenceId = savedId;
   }
   state.sequenceDirty = false;
@@ -24298,9 +24365,7 @@ async function flushSequenceDraftBeforeExternalSessionReload(options = {}) {
     if (!state.sequenceDirty || !state.editingSequence) return true;
     const saved = await flushSequenceDraft({ ...options, skipPostSaveStateSync: true });
     if (!ownsWorkspace()) return false;
-    if (saved) {
-      return true;
-    }
+    if (saved !== false) return saved === true;
   }
   return !state.sequenceDirty || !state.editingSequence;
 }
@@ -24360,8 +24425,8 @@ async function runCurrentSequence() {
   let runDraftVersion = null;
 
   try {
-    const saved = await saveCurrentSequence();
-    if (!ownsRun() || state.selectedSequenceId !== runSequenceId) {
+    const saved = await saveCurrentSequence({ refusal: "Not run: the sequence was changed elsewhere." });
+    if (!ownsRun() || state.selectedSequenceId !== runSequenceId || saved === null) {
       return;
     }
     if (!saved) {
@@ -24726,7 +24791,7 @@ function openFirstSequence() {
   const first = state.sequenceDefinitions[0];
   if (state.editingSequence || !first) return;
   state.selectedSequenceId = first.id;
-  state.editingSequence = JSON.parse(JSON.stringify(first));
+  openSequenceDraft(first);
   state.sequenceDirty = false;
   bumpSequenceDraftVersion();
 }

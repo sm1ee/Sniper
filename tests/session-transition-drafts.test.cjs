@@ -660,7 +660,7 @@ function useLateMetadataEditor(f, editor) {
   if (editor === 'definition') {
     // Empty saved-definition metadata only. Use the actual existing draft marker
     // and acknowledgement helper without loading any execution/run functions.
-    for (const name of ['markSequenceDraftDirty', 'bumpSequenceDraftVersion', 'flushSequenceDraft', 'saveCurrentSequence', 'currentSequenceSessionId']) vm.runInContext(source(name), f.context);
+    for (const name of ['markSequenceDraftDirty', 'bumpSequenceDraftVersion', 'flushSequenceDraft', 'saveCurrentSequence', 'savedOver', 'changedElsewhere', 'currentSequenceSessionId']) vm.runInContext(source(name), f.context);
     f.context.syncSequenceStepFromDom = () => {};
     f.state.editingSequence = { id: 'empty-late-definition', name: 'Stored A', steps: [] };
     f.state.sequenceDirty = false; f.state.sequenceDraftVersion = 1;

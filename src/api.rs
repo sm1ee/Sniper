@@ -4820,6 +4820,14 @@ fn changed_elsewhere(error: &str) -> Response {
         .into_response()
 }
 
+/// Whether what is stored now is one of the things a save may take the place of.
+fn is_expected<T: Serialize>(expected: &[T], now: &T) -> bool {
+    let now = serde_json::to_value(now).ok();
+    expected
+        .iter()
+        .any(|expected| serde_json::to_value(expected).ok() == now)
+}
+
 async fn update_runtime_settings(
     State(state): State<Arc<AppState>>,
     Json(update): Json<RuntimeSettingsUpdate>,
@@ -8730,6 +8738,9 @@ struct SequenceUpsertPayload {
     session_id: Option<Uuid>,
     #[serde(default)]
     expected_active_session_id: Option<Uuid>,
+    /// What this one may take the place of, as the runtime's `expected_scopes`.
+    #[serde(default)]
+    expected: Option<Vec<SequenceDefinition>>,
     #[serde(flatten)]
     definition: SequenceDefinition,
 }
@@ -8787,6 +8798,14 @@ async fn upsert_sequence(
     );
     let warnings = sequence::unset_variable_warnings(&definition);
     let _mutation_guard = session.mutation_guard().await;
+    if let (Some(expected), Some(now)) = (
+        payload.expected,
+        session.sequence.get_definition(definition.id).await,
+    ) {
+        if !is_expected(&expected, &now) {
+            return changed_elsewhere("This sequence was changed elsewhere, so it was not saved.");
+        }
+    }
     let previous = session.sequence.snapshot_definitions().await;
     session.sequence.upsert_definition(definition).await;
     if let Err(response) = persist_session_mutation_locked_or_response(&state, &session).await {
@@ -24504,6 +24523,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sequence_saved_over_a_newer_one_is_refused() {
+        let (state, path) = test_state("sequence-stale");
+        let session = state.session().await;
+        let sequence = Uuid::new_v4();
+        let definition = |name: &str, labels: &[&str]| {
+            let steps: Vec<_> = labels
+                .iter()
+                .map(|label| {
+                    serde_json::json!({
+                        "id": Uuid::from_u128(label.len() as u128),
+                        "label": label,
+                        "request": {
+                            "scheme": "https", "host": "example.com", "method": "GET",
+                            "path": "/", "headers": [], "body": "", "body_encoding": "utf8",
+                            "preview_truncated": false,
+                        },
+                    })
+                })
+                .collect();
+            serde_json::json!({ "id": sequence, "name": name, "steps": steps })
+        };
+        let save = |mut body: serde_json::Value, expected: Option<serde_json::Value>| {
+            body["session_id"] = serde_json::json!(session.id());
+            if let Some(expected) = expected {
+                body["expected"] = expected;
+            }
+            api_route_json(state.clone(), reqwest::Method::POST, "/api/sequences", body)
+        };
+        let began = definition("mine", &["one"]);
+        assert!(save(began.clone(), None).await.0.is_success());
+        // The agent, which names nothing, adds a step.
+        let newer = definition("agent's", &["one", "login"]);
+        assert!(save(newer.clone(), None).await.0.is_success());
+
+        let draft = definition("typed", &["one"]);
+        let (status, body) = save(draft.clone(), Some(serde_json::json!([began]))).await;
+        assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["code"], "CHANGED_ELSEWHERE");
+        let kept = session.sequence.get_definition(sequence).await.unwrap();
+        assert_eq!((kept.name.as_str(), kept.steps.len()), ("agent's", 2));
+
+        let (status, body) = save(draft.clone(), Some(serde_json::json!([began, newer]))).await;
+        assert!(status.is_success(), "{body}");
+        // Deleted meanwhile: there is nothing that a save could take away.
+        session.sequence.delete_definition(sequence).await;
+        let (status, body) = save(began, Some(serde_json::json!([draft]))).await;
+        assert!(status.is_success(), "{body}");
+
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
     async fn rules_saved_over_newer_ones_are_refused() {
         let (state, path) = test_state("match-replace-stale");
         let session = state.session().await;
@@ -29557,6 +29629,7 @@ mod tests {
         let response = super::upsert_sequence(
             State(state),
             Json(super::SequenceUpsertPayload {
+                expected: None,
                 session_id: None,
                 expected_active_session_id: None,
                 definition,
@@ -29600,6 +29673,7 @@ mod tests {
         let response = super::upsert_sequence(
             State(state),
             Json(super::SequenceUpsertPayload {
+                expected: None,
                 session_id: Some(original_id),
                 expected_active_session_id: Some(original_id),
                 definition,
@@ -29696,6 +29770,7 @@ mod tests {
         let mut upsert_future = Box::pin(super::upsert_sequence(
             State(state.clone()),
             Json(super::SequenceUpsertPayload {
+                expected: None,
                 session_id: Some(original_id),
                 expected_active_session_id: None,
                 definition,
@@ -30122,6 +30197,7 @@ mod tests {
         let response = super::upsert_sequence(
             State(state.clone()),
             Json(super::SequenceUpsertPayload {
+                expected: None,
                 session_id: Some(inactive_id),
                 expected_active_session_id: None,
                 definition: active_definition.clone(),
@@ -30171,6 +30247,7 @@ mod tests {
         let response = super::upsert_sequence(
             State(state),
             Json(super::SequenceUpsertPayload {
+                expected: None,
                 session_id: Some(session.id()),
                 expected_active_session_id: None,
                 definition,
