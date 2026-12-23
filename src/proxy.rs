@@ -1673,6 +1673,30 @@ fn error_chain(error: &reqwest::Error) -> String {
     parts.join(": ")
 }
 
+/// What the alert means with which a server ended TLS for want of a client
+/// certificate: its own name is all that the error has.
+fn client_certificate_hint(error: &reqwest::Error) -> &'static str {
+    use rustls::AlertDescription::{BadCertificate, CertificateRequired, HandshakeFailure};
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = source {
+        match cause.downcast_ref::<rustls::Error>() {
+            Some(rustls::Error::AlertReceived(CertificateRequired | BadCertificate)) => {
+                return ". The server wants a client certificate, and Sniper has none. Under TLS passthrough the client can show its own.";
+            }
+            Some(rustls::Error::AlertReceived(HandshakeFailure)) => {
+                return ". The server may want a client certificate, and Sniper has none. Under TLS passthrough the client can show its own.";
+            }
+            _ => {}
+        }
+        // The source of an `io::Error` skips the error that it holds.
+        source = match cause.downcast_ref::<std::io::Error>() {
+            Some(io) => io.get_ref().map(|held| held as _),
+            None => cause.source(),
+        };
+    }
+    ""
+}
+
 /// Logs that a request got no answer, and gives the text for its row and for
 /// whoever sent it. The log leaves out what the query holds.
 async fn log_unanswered(
@@ -1682,8 +1706,9 @@ async fn log_unanswered(
     record_id: Uuid,
 ) -> String {
     let url = url.to_string();
+    let hint = client_certificate_hint(&error);
     let message = format!(
-        "Upstream request failed: {}",
+        "Upstream request failed: {}{hint}",
         describe_upstream_error(error, &url)
     );
     let logged = match url.split_once('?') {
@@ -6757,7 +6782,10 @@ async fn execute_streaming_http_exchange(
                 peer_capture.use_attempt(upstream_proxy.route_snapshot());
                 let retried = build_outbound(&legacy_client).send().await;
                 over_legacy_tls = retried.is_ok();
-                send_result = retried;
+                // The platform's words for the same alert do not say which.
+                if over_legacy_tls || client_certificate_hint(error).is_empty() {
+                    send_result = retried;
+                }
             }
         }
     }
@@ -7723,7 +7751,10 @@ async fn execute_http_exchange_with_rules(
                             .to_string(),
                     );
                 }
-                send_result = retried;
+                // The platform's words for the same alert do not say which.
+                if retried.is_ok() || client_certificate_hint(error).is_empty() {
+                    send_result = retried;
+                }
             }
         }
     }

@@ -3,7 +3,15 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use sniper::{config::AppConfig, model::TransactionRecord, proxy::serve_proxy, state::AppState};
+use rustls::{
+    pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+    server::WebPkiClientVerifier,
+    RootCertStore, ServerConfig,
+};
+use sniper::{
+    config::AppConfig, model::TransactionRecord, proxy::serve_proxy,
+    runtime::RuntimeSettingsUpdate, state::AppState,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -38,6 +46,11 @@ impl Proxy {
             address,
             serving,
         }
+    }
+
+    async fn update(&self, update: RuntimeSettingsUpdate) {
+        let session = self.state.session().await;
+        session.runtime.update(update).await.unwrap();
     }
 
     /// Sends a request from Replay; the row it gets, answered or not.
@@ -248,4 +261,67 @@ async fn a_server_with_tls_1_0_alone_is_not_refused() {
         waited.push(waits);
     }
     assert_eq!(waited, [false, true], "rustls, then the platform's TLS");
+}
+
+fn tls_that_wants_a_client_certificate() -> ServerConfig {
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.cert.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let wants = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone());
+    let key = PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der());
+    ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(wants.build().unwrap())
+        .with_single_cert(
+            vec![certificate.cert.der().clone()],
+            PrivateKeyDer::from(key),
+        )
+        .unwrap()
+}
+
+// "handshake failure" says nothing to somebody whose browser gets in with the
+// certificate that is installed there.
+#[tokio::test]
+async fn a_server_that_wants_a_client_certificate_is_said_to() {
+    let proxy = Proxy::start("client-certificate").await;
+    proxy
+        .update(RuntimeSettingsUpdate {
+            upstream_insecure: Some(true),
+            ..Default::default()
+        })
+        .await;
+    // One that says so once TLS is up, as TLS 1.3 does.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let after = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_that_wants_a_client_certificate()));
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let _ = acceptor.accept(socket).await;
+        }
+    });
+    let mut sites = vec![(after, "The server wants a client certificate")];
+    // Those that end the handshake: bad_certificate, and handshake_failure,
+    // which can have another reason.
+    for (alert, says) in [
+        (42, "The server wants a client certificate"),
+        (40, "The server may want a client certificate"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        sites.push((listener.local_addr().unwrap(), says));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                let _ = socket.write_all(&[21, 3, 3, 0, 2, 2, alert]).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+    }
+    for (site, says) in sites {
+        let row = proxy.replay("https", site).await;
+        assert_eq!(row.status, Some(502));
+        let told = row.notes.iter().any(|note| note.contains(says));
+        assert!(told, "{says}: {:?}", row.notes);
+    }
 }
