@@ -193,7 +193,50 @@ fn main() -> Result<()> {
             );
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = &result {
+        // Finder, the Dock and `open` start an app under launchd, and nobody
+        // sees what it prints. A terminal or a script does, and must not wait.
+        // SAFETY: getppid takes nothing and cannot fail.
+        if unsafe { libc::getppid() } == 1 {
+            show_start_failure(&format!("{error:#}"));
+        }
+    }
     result
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn show_start_failure(reason: &str) {
+    use cocoa::{
+        appkit::{NSApp, NSApplication, NSApplicationActivationPolicyRegular},
+        base::{id, nil, selector, YES},
+        foundation::NSString,
+    };
+    use objc::{runtime::Class, Message};
+
+    let Some(alert) = Class::get("NSAlert") else {
+        return;
+    };
+    // SAFETY: called on the main thread, where run_desktop has just returned,
+    // with the types each method takes. The process ends after it, so nothing
+    // is released.
+    unsafe {
+        let app = NSApp();
+        app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+        app.activateIgnoringOtherApps_(YES);
+        let Ok(alert) = alert.send_message::<_, id>(selector("new"), ()) else {
+            return;
+        };
+        for (method, text) in [
+            ("setMessageText:", "Sniper could not start"),
+            ("setInformativeText:", reason),
+        ] {
+            let text = NSString::alloc(nil).init_str(text);
+            let _ = (*alert).send_message::<_, ()>(selector(method), (text,));
+        }
+        let _ = (*alert).send_message::<_, isize>(selector("runModal"), ());
+    }
 }
 
 fn run_desktop() -> Result<()> {
@@ -352,7 +395,17 @@ fn run_desktop() -> Result<()> {
 
     let event_loop = EventLoopBuilder::<DesktopUserEvent>::with_user_event().build();
     let event_proxy = event_loop.create_proxy();
-    let signal_task = runtime.spawn(wait_for_desktop_shutdown_signal(event_proxy));
+    let signal_task = runtime.spawn(wait_for_desktop_shutdown_signals(move || {
+        event_proxy
+            .send_event(DesktopUserEvent::ShutdownSignal)
+            .inspect_err(|error| {
+                warn!(
+                    ?error,
+                    "failed to forward desktop shutdown signal to event loop"
+                );
+            })
+            .is_ok()
+    }));
     install_platform_app_menu(event_loop.create_proxy());
     #[cfg(target_os = "macos")]
     ask_before_terminate();
@@ -422,6 +475,12 @@ fn run_desktop() -> Result<()> {
                     return false;
                 };
                 download_paths.borrow_mut().insert(url, target.clone());
+                // Refused after the place is noted, so the page says that it
+                // could not save there instead of taking it for a cancel.
+                if let Err(error) = make_room_for_download(&target) {
+                    warn!(?error, "the file to replace could not be removed");
+                    return false;
+                }
                 *path = target;
                 true
             }
@@ -799,48 +858,41 @@ fn remove_runtime_state_file(data_dir: &Path, runtime_instance_id: Uuid) {
     }
 }
 
-async fn wait_for_desktop_shutdown_signal(proxy: EventLoopProxy<DesktopUserEvent>) {
+/// Calls `quit` for each signal, for as long as it takes them: a quit can be
+/// refused, and once tokio has a signal the system no longer ends the app for it.
+async fn wait_for_desktop_shutdown_signals(quit: impl Fn() -> bool) {
     #[cfg(unix)]
-    {
-        let mut terminate =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(signal) => Some(signal),
-                Err(error) => {
-                    warn!(?error, "failed to listen for desktop SIGTERM");
-                    None
-                }
-            };
+    let mut terminate =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                warn!(?error, "failed to listen for desktop SIGTERM");
+                None
+            }
+        };
+    loop {
+        #[cfg(unix)]
+        let terminated = async {
+            match &mut terminate {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let terminated = std::future::pending::<()>();
         tokio::select! {
             signal = tokio::signal::ctrl_c() => {
                 if let Err(error) = signal {
                     warn!(?error, "failed to listen for desktop shutdown signal");
-                } else {
-                    info!("desktop shutdown signal received");
+                    return;
                 }
+                info!("desktop shutdown signal received");
             }
-            _ = async {
-                if let Some(signal) = &mut terminate {
-                    signal.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                info!("desktop termination signal received");
-            }
+            _ = terminated => info!("desktop termination signal received"),
         }
-    }
-    #[cfg(not(unix))]
-    {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => info!("desktop shutdown signal received"),
-            Err(error) => warn!(?error, "failed to listen for desktop shutdown signal"),
+        if !quit() {
+            return;
         }
-    }
-    if let Err(error) = proxy.send_event(DesktopUserEvent::ShutdownSignal) {
-        warn!(
-            ?error,
-            "failed to forward desktop shutdown signal to event loop"
-        );
     }
 }
 
@@ -1449,8 +1501,7 @@ fn desktop_download_path(suggested: &Path, home: Option<&Path>) -> Option<PathBu
 }
 
 /// Asks where to save a download, opening at the suggested folder and name.
-/// None when the person cancels. A file they agree to replace is removed
-/// first, since WebKit will not write over one.
+/// None when the person cancels.
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
 fn ask_download_path(suggested: &Path) -> Option<PathBuf> {
@@ -1485,9 +1536,6 @@ fn ask_download_path(suggested: &Path) -> Option<PathBuf> {
         let path = panel.URL().path();
         PathBuf::from(std::ffi::CStr::from_ptr(path.UTF8String()).to_str().ok()?)
     };
-    if chosen.exists() {
-        std::fs::remove_file(&chosen).ok()?;
-    }
     Some(chosen)
 }
 
@@ -1495,6 +1543,15 @@ fn ask_download_path(suggested: &Path) -> Option<PathBuf> {
 #[cfg(not(target_os = "macos"))]
 fn ask_download_path(suggested: &Path) -> Option<PathBuf> {
     Some(suggested.to_path_buf())
+}
+
+/// WebKit does not write over a file, also one that the person chose to replace.
+/// WebView2 and WebKitGTK see to it themselves.
+fn make_room_for_download(target: &Path) -> std::io::Result<()> {
+    if cfg!(target_os = "macos") && target.exists() {
+        std::fs::remove_file(target)?;
+    }
+    Ok(())
 }
 
 /// When a download ends: where it went and whether it finished. WebKit reports
@@ -1533,8 +1590,8 @@ fn is_same_origin(url: &str, expected_origin: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use super::request_existing_desktop_focus_with;
+    #[cfg(target_os = "macos")]
+    use super::make_room_for_download;
     use super::{
         begin_desktop_teardown, block_desktop_shutdown, combine_desktop_persist_results,
         complete_desktop_shutdown, desktop_close_blocked_script, desktop_close_flush_script,
@@ -1546,6 +1603,8 @@ mod tests {
         should_install_skills_on_launch, should_request_existing_desktop_focus, AppConfig,
         AppState, DesktopUserEvent, SNIPER_DATA_DIR_ENV,
     };
+    #[cfg(unix)]
+    use super::{request_existing_desktop_focus_with, wait_for_desktop_shutdown_signals};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{
@@ -2172,6 +2231,55 @@ mod tests {
         );
         assert_eq!(desktop_download_path(Path::new("x.bin"), None), None);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    // A folder stands for any file that cannot be removed, such as a locked one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_cannot_be_replaced_is_not_taken_for_a_cancel() {
+        let target = std::env::temp_dir().join(format!("sniper-download-{}", uuid::Uuid::new_v4()));
+        make_room_for_download(&target).unwrap();
+        std::fs::write(&target, "old").unwrap();
+        make_room_for_download(&target).unwrap();
+        assert!(!target.exists());
+        std::fs::create_dir(&target).unwrap();
+        assert!(make_room_for_download(&target).is_err());
+        let mut pending = HashMap::from([("blob:one".to_string(), target.clone())]);
+        assert_eq!(
+            finished_download(&mut pending, "blob:one", None, false),
+            Some((target.clone(), false))
+        );
+        let _ = std::fs::remove_dir(target);
+    }
+
+    // The task took one signal and ended, so after one refused quit SIGTERM
+    // and Ctrl-C did nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_signal_asks_for_a_quit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Before any is sent: without it the first would end the test program.
+        let _taken =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let waiting = tokio::spawn(wait_for_desktop_shutdown_signals({
+            let asked = asked.clone();
+            move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while asked.load(Ordering::SeqCst) < 3 {
+                // SAFETY: raise takes a signal number; tokio handles this one.
+                unsafe { libc::raise(libc::SIGTERM) };
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a later signal is heard too");
+        waiting.abort();
     }
 
     #[test]
