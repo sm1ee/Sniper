@@ -35,6 +35,8 @@ pub(super) const CALL_ENV: &str = "SNIPER_AGENT_CALL";
 /// is the value's, so the agent can tell one sign-in from another. Left in a
 /// header it writes, the value is put back.
 const HIDDEN: &str = "[hidden by Sniper";
+/// Bytes on either side of a hit in History.
+const AROUND: usize = 40;
 /// Characters of one body in one answer.
 const BODY_PART: usize = 12_000;
 /// Characters of one answer. Claude Code writes one of 50,000 to a file, which
@@ -573,6 +575,7 @@ impl Tools {
                 status_range: args.status_range,
                 mime: args.mime,
                 value: value.clone(),
+                context: Some(AROUND),
                 before_sequence: args.before_sequence,
                 // Some seconds of reading, so that "no request has it" is
                 // about all of a long session.
@@ -874,18 +877,24 @@ impl Tools {
             Ok(record) => format!("request #{}", record.sequence),
             Err(_) => "its request is no longer in History".to_string(),
         };
-        Ok(format!(
-            "{}{request}\n\n{}\n\nEvidence:\n{}",
-            finding_text(&finding.summary()),
-            finding.detail,
-            actions::shown_evidence(
+        // The check of a cookie's flags quotes its whole header.
+        let evidence = match finding.rule_id.is_empty() && finding.category == "cookie" {
+            true => mask("set-cookie", &finding.evidence, &|value| {
+                self.stand_in(value)
+            }),
+            false => actions::shown_evidence(
                 !finding.rule_id.is_empty(),
                 finding
                     .location
                     .as_ref()
                     .is_some_and(|location| location.section == "header"),
-                &finding.evidence
-            )
+                &finding.evidence,
+            ),
+        };
+        Ok(format!(
+            "{}{request}\n\n{}\n\nEvidence:\n{evidence}",
+            finding_text(&finding.summary()),
+            finding.detail,
         ))
     }
 
@@ -1208,6 +1217,28 @@ fn row_text(row: &TransactionSummary) -> String {
     )
 }
 
+/// The words around a hit in headers, with what signs in hidden by the name of
+/// its header: a short value is told by nothing else. The first line can have
+/// lost its name, so it is left out, and all of them with a hit in it.
+fn around_in_headers(place: &Value) -> String {
+    let text = place["context"].as_str().unwrap_or_default();
+    let is_whole = place["offset"].as_u64().unwrap_or_default() <= AROUND as u64;
+    let from = match text.find('\n') {
+        _ if is_whole => 0,
+        Some(end) if end < AROUND => end + 1,
+        _ => return String::new(),
+    };
+    let lines = text[from..].lines().map(|line| match line.split_once(':') {
+        Some((name, value)) => {
+            // The value can be cut, so it has no number.
+            let shown = mask(name, value, &|_| format!("{HIDDEN}]"));
+            format!("{name}: {shown}")
+        }
+        None => line.to_string(),
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 fn matches_text(found: &Value, limit: usize) -> String {
     let hits = found["transactions"]
         .as_array()
@@ -1226,10 +1257,9 @@ fn matches_text(found: &Value, limit: usize) -> String {
         let places = hit["matches"].as_array().map_or(&[][..], Vec::as_slice);
         for place in places.iter().take(3) {
             let side = place["side"].as_str().unwrap_or_default();
-            // The words around it can be the value of a cookie.
             let around = match side {
-                "headers" => "",
-                _ => place["context"].as_str().unwrap_or_default(),
+                "request-headers" | "response-headers" => around_in_headers(place),
+                _ => place["context"].as_str().unwrap_or_default().to_string(),
             };
             let around = around.split_whitespace().collect::<Vec<_>>().join(" ");
             text += &match around.as_str() {

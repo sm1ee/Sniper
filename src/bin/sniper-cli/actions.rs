@@ -1187,7 +1187,7 @@ impl Tools {
                     Ok(text) => self.raw_text(&text, true),
                     Err(error) => format!("(binary, {} bytes)", error.as_bytes().len()),
                 };
-            } else if matches!(name.as_str(), "request_text" | "raw_data") {
+            } else if matches!(name.as_str(), "request_text" | "raw_data" | "replace") {
                 *text = self.raw_text(text, name == "raw_data");
             }
         }

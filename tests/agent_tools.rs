@@ -531,6 +531,94 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
     )));
 }
 
+// A value of less than 16 characters is found by the name of its header alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_sign_in_value_is_hidden_by_the_name_of_its_header() {
+    let fixture = Fixture::start().await;
+    let headers = |headers: &[(&'static str, &str)]| {
+        let headers = headers
+            .iter()
+            .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()));
+        MessageRecord::from_headers_and_body(&headers.collect(), b"", 0)
+    };
+    let request = headers(&[
+        ("accept", "*/*"),
+        ("authorization", "Basic YWRtaW46cHc="),
+        ("x-api-key", "k-55231"),
+        (
+            "cookie",
+            "PHPSESSID=q1w2e3r; theme=a-name-that-is-long-enough-to-cut; lang=en",
+        ),
+        ("x-last", "end"),
+    ]);
+    let response = headers(&[
+        ("server", "nginx/1.18.0"),
+        ("set-cookie", "PHPSESSID=q9w8e7r; Path=/"),
+    ]);
+    let record = TransactionRecord::http(
+        chrono::Utc::now(),
+        "GET".into(),
+        "https".into(),
+        "shop.example.com".into(),
+        "/me".into(),
+        Some(200),
+        1,
+        request,
+        Some(response),
+        vec![],
+        None,
+        None,
+    );
+    let session = fixture.state.session().await;
+    session.store.insert(record).await;
+    let rule: MatchReplaceRule = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": "Sign in",
+        "scope": "request", "target": "header_name",
+        "search": "", "replace": "Cookie: PHPSESSID=q1w2e3r", "regex": false,
+        "case_sensitive": false,
+    }))
+    .unwrap();
+    session.match_replace.replace_all(vec![rule]).await;
+    let rescan = format!("/api/findings/rescan?session_id={}", fixture.session);
+    assert!(fixture
+        .post(&rescan, &json!({}))
+        .await
+        .status()
+        .is_success());
+    let (tools, _messages) = fixture.agent();
+
+    let mut read = Vec::new();
+    for (contains, shown) in [
+        ("authorization", "authorization: Basic [hidden by Sniper]"),
+        ("x-api-key", "x-api-key: [hidden by Sniper]"),
+        (
+            "phpsessid",
+            "set-cookie: PHPSESSID=[hidden by Sniper]; Path=/",
+        ),
+        ("nginx/1.18", "server: nginx/1.18.0"),
+        // Far behind the name of its header, and right behind such a header.
+        ("lang", "request-headers\n"),
+        ("x-last", "x-last: end"),
+    ] {
+        let search = json!({ "contains": contains });
+        let found = tools.call("history_search", search).await.unwrap();
+        assert!(found.contains(shown), "{shown} in {found}");
+        read.push(found);
+    }
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    let cookie = list.lines().find(|line| line.contains("PHPSESSID"));
+    let id = cookie.unwrap_or_else(|| panic!("{list}")).split(' ').next();
+    let finding = tools.call("findings_read", json!({ "id": id })).await;
+    let finding = finding.unwrap();
+    assert!(finding.contains("; Path=/"), "{finding}");
+    read.push(finding);
+    let rules = json!({ "operation": "capture.auto_replace.list" });
+    read.push(tools.call("action", rules).await.unwrap());
+    let values = ["q1w2e", "q9w8e", "YWRtaW4", "k-55"];
+    read.retain(|text| values.iter().any(|value| text.contains(value)));
+    assert!(read.is_empty(), "{read:#?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
     let fixture = Fixture::start().await;
