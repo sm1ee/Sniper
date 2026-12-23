@@ -8936,7 +8936,9 @@ function renderEventLogNews() {
   let level = "";
   for (const entry of state.eventLog) {
     if (time(entry) <= seen || level === "error") break;
-    if (entry.level === "error" || entry.level === "warn") level = entry.level;
+    // What the proxy says is about one request of the traffic. A browser's own
+    // background requests fail all day, and the dot would be on all day.
+    if (entry.source !== "proxy" && entry.level !== "info") level = entry.level;
   }
   els.loggerTab.classList.toggle("is-warning", level === "warn");
   els.loggerTab.classList.toggle("is-error", level === "error");

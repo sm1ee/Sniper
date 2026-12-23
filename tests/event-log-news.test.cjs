@@ -4,8 +4,8 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
-const event = (id, second, level = "info") => ({
-  id, level, captured_at: `2026-01-01T00:00:${String(second).padStart(2, "0")}Z`, source: "proxy", title: id, message: "",
+const event = (id, second, level = "info", source = "fuzzer") => ({
+  id, level, captured_at: `2026-01-01T00:00:${String(second).padStart(2, "0")}Z`, source, title: id, message: "",
 });
 
 function fixture() {
@@ -56,6 +56,17 @@ test("a warning or an error that came since shows on the Logger tab until Logger
   f.state.activeTool = "proxy";
   f.context.renderEventLog();
   assert.equal(f.dot(), "", "it came while the log was on screen");
+});
+
+test("a request that failed in the traffic is no news: a browser makes them all day", async () => {
+  const f = fixture();
+  await f.show("a");
+  f.arrives(event("Upstream request failed", 1, "warn", "proxy"));
+  f.arrives(event("Blocked out of scope", 2, "warn", "proxy"));
+  assert.equal(f.dot(), "");
+  f.arrives(event("Intercept queue full", 3, "warn", "intercept"));
+  f.arrives(event("Response read failed", 4, "warn", "proxy"));
+  assert.equal(f.dot(), "is-warning");
 });
 
 test("each session has its own news", async () => {
