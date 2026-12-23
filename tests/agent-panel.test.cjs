@@ -62,6 +62,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     return nodes.get(id);
   };
   document.createElement = (tag) => new Node(tag);
+  document.createElementNS = (_, tag) => new Node(tag);
   const get = document.getElementById;
   get("agentPanel").className = get("agentEnd").className = "hidden";
   get("agentLog").clientHeight = 400;
@@ -82,6 +83,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     menu: (anchor, sections) => menus.push(sections),
     pick: (anchor, programs, reread) => { picks.push(programs); app.reread = reread; },
     pointed: () => app.pointedAt,
+    hasTraffic: () => !!app.traffic,
     openRecord: (id) => calls.push("record " + id),
     openNumber: async (number) => { calls.push("number " + number); },
     openTab: (id) => calls.push("tab " + id),
@@ -975,6 +977,108 @@ test("the conversation before this one can be gone back to", async () => {
   assert.deepEqual([f.shown(), log.scrollTop], [["Hello"], 1000]);
   f.controller.show("s2");
   assert.ok(more.classList.contains("hidden"));
+});
+
+// The lines of an empty conversation, by what they say.
+const starts = (f) => f.get("agentStart").children;
+const start = (f, words) => starts(f).find((line) => line.textContent.startsWith(words)).fire("click");
+
+test("an empty conversation offers what fits what is on screen", async () => {
+  const f = fixture(), first = () => starts(f)[0].textContent;
+  const moved = async () => { f.app.document.fire("click"); await settle(); };
+  f.get("agentToggle").fire("click");
+  assert.equal(first(), "Open a browser");
+  f.app.traffic = true;
+  await moved();
+  assert.equal(first(), "Explain what this site does");
+  f.app.pointedAt = { key: "r1", label: "#12 GET /a", request: 12 };
+  await moved();
+  assert.equal(first(), "Explain this request");
+  // The one that has the focus stays where it is.
+  const [line] = starts(f);
+  await moved();
+  assert.equal(starts(f)[0], line);
+  f.get("agentAboutRemove").fire("click");
+  assert.equal(first(), "Explain what this site does");
+  // A new Replay tab has no request to explain yet.
+  f.app.pointedAt = { key: "t1", label: "Replay 1", tab: 1, blank: true };
+  await moved();
+  assert.equal(first(), "Explain what this site does");
+});
+
+test("what can be asked goes with the first message, and is back in a new conversation", () => {
+  const f = fixture(), hidden = () => f.get("agentStart").classList.contains("hidden");
+  f.get("agentToggle").fire("click");
+  assert.equal(hidden(), false);
+  f.say([{ id: 1, kind: "you", text: "Hello" }]);
+  assert.equal(hidden(), true);
+  f.say([], { conversation: "c2", working: false, previous: true });
+  assert.equal(hidden(), false);
+});
+
+test("a line is written in the field and not sent, in the place of the line before it", async () => {
+  const f = fixture(), text = f.get("agentText");
+  f.get("agentToggle").fire("click");
+  Node.focused = null;
+  start(f, "Open a browser");
+  await settle();
+  assert.deepEqual([text.value, Node.focused, f.posts()], ["Open a browser", text, []]);
+  start(f, "Set the Scope to");
+  assert.equal(text.value, "Set the Scope to ", "the person goes on from here");
+  start(f, "Set the Scope to");
+  assert.equal(text.value, "Set the Scope to ");
+
+  // What the person wrote stays, on either side of it.
+  text.value += "example.com";
+  start(f, "Send a request to");
+  assert.equal(text.value, "Send a request to example.com");
+  text.value = "First: " + text.value;
+  start(f, "Open a browser");
+  assert.equal(text.value, "First: Open a browser example.com");
+  text.value = "Hello";
+  start(f, "Open a browser");
+  assert.equal(text.value, "Hello Open a browser");
+  start(f, "Set the Scope to");
+  assert.equal(text.value, "Hello Set the Scope to ");
+
+  // Another session has its own words, though they are the same.
+  f.controller.show("s2");
+  text.value = "Set the Scope to ";
+  start(f, "Open a browser");
+  assert.equal(text.value, "Set the Scope to Open a browser");
+  f.controller.show("s1");
+  start(f, "Open a browser");
+  assert.equal(text.value, "Hello Open a browser ");
+
+  // The same words by the person's own hand, once that was sent.
+  f.get("agentForm").fire("submit");
+  await settle();
+  text.value = "Open a browser";
+  start(f, "Set the Scope to");
+  assert.equal(text.value, "Open a browser Set the Scope to ");
+});
+
+test("an Enter that is held down on a line does not send it", async () => {
+  const f = fixture(), text = f.get("agentText");
+  f.get("agentToggle").fire("click");
+  start(f, "Open a browser");
+  assert.ok(text.fire("keydown", { key: "Enter", repeat: true }).prevented);
+  await settle();
+  assert.deepEqual(f.posts(), []);
+  text.fire("keydown", { key: "Enter" });
+  await settle();
+  assert.equal(f.posts()[0][1].text, "Open a browser");
+});
+
+test("whether a session has traffic is read from History, or from the list of sessions before that", () => {
+  const agentHasTraffic = (historyPaging, request_count) =>
+    loadFunctions(["agentHasTraffic"], { state: { historyPaging, activeSession: { request_count } } }).agentHasTraffic();
+  const unread = { querySignature: "", loading: false, total: 0 };
+  assert.equal(agentHasTraffic(unread, 0), false);
+  assert.equal(agentHasTraffic(unread, 3), true);
+  assert.equal(agentHasTraffic({ querySignature: "q", loading: true, total: 0 }, 3), true);
+  assert.equal(agentHasTraffic({ querySignature: "q", loading: false, total: 3 }, 0), true);
+  assert.equal(agentHasTraffic({ querySignature: "q", loading: false, total: 0 }, 3), false, "History was cleared");
 });
 
 test("the panel is served, and the page loads it before the app", () => {

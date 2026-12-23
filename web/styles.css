@@ -1545,7 +1545,22 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   margin: 0;
 }
 
-.agent-empty,
+/* What an empty conversation offers, beside the field it is written in: rows
+   like those above the session list. */
+.agent-start {
+  margin: auto -8px 0;
+}
+
+.agent-start svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .agent-working,
 .agent-step {
   color: var(--text-dim);

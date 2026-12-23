@@ -12288,6 +12288,7 @@ function bindAgentPanel() {
     menu: showChoiceMenu,
     pick: showModelPicker,
     pointed: agentPointedAt,
+    hasTraffic: agentHasTraffic,
     openRecord: jumpToTransaction,
     openNumber: openRequestNumber,
     openTab: openAgentTab,
@@ -12326,7 +12327,7 @@ function agentPointedAt() {
   if (state.activeTool === "replay") {
     const tab = getActiveReplayTab();
     return tab && tab.type !== "websocket"
-      ? { key: tab.id, label: `Replay ${tab.customLabel ? `${tab.sequence}. ` : ""}${replayTabLabel(tab)}`, tab: tab.sequence } : null;
+      ? { key: tab.id, label: `Replay ${tab.customLabel ? `${tab.sequence}. ` : ""}${replayTabLabel(tab)}`, tab: tab.sequence, blank: !(tab.targetHost || getRepeaterTargetConfig(tab).host) } : null;
   }
   const finding = state.activeTool === "proxy" && state.activeProxyTab === "findings"
     && state._findingsEntries?.find((entry) => entry.id === selectedFindingId);
@@ -12334,6 +12335,12 @@ function agentPointedAt() {
     && state.items.find((item) => item.id === (finding ? finding.record_id : state.selectedId));
   if (!row) return null;
   return { key: finding?.id || row.id, label: `#${row.sequence} ${finding?.title || `${row.method} ${row.path}`}`, request: row.sequence };
+}
+
+// As of the last read of History here, or before that of the list of sessions.
+function agentHasTraffic() {
+  const { querySignature, loading, total } = state.historyPaging;
+  return (querySignature && !loading ? total : state.activeSession?.request_count) > 0;
 }
 
 // A request by its number in History, which is how the agent names it.

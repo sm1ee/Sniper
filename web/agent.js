@@ -4,6 +4,35 @@
   const EFFORTS = { xhigh: "Extra high" };
   // Offered after a turn that sent something.
   const NEXT = ["Write up as finding", "Check other endpoints"];
+  // Offered in an empty conversation, by what is on screen: a glyph, and the
+  // words a press writes. "…" is where the person has to go on.
+  const READ = "M5 7h14M5 12h14M5 17h8";
+  const SHIELD = "M12 4l7 2.5v5c0 4.3-2.9 7.2-7 8.5-4.1-1.3-7-4.2-7-8.5v-5zM12 8.5v4M12 15.5v.01";
+  const PLANE = "M20 4l-9.5 9.5M20 4l-6 16-3.5-6.5L4 10z";
+  const BRACES = "M9 5c-4 0-1 6-4.5 7C8 13 5 19 9 19M15 5c4 0 1 6 4.5 7C16 13 19 19 15 19";
+  const STARTS = {
+    nothing: [
+      ["M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM4 12h16M12 4c5 5 5 11 0 16-5-5-5-11 0-16z", "Open a browser"],
+      ["M12 18a6 6 0 1 0 0-12 6 6 0 0 0 0 12zM12 3v5M12 16v5M3 12h5M16 12h5", "Set the Scope to…"],
+      [PLANE, "Send a request to…"],
+      ["M6 4v12a2 2 0 0 0 2 2h4M6 10h6M15 10h4M15 18h4", "Find the endpoints of…"],
+    ],
+    traffic: [
+      [READ, "Explain what this site does"],
+      [SHIELD, "Look for weak points"],
+      [PLANE, "Check what works without sign-in"],
+      [BRACES, "Try payloads in a parameter"],
+      ["M4 5h6v5H4zM14 14h6v5h-6zM7 10v4.5a2 2 0 0 0 2 2h5", "Make a sequence of the sign-in"],
+    ],
+    request: [
+      [READ, "Explain this request"],
+      [SHIELD, "Look for weak points in it"],
+      [PLANE, "Send it without the sign-in"],
+      [BRACES, "Try payloads in its parameters"],
+      ["M9 6v12M15 6v12", "Intercept requests like this"],
+    ],
+  };
+  const plain = (line) => line.replace("…", "");
   // Characters of a request in its card; the Replay tab has the rest.
   const CARD_TEXT = 6000;
   // An Enter sooner than this after a card came was meant for something else.
@@ -109,7 +138,7 @@
     const { document } = app;
     const $ = (id) => document.getElementById(id);
     const panel = $("agentPanel"), toggle = $("agentToggle"), log = $("agentLog"), text = $("agentText");
-    const working = $("agentWorking"), next = $("agentNext"), about = $("agentAbout"), end = $("agentEnd");
+    const start = $("agentStart"), working = $("agentWorking"), next = $("agentNext"), about = $("agentAbout"), end = $("agentEnd");
     const asks = text.placeholder;
     const items = new Map(), drafts = new Map();
     // What the person wrote and the agent has not come to.
@@ -117,6 +146,9 @@
     let session = null, conversation = null, mode = "ask", choice = null, busy = false;
     let previous = false, agents = [], last = null, reading = Promise.resolve();
     let pointed = null, leftOut = null, sending = false;
+    // The lines an empty conversation shows, and the one in a session's field.
+    let offered = null;
+    const wrote = new Map();
     // When a card last came or changed, and how many messages back the field is.
     let cardAt = 0, back = 0;
     // When the turn that runs began, and what redraws its time.
@@ -346,7 +378,7 @@
       // What is written then skips the card.
       text.placeholder = waiting ? "Say what to do instead" : asks;
       next.classList.toggle("hidden", busy || !(failed || hasSent()));
-      $("agentEmpty").classList.toggle("hidden", items.size > 0);
+      start.classList.toggle("hidden", items.size > 0);
       $("agentMore").classList.toggle("hidden", !items.size && !previous);
       log.setAttribute("aria-busy", String(busy));
       $("agentMode").textContent = MODES.find(([key]) => key === mode)[1];
@@ -550,10 +582,44 @@
       pointed = at && !leftOut ? at : null;
       about.classList.toggle("hidden", !pointed);
       $("agentAboutLabel").textContent = pointed?.label || "";
+      drawStarts();
+    }
+
+    function drawStarts() {
+      const lines = STARTS[pointed && !pointed.blank ? "request" : app.hasTraffic() ? "traffic" : "nothing"];
+      // Drawn again, the line with the focus would lose it.
+      if (lines === offered) return;
+      offered = lines;
+      start.replaceChildren(...lines.map(([path, line]) => {
+        const node = button("session-sidebar-action", "", () => write(plain(line), line !== plain(line)));
+        node.append(glyph(path), make("span", "", line));
+        return node;
+      }));
+    }
+
+    function glyph(path) {
+      const [svg, line] = ["svg", "path"].map((tag) => document.createElementNS("http://www.w3.org/2000/svg", tag));
+      for (const [name, value] of [["viewBox", "0 0 24 24"], ["aria-hidden", "true"]]) svg.setAttribute(name, value);
+      line.setAttribute("d", path);
+      svg.append(line);
+      return svg;
+    }
+
+    // Puts a line in the field, where the one before it was. What the person
+    // wrote stays.
+    function write(words, goesOn) {
+      const now = text.value, before = wrote.get(session);
+      if (before && now.includes(before)) text.value = now.replace(before, words);
+      else text.value = now + (/\S$/.test(now) ? " " : "") + words;
+      if (goesOn && text.value.endsWith(words)) text.value += " ";
+      wrote.set(session, words);
+      fit();
+      text.focus();
     }
 
     // The field takes its height from the conversation, whose end stays in view.
     function fit() {
+      if (!text.value) wrote.delete(session);
       const follow = atEnd();
       text.style.height = "auto";
       text.style.height = Math.min(text.scrollHeight, 160) + "px";
@@ -684,7 +750,8 @@
       if (escape && busy && !event.repeat) tell("stop");
       if (!enter) return;
       event.preventDefault();
-      say(text.value);
+      // One held down on a line of an empty conversation goes on in the field.
+      if (!event.repeat) say(text.value);
     });
     next.append(...NEXT.map((words) => button("", words, () => say(words))), again);
     // A selection changes by a click or a key, wherever it is made; this runs
