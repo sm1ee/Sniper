@@ -241,9 +241,14 @@ async fn a_tunnel_to_another_host_carries_the_name_its_client_asks_for() {
         stream.write_all(request.as_bytes()).await.unwrap();
         let answer = read_headers(&mut stream).await;
         assert!(answer.starts_with("HTTP/1.1 200"), "{target}: {answer}");
-        // A name that nothing in the tunnel asked for is still refused.
-        let answer = ask(target, "other.example.com", close).await;
-        assert!(answer.starts_with("http/1.1 400"), "{target}: {answer}");
+        // Another `Host` is sent as it is written, to where the tunnel goes.
+        for more in [close, upgrade] {
+            let answer = ask(target, "other.example.com", more).await;
+            assert!(answer.starts_with("http/1.1 200"), "{target}: {answer}");
+            assert!(answer.contains("x-sni: shop.example.com\r\n"), "{answer}");
+            let host = format!("x-host: other.example.com:{port}\r\n");
+            assert!(answer.contains(&host), "{answer}");
+        }
     }
 
     // Plain HTTP says the name in `Host` alone.
@@ -265,14 +270,24 @@ async fn a_tunnel_to_another_host_carries_the_name_its_client_asks_for() {
         read_headers(&mut stream).await.to_ascii_lowercase()
     };
     let in_full = format!("GET http://shop.example.com:{plain_port}/ HTTP/1.1");
-    for line in ["GET / HTTP/1.1", &in_full] {
-        let answer = ask_plain("127.0.0.1", line).await;
+    for (target, line) in [
+        ("127.0.0.1", "GET / HTTP/1.1"),
+        ("127.0.0.1", &in_full),
+        ("localhost", "GET / HTTP/1.1"),
+    ] {
+        let answer = ask_plain(target, line).await;
         assert!(answer.starts_with("http/1.1 200"), "{line}: {answer}");
         let host = format!("x-was-host: shop.example.com:{plain_port}\r\n");
         assert!(answer.contains(&host), "{line}: {answer}");
     }
-    let answer = ask_plain("localhost", "GET / HTTP/1.1").await;
-    assert!(answer.starts_with("http/1.1 400"), "{answer}");
+
+    // A request that names its site in its URL alone still names it.
+    let mut stream = connect("127.0.0.1", plain_port).await;
+    let request = format!("GET http://shop.example.com:{plain_port}/ HTTP/1.0\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let answer = read_headers(&mut stream).await.to_ascii_lowercase();
+    let host = format!("x-was-host: shop.example.com:{plain_port}\r\n");
+    assert!(answer.contains(&host), "{answer}");
 
     // Out of scope holds for the name as well as for the address.
     let runtime = &state.session().await.runtime;
@@ -292,6 +307,15 @@ async fn a_tunnel_to_another_host_carries_the_name_its_client_asks_for() {
     }
     let answer = ask_plain("127.0.0.1", "GET / HTTP/1.1").await;
     assert!(answer.starts_with("http/1.1 403"), "{answer}");
+    // One that is in `Host` alone leads to its site as well.
+    runtime
+        .update(update(&[], &["other.example.com"]))
+        .await
+        .unwrap();
+    for more in [close, upgrade] {
+        let answer = ask("127.0.0.1", "other.example.com", more).await;
+        assert!(answer.starts_with("http/1.1 403"), "{answer}");
+    }
 
     // And so does TLS passthrough: the client gets the server's certificate.
     runtime

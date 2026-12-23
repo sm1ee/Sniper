@@ -2144,8 +2144,12 @@ async fn handle_forwardable_request(
         }
     }
     let on_upgrade = is_websocket.then(|| hyper::upgrade::on(&mut request));
-    let (parts, body) = request.into_parts();
-    if let Err(error) = validate_forwardable_host_headers(&parts.uri, &parts.headers) {
+    let (mut parts, body) = request.into_parts();
+    // The URL may name the site alone, and the tunnel only where it goes.
+    if let Some(authority) = parts.uri.authority() {
+        parts.headers = with_host(std::mem::take(&mut parts.headers), authority.as_str());
+    }
+    if let Err(error) = validate_forwardable_host_headers(&parts.headers) {
         return record_http_rejection(
             &state,
             &session,
@@ -2689,14 +2693,7 @@ fn resolve_absolute_uri(
     }
 
     let authority = if let Some(authority) = authority_override {
-        let authority = parse_client_authority(authority, "CONNECT tunnel authority")?;
-        validate_origin_form_host_matches_authority_override(
-            headers,
-            default_scheme,
-            &authority,
-            asked,
-        )?;
-        authority.to_string()
+        parse_client_authority(authority, "CONNECT tunnel authority")?.to_string()
     } else {
         let host_header = headers
             .get(HOST)
@@ -2721,69 +2718,19 @@ fn resolve_absolute_uri(
         .map_err(|error| anyhow!("failed to build absolute URI: {error}"))
 }
 
-fn validate_forwardable_host_headers(uri: &Uri, headers: &HeaderMap) -> Result<()> {
+/// `Host` may name another site than the one the request goes to: that is how a
+/// server's other sites are looked for. It is sent as it is written, and never
+/// decides where the request goes when the URL or the tunnel does.
+fn validate_forwardable_host_headers(headers: &HeaderMap) -> Result<()> {
     let mut host_headers = headers.get_all(HOST).iter();
     let host_header = host_headers.next();
     if host_headers.next().is_some() {
         bail!("multiple Host headers are not supported");
     }
-
-    if uri.scheme().is_none() || uri.authority().is_none() {
-        return Ok(());
+    if let Some(host_header) = host_header {
+        let host_header = host_header.to_str().context("invalid Host header")?;
+        parse_client_authority(host_header, "Host header")?;
     }
-    let Some(host_header) = host_header else {
-        return Ok(());
-    };
-
-    let host_header = host_header.to_str().context("invalid Host header")?;
-    let header_authority = parse_client_authority(host_header, "Host header")?;
-    let uri_authority = uri
-        .authority()
-        .context("absolute-form request URI is missing authority")?;
-    validate_authority_for_client_input(uri_authority, "absolute-form request authority")?;
-    let scheme = uri.scheme_str().unwrap_or("http");
-    let uri_port = uri_authority
-        .port_u16()
-        .unwrap_or(default_port_for_scheme(scheme)?);
-    let header_port = header_authority
-        .port_u16()
-        .unwrap_or(default_port_for_scheme(scheme)?);
-    if !authority_hosts_equivalent(uri_authority.host(), header_authority.host())
-        || uri_port != header_port
-    {
-        bail!("absolute-form request authority does not match Host header: {host_header}");
-    }
-    Ok(())
-}
-
-fn validate_origin_form_host_matches_authority_override(
-    headers: &HeaderMap,
-    default_scheme: &str,
-    override_authority: &Authority,
-    asked: Option<&AskedName>,
-) -> Result<()> {
-    let mut host_headers = headers.get_all(HOST).iter();
-    let Some(host_header) = host_headers.next() else {
-        return Ok(());
-    };
-    if host_headers.next().is_some() {
-        bail!("multiple Host headers are not supported");
-    }
-
-    let host_header = host_header.to_str().context("invalid Host header")?;
-    let header_authority = parse_client_authority(host_header, "Host header")?;
-    let header_port = header_authority
-        .port_u16()
-        .unwrap_or(default_port_for_scheme(default_scheme)?);
-    let override_port = override_authority
-        .port_u16()
-        .ok_or_else(|| anyhow!("CONNECT tunnel authority must include a port"))?;
-    let named = authority_hosts_equivalent(override_authority.host(), header_authority.host())
-        || asked.is_some_and(|name| name.is(header_authority.host()));
-    if !named || override_port != header_port {
-        bail!("origin-form Host header does not match CONNECT tunnel authority: {host_header}");
-    }
-
     Ok(())
 }
 
@@ -3326,9 +3273,20 @@ async fn refuse_outside_scope(
     started: Instant,
 ) -> Option<Response<Body>> {
     let proxy = session.runtime.upstream_proxy().await;
+    let hosts = request
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("host"))
+        .map(|header| crate::scope::host_without_port(header.value.trim()));
     let message = proxy
         .check_destination(&request.host)
-        .and_then(|()| asked.map_or(Ok(()), |AskedName(name)| proxy.check_asked_name(name)))
+        .and_then(|()| {
+            asked
+                .map(|AskedName(name)| &**name)
+                .into_iter()
+                .chain(hosts)
+                .try_for_each(|name| proxy.check_asked_name(name))
+        })
         .err()?
         .to_string();
     let status = StatusCode::FORBIDDEN;
@@ -7607,16 +7565,20 @@ fn settle_raw_request_headers(
         headers.remove(CONTENT_LENGTH);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(body_len));
     }
-    if !headers.contains_key(HOST) && !authority.is_empty() {
-        if let Ok(host) = HeaderValue::from_str(authority) {
-            // First, where the editable form puts it.
-            let mut with_host = HeaderMap::with_capacity(headers.len() + 1);
-            with_host.insert(HOST, host);
-            with_host.extend(headers);
-            return with_host;
-        }
-    }
-    headers
+    with_host(headers, authority)
+}
+
+/// Adds the `Host` that a request left out.
+fn with_host(headers: HeaderMap, authority: &str) -> HeaderMap {
+    let host = HeaderValue::from_str(authority).ok();
+    let Some(host) = host.filter(|host| !host.is_empty() && !headers.contains_key(HOST)) else {
+        return headers;
+    };
+    // First, where the editable form puts it.
+    let mut with_host = HeaderMap::with_capacity(headers.len() + 1);
+    with_host.insert(HOST, host);
+    with_host.extend(headers);
+    with_host
 }
 
 fn normalize_h2_cookie_headers_if_needed(
@@ -14105,16 +14067,19 @@ mod tests {
     }
 
     #[test]
-    fn origin_form_inside_connect_rejects_host_mismatch() {
+    fn origin_form_inside_connect_goes_where_the_tunnel_does() {
         let uri: Uri = "/private".parse().unwrap();
+        for host in ["other.example", "origin.example:8443", "origin.example"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(HOST, HeaderValue::from_static(host));
+            let resolved =
+                resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443"), None)
+                    .unwrap();
+            assert_eq!(resolved.to_string(), "https://origin.example:443/private");
+        }
         let mut headers = HeaderMap::new();
-        headers.insert(HOST, HeaderValue::from_static("other.example"));
-        let error = resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443"), None)
-            .unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("Host header does not match CONNECT tunnel authority"));
+        headers.insert(HOST, HeaderValue::from_static("a@origin.example"));
+        validate_forwardable_host_headers(&headers).unwrap_err();
     }
 
     #[test]
@@ -14130,7 +14095,7 @@ mod tests {
     }
 
     #[test]
-    fn websocket_origin_form_inside_connect_rejects_host_mismatch() {
+    fn websocket_origin_form_inside_connect_goes_where_the_tunnel_does() {
         let uri: Uri = "/socket".parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(HOST, HeaderValue::from_static("other.example"));
@@ -14143,12 +14108,10 @@ mod tests {
         headers.insert(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
 
         assert!(websocket_upgrade_validation_error(&Method::GET, &headers).is_none());
-        let error = resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443"), None)
-            .unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("Host header does not match CONNECT tunnel authority"));
+        let resolved =
+            resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443"), None)
+                .unwrap();
+        assert_eq!(resolved.to_string(), "https://origin.example:443/socket");
     }
 
     #[test]

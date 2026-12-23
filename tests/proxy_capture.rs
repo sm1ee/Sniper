@@ -721,7 +721,7 @@ async fn proxy_records_http10_rejection_version() {
 }
 
 #[tokio::test]
-async fn proxy_rejects_absolute_form_host_mismatch_before_upstream_dial() {
+async fn a_host_that_differs_from_the_url_is_sent_as_written_to_the_url() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
     let config = AppConfig {
@@ -744,33 +744,42 @@ async fn proxy_rejects_absolute_form_host_mismatch_before_upstream_dial() {
         serve_proxy(proxy_listener, proxy_state).await.unwrap();
     });
 
+    let upstream_handle = tokio::spawn(async move {
+        let (mut stream, _) = upstream.accept().await.unwrap();
+        let mut head = [0; 2048];
+        let count = stream.read(&mut head).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&head[..count]).to_ascii_lowercase()
+    });
+
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
     let request = format!(
-        "GET http://{upstream_addr}/blocked HTTP/1.1\r\nHost: attacker.test\r\nConnection: close\r\n\r\n"
+        "GET http://{upstream_addr}/vhost HTTP/1.1\r\nHost: admin.example.com\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).await.unwrap();
-
     let mut buffer = Vec::new();
     stream.read_to_end(&mut buffer).await.unwrap();
     let response = String::from_utf8_lossy(&buffer);
-    assert!(response.contains("400 Bad Request"));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), upstream.accept())
-            .await
-            .is_err()
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let sent = upstream_handle.await.unwrap();
+    assert!(sent.starts_with("get /vhost http/1.1\r\n"), "{sent}");
+    assert_eq!(
+        sent.matches("\r\nhost: admin.example.com\r\n").count(),
+        1,
+        "{sent}"
     );
+    assert_eq!(sent.matches("\r\nhost:").count(), 1, "{sent}");
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
     let session = state.session().await;
     let records = session.store.snapshot(Some(10)).await;
     let record = records
         .iter()
-        .find(|record| record.path == "/blocked")
-        .expect("proxy rejection should be recorded");
-    assert_eq!(record.status, Some(400));
-    assert!(record.notes.iter().any(|note| {
-        note.contains("absolute-form request authority does not match Host header")
-    }));
+        .find(|record| record.path == "/vhost")
+        .expect("the request is recorded");
+    assert_eq!(record.host, upstream_addr.to_string());
 
     proxy_handle.abort();
 }

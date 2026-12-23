@@ -1813,6 +1813,20 @@ fn canonicalize_intercept_forward_request(
     Ok(request)
 }
 
+/// The editors read where a request goes from its `Host`. One that came through
+/// a tunnel may name another site there than the host the tunnel goes to, and
+/// an edit that leaves `Host` alone does not send it elsewhere.
+fn keep_held_destination(held: &EditableRequest, edited: &mut EditableRequest) {
+    fn host(request: &EditableRequest) -> Option<&str> {
+        let mut headers = request.headers.iter();
+        let header = headers.find(|header| header.name.eq_ignore_ascii_case("host"))?;
+        Some(header.value.trim())
+    }
+    if host(held) == host(edited) && host(edited) == Some(edited.host.as_str()) {
+        edited.host.clone_from(&held.host);
+    }
+}
+
 fn canonicalize_intercept_forward_response(
     mut response: EditableResponse,
     request_method: &str,
@@ -8043,15 +8057,21 @@ async fn forward_intercept(
     let payload_edited = payload
         .edited
         .unwrap_or_else(|| payload.request != intercept_record.request);
-    let request =
-        if payload_edited {
-            ok_or_return!(canonicalize_intercept_forward_request(payload.request)
-                .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()))
-        } else {
-            // Forwarding untouched preserves the original raw request on the proxy
-            // path; avoid rejecting non-editable headers/framing on unedited forwards.
-            intercept_record.request
-        };
+    let request = if payload_edited {
+        let mut edited = payload.request;
+        keep_held_destination(&intercept_record.request, &mut edited);
+        ok_or_return!(
+            canonicalize_intercept_forward_request(edited).map_err(|error| (
+                StatusCode::BAD_REQUEST,
+                error
+            )
+                .into_response())
+        )
+    } else {
+        // Forwarding untouched preserves the original raw request on the proxy
+        // path; avoid rejecting non-editable headers/framing on unedited forwards.
+        intercept_record.request
+    };
     let _operation_guard =
         ok_or_return!(guard_session_write_operation(&state, &session, require_active).await);
     let _mutation_guard = session.mutation_guard().await;
@@ -15547,6 +15567,30 @@ mod tests {
         ])
         .expect("valid replay headers should pass");
         assert_eq!(headers, vec![("x-test".to_string(), "ok".to_string())]);
+    }
+
+    #[test]
+    fn an_edit_that_leaves_host_alone_goes_where_the_held_request_went() {
+        let request = |host: &str, header: &str, body: &str| -> EditableRequest {
+            serde_json::from_value(serde_json::json!({
+                "scheme": "http", "host": host, "method": "POST", "path": "/",
+                "headers": [{"name": "host", "value": header}],
+                "body": body, "body_encoding": "utf8", "preview_truncated": false,
+            }))
+            .unwrap()
+        };
+        let sent_to = |held: &EditableRequest, mut edited: EditableRequest| {
+            super::keep_held_destination(held, &mut edited);
+            edited.host
+        };
+        let held = request("192.0.2.10:80", "shop.example.com", "a");
+        let same = request("shop.example.com", "shop.example.com", "b");
+        assert_eq!(sent_to(&held, same), "192.0.2.10:80");
+        // Another `Host`, or a destination of its own, is what the person asks for.
+        let other = request("admin.example.com", "admin.example.com", "a");
+        assert_eq!(sent_to(&held, other), "admin.example.com");
+        let chosen = request("192.0.2.11:80", "shop.example.com", "a");
+        assert_eq!(sent_to(&held, chosen), "192.0.2.11:80");
     }
 
     #[test]
