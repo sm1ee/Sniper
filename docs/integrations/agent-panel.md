@@ -35,7 +35,8 @@ image large, and a right click there copies it. If the model takes no images, as
 Codex and OMP tell Sniper, the panel says so and the message stays in the field.
 
 The agent can show images too: a drawing it makes, such as the steps of a sign-in,
-and the picture that a response in History is.
+and the picture that a response in History is. A drawing is made of plain shapes,
+lines and text. One that is made of more, or is very long, stays code.
 
 You can write while the agent works. It reads that at its next step, and the
 message is dim until then. OMP and OpenCode cannot take a message in between, so

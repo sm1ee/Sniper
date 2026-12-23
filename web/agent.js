@@ -43,6 +43,20 @@
   const PICTURE_KINDS = [[/^\x89PNG/, "image/png"], [/^\xff\xd8\xff/, "image/jpeg"], [/^GIF8/, "image/gif"], [/^RIFF[^]{4}WEBP/, "image/webp"]];
   // How one that is too large is drawn again, the best first.
   const DRAWN_AS = [["image/png"], ...[0.8, 0.7, 0.55, 0.4].map((quality) => ["image/jpeg", quality])];
+  // What a drawing may be made of. Each part is shown once, so it costs what its
+  // text does: a few lines of <use> in <use> take gigabytes to show. The agent
+  // is told these (INSTRUCTIONS in src/agent/run.rs).
+  const DRAWING = {
+    characters: 30000, parts: 1000, deep: 16,
+    elements: new Set(("svg g defs title desc path rect circle ellipse line polyline polygon text tspan "
+      + "linearGradient radialGradient stop marker").split(" ")),
+    attributes: new Set(("xmlns xmlns:xlink version id class role aria-label viewBox preserveAspectRatio width height "
+      + "x y x1 y1 x2 y2 dx dy cx cy r rx ry fx fy d points transform opacity color fill fill-opacity fill-rule "
+      + "stroke stroke-width stroke-opacity stroke-linecap stroke-linejoin stroke-miterlimit "
+      + "font-family font-size font-weight font-style letter-spacing text-anchor dominant-baseline alignment-baseline "
+      + "offset stop-color stop-opacity gradientUnits gradientTransform "
+      + "marker-start marker-end markerWidth markerHeight markerUnits refX refY orient").split(" ")),
+  };
   // An Enter sooner than this after a card came was meant for something else.
   const CARD_SEEN_MS = 500;
 
@@ -169,6 +183,31 @@
       }
     }
     throw new Error("This image cannot be read.");
+  }
+
+  // A drawing as it can be shown, or nothing where it is made of more than the
+  // parts above. What is shown is what was looked at, and not the text again.
+  function drawable(text) {
+    // An entity grows while it is read, before anything of it can be counted.
+    if (text.length > DRAWING.characters || /<!(?:DOCTYPE|ENTITY)/i.test(text)) return null;
+    // In a page a drawing goes without this name, in an image it does not.
+    const whole = text.replace(/<svg(?![^>]*\sxmlns=)/, '<svg xmlns="http://www.w3.org/2000/svg"');
+    const drawing = new root.DOMParser().parseFromString(whole, "image/svg+xml").documentElement;
+    let parts = 0;
+    // A marker is shown with each line that names it, so no line in one or
+    // around one names another.
+    const fits = (part, deep = 0, marker = false, marks = false) => {
+      // Dashes are drawn one by one, and there is no end to how many a line can
+      // have. It shows as a whole one.
+      part.removeAttribute("stroke-dasharray");
+      const own = [...part.attributes];
+      marker ||= part.tagName === "marker";
+      marks ||= own.some(({ name }) => name.startsWith("marker-"));
+      return ++parts <= DRAWING.parts && deep < DRAWING.deep && !(marker && marks) && DRAWING.elements.has(part.tagName)
+        && own.every(({ name, value }) => DRAWING.attributes.has(name) && !/\\|url\((?!#[\w.-]+\))/i.test(value))
+        && [...part.children].every((child) => fits(child, deep + 1, marker, marks));
+    };
+    return fits(drawing) ? new root.XMLSerializer().serializeToString(drawing) : null;
   }
 
   // The files of a paste or a drop. A browser can give them twice, or in the
@@ -346,9 +385,9 @@
     // A drawing the agent made. It is only ever the source of an image: there a
     // browser runs nothing of it and reads nothing from elsewhere.
     function drawing(text) {
-      // In a page a drawing goes without this name, in an image it does not.
-      const whole = text.replace(/<svg(?![^>]*\sxmlns=)/, '<svg xmlns="http://www.w3.org/2000/svg"');
-      const source = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(whole);
+      const drawn = drawable(text);
+      if (!drawn) return codeBlock(text);
+      const source = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(drawn);
       return make("div", "", [shows(codeBlock(text), "agent-shown is-drawing", source, "Drawing", text)]);
     }
 
@@ -964,7 +1003,7 @@
     };
   }
 
-  const api = { createController, fitImage, prose };
+  const api = { createController, drawable, fitImage, prose };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperAgent = api;
 })(typeof window === "undefined" ? globalThis : window);

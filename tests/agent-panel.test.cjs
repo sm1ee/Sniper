@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { createController, fitImage, prose } = require("../web/agent.js");
+const { createController, drawable, fitImage, prose } = require("../web/agent.js");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
@@ -43,6 +43,31 @@ class Node {
   getBoundingClientRect() { const top = (this.at || 0) - (this.parent?.scrollTop || 0); return { top, bottom: top + this.clientHeight }; }
   all(test) { return this.children.flatMap((child) => [...(test(child) ? [child] : []), ...child.all(test)]); }
 }
+
+// As much of XML as a drawing here has.
+globalThis.DOMParser = class {
+  parseFromString(text) {
+    const document = { children: [], inside: [] }, open = [document];
+    for (const [, closes, tagName, given, alone, words] of text.matchAll(/<(\/?)([\w:]+)([^>]*?)(\/?)>|([^<]+)/g)) {
+      if (words) { open[0].inside.push(words); continue; }
+      if (closes) { if (open.shift().tagName !== tagName) open[0] = { children: [{ tagName: "parsererror", attributes: [], removeAttribute() {}, children: [] }] }; continue; }
+      const attributes = [...given.matchAll(/([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)].map(([, name, one, two]) => ({ name, value: one ?? two }));
+      const part = { tagName, attributes, children: [], inside: [], removeAttribute: (name) => { part.attributes = part.attributes.filter((each) => each.name !== name); } };
+      open[0].children.push(part);
+      open[0].inside.push(part);
+      if (!alone) open.unshift(part);
+    }
+    return { documentElement: document.children[0] || open[0].children[0] };
+  }
+};
+globalThis.XMLSerializer = class {
+  serializeToString(part) {
+    if (typeof part === "string") return part;
+    const inside = part.inside.map((each) => this.serializeToString(each)).join("");
+    const start = [part.tagName, ...part.attributes.map(({ name, value }) => `${name}="${value}"`)].join(" ");
+    return inside ? `<${start}>${inside}</${part.tagName}>` : `<${start}/>`;
+  }
+};
 
 const png = (more = "", type = "image/png") => new Blob([Buffer.from("\x89PNG\r\n\x1a\n" + more, "latin1")], { type });
 const inUrl = (more, type = "image/png") => `data:${type};base64,` + Buffer.from("\x89PNG\r\n\x1a\n" + more, "latin1").toString("base64");
@@ -196,7 +221,7 @@ test("a number the agent names opens that request, and a block of code can be co
   assert.deepEqual(f.calls, ["number 7", "copy curl http://example.com"]);
 });
 
-const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><script>alert("#1")</script></svg>';
+const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text>alert("#1")</text></svg>';
 const seen = (f, tag) => f.get("agentLog").all((node) => !node.classList.contains("hidden")).filter((node) => node.tag === tag
   && !f.get("agentLog").all((each) => each.classList.contains("hidden")).some((each) => each.all((inner) => inner === node).length));
 
@@ -229,6 +254,59 @@ test("a drawing that is written as it stands in a page shows too", () => {
   };
   assert.equal(source('<svg viewBox="0 0 1 1"/>'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>');
   assert.equal(source("<svg/>"), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+});
+
+// Ten of the last one in each: a few lines that show 10^levels parts.
+const nested = (levels, one, all) => Array.from({ length: levels }, (_, at) => one(at + 1, at)).join("") + all(levels);
+const inDrawing = (inside) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">${inside}</svg>`;
+
+test("a drawing that could multiply itself stays code", () => {
+  const uses = nested(6, (id, last) => `<g id="a${id}">${`<use href="#a${last}"/>`.repeat(10)}</g>`, (id) => `<use href="#a${id}"/>`);
+  const marked = (name) => (id, last) => `<marker id="m${id}"><path d="M0 0h1v1h1" ${name}="url(#m${last})"/></marker>`;
+  const line = (name) => (id) => `<path d="M0 0h9" ${name}="url(#m${id})"/>`;
+  const more = {
+    use: uses,
+    "a name of its own for use": uses.replaceAll("<use", "<s:use").replace("<g ", '<g xmlns:s="http://www.w3.org/2000/svg" '),
+    "a drawing in a drawing": `<image href="data:image/svg+xml;base64,${Buffer.from(inDrawing(uses)).toString("base64")}"/>`,
+    "a page in a drawing": '<foreignObject width="9" height="9"><p>a</p></foreignObject>',
+    markers: nested(6, marked("marker-start"), line("marker-start")),
+    "markers in the middle": nested(6, marked("marker-mid"), line("marker-mid")),
+    // The lines of a marker have what is given around it.
+    "markers by what is around them": '<g marker-end="url(#m2)"><marker id="m1"><path d="M0 0h9"/></marker><marker id="m2"><path d="M0 0h9"/></marker></g>',
+    "a marker that names one": '<marker id="m1" marker-end="url(#m2)"><path d="M0 0h9"/></marker>',
+    patterns: nested(6, (id, last) => `<pattern id="p${id}"><rect fill="url(#p${last})"/></pattern>`, (id) => `<rect fill="url(#p${id})"/>`),
+    masks: '<mask id="m"><rect mask="url(#m)"/></mask>',
+    filters: '<filter id="f"><feTile/></filter><rect filter="url(#f)"/>',
+    motion: '<rect><animate attributeName="x" to="9" dur="1s" repeatCount="indefinite"/></rect>',
+    "a sheet of styles": "<style>path { marker-mid: url(#m) }</style>",
+    "a style": '<path style="marker-mid: url(#m)"/>',
+    script: "<script>alert(1)</script>",
+    "a script at an event": '<rect onload="alert(1)"/>',
+    "a link": '<rect href="http://example.com/"/>',
+    "another host": '<rect fill="url(http://example.com/a.svg#a)"/>',
+    "another host in other letters": '<rect fill="\\75rl(http://example.com/a.svg#a)"/>',
+    "too many parts": "<g/>".repeat(1000),
+    "too deep": "<g>".repeat(16) + "</g>".repeat(16),
+    "too long": " ".repeat(30000),
+  };
+  const entities = '<!DOCTYPE svg [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;">]>' + inDrawing("<text>&b;</text>");
+  const f = fixture();
+  f.say([{ id: 1, kind: "agent", text: "```svg\n" + inDrawing(uses) + "\n```\n```svg\n" + entities + "\n```" }]);
+  assert.equal(f.get("agentLog").all((node) => node.tag === "img").length, 0);
+  assert.deepEqual(seen(f, "pre").map((node) => node.textContent), [inDrawing(uses), entities]);
+
+  assert.equal(drawable(entities), null);
+  for (const [name, inside] of Object.entries(more)) assert.equal(drawable(inDrawing(inside)), null, name);
+});
+
+test("a drawing with arrows, gradients and any words shows, its lines without dashes", () => {
+  const flow = (dashes) => inDrawing('<title>Sign-in</title><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
+    + '<path d="M0 0L10 5L0 10z" fill="#345"/></marker><linearGradient id="sky"><stop offset="0" stop-color="#fff"/></linearGradient></defs>'
+    + '<g fill="none" stroke="#345" stroke-width="1.5"><rect x="20" y="20" width="100" height="36" rx="6" fill="url(#sky)"/>'
+    + `<path d="M70 90h280"${dashes} marker-end="url(#arrow)"/></g><text x="30" y="40" font-size="13">Response data: url(x)</text>`);
+  assert.equal(drawable(flow(' stroke-dasharray="4 3"')), flow(""));
+  // What is before the drawing is not shown, so a sheet of styles there is none.
+  assert.equal(drawable('<?xml version="1.0"?>\n' + flow("")), flow(""));
 });
 
 test("other code stays code, and what comes after a drawing keeps the log at its end", () => {
