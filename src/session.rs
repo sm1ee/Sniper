@@ -917,7 +917,33 @@ impl SessionContext {
         if !enable_journal && snapshot.replayed_transaction_deletion {
             store.mark_retention_compaction_pending(transaction_event_sequence);
         }
-        let tcp_capture = crate::tcp_capture::TcpCapture::load(storage_dir.join("tcp-history"));
+        let tcp_history = storage_dir.join("tcp-history");
+        let tcp_capture = if enable_journal {
+            crate::tcp_capture::TcpCapture::load(tcp_history)
+        } else {
+            crate::tcp_capture::TcpCapture::load_read_only(tcp_history)
+        };
+        let mut event_log = snapshot.event_log;
+        if let Some(name) = tcp_capture
+            .set_aside
+            .first()
+            .and_then(|path| path.file_name())
+        {
+            let records = match tcp_capture.set_aside.len() {
+                1 => "1 connection is left out. Its record is".to_string(),
+                count => format!("{count} connections are left out. The first record is"),
+            };
+            event_log.insert(
+                0,
+                EventLogEntry::new(
+                    EventLevel::Warn,
+                    "session",
+                    "Part of the TCP history could not be read",
+                    format!("{records} kept as tcp-history/{}.", name.to_string_lossy()),
+                    None,
+                ),
+            );
+        }
         tcp_capture.restore_listeners(snapshot.tcp_listeners);
         let runtime = Arc::new(RuntimeSettings::from_snapshot(runtime_snapshot.clone()));
         // Relayed connections follow the session's upstream proxy as it is now.
@@ -943,7 +969,7 @@ impl SessionContext {
                 max_frames_per_session,
                 websockets,
             )),
-            event_log: Arc::new(EventLogStore::from_entries(max_entries, snapshot.event_log)),
+            event_log: Arc::new(EventLogStore::from_entries(max_entries, event_log)),
             match_replace: Arc::new(MatchReplaceStore::from_rules(snapshot.match_replace_rules)),
             fuzzer: Arc::new(FuzzerStore::from_attacks(
                 max_entries,
@@ -12490,6 +12516,49 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(data_dir);
         }
+    }
+
+    // One record cut to half stopped the relay of its session for good, and
+    // nothing named the file.
+    #[tokio::test]
+    async fn an_unreadable_tcp_record_is_set_aside_and_named() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-tcp-record-{}", Uuid::new_v4()));
+        let (registry, _active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let target = registry.create_session(Some("Relay".into())).unwrap();
+        let history = registry
+            .session_storage_path(target.id)
+            .unwrap()
+            .join("tcp-history");
+        std::fs::create_dir_all(&history).unwrap();
+        let path = history.join(format!("{}.json", Uuid::new_v4()));
+        std::fs::write(&path, b"{\"id\":").unwrap();
+
+        // Who only reads the session changes nothing on disk.
+        drop(registry.load_context_read_only(target.id).unwrap());
+        assert!(path.exists());
+
+        let session = registry.load_context(target.id).unwrap();
+        assert!(!session.tcp_capture.status().await.load_error);
+        assert!(!path.exists());
+        let aside = std::fs::read_dir(&history)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name()
+            .into_string()
+            .unwrap();
+        let events = session.event_log.list(None).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].title, "Part of the TCP history could not be read");
+        assert!(events[0].message.contains(&aside), "{}", events[0].message);
+        session.persist().await.unwrap();
+        drop(session);
+
+        let session = registry.load_context(target.id).unwrap();
+        assert_eq!(session.event_log.list(None).await.len(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]

@@ -173,16 +173,32 @@ struct SummaryCache {
 // Only its exact canonical UUID spelling is reserved; arbitrary non-JSON files
 // still indicate a history problem. Callers must also reject non-regular files.
 fn is_history_temporary_path(path: &std::path::Path) -> bool {
-    let canonical_uuid =
-        |value: &str| Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value);
-    path.file_stem()
-        .and_then(|value| value.to_str())
-        .is_some_and(canonical_uuid)
+    has_canonical_suffix(path, "tmp-")
+}
+
+// What a load could not read and set aside, so that the rest can be used.
+const SET_ASIDE: &str = "corrupt-";
+fn is_set_aside_path(path: &std::path::Path) -> bool {
+    has_canonical_suffix(path, SET_ASIDE)
+}
+
+fn has_canonical_suffix(path: &std::path::Path, prefix: &str) -> bool {
+    has_canonical_stem(path)
         && path
             .extension()
             .and_then(|value| value.to_str())
-            .and_then(|value| value.strip_prefix("tmp-"))
+            .and_then(|value| value.strip_prefix(prefix))
             .is_some_and(canonical_uuid)
+}
+
+fn has_canonical_stem(path: &std::path::Path) -> bool {
+    path.file_stem()
+        .and_then(|value| value.to_str())
+        .is_some_and(canonical_uuid)
+}
+
+fn canonical_uuid(value: &str) -> bool {
+    Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
 }
 
 /// Count record envelopes without allocating previews. None is unknown, not empty.
@@ -234,7 +250,7 @@ fn stored_connection_count_cached(
             return None;
         }
         let path = entry.ok()?.path();
-        if is_history_temporary_path(&path) {
+        if is_history_temporary_path(&path) || is_set_aside_path(&path) {
             if !root.is_regular_entry(path.file_name()?).ok()? {
                 return None;
             }
@@ -1427,6 +1443,8 @@ enum Admission {
     Recorded(Box<TcpConnection>, watch::Receiver<bool>),
 }
 pub struct TcpCapture {
+    /// The records this load could not read, by the names they have now.
+    pub(crate) set_aside: Vec<PathBuf>,
     directory: PathBuf,
     history: Arc<std::sync::Mutex<History>>,
     /// The session's listeners, in the order they were added.
@@ -1744,8 +1762,19 @@ impl TcpCapture {
     }
 
     /// Called during ordinary session loading, not from a proxy runtime task.
+    /// A record that cannot be read is set aside under another name.
     pub fn load(directory: PathBuf) -> Self {
+        Self::load_and(directory, true)
+    }
+
+    /// For a session that is only read: its files stay as they are.
+    pub fn load_read_only(directory: PathBuf) -> Self {
+        Self::load_and(directory, false)
+    }
+
+    fn load_and(directory: PathBuf, set_aside: bool) -> Self {
         let mut history = History::default();
+        let mut unreadable = Vec::new();
         match HistoryDirectory::open(&directory) {
             Ok(root) => {
                 if let Ok(entries) = root.entries() {
@@ -1759,7 +1788,7 @@ impl TcpCapture {
                         let result = (|| -> anyhow::Result<Option<TcpConnection>> {
                             let entry = entry?;
                             let path = entry.path();
-                            if is_history_temporary_path(&path) {
+                            if is_history_temporary_path(&path) || is_set_aside_path(&path) {
                                 anyhow::ensure!(
                                     root.is_regular_entry(&entry.file_name())?,
                                     "unexpected history entry"
@@ -1772,7 +1801,19 @@ impl TcpCapture {
                                 path.extension().and_then(|s| s.to_str()) == Some("json"),
                                 "unexpected history file"
                             );
-                            read_stored_connection_in(&root, &path).map(Some)
+                            match read_stored_connection_in(&root, &path) {
+                                // A failed read says nothing about the record, and an
+                                // unknown name is none of ours to rename.
+                                Err(error)
+                                    if set_aside
+                                        && !error.is::<std::io::Error>()
+                                        && has_canonical_stem(&path) =>
+                                {
+                                    unreadable.push(path);
+                                    Ok(None)
+                                }
+                                result => result.map(Some),
+                            }
                         })();
                         match result {
                             Ok(Some(mut record)) if history.records.len() < MAX_CONNECTIONS => {
@@ -1788,6 +1829,15 @@ impl TcpCapture {
                 } else {
                     history.load_error = true;
                 }
+                for path in &mut unreadable {
+                    let aside = path.with_extension(format!("{SET_ASIDE}{}", Uuid::new_v4()));
+                    let renamed = match (path.file_name(), aside.file_name()) {
+                        (Some(from), Some(to)) => root.rename_file(from, to).is_ok(),
+                        _ => false,
+                    };
+                    history.load_error |= !renamed;
+                    *path = aside;
+                }
                 if root.check_current().is_err() {
                     history.load_error = true;
                 }
@@ -1799,6 +1849,7 @@ impl TcpCapture {
         }
         Self {
             directory,
+            set_aside: unreadable,
             history: Arc::new(std::sync::Mutex::new(history)),
             listeners: std::sync::Mutex::new(Vec::new()),
             running: Mutex::new(BTreeMap::new()),
@@ -2038,14 +2089,16 @@ impl TcpCapture {
                 .iter()
                 .map(|(id, _)| format!("{id}.json").into())
                 .collect();
-            // The connection's bytes, where the end cut their save short.
+            // The connection's bytes, where the end cut their save short, and the
+            // records that were set aside.
             for entry in root.entries()? {
                 let name = entry?.file_name();
                 let path = std::path::Path::new(&name);
-                if is_history_temporary_path(path)
-                    && removed.iter().any(|(id, interrupted)| {
-                        *interrupted && path.file_stem() == Some(id.to_string().as_ref())
-                    })
+                if is_set_aside_path(path)
+                    || is_history_temporary_path(path)
+                        && removed.iter().any(|(id, interrupted)| {
+                            *interrupted && path.file_stem() == Some(id.to_string().as_ref())
+                        })
                 {
                     names.push(name);
                 }
@@ -3871,9 +3924,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orphan_atomic_writes_do_not_hide_corrupt_records() {
+    async fn one_corrupt_record_is_set_aside_and_the_relay_goes_on() {
         let capture = temporary();
-        let valid = record();
+        let mut valid = record();
+        valid.status = "closed".into();
+        valid.ended_at = Some(Utc::now());
+        valid.durable = true;
         let id = valid.id;
         crate::session::write_json(&capture.directory.join(format!("{id}.json")), &valid).unwrap();
         let corrupt = record();
@@ -3881,24 +3937,39 @@ mod tests {
         std::fs::write(&path, b"broken durable record").unwrap();
         let temp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
         std::fs::write(&temp, serde_json::to_vec(&corrupt).unwrap()).unwrap();
-        let loaded = Arc::new(TcpCapture::load(capture.directory.clone()));
-        assert!(loaded.status().await.load_error);
-        assert!(loaded.detail(id).await.unwrap().is_some());
-        assert!(loaded.detail(corrupt.id).await.unwrap().is_none());
-        assert_eq!(loaded.connection_count(), None);
-        assert_eq!(stored_connection_count(&capture.directory), None);
-        assert!(loaded
-            .start(TcpSettings {
-                local_port: 12345,
-                target_host: "127.0.0.1".into(),
-                target_port: 9,
-                ..Default::default()
-            })
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("requires recovery"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"broken durable record");
+        let aside = || {
+            std::fs::read_dir(&capture.directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.to_string_lossy().contains(".corrupt-"))
+        };
+        for _ in 0..2 {
+            let loaded = Arc::new(TcpCapture::load(capture.directory.clone()));
+            assert!(!loaded.status().await.load_error);
+            assert!(loaded.detail(id).await.unwrap().is_some());
+            assert!(loaded.detail(corrupt.id).await.unwrap().is_none());
+            assert_eq!(loaded.connection_count(), Some(1));
+            assert_eq!(stored_connection_count(&capture.directory), Some(1));
+            loaded
+                .start(TcpSettings {
+                    local_port: free_port(),
+                    target_host: "127.0.0.1".into(),
+                    target_port: 9,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            loaded.stop().await.unwrap();
+            assert!(!path.exists());
+            assert_eq!(
+                std::fs::read(aside().unwrap()).unwrap(),
+                b"broken durable record"
+            );
+        }
+        // A clear takes it too: it is what somebody captured.
+        let loaded = TcpCapture::load(capture.directory.clone());
+        assert_eq!(loaded.clear().await.unwrap(), 1);
+        assert_eq!(aside(), None);
         std::fs::remove_dir_all(&capture.directory).unwrap();
     }
 
@@ -5555,7 +5626,7 @@ mod tests {
         assert_eq!(capture.pending(id).unwrap().items[0].state, "pending");
     }
     #[tokio::test]
-    async fn intercept_history_cap_and_corrupt_load_fail_closed() {
+    async fn intercept_history_cap_and_a_corrupt_record_is_left_out() {
         let (capture, id) = setup_intercept();
         for _ in 0..MAX_EVENTS + 2 {
             let (ticket, _rx) = capture
@@ -5575,12 +5646,9 @@ mod tests {
         corrupt.intercept_events[0].written_bytes = MAX_PENDING_BYTES + 1;
         crate::session::write_json(&capture.directory.join(format!("{id}.json")), &corrupt)
             .unwrap();
-        assert!(
-            TcpCapture::load(capture.directory.clone())
-                .status()
-                .await
-                .load_error
-        );
+        let loaded = TcpCapture::load(capture.directory.clone());
+        assert!(!loaded.status().await.load_error);
+        assert!(loaded.detail(id).await.unwrap().is_none());
     }
     #[tokio::test]
     async fn loopback_intercept_full_duplex_half_close_and_direction_changes() {
