@@ -2,6 +2,7 @@
 //! keeps of it. Each test sends through a real proxy to an origin that keeps
 //! every request as its bytes arrived.
 
+use std::io::Write as _;
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -503,6 +504,54 @@ async fn a_transfer_encoding_that_goes_out_changed_is_said_on_the_row() {
         "{:?}",
         record.notes
     );
+}
+
+// A captured gzip body is kept as text to be read and edited, so Replay sends
+// it as that text. Nothing said that the server got another form than before.
+#[tokio::test]
+async fn a_body_sent_again_without_its_compression_is_said_on_the_row() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-gzip-replay").await;
+    let target = origin.addr;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    gzip.write_all(b"{\"user\":\"alice\"}").unwrap();
+    let body = gzip.finish().unwrap();
+    let mut raw = format!(
+        "POST http://{target}/gzip HTTP/1.1\r\nHost: {target}\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    raw.extend(body);
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client.write_all(&raw).await.unwrap();
+    client.read_to_end(&mut Vec::new()).await.unwrap();
+    let captured = record_for(&state, "/gzip").await;
+
+    let note = "Sent without the compression of the original (Content-Encoding: gzip).".to_string();
+    let send = async |request: EditableRequest| {
+        send_replay_request(state.clone(), request, None, Some(captured.id), None)
+            .await
+            .unwrap()
+    };
+    let mut request = captured.editable_request();
+    request.path = "/untouched".into();
+    let sent = send(request.clone()).await;
+    let received = origin.request("/untouched").await.to_ascii_lowercase();
+    assert!(!received.contains("content-encoding"), "{received}");
+    assert!(received.ends_with("{\"user\":\"alice\"}"), "{received}");
+    assert!(sent.notes.contains(&note), "{:?}", sent.notes);
+
+    // One with no body, or with an encoding of its own, lost nothing.
+    let mut bare = request.clone();
+    bare.body.clear();
+    request.headers.push(HeaderRecord {
+        name: "Content-Encoding".into(),
+        value: "br".into(),
+    });
+    for other in [bare, request] {
+        let sent = send(other).await;
+        assert!(!sent.notes.contains(&note), "{:?}", sent.notes);
+    }
 }
 
 // A held request that the operator gives a Transfer-Encoding goes out without

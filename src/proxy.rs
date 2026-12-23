@@ -759,9 +759,10 @@ pub async fn try_send_replay_request_for_session(
         )));
     }
 
-    validate_reusable_request_source(session.as_ref(), &request, source_transaction_id)
-        .await
-        .map_err(ReplaySendError::without_record)?;
+    let compression =
+        validate_reusable_request_source(session.as_ref(), &request, source_transaction_id)
+            .await
+            .map_err(ReplaySendError::without_record)?;
 
     let started_at = Utc::now();
     let started = Instant::now();
@@ -827,6 +828,14 @@ pub async fn try_send_replay_request_for_session(
         }
         .to_string(),
     );
+    if let Some(compression) = compression {
+        let is_named = |header: &HeaderRecord| header.name.eq_ignore_ascii_case("content-encoding");
+        if !request.body.is_empty() && !request.headers.iter().any(is_named) {
+            notes.push(format!(
+                "Sent without the compression of the original (Content-Encoding: {compression})."
+            ));
+        }
+    }
     let exchange = execute_http_exchange(
         state.clone(),
         session.clone(),
@@ -7842,13 +7851,15 @@ async fn apply_request_match_replace(
     )
 }
 
+/// Refuses a request whose captured body was cut. Gives the Content-Encoding
+/// that the captured body had if it was kept as the text inside.
 async fn validate_reusable_request_source(
     session: &SessionContext,
     request: &EditableRequest,
     source_transaction_id: Option<Uuid>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let Some(source_transaction_id) = source_transaction_id else {
-        return Ok(());
+        return Ok(None);
     };
     let truncated = || {
         anyhow!("The captured request body was truncated at the preview cap. Increase the preview cap and capture it again, or paste the full body manually before sending.")
@@ -7859,7 +7870,7 @@ async fn validate_reusable_request_source(
         return if request.preview_truncated {
             Err(truncated())
         } else {
-            Ok(())
+            Ok(None)
         };
     };
     if source_record.request.preview_truncated {
@@ -7874,7 +7885,14 @@ async fn validate_reusable_request_source(
             return Err(truncated());
         }
     }
-    Ok(())
+    let source = source_record.request;
+    let encoding = source
+        .headers
+        .into_iter()
+        .find(|header| header.name.eq_ignore_ascii_case("content-encoding"));
+    Ok(encoding
+        .filter(|_| source.content_decoded)
+        .map(|header| header.value))
 }
 
 fn reusable_source_full_body_size(request: &MessageRecord) -> Option<usize> {
