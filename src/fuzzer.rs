@@ -26,6 +26,8 @@ const MAX_FUZZER_EXPANDED_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// Sniper multiplies payloads by positions; one attack sends no more than this.
 const MAX_FUZZER_REQUESTS: usize = 50_000;
 const MAX_FUZZER_CONCURRENCY: usize = 16;
+/// The window knows a cut attack by the first two words (`web/app.js`).
+const CUT_ATTACK_NOTE: &str = "Sniper ended during this attack. Results of the last seconds may be missing; History has the requests.";
 /// Distinct errors an ended attack keeps as notes; each result keeps its own.
 const MAX_FUZZER_NOTES: usize = 20;
 /// The least time between two saves of the results that come in: each writes
@@ -506,6 +508,9 @@ impl FuzzerStore {
             .map(|mut attack| {
                 if attack.running {
                     end_record(&mut attack, true);
+                    // Only a crash leaves this copy as the last one: the end of
+                    // the attack is saved over it.
+                    attack.notes.insert(0, CUT_ATTACK_NOTE.to_string());
                 }
                 attack
             })
@@ -2130,7 +2135,14 @@ mod tests {
         assert_eq!(saved.results[0].transaction_id, Some(transaction_id));
         assert_eq!(saved.results[1].index, 1);
         assert_eq!(saved.status, FuzzerAttackStatus::Failed);
-        assert_eq!(saved.notes, ["Not sent: synthetic invalid request"]);
+        // Who reads it after a crash must not take its count for exact.
+        assert_eq!(
+            saved.notes,
+            [
+                "Sniper ended during this attack. Results of the last seconds may be missing; History has the requests.",
+                "Not sent: synthetic invalid request",
+            ]
+        );
 
         let live = store.get(id).await.unwrap();
         assert!(live.running, "checkpointing must not cancel a live attack");

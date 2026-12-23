@@ -607,6 +607,9 @@ test('an attack tells the requests that went out from those that failed', () => 
   assert.equal(meta({ ...run('run-f', results), status: 'failed', planned: 3 }), '3 payloads · 1 position · failed · 1 sent, 2 failed');
   assert.equal(meta({ ...run('run-f', results), running: true, planned: 9 }), 'Sending… 3 of 9 requests · 1 position · 1 sent, 2 failed');
   assert.equal(meta({ ...run('run-f', results), stopped: true, status: 'failed', planned: 9 }), 'Stopped after 3 of 9 requests · 1 position · 1 sent, 2 failed');
+  // A crash took its last results: the count is not exact.
+  const notes = ['Sniper ended during this attack. Results of the last seconds may be missing; History has the requests.'];
+  assert.equal(meta({ ...run('run-f', results), stopped: true, planned: 9, notes }), 'Cut off after at least 3 of 9 requests: Sniper ended · 1 position · 1 sent, 2 failed');
   f.c.fuzzerResultsWorkflowState().runs = [{ id: 'run-f', status: 'failed', payload_count: 3, result_count: 3, failed_count: 2 }];
   f.c.renderFuzzer();
   assert.match(f.els.fuzzerSavedRunSelect.innerHTML, /3 payloads · failed · 1 sent, 2 failed</);

@@ -21080,8 +21080,11 @@ function renderFuzzer() {
   const planned = attackRecord.planned || attackRecord.payload_count || attackRecord.results.length;
   const sent = attackRecord.results.length;
   const matched = attackRecord.results.find((result) => result?.matched);
+  // CUT_ATTACK_NOTE in src/fuzzer.rs: History can have more of its requests.
+  const cut = attackRecord.stopped && jsonArray(attackRecord.notes).some((note) => String(note).startsWith("Sniper ended"));
   els.fuzzerMeta.textContent = [
     attackRecord.running ? `Sending… ${sent.toLocaleString()} of ${planned.toLocaleString()} requests`
+      : cut ? `Cut off after at least ${sent.toLocaleString()} of ${planned.toLocaleString()} requests: Sniper ended`
       : attackRecord.stopped ? `Stopped after ${sent.toLocaleString()} of ${planned.toLocaleString()} requests${matched ? `: #${Number(matched.index) + 1} matched` : ""}`
         : `${(attackRecord.payload_count ?? sent).toLocaleString()} payload${(attackRecord.payload_count ?? sent) === 1 ? "" : "s"}`,
     `${attackRecord.marker_count ?? 0} position${attackRecord.marker_count === 1 ? "" : "s"}`,

@@ -217,6 +217,9 @@ pub struct SequenceStore {
     max_entries: usize,
     definitions: RwLock<Vec<SequenceDefinition>>,
     runs: RwLock<VecDeque<SequenceRunRecord>>,
+    /// What a save says of the runs at work, for the case that a crash makes
+    /// it the last word on them. The lists have a run when it ends.
+    cut_runs: RwLock<Vec<SequenceRunRecord>>,
 }
 
 impl SequenceStore {
@@ -225,6 +228,7 @@ impl SequenceStore {
             max_entries,
             definitions: RwLock::new(Vec::new()),
             runs: RwLock::new(VecDeque::new()),
+            cut_runs: RwLock::default(),
         }
     }
 
@@ -238,6 +242,7 @@ impl SequenceStore {
             max_entries,
             definitions: RwLock::new(bound_sequence_definitions(definitions, max_entries)),
             runs: RwLock::new(run_deque),
+            cut_runs: RwLock::default(),
         }
     }
 
@@ -277,8 +282,18 @@ impl SequenceStore {
         defs.len() < before
     }
 
+    async fn set_cut_run(&self, record: SequenceRunRecord) {
+        let mut cut = self.cut_runs.write().await;
+        cut.retain(|run| run.id != record.id);
+        cut.push(record);
+    }
+
     pub async fn insert_run(&self, record: SequenceRunRecord) -> Vec<SequenceRunRecord> {
         let mut runs = self.runs.write().await;
+        self.cut_runs
+            .write()
+            .await
+            .retain(|run| run.id != record.id);
         runs.push_front(record);
         let mut evicted = Vec::new();
         while runs.len() > self.max_entries {
@@ -324,10 +339,11 @@ impl SequenceStore {
     }
 
     pub async fn snapshot_runs(&self, limit: Option<usize>) -> Vec<SequenceRunRecord> {
-        self.runs
-            .read()
-            .await
-            .iter()
+        let runs = self.runs.read().await;
+        let cut = self.cut_runs.read().await;
+        cut.iter()
+            .rev()
+            .chain(runs.iter())
             .take(limit.unwrap_or(self.max_entries).min(self.max_entries))
             .cloned()
             .collect()
@@ -915,6 +931,7 @@ pub async fn run_sequence(
     }
     ensure_sequence_requests_are_runnable(&definition)?;
 
+    let run_id = Uuid::new_v4();
     let started_at = Utc::now();
     let mut variables: HashMap<String, String> = HashMap::new();
     let mut url_encoded = HashSet::new();
@@ -958,6 +975,30 @@ pub async fn run_sequence(
             failed = true;
             break;
         }
+        let mut cut_results = step_results.clone();
+        cut_results.push(StepResult {
+            step_id: step.id,
+            label: step.label.clone(),
+            transaction_id: None,
+            status: None,
+            duration_ms: None,
+            extracted: HashMap::new(),
+            error: Some("Sniper ended during this step. History has what was sent.".to_string()),
+        });
+        session
+            .sequence
+            .set_cut_run(SequenceRunRecord {
+                id: run_id,
+                sequence_id: definition.id,
+                sequence_name: definition.name.clone(),
+                started_at,
+                completed_at: Utc::now(),
+                status: SequenceRunStatus::Failed,
+                step_results: cut_results,
+                planned_steps: Some(definition.steps.len()),
+            })
+            .await;
+        session.schedule_state_persist();
         let request = match apply_variables_to_request(&step.request, &variables, &url_encoded) {
             Ok(request) => request,
             Err(error) => {
@@ -1142,7 +1183,7 @@ pub async fn run_sequence(
     };
 
     let record = SequenceRunRecord {
-        id: Uuid::new_v4(),
+        id: run_id,
         sequence_id: definition.id,
         sequence_name: definition.name.clone(),
         started_at,
@@ -2473,6 +2514,113 @@ mod tests {
         assert!(step.transaction_id.is_some());
         let error = step.error.as_deref().unwrap();
         assert!(error.contains("end of file"), "{error}");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Killed during a run, Sniper had its requests in History and nothing that
+    // said they came from a sequence, or that it did not end.
+    #[tokio::test]
+    async fn a_run_that_a_crash_cuts_is_listed_with_where_it_was() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let upstream = tokio::spawn(async move {
+            let mut released = Some(released);
+            for answered in 0..2 {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                if answered == 1 {
+                    let _ = released.take().unwrap().await;
+                }
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                socket.write_all(answer).await.unwrap();
+            }
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-sequence-cut-run-{}", Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 32,
+                max_transaction_entries: 32,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let session = state.session().await;
+        let step = |label: &str| SequenceStep {
+            id: Uuid::new_v4(),
+            label: label.to_string(),
+            request: EditableRequest {
+                scheme: "http".to_string(),
+                host: addr.to_string(),
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                headers: Vec::new(),
+                body: String::new(),
+                body_encoding: BodyEncoding::Utf8,
+                preview_truncated: false,
+            },
+            source_transaction_id: None,
+            http_version: None,
+            target: None,
+            request_text: None,
+            request_parse_error: None,
+            extractions: Vec::new(),
+        };
+        let definition = SequenceDefinition {
+            id: Uuid::new_v4(),
+            name: "Checkout".to_string(),
+            steps: vec![step("cart"), step("pay"), step("receipt")],
+        };
+        let run = tokio::spawn(run_sequence(
+            state.clone(),
+            session.clone(),
+            definition,
+            None,
+            None,
+        ));
+
+        // What a crash would leave now.
+        let saved = || async {
+            let bytes = std::fs::read(session.storage_dir().join("state.json")).ok()?;
+            let state: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let runs = serde_json::from_value(state["sequence_runs"].clone()).ok()?;
+            let runs = SequenceStore::from_data(32, Vec::new(), runs)
+                .list_runs(None)
+                .await;
+            runs.into_iter().find(|run| run.step_count == 2)
+        };
+        let mut cut = None;
+        for _ in 0..200 {
+            cut = saved().await;
+            if cut.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let cut = cut.expect("a run at work is saved as one that was cut");
+        assert_eq!(cut.status, SequenceRunStatus::Failed);
+        assert_eq!(cut.planned_steps, Some(3));
+        assert_eq!(
+            cut.error.as_deref(),
+            Some(
+                "step 2 of 3 (\"pay\"): Sniper ended during this step. History has what was sent."
+            )
+        );
+        // The run itself goes on, and is listed once, when it ends.
+        assert!(session.sequence.list_runs(None).await.is_empty());
+        let _ = release.send(());
+        // The third step finds nobody: the upstream took two.
+        let ended = run.await.unwrap().unwrap();
+        assert_eq!(ended.step_results.len(), 3);
+        let listed = session.sequence.snapshot_runs(None).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, ended.id);
+        upstream.abort();
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

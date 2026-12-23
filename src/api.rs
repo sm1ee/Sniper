@@ -14207,9 +14207,10 @@ mod tests {
             release.send(()).unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let record = loop {
-                let runs = session.sequence.snapshot_runs(None).await;
-                if let Some(record) = runs.into_iter().find(|run| run.sequence_id == id) {
-                    break record;
+                // A run at work is in what a save writes, but not in the list.
+                let ended = session.sequence.list_runs(None).await;
+                if let Some(run) = ended.iter().find(|run| run.sequence_id == id) {
+                    break session.sequence.get_run(run.id).await.unwrap();
                 }
                 assert!(
                     tokio::time::Instant::now() < deadline,
