@@ -137,6 +137,11 @@ const AREAS: &[(&str, &str, Option<&str>)] = &[
     ("templates.", "Scan", Some("scan")),
     ("vulndata.", "the vulnerability data", None),
     (
+        "capture.http.unread",
+        "which hosts were not read",
+        Some("http"),
+    ),
+    (
         "capture.http.",
         "the Capture settings",
         Some("capture-settings"),
@@ -1459,6 +1464,7 @@ mod tests {
             "scope.set(",
             "capture.intercept.on(",
             "capture.browser.open(",
+            "capture.http.unread(",
             "sequence.run(",
             "session.create(",
         ] {

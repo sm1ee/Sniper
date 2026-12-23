@@ -47,6 +47,7 @@ use sniper::{
     service_map_technology::CatalogVersion,
     session::{validate_session_creation_name, SessionSummary},
     skills,
+    unread::UnreadHosts,
     workspace::{
         FuzzerWorkspaceState, ReplayHistoryEntryState, ReplayTabState, ReplayWorkspaceState,
         WorkspaceStateSnapshot, CLI_WORKSPACE_CLIENT_ID,
@@ -2228,6 +2229,8 @@ enum HistoryCommand {
     /// Find a literal value in URLs, headers and bodies. Says what it scanned,
     /// so an empty result can be told apart from a search that stopped early.
     Search(HistorySearchArgs),
+    /// List the hosts whose HTTPS was to be read and was not, and why.
+    Unread(SessionIdArgs),
     /// Preview a session-pinned ID or filter selection without changing saved data.
     Select(HistorySelectionArgs),
     /// Delete explicitly selected saved records; filters require a reviewed selection token.
@@ -4516,6 +4519,7 @@ impl HistoryCommand {
             HistoryCommand::Get(_) => "capture.http.get",
             HistoryCommand::Search(_) => "capture.http.search",
             HistoryCommand::Clear(_) => "capture.http.clear",
+            HistoryCommand::Unread(_) => "capture.http.unread",
             HistoryCommand::Select(_) => "capture.http.select",
             HistoryCommand::Delete(_) => "capture.http.delete",
             HistoryCommand::Replay(_) => "capture.http.replay",
@@ -4668,6 +4672,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.list", "capture http list", "List captured HTTP transactions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
         ("capture.http.get", "capture http get --id <uuid>", "Get one captured HTTP transaction.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.search", "capture http search --value <text>", "Find a literal value in captured URLs, headers and bodies. Check `complete` before treating no matches as absence.", Read, false, &["value"], vec![json!({"value":"access_token","side":["response-body"]})]);
+        ("capture.http.unread", "capture http unread [--session-id <uuid>]", "List the hosts whose HTTPS connections were to be read and were not, newest first: how many connections, when the last was, and the reason (certificate_refused, closed, silent, no_request, handshake_failed). Look here when an app fails behind Sniper or a host is missing in capture.http.list. likely_cause is there only when the connections show it: ca_not_trusted (the device does not trust Sniper's root CA) or pinned (the app takes only its own certificate).", Read, false, &[], vec![json!({}), json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.upstream_peer.get", "capture http upstream-peer get --session-id <uuid>", "Read default-Off observed socket peer configuration and effective status of a session that receives traffic now (the active one, or one with its own port open); no activation, upstream requests or traffic reads.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.upstream_peer.set", "capture http upstream-peer set --session-id <uuid> --enabled <true|false>", "Explicitly save the future observed socket peer switch of a session that receives traffic now (the active one, or one with its own port open). Requires --yes. One pinned configuration GET then one compare-and-swap POST; no retry or backfill. Retained observations remain in session files, exports and full-record JSON after Off. A socket peer may be a proxy or shared endpoint, not origin ownership.", Write, true, &["session_id", "enabled"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":true}), json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":false})]);
         ("capture.http.retention.get", "capture http retention get [--session-id <uuid>]", "Read one session's saved HTTP retention policy and cleanup status without changing it. Off is the default.", Read, false, &[], vec![json!({}), json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
@@ -6777,7 +6782,11 @@ fn session_list_output_schema(operation: &str) -> Option<Value> {
 fn session_read_output_schema(operation: &str) -> Option<Value> {
     if !matches!(
         operation,
-        "findings.list" | "findings.get" | "findings.count" | "event_log.list"
+        "findings.list"
+            | "findings.get"
+            | "findings.count"
+            | "event_log.list"
+            | "capture.http.unread"
     ) {
         return None;
     }
@@ -6814,6 +6823,24 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
         "findings.count" => json!({
             "type":"object","required":["count"],
             "properties":{"count":{"type":"integer","minimum":0}}
+        }),
+        "capture.http.unread" => json!({
+            "type":"object","required":["hosts","likely_cause"],
+            "properties":{
+                "hosts":{
+                    "type":"array","description":"Newest first.",
+                    "items":{
+                        "type":"object","required":["host","connections","last_at","reason"],
+                        "properties":{
+                            "host":{"type":"string"},
+                            "connections":{"type":"integer","minimum":1},
+                            "last_at":{"type":"string","format":"date-time"},
+                            "reason":{"type":"string","enum":["certificate_refused","closed","silent","no_request","handshake_failed"]}
+                        }
+                    }
+                },
+                "likely_cause":{"type":["string","null"],"enum":["ca_not_trusted","pinned",null]}
+            }
         }),
         "event_log.list" => json!({
             "type":"array","items":{
@@ -7245,7 +7272,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
         "capture.http.upstream_peer.set" => &["session_id", "enabled"],
         "capture.http.retention.get" => &["session_id"],
         "capture.http.retention.set" => &["session_id", "off", "max_entries"],
-        "capture.http.clear" => &["session_id"],
+        "capture.http.clear" | "capture.http.unread" => &["session_id"],
         "capture.http.select" | "capture.http.delete" => &[
             "session_id",
             "ids",
@@ -7688,7 +7715,7 @@ fn history_input_preview(command: &HistoryCommand) -> Value {
                 input
             }
         },
-        HistoryCommand::Clear(args) => json_preview(args),
+        HistoryCommand::Clear(args) | HistoryCommand::Unread(args) => json_preview(args),
         HistoryCommand::Select(args) | HistoryCommand::Delete(args) => {
             json_preview(&args.payload())
         }
@@ -8040,6 +8067,8 @@ fn capture_api_preview(command: &CaptureCommand) -> Result<Value> {
     }
 }
 
+const UNREAD_HOSTS_PATH: &str = "/api/transactions/unread-hosts";
+
 fn history_api_preview(command: &HistoryCommand) -> Result<Value> {
     Ok(match command {
         HistoryCommand::UpstreamPeer { command } => upstream_peer_api_preview(command),
@@ -8057,6 +8086,11 @@ fn history_api_preview(command: &HistoryCommand) -> Result<Value> {
         HistoryCommand::Clear(args) => api_preview(
             "DELETE",
             session_query_path("/api/transactions", args.session_id),
+            None,
+        ),
+        HistoryCommand::Unread(args) => api_preview(
+            "GET",
+            session_query_path(UNREAD_HOSTS_PATH, args.session_id),
             None,
         ),
         HistoryCommand::List(args) => {
@@ -8863,6 +8897,9 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             },
         },
         "capture.http.clear" => cap_http(HistoryCommand::Clear(call_session_id(operation, input)?)),
+        "capture.http.unread" => {
+            cap_http(HistoryCommand::Unread(call_session_id(operation, input)?))
+        }
         "capture.http.select" | "capture.http.delete" => {
             let args = HistorySelectionArgs {
                 session_id: call_required(operation, input, "session_id")?,
@@ -11705,6 +11742,12 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
             );
             let result: Value = api.delete_json(&path).await?;
             print_json_with_session(&result, session_id)
+        }
+        HistoryCommand::Unread(args) => {
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let path = session_query_path(UNREAD_HOSTS_PATH, Some(session_id));
+            let hosts: UnreadHosts = api.get_json(&path).await?;
+            print_session_read_json(&hosts, session_id)
         }
         HistoryCommand::List(args) => {
             let include_page = args.page;
@@ -24900,6 +24943,12 @@ mod tests {
                 vec!["event-log", "list", "--session-id", session, "--limit", "3"],
                 json!({"session_id":session,"limit":3}),
                 format!("/api/event-log?limit=3&session_id={session}"),
+            ),
+            (
+                "capture.http.unread",
+                vec!["capture", "http", "unread", "--session-id", session],
+                json!({"session_id":session}),
+                format!("/api/transactions/unread-hosts?session_id={session}"),
             ),
         ] {
             let mut argv = vec!["sniper-cli"];
