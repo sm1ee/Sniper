@@ -35,7 +35,7 @@ function fixture() {
     "renderEventLog", "escapeHtml",
   ], {
     state, els, URLSearchParams, EVENT_LOG_LIMIT: 500, BUTTON_PROGRESS_DELAY_MS: 180,
-    _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 3, _eventLogClearGeneration: 2,
+    renderEventLogNews() {}, _eventLogSeen: new Map(), _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 3, _eventLogClearGeneration: 2,
     workspaceLoaded: true, workspaceStateGeneration: 7, workspaceSaveDirty: false, workspaceSaveTimer: null,
     workspaceSaveInFlight: false, workspaceSaveLoopPromise: null, workspaceSaveConflictPending: false,
     wsTranscriptSaveTimer: null, sessionsLoadGeneration: 0, sessionsAppliedLoadGeneration: 0,

@@ -19,7 +19,7 @@ function fixture() {
     "renderEventLog", "escapeHtml", "mergeEventLogEntries",
   ], {
     closeScannerSettings() {},
-    state, els, session: "saved-session", EVENT_LOG_LIMIT: 500,
+    state, els, renderEventLogNews() {}, _eventLogSeen: new Map(), session: "saved-session", EVENT_LOG_LIMIT: 500,
     _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 0, _eventLogClearGeneration: 0,
     sanitizeActiveTool: value => value, scheduleUiSettingsSave() {},
     renderToolPanels() { panels.push(state.activeTool); },

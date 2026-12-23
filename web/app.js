@@ -718,6 +718,9 @@ let _websocketDetailGeneration = 0;
 let _eventLogLoadGeneration = 0;
 let _eventLogMutationGeneration = 0;
 let _eventLogClearGeneration = 0;
+// The time of the newest event each session's log had on screen. A window
+// starts it at what it finds: that is no news.
+const _eventLogSeen = new Map();
 let _websocketDetailPendingId = null;
 let _websocketDetailPendingSessionId = null;
 let _websocketDetailPendingPromise = null;
@@ -787,7 +790,7 @@ for (const id of `
   requestSearchMeta responseSearchMeta requestMrToggle responseMrToggle requestResponseResizer
   responseInspectorResizer detailTitle detailTags protocolStrip summaryList attributesCount
   requestHeaderCount responseHeaderCount requestHeadersBody responseHeadersBody inspectorContent
-  notesPanel notesCard displaySettingsModal
+  notesPanel notesCard loggerTab displaySettingsModal
   openDisplaySettingsButton closeDisplaySettingsButton applyDisplaySettingsButton
   resetDisplaySettingsButton displaySettingsLoadStatus retryDisplaySettingsButton
   displayThemeSelect displaySizeInput displayUiFontSelect displayMonoFontSelect
@@ -8843,6 +8846,7 @@ async function loadEventLog() {
     state.eventLog = mutationGeneration === _eventLogMutationGeneration
       ? entries.slice(0, EVENT_LOG_LIMIT)
       : mergeEventLogEntries(state.eventLog, entries);
+    if (!_eventLogSeen.has(sessionId)) _eventLogSeen.set(sessionId, Date.parse(state.eventLog[0]?.captured_at) || 0);
     renderEventLog();
   } catch (error) {
     if (!isCurrent()) return;
@@ -8883,6 +8887,25 @@ function mergeEventLogEntries(primaryEntries, fallbackEntries) {
     }
   }
   return merged;
+}
+
+// A dot on the Logger tab for a problem that came while the log was not on
+// screen. Info is no news.
+function renderEventLogNews() {
+  const sessionId = currentSessionId();
+  const time = (entry) => Date.parse(entry?.captured_at) || 0;
+  if (state.activeTool === "logger") {
+    _eventLogSeen.set(sessionId, Math.max(_eventLogSeen.get(sessionId) || 0, time(state.eventLog[0])));
+  }
+  const seen = _eventLogSeen.get(sessionId) ?? Infinity;
+  let level = "";
+  for (const entry of state.eventLog) {
+    if (time(entry) <= seen || level === "error") break;
+    if (entry.level === "error" || entry.level === "warn") level = entry.level;
+  }
+  els.loggerTab.classList.toggle("is-warning", level === "warn");
+  els.loggerTab.classList.toggle("is-error", level === "error");
+  els.loggerTab.title = level ? `New ${level === "warn" ? "warning" : "error"}` : "";
 }
 
 async function clearEventLog() {
@@ -9507,10 +9530,8 @@ function connectEvents() {
       return;
     }
     followMatchReplaceChange(event);
-    if (state.activeTool === "logger") {
-      if (!applyEventLogEvent(event)) {
-        loadEventLog().catch((error) => console.error(error));
-      }
+    if (!applyEventLogEvent(event) && state.activeTool === "logger") {
+      loadEventLog().catch((error) => console.error(error));
     }
   });
 
@@ -19279,6 +19300,7 @@ function parseReplayHttpVersionToken(token) {
 }
 
 function renderEventLog() {
+  renderEventLogNews();
   const markup = state.eventLog.length
     ? state.eventLog
         .map((entry) => `

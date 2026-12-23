@@ -20,7 +20,7 @@ function fixture(entries = []) {
   const state = { activeTool: "dashboard", eventLog: entries };
   const els = { eventLogTableBody: {} };
   const context = loadFunctions(["renderEventLog", "escapeHtml", "setActiveTool"], {
-    state, els, formatTimestamp: value => value,
+    state, els, renderEventLogNews() {}, formatTimestamp: value => value,
     sanitizeActiveTool: value => value, closeScannerSettings() {},
     invalidateFindingNavigation() {}, scheduleUiSettingsSave() {},
   });

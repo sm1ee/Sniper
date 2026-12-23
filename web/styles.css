@@ -1200,6 +1200,22 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   background: var(--point);
 }
 
+/* Something went wrong since the log was last open. */
+.main-tab:is(.is-warning, .is-error)::before {
+  position: absolute;
+  top: calc(50% - 9px);
+  right: 1px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warning);
+  content: "";
+}
+
+.main-tab.is-error::before {
+  background: var(--danger);
+}
+
 .workspace {
   grid-column: 2;
   grid-row: 2;
