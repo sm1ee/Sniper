@@ -8820,7 +8820,10 @@ function followMatchReplaceChange(event) {
 // After a refused save: reads the rules again, puts what is not saved yet on top
 // and says so. False where the refusal had another reason than newer rules.
 async function adoptNewerMatchReplaceRules(response, write) {
-  if (response.status !== 409 || !matchReplaceWriteIsCurrent(write)) return false;
+  if (response.status !== 409) return false;
+  // A later save of this window holds this change too, and speaks for both.
+  if (write.token !== state.matchReplaceSaveToken) return true;
+  if (!matchReplaceWriteIsCurrent(write)) return false;
   const read = await fetch(sessionQueryPath("/api/match-replace", write.owner.sessionId));
   if (!read.ok) return false;
   const rules = jsonArray(await read.json());

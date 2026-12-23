@@ -472,6 +472,17 @@ test('two switches refused over newer rules read them once and stay as set', asy
   f.on('c', false); const last = f.requests.at(-1).body;
   assert.deepEqual(last.rules.map(r => r.id), ['a', 'b', 'c'], 'a later switch goes by the newer rules');
 });
+// The second save holds the first change too. Its answer came first, and the
+// refusal of the first then met rules that were already read: an error over
+// two switches that were both saved.
+test('a switch refused after a later one was saved says nothing', async () => {
+  const f = fixture(['a', 'b'].map(id => rule({ id })), true);
+  f.on('a', false); f.on('b', false);
+  f.respond(1); await tick(); refuse(f, 0); await tick(); await tick();
+  assert.deepEqual(f.toasts, []); assert.equal(f.requests.length, 2, 'nothing to read');
+  assert.deepEqual(plain(f.state.matchReplaceSavedRules.map(r => r.enabled)), [false, false]);
+  assert.equal(f.state.matchReplaceDirty, false);
+});
 test('a refusal that is not about the rules says its own reason', async () => {
   const f = fixture(undefined, true); f.edit('Replace', 'mine');
   const saving = f.c.saveMatchReplaceRules(); refuse(f, 0); await tick(); f.respond(1);
