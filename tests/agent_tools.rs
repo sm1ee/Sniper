@@ -1161,6 +1161,31 @@ async fn every_operation_the_agent_is_offered_is_one_it_may_ask_for() {
     assert!(tried > 40, "{tried}");
 }
 
+// `sniper-cli` says no more than the status of some answers, and what it told
+// the agent was that the outcome is unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_person_skips_is_told_as_skipped() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    for (operation, input) in [
+        (
+            "session.rename",
+            json!({ "id": fixture.session, "name": "Other" }),
+        ),
+        ("capture.http.retention.set", json!({ "off": true })),
+        (
+            "capture.browser.set_share_sign_ins",
+            json!({ "enabled": true }),
+        ),
+    ] {
+        let call = json!({ "operation": operation, "input": input });
+        let (_, told) = fixture.asked(&tools, "action", call, Answer::Skip).await;
+        let told = format!("{told:?}");
+        assert!(told.contains("skipped"), "{operation}: {told}");
+        assert!(!told.contains("unknown"), "{operation}: {told}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_operation_shows_what_signs_in() {
     let fixture = Fixture::start().await;

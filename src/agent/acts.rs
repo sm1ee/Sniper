@@ -1286,11 +1286,12 @@ pub async fn read_act(
                 rest.remove("enabled");
                 rest.remove("acknowledged");
             }
-            match body["enabled"] == auto.enabled {
+            let rest = fields(&rest);
+            match body["enabled"] == auto.enabled && !rest.is_empty() {
                 true => plain("Change Auto scan?", "Apply", "Changed Auto scan"),
                 false => switch("Auto scan", body),
             }
-            .detail(fields(&rest))
+            .detail(rest)
             .on("scan")
             .risky()
         }

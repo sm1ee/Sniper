@@ -3728,6 +3728,7 @@ fn api_client_builder() -> reqwest::ClientBuilder {
     };
     say("x-sniper-actor", actor);
     say("x-sniper-agent", env::var(mcp::TOKEN_ENV).ok());
+    say("x-sniper-agent-call", env::var(mcp::CALL_ENV).ok());
     reqwest::Client::builder()
         .no_proxy()
         .default_headers(headers)

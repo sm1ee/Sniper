@@ -27,6 +27,8 @@ mod actions;
 
 /// Names the run on every call this process makes.
 pub(super) const TOKEN_ENV: &str = "SNIPER_AGENT_TOKEN";
+/// Names the operation a process of ours carries out.
+pub(super) const CALL_ENV: &str = "SNIPER_AGENT_CALL";
 
 /// Begins what stands for a value the agent does not see. The number after it
 /// is the value's, so the agent can tell one sign-in from another. Left in a

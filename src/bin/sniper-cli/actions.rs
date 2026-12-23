@@ -883,7 +883,9 @@ impl Tools {
         let program = env::current_exe().context("sniper-cli cannot find itself")?;
         let mut command = tokio::process::Command::new(program);
         let input = input.to_string();
+        let call = Uuid::new_v4().simple().to_string();
         command
+            .env(super::mcp::CALL_ENV, &call)
             .args(["--api", &self.api.base_url, "--yes", "--output", "compact"])
             .args(["call", operation, "--input"])
             .arg(match content.is_some() {
@@ -903,11 +905,18 @@ impl Tools {
             let _ = stdin.write_all(content.unwrap_or(input).as_bytes()).await;
         }
         let output = child.wait_with_output().await?;
-        let answer = [&output.stdout, &output.stderr]
+        let mut answer = [&output.stdout, &output.stderr]
             .into_iter()
             .find_map(|text| serde_json::from_slice::<Value>(text).ok());
+        if let Some(answer) = answer.as_mut().filter(|answer| answer["ok"] == true) {
+            return Ok(answer["data"].take());
+        }
+        // Several operations say the status of the answer and not what it said.
+        let refused = format!("/api/agent/refused/{call}");
+        if let Ok(Some(why)) = self.api.get_json::<Option<String>>(&refused).await {
+            bail!(why);
+        }
         match answer {
-            Some(mut answer) if answer["ok"] == true => Ok(answer["data"].take()),
             Some(answer) => bail!(
                 "{}",
                 answer["error"]["message"]

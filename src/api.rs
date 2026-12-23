@@ -738,6 +738,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/agent/ask", post(agent_ask))
         .route("/api/agent/step", post(agent_step))
         .route("/api/agent/hidden", post(agent_hidden))
+        .route("/api/agent/refused/:call", get(agent_refused))
         .fallback(any(spa_or_api_not_found))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -931,7 +932,13 @@ async fn agent_run_guard(
     };
     let act = match allow_act(&state, &token, session, &parts, &body).await {
         Ok(act) => act,
-        Err(why) => return (StatusCode::FORBIDDEN, why).into_response(),
+        Err(why) => {
+            let call = parts.headers.get(crate::agent::CALL_HEADER);
+            if let Some(call) = call.and_then(|call| call.to_str().ok()) {
+                state.agents.refused(&token, call, &why);
+            }
+            return (StatusCode::FORBIDDEN, why).into_response();
+        }
     };
     let starts: Option<fn(Uuid) -> Job> = match parts.uri.path() {
         "/api/fuzzer/attacks" => Some(Job::Attack),
@@ -9043,6 +9050,16 @@ async fn agent_ask(
 #[derive(Debug, Deserialize)]
 struct AgentHiddenPayload {
     text: String,
+}
+
+/// Why an operation of the run was refused; `null` when it was not.
+async fn agent_refused(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(call): Path<String>,
+) -> Response {
+    let why = agent_token(&headers).and_then(|token| state.agents.why_refused(token, &call));
+    Json(why).into_response()
 }
 
 /// What a text has of the values the session's requests sign in with, for the

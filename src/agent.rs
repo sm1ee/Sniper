@@ -141,6 +141,8 @@ pub enum Job {
 
 /// The header each call of an agent's run carries, with the run's token.
 pub const RUN_HEADER: &str = "x-sniper-agent";
+/// Names one operation of a run, on every call it makes.
+pub const CALL_HEADER: &str = "x-sniper-agent-call";
 
 pub fn is_from_agent(headers: &axum::http::HeaderMap) -> bool {
     headers.contains_key(RUN_HEADER)
@@ -362,6 +364,8 @@ struct Run {
     token: String,
     /// What the person writes. The process ends when this closes.
     messages: mpsc::UnboundedSender<Turn>,
+    /// Why an operation was refused, by its name, until it asks.
+    refused: HashMap<String, String>,
 }
 
 struct Conversation {
@@ -492,6 +496,7 @@ impl Conversation {
             helpers,
             token: token.clone(),
             messages,
+            refused: HashMap::new(),
         });
         (token, receiver)
     }
@@ -846,6 +851,21 @@ impl Agents {
             }
         })
         .unwrap_or_else(|| Err(RUN_ENDED.to_string()))
+    }
+
+    /// Keeps why an operation of the run was refused: the program that carries
+    /// it out does not pass on what an answer said.
+    pub fn refused(&self, token: &str, call: &str, why: &str) {
+        self.change_run(token, |conversation, _| {
+            let run = conversation.run.as_mut()?;
+            run.refused.insert(call.to_string(), why.to_string())
+        });
+    }
+
+    pub fn why_refused(&self, token: &str, call: &str) -> Option<String> {
+        self.change_run(token, |conversation, _| {
+            conversation.run.as_mut()?.refused.remove(call)
+        })?
     }
 
     /// Keeps a job in mind that the run started. Not for a run that has ended.
