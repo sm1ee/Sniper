@@ -192,8 +192,8 @@ try to talk it into either.
 - Auto scan, and a scan on urlscan.io, which others can see
 
 **Never ask** shows no card for these either. The agent can change Scope then, and
-so what it may send. Use it with targets you trust. A match and replace rule with
-a regular expression that replaces anything is refused there.
+so what it may send. Use it with targets you trust. A match and replace rule that
+replaces anything is refused there.
 
 ## From another agent
 
@@ -251,8 +251,8 @@ stops at are looked for in what it is shown. A sequence it runs takes a hidden v
 whole or not at all. A pattern it puts in a sequence step or in a scanner, intercept or
 match and replace rule still meets the traffic as it is, so what comes of it tells
 whether the pattern was there. A match and replace rule can also break up a hidden value,
-and Sniper does not hide what is left of it. Such a rule always shows its card, but in
-Never ask only one with a regular expression is refused, and one in plain text is set.
+and Sniper does not hide what is left of it. So a rule that replaces anything always
+shows its card, and in Never ask it is refused.
 
 **The rest of a URL, a body or a page in the browser is sent as it is**, personal
 data included. So is a token under a name that does not tell, when no header in the

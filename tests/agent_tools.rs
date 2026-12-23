@@ -3630,7 +3630,7 @@ async fn a_saved_value_stays_at_its_host_in_the_browser_too() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pattern_that_replaces_is_not_set_without_the_person() {
+async fn a_rule_that_replaces_is_not_set_without_the_person() {
     let fixture = Fixture::start().await;
     let (tools, _messages) = fixture.agent();
     let rule = |search: &str, replace: &str, regex: bool| {
@@ -3653,16 +3653,19 @@ async fn a_pattern_that_replaces_is_not_set_without_the_person() {
     };
     // The first leaves the other half of a value, with no name beside it.
     let patterns = [
-        ("session=.{16}", ""),
-        ("session=(.{16})", "note $1 session=$1"),
-        ("price: .", "$$1"),
+        ("session=.{16}", "", true),
+        ("session=(.{16})", "note $1 session=$1", true),
+        ("price: .", "$$1", true),
+        // Plain text takes the name away or breaks a value up just as well.
+        ("session=", "note ", false),
+        ("0", "0-", false),
     ];
     // Every card is one of its own, in each mode that has one.
     for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
         fixture.state.agents.set_mode(fixture.session, mode);
         for answer in [Answer::SendAndStopAsking, Answer::Skip] {
-            let (search, replace) = patterns[0];
-            let rules = set(json!([rule(search, replace, true)]));
+            let (search, replace, regex) = patterns[0];
+            let rules = set(json!([rule(search, replace, regex)]));
             let (_, told) = fixture.asked(&tools, "action", rules, answer).await;
             assert_eq!(told.is_ok(), count().await == 1, "{mode:?}");
             fixture
@@ -3676,19 +3679,19 @@ async fn a_pattern_that_replaces_is_not_set_without_the_person() {
     }
 
     fixture.state.agents.set_mode(fixture.session, Mode::Never);
-    let plain = || rule("X-Old", "X-New", false);
-    for (search, replace) in patterns {
-        let rules = set(json!([plain(), rule(search, replace, true)]));
+    for (search, replace, regex) in patterns {
+        let rules = set(json!([rule(search, replace, regex)]));
         let told = tools.call("action", rules).await.expect_err(replace);
-        let why = "In Never ask no rule with a regular expression may replace anything: use \
-                   plain text, or ask the person to make the rule.";
+        let why = "In Never ask no rule may replace anything: ask the person to make the rule.";
         assert!(told.contains(why), "{replace}: {told}");
         assert_eq!(count().await, 0, "{replace}");
     }
     let mut noted = rule("price: .", "", true);
     noted["annotation_only_enabled"] = json!(true);
     noted["annotation_note"] = json!("A price");
-    for rules in [json!([rule("price", "$1", false)]), json!([noted])] {
+    let mut off = rule("price", "cost", false);
+    off["enabled"] = json!(false);
+    for rules in [json!([noted]), json!([off])] {
         tools
             .call("action", set(rules.clone()))
             .await
@@ -3702,7 +3705,7 @@ async fn a_pattern_that_replaces_is_not_set_without_the_person() {
     let done = fixture.post("/api/match-replace", &person).await;
     assert!(done.status().is_success());
     tools
-        .call("action", set(json!([theirs, plain()])))
+        .call("action", set(json!([theirs, noted])))
         .await
         .unwrap();
     assert_eq!(count().await, 2);
@@ -3713,10 +3716,7 @@ async fn a_pattern_that_replaces_is_not_set_without_the_person() {
         .call("action", set(json!([theirs])))
         .await
         .unwrap_err();
-    assert!(
-        told.contains("In Never ask no rule with a regular expression"),
-        "{told}"
-    );
+    assert!(told.contains("In Never ask no rule may replace"), "{told}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

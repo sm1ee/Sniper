@@ -1487,15 +1487,14 @@ pub async fn read_act(
             .detail(detail)
             .on("replace")
             .risky();
-            // A pattern can leave a piece of what is hidden from the agent, which
-            // reads as any other text.
+            // A rule can leave a piece of what is hidden from the agent, or put
+            // something into the middle of it, and that reads as any other text.
             let had: Vec<_> = now.iter().map(|rule| json!(rule)).collect();
-            let replaces = next.iter().any(|rule| {
-                rule.regex && rule.replacement_enabled() && !had.contains(&json!(rule))
-            });
+            let replaces = next
+                .iter()
+                .any(|rule| rule.replacement_enabled() && !had.contains(&json!(rule)));
             act.needs_person = replaces.then_some(
-                "In Never ask no rule with a regular expression may replace anything: use plain \
-                 text, or ask the person to make the rule.",
+                "In Never ask no rule may replace anything: ask the person to make the rule.",
             );
             act
         }
