@@ -200,7 +200,7 @@ impl RuntimeSettingsSnapshot {
     /// What differs from `previous`, in the words of the settings screen. Only
     /// a switch's side and a list's length: the values can hold a password.
     pub fn changes_from(&self, previous: &Self) -> String {
-        const SAID: [(&str, &str); 14] = [
+        const SAID: [(&str, &str); 16] = [
             ("intercept_enabled", "Intercept requests"),
             ("intercept_scope_only", "Intercept in scope only"),
             ("http_capture_enabled", "Capture HTTP"),
@@ -218,6 +218,8 @@ impl RuntimeSettingsSnapshot {
             ("oast_enabled", "OAST"),
             ("oast_provider", "OAST provider"),
             ("oast_server_url", "OAST server"),
+            ("oast_token", "OAST token"),
+            ("oast_polling_interval_secs", "OAST polling interval"),
         ];
         let values = |runtime: &Self| serde_json::to_value(runtime).unwrap_or_default();
         let (old, new) = (values(previous), values(self));
@@ -725,6 +727,13 @@ mod tests {
         assert_eq!(
             said,
             "Intercept requests: on · In scope: 2 listed · Proxy chain changed"
+        );
+        let mut after = before.clone();
+        after.oast_token = "hunter2".into();
+        after.oast_polling_interval_secs += 1;
+        assert_eq!(
+            after.changes_from(&before),
+            "OAST token changed · OAST polling interval changed"
         );
     }
 
