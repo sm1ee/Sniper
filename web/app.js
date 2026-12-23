@@ -37916,6 +37916,10 @@ function createBaseExtensions(options = {}) {
     exts.push(CM.EditorState.readOnly.of(true));
     // Keep editable:true so text selection and native copy work.
     // readOnly prevents actual edits while allowing cursor placement.
+    // Select all and the jumps to either end: the browser's own know only the
+    // lines that are drawn.
+    const wholeText = ["Mod-a", "Mod-Home", "Mod-End", "Cmd-ArrowUp", "Cmd-ArrowDown"];
+    exts.push(CM.keymap.of(CM.defaultKeymap.filter(({ key, mac }) => wholeText.includes(key || mac))));
     // Cmd+C with no selection → copy current line
     exts.push(CM.keymap.of([{
       key: "Mod-c",

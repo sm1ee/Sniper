@@ -20,6 +20,27 @@ test("an editor leaves the app's chords to the app", () => {
   assert.deepEqual(keys.filter((key) => ["Mod-Enter", "Mod-i", "Mod-r", "Mod-k", "Mod-1"].includes(key)), []);
 });
 
+// The browser's own Select all takes the lines that are drawn: Cmd+C then gave
+// 342 characters of a body of 48,889.
+test("Cmd+A takes all of a read-only pane, drawn or not", () => {
+  const { CM } = bundle;
+  const c = loadFunctions(["createBaseExtensions"], { CM, sniperCMTheme: [] });
+  const view = {
+    state: CM.EditorState.create({ doc: "line\n".repeat(5000), extensions: c.createBaseExtensions({ readOnly: true }) }),
+    dispatch: (change) => { view.state = change.state || view.state.update(change).state; },
+  };
+  const keys = Array.from(view.state.facet(CM.keymap)).flatMap((list) => Array.from(list));
+  const press = (name) => {
+    assert.equal(keys.find(({ key, mac }) => (key || mac) === name)?.run(view), true, name);
+    const { from, to } = view.state.selection.main;
+    return [from, to];
+  };
+  assert.deepEqual(press("Mod-a"), [0, 25000]);
+  assert.deepEqual(press("Cmd-ArrowUp"), [0, 0]);
+  assert.deepEqual(press("Cmd-ArrowDown"), [25000, 25000]);
+  assert.ok(!keys.some(({ key }) => key === "Enter" || key === "Ctrl-f"), "nothing else is taken from the page");
+});
+
 function replay(tab) {
   const marker = appSource.indexOf("    // Cmd+Enter sends the request of the open Replay tab");
   assert.ok(marker > 0, "missing shortcut block");
