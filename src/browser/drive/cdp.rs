@@ -1840,9 +1840,35 @@ mod tests {
   <div style="position: absolute; inset: 0; background: white">Cookies</div>
 </div>
 <iframe title="Chat" src="/chat"></iframe>
+<input aria-label="Count" type="number" value="5" oninput="say('Count ' + this.value)">
+<div contenteditable="true" oninput="say(this.innerText.trim())"><p><br></p></div>
+<label style="display: inline-flex">
+  <input type="checkbox" onchange="say(this.checked ? 'News is on' : 'News is off')"
+    style="position: absolute; width: 1px; height: 1px; margin: -1px; clip: rect(0, 0, 0, 0)">
+  <span style="width: 40px; background: gray"></span>News
+</label>
+<button onclick="open('/popup', '', 'width=300,height=200')">Sign in</button>
+<a href="/slow" target="_blank">Slow</a>
+<button>Before</button>
+<div role="button" aria-label="Card" style="width: 200px">
+  <iframe src="OTHER/pay" style="width: 200px; height: 80px"></iframe>
+</div>
 <div style="height: 3000px"></div>
 <button onclick="say('Far down')">Bottom</button>
-<script>function say(text) { document.getElementById("said").textContent = text; }</script>"#;
+<div id="shut" role="button" aria-label="Captcha" style="width: 200px"></div>
+<p id="half"></p>
+<script>
+function say(text) { document.getElementById("said").textContent = text; }
+document.getElementById("shut").attachShadow({ mode: "closed" }).innerHTML =
+  '<iframe src="OTHER/pay" style="width: 200px; height: 80px"></iframe>';
+document.getElementById("half").textContent = "Half of \ud83d";
+</script>"#;
+    /// A frame of another site, which tells its server of each click and key.
+    const PAY: &str = r#"<body style="margin: 0"><button style="width: 100%; height: 80px"
+onclick="fetch('/used')" onkeydown="fetch('/used')">Pay</button>"#;
+    const POPUP: &str = r#"<button onclick="opener.say('Signed in'); close()">Allow</button>"#;
+    const DRAFT: &str = r#"<button>Edit</button>
+<script>addEventListener("beforeunload", (event) => event.preventDefault());</script>"#;
 
     struct Real {
         endpoint: String,
@@ -1873,8 +1899,29 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let site = format!("http://{}", listener.local_addr().unwrap());
         let chat = "<button onclick=\"parent.say('Said in the chat')\">Send</button>";
+        let used = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = used.clone();
+        let count = move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {}
+        };
+        let pays = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Another name, so that it is another site and has a process of its own.
+        let other = format!("http://localhost:{}", pays.local_addr().unwrap().port());
+        let pay = axum::Router::new()
+            .route("/pay", get(|| async { Html(PAY) }))
+            .route("/used", get(count));
+        tokio::spawn(async move { axum::serve(pays, pay).await.unwrap() });
+        let orders = PAGE.replace("OTHER", &other);
+        let slow = || async {
+            sleep(Duration::from_secs(2)).await;
+            Html("<p>Here after a while</p>")
+        };
         let app = axum::Router::new()
-            .route("/", get(|| async { Html(PAGE) }))
+            .route("/", get(move || async move { Html(orders) }))
+            .route("/slow", get(slow))
+            .route("/popup", get(|| async { Html(POPUP) }))
+            .route("/draft", get(|| async { Html(DRAFT) }))
             .route("/chat", get(move || async move { Html(chat) }))
             .route("/help", get(|| async { Html("<p>How to order</p>") }));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1972,6 +2019,42 @@ mod tests {
         let why = outcome.failed.unwrap();
         assert!(why.contains("covered by div “Cookies”"), "{why}");
 
+        assert!(page.text.contains("= \"5\""), "{}", page.text);
+        assert!(page.text.contains("Half of \u{fffd}"), "{}", page.text);
+        let steps = [wrote(mark(&page, "Count"), "7")];
+        done(real.does(&steps).await, "Count 7");
+        let editor = page.text.split_once("textbox @").unwrap().1;
+        let editor = editor.lines().next().unwrap().parse().unwrap();
+        done(real.does(&[wrote(editor, "A note")]).await, "\"A note\"");
+        for says in ["News is on", "News is off"] {
+            done(real.does(&[click(mark(&page, "News"))]).await, says);
+        }
+
+        // Nothing goes into a frame of another site, wherever it stands.
+        for (name, why) in [
+            ("Card", "covered by a frame of another site"),
+            ("Captcha", IN_A_FRAME),
+        ] {
+            let (outcome, _) = real.does(&[click(mark(&page, name))]).await;
+            let failed = outcome.failed.unwrap();
+            assert!(failed.contains(why), "{name}: {failed}");
+        }
+        for name in ["Before", "Bottom"] {
+            let press = |key, target| Step::Press {
+                key,
+                target,
+                accept: false,
+            };
+            let steps = [press("Tab", Some(mark(&page, name))), press("Enter", None)];
+            let (outcome, _) = real.does(&steps).await;
+            assert_eq!(
+                (outcome.done, outcome.failed.as_deref()),
+                (1, Some(IN_A_FRAME)),
+                "{name}"
+            );
+        }
+        assert_eq!(used.load(std::sync::atomic::Ordering::SeqCst), 0);
+
         // The address changes and the page stays, so its marks do too.
         let steps = [click(mark(&page, "Order 7")), click(mark(&page, "Save"))];
         let (_, page) = done(real.does(&steps).await, "|other|");
@@ -1983,7 +2066,22 @@ mod tests {
         );
         assert_eq!(outcome.notes, ["It opened in a new tab."]);
         assert_eq!(page.url, format!("{site}/help"));
+        let (_, page) = done(real.does(&[Step::Close]).await, "Your orders");
+
+        let steps = [click(mark(&page, "Slow"))];
+        done(real.does(&steps).await, "Here after a while");
         done(real.does(&[Step::Close]).await, "Your orders");
+        let (_, popup) = done(real.does(&[click(mark(&page, "Sign in"))]).await, "Allow");
+        let steps = [click(mark(&popup, "Allow"))];
+        let (outcome, _) = done(real.does(&steps).await, "Signed in");
+        assert_eq!(outcome.notes, ["The tab closed itself."]);
+
+        let steps = [goto(&format!("{site}/draft"))];
+        let (_, draft) = done(real.does(&steps).await, "Edit");
+        // A browser asks only where somebody has used the page.
+        let steps = [click(mark(&draft, "Edit")), goto(&site)];
+        let (outcome, _) = done(real.does(&steps).await, "Your orders");
+        assert_eq!(outcome.notes, ["The page asked before it was left."]);
 
         let steps = [
             goto(&format!("{site}/help")),
