@@ -326,6 +326,9 @@ pub fn origin(url: &str) -> Option<String> {
     site.then(|| url.origin().ascii_serialization())
 }
 
+/// What can stand around a mark in ego's text.
+const BRACKETS: &[char] = &['[', ']', '(', ')', ','];
+
 /// A page as the agent was shown it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Page {
@@ -358,6 +361,19 @@ pub struct Marked {
     pub password: bool,
 }
 
+impl Tab {
+    #[cfg(test)]
+    pub(crate) fn made_up(number: usize, url: &str) -> Self {
+        Self {
+            number,
+            title: String::new(),
+            url: url.to_string(),
+            current: number == 1,
+            id: format!("T{number}"),
+        }
+    }
+}
+
 impl Page {
     #[cfg(test)]
     pub(crate) fn made_up(url: &str, text: &str) -> Self {
@@ -384,12 +400,13 @@ impl Page {
 
     pub fn marked(&self, target: u64) -> Option<Marked> {
         let marks = [format!("@{target}"), format!("ref={target}")];
+        // A word of its own: the address of a link can have `/@21/` in it.
         let has = |text: &str| {
-            let mut found = marks.iter().flat_map(|mark| text.match_indices(&**mark));
-            found.any(|(at, mark)| {
-                let goes_on = |next: Option<char>| next.is_some_and(char::is_alphanumeric);
-                !goes_on(text[..at].chars().next_back())
-                    && !goes_on(text[at + mark.len()..].chars().next())
+            let mut words = text.split_whitespace();
+            words.any(|word| {
+                marks
+                    .iter()
+                    .any(|mark| *mark == word.trim_matches(BRACKETS))
             })
         };
         // What is in quotes the page wrote, so a mark there stands for nothing.
@@ -787,6 +804,20 @@ mod tests {
         assert!(marked(24).password && marked(25).password);
         assert!(!marked(23).password);
         assert_eq!(page.marked(2), None);
+
+        // Nor does an address, which anybody can choose who may post a link.
+        let page = Page::made_up(
+            "https://shop.example.com/",
+            r#"link "See the offer" @31 https://evil.example.com/@55/@56?ref=40
+  text "or" @55x
+  button "Delete account" @55
+  textbox "Password" @56 = (0 characters)
+  button "Pay now" [disabled, ref=40]"#,
+        );
+        let marked = |target| page.marked(target).unwrap();
+        assert_eq!(&*marked(55).name, "Delete account");
+        assert_eq!((&*marked(56).name, marked(56).password), ("Password", true));
+        assert_eq!((&*marked(40).name, marked(40).leads_to), ("Pay now", None));
 
         // ego's own form is not documented, so several are read.
         let page = Page::made_up(
