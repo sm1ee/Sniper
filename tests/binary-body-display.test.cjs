@@ -24,5 +24,5 @@ test("a small binary body shows all of itself", () => {
 test("a body cut at the preview limit gets both notices", () => {
   const bytes = Buffer.alloc(200 * 1024, 0x42);
   const shown = c.renderBody({ body_preview: base64(bytes), body_encoding: "base64", body_size: 9 * 1024 * 1024, preview_truncated: true });
-  assert.ok(shown.endsWith("\n\n[first 64 KB of 9.0 MB shown; Hex shows every byte]\n\n[preview truncated]"), shown.slice(-120));
+  assert.ok(shown.endsWith("\n\n[first 64 KB of 9.0 MB shown; Hex shows every byte]\n\n[body incomplete]"), shown.slice(-120));
 });

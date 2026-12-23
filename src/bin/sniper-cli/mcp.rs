@@ -986,7 +986,7 @@ impl Tools {
             .await?;
         text += &format!("\n{body}");
         if response.preview_truncated {
-            text += "\n[Sniper kept no more of this body.]";
+            text += "\n[Sniper has no more of this body.]";
         }
         Ok(text)
     }

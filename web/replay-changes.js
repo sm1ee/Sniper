@@ -16,7 +16,7 @@
   }
 
   function countLabel({ real, stopped }) {
-    if (!real) return "No changes";
+    if (!real && !stopped) return "No changes";
     return `${real.toLocaleString()}${stopped ? "+" : ""} ${real === 1 && !stopped ? "change" : "changes"}`;
   }
 

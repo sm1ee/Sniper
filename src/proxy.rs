@@ -7496,6 +7496,12 @@ impl StreamedRecordContext {
         notes.extend(annotations.notes);
         let mut record = self.build_record(preview, body_size, notes);
         record.color_tag = annotations.color.or(record.color_tag);
+        for response in [&mut record.response, &mut record.original_response]
+            .into_iter()
+            .flatten()
+        {
+            response.preview_truncated |= !complete;
+        }
         if let Some(record_id) = self.record_id {
             if update_transaction_record_quiet(
                 &self.state,
@@ -8040,11 +8046,13 @@ async fn finish_buffered_http_exchange(
                     )
                     .await;
             }
-            let original_response_capture = MessageRecord::from_headers_and_body(
+            let mut original_response_capture = MessageRecord::from_headers_and_body(
                 &response_headers,
                 response_bytes.as_ref(),
                 state.config.body_preview_bytes,
             );
+            // A part is no whole body for what compares, searches or scans it.
+            original_response_capture.preview_truncated |= cut.is_some();
             let applied_response = match_replace::apply_response_rules_with_bodyless(
                 response_headers,
                 response_bytes,
@@ -8068,11 +8076,12 @@ async fn finish_buffered_http_exchange(
             }
             notes.extend(applied_response.notes.clone());
             notes.extend(applied_response.annotations.notes.clone());
-            let response_capture = MessageRecord::from_headers_and_body(
+            let mut response_capture = MessageRecord::from_headers_and_body(
                 &applied_response.headers,
                 applied_response.body.as_ref(),
                 state.config.body_preview_bytes,
             );
+            response_capture.preview_truncated |= cut.is_some();
             ExecutedExchange {
                 record: with_auto_color(
                     meta.into_record(

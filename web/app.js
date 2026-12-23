@@ -17089,7 +17089,7 @@ function renderResponsePreview({ view, editor, search }, active, subject) {
     return element;
   };
   if (model.truncated) {
-    banner("The body was cut at the preview limit, so this may be incomplete.");
+    banner("Part of the body is missing, so this may be incomplete.");
   }
   if (model.note !== undefined) {
     if (model.note) {
@@ -19899,7 +19899,7 @@ function replayHexPageText(target, tab) {
       const body = replayHexTextSource(message.body_preview, encoding);
       if (!body) notice = "\n\n[Invalid base64 preview; body bytes unavailable]";
       else if (body.length) parts.push(replayHexTextSource("\n\n"), body);
-      if (message.preview_truncated) notice += "\n\n[preview truncated]";
+      if (message.preview_truncated) notice += "\n\n[body incomplete]";
     } else parts.push(replayHexTextSource(buildRawResponse(record)));
     page = pages[target] = { tab, session, generation, draft, encoding, bytes, record, message, head, truncated: !!message?.preview_truncated, parts, notice, index: 0,
       size: 4096, total: parts.reduce((sum, part) => sum + part.length, 0) };
@@ -31514,7 +31514,7 @@ function buildPacketMessagePresentation(message, side) {
   if (!body.available) notice = [notice, "Body unavailable"].filter(Boolean).join(" · ");
   else if (body.body_encoding === "base64") notice = [notice, "Binary preview"].filter(Boolean).join(" · ");
   else if (body.body_preview.length) text += `\n\n${packetDisplayText(body.body_preview)}`;
-  if (body.preview_truncated) notice = [notice, "Captured preview is truncated"].filter(Boolean).join(" · ");
+  if (body.preview_truncated) notice = [notice, "Captured body is incomplete"].filter(Boolean).join(" · ");
   return { text, head, notice, headerValues };
 }
 
@@ -31772,7 +31772,7 @@ function renderBody(message) {
   }
 
   return message.preview_truncated
-    ? `${body}${body ? "\n\n" : ""}[preview truncated]`
+    ? `${body}${body ? "\n\n" : ""}[body incomplete]`
     : body;
 }
 
@@ -31787,7 +31787,7 @@ function buildMessageHexPresentation(target, record, fallbackText) {
     text = toHexDump(fallbackText);
   }
   // The notice describes the capture; it must never become apparent body bytes.
-  return message?.preview_truncated ? `${text}\n\n[preview truncated]` : text;
+  return message?.preview_truncated ? `${text}\n\n[body incomplete]` : text;
 }
 
 function toHexDumpFromHttpParts(head, message) {
@@ -32002,7 +32002,7 @@ function prettyFormat(text, message, { jsonLines = true } = {}) {
   // as captured.
   const markup = contentType.includes("html") ? "html" : contentType.includes("xml") ? "xml" : "";
   if (markup) {
-    const notice = "\n\n[preview truncated]";
+    const notice = "\n\n[body incomplete]";
     const cut = body.endsWith(notice);
     const source = cut ? body.slice(0, -notice.length) : body;
     return `${head}${divider}${prettyMarkup(source, { xml: markup === "xml" })}${cut ? notice : ""}`;
@@ -33753,7 +33753,7 @@ function highlightBodyLine(line, mode = "plain") {
     return escapeHtml(line) || "&nbsp;";
   }
 
-  if (trimmed === "[preview truncated]" || (mode === "plain" && /^\[[a-z][a-z0-9\s.:-]*\]$/i.test(trimmed))) {
+  if (["[preview truncated]", "[body incomplete]"].includes(trimmed) || (mode === "plain" && /^\[[a-z][a-z0-9\s.:-]*\]$/i.test(trimmed))) {
     return `<span class="token-meta">${escapeHtml(line)}</span>`;
   }
 
@@ -38220,7 +38220,7 @@ function copyMessageContentForRecord(record, format, { isCurrent = () => true } 
   } else if (part === "body") {
     text = message.body_preview || "";
     if (message.preview_truncated) {
-      text = `${text}\n\n[preview truncated]`;
+      text = `${text}\n\n[body incomplete]`;
     }
   } else {
     text = side === "request" ? buildRawRequest(record) : buildRawResponse(record);

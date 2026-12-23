@@ -31,7 +31,7 @@ for (const target of ["request", "response"]) {
         assert.deepEqual(hexBytes(view), Array.from(Buffer.from(head)), "the explanatory placeholder must not become body bytes");
         assert.match(view, /invalid base64 preview.*body bytes unavailable/i);
         assert.match(c.renderHexHtml(view), /invalid base64 preview.*body bytes unavailable/i);
-        assert.equal(view.match(/\[preview truncated\]/g)?.length || 0, truncated ? 1 : 0);
+        assert.equal(view.match(/\[body incomplete\]/g)?.length || 0, truncated ? 1 : 0);
         assert.equal(JSON.stringify(saved), before, "display must not modify the saved fixture");
       });
     }

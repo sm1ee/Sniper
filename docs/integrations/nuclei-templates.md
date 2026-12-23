@@ -268,9 +268,9 @@ is left for whoever runs it (`username: '{{username}}'`) is not sent.
   the bare host.
 
 A passive matcher reads at most 2 MiB of a body, a scan's at most 10 MiB. If a
-body was truncated, a template whose result the missing bytes could change (a
-negated body matcher, a size, an expression that reads the body) skips that
-response.
+body was truncated or broke off, a template whose result the missing bytes could
+change (a negated body matcher, a size, an expression that reads the body) skips
+that response.
 
 On release v10.5.0, 2,086 of 11,698 HTTP templates can run passively and 9,784
 can be sent by a manual or auto scan, 446 of them out-of-band.

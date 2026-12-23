@@ -237,15 +237,15 @@ test('request and response Hex keep truncation notices outside both text and bin
         const head = target === 'request' ? c.buildRawRequestHead(r) : c.buildRawResponseHead(r);
         const expected = Buffer.concat([Buffer.from(head), ...(bytes.length ? [Buffer.from('\n\n'), bytes] : [])]);
         assert.deepEqual(bytesFromHex(view), Array.from(expected));
-        assert.equal(view.match(/\[preview truncated\]/g)?.length, 1);
-        assert.ok(visibleText(c.renderHexHtml(view)).endsWith('[preview truncated]'));
+        assert.equal(view.match(/\[body incomplete\]/g)?.length, 1);
+        assert.ok(visibleText(c.renderHexHtml(view)).endsWith('[body incomplete]'));
       } finally { state.messageViews[target] = 'pretty'; }
     }
   }
 });
 test('complete Hex does not acquire a truncation notice', () => {
   const r = record('abc', { content_type: 'text/plain' });
-  assert.doesNotMatch(c.buildMessageHexPresentation('response', r, c.buildRawResponse(r)), /preview truncated/);
+  assert.doesNotMatch(c.buildMessageHexPresentation('response', r, c.buildRawResponse(r)), /body incomplete/);
 });
 test('CodeMirror Hex decorations leave the standalone notice untouched', () => {
   const h = loadFunctions(['buildHexDecorations'], { CM: { Decoration: {
@@ -253,7 +253,7 @@ test('CodeMirror Hex decorations leave the standalone notice untouched', () => {
     mark: () => ({ range: (from, to) => ({ from, to }) }),
   } } });
   const dump = c.toHexDump('abc');
-  const text = `${dump}\n\n[preview truncated]`;
+  const text = `${dump}\n\n[body incomplete]`;
   const ranges = h.buildHexDecorations({ state: { doc: { toString: () => text } } });
   assert.ok(ranges.length > 0);
   assert.ok(ranges.every(range => range.to <= dump.length));

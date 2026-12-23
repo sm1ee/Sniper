@@ -12,7 +12,7 @@
   const ZOOM_LIMITS = Object.freeze({ min: 0.1, max: 2, step: 0.1 });
   const BODY_REFERENCE_LIMITS = Object.freeze({ scan_bytes: 262144, serialized_row_bytes: 2097152, origins: 100, candidates: 4096, candidate_bytes: 4096, offsets_per_origin: 5 });
   const BODY_REFERENCE_REASONS = {
-    capture_preview_truncated: "Capture preview is truncated", scan_prefix_truncated: "Scan prefix limit reached",
+    capture_preview_truncated: "Captured body is incomplete", scan_prefix_truncated: "Scan prefix limit reached",
     candidate_limit: "URL candidate limit reached", candidate_bytes: "An oversized URL candidate was skipped",
     origin_limit: "Origin output limit reached", offset_limit: "Offset output limit reached",
     inactive_session: "Bodies are read only in the session the proxy records into", invalid_evidence_id: "Evidence token is invalid",

@@ -1344,7 +1344,10 @@ async fn a_client_gets_all_that_came_of_an_answer_that_was_cut_off() {
     }
     for row in rows(&state, 80).await {
         assert_eq!(row.status, Some(200));
-        assert_eq!(row.response.as_ref().unwrap().body_preview, "only this");
+        let response = row.response.as_ref().unwrap();
+        assert_eq!(response.body_preview, "only this");
+        // What asks for a whole body goes by this.
+        assert!(response.preview_truncated, "{:?}", row.notes);
     }
     handle.abort();
 }

@@ -4,7 +4,7 @@
   const MAX_BYTES = 1024 * 1024, PAGE = 200;
   function inspectMessage(message, decoder = root.SniperProtobufWire, format = "protobuf", messageIndex = 0) {
     if (!message) return { note: "No body available." };
-    if (message.preview_truncated) return { note: "Body preview is truncated. Open the complete body before inspecting fields." };
+    if (message.preview_truncated) return { note: "This body is truncated, and its fields need all of it." };
     const body = String(message.body ?? message.body_preview ?? "");
     let bytes;
     if (message.body_encoding === "base64") {

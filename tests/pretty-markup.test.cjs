@@ -50,8 +50,8 @@ test("script, style, pre and textarea keep their contents as sent", () => {
 test("a < in text is text, and the truncation notice stays last and unindented", () => {
   assert.match(html("<p>a < b</p>"), /\n<p>\n  a < b\n<\/p>$/);
   assert.match(html("<div><p>cut", { preview_truncated: true }) + "", /<p>\n    cut/);
-  const cut = c.prettyFormat(`${HEAD}\n\n<div><p>cut\n\n[preview truncated]`, { content_type: "text/html", body_encoding: "utf8", preview_truncated: true });
-  assert.ok(cut.endsWith("\n    cut\n\n[preview truncated]"), cut);
+  const cut = c.prettyFormat(`${HEAD}\n\n<div><p>cut\n\n[body incomplete]`, { content_type: "text/html", body_encoding: "utf8", preview_truncated: true });
+  assert.ok(cut.endsWith("\n    cut\n\n[body incomplete]"), cut);
 });
 
 test("XML is laid out too, where link is not an empty element", () => {

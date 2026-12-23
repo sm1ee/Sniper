@@ -38,7 +38,7 @@ for (const side of ["request", "response"]) {
       const record = savedRecord(side, { ...preview, preview_truncated: true });
       const original = JSON.stringify(record);
       assert.equal(c.buildFindingsRawMessage(record, side),
-        `${expectedHead(side)}\n\n${body}${body ? "\n\n" : ""}[preview truncated]`);
+        `${expectedHead(side)}\n\n${body}${body ? "\n\n" : ""}[body incomplete]`);
       assert.equal(JSON.stringify(record), original);
     });
   }
@@ -90,8 +90,8 @@ for (const useCodeMirror of [false, true]) {
     const original = JSON.stringify(record);
     view.showFindingDetail({ record_id: "synthetic-record", severity: "info", category: "saved", title: "Saved entry" }, record);
     assert.equal(rendered.length, 2);
-    assert.equal(rendered[0], `${expectedHead("request")}\n\n[preview truncated]`);
-    assert.equal(rendered[1], "HTTP/2 200\n\n\u0000\u0001\u0002\n\n[preview truncated]");
+    assert.equal(rendered[0], `${expectedHead("request")}\n\n[body incomplete]`);
+    assert.equal(rendered[1], "HTTP/2 200\n\n\u0000\u0001\u0002\n\n[body incomplete]");
     assert.equal(JSON.stringify(record), original);
   });
 }

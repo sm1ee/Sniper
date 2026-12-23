@@ -57,7 +57,7 @@ pub struct Comparison {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stopped {
-    /// Sniper kept only the beginning of a body.
+    /// A body is cut: Sniper kept no more of it, or no more came.
     CutBody,
     /// A body is too long to read.
     LongBody,
@@ -68,7 +68,7 @@ pub enum Stopped {
 impl Stopped {
     pub fn sentence(self) -> &'static str {
         match self {
-            Self::CutBody => "Sniper kept only the beginning of a body: the rest is not compared.",
+            Self::CutBody => "Sniper has only the beginning of a body: the rest is not compared.",
             Self::LongBody => "A body is too long to compare: only its size is.",
             Self::ManyChanges => "There are more changes than these.",
         }

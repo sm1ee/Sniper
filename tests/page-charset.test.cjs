@@ -32,7 +32,7 @@ test("or by the charset the page names itself, or else as UTF-8 with the bad byt
   assert.equal(c.renderBody(page("text/html", meta)), '<meta charset="euc-kr"><p>한글');
   assert.equal(c.renderBody(page("text/html; charset=no-such-set", ascii("한").concat(0xff))), "한\ufffd");
   const cut = page("text/html; charset=utf-8", [0xff].concat(ascii("한").slice(0, 2)), { preview_truncated: true });
-  assert.equal(c.renderBody(cut), "\ufffd\n\n[preview truncated]", "a character cut in two is not a bad one");
+  assert.equal(c.renderBody(cut), "\ufffd\n\n[body incomplete]", "a character cut in two is not a bad one");
 });
 
 test("Render and Pretty take such a page as they take any other", () => {

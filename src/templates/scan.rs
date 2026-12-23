@@ -4392,7 +4392,23 @@ mod tests {
                 });
             }
         });
-        let templates = [("endless", "id: example-endless\ninfo: {}\nhttp:\n  - raw:\n      - |\n        @timeout: 300ms\n        GET /events HTTP/1.1\n        Host: {{Hostname}}\n    matchers:\n      - type: word\n        words: ['shop open']\n")];
+        let template = |id: &str, matcher: &str| {
+            format!("id: {id}\ninfo: {{}}\nhttp:\n  - raw:\n      - |\n        @timeout: 300ms\n        GET /events HTTP/1.1\n        Host: {{{{Hostname}}}}\n    matchers:\n      - {matcher}\n")
+        };
+        // What did not come can hold the word, and make the body longer.
+        let ids = ["example-open", "example-no-form", "example-short"];
+        let texts = [
+            template(ids[0], "type: word\n        words: ['shop open']"),
+            template(
+                ids[1],
+                "type: word\n        negative: true\n        words: ['sign in']",
+            ),
+            template(ids[2], "type: dsl\n        dsl: ['len(body) < 20']"),
+        ];
+        let templates: Vec<_> = ids
+            .into_iter()
+            .zip(texts.iter().map(String::as_str))
+            .collect();
         let state = scan_state_with("endless", &[], &templates).await;
         let session = state.session().await;
         let started = start(
@@ -4401,7 +4417,7 @@ mod tests {
                 session.id(),
                 serde_json::json!({
                     "targets": [format!("http://{address}")],
-                    "ids": ["example-endless"], "acknowledged": true, "rate": 50,
+                    "ids": ids, "acknowledged": true, "rate": 50,
                 }),
             )),
         )
@@ -4410,7 +4426,8 @@ mod tests {
         .0;
         let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
         let job = finished(&state, id).await;
-        assert_eq!((job.sent, job.failed, job.matched), (1, 0, 1), "{job:?}");
+        assert_eq!((job.sent, job.failed, job.matched), (3, 0, 1), "{job:?}");
+        assert_eq!(job.results[0].template_id, "example-open");
         let record = session.store.get(job.results[0].record_id).await.unwrap();
         assert_eq!(record.status, Some(200));
         let cut = record.cut_off().expect("a note that it did not end");
