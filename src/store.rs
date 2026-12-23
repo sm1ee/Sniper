@@ -212,8 +212,9 @@ pub struct BodySearchOutcome {
     pub records_considered: usize,
     pub records_scanned: usize,
     pub bytes_scanned: u64,
-    /// True only when every candidate was searched: nothing cut the scan short
-    /// and nothing was unreadable. "No matches" is an answer only when this is.
+    /// True only when every candidate was searched whole: nothing cut the scan
+    /// short, and no body was unreadable or kept in part. "No matches" is an
+    /// answer only when this is.
     pub complete: bool,
     /// Which limit ended the scan early — `max_matches`, `byte_budget` or
     /// `scan_failed` — so the caller knows what to raise rather than guessing.
@@ -221,6 +222,9 @@ pub struct BodySearchOutcome {
     /// Records whose bodies could not be read back, so their absence from the
     /// matches proves nothing.
     pub unsearchable: usize,
+    /// Records searched except for what is missing of a body on a searched
+    /// side: capture cut it at the size limit, or it is still compressed.
+    pub partly_searched: usize,
 }
 
 impl BodySearchOutcome {
@@ -3636,6 +3640,7 @@ impl TransactionStore {
             complete: true,
             stopped_by: None,
             unsearchable: 0,
+            partly_searched: 0,
         };
         if request.value.is_empty() {
             return outcome;
@@ -3808,7 +3813,7 @@ impl TransactionStore {
                     );
                 collect_record_matches(&record, record.sequence, &searcher, &request, &mut outcome);
             }
-            if outcome.unsearchable > 0 {
+            if outcome.unsearchable + outcome.partly_searched > 0 {
                 outcome.complete = false;
             }
             // Read from the newest back; reported in capture order.
@@ -3826,6 +3831,7 @@ impl TransactionStore {
                 complete: false,
                 stopped_by: Some("scan_failed"),
                 unsearchable: 0,
+                partly_searched: 0,
             }
         })
     }
@@ -5080,6 +5086,19 @@ fn searchable_body(message: &MessageRecord) -> Option<String> {
     }
 }
 
+/// Whether a body search sees all of the body that was sent. A compressed body
+/// that could not be inflated, because it was cut or is too large, is searched
+/// as compressed bytes, which hold no text.
+fn body_is_all_there(message: &MessageRecord) -> bool {
+    let still_compressed = message.body_encoding == BodyEncoding::Base64
+        && !message.content_decoded
+        && message.headers.iter().any(|header| {
+            header.name.eq_ignore_ascii_case("content-encoding")
+                && !header.value.trim().eq_ignore_ascii_case("identity")
+        });
+    !message.preview_truncated && !still_compressed
+}
+
 fn header_block(message: &MessageRecord) -> String {
     message
         .headers
@@ -5144,7 +5163,8 @@ fn collect_record_matches(
         push_matches(haystack, side, searcher, request, &mut found, outcome)
     };
     if request.sides.url {
-        search(&record.path, "url");
+        let host = host_without_default_port(&record.host, &record.scheme);
+        search(&format!("{}://{host}{}", record.scheme, record.path), "url");
     }
     if request.sides.headers {
         search(&header_block(&record.request), "request-headers");
@@ -5161,6 +5181,12 @@ fn collect_record_matches(
         if let Some(body) = record.response.as_ref().and_then(searchable_body) {
             search(&body, "response-body");
         }
+    }
+    let sides = request.sides;
+    if (sides.request_body && !body_is_all_there(&record.request))
+        || (sides.response_body && !record.response.as_ref().is_none_or(body_is_all_there))
+    {
+        outcome.partly_searched += 1;
     }
     if !found.is_empty() {
         outcome.transactions.push(BodySearchHit {
@@ -10752,6 +10778,65 @@ pub(crate) mod tests {
         assert_eq!(found.stopped_by, None, "nothing cut the scan short");
 
         let _ = std::fs::remove_dir_all(storage_dir);
+    }
+
+    // A body over the capture limit is kept without its end, and one that could
+    // not be inflated is kept compressed. "Not found" says nothing about the
+    // rest of either, so the answer must not read as absence.
+    #[tokio::test]
+    async fn a_body_that_is_not_all_there_makes_the_search_partial() {
+        let search = |record: TransactionRecord, side: &'static str| async move {
+            let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+            store.insert(record).await;
+            let mut request = search_request("needle");
+            request.sides = super::BodySearchSides {
+                url: side == "url",
+                request_body: side == "request-body",
+                response_body: side == "response-body",
+                headers: side == "headers",
+            };
+            store.search_bodies(&ListFilters::default(), &request).await
+        };
+        let mut cut = record_with_bodies("example.com", "whole", "the first part");
+        cut.response.as_mut().unwrap().preview_truncated = true;
+        let mut compressed = record_with_bodies("example.com", "whole", "H4sIAAAA");
+        let response = compressed.response.as_mut().unwrap();
+        response.body_encoding = BodyEncoding::Base64;
+        response.headers.push(HeaderRecord {
+            name: "Content-Encoding".into(),
+            value: "gzip".into(),
+        });
+        for record in [cut, compressed] {
+            let found = search(record.clone(), "response-body").await;
+            assert_eq!((found.match_count, found.complete), (0, false));
+            assert_eq!((found.partly_searched, found.unsearchable), (1, 0));
+            // The other sides are all there.
+            for side in ["url", "headers", "request-body"] {
+                let found = search(record.clone(), side).await;
+                assert!(found.complete, "{side}");
+            }
+        }
+        let whole = record_with_bodies("example.com", "whole", "whole");
+        assert!(search(whole, "response-body").await.complete);
+    }
+
+    #[tokio::test]
+    async fn a_url_search_sees_the_url_as_it_is_shown() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        store
+            .insert(record_with_bodies("example.com:443", "", ""))
+            .await;
+        for value in ["example.com", "https://example.com/api/orders"] {
+            let mut request = search_request(value);
+            request.sides = super::BodySearchSides {
+                url: true,
+                request_body: false,
+                response_body: false,
+                headers: false,
+            };
+            let found = store.search_bodies(&ListFilters::default(), &request).await;
+            assert_eq!(found.match_count, 1, "{value}");
+        }
     }
 
     // Bodies are not ASCII. A window edge that lands inside a multi-byte

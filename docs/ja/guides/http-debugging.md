@@ -211,7 +211,7 @@ JSON配列が返ります。先ほどの2件のリクエストを要約すると
   capture http search --value A-1 --side request-body
 ```
 
-一致結果はトランザクション単位でまとまり、各項目に `side`、`offset`、`context` が付きます。結果が空であっても、値が存在しないと断言できるのは `complete` が `true` のときだけです。それ以外は `--max-matches` と `--byte-budget` のどちらに達したかが `stopped_by` に入ります。検索は新しいトランザクションから順に行います。
+一致結果はトランザクション単位でまとまり、各項目に `side`、`offset`、`context` が付きます。結果が空であっても、値が存在しないと断言できるのは `complete` が `true` のときだけです。それ以外は `--max-matches` と `--byte-budget` のどちらに達したかが `stopped_by` に入ります。`unsearchable` は本文を読めなかったトランザクションの数、`partly_searched` は本文がキャプチャ上限で切れているか圧縮されたままのトランザクションの数です。検索は新しいトランザクションから順に行います。
 
 ## 1件のトランザクションを読む
 

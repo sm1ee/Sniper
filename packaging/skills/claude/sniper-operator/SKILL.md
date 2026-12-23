@@ -16,7 +16,7 @@ Drive Sniper with `sniper-cli`, not the desktop UI. Prefer `--output compact` JS
 5. Do not retry a write automatically. After a failure or lost response, read the current state before another write.
 6. Send large raw requests with `--stdin` or `--request-file`. Replay target override fields set only the connection target; the raw `Host:` header stays in the request text.
 7. Captures keep cookies, authorization headers and other secrets. Summarize large or sensitive JSON responses instead of pasting them.
-8. To find where a value appears (a token, an ID, a field name), use `capture http search --value <text>`, not record-by-record reads; `capture http list --query` matches metadata only. An empty search means absence only when `complete` is `true`; otherwise `stopped_by` names the limit to raise.
+8. To find where a value appears (a token, an ID, a field name), use `capture http search --value <text>`, not record-by-record reads; `capture http list --query` matches metadata only. An empty search means absence only when `complete` is `true`; otherwise `stopped_by` names the limit to raise, or `unsearchable` and `partly_searched` count the records whose bodies could not be read or are kept only in part.
 
 ## Opening a browser
 

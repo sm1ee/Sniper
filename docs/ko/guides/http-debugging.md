@@ -211,7 +211,7 @@ CLI에서는 다음처럼 조회한다.
   capture http search --value A-1 --side request-body
 ```
 
-일치 결과는 트랜잭션별로 묶여 `side`, `offset`, `context`가 함께 나온다. `complete`가 `true`일 때만 빈 결과가 "없음"을 뜻하며 아니면 `stopped_by`에 `--max-matches`나 `--byte-budget` 도달 여부가 적힌다. 최신 트랜잭션부터 찾는다.
+일치 결과는 트랜잭션별로 묶여 `side`, `offset`, `context`가 함께 나온다. `complete`가 `true`일 때만 빈 결과가 "없음"을 뜻하며 아니면 `stopped_by`에 `--max-matches`나 `--byte-budget` 도달 여부가 적힌다. `unsearchable`은 본문을 읽지 못한 트랜잭션 수이고, `partly_searched`는 본문이 캡처 한도에서 잘렸거나 압축된 채로 남은 트랜잭션 수다. 최신 트랜잭션부터 찾는다.
 
 ## 단일 트랜잭션 읽기
 

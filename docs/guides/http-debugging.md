@@ -337,7 +337,10 @@ path, status and MIME type. To find a value in headers or bodies, search:
 Matches are grouped by transaction, each with its `side`, `offset` and
 `context`. An empty result means the value is absent only when `complete` is
 `true`. Otherwise `stopped_by` says whether `--max-matches` or `--byte-budget`
-ran out; the newest transactions are searched first.
+ran out; the newest transactions are searched first. `unsearchable` counts the
+transactions whose bodies could not be read, and `partly_searched` those with a
+body that was cut at the capture limit or is still compressed. The `url` side is
+the whole URL, with scheme and host.
 
 ## Reading one transaction
 
