@@ -86,7 +86,8 @@ proxy work the same way.
 A change waits on a card that says what will be different. Some cards have **Don't
 ask again**, which covers that kind of change until you start a new conversation.
 What sends nothing and can be put back needs no card: a new sequence, a color or a
-note on a request, a Replay tab. **Look only** changes nothing.
+note on a request that has none, a Replay tab, a finding. **Look only** lets the
+agent do that too. It sends nothing and changes nothing that waits on a card.
 
 The agent cannot read or write files, delete Findings, install templates, or work in
 another session. For those it tells you that you can, in the app.
@@ -129,7 +130,8 @@ try to talk it into either.
 - Scope, the upstream proxy, Replace rules, TCP listeners and the OAST server
 - Deleting requests, sessions, rules or sequences, and how many requests History
   keeps
-- Changing a saved sequence or a note, and closing a Replay tab
+- Changing a saved sequence, or the note or color of a request, and closing a
+  Replay tab
 - Which session the proxy records into
 - Auto scan, and a scan on urlscan.io, which others can see
 

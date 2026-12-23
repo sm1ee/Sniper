@@ -1626,6 +1626,29 @@ async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
         true
     );
 
+    // Nothing keeps a color that is replaced, as with a note. Look only adds
+    // the first one, and replaces none.
+    let color = |color: &str| {
+        json!({
+            "operation": "capture.http.annotate", "input": { "id": 1, "color": color },
+        })
+    };
+    fixture.state.agents.set_mode(fixture.session, Mode::Look);
+    tools.call("action", color("red")).await.unwrap();
+    let refused = tools.call("action", color("blue")).await.unwrap_err();
+    assert!(refused.contains("Look only"), "{refused}");
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (card, told) = fixture
+        .asked(&tools, "action", color("blue"), Answer::Send)
+        .await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(title, "Replace the color of a request?");
+    assert_eq!(detail, "− red\n+ blue");
+    told.unwrap();
+    fixture.state.agents.set_mode(fixture.session, Mode::Ask);
+
     for (operation, input, why) in [
         ("replay.send", json!({}), "there is no operation"),
         ("nothing.here", json!({}), "there is no operation"),

@@ -538,8 +538,8 @@ impl Conversation {
         }
         if self.mode == Mode::Look {
             return Decision::Refuse(
-                "This session is set to Look only, so nothing is changed or sent. The person can \
-                 choose more above the conversation."
+                "This session is set to Look only, so nothing is sent and nothing that is there \
+                 is changed. The person can choose more above the conversation."
                     .to_string(),
             );
         }

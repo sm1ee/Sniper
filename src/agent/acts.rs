@@ -1183,18 +1183,27 @@ pub async fn read_act(
         ("PATCH", ["transactions", id, "annotations"]) => {
             let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a request.")?;
             let record = session.store.get(id).await;
-            let had = record.and_then(|record| record.user_note);
-            // Nothing keeps the note that was there.
-            let mut act = match had.filter(|had| !had.is_empty()) {
-                Some(had) if body.get("user_note").is_some_and(|note| *note != had) => Act::asks(
-                    "Replace the note of a request?",
-                    "Apply",
-                    "Changed the note of a request",
-                )
-                .detail(format!("− {had}\n+ {}", text(body, "user_note")))
-                .again("notes")
-                .risky(),
-                _ => Act::free("Marked a request"),
+            let had = record.map(|record| (record.user_note, record.color_tag));
+            let (note, color) = had.unwrap_or_default();
+            // Nothing keeps what was there.
+            let lost = |field: &str, had: Option<String>| {
+                had.filter(|had| !had.is_empty() && body.get(field).is_some_and(|it| it != had))
+                    .map(|had| format!("− {had}\n+ {}", text(body, field)))
+            };
+            let lost = (lost("user_note", note), lost("color_tag", color));
+            let replace = |what: &str, detail: String| {
+                let title = format!("Replace the {what} of a request?");
+                Act::asks(title, "Apply", format!("Changed the {what} of a request"))
+                    .detail(detail)
+                    .risky()
+            };
+            let mut act = match lost {
+                (Some(note), None) => replace("note", note).again("notes"),
+                (None, Some(color)) => replace("color", color).again("colors"),
+                (Some(note), Some(color)) => {
+                    replace("note and the color", format!("{note}\n{color}"))
+                }
+                (None, None) => Act::free("Marked a request"),
             };
             act.record_id = Some(id);
             act
