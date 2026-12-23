@@ -2834,7 +2834,12 @@ async fn the_browser_is_read_freely_and_used_once_the_person_lets_it() {
         "nodeId": "30", "backendDOMNodeId": 30, "childIds": [],
         "role": { "value": "button" }, "name": { "value": format!("Copy {SESSION}") },
     }));
-    page.nodes[0]["childIds"] = json!(["21", "7", "30"]);
+    // One that no header has, but whose name tells.
+    page.nodes.push(json!({
+        "nodeId": "31", "childIds": [],
+        "role": { "value": "StaticText" }, "name": { "value": "api_key=k3y-4711-ab" },
+    }));
+    page.nodes[0]["childIds"] = json!(["21", "7", "30", "31"]);
     let browser = devtools::Devtools::start(page).await;
     let proxy = fixture.state.get_active_proxy_addr().await;
     browser.runs_in(&fixture.dir, &proxy.to_string());
@@ -2847,6 +2852,7 @@ async fn the_browser_is_read_freely_and_used_once_the_person_lets_it() {
     assert!(text.contains("button \"Sign in\" @21"), "{text}");
     assert!(text.contains(&format!("button \"Copy {HIDDEN}")), "{text}");
     assert_hidden("browser_read", &text);
+    assert!(text.contains("api_key=[hidden by Sniper"), "{text}");
     assert!(!text.contains(&browser.port.to_string()), "{text}");
     assert_eq!(
         fixture.last_step().text,
@@ -2873,6 +2879,24 @@ async fn the_browser_is_read_freely_and_used_once_the_person_lets_it() {
     assert_eq!(
         fixture.last_step().text,
         "Clicked “Sign in” on shop.example.com"
+    );
+
+    // The next program is told the lines of the panel, and the words of a card
+    // that was refused.
+    let copy = json!({ "steps": [{ "do": "click", "target": "@30" }] });
+    let (card, answer) = fixture
+        .asked(&tools, "browser_do", copy, Answer::Send)
+        .await;
+    let What::Allow { title, .. } = card else {
+        panic!("{card:?}")
+    };
+    assert_eq!(title, "Click the button on shop.example.com?");
+    let answer = answer.unwrap();
+    assert_hidden("browser_do", &answer);
+    assert!(answer.contains("api_key=[hidden by Sniper"), "{answer}");
+    assert_eq!(
+        fixture.last_step().text,
+        "Clicked the button on shop.example.com"
     );
 
     // What the agent may not do needs no card to be refused.

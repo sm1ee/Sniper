@@ -8082,11 +8082,14 @@ async fn use_browser_page(
         Ok(steps) => steps,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
+    let session = ok_or_return!(resolve_session_for_required_id(&state, Some(session_id)).await);
     let drive = state.drives.of(&state, session_id);
     let mut drive = drive.lock().await;
     let was_active = state.sessions.active_session_id() == session_id;
     // Another round can have led the page elsewhere since the guard looked.
-    let now = in_the_browser(&state, session_id, &drive, &steps).await;
+    let now = in_the_browser(&state, &session, &drive, &steps).await;
+    // Not held while the round goes on.
+    drop(session);
     let (now, mut found) = match now {
         Ok(now) => now,
         Err(why) => return refuse(why),

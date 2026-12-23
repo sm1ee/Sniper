@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::Outgoing;
+use super::{hidden, Outgoing};
 use crate::{
     api::keep_held_destination,
     browser::{
@@ -836,24 +836,36 @@ const NOT_FOR_THE_AGENT: &str = "The agent cannot do this. The person can, in th
 /// What a round in the browser does, and the browser for it.
 pub async fn in_the_browser(
     state: &AppState,
-    session: Uuid,
+    session: &SessionContext,
     drive: &Drive,
     steps: &[drive::Step],
 ) -> Result<(Act, Found), String> {
-    if drive.with_person == Some(state.agents.written(session)) {
+    if drive.with_person == Some(state.agents.written(session.id())) {
         return Err(drive::WITH_PERSON.to_string());
     }
-    let found = drive::find(state, session, drive.browser).await?;
+    let found = drive::find(state, session.id(), drive.browser).await?;
     let opens = found.control.is_none().then_some(found.kind);
-    Ok((round(steps, drive.page.as_ref(), opens)?, found))
+    let page = drive.page.as_ref();
+    let names = steps.iter().filter_map(|step| page?.marked(step.target()?));
+    let names = names.map(|marked| marked.name).collect::<Vec<_>>();
+    let names = names.join("\n");
+    let text = hidden::Text::new(&names).map_err(|error| error.to_string())?;
+    let values = session.store.sign_in_values(&text).await;
+    let secret = |name: &str| {
+        !hidden::named(name).is_empty() || values.iter().any(|value| name.contains(value))
+    };
+    Ok((round(steps, page, opens, secret)?, found))
 }
 
 /// The steps of a round in the words of its card. What a target is called comes
 /// from the page the server read last, and not from what the agent says.
+/// The next program is told these words too, so a name that is `secret` is left
+/// out of them.
 fn round(
     steps: &[drive::Step],
     page: Option<&Page>,
     opens: Option<BrowserKind>,
+    secret: impl Fn(&str) -> bool,
 ) -> Result<Act, String> {
     use drive::Step;
 
@@ -927,7 +939,7 @@ fn round(
             }
         }
         let what = marked.as_ref().map(|marked| match marked.name.as_str() {
-            "" => format!("the {}", marked.role),
+            name if name.is_empty() || secret(name) => format!("the {}", marked.role),
             name => format!("“{}”", cut(name, 80)),
         });
         let what = what.unwrap_or_default();
@@ -1719,7 +1731,7 @@ pub async fn read_act(
             let steps = drive::steps(wanted.steps)?;
             let drive = state.drives.of(state, session.id());
             let drive = drive.lock().await;
-            in_the_browser(state, session.id(), &drive, &steps).await?.0
+            in_the_browser(state, session, &drive, &steps).await?.0
         }
         ("POST", ["browser", "preference"]) => plain(
             "Change which browser opens?",
@@ -1771,7 +1783,7 @@ mod tests {
     use crate::browser::drive::Tab;
 
     fn card(steps: Value, page: Option<&Page>, opens: Option<BrowserKind>) -> Result<Act, String> {
-        round(&drive::steps(read(&steps)?)?, page, opens)
+        round(&drive::steps(read(&steps)?)?, page, opens, |_| false)
     }
 
     fn shop() -> Page {
