@@ -984,18 +984,11 @@ impl CompiledTemplate {
                 vec![Vec::new(); operators.matchers.len()];
             for idx in order {
                 let matcher = &operators.matchers[idx];
-                let (raw_matched, snippets) = run_matcher(matcher, &scope);
-                let matched = if matcher.negative {
-                    !raw_matched
-                } else {
-                    raw_matched
-                };
+                let (matched, snippets) = judge(matcher, &scope);
                 if !matched {
                     return Vec::new();
                 }
-                if !matcher.negative {
-                    snippets_by_index[idx] = snippets;
-                }
+                snippets_by_index[idx] = snippets;
             }
             return vec![TemplateMatch {
                 matcher: None,
@@ -1006,14 +999,7 @@ impl CompiledTemplate {
         let outcomes: Vec<(bool, Vec<String>)> = operators
             .matchers
             .iter()
-            .map(|matcher| {
-                let (matched, snippets) = run_matcher(matcher, &scope);
-                if matcher.negative {
-                    (!matched, Vec::new())
-                } else {
-                    (matched, snippets)
-                }
-            })
+            .map(|matcher| judge(matcher, &scope))
             .collect();
         // Or: each named matcher that matched is its own result, as Nuclei
         // reports `template:matcher`; anything else that matched is one more.
@@ -1057,6 +1043,26 @@ fn reads_request(part: &Part, number: usize) -> bool {
             .parse::<usize>()
             .map_or(true, |index| index == number),
         None => true,
+    }
+}
+
+/// Whether a matcher matches, `negative` included, and what it found.
+fn judge(matcher: &Matcher, scope: &Scope<'_>) -> (bool, Vec<String>) {
+    // As in Nuclei, nothing matches in a part the answer does not have, and
+    // `negative` does not turn that into a match. An expression has no part.
+    let missing = match &matcher.part {
+        Part::Request => scope.view.request_text.is_none(),
+        Part::Var(name) => scope.view.var(name).is_none(),
+        Part::Body | Part::Header | Part::All => false,
+    };
+    if missing && !matches!(matcher.kind, MatcherKind::Dsl(_)) {
+        return (false, Vec::new());
+    }
+    let (matched, snippets) = run_matcher(matcher, scope);
+    if matcher.negative {
+        (!matched, Vec::new())
+    } else {
+        (matched, snippets)
     }
 }
 
@@ -1749,6 +1755,46 @@ mod tests {
     }
 
     #[test]
+    fn a_matcher_on_a_part_the_answer_does_not_have_does_not_match() {
+        let headers = [("Content-Type", "text/plain"), ("Location", "")];
+        for (matcher, part) in [
+            (
+                "type: word\n        negative: true\n        words: ['text/html']",
+                "content_type",
+            ),
+            (
+                "type: regex\n        negative: true\n        regex: ['html']",
+                "content_type",
+            ),
+            (
+                "type: binary\n        negative: true\n        binary: ['3c68']",
+                "content_type",
+            ),
+            ("type: size\n        size: [0]", "location"),
+            (
+                "type: size\n        negative: true\n        size: [7]",
+                "location",
+            ),
+            ("type: status\n        status: [200]", "location"),
+        ] {
+            for condition in ["and", "or"] {
+                let template = compiled(&format!(
+                    "id: example-part\ninfo: {{}}\nhttp:\n  - method: GET\n    path: ['{{{{BaseURL}}}}']\n    matchers-condition: {condition}\n    matchers:\n      - {matcher}\n        part: {part}\n"
+                ));
+                assert_eq!(
+                    template.evaluate(&view(200, &headers, "")).len(),
+                    1,
+                    "{matcher}"
+                );
+                assert!(
+                    template.evaluate(&view(200, &[], "")).is_empty(),
+                    "{condition}: {matcher}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn and_needs_every_matcher_and_reports_once() {
         let template = compiled(
             "id: example-git\ninfo: {}\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}']\n    matchers-condition: and\n    matchers:\n      - type: word\n        words: ['[core]', '[credentials]']\n      - type: dsl\n        dsl:\n          - \"!contains(tolower(body), '<html')\"\n      - type: status\n        status: [200]\n    extractors:\n      - type: regex\n        group: 1\n        regex: ['url = (\\S+)']\n",
@@ -1992,6 +2038,46 @@ http:
         let hits = set.scan(&response);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0.info.id, "regex-ci-check");
+    }
+
+    // The empty answers to a preflight and a HEAD request lack whatever a
+    // template for a page looks for.
+    #[test]
+    fn a_template_for_a_get_judges_no_other_answer() {
+        let missing = |id: &str, request: &str| {
+            Arc::new(compiled(&format!(
+                "id: {id}\ninfo: {{}}\nhttp:\n  - {request}\n    matchers:\n      - type: dsl\n        dsl: ['!contains(tolower(all_headers), \"x-frame-options\")']\n"
+            )))
+        };
+        let set = PassiveSet::new(vec![
+            missing("example-get", "path: ['{{BaseURL}}']"),
+            missing("example-global", "global-matchers: true"),
+        ]);
+        let found = |method: &str| {
+            let record = TransactionRecord::http(
+                chrono::Utc::now(),
+                method.into(),
+                "https".into(),
+                "example.com".into(),
+                "/app".into(),
+                Some(204),
+                1,
+                message(&[], ""),
+                Some(message(&[], "")),
+                Vec::new(),
+                None,
+                None,
+            );
+            crate::templates::passive_findings(&set, &record)
+                .into_iter()
+                .map(|finding| finding.rule_id)
+                .collect::<Vec<_>>()
+        };
+        let global = "nuclei-passive:example-global";
+        assert_eq!(found("GET"), ["nuclei-passive:example-get", global]);
+        for method in ["OPTIONS", "HEAD", "POST"] {
+            assert_eq!(found(method), [global], "{method}");
+        }
     }
 
     #[test]

@@ -36,11 +36,10 @@ function fixture(definitions, editing = null) {
 
 const hidden = (f, id) => f.el(id).classList.contains("hidden");
 
-test("no sequence: the empty state stands in for the header and the panes", () => {
+test("no sequence: the empty state stands in for the panes", () => {
   const f = fixture([]);
   f.c.renderSequencePanel();
   assert.equal(hidden(f, "sequenceEmpty"), false);
-  assert.equal(hidden(f, "sequenceHeader"), true);
   assert.equal(hidden(f, "sequenceLayout"), true);
 });
 
@@ -48,11 +47,9 @@ test("with sequences the panes return, and the editor's buttons wait for a seque
   const f = fixture([{ id: "seq-1", name: "Login", steps: [] }]);
   f.c.renderSequencePanel();
   assert.equal(hidden(f, "sequenceEmpty"), true);
-  assert.equal(hidden(f, "sequenceHeader"), false);
   assert.equal(hidden(f, "sequenceLayout"), false);
   for (const id of ["addSequenceStepButton", "saveSequenceButton", "runSequenceButton"]) assert.equal(hidden(f, id), true, id);
-  assert.match(f.el("sequenceStepsContainer").innerHTML, /Select or create a sequence to start building steps\./);
-  assert.doesNotMatch(f.el("sequenceStepsContainer").innerHTML, /No steps yet/);
+  assert.equal(f.el("sequenceStepsContainer").innerHTML, "");
 });
 
 test("the empty state offers New sequence and names what a step can reuse", () => {
@@ -68,7 +65,7 @@ test("a selected zero-step sequence names the next action without adding control
   const before = JSON.stringify(f.state.editingSequence);
   f.c.renderSequencePanel();
   const markup = f.el("sequenceStepsContainer").innerHTML;
-  assert.equal(markup, '<p class="empty-copy">No steps yet. Choose <strong>+ Step</strong>, then paste a raw HTTP request into the step.</p>');
+  assert.equal(markup, '<p class="empty-copy">No steps yet.</p>');
   assert.doesNotMatch(markup, /<button|<textarea|<summary|\{\{variable\}\}/);
   assert.equal(hidden(f, "sequenceEmpty"), true);
   assert.equal(hidden(f, "sequenceLayout"), false);
@@ -92,7 +89,8 @@ test("adding the first local step removes the cue and removing the final step re
     assert.equal(step.extractions.length, 0);
     assert.equal(step.target, null);
     assert.match(f.el("sequenceStepsContainer").innerHTML, /class="step-request-text"/);
-    assert.match(f.el("sequenceStepsContainer").innerHTML, /Extractions \(0\)/);
+    assert.match(f.el("sequenceStepsContainer").innerHTML, />Add extraction</);
+    assert.doesNotMatch(f.el("sequenceStepsContainer").innerHTML, /<details/);
     assert.doesNotMatch(f.el("sequenceStepsContainer").innerHTML, /No steps yet/);
     assert.equal(f.el("runSequenceButton").disabled, false);
     f.c.removeSequenceStep(0);
@@ -116,7 +114,7 @@ test("nonempty drafts retain escaped request and extraction markup with unchange
   const markup = f.el("sequenceStepsContainer").innerHTML;
   assert.match(markup, /value="First &lt;step&gt; &amp; &quot;label&quot;"/);
   assert.ok(markup.includes("GET / HTTP/1.1\nHost: example.com\n\n&lt;draft&gt;&amp;</textarea>"));
-  assert.match(markup, /Extractions \(1\)/);
+  assert.match(markup, /<summary>1 extraction<\/summary>/);
   assert.match(markup, /<option value="response_header" selected>Header<\/option>/);
   assert.match(markup, /value="X-Fixture"/);
   assert.doesNotMatch(markup, /No steps yet/);

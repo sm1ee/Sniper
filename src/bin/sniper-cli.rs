@@ -55,6 +55,9 @@ use sniper::{
 use url::Url;
 use uuid::Uuid;
 
+#[path = "sniper-cli/mcp.rs"]
+mod mcp;
+
 #[derive(Debug, Clone, Args, Serialize)]
 struct SessionIdArgs {
     #[arg(long)]
@@ -73,6 +76,23 @@ struct SessionItemIdArgs {
 struct EntityIdArgs {
     #[arg(long)]
     id: Uuid,
+}
+
+#[derive(Args, Debug, Clone, Serialize)]
+struct SessionSwitchArgs {
+    #[arg(long)]
+    id: Uuid,
+    /// Cut what still runs in the session the proxy records into now, such as
+    /// an open WebSocket. Without it the switch is refused while that runs.
+    #[arg(long)]
+    force: bool,
+}
+
+impl SessionSwitchArgs {
+    fn path(&self) -> String {
+        let force = if self.force { "?force=true" } else { "" };
+        format!("/api/sessions/{}/activate{force}", self.id)
+    }
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
@@ -100,7 +120,7 @@ struct SessionLimitArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct RequiredSessionIdArgs {
-    /// Explicit current active session UUID; this command never switches sessions.
+    /// Explicit session UUID; this command never switches sessions.
     #[arg(long)]
     session_id: Uuid,
 }
@@ -153,6 +173,14 @@ const SNIPER_API_PROBE_RETRY_DELAYS: [std::time::Duration; 2] = [
     std::time::Duration::from_millis(400),
 ];
 const CLI_API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A write of the panel's agent waits for the person to let it through.
+fn cli_api_timeout() -> std::time::Duration {
+    match env::var_os(mcp::TOKEN_ENV) {
+        Some(_) => std::time::Duration::from_secs(24 * 60 * 60),
+        None => CLI_API_TIMEOUT,
+    }
+}
 const SNIPER_DATA_DIR_ENV: &str = "SNIPER_DATA_DIR";
 const CLI_SCHEMA_VERSION: &str = "2026-06-22";
 
@@ -344,6 +372,9 @@ enum Command {
         #[command(subcommand)]
         command: AutoReplaceCommand,
     },
+    /// Sniper's tools for the agent of the Agent panel, which starts this.
+    #[command(hide = true)]
+    Mcp(SessionIdArgs),
 }
 
 #[derive(Args, Debug)]
@@ -2036,8 +2067,8 @@ enum BrowserCommand {
     Open(BrowserOpenArgs),
     /// Choose which browser opens when none is named. `auto` clears the choice.
     Prefer(BrowserPreferArgs),
-    /// Whether a session's own browser starts with the cookies of the main
-    /// profile of the same browser, so a sign-in there serves every session.
+    /// Whether a browser starts with the sign-ins of all of Sniper's browsers
+    /// of the same kind, so signing in once serves every session.
     ShareSignIns(EnabledArgs),
 }
 
@@ -2102,7 +2133,8 @@ enum SessionCommand {
     List,
     /// Create and activate a new Sniper session; `--no-activate` only creates it.
     Create(CreateSessionArgs),
-    Switch(EntityIdArgs),
+    /// Record what the proxy listener receives into another session.
+    Switch(SessionSwitchArgs),
     Delete(EntityIdArgs),
     Rename(IdNameArgs),
     Reveal(EntityIdArgs),
@@ -2181,7 +2213,7 @@ impl CreateSessionArgs {
 
 #[derive(Subcommand, Debug)]
 enum HistoryCommand {
-    /// Inspect or explicitly enable future observed socket peer capture for the active session.
+    /// Inspect or explicitly enable future observed socket peer capture for a session that receives traffic now.
     UpstreamPeer {
         #[command(subcommand)]
         command: UpstreamPeerCommand,
@@ -2209,9 +2241,9 @@ enum HistoryCommand {
 
 #[derive(Subcommand, Debug)]
 enum UpstreamPeerCommand {
-    /// Read saved configuration and effective status; requires the current active session.
+    /// Read saved configuration and effective status of a session that receives traffic now: the active one, or one with its own port open.
     Get(RequiredSessionIdArgs),
-    /// Save the active session switch. Off is the default and does not erase observations.
+    /// Save the switch of a session that receives traffic now. Off is the default and does not erase observations.
     #[command(
         after_help = "Requires --yes. Applies only to eligible future ordinary captured HTTP(S) responses; eligible in-flight work may finish after Off. Socket peers may be proxies or shared endpoints, not origin ownership. Observations persist in session files, exports and full-record JSON. No probes, backfill, Replay, WebSocket, CONNECT, TLS details or rendered-resource capture."
     )]
@@ -2229,7 +2261,7 @@ impl UpstreamPeerCommand {
 
 #[derive(Args, Debug, Serialize)]
 struct UpstreamPeerSetArgs {
-    /// Explicit current active session UUID; this command never switches sessions.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused.
     #[arg(long)]
     session_id: Uuid,
     /// Enable or disable future socket peer capture. Off does not erase retained observations.
@@ -2419,6 +2451,9 @@ struct HistorySearchArgs {
     /// Filter by response MIME type (substring match), e.g. "json"
     #[arg(long)]
     mime: Option<String>,
+    /// Search only records older than this capture sequence.
+    #[arg(long)]
+    before_sequence: Option<u64>,
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -2560,7 +2595,7 @@ enum ServiceMapCommand {
     SocketPeerMatches(ServiceMapSocketPeerMatchesArgs),
     /// List the parameters one endpoint was called with, read from its newest retained rows.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured, each cut to 80 characters. No target requests, inactive-session loading or automatic reads."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured; one over 80 characters is cut there and ends with an ellipsis. No target requests, inactive-session loading or automatic reads."
     )]
     Parameters(ServiceMapParametersArgs),
     /// Describe one origin's API as an OpenAPI 3.1 document, from its retained rows.
@@ -2917,7 +2952,7 @@ fn parse_service_map_evidence_id(value: &str) -> std::result::Result<String, Str
     ),
     group(
         ArgGroup::new("scope_action")
-            .args(["patterns", "file", "stdin", "clear", "excludes", "clear_excludes"])
+            .args(["patterns", "file", "stdin", "clear", "excludes", "clear_excludes", "block_out_of_scope"])
             .multiple(true)
             .required(true)
     )
@@ -2943,6 +2978,10 @@ struct TargetSetScopeArgs {
     /// Clear all excluded scope patterns.
     #[arg(long)]
     clear_excludes: bool,
+    /// Send nothing from the session to a host outside scope: true or false.
+    /// With no pattern set, nothing is outside.
+    #[arg(long, action = ArgAction::Set)]
+    block_out_of_scope: Option<bool>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2983,6 +3022,9 @@ struct ReplayOpenArgs {
     /// Tab name shown in the Replay tab strip
     #[arg(long)]
     label: Option<String>,
+    /// Group of tabs to open it in, by name; a new name starts a group
+    #[arg(long)]
+    group: Option<String>,
 }
 
 #[derive(Args, Debug, Default, Serialize)]
@@ -2999,7 +3041,7 @@ struct ReplayOpenArgs {
     ),
     group(
         ArgGroup::new("update_input")
-            .args(["request_file", "stdin", "scheme", "host", "port", "label"])
+            .args(["request_file", "stdin", "scheme", "host", "port", "label", "group"])
             .required(true)
             .multiple(true)
     )
@@ -3022,6 +3064,9 @@ struct ReplayUpdateArgs {
     /// Tab name shown in the Replay tab strip; an empty value clears it
     #[arg(long)]
     label: Option<String>,
+    /// Group of tabs to move it to, by name; an empty value takes it out
+    #[arg(long)]
+    group: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -3291,6 +3336,7 @@ struct WebSocketListArgs {
     session_id: Option<Uuid>,
     #[arg(long)]
     query: Option<String>,
+    /// How many connections; 5000 unless given. `--page` says whether there are more.
     #[arg(long, value_parser = parse_nonzero_usize)]
     limit: Option<usize>,
     #[arg(long)]
@@ -3314,10 +3360,23 @@ struct WebSocketGetArgs {
     id: Uuid,
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// How many frames, counted back from the newest; 1000 unless given, and at most.
     #[arg(long)]
     frame_limit: Option<usize>,
+    /// Only frames older than this index: the `older_before_index` of the
+    /// answer before.
     #[arg(long)]
     before_index: Option<usize>,
+}
+
+/// The answer has no word on what it leaves out, and a message that is not in
+/// it reads as one that was never sent.
+fn with_older_frames(record: &WebSocketSessionRecord) -> Value {
+    let mut value = json_preview(record);
+    if let Some(first) = record.frames.first().filter(|frame| frame.index > 0) {
+        value["older_before_index"] = json!(first.index);
+    }
+    value
 }
 
 #[derive(Subcommand, Debug)]
@@ -3414,10 +3473,13 @@ struct InterceptRuleCreateArgs {
     /// Create a rule that matches all traffic. Required when no matcher is supplied.
     #[arg(long, conflicts_with_all = ["host_pattern", "path_pattern", "method_filter"])]
     all: bool,
+    /// Hold only this host, such as *.example.com. Any host when left out.
     #[arg(long)]
     host_pattern: Option<String>,
+    /// Hold only paths with this text in them. It is not a regex.
     #[arg(long)]
     path_pattern: Option<String>,
+    /// Hold only this method; repeat for more. Any method when left out.
     #[arg(long = "method", action = ArgAction::Append)]
     method_filter: Vec<String>,
     #[arg(long)]
@@ -3441,7 +3503,7 @@ struct InterceptRuleUpdateArgs {
     /// Replace the host pattern; an empty string clears it.
     #[arg(long)]
     host_pattern: Option<String>,
-    /// Replace the path pattern; an empty string clears it.
+    /// Replace the text a path must have in it, which is not a regex; an empty string clears it.
     #[arg(long)]
     path_pattern: Option<String>,
     /// Replace the method list; repeat for multiple methods.
@@ -3693,11 +3755,15 @@ fn api_client_builder() -> reqwest::ClientBuilder {
         }
     });
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(value) =
-        actor.and_then(|name| reqwest::header::HeaderValue::from_str(name.trim()).ok())
-    {
-        headers.insert("x-sniper-actor", value);
-    }
+    let mut say = |header: &'static str, value: Option<String>| {
+        let value = value.and_then(|text| reqwest::header::HeaderValue::from_str(text.trim()).ok());
+        if let Some(value) = value {
+            headers.insert(header, value);
+        }
+    };
+    say("x-sniper-actor", actor);
+    say("x-sniper-agent", env::var(mcp::TOKEN_ENV).ok());
+    say("x-sniper-agent-call", env::var(mcp::CALL_ENV).ok());
     reqwest::Client::builder()
         .no_proxy()
         .default_headers(headers)
@@ -3714,12 +3780,12 @@ struct ApiClient {
 impl ApiClient {
     async fn discover(cli_api: Option<String>) -> Result<Self> {
         let probe_client = api_client_builder()
-            .timeout(CLI_API_TIMEOUT)
+            .timeout(cli_api_timeout())
             .build()
             .context("failed to build sniper-cli discovery HTTP client")?;
         let base_url = discover_api_base_url(cli_api, &probe_client).await?;
         let client = api_client_builder()
-            .timeout(CLI_API_TIMEOUT)
+            .timeout(cli_api_timeout())
             .build()
             .context("failed to build sniper-cli HTTP client")?;
         let long_client = api_client_builder()
@@ -3783,11 +3849,18 @@ impl ApiClient {
             .await
     }
 
-    async fn send_replay(&self, payload: &ReplaySendPayload) -> Result<ReplaySendApiResult> {
+    /// `grant` is the person's permission, which only the agent of the panel needs.
+    async fn send_replay(
+        &self,
+        payload: &ReplaySendPayload,
+        grant: Option<&str>,
+    ) -> Result<ReplaySendApiResult> {
         let path = "/api/replay/send";
-        let response = self
-            .long_client
-            .post(self.url(path))
+        let mut request = self.long_client.post(self.url(path));
+        if let Some(grant) = grant {
+            request = request.header("x-sniper-agent-grant", grant);
+        }
+        let response = request
             .json(payload)
             .send()
             .await
@@ -3969,6 +4042,7 @@ async fn post_workspace_state(
 ) -> Result<WorkspaceStateSnapshot> {
     const PATH: &str = "/api/workspace-state";
     prepare_cli_workspace_save(workspace, explicit_session_id);
+    bound_workspace_for_save(workspace)?;
     let response = api
         .client
         .post(api.url(PATH))
@@ -4008,6 +4082,13 @@ fn workspace_conflict_message(current: &WorkspaceStateSnapshot) -> String {
     )
 }
 
+/// Whether another writer saved the workspace between the read and this save.
+fn is_workspace_conflict(error: &anyhow::Error) -> bool {
+    error
+        .to_string()
+        .contains("workspace state revision conflict")
+}
+
 fn workspace_state_conflict_detail(path: &str, status: StatusCode, message: String) -> String {
     if let Ok(body) = serde_json::from_str::<StructuredApiErrorBody>(&message) {
         if body
@@ -4041,6 +4122,75 @@ async fn load_workspace_state(
     let session_id = resolve_session_id_arg(api, explicit_session_id).await?;
     api.get_json(&session_query_path("/api/workspace-state", session_id))
         .await
+}
+
+/// Saves one change of the workspace. The window saves it too, and so does any
+/// other `sniper-cli`, so when one did in between, the change is made again on
+/// what it saved. Giving up does not say to try again: the change can be what
+/// came of a request, and that would send it twice.
+async fn change_workspace<T>(
+    api: &ApiClient,
+    session_id: Option<Uuid>,
+    change: impl Fn(&mut WorkspaceStateSnapshot) -> Result<T>,
+) -> Result<T> {
+    for _ in 0..5 {
+        let mut workspace = load_workspace_state(api, session_id).await?;
+        let result = change(&mut workspace)?;
+        match post_workspace_state(api, &mut workspace, session_id).await {
+            Ok(_) => return Ok(result),
+            Err(error) if is_workspace_conflict(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    bail!("others kept saving the workspace at the same time, so this change is not in it")
+}
+
+// The window's limits, WORKSPACE_SAVE_SAFE_BYTES and _RECORD_SAFE_BYTES in
+// web/app.js: a little under the server's, 48 MB for a workspace and 16 MB for
+// one response in it.
+const WORKSPACE_SAVE_SAFE_BYTES: usize = 46 * 1024 * 1024;
+const WORKSPACE_SAVE_RECORD_SAFE_BYTES: usize = 15 * 1024 * 1024;
+
+/// Drops the largest responses, and only as many as it takes, since past either
+/// limit the server refuses the whole save. Every request stays, and HTTP
+/// history has the responses. The newest goes last, being what the person looks
+/// for in its tab, and the tab's own copy of it after the one in its history.
+fn bound_workspace_for_save(workspace: &mut WorkspaceStateSnapshot) -> Result<()> {
+    fn size(value: &impl Serialize) -> Result<usize> {
+        let encoded = serde_json::to_vec(value).context("failed to measure workspace state")?;
+        Ok(encoded.len())
+    }
+    let mut total = size(workspace)?;
+    if total <= WORKSPACE_SAVE_RECORD_SAFE_BYTES {
+        return Ok(());
+    }
+    let mut responses = Vec::new();
+    for tab in &mut workspace.replay.tabs {
+        let history = tab.history_entries.iter_mut();
+        for response in history
+            .map(|entry| &mut entry.response_record)
+            .chain([&mut tab.response_record])
+        {
+            if let Some(record) = response {
+                responses.push((size(record)?, record.started_at, response));
+            }
+        }
+    }
+    let newest = responses.iter().map(|(_, started_at, _)| *started_at).max();
+    responses.sort_by_key(|(bytes, started_at, _)| {
+        let fits = *bytes <= WORKSPACE_SAVE_RECORD_SAFE_BYTES;
+        (
+            fits && Some(*started_at) == newest,
+            std::cmp::Reverse(*bytes),
+        )
+    });
+    for (bytes, _, response) in responses {
+        if bytes > WORKSPACE_SAVE_RECORD_SAFE_BYTES || total > WORKSPACE_SAVE_SAFE_BYTES {
+            *response = None;
+            total -= bytes;
+        }
+    }
+    Ok(())
 }
 
 fn prepare_cli_workspace_save(
@@ -4081,15 +4231,18 @@ async fn runtime_write_session_ids(
 struct ScopeOutput {
     scope_patterns: Vec<String>,
     excluded_scope_patterns: Vec<String>,
+    block_out_of_scope: bool,
 }
 
-/// What `scope get-scope` and `scope set-scope` print: the two lists and the
-/// session they are of, so that the next command can name the same session.
+/// What `scope get-scope` and `scope set-scope` print: the two lists, whether
+/// the session blocks what is outside them, and the session they are of, so
+/// that the next command can name the same session.
 fn scope_output(runtime: RuntimeSettingsSnapshot, session_id: Option<Uuid>) -> Result<Value> {
     json_value_with_session(
         &ScopeOutput {
             scope_patterns: runtime.scope_patterns,
             excluded_scope_patterns: runtime.excluded_scope_patterns,
+            block_out_of_scope: runtime.block_out_of_scope,
         },
         session_id,
     )
@@ -4112,6 +4265,8 @@ struct RuntimeUpdatePayload {
     scope_patterns: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     excluded_scope_patterns: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_out_of_scope: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -4222,6 +4377,7 @@ impl Command {
             Command::Intercept { command } => command.operation_name(),
             Command::Websocket { command } => command.operation_name(),
             Command::AutoReplace { command } => command.operation_name(),
+            Command::Mcp(_) => "mcp",
         }
     }
 
@@ -4485,9 +4641,9 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("findings.count", "findings count", "Count findings currently retained in one session. Omitted session_id pins the active session.", Read, false, &[], vec![json!({})]);
         ("event_log.list", "event-log list", "List newest stored session event messages, which can contain sensitive metadata. Defaults to 100; limit-only, not cursor pagination. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.browser.list", "capture browser list", "List the browsers Sniper knows on this platform: whether each is installed, how an agent drives it, what that driver offers, and what is missing. `default` marks the one that opens when none is named; `preferred` marks the one the user saved; `install_url` is where to download one that is missing.", Read, false, &[], vec![json!({})]);
-        ("capture.browser.open", "capture browser open", "Open a browser already wired to this Sniper: proxy set, CA trusted, persistent Sniper profile. With no browser named it opens the saved default, else ego, Aside or BrowserOS neo when installed, else Chrome or another Chromium-family browser, so read `control` rather than assume a DevTools endpoint. Pass agent to get a `control` an agent can drive it with. Pass session_id to open it for a session of your own: it goes through that session's own port, opened if it is closed, and has a browser profile of its own; Aside is not opened that way. `color` and `color_name` say the colour the window wears, so the person can be told which window it is; `sign_ins_copied` says it started with the main profile's cookies.", Write, false, &[], vec![json!({"browser":"auto","agent":true})]);
+        ("capture.browser.open", "capture browser open", "Open a browser already wired to this Sniper: proxy set, CA trusted, persistent Sniper profile. With no browser named it opens the saved default, else ego, Aside or BrowserOS neo when installed, else Chrome or another Chromium-family browser, so read `control` rather than assume a DevTools endpoint. Pass agent to get a `control` an agent can drive it with. Pass session_id to open it for a session of your own: it goes through that session's own port, opened if it is closed, and has a browser profile of its own; Aside is not opened that way. `color` and `color_name` say the colour the window wears, so the person can be told which window it is; `sign_ins_copied` says it started with sign-ins of Sniper's other browsers of the same kind.", Write, false, &[], vec![json!({"browser":"auto","agent":true})]);
         ("capture.browser.prefer", "capture browser prefer --browser <name|auto>", "Choose which browser opens when none is named, saved for this user. `auto` clears it. Refused for a browser that is not installed.", Write, false, &["browser"], vec![json!({"browser":"chrome"})]);
-        ("capture.browser.set_share_sign_ins", "capture browser share-sign-ins --enabled <true|false>", "Turn sign-in sharing on or off, saved for this user; it starts off. While on, a browser opened for a session with its own port starts with the cookies of the main Sniper profile of the same browser as they are on disk, so a sign-in there serves every session. A sign-in made later, or in a browser already open, is not copied; local storage is not either.", Write, false, &["enabled"], vec![json!({"enabled":true}), json!({"enabled":false})]);
+        ("capture.browser.set_share_sign_ins", "capture browser share-sign-ins --enabled <true|false>", "Turn sign-in sharing on or off, saved for this user; it starts off. While on, a browser Sniper starts takes the cookies, as they are on disk, of all of its browsers of the same kind, so signing in once serves every session; where two hold the same cookie, the one updated last is taken. On Windows, and on Linux without the `sqlite3` command, it takes those of the browser that saved its cookies last alone. A sign-in made later, or in a browser already open, is not copied; local storage is not either.", Write, false, &["enabled"], vec![json!({"enabled":true}), json!({"enabled":false})]);
         ("templates.library.status", "templates library status", "Read the installed Nuclei template release (tag, SHA-256, whether the release's checksum verified it), template counts by what Sniper can run, the passive templates turned on, whether the daily update is on and when it last asked GitHub (checked_at, check_error), and any download or import in progress. Local; contacts nothing.", Read, false, &[], vec![json!({})]);
         ("templates.library.check", "templates library check", "Ask GitHub for the newest nuclei-templates release tag, or main's newest commit when main is installed: one request to api.github.com through the environment's proxy. Reports whether it differs from the installed one; installs nothing.", Read, false, &[], vec![json!({})]);
         ("templates.library.download", "templates library download [--main]", "Download the newest nuclei-templates release (MIT) from GitHub, verify it against the SHA-256 the release publishes, and install it for every session. With main, take main's newest commit instead: templates not released yet, with no checksum to verify. Waits until installed. Templates are data: code, javascript and headless templates are listed but never run.", Write, true, &[], vec![json!({}), json!({"main": true})]);
@@ -4502,7 +4658,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("templates.get", "templates get --id <id>", "Read one template: metadata, description, references, why Sniper can or cannot run it, and its YAML text.", Read, false, &["id"], vec![json!({"id":"tech-detect"})]);
         ("templates.passive.set_enabled", "templates passive set-enabled --enabled <true|false>", "Turn passive templates on or off, by ids, by a filter, or all passive-capable ones. Enabled passive templates judge captured responses whose host is in a non-empty Scope include list while Passive Scan is on; they never send requests. Findings appear under category nuclei; Rescan applies a change to stored history.", Write, true, &["enabled"], vec![json!({"ids":["tech-detect"],"enabled":true}), json!({"tag":"waf","enabled":false})]);
         ("templates.scan.preview", "templates scan preview --target <url>", "Count what a manual scan would send: the templates selected by ids or a filter that can run actively, the requests they make before any redirect, the templates left out by risk, and the out-of-band templates left out because the session has no Interactsh server (oast_unavailable). Checks every target is an http(s) origin and not Sniper itself; Scope does not limit a manual scan. Sends nothing.", Read, false, &["targets"], vec![json!({"targets":["https://app.example.com"],"severity":"high,critical"}), json!({"targets":["https://app.example.com"],"ids":["git-config"]})]);
-        ("templates.scan.start", "templates scan start --target <url>", "Send each selected template's requests to each target, paced and bounded, and keep in HTTP history only the exchanges a template matched; their findings appear under category nuclei as nuclei:<template-id>. Redirects are followed only to one of the targets; Scope does not limit a manual scan. Templates with risk tags or PUT, DELETE or PATCH are left out unless allowed; dos never runs. Out-of-band templates ({{interactsh-url}}) are sent only where the session has an Interactsh server (capture oast) and match when the target calls back. Returns once the scan starts; read it with templates scan get.", Write, true, &["targets"], vec![json!({"targets":["https://app.example.com"],"severity":"high,critical","rate":5})]);
+        ("templates.scan.start", "templates scan start --target <url>", "Send each selected template's requests to each target, paced and bounded. HTTP history keeps every exchange, or with history matched only those a template matched; their findings appear under category nuclei as nuclei:<template-id>. Redirects are followed only to one of the targets; Scope does not limit a manual scan. Templates with risk tags or PUT, DELETE or PATCH are left out unless allowed; dos never runs. Out-of-band templates ({{interactsh-url}}) are sent only where the session has an Interactsh server (capture oast) and match when the target calls back. Returns once the scan starts; read it with templates scan get.", Write, true, &["targets"], vec![json!({"targets":["https://app.example.com"],"severity":"high,critical","rate":5})]);
         ("templates.scan.list", "templates scan list", "List the session's scans, manual and auto, newest first: status, targets, counts of planned, sent, failed, blocked and matched requests, warnings. Results and the request log are left out; templates scan get has them.", Read, false, &[], vec![json!({})]);
         ("templates.scan.get", "templates scan get --id <uuid>", "Read one scan with its results (each naming the matched history record) and its latest 200 requests with status, time and errors.", Read, false, &["id"], vec![json!({"id":"22222222-2222-2222-2222-222222222222"})]);
         ("templates.scan.stop", "templates scan stop --id <uuid>", "Stop the session's running scan. Requests in flight are dropped; matches already stored stay.", Write, true, &["id"], vec![json!({"id":"22222222-2222-2222-2222-222222222222"})]);
@@ -4512,8 +4668,8 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.list", "capture http list", "List captured HTTP transactions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
         ("capture.http.get", "capture http get --id <uuid>", "Get one captured HTTP transaction.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.search", "capture http search --value <text>", "Find a literal value in captured URLs, headers and bodies. Check `complete` before treating no matches as absence.", Read, false, &["value"], vec![json!({"value":"access_token","side":["response-body"]})]);
-        ("capture.http.upstream_peer.get", "capture http upstream-peer get --session-id <uuid>", "Read default-Off observed socket peer configuration and effective status for the current active session only; no activation, upstream requests or traffic reads.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
-        ("capture.http.upstream_peer.set", "capture http upstream-peer set --session-id <uuid> --enabled <true|false>", "Explicitly save the active session's future observed socket peer switch. Requires --yes. One pinned configuration GET then one compare-and-swap POST; no retry or backfill. Retained observations remain in session files, exports and full-record JSON after Off. A socket peer may be a proxy or shared endpoint, not origin ownership.", Write, true, &["session_id", "enabled"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":true}), json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":false})]);
+        ("capture.http.upstream_peer.get", "capture http upstream-peer get --session-id <uuid>", "Read default-Off observed socket peer configuration and effective status of a session that receives traffic now (the active one, or one with its own port open); no activation, upstream requests or traffic reads.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.http.upstream_peer.set", "capture http upstream-peer set --session-id <uuid> --enabled <true|false>", "Explicitly save the future observed socket peer switch of a session that receives traffic now (the active one, or one with its own port open). Requires --yes. One pinned configuration GET then one compare-and-swap POST; no retry or backfill. Retained observations remain in session files, exports and full-record JSON after Off. A socket peer may be a proxy or shared endpoint, not origin ownership.", Write, true, &["session_id", "enabled"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":true}), json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":false})]);
         ("capture.http.retention.get", "capture http retention get [--session-id <uuid>]", "Read one session's saved HTTP retention policy and cleanup status without changing it. Off is the default.", Read, false, &[], vec![json!({}), json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.retention.set", "capture http retention set [--session-id <uuid>] (--off|--max-entries <integer>)", "Explicitly save Off or a keep-newest total-history target. Cleanup permanently deletes oldest unprotected rows; durable saved HTTP tab source originals and in-progress rows are protected, so totals may exceed the target. Requires --yes.", Write, true, &[], vec![json!({"off":true}), json!({"max_entries":10000})]);
         ("capture.http.select", "capture http select --session-id <uuid> [--id <uuid>|filters]", "Preview exactly which saved HTTP records match IDs or nonempty metadata filters. Returns count, IDs and a session-bound selection_token; writes nothing.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","host":"example.com"})]);
@@ -4522,8 +4678,8 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.replay", "capture http replay --id <uuid>", "Open a captured HTTP transaction in Replay.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.fuzzer", "capture http fuzzer --id <uuid>", "Seed the Fuzzer from a captured HTTP transaction.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.annotate", "capture http annotate --id <uuid>", "Set or clear a transaction note/color.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","note":"interesting"})]);
-        ("scope.get", "scope get-scope", "Read the active scope patterns.", Read, false, &[], vec![json!({})]);
-        ("scope.set", "scope set-scope", "Replace or clear active scope patterns.", Write, false, &[], vec![json!({"patterns":["*.example.com"]})]);
+        ("scope.get", "scope get-scope", "Read the active scope patterns, and whether requests to hosts outside them are blocked.", Read, false, &[], vec![json!({})]);
+        ("scope.set", "scope set-scope", "Replace or clear active scope patterns. block_out_of_scope true makes the session send nothing to a host outside them, whatever sends it; with no pattern set nothing is outside.", Write, false, &[], vec![json!({"patterns":["*.example.com"]}), json!({"block_out_of_scope":true})]);
         ("replay.list", "replay list", "List Replay tabs.", Read, false, &[], vec![json!({})]);
         ("replay.open", "replay open", "Open a new Replay tab.", Write, false, &[], vec![json!({"transaction_id":"00000000-0000-0000-0000-000000000000"})]);
         ("replay.update", "replay update --tab-id <id>", "Update an HTTP Replay request or target, or change only the saved label of an HTTP or WebSocket tab. Label-only updates preserve all other saved tab fields and use workspace revision checks.", Write, false, &["tab_id"], vec![json!({"tab_id":"tab-1","host":"example.com"}), json!({"tab_id":"11111111-1111-4111-8111-111111111111","label":"Saved conversation"})]);
@@ -4547,7 +4703,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.intercept.drop", "capture intercept drop --id <uuid>", "Drop one held request.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.intercept.forward_all", "capture intercept forward-all", "Forward all held requests.", Write, true, &[], vec![json!({})]);
         ("capture.websocket.list", "capture web-socket list", "List captured WebSocket sessions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
-        ("capture.websocket.get", "capture web-socket get --id <uuid>", "Get one WebSocket session and frames.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.websocket.get", "capture web-socket get --id <uuid>", "Get one WebSocket session and its newest frames, 1000 at most. `older_before_index` is there when older ones exist: pass it as before_index to read on.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.auto_replace.list", "capture auto-replace list", "List match/replace rules.", Read, false, &[], vec![json!({})]);
         ("capture.auto_replace.set", "capture auto-replace set", "Replace match/replace rules.", Write, false, &[], vec![json!({"stdin":true})]);
         ("capture.response_intercept.list", "capture response-intercept list", "List held responses.", Read, false, &[], vec![json!({})]);
@@ -6168,7 +6324,7 @@ async fn discover_recon_api(cli_api: Option<String>) -> Result<ApiClient> {
     let client = api_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(CLI_API_TIMEOUT)
+        .timeout(cli_api_timeout())
         .build()
         .context("failed to build Recon API client")?;
     let base_url = discover_api_base_url(cli_api, &client).await?;
@@ -6907,6 +7063,13 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             }),
         );
     }
+    if operation == "session.switch" {
+        properties.insert("force".into(), json!({
+            "type":"boolean",
+            "default":false,
+            "description":"Cut what still runs in the session the proxy records into now, such as an open WebSocket. Without it the switch is refused while that runs."
+        }));
+    }
     if operation == "session.group.set" {
         properties.insert("name".into(), json!({
             "type":"string",
@@ -7092,8 +7255,8 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "mime",
             "selection_token",
         ],
-        "session.switch"
-        | "session.delete"
+        "session.switch" => &["id", "force"],
+        "session.delete"
         | "session.reveal"
         | "session.port.open"
         | "session.port.close"
@@ -7184,6 +7347,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "status_range",
             "since",
             "mime",
+            "before_sequence",
         ],
         "capture.http.replay" | "capture.http.fuzzer" => {
             &["id", "session_id", "scheme", "host", "port"]
@@ -7237,6 +7401,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "excludes",
             "exclude",
             "clear_excludes",
+            "block_out_of_scope",
         ],
         "replay.list" => &["session_id"],
         "replay.close" | "replay.duplicate" => &["tab_id", "session_id"],
@@ -7250,6 +7415,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "host",
             "port",
             "label",
+            "group",
         ],
         "fuzzer.set_template" => &[
             "session_id",
@@ -7271,6 +7437,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "host",
             "port",
             "label",
+            "group",
         ],
         "replay.send" => &["tab_id", "session_id"],
         "fuzzer.set_payloads" => &["session_id", "payloads", "payload", "file", "stdin"],
@@ -7383,16 +7550,15 @@ fn dry_run_command(command: &Command) -> Result<Value> {
 
 fn command_input_preview(command: &Command) -> Value {
     match command {
-        Command::Manifest => json!({}),
+        Command::Manifest | Command::Mcp(_) => json!({}),
         Command::Schema { kind, operation } => json!({ "kind": kind, "operation": operation }),
         Command::Examples { operation } => json!({ "operation": operation }),
         Command::Call(args) => json!({ "operation": args.operation, "input": args.input }),
         Command::Session { command } => match command {
             SessionCommand::List => json!({}),
             SessionCommand::Create(args) => args.body(),
-            SessionCommand::Switch(args)
-            | SessionCommand::Delete(args)
-            | SessionCommand::Reveal(args) => json_preview(args),
+            SessionCommand::Switch(args) => json_preview(args),
+            SessionCommand::Delete(args) | SessionCommand::Reveal(args) => json_preview(args),
             SessionCommand::Rename(args) => json_preview(args),
             SessionCommand::Port { command } => match command {
                 SessionPortCommand::Open(args) | SessionPortCommand::Close(args) => {
@@ -7673,16 +7839,12 @@ fn oast_input_preview(command: &OastCommand) -> Value {
 fn command_api_preview(command: &Command) -> Result<Value> {
     let api = match command {
         Command::Manifest | Command::Schema { .. } | Command::Examples { .. } => Value::Null,
-        Command::Call { .. } => Value::Null,
+        Command::Call { .. } | Command::Mcp(_) => Value::Null,
         Command::Skills { .. } => json!({ "local": true }),
         Command::Session { command } => match command {
             SessionCommand::List => api_preview("GET", "/api/sessions", None),
             SessionCommand::Create(args) => api_preview("POST", "/api/sessions", Some(args.body())),
-            SessionCommand::Switch(args) => api_preview(
-                "POST",
-                format!("/api/sessions/{}/activate", args.id),
-                Some(json!({})),
-            ),
+            SessionCommand::Switch(args) => api_preview("POST", args.path(), Some(json!({}))),
             SessionCommand::Delete(args) => {
                 api_preview("DELETE", format!("/api/sessions/{}", args.id), None)
             }
@@ -7812,6 +7974,9 @@ fn command_api_preview(command: &Command) -> Result<Value> {
                     body.insert("excluded_scope_patterns".to_string(), json!([]));
                 } else if !args.excludes.is_empty() {
                     body.insert("excluded_scope_patterns".to_string(), json!(args.excludes));
+                }
+                if let Some(block) = args.block_out_of_scope {
+                    body.insert("block_out_of_scope".to_string(), json!(block));
                 }
                 api_preview("POST", "/api/runtime", Some(Value::Object(body)))
             }
@@ -8397,9 +8562,9 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
         command.operation_name(),
         "capture.http.upstream_peer.get" | "capture.http.upstream_peer.set"
     ) {
-        notes.push("Dry-run is fully offline. The explicit session must already be active; execution never switches or activates it. Discovery and settings reads do not inspect traffic or contact upstream services.");
+        notes.push("Dry-run is fully offline. The explicit session must already receive traffic, as the active one or on its own open port; execution never switches or activates it. Discovery and settings reads do not inspect traffic or contact upstream services.");
         if command.operation_name().ends_with(".set") {
-            notes.push("Execution performs one session-fenced configuration GET and one token-bound POST with expected_active_session_id. No redirects, automatic retry or uncertain-write readback. Inspect the same session's settings deliberately after an uncertain outcome.");
+            notes.push("Execution performs one session-fenced configuration GET and one token-bound POST. No redirects, automatic retry or uncertain-write readback. Inspect the same session's settings deliberately after an uncertain outcome.");
         }
         notes.push("Default Off. Eligibility is frozen before an ordinary captured HTTP(S) request's first send; eligible in-flight responses may finish after Off. No backfill, probes, Replay, WebSocket, CONNECT, rendered resources or TLS/DNS details. Observations persist in session files, exports and full-record JSON; Off does not erase them. A proxy, CDN or shared socket peer does not prove origin ownership or a backend chain.");
     }
@@ -8669,7 +8834,10 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             }),
         },
         "session.switch" => Command::Session {
-            command: SessionCommand::Switch(call_entity_id(operation, input)?),
+            command: SessionCommand::Switch(SessionSwitchArgs {
+                id: call_required(operation, input, "id")?,
+                force: call_bool(operation, input, "force")?,
+            }),
         },
         "session.delete" => Command::Session {
             command: SessionCommand::Delete(call_entity_id(operation, input)?),
@@ -8856,6 +9024,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     status_range: call_optional(operation, input, "status_range")?,
                     since: call_optional(operation, input, "since")?,
                     mime: call_optional(operation, input, "mime")?,
+                    before_sequence: call_optional(operation, input, "before_sequence")?,
                 }),
             },
         },
@@ -9325,6 +9494,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let stdin = call_bool(operation, input, "stdin")?;
             let excludes = call_string_list(operation, input, "excludes", "exclude")?;
             let clear_excludes = call_bool(operation, input, "clear_excludes")?;
+            let block_out_of_scope = call_optional(operation, input, "block_out_of_scope")?;
             validate_call_at_most_one(
                 operation,
                 "scope_source",
@@ -9353,6 +9523,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     ("stdin", stdin),
                     ("clear_excludes", clear_excludes),
                     ("excludes", !excludes.is_empty()),
+                    ("block_out_of_scope", block_out_of_scope.is_some()),
                 ],
             )?;
             Command::Scope {
@@ -9364,6 +9535,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     stdin,
                     excludes,
                     clear_excludes,
+                    block_out_of_scope,
                 }),
             }
         }
@@ -9393,6 +9565,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     host: call_optional(operation, input, "host")?,
                     port: call_optional(operation, input, "port")?,
                     label: call_optional(operation, input, "label")?,
+                    group: call_optional(operation, input, "group")?,
                 }),
             }
         }
@@ -9403,6 +9576,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let host = call_optional(operation, input, "host")?;
             let port = call_optional(operation, input, "port")?;
             let label = call_optional(operation, input, "label")?;
+            let group = call_optional(operation, input, "group")?;
             validate_call_at_most_one(
                 operation,
                 "request_source",
@@ -9418,6 +9592,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     ("host", host.is_some()),
                     ("port", port.is_some()),
                     ("label", label.is_some()),
+                    ("group", group.is_some()),
                 ],
             )?;
             Command::Replay {
@@ -9430,6 +9605,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     host,
                     port,
                     label,
+                    group,
                 }),
             }
         }
@@ -10315,6 +10491,7 @@ async fn run(cli: Cli) -> Result<()> {
             return run_saved_call(api_override, args, dry_run, yes).await;
         }
         Command::Call(args) => command_from_call_args(args)?,
+        Command::Mcp(args) => return mcp::serve(api_override, args.session_id).await,
         command => command,
     };
 
@@ -10436,7 +10613,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Manifest | Command::Schema { .. } | Command::Examples { .. } => {
                     unreachable!()
                 }
-                Command::Call { .. } => unreachable!(),
+                Command::Call { .. } | Command::Mcp(_) => unreachable!(),
                 Command::History { command } => handle_history(api, command).await,
                 Command::Intercept { command } => handle_intercept(api, command).await,
                 Command::Websocket { command } => handle_websocket(api, command).await,
@@ -10463,21 +10640,10 @@ fn validate_skill_root_selection(
     Ok(())
 }
 
-/// A pattern the operator named for a scope list has to be one the server
-/// keeps. The server leaves out what it cannot read and keeps the rest, which
-/// suits a list pasted into the page. A command means each pattern it names:
-/// `--exclude "$UNSET"` stored an empty list, put the excluded host back in
-/// scope and answered ok.
+/// The server refuses an entry that names no host. Read here as well, it is
+/// refused before anything is sent, and by a dry run.
 fn check_scope_patterns(source: &str, patterns: &[String]) -> Result<()> {
-    for pattern in patterns {
-        let names_a_host = sniper::runtime::normalize_scope_pattern(pattern)
-            .is_some_and(|host| !host.contains(|c: char| c.is_whitespace() || c == ','));
-        if !names_a_host {
-            bail!(
-                "invalid {source} `{pattern}`: give one host pattern each, such as *.example.com"
-            );
-        }
-    }
+    sniper::runtime::scope_hosts(patterns).map_err(|error| anyhow!("invalid {source}: {error}"))?;
     Ok(())
 }
 
@@ -10506,6 +10672,33 @@ fn validate_command_preflight(command: &Command) -> Result<()> {
     {
         check_scope_patterns("--pattern", &args.patterns)?;
         check_scope_patterns("--exclude", &args.excludes)?;
+    }
+    // The Fuzzer keeps its payloads as lines of one text.
+    if let Command::Fuzzer {
+        command: FuzzerCommand::SetPayloads(args),
+    } = command
+    {
+        if let Some(payload) = args
+            .payloads
+            .iter()
+            .find(|payload| payload.contains('\n') || payload.ends_with('\r'))
+        {
+            bail!("invalid payload {payload:?}: a line break would make it several payloads; write it as the target reads it, such as %0d%0a");
+        }
+    }
+    if let Command::Websocket {
+        command: WebSocketCommand::Get(args),
+    }
+    | Command::Capture {
+        command:
+            CaptureCommand::WebSocket {
+                command: WebSocketCommand::Get(args),
+            },
+    } = command
+    {
+        if args.frame_limit > Some(MAX_WEBSOCKET_DETAIL_FRAME_LIMIT) {
+            bail!("invalid frame_limit: {MAX_WEBSOCKET_DETAIL_FRAME_LIMIT} at most; go on with before_index");
+        }
     }
     match command {
         Command::Capture {
@@ -11258,9 +11451,7 @@ async fn handle_session(mut api: ApiClient, command: SessionCommand) -> Result<(
             print_json(&session)
         }
         SessionCommand::Switch(args) => {
-            let session: SessionSummary = api
-                .post_json(&format!("/api/sessions/{}/activate", args.id), &json!({}))
-                .await?;
+            let session: SessionSummary = api.post_json(&args.path(), &json!({})).await?;
             validate_session_metadata_response_id(&session, args.id)?;
             print_json(&session)
         }
@@ -11554,6 +11745,7 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
                     host: args.host,
                     port: args.port,
                     label: None,
+                    group: None,
                 },
             )
             .await?;
@@ -11561,15 +11753,10 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
         }
         HistoryCommand::Fuzzer(args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            let (base_request, source_transaction_id, request_text) =
+            let (mut base_request, source_transaction_id, request_text) =
                 resolve_request_source(&api, workspace.session_id, Some(args.id), None, false)
                     .await?;
-            let target = build_optional_target_override(
-                args.scheme,
-                args.host,
-                args.port,
-                base_request.as_ref(),
-            )?;
+            let target = fuzzer_target(base_request.as_mut(), args.scheme, args.host, args.port)?;
             let target_request_authority = target
                 .as_ref()
                 .and(base_request.as_ref())
@@ -11764,7 +11951,7 @@ async fn discover_service_map_api(cli_api: Option<String>) -> Result<ApiClient> 
 }
 
 fn service_map_read_client() -> Result<reqwest::Client> {
-    service_map_client(CLI_API_TIMEOUT)
+    service_map_client(cli_api_timeout())
 }
 
 fn service_map_client(timeout: std::time::Duration) -> Result<reqwest::Client> {
@@ -13434,9 +13621,7 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             } else {
                 // The preflight read the flags; a file's or stdin's lines are
                 // known only now.
-                let lines = read_lines_input(args.patterns, args.file, args.stdin)?;
-                check_scope_patterns("scope pattern", &lines)?;
-                Some(lines)
+                Some(read_scope_patterns(args.patterns, args.file, args.stdin)?)
             };
             let excluded_scope_patterns = if args.clear_excludes {
                 Some(Vec::new())
@@ -13455,9 +13640,18 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
                         websocket_capture_enabled: None,
                         scope_patterns,
                         excluded_scope_patterns,
+                        block_out_of_scope: args.block_out_of_scope,
                     },
                 )
                 .await?;
+            // A Sniper without this setting ignores it and answers 200, and
+            // the caller would go on to test as if other hosts were safe.
+            if args
+                .block_out_of_scope
+                .is_some_and(|asked| asked != runtime.block_out_of_scope)
+            {
+                bail!("this Sniper cannot block requests outside scope; update the app");
+            }
             print_json(&scope_output(runtime, session_id)?)
         }
     }
@@ -13518,6 +13712,7 @@ fn replay_update_is_label_only(args: &ReplayUpdateArgs) -> bool {
         && args.scheme.is_none()
         && args.host.is_none()
         && args.port.is_none()
+        && args.group.is_none()
 }
 
 fn saved_configuration_write_client() -> Result<reqwest::Client> {
@@ -13525,7 +13720,7 @@ fn saved_configuration_write_client() -> Result<reqwest::Client> {
     api_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(CLI_API_TIMEOUT)
+        .timeout(cli_api_timeout())
         .build()
         .context("failed to prepare saved configuration client; no mutation was sent")
 }
@@ -13600,6 +13795,7 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                     host: args.host,
                     port: args.port,
                     label: args.label,
+                    group: args.group,
                 },
             )
             .await?;
@@ -13614,6 +13810,9 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             ensure_http_replay_tab(tab, &args.tab_id)?;
             if let Some(label) = args.label.as_deref() {
                 tab.custom_label = normalize_replay_tab_label(label);
+            }
+            if let Some(group) = args.group.as_deref() {
+                tab.group = Some(normalize_replay_tab_label(group));
             }
             let explicit_target_update =
                 args.scheme.is_some() || args.host.is_some() || args.port.is_some();
@@ -13682,30 +13881,29 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 .await
         }
         ReplayCommand::Send(args) => {
-            let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            let tab = find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?.clone();
-            ensure_http_replay_tab(&tab, &args.tab_id)?;
+            let workspace = load_workspace_state(&api, args.session_id).await?;
+            let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
+            ensure_http_replay_tab(tab, &args.tab_id)?;
             let parsed_request = parse_editable_raw_request_with_version(
                 &tab.request_text,
                 tab.base_request.as_ref(),
             )?;
-            let http_version = replay_send_http_version(&tab, &parsed_request);
+            let http_version = replay_send_http_version(tab, &parsed_request);
             let request = parsed_request.request;
-            let target = replay_send_target_for_tab(&tab, &request)?;
-            let replay_result = api
-                .send_replay(&ReplaySendPayload {
-                    session_id: workspace.session_id,
-                    expected_active_session_id: expected_active_session_for_implicit_write(
-                        &workspace,
-                        args.session_id,
-                    ),
-                    expected_workspace_revision: Some(workspace.revision),
-                    request: request.clone(),
-                    target: target.clone(),
-                    source_transaction_id: tab.source_transaction_id,
-                    http_version,
-                })
-                .await?;
+            let target = replay_send_target_for_tab(tab, &request)?;
+            let payload = ReplaySendPayload {
+                session_id: workspace.session_id,
+                expected_active_session_id: expected_active_session_for_implicit_write(
+                    &workspace,
+                    args.session_id,
+                ),
+                expected_workspace_revision: Some(workspace.revision),
+                request: request.clone(),
+                target: target.clone(),
+                source_transaction_id: tab.source_transaction_id,
+                http_version,
+            };
+            let replay_result = api.send_replay(&payload, None).await?;
             let (record, replay_error) = match replay_result {
                 ReplaySendApiResult::Success(record) => (record, None),
                 ReplaySendApiResult::StoredError(body) => {
@@ -13716,30 +13914,20 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 }
             };
 
-            let tab_mut = find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?;
-            tab_mut.base_request = Some(request.clone());
-            if let Some(target) = target.as_ref() {
-                tab_mut.target_scheme = target.scheme.clone();
-                tab_mut.target_host = target.host.clone();
-                tab_mut.target_port = target.port.clone();
-            }
-            tab_mut.response_record = Some(record.clone());
-            tab_mut.notice = replay_error.clone().unwrap_or_default();
-            let history_entry = ReplayHistoryEntryState {
-                request: Some(request),
-                request_text: tab_mut.request_text.clone(),
-                http_version_mode: tab_mut.http_version_mode.clone(),
-                response_record: Some(record.clone()),
-                notice: replay_error.clone().unwrap_or_default(),
-                target_scheme: tab_mut.target_scheme.clone(),
-                target_host: tab_mut.target_host.clone(),
-                target_port: tab_mut.target_port.clone(),
-            };
-            push_replay_history_entry(tab_mut, history_entry);
-
-            let workspace_save_error = post_workspace_state(&api, &mut workspace, args.session_id)
-                .await
-                .err();
+            let workspace_save_error = change_workspace(&api, workspace.session_id, |workspace| {
+                store_replay_result(
+                    find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?,
+                    tab,
+                    request.clone(),
+                    target.as_ref(),
+                    record.clone(),
+                    replay_error.clone().unwrap_or_default(),
+                );
+                Ok(())
+            })
+            .await
+            .err()
+            .map(|error| anyhow!("the request was sent, but its tab does not show it: {error}"));
             if let Some(error) = replay_error {
                 let mut output = json!({
                     "error": error.clone(),
@@ -13779,8 +13967,6 @@ struct SavedReplayTabMetadata {
     id: String,
     #[serde(rename = "type", default)]
     tab_type: String,
-    #[serde(default)]
-    pinned: bool,
 }
 
 struct SavedReplayTabSnapshot {
@@ -13938,25 +14124,23 @@ fn checked_saved_replay_snapshot(
     })
 }
 
-fn saved_replay_expected_active(
+/// Whether the answer's active tab can be right. Only closing the active tab
+/// moves it, and which tab follows is Sniper's to say: a copy of its rule here
+/// called a close that was done a failure when the rule changed.
+fn saved_replay_active_fits(
     snapshot: &SavedReplayTabSnapshot,
     tab_id: &str,
-    duplicate: bool,
-) -> Option<String> {
-    if !duplicate && snapshot.tabs.len() == 1 {
-        return None;
+    closed: bool,
+    active: &Value,
+) -> bool {
+    if closed && snapshot.tabs.len() == 1 {
+        return active.is_null();
     }
-    if duplicate || snapshot.active_tab_id.as_deref() != Some(tab_id) {
-        return snapshot.active_tab_id.clone();
+    if !closed || snapshot.active_tab_id.as_deref() != Some(tab_id) {
+        return *active == json!(snapshot.active_tab_id);
     }
-    let mut visual: Vec<_> = snapshot.tabs.iter().collect();
-    visual.sort_by_key(|tab| !tab.pinned);
-    let index = visual.iter().position(|tab| tab.id == tab_id)?;
-    index
-        .checked_sub(1)
-        .and_then(|previous| visual.get(previous))
-        .or_else(|| visual.get(index + 1))
-        .map(|tab| tab.id.clone())
+    let mut tabs = snapshot.tabs.iter();
+    tabs.any(|tab| tab.id != tab_id && Some(tab.id.as_str()) == active.as_str())
 }
 
 fn checked_saved_replay_ack(
@@ -14005,12 +14189,12 @@ fn checked_saved_replay_ack(
         != Some(session_id)
         || value["revision"].as_u64() != snapshot.revision.checked_add(1)
         || value[target_key].as_str() != Some(tab_id)
-        || value["active_tab_id"]
-            != json!(saved_replay_expected_active(
-                snapshot,
-                tab_id,
-                !matches!(action, SavedReplayTabAction::Close)
-            ))
+        || !saved_replay_active_fits(
+            snapshot,
+            tab_id,
+            matches!(action, SavedReplayTabAction::Close),
+            &value["active_tab_id"],
+        )
     {
         return Err(invalid());
     }
@@ -14043,7 +14227,7 @@ async fn handle_saved_replay_tab(
     let client = api_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(CLI_API_TIMEOUT)
+        .timeout(cli_api_timeout())
         .build()
         .map_err(|_| {
             replay_tab_error(
@@ -14169,8 +14353,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 args.stdin,
             )
             .await?;
-            // As replay open does: a raw request takes --scheme as its own, which
-            // as an override would be refused for an IP address host.
+            // As replay open does: a raw request takes --scheme as its own.
             let normalized =
                 normalize_target_inputs(args.scheme.clone(), None, None, base_request.as_ref())?;
             adopt_target_scheme_for_uncaptured_request(
@@ -14178,12 +14361,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 source_transaction_id,
                 &normalized.scheme,
             );
-            let target = build_optional_target_override(
-                args.scheme,
-                args.host,
-                args.port,
-                base_request.as_ref(),
-            )?;
+            let target = fuzzer_target(base_request.as_mut(), args.scheme, args.host, args.port)?;
             let target_request_authority = target
                 .as_ref()
                 .and(base_request.as_ref())
@@ -14213,7 +14391,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             print_json_with_session(&snapshot.fuzzer, workspace.session_id)
         }
         FuzzerCommand::Run(args) => {
-            let mut workspace = load_workspace_state(&api, args.session_id).await?;
+            let workspace = load_workspace_state(&api, args.session_id).await?;
             let parsed_template = parse_fuzzer_template(
                 &workspace.fuzzer.request_text,
                 workspace.fuzzer.base_request.as_ref(),
@@ -14249,12 +14427,15 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     },
                 )
                 .await?;
-            workspace.fuzzer.attack_record_id = Some(started.id);
-            workspace.fuzzer.attack_record = None;
-            workspace.fuzzer.notice.clear();
-            let workspace_save_error = post_workspace_state(&api, &mut workspace, args.session_id)
-                .await
-                .err();
+            let workspace_save_error = change_workspace(&api, workspace.session_id, |workspace| {
+                workspace.fuzzer.attack_record_id = Some(started.id);
+                workspace.fuzzer.attack_record = None;
+                workspace.fuzzer.notice.clear();
+                Ok(())
+            })
+            .await
+            .err()
+            .map(|error| anyhow!("the attack was started, but Fuzzer does not show it: {error}"));
 
             if args.r#async {
                 let mut async_output = json!({
@@ -14384,7 +14565,11 @@ async fn wait_for_fuzzer_attack(
     id: Uuid,
     session_id: Option<Uuid>,
 ) -> Result<FuzzerAttackRecord> {
-    let path = session_query_path(&format!("/api/fuzzer/attacks/{id}"), session_id);
+    // The results of a running attack are not needed; its end gives them all.
+    let path = session_query_path(
+        &format!("/api/fuzzer/attacks/{id}?after={}", u32::MAX),
+        session_id,
+    );
     loop {
         let record: FuzzerAttackRecord = api.get_json(&path).await?;
         if !record.running {
@@ -14622,6 +14807,7 @@ async fn handle_intercept(api: ApiClient, command: InterceptCommand) -> Result<(
                         websocket_capture_enabled: None,
                         scope_patterns: None,
                         excluded_scope_patterns: None,
+                        block_out_of_scope: None,
                     },
                 )
                 .await?;
@@ -14713,7 +14899,7 @@ async fn handle_websocket(api: ApiClient, command: WebSocketCommand) -> Result<(
                     args.before_index,
                 ))
                 .await?;
-            print_json(&websocket)
+            print_json(&with_older_frames(&websocket))
         }
     }
 }
@@ -15072,7 +15258,7 @@ fn upstream_peer_input_schema(operation: &str) -> Option<Value> {
     }
     let mut session_id = legacy_uuid_input_schema(
         false,
-        "Explicit current active session UUID. Never loads or activates a session.",
+        "UUID of a session that receives traffic now: the active one, or one with its own port open. Never loads or activates a session.",
     );
     let hyphenated = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
     session_id["pattern"] = json!(format!(
@@ -15128,10 +15314,11 @@ fn upstream_peer_from_input(operation: &str, input: &Value) -> Result<UpstreamPe
 }
 
 fn upstream_peer_path(session_id: Uuid) -> String {
+    // No expected active session: one with its own port need not be active.
     session_query_path_with_expected_active(
         "/api/transactions/upstream-peer-settings",
         Some(session_id),
-        Some(session_id),
+        None,
     )
 }
 
@@ -16572,13 +16759,13 @@ struct ReplayOpenInput {
     host: Option<String>,
     port: Option<String>,
     label: Option<String>,
+    group: Option<String>,
 }
 
 /// A request read from a file or stdin, or the placeholder `replay open` starts
 /// from, names no scheme of its own, so the scheme it is sent with is its scheme.
-/// Left at the parser's default, a different target scheme reads as an override,
-/// which the server refuses when the request's host is an IP address: plain HTTP to
-/// `127.0.0.1` could not be set up from the CLI at all. A captured request keeps the
+/// Left at the parser's default, a different target scheme reads as an override
+/// that nobody asked for. A captured request keeps the
 /// scheme it was captured with, and a scheme change on it stays an override.
 fn adopt_target_scheme_for_uncaptured_request(
     request: Option<&mut EditableRequest>,
@@ -16606,6 +16793,7 @@ async fn open_replay_tab(
         host,
         port,
         label,
+        group,
     } = input;
     let mut workspace = load_workspace_state(api, session_id).await?;
     let (mut base_request, source_transaction_id, request_text) = resolve_request_source(
@@ -16630,6 +16818,7 @@ async fn open_replay_tab(
             .as_deref()
             .map(normalize_replay_tab_label)
             .unwrap_or_default(),
+        group: group.as_deref().map(normalize_replay_tab_label),
         base_request,
         source_transaction_id,
         notice: String::new(),
@@ -16642,22 +16831,27 @@ async fn open_replay_tab(
         history_index: None,
         ..Default::default()
     };
-    // Refuse before pushing: past the cap the server rejects every
-    // workspace-state save, which strands the UI in a save-retry loop that
-    // even deleting tabs cannot clear.
-    if workspace.replay.tabs.len() >= sniper::workspace::MAX_WORKSPACE_REPLAY_TABS {
-        bail!(
-            "workspace already has {} replay tabs (limit {}); close some before opening more",
-            workspace.replay.tabs.len(),
-            sniper::workspace::MAX_WORKSPACE_REPLAY_TABS
-        );
-    }
-    workspace.replay.tab_sequence = sequence;
+    push_replay_tab(&mut workspace.replay, tab.clone())?;
     workspace.replay.active_tab_id = Some(tab.id.clone());
-    workspace.replay.tabs.push(tab.clone());
     let snapshot = post_workspace_state(api, &mut workspace, session_id).await?;
     let tab = find_replay_tab(&snapshot.replay, &tab.id)?;
     Ok((workspace.session_id, tab.clone()))
+}
+
+/// Refuses before pushing: past the cap the server rejects every
+/// workspace-state save, which strands the UI in a save-retry loop that
+/// even deleting tabs cannot clear.
+fn push_replay_tab(replay: &mut ReplayWorkspaceState, tab: ReplayTabState) -> Result<()> {
+    if replay.tabs.len() >= sniper::workspace::MAX_WORKSPACE_REPLAY_TABS {
+        bail!(
+            "workspace already has {} replay tabs (limit {}); close some before opening more",
+            replay.tabs.len(),
+            sniper::workspace::MAX_WORKSPACE_REPLAY_TABS
+        );
+    }
+    replay.tab_sequence = tab.sequence;
+    replay.tabs.push(tab);
+    Ok(())
 }
 
 // Same rule as the UI's tab rename (`normalizeReplayTabCustomLabel`), so a label
@@ -16714,6 +16908,47 @@ fn replay_tab_target_as_request(tab: &ReplayTabState) -> Option<EditableRequest>
         body_encoding: BodyEncoding::Utf8,
         preview_truncated: false,
     })
+}
+
+/// Leaves what was sent, and what came back, in the tab it was sent from. `sent`
+/// is that tab as it was sent. One that was edited while the request was out
+/// keeps the edit, and has the exchange in its history alone, as in the window.
+fn store_replay_result(
+    tab: &mut ReplayTabState,
+    sent: &ReplayTabState,
+    request: EditableRequest,
+    target: Option<&RequestTargetOverride>,
+    record: TransactionRecord,
+    notice: String,
+) {
+    let mut history_entry = ReplayHistoryEntryState {
+        request: Some(request.clone()),
+        request_text: sent.request_text.clone(),
+        http_version_mode: sent.http_version_mode.clone(),
+        response_record: Some(record.clone()),
+        notice: notice.clone(),
+        target_scheme: sent.target_scheme.clone(),
+        target_host: sent.target_host.clone(),
+        target_port: sent.target_port.clone(),
+    };
+    if let Some(target) = target {
+        history_entry.target_scheme = target.scheme.clone();
+        history_entry.target_host = target.host.clone();
+        history_entry.target_port = target.port.clone();
+    }
+    if tab.request_text == sent.request_text
+        && tab.target_scheme == sent.target_scheme
+        && tab.target_host == sent.target_host
+        && tab.target_port == sent.target_port
+    {
+        tab.base_request = Some(request);
+        tab.target_scheme = history_entry.target_scheme.clone();
+        tab.target_host = history_entry.target_host.clone();
+        tab.target_port = history_entry.target_port.clone();
+        tab.response_record = Some(record);
+        tab.notice = notice;
+    }
+    push_replay_history_entry(tab, history_entry);
 }
 
 fn push_replay_history_entry(tab: &mut ReplayTabState, entry: ReplayHistoryEntryState) {
@@ -16824,6 +17059,10 @@ fn history_search_path(session_id: Option<Uuid>, args: &HistorySearchArgs) -> St
     push("status_range", args.status_range.clone());
     push("since", args.since.clone());
     push("mime", args.mime.clone());
+    push(
+        "before_sequence",
+        args.before_sequence.map(|value| value.to_string()),
+    );
     format!("/api/transactions-search?{}", encode_query(params))
 }
 
@@ -17276,12 +17515,6 @@ fn replay_send_target_for_tab(
         if normalized_targets_equivalent(&stored_target, &request_target) {
             return Ok(None);
         }
-        if strip_ipv6_brackets(&request_target.host)
-            .parse::<IpAddr>()
-            .is_ok()
-        {
-            bail!("Replay target override is not supported when the request host is an IP address");
-        }
     }
     Ok(stored)
 }
@@ -17379,6 +17612,46 @@ fn build_optional_target_override(
     build_target_override(&normalized.scheme, &normalized.host, &normalized.port)
 }
 
+/// A draft says where it goes in its `Host` alone. A captured request that went
+/// elsewhere, as through a tunnel to an address, keeps that as its target.
+fn keep_captured_target(request: &mut EditableRequest) -> Result<Option<RequestTargetOverride>> {
+    let mut headers = request.headers.iter();
+    let Some(host) = headers.find(|header| header.name.eq_ignore_ascii_case("host")) else {
+        return Ok(None);
+    };
+    let named = host.value.trim().to_string();
+    // What the send would refuse is left for the send to say.
+    let is_host = Url::parse(&format!("{}://{named}", request.scheme)).is_ok_and(|url| {
+        url.path() == "/"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
+    if !is_host || request_authorities_equivalent(&named, &request.host, &request.scheme) {
+        return Ok(None);
+    }
+    let went = normalize_target_inputs(None, None, None, Some(request))?;
+    request.host = named;
+    build_target_override(&went.scheme, &went.host, &went.port)
+}
+
+/// The target of a Fuzzer draft: what the options name, or where the captured
+/// request went.
+fn fuzzer_target(
+    request: Option<&mut EditableRequest>,
+    scheme: Option<String>,
+    host: Option<String>,
+    port: Option<String>,
+) -> Result<Option<RequestTargetOverride>> {
+    let named = build_optional_target_override(scheme, host, port, request.as_deref())?;
+    let captured = match request {
+        Some(request) => keep_captured_target(request)?,
+        None => None,
+    };
+    Ok(named.or(captured))
+}
+
 fn normalize_replay_port(port: &str) -> Result<String> {
     let port = port.trim();
     let parsed = port
@@ -17444,6 +17717,21 @@ fn read_lines_input(
         .filter(|line| !line.is_empty())
         .map(ToOwned::to_owned)
         .collect())
+}
+
+fn read_scope_patterns(
+    patterns: Vec<String>,
+    file: Option<PathBuf>,
+    stdin: bool,
+) -> Result<Vec<String>> {
+    let lines = read_lines_input(patterns, file, stdin)?;
+    // Nothing in it is more often a command that failed than a wish for no
+    // Scope, and no Scope lets every host through.
+    if lines.is_empty() {
+        bail!("invalid scope patterns: the input has none; use --clear to empty the Scope");
+    }
+    check_scope_patterns("scope pattern", &lines)?;
+    Ok(lines)
 }
 
 fn read_text_input(file: Option<PathBuf>, stdin: bool) -> Result<String> {
@@ -18838,7 +19126,7 @@ async fn run_saved_call(
     let client = api_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(CLI_API_TIMEOUT)
+        .timeout(cli_api_timeout())
         .build()
         .map_err(|_| {
             saved_cli_error(
@@ -19412,7 +19700,7 @@ fn cli_error_payload(operation: &str, error: &anyhow::Error) -> CliErrorPayload 
         return CliErrorPayload {
             code: peer.code,
             message: peer.message.to_owned(),
-            hint: Some("Deliberately inspect capture http upstream-peer get --session-id <the same active session UUID> before another write; never automatically retry or switch sessions."),
+            hint: Some("Deliberately inspect capture http upstream-peer get --session-id <the same session UUID> before another write; never automatically retry or switch sessions."),
             retryable: false,
             details: json!({"session_id":peer.session_id,"outcome":peer.outcome,"status":peer.status}),
             exit_code: if peer.status.is_some_and(|status| status >= 500) { 6 } else { 5 },
@@ -19505,7 +19793,11 @@ fn cli_error_payload(operation: &str, error: &anyhow::Error) -> CliErrorPayload 
         return CliErrorPayload {
             code: "HTTP_STATUS_ERROR",
             message: write.to_string(),
-            hint: Some("Inspect session list and current state before deliberately issuing another write; never automatically retry."),
+            hint: Some(if (operation, status) == ("session.switch", 409) {
+                "Work may still run in the session the proxy records into, such as an open WebSocket, or the session has its own port open. Close that, or cut the work with --force."
+            } else {
+                "Inspect session list and current state before deliberately issuing another write; never automatically retry."
+            }),
             retryable: false,
             details: json!({"status":status,"idempotent":false,"outcome":"unknown"}),
             exit_code: if status < 500 { 5 } else { 6 },
@@ -20105,10 +20397,10 @@ mod tests {
         default_cli_data_dir, default_editable_request, discover_api_base_url,
         discover_api_base_url_from_data_dir, dry_run_command, ensure_http_replay_tab,
         explicit_or_active_session_id, failed_record_output, fuzzer_active_target_for_request,
-        fuzzer_target_request_authority_for_request, history_list_path, history_search_path,
-        install_skills, json_value_with_session_and_workspace_save_error, manifest_operations,
-        next_replay_tab_sequence, normalize_api_base_url, normalize_replay_port,
-        normalize_target_inputs, oast_fields_for_output, operation_spec,
+        fuzzer_target, fuzzer_target_request_authority_for_request, history_list_path,
+        history_search_path, install_skills, json_value_with_session_and_workspace_save_error,
+        manifest_operations, next_replay_tab_sequence, normalize_api_base_url,
+        normalize_replay_port, normalize_target_inputs, oast_fields_for_output, operation_spec,
         parse_editable_raw_request, parse_editable_raw_request_bytes_with_version,
         parse_editable_raw_request_with_version, parse_editable_raw_response,
         parse_editable_raw_response_bytes, parse_editable_raw_response_for_request_method,
@@ -20839,6 +21131,7 @@ mod tests {
             websocket_capture_enabled: None,
             scope_patterns: None,
             excluded_scope_patterns: None,
+            block_out_of_scope: None,
         };
 
         let value = serde_json::to_value(payload).unwrap();
@@ -21448,6 +21741,43 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_of_a_request_that_went_elsewhere_than_its_host_keeps_the_place() {
+        let draft = |host: &str, named: &str, scheme: Option<&str>| {
+            let mut request = default_editable_request();
+            request.scheme = "https".to_string();
+            request.host = host.to_string();
+            request.headers = vec![HeaderRecord {
+                name: "host".to_string(),
+                value: named.to_string(),
+            }];
+            let scheme = scheme.map(str::to_string);
+            let target = fuzzer_target(Some(&mut request), scheme, None, None).unwrap();
+            let target = target.map(|it| format!("{}://{}:{}", it.scheme, it.host, it.port));
+            (request.host, target.unwrap_or_default())
+        };
+        let is = |host: &str, target: &str| (host.to_string(), target.to_string());
+        assert_eq!(
+            draft("192.0.2.10:8443", "shop.example.com", None),
+            is("shop.example.com", "https://192.0.2.10:8443")
+        );
+        assert_eq!(
+            draft("192.0.2.10", "shop.example.com:8443", None),
+            is("shop.example.com:8443", "https://192.0.2.10:443")
+        );
+        assert_eq!(
+            draft("192.0.2.10:8080", "shop.example.com", Some("http")),
+            is("shop.example.com", "http://192.0.2.10:8080"),
+            "a scheme alone does not move it to the name"
+        );
+        for named in ["shop.example.com:443", "not a host"] {
+            assert_eq!(
+                draft("shop.example.com", named, None),
+                is("shop.example.com", "")
+            );
+        }
+    }
+
+    #[test]
     fn fuzzer_target_authority_persistence_uses_request_authority() {
         let request = EditableRequest {
             scheme: "https".to_string(),
@@ -21914,6 +22244,52 @@ mod tests {
     }
 
     #[test]
+    fn cli_workspace_save_drops_only_the_largest_responses_and_the_newest_last() {
+        const MB: usize = 1024 * 1024;
+        fn response(bytes: usize, second: u32) -> Option<sniper::model::TransactionRecord> {
+            let record = serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "started_at": format!("2026-01-01T00:00:{second:02}Z"),
+                "method": "GET", "scheme": "http", "host": "example.com", "path": "/",
+                "status": 200, "request": {},
+                "response": { "body_preview": "x".repeat(bytes) },
+            });
+            Some(serde_json::from_value(record).unwrap())
+        }
+        // Which of a tab's responses a save keeps: its history's, then its own.
+        fn kept(history: Vec<Option<sniper::model::TransactionRecord>>) -> Vec<bool> {
+            let mut tab = ReplayTabState::default();
+            for response_record in history {
+                tab.history_entries.push(ReplayHistoryEntryState {
+                    response_record,
+                    ..Default::default()
+                });
+            }
+            tab.response_record = tab.history_entries.pop().unwrap().response_record;
+            let mut workspace = WorkspaceStateSnapshot::default();
+            workspace.replay.tabs.push(tab);
+            super::bound_workspace_for_save(&mut workspace).unwrap();
+            let tab = &workspace.replay.tabs[0];
+            let history = tab.history_entries.iter();
+            history
+                .map(|entry| entry.response_record.is_some())
+                .chain([tab.response_record.is_some()])
+                .collect()
+        }
+
+        // One response over what the server takes goes, whatever the total and
+        // however new it is.
+        assert_eq!(
+            kept(vec![response(MB, 1), response(15 * MB, 2)]),
+            [true, false]
+        );
+        // Over the total the largest goes, and the newest stays although it is
+        // the largest of all.
+        let full = [(12, 1), (13, 2), (9, 3), (14, 4)].map(|(mb, at)| response(mb * MB, at));
+        assert_eq!(kept(full.into()), [true, false, true, true]);
+    }
+
+    #[test]
     fn cli_replay_history_is_capped_like_browser_history() {
         fn entry(path: &str) -> ReplayHistoryEntryState {
             ReplayHistoryEntryState {
@@ -22155,7 +22531,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_send_target_rejects_ip_literal_request_host_override() {
+    fn replay_send_target_is_kept_for_an_address_as_request_host() {
         let request = EditableRequest {
             host: "127.0.0.1".to_string(),
             headers: vec![HeaderRecord {
@@ -22171,8 +22547,8 @@ mod tests {
             ..Default::default()
         };
 
-        let error = replay_send_target_for_tab(&tab, &request).unwrap_err();
-        assert!(error.to_string().contains("request host is an IP address"));
+        let target = replay_send_target_for_tab(&tab, &request).unwrap().unwrap();
+        assert_eq!(target.scheme, "http");
     }
 
     #[test]
@@ -23655,6 +24031,7 @@ mod tests {
             location: "query".into(),
             rows: 2,
             examples: vec!["shoes".into()],
+            text_type: None,
         });
         assert!(super::validate_service_map_parameters_response(&result, &args).is_ok());
         let mut other = result.clone();
@@ -25055,6 +25432,32 @@ mod tests {
     }
 
     #[test]
+    fn call_takes_a_replay_tabs_group() {
+        let opened = command_from_operation_input("replay.open", &json!({"group": "login"}));
+        assert!(matches!(
+            opened.unwrap(),
+            Command::Replay { command: ReplayCommand::Open(args) } if args.group.as_deref() == Some("login")
+        ));
+        // On its own it is an update, and an empty name takes the tab out.
+        let updated =
+            command_from_operation_input("replay.update", &json!({"tab_id": "tab-1", "group": ""}));
+        assert!(matches!(
+            updated.unwrap(),
+            Command::Replay { command: ReplayCommand::Update(args) }
+                if args.group.as_deref() == Some("") && !super::replay_update_is_label_only(&args)
+        ));
+        let labelled = super::ReplayUpdateArgs {
+            label: Some("Found".into()),
+            group: Some("login".into()),
+            ..super::ReplayUpdateArgs::default()
+        };
+        assert!(
+            !super::replay_update_is_label_only(&labelled),
+            "a label's own route sets no group"
+        );
+    }
+
+    #[test]
     fn call_accepts_valid_legacy_group_inputs() {
         assert!(matches!(
             command_from_operation_input("scope.set", &json!({"clear": true})).unwrap(),
@@ -25177,9 +25580,11 @@ mod tests {
                         "status":status.as_u16(),"idempotent":false,"outcome":"unknown"
                     })
                 );
-                assert_eq!(payload.hint, Some(
-                    "Inspect session list and current state before deliberately issuing another write; never automatically retry."
-                ));
+                if (operation, status.as_u16()) != ("session.switch", 409) {
+                    assert_eq!(payload.hint, Some(
+                        "Inspect session list and current state before deliberately issuing another write; never automatically retry."
+                    ));
+                }
             }
         }
     }
@@ -25901,6 +26306,13 @@ mod tests {
             body(&["--exclude", "b.example.com", "--clear-excludes"]),
             Err(clap::error::ErrorKind::ArgumentConflict)
         );
+        // The switch goes alone and leaves both lists as they are.
+        for block in [true, false] {
+            assert_eq!(
+                body(&["--block-out-of-scope", &block.to_string()]),
+                Ok(json!({"session_id": null, "block_out_of_scope": block}))
+            );
+        }
     }
 
     #[test]
@@ -27268,6 +27680,14 @@ mod tests {
         let clear_preview = super::command_api_preview(&clear_excludes).unwrap();
         assert_eq!(clear_preview["body"]["excluded_scope_patterns"], json!([]));
 
+        let switch =
+            command_from_operation_input("scope.set", &json!({"block_out_of_scope": false}))
+                .unwrap();
+        assert_eq!(
+            super::command_api_preview(&switch).unwrap()["body"],
+            json!({"session_id": null, "block_out_of_scope": false})
+        );
+
         let conflict = command_from_operation_input(
             "scope.set",
             &json!({"exclude": "cdn.example.com", "clear_excludes": true}),
@@ -27279,10 +27699,9 @@ mod tests {
         );
     }
 
-    // The server drops a pattern it cannot read and keeps the rest, which suits
-    // a list pasted into the page. A command names each of its patterns:
     // `--exclude "$UNSET"` sent one empty pattern, the server stored none, and
-    // the host that was excluded was in scope again with exit 0.
+    // the host that was excluded was in scope again with exit 0. `192.0.2.0/24`
+    // was stored as the one address before the slash.
     #[test]
     fn a_scope_pattern_that_names_no_host_is_refused_before_it_is_sent() {
         let preflight = |flag: &str, value: &str| {
@@ -27295,11 +27714,12 @@ mod tests {
                 "",
                 "   ",
                 "/admin",
-                "https://ops:pw@billing.example.com/",
-                "a.example.com,b.example.com",
-                "a.example.com b.example.com",
+                "https://ops:pw@/admin",
+                "192.0.2.0/24",
+                "a.example.com,/admin",
             ] {
                 let error = preflight(flag, value).expect_err(value);
+                assert!(!error.to_string().contains("pw"), "{error}");
                 assert_eq!(
                     cli_error_payload("scope.set", &error).code,
                     "INVALID_INPUT",
@@ -27310,7 +27730,9 @@ mod tests {
                 "*.example.com",
                 "log-*.example.com",
                 "https://Example.com:8443/app",
+                "https://ops:pw@billing.example.com/",
                 "[2001:db8::1]:443",
+                "a.example.com, b.example.com",
             ] {
                 preflight(flag, value).unwrap_or_else(|error| panic!("{flag} {value}: {error}"));
             }
@@ -27338,6 +27760,107 @@ mod tests {
             .unwrap();
     }
 
+    // `make-list | sniper-cli scope set-scope --stdin` with a make-list that
+    // failed left the session with no Scope, and the block on other hosts off.
+    #[test]
+    fn scope_input_with_nothing_in_it_does_not_clear_the_scope() {
+        let file = std::env::temp_dir().join(format!("sniper-scope-{}", Uuid::new_v4()));
+        for (text, fits) in [("", false), (" \n\n", false), ("*.example.com\n", true)] {
+            std::fs::write(&file, text).unwrap();
+            let read = super::read_scope_patterns(Vec::new(), Some(file.clone()), false);
+            assert_eq!(read.is_ok(), fits, "{text:?}");
+            if let Err(error) = read {
+                assert!(error.to_string().contains("--clear"), "{error}");
+            }
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    // The Fuzzer keeps its payloads as lines of one text: "a\r\nX-Test: 1"
+    // went out as two payloads, and the one asked for never did.
+    #[test]
+    fn a_payload_with_a_line_break_is_refused() {
+        for (payload, fits) in [("a\r\nX-Test: 1", false), ("a\r", false), ("a\rb", true)] {
+            let input = json!({ "payloads": ["one", payload] });
+            let command = command_from_operation_input("fuzzer.set_payloads", &input).unwrap();
+            let checked = validate_command_preflight(&command);
+            assert_eq!(checked.is_ok(), fits, "{payload:?}");
+            if let Err(error) = checked {
+                let error = cli_error_payload("fuzzer.set_payloads", &error);
+                assert_eq!(error.code, "INVALID_INPUT", "{}", error.message);
+            }
+        }
+    }
+
+    // `--frame-limit 5000` gave 1,000 frames, and nothing said there were more.
+    #[test]
+    fn a_socket_says_when_it_has_older_frames() {
+        let id = Uuid::new_v4();
+        for (limit, fits) in [(1_000, true), (5_000, false)] {
+            let input = json!({ "id": id, "frame_limit": limit });
+            let command = command_from_operation_input("capture.websocket.get", &input).unwrap();
+            assert_eq!(
+                validate_command_preflight(&command).is_ok(),
+                fits,
+                "{limit}"
+            );
+        }
+        let frame = |index: usize| {
+            json!({
+                "index": index, "captured_at": Utc::now(), "direction": "client_to_server",
+                "kind": "text",
+            })
+        };
+        let record = |frames: Vec<Value>| -> super::WebSocketSessionRecord {
+            serde_json::from_value(json!({
+                "id": id, "started_at": Utc::now(), "closed_at": null, "duration_ms": null,
+                "scheme": "wss", "host": "example.com", "path": "/", "status": 101,
+                "request": { "headers": [], "body_preview": "", "body_encoding": "utf8",
+                    "body_size": 0, "preview_truncated": false },
+                "response": null, "frames": frames,
+            }))
+            .unwrap()
+        };
+        let newest = super::with_older_frames(&record(vec![frame(3_000), frame(3_001)]));
+        assert_eq!(newest["older_before_index"], 3_000);
+        let all = super::with_older_frames(&record(vec![frame(0), frame(1)]));
+        assert!(all.get("older_before_index").is_none(), "{all}");
+    }
+
+    // Five guides named an option the command did not have.
+    #[test]
+    fn a_session_switch_can_cut_what_still_runs() {
+        let id = Uuid::new_v4();
+        let parsed = Cli::try_parse_from([
+            "sniper-cli",
+            "session",
+            "switch",
+            "--id",
+            &id.to_string(),
+            "--force",
+        ])
+        .unwrap();
+        let called =
+            command_from_operation_input("session.switch", &json!({ "id": id, "force": true }))
+                .unwrap();
+        for command in [parsed.command, called] {
+            let Command::Session {
+                command: super::SessionCommand::Switch(args),
+            } = command
+            else {
+                panic!("a switch");
+            };
+            assert_eq!(
+                args.path(),
+                format!("/api/sessions/{id}/activate?force=true")
+            );
+        }
+        let status = reqwest::StatusCode::CONFLICT;
+        let error = anyhow::Error::new(super::SessionMetadataHttpStatusError { status });
+        let hint = cli_error_payload("session.switch", &error).hint.unwrap();
+        assert!(hint.contains("--force"), "{hint}");
+    }
+
     // `scope get-scope` printed the two lists and not the session they are
     // of, which `scope set-scope` and `capture proxy` name. A caller that read
     // the active session's scope could not hold its next command to it.
@@ -27354,6 +27877,7 @@ mod tests {
             json!({
                 "scope_patterns": ["*.example.com"],
                 "excluded_scope_patterns": ["cdn.example.com"],
+                "block_out_of_scope": false,
                 "session_id": session_id,
             })
         );

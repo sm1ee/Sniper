@@ -65,7 +65,8 @@ function fixture({ name = 'New sequence', flush = 'success', delayLoad = false }
   c.renderSequencePanel();
   return { c, state, document, history, requests, posts, loads, errors, pending,
     meta: () => document.getElementById('sequenceRunMeta').textContent,
-    historyHtml: () => document.getElementById('sequencePastRunsBody').innerHTML,
+    // Which run is marked follows the result on screen; the list is the history.
+    historyHtml: () => document.getElementById('sequencePastRunsBody').innerHTML.replace(' selected', ''),
     async click(id = 'newSequenceButton') {
       const button = document.getElementById(id); assert.equal(button.disabled, false);
       button.listeners.click({}); await tick();
@@ -111,7 +112,7 @@ for (const name of ['New sequence', 'Login flow']) test(`successful New clears $
   const f = fixture({ name }); const priorHistory = f.historyHtml(); await f.click(); await f.post();
   assert.equal(await f.finish(), true); assert.equal(f.state.selectedSequenceId, 'new-1');
   assert.equal(f.state.editingSequence.name, 'New sequence'); assert.equal(f.state.editingSequence.steps.length, 0);
-  assert.equal(f.state.sequenceRunResult, null); assert.equal(f.meta(), 'No sequence run yet.');
+  assert.equal(f.state.sequenceRunResult, null); assert.equal(f.meta(), '');
   assert.doesNotMatch(f.document.getElementById('sequenceRunResultsBody').innerHTML, /Old step|synthetic-old-value/);
   assert.equal(f.historyHtml(), priorHistory); assert.equal(f.document.getElementById('runSequenceButton').disabled, true);
 });
@@ -162,7 +163,7 @@ for (const phase of ['post', 'reload']) test(`stale session during ${phase} pres
 
 test('ordinary row selection uses the same current-result reset without discarding history', async () => {
   const f = fixture(); const history = f.historyHtml(); await f.selectOther();
-  assert.equal(f.state.sequenceRunResult, null); assert.equal(f.meta(), 'No sequence run yet.'); assert.equal(f.historyHtml(), history);
+  assert.equal(f.state.sequenceRunResult, null); assert.equal(f.meta(), ''); assert.equal(f.historyHtml(), history);
 });
 
 test('empty-state New binding still creates a fresh empty selection', async () => {

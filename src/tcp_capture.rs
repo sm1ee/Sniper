@@ -29,6 +29,8 @@ pub const MAX_CONNECTIONS: usize = 256;
 /// to the hosts left alone, and they must not crowd out listeners' connections.
 pub const MAX_PASSTHROUGH_RECORDS: usize = MAX_CONNECTIONS / 4;
 pub const MAX_ACTIVE: usize = 32;
+const ACCEPT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
+const ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 pub const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 pub const MAX_CHUNKS: usize = 4096;
 // Base64 of a full capture, chunk metadata, and intercept previews, with room.
@@ -672,13 +674,27 @@ fn targets_self_listener(address: std::net::SocketAddr, settings: &TcpSettings) 
     }
 }
 
+/// Refuses a listener's target outside a Scope that blocks, before its name is
+/// looked up.
+fn check_scope(
+    settings: &TcpSettings,
+    proxy: Option<&crate::upstream_proxy::UpstreamProxy>,
+) -> Result<(), TcpFailure> {
+    match proxy.map(|proxy| proxy.check_destination(&settings.target_host)) {
+        Some(Err(_)) => Err(TcpFailure::OutsideScope),
+        _ => Ok(()),
+    }
+}
+
 /// The socket a UDP flow reaches its target from. A target that resolves to
 /// the listener itself or a guarded Sniper port is refused. Tries every
 /// resolved address so IPv6-first DNS falls back to IPv4 when needed.
 async fn open_udp_upstream(
     settings: &TcpSettings,
+    proxy: Option<&crate::upstream_proxy::UpstreamProxy>,
     guarded: &[std::net::SocketAddr],
 ) -> Result<tokio::net::UdpSocket, TcpFailure> {
+    check_scope(settings, proxy)?;
     let addresses: Vec<_> = connection_stage(
         tokio::net::lookup_host((settings.target_host.as_str(), settings.target_port)),
         Duration::from_secs(10),
@@ -1002,6 +1018,8 @@ pub enum TcpFailure {
     /// A client on another device aimed at Sniper's own UI, proxy or a browser
     /// it drives, which trust connections from this machine.
     GuardedTarget,
+    /// The session blocks out-of-scope requests, and the target is outside it.
+    OutsideScope,
     #[serde(other)]
     Unknown,
 }
@@ -1397,6 +1415,10 @@ enum Bound {
     Udp(tokio::net::UdpSocket),
 }
 
+/// Since when a UDP flow has waited for a datagram from either side; `None`
+/// while it connects or has one to pass on, which Intercept may be holding.
+type IdleSince = Arc<std::sync::Mutex<Option<std::time::Instant>>>;
+
 /// What a listener does with a connection it accepted.
 enum Admission {
     Refused,
@@ -1430,6 +1452,11 @@ impl TcpCapture {
     pub fn policy(&self) -> InterceptPolicy {
         let runtime = self.intercept.lock().unwrap();
         runtime.policy_snapshot()
+    }
+    /// Whether anything of the policy is not as a session starts with it.
+    pub fn policy_is_set(&self) -> bool {
+        let policy = &self.intercept.lock().unwrap().policy;
+        policy.enabled || policy.direction != PolicyDirection::Both || policy.filter.is_some()
     }
     pub fn set_policy(&self, update: PolicyUpdate) -> Result<InterceptPolicy, InterceptError> {
         let mut runtime = self.intercept.lock().unwrap();
@@ -1594,6 +1621,21 @@ impl TcpCapture {
         receiver
             .await
             .map_err(|_| InterceptError::Conflict("connection closed before acceptance".into()))?
+    }
+    /// A connection to `target_host` with `bytes` held on their way there.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, target_host: &str, bytes: &[u8]) -> (Uuid, Uuid) {
+        self.intercept.lock().unwrap().policy.enabled = true;
+        let settings = TcpSettings {
+            target_host: target_host.to_string(),
+            target_port: 5432,
+            ..Default::default()
+        };
+        let id = Uuid::new_v4();
+        let record = self.new_record(id, "127.0.0.1:50000".into(), &settings);
+        self.history.lock().unwrap().records.insert(id, record);
+        let (pending, _) = self.admit(id, Direction::ClientToServer, bytes).unwrap();
+        (id, pending)
     }
     fn admit(
         &self,
@@ -1962,32 +2004,53 @@ impl TcpCapture {
             }
         }
     }
-    /// Removes every ended, saved record from memory and disk. Live records and
-    /// ones still waiting to be saved stay.
+    /// Removes every ended, saved record from memory and disk, and every one an
+    /// earlier run left interrupted. Live records and ones still waiting to be
+    /// saved stay.
     pub async fn clear(&self) -> anyhow::Result<usize> {
-        let removed: Vec<Uuid> = {
+        let removed: Vec<(Uuid, bool)> = {
             let mut history = self.history.lock().unwrap();
             let ids: Vec<_> = history
                 .records
                 .values()
-                .filter(|record| record.ended_at.is_some() && record.durable)
-                .map(|record| record.id)
+                .filter_map(|record| {
+                    // Only loading a record calls it that: nothing here relays it.
+                    let interrupted = record.status == "interrupted";
+                    (interrupted || record.ended_at.is_some() && record.durable)
+                        .then_some((record.id, interrupted))
+                })
                 .collect();
-            for id in &ids {
+            for (id, _) in &ids {
                 history.records.remove(id);
             }
             ids
         };
+        let count = removed.len();
         self.unrecorded.store(0, Ordering::Relaxed);
         let directory = self.directory.clone();
-        let names: Vec<String> = removed.iter().map(|id| format!("{id}.json")).collect();
         let deleted = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             let root = match HistoryDirectory::open(&directory) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 root => root?,
             };
+            let mut names: Vec<std::ffi::OsString> = removed
+                .iter()
+                .map(|(id, _)| format!("{id}.json").into())
+                .collect();
+            // The connection's bytes, where the end cut their save short.
+            for entry in root.entries()? {
+                let name = entry?.file_name();
+                let path = std::path::Path::new(&name);
+                if is_history_temporary_path(path)
+                    && removed.iter().any(|(id, interrupted)| {
+                        *interrupted && path.file_stem() == Some(id.to_string().as_ref())
+                    })
+                {
+                    names.push(name);
+                }
+            }
             for name in names {
-                match root.remove_file(std::ffi::OsStr::new(&name)) {
+                match root.remove_file(&name) {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                         return Err(error)
                     }
@@ -2002,7 +2065,7 @@ impl TcpCapture {
             self.history.lock().unwrap().load_error = true;
             anyhow::bail!("Some TCP records could not be deleted. History requires recovery.");
         }
-        Ok(removed.len())
+        Ok(count)
     }
     pub fn use_runtime(&self, runtime: Arc<crate::runtime::RuntimeSettings>) {
         let _ = self.runtime.set(runtime);
@@ -2250,8 +2313,8 @@ impl TcpCapture {
             settings.local_port
         );
         let mut running = self.running.lock().await;
-        // A listener can exit on accept failure without an explicit stop. Reap
-        // only completed owners, under the same lock used for start/stop, so
+        // A stop cancelled while it waited leaves its worker here. Reap only
+        // completed owners, under the same lock used for start/stop, so
         // concurrent starts cannot overlap or detach an in-flight shutdown.
         running.retain(|_, worker| !worker.task.is_finished());
         anyhow::ensure!(
@@ -2463,6 +2526,7 @@ impl TcpCapture {
     ) {
         let mut tasks = JoinSet::new();
         let (children_stop, children_receiver) = watch::channel(false);
+        let mut accept_retry_delay = ACCEPT_RETRY_INITIAL_DELAY;
         // Occupied admission slots of every listener, including tasks finishing
         // persistence; each listener admits at most MAX_ACTIVE of its own.
         loop {
@@ -2473,7 +2537,29 @@ impl TcpCapture {
                     self.active_count.fetch_sub(1, Ordering::Relaxed);
                 },
                 accepted = listener.accept(), if tasks.len() < MAX_ACTIVE => {
-                    let Ok((client, peer)) = accepted else { break; };
+                    let (client, peer) = match accepted {
+                        Ok(accepted) => {
+                            accept_retry_delay = ACCEPT_RETRY_INITIAL_DELAY;
+                            accepted
+                        }
+                        Err(error) => {
+                            // The process can be out of descriptors for a moment, as for
+                            // the proxy's listener. Ending here would cut every connection
+                            // this one carries and leave its port closed.
+                            tracing::warn!(
+                                ?error,
+                                retry_delay_ms = accept_retry_delay.as_millis(),
+                                "TCP relay accept failed; retrying"
+                            );
+                            tokio::select! {
+                                biased;
+                                _ = stop.changed() => break,
+                                _ = tokio::time::sleep(accept_retry_delay) => {}
+                            }
+                            accept_retry_delay = (accept_retry_delay * 2).min(ACCEPT_RETRY_MAX_DELAY);
+                            continue;
+                        }
+                    };
                     // IPv4 on a dual-stack socket arrives v4-mapped; record it as IPv4.
                     let peer = std::net::SocketAddr::new(peer.ip().to_canonical(), peer.port());
                     if settings.remote && !client_allowed(peer.ip(), &settings.allowed_clients) {
@@ -2538,7 +2624,7 @@ impl TcpCapture {
         let socket = Arc::new(socket);
         let mut flows: std::collections::HashMap<
             std::net::SocketAddr,
-            (u64, tokio::sync::mpsc::Sender<Vec<u8>>),
+            (u64, tokio::sync::mpsc::Sender<Vec<u8>>, IdleSince),
         > = std::collections::HashMap::new();
         let mut next_flow_id = 0u64;
         let mut tasks = JoinSet::new();
@@ -2551,7 +2637,7 @@ impl TcpCapture {
                 Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                     self.active_count.fetch_sub(1, Ordering::Relaxed);
                     if let Ok((peer, flow_id)) = done {
-                        if flows.get(&peer).is_some_and(|(id, _)| *id == flow_id) {
+                        if flows.get(&peer).is_some_and(|(id, _, _)| *id == flow_id) {
                             flows.remove(&peer);
                         }
                     }
@@ -2564,7 +2650,8 @@ impl TcpCapture {
                         continue;
                     }
                     let mut datagram = buffer[..length].to_vec();
-                    if let Some((_, flow)) = flows.get(&peer) {
+                    if let Some((_, flow, idle_since)) = flows.get(&peer) {
+                        *idle_since.lock().unwrap() = None;
                         match flow.try_send(datagram) {
                             // A flow that cannot keep up loses the datagram, as UDP may.
                             Ok(()) | Err(TrySendError::Full(_)) => continue,
@@ -2574,18 +2661,28 @@ impl TcpCapture {
                             }
                         }
                     }
-                    if tasks.len() >= MAX_ACTIVE {
-                        continue;
+                    if flows.len() >= MAX_ACTIVE {
+                        // The flow idle longest gives up its place: a client with a new
+                        // port for each query, as in DNS, leaves one behind each time.
+                        // Without its sender a flow ends as one idle for `udp_idle` does.
+                        let idlest = flows
+                            .iter()
+                            .map(|(peer, (_, _, since))| (*since.lock().unwrap(), *peer))
+                            .filter(|(since, _)| since.is_some())
+                            .min();
+                        let Some((_, idlest)) = idlest else { continue };
+                        flows.remove(&idlest);
                     }
                     next_flow_id = next_flow_id.wrapping_add(1);
                     let flow_id = next_flow_id;
                     let (sender, receiver) = tokio::sync::mpsc::channel(256);
                     let _ = sender.try_send(datagram);
-                    flows.insert(peer, (flow_id, sender));
+                    let idle_since = IdleSince::default();
+                    flows.insert(peer, (flow_id, sender, idle_since.clone()));
                     let flow = self.clone();
                     let (socket, settings, stop) = (socket.clone(), settings.clone(), children_receiver.clone());
                     tasks.spawn(async move {
-                        flow.udp_flow(socket, peer, settings, receiver, stop).await;
+                        flow.udp_flow(socket, peer, settings, receiver, idle_since, stop).await;
                         (peer, flow_id)
                     });
                     self.active_count.fetch_add(1, Ordering::Relaxed);
@@ -2598,13 +2695,15 @@ impl TcpCapture {
         }
     }
     /// One client's datagrams to the target and its replies back, until the
-    /// flow is idle for `udp_idle`, closed, or its listener stops.
+    /// flow is idle for `udp_idle`, gives its place to another client, is
+    /// closed, or its listener stops.
     async fn udp_flow(
         self: Arc<Self>,
         listener: Arc<tokio::net::UdpSocket>,
         reply_to: std::net::SocketAddr,
         settings: TcpSettings,
         mut datagrams: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        idle_since: IdleSince,
         mut stop: watch::Receiver<bool>,
     ) {
         let peer = std::net::SocketAddr::new(reply_to.ip().to_canonical(), reply_to.port());
@@ -2642,7 +2741,8 @@ impl TcpCapture {
         let idle = *self.udp_idle.lock().unwrap();
         let guarded = self.guarded_for_peer(peer.ip());
         let relay = async {
-            let upstream = open_udp_upstream(&settings, &guarded).await?;
+            let proxy = self.upstream_proxy().await;
+            let upstream = open_udp_upstream(&settings, proxy.as_ref(), &guarded).await?;
             if let Some(id) = id {
                 if let Some(r) = self.history.lock().unwrap().records.get_mut(&id) {
                     r.status = "open".into();
@@ -2650,9 +2750,11 @@ impl TcpCapture {
             }
             let mut buffer = vec![0u8; 65536];
             loop {
+                *idle_since.lock().unwrap() = Some(std::time::Instant::now());
                 tokio::select! {
                     datagram = datagrams.recv() => {
                         let Some(datagram) = datagram else { return Ok(()) };
+                        *idle_since.lock().unwrap() = None;
                         let Some((ticket, selected)) = self.hold(id, Direction::ClientToServer, &datagram).await? else { continue };
                         let bytes = selected.as_deref().unwrap_or(&datagram);
                         upstream.send(bytes).await.map_err(|_| TcpFailure::RelayFailed)?;
@@ -2677,6 +2779,7 @@ impl TcpCapture {
                             }
                             Err(_) => return Err(TcpFailure::RelayFailed),
                         };
+                        *idle_since.lock().unwrap() = None;
                         let reply = buffer[..length].to_vec();
                         let Some((ticket, selected)) = self.hold(id, Direction::ServerToClient, &reply).await? else { continue };
                         let bytes = selected.as_deref().unwrap_or(&reply);
@@ -3479,6 +3582,7 @@ async fn open_upstream(
     proxy: Option<&crate::upstream_proxy::UpstreamProxy>,
     guarded: &[std::net::SocketAddr],
 ) -> Result<(TcpStream, bool), TcpFailure> {
+    check_scope(settings, proxy)?;
     if let Some(proxy) = proxy.filter(|proxy| routes_through(proxy, &settings.target_host)) {
         // The proxy resolves the name, as for HTTP through a chain
         // (`name_resolves_to_own_listener`), so it is not looked up here. A
@@ -4791,7 +4895,7 @@ mod tests {
             ..Default::default()
         };
         let (stop, _receiver) = watch::channel(false);
-        // Model the completed owner left behind when serve exits on accept failure.
+        // Model the completed owner a cancelled stop left behind.
         let task = tokio::spawn(async {});
         tokio::time::timeout(Duration::from_secs(5), async {
             while !task.is_finished() {
@@ -4817,6 +4921,77 @@ mod tests {
         assert!(capture.status().await.enabled);
         capture.stop().await.unwrap();
         assert!(capture.running.lock().await.is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_moment_without_file_descriptors_does_not_end_a_listener() {
+        // The limit is the whole process's, so it is lowered in one that runs
+        // this test alone.
+        if std::env::var_os("SNIPER_TCP_TEST_DESCRIPTORS").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tcp_capture::tests::a_moment_without_file_descriptors_does_not_end_a_listener",
+                    "--nocapture",
+                ])
+                .env("SNIPER_TCP_TEST_DESCRIPTORS", "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        // The soft limit to go back to.
+        fn limit_descriptors(to: libc::rlim_t) -> libc::rlim_t {
+            unsafe {
+                let mut limit = std::mem::zeroed::<libc::rlimit>();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                let before = std::mem::replace(&mut limit.rlim_cur, to);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+                before
+            }
+        }
+        #[tokio::main(flavor = "current_thread")]
+        async fn run() {
+            let (capture, port) = relaying().await;
+            let address = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let mut open = send_to(port, b"before").await;
+            assert_eq!(read_back(&mut open, 6).await, b"before");
+            // Made while there were descriptors and connected when there are
+            // none, so that only the accept lacks one. macOS drops a connection
+            // it could not accept and Linux keeps it, so each try needs its own.
+            let mut waiting =
+                std::array::from_fn::<_, 6, _>(|_| tokio::net::TcpSocket::new_v4().unwrap())
+                    .into_iter();
+
+            let limit = limit_descriptors(0);
+            let refused = waiting.next().unwrap().connect(address).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let running = capture.status().await.listeners[0].running;
+            limit_descriptors(limit);
+            assert!(running, "the listener ended with the failed accept");
+            open.write_all(b"still").await.unwrap();
+            assert_eq!(read_back(&mut open, 5).await, b"still");
+            assert_eq!(echo_through(port, b"after").await, b"after");
+            drop((open, refused));
+            while capture.status().await.active_count > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            // Enough failures for the wait between two tries to have grown.
+            let limit = limit_descriptors(0);
+            let mut refused = Vec::new();
+            for socket in waiting {
+                refused.push(socket.connect(address).await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            let stopped = tokio::time::timeout(Duration::from_millis(300), capture.stop()).await;
+            limit_descriptors(limit);
+            stopped
+                .expect("a stop does not wait for the next try")
+                .unwrap();
+            std::fs::remove_dir_all(&capture.directory).unwrap();
+        }
+        run();
     }
     #[tokio::test]
     async fn start_does_not_reap_an_unfinished_worker_after_cancelled_stop() {
@@ -5887,6 +6062,40 @@ mod tests {
         drop(live);
         capture.stop().await.unwrap();
     }
+    #[tokio::test]
+    async fn clearing_history_takes_what_an_earlier_run_left_interrupted() {
+        let killed = temporary();
+        let left = record();
+        assert!(killed.persist(&left).await);
+        // What a save the kill cut short leaves: the connection's bytes are here.
+        let unpublished = killed
+            .directory
+            .join(format!("{}.tmp-{}", left.id, Uuid::new_v4()));
+        std::fs::write(&unpublished, b"{unfinished").unwrap();
+        let capture = TcpCapture::load(killed.directory.clone());
+        assert_eq!(capture.summaries().await[0].status, "interrupted");
+        // A connection of this run, still open.
+        let live = record();
+        assert!(capture.persist(&live).await);
+        capture
+            .history
+            .lock()
+            .unwrap()
+            .records
+            .insert(live.id, live.clone());
+        assert_eq!(capture.clear().await.unwrap(), 1);
+        let kept = capture.summaries().await;
+        assert_eq!(
+            kept.iter().map(|record| record.id).collect::<Vec<_>>(),
+            [live.id]
+        );
+        let files: Vec<_> = std::fs::read_dir(&capture.directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(files, [format!("{}.json", live.id)]);
+        std::fs::remove_dir_all(&capture.directory).unwrap();
+    }
     fn holding(capture: &TcpCapture, filter: Option<InterceptFilter>) {
         let expected_revision = capture.policy().revision;
         capture
@@ -6786,6 +6995,76 @@ mod tests {
         turn_off(&capture).await;
         client.send(b"kept").await.unwrap();
         assert_eq!(reply(&client).await.unwrap(), b"kept");
+        capture.stop().await.unwrap();
+    }
+    /// The status of the flow of `client`.
+    async fn flow_of(capture: &TcpCapture, client: &tokio::net::UdpSocket) -> String {
+        let peer = client.local_addr().unwrap().to_string();
+        let flows = capture.summaries().await;
+        let flow = flows.iter().find(|flow| flow.peer == peer);
+        flow.map_or("none", |flow| &flow.status).to_string()
+    }
+    #[tokio::test]
+    async fn a_udp_client_past_the_limit_takes_the_place_of_the_idlest() {
+        let capture = temporary();
+        let port = udp_listener(&capture, udp_echo().await).await;
+        let mut clients = Vec::new();
+        for _ in 0..MAX_ACTIVE {
+            let client = udp_client(port).await;
+            client.send(b"query").await.unwrap();
+            assert_eq!(reply(&client).await.unwrap(), b"query");
+            clients.push(client);
+        }
+        // The first one asks again, which leaves the second idle longest.
+        clients[0].send(b"again").await.unwrap();
+        assert_eq!(reply(&clients[0]).await.unwrap(), b"again");
+        let late = udp_client(port).await;
+        late.send(b"late").await.unwrap();
+        assert_eq!(reply(&late).await.as_deref(), Some(&b"late"[..]));
+        let ended = wait_saved(&capture, 1).await;
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].peer, clients[1].local_addr().unwrap().to_string());
+        assert_eq!(
+            (ended[0].status.as_str(), ended[0].failure),
+            ("closed", None)
+        );
+        assert_eq!(ended[0].server_bytes, 5);
+        let flows = capture.summaries().await;
+        let open = flows.iter().filter(|flow| flow.status == "open").count();
+        assert_eq!(open, MAX_ACTIVE);
+        // A client that lost its place gets another when it speaks again.
+        clients[1].send(b"back").await.unwrap();
+        assert_eq!(reply(&clients[1]).await.unwrap(), b"back");
+        capture.stop().await.unwrap();
+    }
+    #[tokio::test]
+    async fn a_udp_flow_with_a_held_datagram_keeps_its_place() {
+        let capture = temporary();
+        let port = udp_listener(&capture, udp_echo().await).await;
+        let hold = |value: &str| InterceptFilter {
+            kind: FilterKind::Text,
+            value: value.into(),
+        };
+        holding(&capture, Some(hold("held")));
+        let mut clients = Vec::new();
+        for sent in std::iter::once(&b"held"[..]).chain([&b"query"[..]; MAX_ACTIVE - 1]) {
+            let client = udp_client(port).await;
+            client.send(sent).await.unwrap();
+            if clients.is_empty() {
+                wait_paused(&capture, 1).await;
+            } else {
+                assert_eq!(reply(&client).await.unwrap(), sent);
+            }
+            clients.push(client);
+        }
+        let late = udp_client(port).await;
+        late.send(b"late").await.unwrap();
+        assert_eq!(reply(&late).await.as_deref(), Some(&b"late"[..]));
+        wait_saved(&capture, 1).await;
+        assert_eq!(flow_of(&capture, &clients[0]).await, "open");
+        assert_eq!(flow_of(&capture, &clients[1]).await, "closed");
+        assert_eq!(capture.release_all(DecisionAction::Forward).await, 1);
+        assert_eq!(reply(&clients[0]).await.unwrap(), b"held");
         capture.stop().await.unwrap();
     }
     #[tokio::test]

@@ -11,7 +11,7 @@
     ["connect_failed", "Connection failed"], ["self_target", "Target is this listener"],
     ["relay_failed", "Stream interrupted"], ["storage_failed", "History storage failed"],
     ["proxy_failed", "Upstream proxy failed"], ["tls_failed", "TLS handshake failed"],
-    ["guarded_target", "Target is Sniper itself"]
+    ["guarded_target", "Target is Sniper itself"], ["outside_scope", "Target is out of scope"]
   ]);
   // Where a connection without a listener came from, for the Listener column.
   const SOURCE_LABELS = new Map([["connect", "Proxy"], ["passthrough", "Passthrough"], ["replay", "Replay"]]);
@@ -276,7 +276,9 @@
       const count = Math.max(status?.history_count || 0, records.length);
       const full = Boolean(status && status.history_limit > 0 && count >= status.history_limit);
       const storageError = Boolean(status?.load_error || status?.persistence_error);
-      const atLimit = running.length > 0 && status.active_limit > 0 && status.active_count >= status.active_limit;
+      // Only a TCP client waits: a UDP one takes the place of the flow idle longest.
+      const atLimit = running.some(listener => listener.settings?.protocol !== "udp")
+        && status.active_limit > 0 && status.active_count >= status.active_limit;
       const blocked = storageError ? "History storage unavailable"
         : full ? "History full (" + count + "/" + status.history_limit + ")"
         : atLimit ? status.active_count + " of " + status.active_limit + " connections; new ones wait" : "";

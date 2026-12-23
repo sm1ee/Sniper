@@ -448,10 +448,10 @@ test('HTTP session counts remain exact at/above the legacy global limit; non-HTT
     formatTimestamp: () => '-', escapeHtml: String,
   });
   context.renderDashboard();
-  assert.match(els.dashboardSessionsBody.innerHTML, /<td>250000<\/td>\s*<td>250\+<\/td>/);
-  assert.match(els.dashboardSessionsBody.innerHTML, /<td>500001<\/td>/);
-  assert.doesNotMatch(els.dashboardSessionsBody.innerHTML, /250000\+|500001\+/);
-  assert.match(els.dashboardSessionsBody.innerHTML, /<td>500001<\/td>\s*<td>251\+<\/td>/);
+  assert.match(els.dashboardSessionsBody.innerHTML, /<td>250,000<\/td>\s*<td>250\+<\/td>/);
+  assert.match(els.dashboardSessionsBody.innerHTML, /<td>500,001<\/td>/);
+  assert.doesNotMatch(els.dashboardSessionsBody.innerHTML, /250,000\+|500,001\+/);
+  assert.match(els.dashboardSessionsBody.innerHTML, /<td>500,001<\/td>\s*<td>251\+<\/td>/);
 });
 
 test('global capture/settings information only reports body preview size, never a legacy HTTP retention limit', async () => {

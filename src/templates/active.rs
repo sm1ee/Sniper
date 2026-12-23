@@ -113,6 +113,9 @@ pub struct BuiltRequest {
     pub body: String,
     /// A raw request's `@timeout:`; the scan's own otherwise.
     pub timeout: Option<Duration>,
+    /// The ids of the OAST URLs it carries, encoded or not: a callback filed
+    /// under one answers this request.
+    pub oast_ids: Vec<String>,
 }
 
 /// Compiles a template for sending. `files` holds the release's payload
@@ -417,9 +420,12 @@ pub struct RunValues<'a> {
     /// value, as in Nuclei.
     payloads: RefCell<HashMap<String, String>>,
     oast: Option<&'a OastUrls>,
-    /// The id of each OAST URL handed out, and the last URL, which matchers
-    /// read as `interactsh-url`.
+    /// The ids of the OAST URLs read since `noting` began, and those each
+    /// variable and payload value was made with.
     oast_ids: RefCell<Vec<String>>,
+    variable_ids: RefCell<HashMap<String, Vec<String>>>,
+    payload_ids: RefCell<HashMap<String, Vec<String>>>,
+    /// The last OAST URL handed out, which matchers read as `interactsh-url`.
     oast_url: RefCell<Option<String>>,
 }
 
@@ -440,22 +446,22 @@ impl RunValues<'_> {
         values
     }
 
-    /// The ids of the OAST URLs `built` carries, wherever in the run they
-    /// were handed out: a callback filed under one answers this request.
-    pub fn oast_ids_in(&self, built: &BuiltRequest) -> Vec<String> {
-        self.oast_ids
-            .borrow()
-            .iter()
-            .filter(|id| {
-                built.target.contains(id.as_str())
-                    || built.body.contains(id.as_str())
-                    || built
-                        .headers
-                        .iter()
-                        .any(|(_, value)| value.contains(id.as_str()))
-            })
-            .cloned()
-            .collect()
+    /// What `make` gives, with the ids of the OAST URLs it read, straight
+    /// or in a value made with them. They are noted here because the finished
+    /// text does not show an id that a template encoded.
+    fn noting<T>(
+        &self,
+        make: impl FnOnce() -> Result<T, EvalError>,
+    ) -> Result<(T, Vec<String>), EvalError> {
+        self.oast_ids.borrow_mut().clear();
+        let made = make()?;
+        Ok((made, self.oast_ids.take()))
+    }
+
+    fn note(&self, made_with: &RefCell<HashMap<String, Vec<String>>>, name: &str) {
+        if let Some(ids) = made_with.borrow().get(name) {
+            self.oast_ids.borrow_mut().extend_from_slice(ids);
+        }
     }
 }
 
@@ -469,12 +475,14 @@ fn is_random_name(name: &str) -> bool {
 impl Vars for RunValues<'_> {
     fn get(&self, name: &str) -> Option<Val<'_>> {
         if let Some(value) = self.payloads.borrow().get(name) {
+            self.note(&self.payload_ids, name);
             return Some(Val::Str(Cow::Owned(value.clone())));
         }
         if let Some(value) = self.url.get(name) {
             return Some(Val::Str(Cow::Borrowed(value)));
         }
         if let Some(value) = self.values.borrow().get(name) {
+            self.note(&self.variable_ids, name);
             return Some(Val::Str(Cow::Owned(value.clone())));
         }
         match name {
@@ -548,15 +556,18 @@ impl ActiveTemplate {
             payloads: RefCell::new(HashMap::new()),
             oast,
             oast_ids: RefCell::new(Vec::new()),
+            variable_ids: RefCell::new(HashMap::new()),
+            payload_ids: RefCell::new(HashMap::new()),
             oast_url: RefCell::new(None),
         };
         let mut pending: Vec<&(String, Interp)> = self.variables.iter().collect();
         while !pending.is_empty() {
             let before = pending.len();
             let mut last_error = EvalError("unresolved");
-            pending.retain(|(name, value)| match value.render(&run) {
-                Ok(text) => {
+            pending.retain(|(name, value)| match run.noting(|| value.render(&run)) {
+                Ok((text, ids)) => {
                     run.values.borrow_mut().insert(name.clone(), text);
+                    run.variable_ids.borrow_mut().insert(name.clone(), ids);
                     false
                 }
                 Err(error) => {
@@ -600,7 +611,9 @@ impl Block {
     /// without the pass's payloads, as Nuclei fills them.
     pub fn load_pass(&self, run: &RunValues<'_>, pass: usize) -> Result<(), EvalError> {
         run.payloads.borrow_mut().clear();
+        run.payload_ids.borrow_mut().clear();
         let mut values = HashMap::new();
+        let mut made_with = HashMap::new();
         let mut rest = pass;
         for set in &self.payloads {
             let index = match self.attack {
@@ -611,14 +624,13 @@ impl Block {
                 }
                 Attack::BatteringRam | Attack::Pitchfork => pass,
             };
-            let value = set
-                .values
-                .get(index)
-                .ok_or(EvalError("payload"))?
-                .render(run)?;
+            let value = set.values.get(index).ok_or(EvalError("payload"))?;
+            let (value, ids) = run.noting(|| value.render(run))?;
             values.insert(set.name.clone(), value);
+            made_with.insert(set.name.clone(), ids);
         }
         *run.payloads.borrow_mut() = values;
+        *run.payload_ids.borrow_mut() = made_with;
         Ok(())
     }
 
@@ -635,9 +647,22 @@ impl Block {
         base_path: &str,
         run: &RunValues<'_>,
     ) -> Result<BuiltRequest, EvalError> {
-        if !self.raws.is_empty() {
-            return self.build_raw(index, base_path, run);
-        }
+        let (built, oast_ids) = run.noting(|| {
+            if self.raws.is_empty() {
+                self.build_path(index, base_path, run)
+            } else {
+                self.build_raw(index, base_path, run)
+            }
+        })?;
+        Ok(BuiltRequest { oast_ids, ..built })
+    }
+
+    fn build_path(
+        &self,
+        index: usize,
+        base_path: &str,
+        run: &RunValues<'_>,
+    ) -> Result<BuiltRequest, EvalError> {
         let spec = self.paths.get(index).ok_or(EvalError("path"))?;
         let rest = spec.rest.render(run)?;
         let prefix = if spec.root { "" } else { base_path };
@@ -660,6 +685,7 @@ impl Block {
             headers,
             body,
             timeout: None,
+            oast_ids: Vec::new(),
         })
     }
 
@@ -699,6 +725,7 @@ impl Block {
             headers,
             body: raw.body.to_string(),
             timeout: spec.timeout,
+            oast_ids: Vec::new(),
         })
     }
 }
@@ -931,10 +958,10 @@ mod tests {
         };
         let run = template.start_run(&url, Some(&oast)).unwrap();
         let built = template.blocks[0].build(0, &base_path, &run).unwrap();
-        let ids = run.oast_ids_in(&built);
+        let ids = &built.oast_ids;
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1]);
-        for id in &ids {
+        for id in ids {
             assert_eq!(id.len(), 33);
             assert!(id.starts_with(&oast.correlation_id));
             assert!(built.target.contains(&format!("{id}.oast.example.com")));
@@ -945,6 +972,65 @@ mod tests {
         // With no server to hear a callback the request is not built.
         let bare = template.start_run(&url, None).unwrap();
         assert!(template.blocks[0].build(0, &base_path, &bare).is_err());
+    }
+
+    // The URL a request carries need not be there to read: templates for blind
+    // command injection encode it, in place or through a variable or payload.
+    #[test]
+    fn an_encoded_oast_url_still_names_the_request_that_carries_it() {
+        let template = compiled(
+            r#"
+id: example-oast-encoded
+info: {}
+variables:
+  shared: '{{interactsh-url}}'
+  packed: '{{hex_encode(shared)}}'
+http:
+  - raw:
+      - |
+        GET /{{base64("curl http://{{interactsh-url}}")}} HTTP/1.1
+      - |
+        GET /{{packed}} HTTP/1.1
+      - |
+        GET /{{url_encode(word)}} HTTP/1.1
+      - |
+        GET /{{interactsh-url}}/{{hex_decode("no hex")}} HTTP/1.1
+      - |
+        GET /plain HTTP/1.1
+    payloads:
+      word: ['a {{interactsh-url}}', 'b {{interactsh-url}}']
+    matchers:
+      - type: word
+        part: interactsh_protocol
+        words: [http]
+"#,
+        );
+        let (url, base_path) = target("https://example.com");
+        let oast = OastUrls {
+            correlation_id: "c".repeat(20),
+            domain: "oast.example.com".into(),
+        };
+        let run = template.start_run(&url, Some(&oast)).unwrap();
+        let block = &template.blocks[0];
+        let pass = |pass: usize| -> Vec<Vec<String>> {
+            block.load_pass(&run, pass).unwrap();
+            // The fourth cannot be built, so nothing waits for its URL.
+            assert!(block.build(3, &base_path, &run).is_err());
+            [0, 1, 2, 4]
+                .map(|index| block.build(index, &base_path, &run).unwrap().oast_ids)
+                .to_vec()
+        };
+        let (first, second) = (pass(0), pass(1));
+        let count = |ids: &[Vec<String>]| ids.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(count(&first), [1, 1, 1, 0]);
+        assert_eq!(count(&second), [1, 1, 1, 0]);
+        // A variable is made once for the run, the rest anew for each request
+        // or pass.
+        assert_eq!(first[1], second[1]);
+        assert_ne!(first[0], second[0]);
+        assert_ne!(first[2], second[2]);
+        assert_ne!(first[0], first[2]);
+        assert!(run.values()["shared"].starts_with(&first[1][0]));
     }
 
     #[test]

@@ -229,6 +229,177 @@ async fn proxy_streams_open_upstream_response_before_eof() {
     upstream_handle.abort();
 }
 
+// A download shows how far it is only when the client is told the length.
+#[tokio::test]
+async fn a_streamed_response_keeps_the_length_the_upstream_gave() {
+    let (_state, proxy_addr, proxy_handle) = start_proxy("response-length").await;
+    for (answer, length, body) in [
+        ("Content-Length: 5\r\n\r\nworld", Some(5), "world"),
+        // The chunks count, not the length beside them.
+        (
+            "Transfer-Encoding: chunked\r\nContent-Length: 999\r\n\r\n5\r\nworld\r\n0\r\n\r\n",
+            None,
+            "5\r\nworld\r\n0\r\n\r\n",
+        ),
+        // Cut off: the client can tell, as it could without Sniper.
+        ("Content-Length: 10\r\n\r\nworld", Some(10), "world"),
+    ] {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let _ = socket.read(&mut [0_u8; 1024]).await;
+            let answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{answer}");
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let request = format!(
+            "GET http://{upstream_addr}/file HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        let _ = stream.read_to_end(&mut received).await;
+        let received = String::from_utf8_lossy(&received).to_ascii_lowercase();
+        let (head, rest) = received.split_once("\r\n\r\n").unwrap();
+        let given = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map(|value| value.parse().unwrap());
+        assert_eq!(given, length, "{answer:?}: {head}");
+        assert_eq!(head.contains("chunked"), length.is_none(), "{head}");
+        assert_eq!(rest, body, "{answer:?}");
+    }
+    proxy_handle.abort();
+}
+
+// A redirect, or a 200 after a save. The client is told that nothing follows
+// and lets go of the body at once, which is not a client that left.
+#[tokio::test]
+async fn an_empty_response_is_not_listed_as_a_client_that_left() {
+    let (state, proxy_addr, proxy_handle) = start_proxy("empty-response").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = upstream.accept().await {
+            let _ = socket.read(&mut [0_u8; 1024]).await;
+            let answer = "HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    for _ in 0..30 {
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let request = format!(
+            "GET http://{upstream_addr}/ HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut received = String::new();
+        stream.read_to_string(&mut received).await.unwrap();
+        assert!(received.to_ascii_lowercase().contains("content-length: 0"));
+    }
+    let session = state.session().await;
+    let notes = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let records = session.store.snapshot(Some(100)).await;
+            let notes: Vec<_> = records.iter().flat_map(|record| &record.notes).collect();
+            if records.len() == 30 && !notes.iter().any(|note| note.contains("in progress")) {
+                break notes.into_iter().cloned().collect::<Vec<_>>();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("every response ends");
+    assert_eq!(notes, Vec::<String>::new());
+    proxy_handle.abort();
+}
+
+#[tokio::test]
+async fn a_response_keeps_the_status_line_the_upstream_gave() {
+    let (state, proxy_addr, proxy_handle) = start_proxy("status-line").await;
+    // Streamed first. Then with a rule for responses on, which reads them whole.
+    for buffered in [false, true] {
+        if buffered {
+            let rule = serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::new_v4(), "enabled": true, "description": "",
+                "scope": "response", "target": "body",
+                "search": "world", "replace": "there", "regex": false, "case_sensitive": true,
+            }))
+            .unwrap();
+            let session = state.session().await;
+            session.match_replace.replace_all(vec![rule]).await;
+        }
+        for status in ["200 Very Fine", "299 Odd", "404 Not Found", "200 OK"] {
+            let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream_addr = upstream.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let _ = socket.read(&mut [0_u8; 1024]).await;
+                let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 5\r\n\r\nworld");
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            });
+            let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+            let request = format!(
+                "GET http://{upstream_addr}/file HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut received = Vec::new();
+            let _ = stream.read_to_end(&mut received).await;
+            let received = String::from_utf8_lossy(&received);
+            assert_eq!(
+                received.lines().next(),
+                Some(format!("HTTP/1.1 {status}").as_str()),
+                "buffered: {buffered}"
+            );
+            assert!(received.ends_with(if buffered { "there" } else { "world" }));
+        }
+    }
+    proxy_handle.abort();
+}
+
+#[tokio::test]
+async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
+    let (state, proxy_addr, proxy_handle) = start_proxy("unread-request").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    // Straight to the proxy, then in a tunnel.
+    for (tunnel, target) in [
+        (false, format!("http://{upstream_addr}")),
+        (true, String::new()),
+    ] {
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        if tunnel {
+            let connect =
+                format!("CONNECT {upstream_addr} HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
+            stream.write_all(connect.as_bytes()).await.unwrap();
+            let read = stream.read(&mut [0_u8; 1024]).await.unwrap();
+            assert!(read > 0);
+        }
+        let request = format!("GET {target}/?q=<script> HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        let _ = stream.read_to_end(&mut received).await;
+        let received = String::from_utf8_lossy(&received);
+        assert!(received.starts_with("HTTP/1.1 400 "), "{received}");
+
+        let session = state.session().await;
+        let mut entries = Vec::new();
+        for _ in 0..50 {
+            entries = session.event_log.list(None).await;
+            entries.retain(|entry| entry.title == "Request not read");
+            if entries.len() > usize::from(tunnel) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(entries.len(), 1 + usize::from(tunnel));
+        for entry in entries {
+            assert!(entry.message.contains("%3C"), "{}", entry.message);
+            assert!(!entry.message.contains("script"), "{}", entry.message);
+        }
+    }
+    proxy_handle.abort();
+}
+
 #[tokio::test]
 async fn flush_pending_persists_waits_for_streaming_body_pump_store() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -432,6 +603,13 @@ async fn response_intercept_drop_records_synthetic_response_version() {
                     .notes
                     .iter()
                     .any(|note| note.contains("Response dropped in intercept")));
+                // The client got Sniper's 502, but the server had answered.
+                assert_eq!(record.original_status, Some(200));
+                let original = record
+                    .original_response
+                    .as_ref()
+                    .expect("the server's answer should be kept");
+                assert_eq!(original.body_preview, "ok");
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -543,7 +721,7 @@ async fn proxy_records_http10_rejection_version() {
 }
 
 #[tokio::test]
-async fn proxy_rejects_absolute_form_host_mismatch_before_upstream_dial() {
+async fn a_host_that_differs_from_the_url_is_sent_as_written_to_the_url() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
     let config = AppConfig {
@@ -566,33 +744,42 @@ async fn proxy_rejects_absolute_form_host_mismatch_before_upstream_dial() {
         serve_proxy(proxy_listener, proxy_state).await.unwrap();
     });
 
+    let upstream_handle = tokio::spawn(async move {
+        let (mut stream, _) = upstream.accept().await.unwrap();
+        let mut head = [0; 2048];
+        let count = stream.read(&mut head).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&head[..count]).to_ascii_lowercase()
+    });
+
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
     let request = format!(
-        "GET http://{upstream_addr}/blocked HTTP/1.1\r\nHost: attacker.test\r\nConnection: close\r\n\r\n"
+        "GET http://{upstream_addr}/vhost HTTP/1.1\r\nHost: admin.example.com\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).await.unwrap();
-
     let mut buffer = Vec::new();
     stream.read_to_end(&mut buffer).await.unwrap();
     let response = String::from_utf8_lossy(&buffer);
-    assert!(response.contains("400 Bad Request"));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), upstream.accept())
-            .await
-            .is_err()
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let sent = upstream_handle.await.unwrap();
+    assert!(sent.starts_with("get /vhost http/1.1\r\n"), "{sent}");
+    assert_eq!(
+        sent.matches("\r\nhost: admin.example.com\r\n").count(),
+        1,
+        "{sent}"
     );
+    assert_eq!(sent.matches("\r\nhost:").count(), 1, "{sent}");
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
     let session = state.session().await;
     let records = session.store.snapshot(Some(10)).await;
     let record = records
         .iter()
-        .find(|record| record.path == "/blocked")
-        .expect("proxy rejection should be recorded");
-    assert_eq!(record.status, Some(400));
-    assert!(record.notes.iter().any(|note| {
-        note.contains("absolute-form request authority does not match Host header")
-    }));
+        .find(|record| record.path == "/vhost")
+        .expect("the request is recorded");
+    assert_eq!(record.host, upstream_addr.to_string());
 
     proxy_handle.abort();
 }
@@ -1171,7 +1358,7 @@ async fn plain_http_through_connect_is_recorded_as_http() {
         .unwrap();
     let response = String::from_utf8_lossy(&response);
     assert!(
-        response.starts_with("HTTP/1.1 200") && response.contains("\r\nworld\r\n"),
+        response.starts_with("HTTP/1.1 200") && response.ends_with("\r\n\r\nworld"),
         "{response}"
     );
 
@@ -1229,4 +1416,667 @@ async fn a_passthrough_tunnel_lands_in_tcp_history() {
         b"\x16\x03\x01opaque"
     );
     handle.abort();
+}
+
+const UPGRADE_HEADERS: &str = "Connection: keep-alive, Upgrade\r\n\
+     Upgrade: websocket\r\n\
+     User-Agent: test/1.0\r\n\
+     Sec-WebSocket-Version: 13\r\n\
+     Origin: http://example.com\r\n\
+     Cookie: a=1; b=2\r\n\
+     X-Two: one\r\n\
+     X-Two: two\r\n\
+     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+     Sec-WebSocket-Extensions: permessage-deflate\r\n\
+     Sec-WebSocket-Protocol: chat, superchat\r\n";
+
+/// Answers one upgrade through the proxy with `answer`, a piece at a time, and
+/// returns what the server was sent, the client's connection and the session.
+/// The server keeps its connection open where `closes` is false.
+async fn upgrade_answered_with(
+    name: &str,
+    answer: impl FnOnce(&str) -> Vec<Vec<u8>>,
+    closes: bool,
+) -> (
+    String,
+    TcpStream,
+    Arc<AppState>,
+    tokio::task::JoinHandle<()>,
+) {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = upstream.local_addr().unwrap();
+    let (state, proxy, handle) = start_proxy(name).await;
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET http://{target}/live?x=1 HTTP/1.1\r\nHost: {target}\r\n{UPGRADE_HEADERS}\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (mut server, _) = upstream.accept().await.unwrap();
+    let mut sent = Vec::new();
+    while !sent.ends_with(b"\r\n\r\n") {
+        sent.push(server.read_u8().await.unwrap());
+    }
+    let sent = String::from_utf8(sent).unwrap();
+    let key = sent
+        .lines()
+        .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+        .unwrap()
+        .to_string();
+    server.set_nodelay(true).unwrap();
+    for piece in answer(&key) {
+        // Refused where the proxy has stopped reading, which the caller sees.
+        let _ = server.write_all(&piece).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !closes {
+        tokio::spawn(async move {
+            let _ = server.read_u8().await;
+        });
+    }
+    let sent = sent
+        .replace(&key, "<key>")
+        .replace(&target.to_string(), "<host>");
+    (sent, client, state, handle)
+}
+
+async fn read_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(
+            tokio::time::timeout(Duration::from_secs(5), stream.read_u8())
+                .await
+                .expect("the answer arrives")
+                .unwrap(),
+        );
+    }
+    String::from_utf8(head).unwrap()
+}
+
+// Servers can read more than the values: the order of the headers and how a
+// name is written are part of what an upgrade looks like.
+#[tokio::test]
+async fn an_upgrade_is_sent_in_the_same_bytes() {
+    let (sent, _client, _state, handle) = upgrade_answered_with(
+        "websocket-wire",
+        |_| vec![b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec()],
+        true,
+    )
+    .await;
+    assert_eq!(
+        sent,
+        "GET /live?x=1 HTTP/1.1\r\n\
+         Host: <host>\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: <key>\r\n\
+         Origin: http://example.com\r\n\
+         x-two: one\r\n\
+         x-two: two\r\n\
+         user-agent: test/1.0\r\n\
+         Sec-WebSocket-Protocol: chat, superchat\r\n\
+         cookie: a=1; b=2\r\n\r\n"
+    );
+    handle.abort();
+}
+
+// The body was whatever had come along with the head: cut where it was long or
+// came in a later packet, and with the chunk sizes in it where it had chunks.
+#[tokio::test]
+async fn a_refused_upgrade_keeps_its_whole_body() {
+    let body = "refused ".repeat(2000);
+    let (first, second) = body.split_at(5000);
+    let head = "HTTP/1.1 403 Forbidden\r\nX-Reason: origin\r\n";
+    let chunk = |part: &str| format!("{:x};note=1\r\n{part}\r\n", part.len());
+    let answers = [
+        (
+            "length",
+            vec![
+                format!("{head}Content-Length: {}\r\n\r\n", body.len()),
+                first.to_string(),
+                second.to_string(),
+            ],
+            false,
+        ),
+        (
+            "chunked",
+            vec![
+                format!("{head}Transfer-Encoding: chunked\r\n\r\n{}", chunk(first)),
+                format!("{}0\r\n\r\n", chunk(second)),
+            ],
+            false,
+        ),
+        (
+            "close",
+            vec![format!("{head}\r\n{first}"), second.to_string()],
+            true,
+        ),
+    ];
+    for (framing, answer, closes) in answers {
+        let answer = answer.into_iter().map(String::into_bytes).collect();
+        let (_, mut client, state, handle) =
+            upgrade_answered_with("websocket-refused", |_| answer, closes).await;
+        let answered = read_head(&mut client).await;
+        assert!(answered.starts_with("HTTP/1.1 403 Forbidden"), "{answered}");
+        assert!(
+            answered
+                .to_lowercase()
+                .contains(&format!("content-length: {}\r\n", body.len())),
+            "{framing}: {answered}"
+        );
+        assert!(
+            read_exactly(&mut client, body.len()).await == body.as_bytes(),
+            "{framing}"
+        );
+        let session = state.session().await;
+        let row = session.store.list(&ListFilters::default()).await[0].id;
+        let row = session.store.get(row).await.unwrap();
+        assert_eq!(row.response.unwrap().body_size, body.len(), "{framing}");
+        assert_eq!(
+            row.notes,
+            ["Upstream WebSocket handshake returned HTTP 403 Forbidden"],
+            "{framing}"
+        );
+        handle.abort();
+    }
+}
+
+// RFC 6455 asks for an `Upgrade` token in Connection, not for that value alone.
+#[tokio::test]
+async fn a_websocket_opens_when_connection_names_keep_alive_too() {
+    const TEXT_FRAME: &[u8] = b"\x81\x05hello";
+    let (_, mut client, _state, handle) = upgrade_answered_with(
+        "websocket-keep-alive",
+        |key| {
+            let accept =
+                tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+            let head = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\n\
+                 Connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\
+                 Sec-WebSocket-Protocol: chat\r\n\r\n"
+            );
+            // The first message comes along with the head.
+            vec![[head.as_bytes(), TEXT_FRAME].concat()]
+        },
+        false,
+    )
+    .await;
+    let answered = read_head(&mut client).await;
+    assert!(answered.starts_with("HTTP/1.1 101 "), "{answered}");
+    assert_eq!(
+        read_exactly(&mut client, TEXT_FRAME.len()).await,
+        TEXT_FRAME
+    );
+    handle.abort();
+}
+
+// A server that names no subprotocol agrees to none, and the client decides
+// whether it goes on. One that was not offered fails the handshake.
+#[tokio::test]
+async fn a_websocket_opens_when_the_server_names_no_subprotocol() {
+    for (protocol, status) in [
+        ("", "101 "),
+        ("Sec-WebSocket-Protocol: superchat\r\n", "101 "),
+        ("Sec-WebSocket-Protocol: other\r\n", "502 "),
+    ] {
+        let (_, mut client, _state, handle) = upgrade_answered_with(
+            "websocket-no-subprotocol",
+            |key| {
+                let accept =
+                    tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                let head = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{protocol}\r\n"
+                );
+                vec![head.into_bytes()]
+            },
+            false,
+        )
+        .await;
+        let answered = read_head(&mut client).await;
+        assert!(
+            answered.starts_with(&format!("HTTP/1.1 {status}")),
+            "{protocol}: {answered}"
+        );
+        if protocol.is_empty() {
+            assert!(!answered.to_lowercase().contains("sec-websocket-protocol"));
+        }
+        handle.abort();
+    }
+}
+
+// The server here writes each answer before it reads the next message, and the
+// client sends without waiting. One loop carried both ways: while it waited to
+// send to the server it read nothing from it, and the server waited for that.
+#[tokio::test]
+async fn a_websocket_with_much_data_both_ways_does_not_hang() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    const MORE_THAN_THE_BUFFERS: usize = 8 * 1024 * 1024;
+    let (_state, proxy, handle) = start_proxy("websocket-both-ways").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (socket, _) = upstream.accept().await.unwrap();
+        let mut echo = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(Ok(message)) = echo.next().await {
+            if message.is_binary() {
+                echo.send(message).await.unwrap();
+            }
+        }
+    });
+    let tunnel = open_tunnel(proxy, target).await;
+    let (socket, _) = tokio_tungstenite::client_async(format!("ws://{target}/live"), tunnel)
+        .await
+        .unwrap();
+    let (mut sink, mut stream) = socket.split();
+    let sending = tokio::spawn(async move {
+        for index in 0..5u8 {
+            sink.send(Message::binary(vec![index; MORE_THAN_THE_BUFFERS]))
+                .await
+                .unwrap();
+        }
+    });
+    for index in 0..5u8 {
+        let echo = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the relay goes on")
+            .unwrap()
+            .unwrap();
+        assert!(echo.into_data() == vec![index; MORE_THAN_THE_BUFFERS]);
+    }
+    sending.await.unwrap();
+    handle.abort();
+}
+
+// A full save rewrites all captured traffic: gigabytes on a large session. A
+// WebSocket's frames and its end are in `websockets.journal` already, and a
+// page with a heartbeat made Sniper rewrite that file every two seconds.
+#[tokio::test]
+async fn a_websocket_does_not_rewrite_the_saved_traffic() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (state, proxy, handle) = start_proxy("websocket-save").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (socket, _) = upstream.accept().await.unwrap();
+        let mut echo = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(Ok(message)) = echo.next().await {
+            if message.is_text() {
+                echo.send(message).await.unwrap();
+            }
+        }
+    });
+    state.persist_active_session().await.unwrap();
+    let session = state.session().await;
+    let saved = session.storage_dir().join("transactions.ndjson");
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&saved)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    let tunnel = open_tunnel(proxy, target).await;
+    let (mut socket, _) = tokio_tungstenite::client_async(format!("ws://{target}/live"), tunnel)
+        .await
+        .unwrap();
+    socket.send(Message::text("beat")).await.unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Message::text("beat"),
+        "the relay carries the frame both ways"
+    );
+    socket.close(None).await.unwrap();
+    let mut closed = false;
+    for _ in 0..400 {
+        let list = session.websockets.list(None).await;
+        closed = list.first().is_some_and(|item| item.closed_at.is_some());
+        if closed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(closed, "the relay records its end");
+    // Runs any full save that was asked for.
+    let flushed = flush_pending_session_persists(state.as_ref()).await;
+
+    assert_eq!(
+        std::fs::metadata(&saved).unwrap().modified().unwrap(),
+        old,
+        "the saved traffic was written again"
+    );
+    flushed.unwrap();
+    let reloaded = state.sessions.load_context(session.id()).unwrap();
+    let id = reloaded.websockets.list(None).await[0].id;
+    let record = reloaded.websockets.get(id).await.unwrap();
+    assert!(record.closed_at.is_some());
+    assert!(
+        !record.notes.iter().any(|note| note.contains("restarted")),
+        "the end came from the journal: {:?}",
+        record.notes
+    );
+    let beats = record
+        .frames
+        .iter()
+        .filter(|frame| frame.body_preview == "beat")
+        .count();
+    assert_eq!(beats, 2, "{:?}", record.frames);
+    handle.abort();
+}
+
+/// Reads until the response holds `text`, or five seconds.
+async fn read_until(stream: &mut TcpStream, text: &str) -> String {
+    let mut read = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buffer = [0; 4096];
+        while !String::from_utf8_lossy(&read).contains(text) {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => read.extend_from_slice(&buffer[..count]),
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&read).into_owned()
+}
+
+async fn send_through(proxy: std::net::SocketAddr, request: String) -> TcpStream {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+fn plain_get(upstream: std::net::SocketAddr, path: &str) -> String {
+    format!("GET http://{upstream}{path} HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n")
+}
+
+fn replace_rule(scope: &str, target: &str, search: &str, replace: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": uuid::Uuid::new_v4(), "enabled": true, "description": search, "scope": scope,
+        "target": target, "search": search, "replace": replace,
+        "regex": false, "case_sensitive": false,
+    })
+}
+
+/// The rows of a session, once there are `count` of them.
+async fn rows(state: &Arc<AppState>, count: usize) -> Vec<sniper::model::TransactionRecord> {
+    let session = state.session().await;
+    let mut listed = Vec::new();
+    for _ in 0..200 {
+        listed = session.store.list(&ListFilters::default()).await;
+        if listed.len() >= count {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut records = Vec::new();
+    for row in listed {
+        records.push(session.store.get(row.id).await.unwrap());
+    }
+    records
+}
+
+#[tokio::test]
+async fn a_replace_rule_leaves_event_streams_and_large_downloads_flowing() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            tokio::spawn(async move {
+                let request = read_until(&mut socket, "\r\n\r\n").await;
+                let (head, body) = match request.split(' ').nth(1).unwrap() {
+                    "/events" => (
+                        "Content-Type: text/event-stream\r\nTransfer-Encoding: chunked",
+                        "d\r\ndata: world\n\n\r\n",
+                    ),
+                    "/large" => ("Content-Length: 73400320", "world"),
+                    _ => ("Content-Length: 5", "world"),
+                };
+                let answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nX-Policy: strict\r\n{head}\r\n\r\n{body}");
+                let _ = socket.write_all(answer.as_bytes()).await;
+                // The rest does not come: whoever waits for the end waits.
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            });
+        }
+    });
+    let (state, proxy, _serving) = start_proxy("replace-streams").await;
+    let rules = |rules: Vec<serde_json::Value>| {
+        rules
+            .into_iter()
+            .map(|rule| serde_json::from_value(rule).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let header = replace_rule("response", "header_value", "strict", "loose");
+    let body = replace_rule("response", "body", "world", "there");
+    let session = state.session().await;
+    session
+        .match_replace
+        .replace_all(rules(vec![header.clone(), body]))
+        .await;
+
+    for path in ["/events", "/large"] {
+        let mut stream = send_through(proxy, plain_get(address, path)).await;
+        let answer = read_until(&mut stream, "world").await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{path}: {answer}");
+        assert!(answer.contains("loose"), "{path}: {answer}");
+        assert!(answer.contains("world"), "{path}: {answer}");
+        drop(stream);
+    }
+    // A response that ends is read whole, for the rule on its body.
+    let mut stream = send_through(proxy, plain_get(address, "/page")).await;
+    let answer = read_until(&mut stream, "there").await;
+    assert!(
+        answer.contains("loose") && answer.contains("there"),
+        "{answer}"
+    );
+
+    let records = rows(&state, 3).await;
+    let row = |path: &str| records.iter().find(|row| row.path == path).unwrap();
+    for path in ["/events", "/large", "/page"] {
+        let policy = |message: &sniper::model::MessageRecord| {
+            let mut headers = message.headers.iter();
+            let found = headers.find(|header| header.name.eq_ignore_ascii_case("x-policy"));
+            found.unwrap().value.clone()
+        };
+        assert_eq!(policy(row(path).response.as_ref().unwrap()), "loose");
+        let original = row(path).original_response.as_ref();
+        assert_eq!(policy(original.expect(path)), "strict", "{path}");
+        let unread = row(path)
+            .notes
+            .iter()
+            .any(|note| note.contains("rules for the body did not run"));
+        assert_eq!(unread, path != "/page", "{path}: {:?}", row(path).notes);
+    }
+
+    // A rule on headers alone needs no body of any response.
+    session.match_replace.replace_all(rules(vec![header])).await;
+    let mut stream = send_through(proxy, plain_get(address, "/events")).await;
+    let answer = read_until(&mut stream, "world").await;
+    assert!(
+        answer.contains("loose") && answer.contains("world"),
+        "{answer}"
+    );
+    let _ = std::fs::remove_dir_all(&state.config.data_dir);
+}
+
+#[tokio::test]
+async fn nothing_is_recorded_while_capture_is_paused() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            read_until(&mut socket, "\r\n\r\n").await;
+            let refused =
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(refused).await;
+        }
+    });
+    let (state, proxy, _serving) = start_proxy("paused-rows").await;
+    let session = state.session().await;
+    let update = |capture: bool| RuntimeSettingsUpdate {
+        http_capture_enabled: Some(capture),
+        scope_patterns: Some(vec!["127.0.0.1".to_string()]),
+        block_out_of_scope: Some(true),
+        passthrough_hosts: Some(vec!["127.0.0.2".to_string()]),
+        ..Default::default()
+    };
+    session.runtime.update(update(false)).await.unwrap();
+    let outside = "GET http://outside.example.com/ HTTP/1.1\r\nHost: outside.example.com\r\nConnection: close\r\n\r\n";
+    let requests = [
+        outside.to_string(),
+        // Two Host headers are refused.
+        format!("GET http://{address}/ HTTP/1.1\r\nHost: {address}\r\nHost: a.example.com\r\nConnection: close\r\n\r\n"),
+        format!("GET http://{address}/socket HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"),
+        format!("CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+        "CONNECT user@127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n".to_string(),
+    ];
+    for request in requests {
+        let mut stream = send_through(proxy, request.clone()).await;
+        let answer = read_until(&mut stream, "\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 "), "{request}: {answer}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let listed: Vec<_> = rows(&state, 0)
+        .await
+        .iter()
+        .map(|row| (row.method.clone(), row.path.clone()))
+        .collect();
+    assert_eq!(listed, []);
+
+    // A refusal is listed once for a host. One that nobody could see is not it.
+    session.runtime.update(update(true)).await.unwrap();
+    let mut stream = send_through(proxy, outside.to_string()).await;
+    read_until(&mut stream, "\r\n\r\n").await;
+    assert_eq!(rows(&state, 1).await.len(), 1);
+    let _ = std::fs::remove_dir_all(&state.config.data_dir);
+}
+
+#[tokio::test]
+async fn a_request_that_a_rule_makes_unsendable_is_listed() {
+    let (state, proxy, _serving) = start_proxy("unsendable").await;
+    let session = state.session().await;
+    let rule = replace_rule("request", "path", "/orders", "/or ders");
+    session
+        .match_replace
+        .replace_all(vec![serde_json::from_value(rule).unwrap()])
+        .await;
+    for upgrade in ["", "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"] {
+        let request = format!("GET http://127.0.0.1:9/orders HTTP/1.1\r\nHost: 127.0.0.1:9\r\n{upgrade}\r\n");
+        let mut stream = send_through(proxy, request).await;
+        let answer = read_until(&mut stream, "\r\n\r\n").await;
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+    }
+    let records = rows(&state, 2).await;
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert_eq!((record.status, &*record.path), (Some(400), "/or ders"));
+        assert!(
+            record.notes[0].contains("Proxy rejected request"),
+            "{:?}",
+            record.notes
+        );
+    }
+    let _ = std::fs::remove_dir_all(&state.config.data_dir);
+}
+
+#[tokio::test]
+async fn a_read_that_meets_a_closing_connection_is_sent_again() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let told = seen.clone();
+    // Each connection answers one request and hangs up on the second.
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let told = told.clone();
+            tokio::spawn(async move {
+                let keep = |request: String| {
+                    let line = request.lines().next().unwrap_or_default().to_string();
+                    told.lock().unwrap().push(line);
+                };
+                keep(read_until(&mut socket, "\r\n\r\n").await);
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld";
+                let _ = socket.write_all(answer).await;
+                keep(read_until(&mut socket, "\r\n\r\n").await);
+            });
+        }
+    });
+    let (state, proxy, _serving) = start_proxy("closing-connection").await;
+    // Also with Intercept on, which reads each response whole.
+    let session = state.session().await;
+    session
+        .intercept_rules
+        .upsert(InterceptRule {
+            id: uuid::Uuid::new_v4(),
+            enabled: true,
+            scope: InterceptScope::Response,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
+            method_filter: Vec::new(),
+        })
+        .await;
+    let held = session.clone();
+    tokio::spawn(async move {
+        loop {
+            held.response_intercepts.forward_all().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    for intercepts in [false, true] {
+        session
+            .runtime
+            .update(RuntimeSettingsUpdate {
+                intercept_enabled: Some(intercepts),
+                intercept_scope_only: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for (path, method, status) in [
+            ("/first", "GET", "200"),
+            ("/second", "GET", "200"),
+            ("/third", "POST", "502"),
+        ] {
+            let request = plain_get(address, path).replacen("GET", method, 1);
+            let mut stream = send_through(proxy, request).await;
+            let answer = read_until(&mut stream, "\r\n\r\n").await;
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status}")),
+                "{intercepts} {path}: {answer}"
+            );
+            // The connection goes back to the pool when the body is read.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let posts =
+            |seen: &Vec<String>| seen.iter().filter(|line| line.starts_with("POST")).count();
+        assert_eq!(
+            posts(&seen.lock().unwrap()),
+            1,
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        seen.lock().unwrap().clear();
+    }
+    let records = rows(&state, 6).await;
+    let again = records
+        .iter()
+        .filter(|row| row.notes.iter().any(|note| note.contains("sent again")));
+    assert_eq!(
+        again.map(|row| &*row.path).collect::<Vec<_>>(),
+        ["/second", "/second"]
+    );
+    let _ = std::fs::remove_dir_all(&state.config.data_dir);
 }

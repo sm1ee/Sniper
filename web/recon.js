@@ -287,7 +287,7 @@
     const schedule = options.setTimeout || root.setTimeout.bind(root);
     const unschedule = options.clearTimeout || root.clearTimeout.bind(root);
     const guard = createSessionGuard(options.getSessionId, options.getSessionGeneration);
-    const ids = ["Form", "Target", "Subdomains", "Crawler", "Urlscan", "Wayback", "HistoryConsentRow", "HistoryConsent", "HistoryConsentText", "UrlscanSubmit", "ScanOptions", "ScanVisibility", "ScanConsent", "ScanConsentText", "MaxRequests", "MaxDepth", "MaxEndpoints", "MaxPages", "Start", "Refresh", "ActionStatus", "Jobs", "JobsMeta", "Search", "Kind", "InventoryMeta", "LoadStatus", "Head", "Endpoints", "Detail", "PageMeta", "Previous", "Next", "CopyJson"];
+    const ids = ["Form", "Target", "Subdomains", "Crawler", "Urlscan", "Wayback", "HistoryConsentRow", "HistoryConsent", "HistoryConsentText", "UrlscanSubmit", "ScanOptions", "ScanVisibility", "ScanConsent", "ScanConsentText", "MaxRequests", "MaxDepth", "MaxEndpoints", "MaxPages", "Start", "Refresh", "ActionStatus", "Jobs", "JobsMeta", "Search", "Kind", "InventoryMeta", "LoadStatus", "Head", "Endpoints", "Detail", "Pagination", "PageMeta", "Previous", "Next", "CopyJson"];
     const els = Object.fromEntries(ids.map((id) => [id, shell.querySelector(`#recon${id}`)]));
     let visible = false;
     let sessionId = null;
@@ -494,8 +494,14 @@
       }
       els.Endpoints.replaceChildren(fragment);
       const running = jobs.some((job) => ACTIVE_STATUSES.has(job.status));
-      els.InventoryMeta.textContent = `${number(endpoints.length)} endpoints in this session${running ? " · Discovery in progress" : ""}${inventoryTruncated ? " · Response truncated; inventory is partial" : ""}`;
-      els.PageMeta.textContent = filtered.length ? `${number(page * PAGE_SIZE + 1)}–${number(Math.min((page + 1) * PAGE_SIZE, filtered.length))} of ${number(filtered.length)} matching · Page ${page + 1} / ${current.pages}` : "0 matching endpoints";
+      els.InventoryMeta.textContent = [
+        endpoints.length ? `${number(endpoints.length)} endpoint${endpoints.length === 1 ? "" : "s"}` : "",
+        running ? "Discovery in progress" : "",
+        inventoryTruncated ? "Response truncated; inventory is partial" : "",
+      ].filter(Boolean).join(" · ");
+      els.PageMeta.textContent = current.pages > 1 ? `${number(page * PAGE_SIZE + 1)}–${number(Math.min((page + 1) * PAGE_SIZE, filtered.length))} of ${number(filtered.length)}`
+        : filtered.length && filtered.length < endpoints.length ? `${number(filtered.length)} matching` : "";
+      els.Pagination.classList.toggle("hidden", !els.PageMeta.textContent);
       els.Previous.disabled = page === 0;
       els.Next.disabled = page + 1 >= current.pages;
       showNotice(els.LoadStatus, loadError, true);

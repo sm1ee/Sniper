@@ -90,9 +90,12 @@ given change, including the parts that are easy to miss.
 | A proxy port for one session | `src/session_ports.rs` (numbers, the registry, `OwnListeners`), `open_session_port` and `close_session_port` in `src/state.rs`, `serve_session_port` and `end_session_port_work` in `src/proxy.rs`, the `proxy-port` routes in `src/api.rs`, `session port` in `src/bin/sniper-cli.rs` |
 | Who made a session, and its group | `SessionMetadata` and `update_metadata` in `src/session.rs` (both are the registry's own, like the name: a save of the session must not put back its copy), `named_actor` and the `group` route in `src/api.rs`, the header in `api_client_builder` (`src/bin/sniper-cli.rs`), `sessionMakerMark`, `sessionSidebarLayout` and the drag handlers on the list (`web/app.js`), the dragged order in `src/ui_settings.rs`, `[data-actor]` in `web/styles.css` (one glyph for a Replay tab and for a session), `session group` in `src/bin/sniper-cli.rs` |
 | The session list's own choices: pins, sort, what a row shows, kept groups, where Default is, folded sections, width | `sessionSidebarLayout`, `sessionFolderOrder`, `sessionSortOrder`, `sessionRowDetail`, `showSessionViewMenu` and `bindSessionSidebarResizer` (`web/app.js`); `session_pinned`, `session_sort`, `session_row_details`, `session_group_order`, `session_default_after`, `session_sections_collapsed` and `session_sidebar_width` in `src/ui_settings.rs`. They are the UI's alone: the registry and the CLI know none of them. A group no session is in exists only in `session_group_order`, and "Default" is the list's name for the sessions in no group, not a group |
+| Replay's tab strip: its rows, groups, and who opened or changed a tab | `ReplayTabState`, `replay_row` and `mark_cli_replay_tabs` in `src/workspace.rs`; `--group` and `--label` in `src/bin/sniper-cli.rs`; `replayTabRow`, `gatherReplayTabGroups`, `shownReplayTabs`, `renderReplayTabs` and the drag code around `commitReplayTabDrag` (`web/app.js`). A group is the tabs that carry its name, so it has no record of its own; which ones are folded is `folded_groups`. A `group` left out of a CLI save is an older CLI's, and the server keeps the one it has |
+| The agent beside a session | `src/agent.rs` (conversations, what may be sent, cards, grants), `src/agent/run.rs` (finding and running Claude Code, Codex, OMP and OpenCode, their model lists with the efforts and whether a model has Fast; a program is a `Dialect`, and one that speaks the Agent Client Protocol is `Acp`; what a program writes of a conversation goes in `forget` or in the run's own folder), `src/agent/hidden.rs` (finding sign-in values in a text), `src/agent/acts.rs` (what a write of the agent does, in the words of its card; a route that is not there is refused), `src/bin/sniper-cli/mcp.rs` and `actions.rs` beside it (its tools; every text they give goes through `hide`, and `NOT_OFFERED` is what `action` leaves out), the `/api/agent` routes and the grant check in `src/api.rs`, `check_agent_target` in `src/proxy.rs` (keeps it from Sniper's own ports), `AgentSettingsSnapshot` in `src/ui_settings.rs`, `web/agent.js`, and `bindAgentPanel` and `showChoiceMenu` in `web/app.js`. A limit belongs in the server: the agent's own permission settings differ from program to program. `tests/agents/` holds a stand-in for each program |
 | Transaction storage, filtering, sorting | `src/store.rs` |
-| Opening a pre-wired browser | `src/browser.rs` (launch, SPKI trust, profile, which browser `auto` picks), `launch_browser` and `set_browser_preference` in `src/api.rs`, the saved default in `src/ui_settings.rs`, `capture browser` in `src/bin/sniper-cli.rs`, the launcher in `web/` (one component mounted by `[data-browser-launcher]`). A browser for a session with its own port: `browser_launch_target` in `src/api.rs`, `LaunchContext::for_session`, and the profiles in `browser-profiles/session-<id>/`, which `recover_driver_ports` and `sweep_session_profiles` read. The cookies such a browser starts with when sign-ins are shared: `copy_sign_ins` (`src/browser.rs`), switched by `share_sign_ins` in `src/ui_settings.rs` |
+| Opening a pre-wired browser | `src/browser.rs` (launch, SPKI trust, profile, which browser `auto` picks), `launch_browser` and `set_browser_preference` in `src/api.rs`, the saved default in `src/ui_settings.rs`, `capture browser` in `src/bin/sniper-cli.rs`, the launcher in `web/` (one component mounted by `[data-browser-launcher]`). A browser for a session with its own port: `browser_launch_target` in `src/api.rs`, `LaunchContext::for_session`, and the profiles in `browser-profiles/session-<id>/`, which `recover_driver_ports` and `sweep_session_profiles` read. The cookies a browser starts with when sign-ins are shared: `signed_in_profiles` and `share_sign_ins` (`src/browser.rs`), switched by `share_sign_ins` in `src/ui_settings.rs` |
 | Scope matching | `src/scope.rs` — **the only matcher**; do not add a second one |
+| Keeping requests outside Scope from leaving | `check_destination` in `src/upstream_proxy.rs` decides; `block_out_of_scope` in `src/runtime.rs`; `refuse_outside_scope` and `log_blocked_tunnel` in `src/proxy.rs` show it; the switch is `renderTargetScopeBlock` in `web/app.js`, `scope set-scope --block-out-of-scope` in `src/bin/sniper-cli.rs`; `tests/scope_block.rs` |
 | Intercept queues | `src/intercept.rs` |
 | TCP and UDP relay, its history, intercept and replay | `src/tcp_capture.rs`, `src/tcp_capture/history_io.rs`, `web/tcp-capture.js`; its listener form sits in Capture ▸ Settings (`web/index.html`); CONNECT tunnels reach it from `serve_connect_tunnel` in `src/proxy.rs`; `sniper-cli tcp` in `src/bin/sniper-cli.rs`. Which session a change reaches, and when a session's listeners run: `tcp_session` and `change_tcp_listeners` in `src/state.rs`; the list's `tcp:9000` token is `SessionActivity.tcp` (`src/session.rs`) drawn by `sessionSidebarRow` (`web/app.js`) |
 | Frontend | `web/app.js`, `web/index.html`, `web/styles.css` |
@@ -105,9 +108,17 @@ Changes that must land in more than one place:
   returns 400; miss the third and the CLI rejects a key the UI offers.
 - **A new API endpoint** usually wants a `sniper-cli` subcommand too. The CLI is
   how automation and AI agents drive Sniper; an API-only feature is invisible to
-  them.
+  them. The Agent panel's agent gets the new subcommand by itself. A write is
+  refused to it until `read_act` (`src/agent/acts.rs`) says what its card shows.
+- **A new screen or tab** needs a name in `SCREENS`
+  (`src/bin/sniper-cli/actions.rs`) and in `AGENT_SCREENS` (`web/app.js`), so
+  that the agent can go there.
 - **Scope semantics** are shared by the history filter, intercept, and the site
   map. Change `src/scope.rs` and all three follow.
+- **A new way for a session to send** must go through
+  `UpstreamProxy::connect` or ask `UpstreamProxy::check_destination` for the
+  host it is about to reach, again after each redirect. A session can block
+  what is outside its Scope, and a way that does not ask sends past that.
 - **A session has one writable context.** A session port holds it, and every
   API write to that session resolves to the same `Arc`
   (`AppState::session_port_context`). Do not load a context for a session
@@ -116,6 +127,11 @@ Changes that must land in more than one place:
   in it; no check refuses such a write. A context is loaded from the session's
   files by `AppState::load_session_files` alone: it lets one load of a session
   end before the next starts, and a load runs on after its caller is gone.
+  A session that is only read gets a context apart. Either kind has all the
+  session's records in memory. One that does not receive goes 10 to 20 minutes
+  after its last use, unless somebody holds it (`drop_if_unread` and
+  `drop_unused_session`, `src/state.rs`): hold the context, not a part of it,
+  for as long as work runs, and keep nothing in it that its files lack.
 - **A session's relay listeners run while it receives.** They start where a
   session starts to receive (`start_saved_tcp_listeners`, activation,
   `open_session_port_as`, `resume_after_cancelled_shutdown`) and stop where it
@@ -151,12 +167,14 @@ several files under the session's storage directory:
 | `transactions.ndjson` | Captured transactions, one JSON object per line |
 | `transactions.meta.ndjson` | The same records without bodies — the load path |
 | `transactions.journal`, `websockets.journal` | Append-only, compacted on size |
+| `agent.json` | What was said in the Agent panel (`src/agent/kept.rs`) |
 
 A change to the small components (settings, rules, the event log) is saved
 with `AppState::persist_session_state_mutation_locked`, which writes
 `state.json` alone. The full save rewrites `transactions.ndjson` and is for
 journal compaction, session switches, shutdown and purging deleted traffic; on
-a large session it takes seconds, so a settings change must not go through it.
+a large session it takes seconds, so a settings change must not go through it,
+nor anything a journal already holds, such as a WebSocket frame.
 
 The invariants:
 

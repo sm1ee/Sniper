@@ -11,7 +11,7 @@ function deferred() {
 function fixture() {
   const state = { activeSession: { id: 'session-a' }, fuzzerRunningAttackId: 'attack-a' };
   const requests = [], notices = [], button = { disabled: false };
-  const c = loadFunctions(['stopFuzzerAttack', 'currentSessionId'], {
+  const c = loadFunctions(['fuzzerDraftOptions', 'stopFuzzerAttack', 'currentSessionId'], {
     state, els: { stopFuzzerButton: button },
     fetch(url, options) { const next = { url, body: JSON.parse(options.body), ...deferred() }; requests.push(next); return next.promise; },
     showToast: notice => notices.push(notice),

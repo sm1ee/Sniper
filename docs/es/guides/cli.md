@@ -30,6 +30,7 @@ sniper-cli capture browser open --yes
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
+sniper-cli scope set-scope --block-out-of-scope true --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -40,6 +41,17 @@ sniper-cli --output compact tcp list --contains PING
 
 El relé TCP y UDP está en `sniper-cli tcp`; consulta la
 [guía de relé TCP y UDP](../../guides/tcp-relay.md).
+
+## Bloquear peticiones fuera del Scope
+
+`scope set-scope --block-out-of-scope true` es el interruptor **Block out-of-scope
+requests** de la pantalla Scope. Está apagado por defecto, se guarda en cada
+sesión y no bloquea nada mientras no haya un Scope. Encendido, ni el navegador,
+ni Replay, ni el Fuzzer, ni un escaneo, ni Recon, ni un relay TCP o UDP conectan
+con un host fuera del Scope; los hosts excluidos cuentan como fuera. Una petición
+bloqueada recibe un 403 con el motivo, y la primera de cada host queda en
+History. Un túnel bloqueado queda en el Event log. Las conexiones ya abiertas al
+encenderlo siguen abiertas.
 
 ## Un puerto de proxy para cada sesión
 

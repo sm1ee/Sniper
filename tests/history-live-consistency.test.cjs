@@ -31,7 +31,7 @@ function fixture(items = [row(1)]) {
   const requests = [], detailRenders = [], renders = [], pending = [], refreshes = [];
   const c = loadFunctions([
     "flushTransactionDeltas", "applyLiveSummaryUpdate", "summaryMatchesActiveHistoryFilters",
-    "canMergeRecentTransactions", "mergeHistoryItems", "trimHistoryCache", "keepLiveEvictedSelection",
+    "canMergeRecentTransactions", "mergeHistoryItems", "trimHistoryCache", "keepEvictedSelection",
     "reconcileHistorySelectionAfterTrim", "moveHistorySelectionIfMissing", "getVisibleEntries",
     "invalidateVisibleEntriesCache", "rebuildHistoryItemIndex", "getHistoryItem", "getHistoryItemIndex",
     "selectHistoryTransaction", "loadTransactionDetail", "canReuseSelectedHistoryRecord", "historyRecordSummarySignature",
@@ -135,14 +135,15 @@ test("live completion keeps saved user annotations and stale-session events do n
   assert.equal(f.state.items[0].response_bytes, 1226);
 });
 
-test("an existing-row removal is reconciled even when a fresh row needs a trimmed-window refresh", () => {
+test("an existing-row removal is reconciled, and a fresh row counted, while older rows are on screen", () => {
   const f = fixture();
   f.state.historyPaging.trimmedHeadCount = 3;
   f.deliver(complete(row(1)), row(5));
   assert.equal(f.state.items.length, 0);
-  assert.equal(f.state.historyPaging.filteredTotal, 0);
-  assert.equal(f.state.historyPaging.total, 1);
-  assert.equal(f.refreshes.length, 1);
+  assert.equal(f.state.historyPaging.trimmedHeadCount, 4);
+  assert.equal(f.state.historyPaging.filteredTotal, 1);
+  assert.equal(f.state.historyPaging.total, 2);
+  assert.equal(f.refreshes.length, 0);
   assert.equal(f.renders.length, 1);
 });
 

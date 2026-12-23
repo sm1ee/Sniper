@@ -127,7 +127,9 @@ test('Session column budgets leave room for names and both actions without chang
   // window beside the session list.
   const widths = [[2, 104], [3, 128], [4, 88], [5, 96], [6, 64], [7, 80], [8, 136], [9, 120], [10, 156]];
   for (const [column, width] of widths) {
-    assert.ok(css.includes(`.session-table thead th:nth-child(${column}) { width: ${width}px; }`), `column ${column}`);
+    // A time needs more than its column at a large text size, and gets it.
+    const kept = [8, 9].includes(column) ? `max(${width}px, calc(var(--font-xs) * 8.8 + 24px))` : `${width}px`;
+    assert.ok(css.includes(`.session-table thead th:nth-child(${column}) { width: ${kept}; }`), `column ${column}`);
   }
   // 1204 is what the default window leaves beside the list; the name gets the rest.
   assert.equal(1204 - widths.reduce((sum, [, width]) => sum + width, 0), 232);

@@ -28,13 +28,15 @@ use crate::{
         WebSocketSessionRecord,
     },
     runtime::{RuntimeSettings, RuntimeSettingsSnapshot},
-    scanner::{scan_transaction, ScannerConfig, ScannerFinding, ScannerStore, Severity},
+    scanner::{ScannerConfig, ScannerFinding, ScannerStore, Severity},
     sequence::{SequenceDefinition, SequenceRunRecord, SequenceStore},
     store::{
         normalize_storage_sequences, transaction_journal_checkpoint_path, NullableStringPatch,
         TransactionJournalEntry, TransactionStore,
     },
-    websocket::{sessions_with_live_preserved, trim_frame_overflow, WebSocketStore},
+    websocket::{
+        saved_frame_count, sessions_with_live_preserved, trim_frame_overflow, WebSocketStore,
+    },
     workspace::{
         transform_saved_replay_tab, validate_workspace_serialized_size, SavedReplayTabOperation,
         WorkspacePersistCommit, WorkspaceReplaceError, WorkspaceTransformError,
@@ -71,7 +73,6 @@ const PARALLEL_TRANSACTION_PARSE_MIN_BYTES: usize = 8 * 1024 * 1024;
 const TRANSACTION_JOURNAL_FILE: &str = "transactions.journal";
 const WEBSOCKET_JOURNAL_FILE: &str = "websockets.journal";
 const MAX_SESSION_NAME_BYTES: usize = 256;
-const MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION: usize = 1_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionMetadata {
@@ -145,10 +146,12 @@ pub struct SessionActivity {
     /// Whether the main listener records into the session. A window that
     /// shows another session learns from this when the listener moves.
     pub active: bool,
-    /// Jobs running in the session: `fuzzer`, `scan`, `recon`.
+    /// Jobs running in the session: `fuzzer`, `scan`, `recon`, `agent`.
     pub running: Vec<&'static str>,
     /// Requests, responses and TCP reads Intercept holds for a decision.
     pub held: usize,
+    /// Questions of the session's agent that wait for the person.
+    pub agent_waits: usize,
     /// The proxy port the session keeps for itself until it is deleted.
     pub proxy_port: Option<u16>,
     /// Whether that port is open now. Nothing is open after a restart.
@@ -521,6 +524,9 @@ struct StoredSessionSnapshot {
     fuzzer_attacks: Vec<FuzzerAttackRecord>,
     #[serde(default)]
     scanner_findings: Vec<ScannerFinding>,
+    /// See `ScannerStore::cleared_through`.
+    #[serde(default)]
+    findings_cleared_through: u64,
     #[serde(default)]
     scanner_config: ScannerConfig,
     #[serde(default)]
@@ -748,12 +754,18 @@ pub struct SessionContext {
     metadata: Arc<RwLock<SessionMetadata>>,
     mutation_lock: Arc<AsyncMutex<()>>,
     persist_lock: Arc<AsyncMutex<()>>,
+    /// Each full save holds a clone until the journals are empty, so the count
+    /// says whether one is under way.
+    full_save: Arc<()>,
     confirmed_transaction_compaction_sequence: Arc<AtomicU64>,
     /// Held through the write, not just the debounce: a slow disk must not
     /// accumulate a new context-owning task every debounce interval.
     state_persist_scheduled: AtomicBool,
     /// A change since the current worker started taking its snapshot.
     state_persist_dirty: AtomicBool,
+    /// Used since the last look at it; see `drop_if_unread` and
+    /// `drop_unused_session` in `state.rs`.
+    pub(crate) was_read: AtomicBool,
     #[cfg(test)]
     workspace_write_fault: std::sync::Mutex<Option<WorkspaceWriteFault>>,
     #[cfg(test)]
@@ -831,6 +843,7 @@ impl SessionContext {
                 snapshot.scanner_findings,
                 &snapshot.transactions,
                 &snapshot.replayed_transaction_ids,
+                snapshot.findings_cleared_through,
                 &scanner_config,
                 max_entries,
             )
@@ -840,6 +853,8 @@ impl SessionContext {
         let transaction_event_sequence = snapshot.transaction_event_sequence;
         let mut websockets = snapshot.websockets;
         close_restored_open_websockets(&mut websockets);
+        let mut transactions = snapshot.transactions;
+        close_restored_open_responses(&mut transactions);
         let sequence_definitions = snapshot
             .sequence_definitions
             .into_iter()
@@ -850,7 +865,7 @@ impl SessionContext {
             .flatten();
         let store = Arc::new(if enable_journal {
             TransactionStore::from_located_records_with_journal(
-                snapshot.transactions,
+                transactions,
                 snapshot.transaction_locators,
                 &snapshot.replayed_transaction_ids,
                 journal_path,
@@ -858,7 +873,7 @@ impl SessionContext {
             )
         } else {
             TransactionStore::from_located_records_read_only(
-                snapshot.transactions,
+                transactions,
                 snapshot.transaction_locators,
                 &snapshot.replayed_transaction_ids,
                 storage_dir.clone(),
@@ -900,11 +915,15 @@ impl SessionContext {
                 max_entries,
                 snapshot.fuzzer_attacks,
             )),
-            scanner: Arc::new(ScannerStore::from_findings_with_config(
-                max_entries,
-                scanner_findings,
-                scanner_config,
-            )),
+            scanner: {
+                let scanner = ScannerStore::from_findings_with_config(
+                    max_entries,
+                    scanner_findings,
+                    scanner_config,
+                );
+                scanner.set_cleared_through(snapshot.findings_cleared_through);
+                Arc::new(scanner)
+            },
             sequence: Arc::new(SequenceStore::from_data(
                 max_entries,
                 sequence_definitions,
@@ -937,9 +956,11 @@ impl SessionContext {
             metadata: Arc::new(RwLock::new(metadata)),
             mutation_lock: Arc::new(AsyncMutex::new(())),
             persist_lock: Arc::new(AsyncMutex::new(())),
+            full_save: Arc::new(()),
             confirmed_transaction_compaction_sequence: Arc::new(AtomicU64::new(0)),
             state_persist_scheduled: AtomicBool::new(false),
             state_persist_dirty: AtomicBool::new(false),
+            was_read: AtomicBool::new(false),
             #[cfg(test)]
             workspace_write_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1277,38 +1298,62 @@ impl SessionContext {
     }
 
     pub async fn persist_mutation_locked(&self) -> Result<SessionMetadata> {
+        // Taken before the lock, which a WebSocket frame may hold: once that
+        // frame is written, it looks for a save under way.
+        let full_save = Arc::clone(&self.full_save);
         let persist_guard = self.owned_persist_guard().await;
         // A request queued behind session deletion must not recreate its root.
         ensure_existing_private_session_dir(&self.storage_dir)?;
-        self.persist_with_workspace_snapshot_locked(self.workspace.snapshot().await, persist_guard)
-            .await
+        self.persist_with_workspace_snapshot_locked(
+            self.workspace.snapshot().await,
+            persist_guard,
+            full_save,
+        )
+        .await
     }
 
+    /// Whether a full save is waiting to start or running. The journals it is
+    /// to empty still count in `journal_replay_bytes` until it ends.
+    pub fn full_save_under_way(&self) -> bool {
+        Arc::strong_count(&self.full_save) > 1
+    }
+
+    /// Like a frame and a close, recorded in memory even when it fails. What the
+    /// journal did not take is saved by the next full save, which the caller
+    /// asks for.
     pub async fn open_websocket_capture(&self, record: WebSocketSessionRecord) -> Result<()> {
         let _persist_guard = self.persist_lock.lock().await;
-        self.append_websocket_journal_entry(&WebSocketJournalEntry::Open {
-            record: record.clone(),
-        })
-        .await?;
+        let journaled = self
+            .append_websocket_journal_entries(&[WebSocketJournalEntry::Open {
+                record: record.clone(),
+            }])
+            .await;
         self.websockets.open(record).await;
-        Ok(())
+        journaled
     }
 
-    pub async fn append_websocket_capture_frame(
+    /// In one write, however many they are.
+    pub async fn append_websocket_capture_frames(
         &self,
         id: Uuid,
-        frame: WebSocketFrameRecord,
+        frames: Vec<WebSocketFrameRecord>,
     ) -> Result<bool> {
         let _persist_guard = self.persist_lock.lock().await;
         if !self.websockets.contains(id).await {
             return Ok(false);
         }
-        self.append_websocket_journal_entry(&WebSocketJournalEntry::Frame {
-            id,
-            frame: frame.clone(),
-        })
-        .await?;
-        Ok(self.websockets.append_frame(id, frame).await)
+        let entries: Vec<_> = frames
+            .iter()
+            .map(|frame| WebSocketJournalEntry::Frame {
+                id,
+                frame: frame.clone(),
+            })
+            .collect();
+        let journaled = self.append_websocket_journal_entries(&entries).await;
+        for frame in frames {
+            self.websockets.append_frame(id, frame).await;
+        }
+        journaled.map(|()| true)
     }
 
     pub async fn close_websocket_capture(
@@ -1322,26 +1367,34 @@ impl SessionContext {
         if !self.websockets.contains(id).await {
             return Ok(false);
         }
-        self.append_websocket_journal_entry(&WebSocketJournalEntry::Close {
-            id,
-            closed_at,
-            duration_ms,
-            note: note.clone(),
-        })
-        .await?;
-        Ok(self
+        let journaled = self
+            .append_websocket_journal_entries(&[WebSocketJournalEntry::Close {
+                id,
+                closed_at,
+                duration_ms,
+                note: note.clone(),
+            }])
+            .await;
+        let closed = self
             .websockets
             .close(id, closed_at, duration_ms, note)
-            .await)
+            .await;
+        journaled.map(|()| closed)
     }
 
-    async fn append_websocket_journal_entry(&self, entry: &WebSocketJournalEntry) -> Result<()> {
-        let line = encode_websocket_journal_line(entry)?;
+    async fn append_websocket_journal_entries(
+        &self,
+        entries: &[WebSocketJournalEntry],
+    ) -> Result<()> {
+        let mut lines = Vec::new();
+        for entry in entries {
+            lines.extend(encode_websocket_journal_line(entry)?);
+        }
         let tx = self
             .websocket_journal_tx
             .as_ref()
             .ok_or_else(|| anyhow!("websocket journal writer is not available"))?;
-        append_websocket_journal(tx, line).await.with_context(|| {
+        append_websocket_journal(tx, lines).await.with_context(|| {
             format!(
                 "failed to append websocket journal for {}",
                 self.storage_dir.display()
@@ -1349,15 +1402,37 @@ impl SessionContext {
         })
     }
 
-    /// Bytes the next load would have to replay from the transaction journal:
-    /// the active file plus the checkpoint, which holds rotated entries until a
-    /// snapshot write discards them. Rewriting the session snapshot is what
-    /// compacts both, so this is the signal for when that rewrite is worth its
-    /// cost.
-    pub fn transaction_journal_replay_bytes(&self) -> u64 {
+    /// Waits until the journals hold all that was given to them. Fails if one
+    /// of them cannot be written.
+    pub(crate) async fn settle_journals(&self) -> Result<()> {
+        self.append_websocket_journal_entries(&[]).await?;
+        self.store
+            .settle_journal()
+            .await
+            .context("failed to write the transaction journal")
+    }
+
+    /// Whether anything but this context holds a part of it, as a TCP replay
+    /// or a save that goes on without its caller does.
+    pub(crate) fn parts_in_use(&self) -> bool {
+        Arc::strong_count(&self.store) > 1
+            || Arc::strong_count(&self.tcp_capture) > 1
+            || Arc::strong_count(&self.scanner) > 1
+            || Arc::strong_count(&self.oast) > 1
+            || Arc::strong_count(&self.websockets) > 1
+            || self.full_save_under_way()
+    }
+
+    /// Bytes the next load would have to replay: the transaction journal, its
+    /// checkpoint, which holds rotated entries until a snapshot write discards
+    /// them, and the WebSocket journal. Rewriting the session snapshot is what
+    /// compacts them all, so this is the signal for when that rewrite is worth
+    /// its cost.
+    pub fn journal_replay_bytes(&self) -> u64 {
         let journal = transaction_journal_path(&self.storage_dir);
         let checkpoint = transaction_journal_checkpoint_path(&journal);
-        [journal, checkpoint]
+        let websockets = websocket_journal_path(&self.storage_dir);
+        [journal, checkpoint, websockets]
             .iter()
             .filter_map(|path| fs::metadata(path).ok())
             .map(|metadata| metadata.len())
@@ -1590,6 +1665,7 @@ impl SessionContext {
             match_replace_rules: self.match_replace.snapshot().await,
             fuzzer_attacks: self.fuzzer.snapshot(Some(self.max_entries)).await,
             scanner_findings: self.scanner.snapshot(Some(self.max_entries)).await,
+            findings_cleared_through: self.scanner.cleared_through(),
             scanner_config: self.scanner.get_config().await,
             intercept_rules: self.intercept_rules.snapshot().await,
             sequence_definitions: self.sequence.snapshot_definitions().await,
@@ -1643,6 +1719,27 @@ impl SessionContext {
         SessionOverview::new(self.store.traffic_overview().await, &state)
     }
 
+    /// Lists a finding and returns its ID, or None when its issue is listed
+    /// already. The listed one takes the new request when its own is gone, by
+    /// Clear history or by retention: it could not be opened any more, and no
+    /// row in History would show the issue.
+    pub async fn list_finding(&self, finding: ScannerFinding, generation: u64) -> Option<Uuid> {
+        if let Some(listed) = self.scanner.listed_request(&finding).await {
+            if self.store.contains(listed).await {
+                return None;
+            }
+            return self
+                .scanner
+                .replace_listed(finding, listed, generation)
+                .await;
+        }
+        let id = finding.id;
+        self.scanner
+            .push_if_generation(finding, generation)
+            .await
+            .then_some(id)
+    }
+
     /// Persists everything except transactions and websockets. Those two are
     /// durable through their own journals, so the callers that only changed a
     /// small component — an intercept enqueue, a scanner finding, a websocket
@@ -1674,7 +1771,7 @@ impl SessionContext {
     /// full save copied the whole of transactions.ndjson for each, gigabytes on
     /// a large session for one intercept toggle; captured traffic is durable
     /// through its journal, and a full save still compacts that once it grows
-    /// (TRANSACTION_JOURNAL_COMPACT_BYTES).
+    /// (JOURNAL_COMPACT_BYTES).
     pub async fn persist_state_mutation_locked(&self) -> Result<SessionMetadata> {
         let persist_guard = self.owned_persist_guard().await;
         // A request queued behind session deletion must not recreate its root.
@@ -1731,6 +1828,7 @@ impl SessionContext {
         &self,
         workspace: WorkspaceStateSnapshot,
         persist_guard: OwnedMutexGuard<()>,
+        full_save: Arc<()>,
     ) -> Result<SessionMetadata> {
         validate_workspace_serialized_size(&workspace)
             .map_err(anyhow::Error::msg)
@@ -1760,10 +1858,7 @@ impl SessionContext {
         }
         let websockets = self
             .websockets
-            .snapshot_with_frame_limit(
-                Some(self.max_entries),
-                Some(MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION),
-            )
+            .snapshot_to_save(Some(self.max_entries))
             .await;
         let state = self.build_state_snapshot(workspace).await;
         // The two big sections are the only ones that need the full document
@@ -1805,6 +1900,7 @@ impl SessionContext {
         // cannot rotate its checkpoint or replace its source underneath it.
         let (metadata, _persist_guard) = tokio::task::spawn_blocking(move || -> Result<_> {
             let _persist_guard = persist_guard;
+            let _full_save = full_save;
             ensure_existing_private_session_dir(&storage_dir)?;
             let mut prepared = prepare_transactions_file_streaming(
                 &transactions_file,
@@ -1869,6 +1965,19 @@ impl SessionContext {
     }
 }
 
+/// The note on a row whose response is still being read.
+pub(crate) const STREAMING_NOTE: &str = "Streaming response capture is still in progress.";
+
+/// Nothing goes on reading a response that Sniper stopped in, and its row said
+/// for good that something did.
+fn close_restored_open_responses(records: &mut [TransactionRecord]) {
+    for note in records.iter_mut().flat_map(|record| &mut record.notes) {
+        if note == STREAMING_NOTE {
+            *note = "Sniper restarted before this response was read.".to_string();
+        }
+    }
+}
+
 fn close_restored_open_websockets(records: &mut [WebSocketSessionRecord]) -> bool {
     let closed_at = Utc::now();
     let mut changed = false;
@@ -1890,37 +1999,54 @@ fn close_restored_open_websockets(records: &mut [WebSocketSessionRecord]) -> boo
     changed
 }
 
+/// Writes `state.json` for a snapshot whose transactions are taken out. The
+/// WebSocket records are in `snapshot.json`.
+fn write_state_without_traffic(storage_dir: &Path, snapshot: &StoredSessionSnapshot) -> Result<()> {
+    let mut state_only = snapshot.clone();
+    state_only.websockets.clear();
+    state_only.transaction_event_sequence = 0;
+    write_json(&state_path(storage_dir), &state_only)
+}
+
+/// Scans the journal's rows that no saved finding names, for the findings a
+/// crash took. Rows up to `cleared_through` had theirs cleared; 0 is no clear.
+/// A saved finding stays the one of its issue. Where they are too many, the
+/// oldest go, but not those that no scan makes again: an agent's and an Active
+/// Scan's.
 fn recover_missing_scanner_findings(
-    mut findings: Vec<ScannerFinding>,
+    findings: Vec<ScannerFinding>,
     transactions: &[TransactionRecord],
     recovered_record_ids: &HashSet<Uuid>,
+    cleared_through: u64,
     config: &ScannerConfig,
     max_entries: usize,
 ) -> Vec<ScannerFinding> {
-    if max_entries == 0 {
-        findings.clear();
-        return findings;
-    }
-
     let covered_records: HashSet<Uuid> = findings.iter().map(|finding| finding.record_id).collect();
-    let mut recovered = Vec::new();
+    let findings = crate::scanner::distinct_findings(findings);
+    let mut recovery = crate::scanner::Rescan::new(config.clone()).beside(&findings);
     for record in transactions {
-        if !recovered_record_ids.contains(&record.id) {
-            continue;
+        if (cleared_through == 0 || record.sequence > cleared_through)
+            && recovered_record_ids.contains(&record.id)
+            && !covered_records.contains(&record.id)
+        {
+            recovery.scan(record);
         }
-        if covered_records.contains(&record.id) {
-            continue;
-        }
-        // A rule that panics on one recovered row must not keep the session
-        // from loading at every start; that row just gets no findings.
-        let Ok(found) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scan_transaction(record, config)
-        })) else {
-            continue;
-        };
-        recovered.extend(found);
     }
+    let kept = findings
+        .iter()
+        .filter(|finding| finding.outlives_rescan())
+        .count();
+    let mut room = max_entries.saturating_sub(kept);
+    let (mut recovered, _) = recovery.finish();
     recovered.extend(findings);
+    recovered.retain(|finding| {
+        if finding.outlives_rescan() {
+            return true;
+        }
+        let fits = room > 0;
+        room = room.saturating_sub(1);
+        fits
+    });
     recovered.truncate(max_entries);
 
     recovered
@@ -2740,11 +2866,23 @@ impl SessionRegistry {
             load_session_snapshot(&storage_dir, self.max_entries, self.max_transaction_entries)?;
         let repaired_open_websockets = close_restored_open_websockets(&mut snapshot.websockets);
         let replayed_transaction_journal = snapshot.replayed_transaction_journal;
+        // New rows go on from the number of the last one that is kept. Where a
+        // clear of the findings was at a later one, that row is gone, and the new
+        // rows up to its number must not pass for cleared.
+        let last_row = snapshot
+            .transactions
+            .iter()
+            .map(|record| record.sequence)
+            .max()
+            .unwrap_or(0);
+        let cleared_row_is_gone = snapshot.findings_cleared_through > last_row;
+        snapshot.findings_cleared_through = snapshot.findings_cleared_through.min(last_row);
         if replayed_transaction_journal && !snapshot.replayed_transaction_ids.is_empty() {
             snapshot.scanner_findings = recover_missing_scanner_findings(
                 std::mem::take(&mut snapshot.scanner_findings),
                 &snapshot.transactions,
                 &snapshot.replayed_transaction_ids,
+                snapshot.findings_cleared_through,
                 &snapshot.scanner_config,
                 self.max_entries,
             );
@@ -2774,11 +2912,12 @@ impl SessionRegistry {
             // Keep state.json at least as fresh as snapshot.json so recovered
             // scanner findings and closed websockets are not overwritten by a
             // stale state.json on the next load (even with equal mtimes).
-            let mut state_only = snapshot.clone();
-            state_only.websockets.clear();
-            state_only.transaction_event_sequence = 0;
-            write_json(&state_path(&storage_dir), &state_only)?;
+            write_state_without_traffic(&storage_dir, &snapshot)?;
             snapshot.transactions = entries.into_iter().map(|(record, _)| record).collect();
+        } else if cleared_row_is_gone {
+            let transactions = std::mem::take(&mut snapshot.transactions);
+            write_state_without_traffic(&storage_dir, &snapshot)?;
+            snapshot.transactions = transactions;
         }
         let mut retention_compaction_pending = false;
         if replayed_transaction_journal {
@@ -4763,44 +4902,45 @@ fn start_websocket_journal_writer(
             drop(file);
             let _ = ready_tx.send(Ok(()));
 
+            // Set while the file ends in half a line that could not be cut off.
+            let mut whole_len = None;
             while let Ok(command) = rx.recv() {
                 #[cfg(windows)]
                 let mut file = match open_private_append_file(&journal_path) {
                     Ok(file) => file,
                     Err(error) => {
+                        // The command goes with its acknowledgement, which
+                        // tells who sent it that nothing was written.
                         warn!(?error, path = %journal_path.display(), "failed to reopen session journal");
-                        return;
+                        continue;
                     }
                 };
                 match command {
                     WebSocketJournalCommand::Append { line, ack } => {
-                        let result = file
-                            .write_all(&line)
-                            .and_then(|()| file.flush())
-                            .and_then(|()| crate::platform::sync_journal(&file));
-                        let failed = result.is_err();
+                        let result = crate::store::append_journal(
+                            &mut file,
+                            &journal_path,
+                            &line,
+                            &mut whole_len,
+                        );
                         if let Err(error) = &result {
                             warn!(?error, path = %journal_path.display(), "failed to append websocket journal entry");
                         }
                         #[cfg(windows)]
                         drop(file);
                         let _ = ack.send(result);
-                        if failed {
-                            return;
-                        }
                     }
                     WebSocketJournalCommand::Clear { ack } => {
                         let result = crate::platform::truncate_journal(&file, &journal_path);
-                        if let Err(error) = &result {
-                            warn!(?error, path = %journal_path.display(), "failed to clear websocket journal");
+                        match &result {
+                            Ok(()) => whole_len = None,
+                            Err(error) => {
+                                warn!(?error, path = %journal_path.display(), "failed to clear websocket journal");
+                            }
                         }
-                        let failed = result.is_err();
                         #[cfg(windows)]
                         drop(file);
                         let _ = ack.send(result);
-                        if failed {
-                            return;
-                        }
                     }
                 }
             }
@@ -4987,10 +5127,14 @@ fn replay_websocket_journal(
     }
     replay_result.can_compact = valid_prefix_len > 0 && !replay_result.has_unresolved_delta;
     if replay_result.mutated_snapshot {
+        for record in &mut snapshot.websockets {
+            let kept = saved_frame_count(record.frames.iter());
+            trim_frame_overflow(&mut record.frames, kept);
+        }
         snapshot.websockets = sessions_with_live_preserved(
             std::mem::take(&mut snapshot.websockets),
             max_entries,
-            MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION,
+            usize::MAX,
         );
     }
     Ok(replay_result)
@@ -5019,18 +5163,7 @@ fn apply_websocket_journal_entry(
             {
                 return WebSocketJournalApplyResult::Noop;
             }
-            if record
-                .frames
-                .iter()
-                .any(|existing| existing.index == frame.index)
-            {
-                return WebSocketJournalApplyResult::Noop;
-            }
             record.frames.push(frame);
-            trim_frame_overflow(
-                &mut record.frames,
-                MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION,
-            );
             WebSocketJournalApplyResult::Mutated
         }
         WebSocketJournalEntry::Close {
@@ -6055,7 +6188,7 @@ mod tests {
             std::env::temp_dir().join(format!("sniper-peer-eligibility-{}", Uuid::new_v4())),
             32,
             32,
-            super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION,
+            32,
             super::StoredSessionSnapshot {
                 scanner_config: ScannerConfig {
                     enabled: false,
@@ -6527,7 +6660,7 @@ mod tests {
     }
 
     #[test]
-    fn transaction_journal_replay_bytes_counts_the_checkpoint_too() {
+    fn journal_replay_bytes_counts_every_journal_a_load_replays() {
         let data_dir = std::env::temp_dir().join(format!(
             "sniper-journal-replay-bytes-{}",
             uuid::Uuid::new_v4()
@@ -6540,11 +6673,19 @@ mod tests {
         // threshold — a checkpoint holds rotated entries until a snapshot write
         // discards it, so counting only the active file understates the load cost.
         std::fs::write(&journal, vec![b'a'; 300]).unwrap();
-        assert_eq!(active.transaction_journal_replay_bytes(), 300);
+        assert_eq!(active.journal_replay_bytes(), 300);
         std::fs::write(&checkpoint, vec![b'b'; 45]).unwrap();
-        assert_eq!(active.transaction_journal_replay_bytes(), 345);
+        assert_eq!(active.journal_replay_bytes(), 345);
         std::fs::remove_file(&journal).unwrap();
-        assert_eq!(active.transaction_journal_replay_bytes(), 45);
+        assert_eq!(active.journal_replay_bytes(), 45);
+        // WebSocket frames are replayed too, and the same full save empties
+        // their journal.
+        std::fs::write(
+            super::websocket_journal_path(active.storage_dir()),
+            vec![b'c'; 7],
+        )
+        .unwrap();
+        assert_eq!(active.journal_replay_bytes(), 52);
 
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -6837,12 +6978,12 @@ mod tests {
                         sequence: 1,
                         base_request: Some(EditableRequest {
                             scheme: "https".to_string(),
-                            host: " bad.example".to_string(),
+                            host: "bad.example".to_string(),
                             method: "GET".to_string(),
                             path: "/".to_string(),
                             headers: Vec::new(),
-                            body: String::new(),
-                            body_encoding: BodyEncoding::Utf8,
+                            body: "!!! not base64 !!!".to_string(),
+                            body_encoding: BodyEncoding::Base64,
                             preview_truncated: false,
                         }),
                         ..ReplayTabState::default()
@@ -6970,9 +7111,9 @@ mod tests {
             .await
             .unwrap();
         active
-            .append_websocket_capture_frame(
+            .append_websocket_capture_frames(
                 websocket_id,
-                WebSocketFrameRecord {
+                vec![WebSocketFrameRecord {
                     index: 0,
                     captured_at: Utc::now(),
                     direction: WebSocketFrameDirection::ClientToServer,
@@ -6981,7 +7122,7 @@ mod tests {
                     body_encoding: BodyEncoding::Utf8,
                     body_size: 5,
                     preview_truncated: false,
-                },
+                }],
             )
             .await
             .unwrap();
@@ -7011,6 +7152,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The disk was full for a moment. The writer stopped for good then, and
+    // until a restart no WebSocket was recorded, in memory or on disk.
+    #[tokio::test]
+    async fn websocket_capture_goes_on_after_a_full_disk() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "sniper-session-websocket-full-disk-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let journal = super::websocket_journal_path(active.storage_dir());
+        let frame = |index: usize| WebSocketFrameRecord {
+            index,
+            captured_at: Utc::now(),
+            direction: WebSocketFrameDirection::ClientToServer,
+            kind: WebSocketFrameKind::Text,
+            body_preview: format!("frame-{index}"),
+            body_encoding: BodyEncoding::Utf8,
+            body_size: 7,
+            preview_truncated: false,
+        };
+        let id = Uuid::new_v4();
+        let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+
+        full_disks().push(journal.clone());
+        // Not journaled, which the caller has to know, but recorded.
+        assert!(active
+            .open_websocket_capture(WebSocketSessionRecord {
+                id,
+                sequence: 0,
+                started_at: Utc::now(),
+                closed_at: None,
+                duration_ms: None,
+                scheme: "wss".to_string(),
+                host: "example.com".to_string(),
+                path: "/socket".to_string(),
+                status: Some(101),
+                request: MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 1024),
+                response: None,
+                frames: Vec::new(),
+                notes: Vec::new(),
+            })
+            .await
+            .is_err());
+        assert!(active
+            .append_websocket_capture_frames(id, vec![frame(0)])
+            .await
+            .is_err());
+        full_disks().retain(|full| *full != journal);
+        assert!(active
+            .append_websocket_capture_frames(id, vec![frame(1)])
+            .await
+            .unwrap());
+        assert!(active
+            .close_websocket_capture(id, Utc::now(), 1, None)
+            .await
+            .unwrap());
+
+        let live = active.websockets.get(id).await.unwrap();
+        assert_eq!(live.frames.len(), 2);
+        assert!(live.closed_at.is_some());
+        active.persist().await.unwrap();
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+        let saved = registry.load_context(active.id()).unwrap();
+        let saved = saved.websockets.get(id).await.unwrap();
+        assert_eq!(saved.frames.len(), 2);
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn websocket_capture_does_not_journal_missing_parent_deltas() {
         let data_dir = std::env::temp_dir().join(format!(
@@ -7022,9 +7232,9 @@ mod tests {
         let websocket_id = Uuid::new_v4();
 
         let appended = active
-            .append_websocket_capture_frame(
+            .append_websocket_capture_frames(
                 websocket_id,
-                WebSocketFrameRecord {
+                vec![WebSocketFrameRecord {
                     index: 0,
                     captured_at: Utc::now(),
                     direction: WebSocketFrameDirection::ClientToServer,
@@ -7033,7 +7243,7 @@ mod tests {
                     body_encoding: BodyEncoding::Utf8,
                     body_size: 4,
                     preview_truncated: false,
-                },
+                }],
             )
             .await
             .unwrap();
@@ -7254,14 +7464,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_persist_caps_websocket_frames_to_tail_window() {
+    async fn a_full_save_keeps_every_frame_a_websocket_holds() {
         let data_dir = std::env::temp_dir().join(format!(
             "sniper-session-websocket-persist-cap-{}",
             uuid::Uuid::new_v4()
         ));
         let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 2_000).unwrap();
         let websocket_id = Uuid::new_v4();
-        let total_frames = super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION + 507;
+        let total_frames = 1_507;
         let frames = (0..total_frames)
             .map(|index| WebSocketFrameRecord {
                 index,
@@ -7308,27 +7518,17 @@ mod tests {
         let loaded = registry.load_context(active.id()).unwrap();
         let restored = loaded.websockets.get(websocket_id).await.unwrap();
 
-        assert_eq!(
-            restored.frames.len(),
-            super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION
-        );
-        assert_eq!(
-            restored.frames[0].index,
-            total_frames - super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION
-        );
-        assert_eq!(restored.frames.last().unwrap().index, total_frames - 1);
+        assert_eq!(restored.frames.len(), total_frames);
+        assert_eq!(restored.frames[0].index, 0);
         let summary = restored.summary();
         assert_eq!(summary.frame_count, total_frames);
-        assert_eq!(
-            summary.retained_frame_count,
-            super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION
-        );
+        assert_eq!(summary.retained_frame_count, total_frames);
 
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
-    async fn websocket_journal_replay_keeps_capped_snapshot_tail_order() {
+    async fn websocket_journal_replay_does_not_repeat_or_reorder_what_was_saved() {
         let data_dir = std::env::temp_dir().join(format!(
             "sniper-session-websocket-journal-tail-order-{}",
             uuid::Uuid::new_v4()
@@ -7336,7 +7536,7 @@ mod tests {
         let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 2_000).unwrap();
         let storage_dir = registry.session_storage_path(active.id()).unwrap();
         let websocket_id = Uuid::new_v4();
-        let total_frames = super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION + 507;
+        let total_frames = 1_507;
         let frames = (0..total_frames)
             .map(|index| WebSocketFrameRecord {
                 index,
@@ -7349,7 +7549,7 @@ mod tests {
                 preview_truncated: false,
             })
             .collect::<Vec<_>>();
-        let tail_start = total_frames - super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION;
+        let tail_start = 507;
         let snapshot_record = WebSocketSessionRecord {
             id: websocket_id,
             sequence: 0,
@@ -7396,10 +7596,7 @@ mod tests {
         let loaded = registry.load_context(active.id()).unwrap();
         let restored = loaded.websockets.get(websocket_id).await.unwrap();
 
-        assert_eq!(
-            restored.frames.len(),
-            super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION
-        );
+        assert_eq!(restored.frames.len(), 1_000);
         assert_eq!(restored.frames[0].index, tail_start);
         assert_eq!(restored.frames.last().unwrap().index, total_frames - 1);
         assert!(restored
@@ -10028,6 +10225,7 @@ mod tests {
                     ],
                     active_tab_id: Some("tab-1".to_string()),
                     tab_sequence: 2,
+                    ..ReplayWorkspaceState::default()
                 },
                 fuzzer: FuzzerWorkspaceState {
                     base_request: Some(request.clone()),
@@ -10311,6 +10509,7 @@ mod tests {
             Vec::new(),
             &[record],
             &recovered_record_ids,
+            0,
             &ScannerConfig::default(),
             100,
         );
@@ -10436,6 +10635,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    fn html_page(host: &str) -> TransactionRecord {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("content-type", "text/html".parse().unwrap());
+        TransactionRecord::http(
+            Utc::now(),
+            "GET".to_string(),
+            "https".to_string(),
+            host.to_string(),
+            "/".to_string(),
+            Some(200),
+            1,
+            MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 1024),
+            Some(MessageRecord::from_headers_and_body(
+                &headers,
+                b"<html><body>page</body></html>",
+                1024,
+            )),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn copies_of_one_recovered_issue_do_not_push_out_saved_findings() {
+        let config = ScannerConfig::default();
+        let pages: Vec<_> = (0..50).map(|_| html_page("example.com")).collect();
+        let ids: HashSet<_> = pages.iter().map(|page| page.id).collect();
+        let issues = crate::scanner::scan_transaction(&pages[0], &config);
+        assert!(issues.len() > 1);
+        // The first page's findings are saved, with one of each kind that no
+        // scan of the journal makes again.
+        let saved = |rule_id: String, title: &str| ScannerFinding {
+            id: Uuid::new_v4(),
+            record_id: Uuid::new_v4(),
+            rule_id,
+            title: title.to_string(),
+            ..issues[0].clone()
+        };
+        let agent = saved(
+            format!("{}codex", crate::scanner::AGENT_RULE_PREFIX),
+            "agent",
+        );
+        let active = saved(
+            format!("{}cve", crate::templates::ACTIVE_RULE_PREFIX),
+            "active",
+        );
+        let old = saved(String::new(), "old");
+        let mut findings = issues.clone();
+        findings.extend([agent.clone(), old.clone(), active.clone()]);
+        let recover = |max_entries| -> Vec<Uuid> {
+            super::recover_missing_scanner_findings(
+                findings.clone(),
+                &pages,
+                &ids,
+                0,
+                &config,
+                max_entries,
+            )
+            .iter()
+            .map(|finding| finding.id)
+            .collect()
+        };
+        // Every other page has the issues that are listed, so nothing changes.
+        let all: Vec<_> = findings.iter().map(|finding| finding.id).collect();
+        assert_eq!(recover(all.len()), all);
+
+        // Issues of another host come first, and the cap takes from the end what
+        // the scanner can find again.
+        let mut pages = pages;
+        pages.push(html_page("api.example.com"));
+        let ids: HashSet<_> = pages.iter().map(|page| page.id).collect();
+        let cut = super::recover_missing_scanner_findings(
+            findings.clone(),
+            &pages,
+            &ids,
+            0,
+            &config,
+            issues.len() + 2,
+        );
+        assert_eq!(cut.len(), issues.len() + 2);
+        assert!(cut[..issues.len()]
+            .iter()
+            .all(|finding| finding.host == "api.example.com"));
+        assert_eq!(
+            [cut[issues.len()].id, cut[issues.len() + 1].id],
+            [agent.id, active.id]
+        );
+    }
+
     #[test]
     fn recovered_scanner_findings_evict_older_persisted_findings_at_capacity() {
         let request = MessageRecord {
@@ -10496,6 +10785,7 @@ mod tests {
             vec![old_finding],
             &[restored_record],
             &recovered_record_ids,
+            0,
             &ScannerConfig::default(),
             1,
         );
@@ -10707,7 +10997,7 @@ mod tests {
             storage_dir.clone(),
             100,
             100,
-            super::MAX_PERSISTED_WEBSOCKET_FRAMES_PER_SESSION,
+            100,
             snapshot,
         );
 
@@ -10908,6 +11198,52 @@ mod tests {
             .unwrap();
         assert_eq!(summary.request_count, 1);
         assert_eq!(std::fs::metadata(&journal_path).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_response_sniper_stopped_in_is_not_called_in_progress() {
+        let name = format!("sniper-session-open-response-test-{}", Uuid::new_v4());
+        let data_dir = std::env::temp_dir().join(name);
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let record = |path: &str, note: &str| {
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".to_string(),
+                "https".to_string(),
+                "streamed.example:443".to_string(),
+                path.to_string(),
+                Some(200),
+                0,
+                MessageRecord::from_headers_and_body(&http::HeaderMap::new(), b"", 64),
+                None,
+                vec!["first".to_string(), note.to_string()],
+                None,
+                None,
+            )
+        };
+        let storage_dir = registry.session_storage_path(active.id()).unwrap();
+        let mut lines = Vec::new();
+        for record in [
+            record("/open", super::STREAMING_NOTE),
+            record("/done", "done"),
+        ] {
+            serde_json::to_writer(&mut lines, &TransactionJournalEntry::Insert { record }).unwrap();
+            lines.push(b'\n');
+        }
+        std::fs::write(super::transaction_journal_path(&storage_dir), lines).unwrap();
+
+        for _ in 0..2 {
+            let loaded = registry.load_context(active.id()).unwrap();
+            for record in loaded.store.snapshot(None).await {
+                let stopped = "Sniper restarted before this response was read.";
+                let note = if record.path == "/open" {
+                    stopped
+                } else {
+                    "done"
+                };
+                assert_eq!(record.notes, ["first", note], "{}", record.path);
+            }
+        }
     }
 
     #[tokio::test]
@@ -12565,7 +12901,7 @@ mod tests {
         let storage_dir = active.storage_dir().to_path_buf();
         let session_id = active.id();
         assert_eq!(active.store.len().await, 3);
-        assert_eq!(active.transaction_journal_replay_bytes(), 0);
+        assert_eq!(active.journal_replay_bytes(), 0);
         drop(active);
         drop(registry);
 
@@ -12618,7 +12954,7 @@ mod tests {
         }
         active.persist().await.unwrap();
         let session_id = active.id();
-        assert_eq!(active.transaction_journal_replay_bytes(), 0);
+        assert_eq!(active.journal_replay_bytes(), 0);
         drop(active);
         drop(registry);
 
@@ -12943,7 +13279,7 @@ mod tests {
                     .body_preview,
                 "fixture request body 2"
             );
-            assert!(session.transaction_journal_replay_bytes() > 0);
+            assert!(session.journal_replay_bytes() > 0);
             std::fs::remove_dir(failed_path).unwrap();
             drop(session);
             drop(registry);
@@ -13469,7 +13805,7 @@ mod tests {
         entered.await.unwrap();
         save.abort();
         assert!(save.await.unwrap_err().is_cancelled());
-        assert!(session.transaction_journal_replay_bytes() > 0);
+        assert!(session.journal_replay_bytes() > 0);
         let next = deletion_test_record(2);
         let next_id = next.id;
         session.store.insert(next).await;

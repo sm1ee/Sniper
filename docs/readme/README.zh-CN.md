@@ -108,12 +108,13 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 | **Scan ▸ Recon** | 按会话发现端点：支持限定作用域的爬虫、urlscan 和 Wayback，外部服务逐一授权确认，支持设置上限 |
 | **Scan ▸ Active Scan** | Nuclei 社区模板：已启用的模板直接检查已捕获的作用域内流量，不发出请求；手动扫描将所选模板发往指定目标 |
 | **Known vulnerabilities** | 前端库已知漏洞通告：每日拉取一次 retire.js、CISA KEV 和 FIRST EPSS 数据并在本地匹配检测到的版本，以 Info 发现项和 Service Map 标记呈现，作为待复核线索 |
-| **Replay** | 编辑并重发任意已捕获请求，覆盖目标主机与端口，渲染响应。**Fields** 无需 schema 即可解析 Protobuf、MessagePack、CBOR 和 gRPC 正文，并可直接编辑 Protobuf、MessagePack 和 CBOR 请求字段。文件上传等非文本正文采用单字符对应单字节方式编辑（与 Burp 的 Raw 视图一致），未改动的字节原样发送。**Import cURL** 支持解析 `-F` 表单 |
+| **Replay** | 编辑并重发任意已捕获请求，覆盖目标主机与端口，渲染响应。相关标签页可归入可折叠的分组。**Fields** 无需 schema 即可解析 Protobuf、MessagePack、CBOR 和 gRPC 正文，并可直接编辑 Protobuf、MessagePack 和 CBOR 请求字段。文件上传等非文本正文采用单字符对应单字节方式编辑（与 Burp 的 Raw 视图一致），未改动的字节原样发送。**Import cURL** 支持解析 `-F` 表单 |
 | **Fuzzer** | 向标记位置批量发送 payload 列表（Sniper 或 Battering ram 模式），也支持文件上传等二进制正文内部位置；后台运行并显示进度，支持 **Stop**、请求间隔延迟和命中响应即停 |
 | **Tools** | 编解码、哈希、JWT 检查器及数据转换 |
 | **Sessions** | 独立工作区，各自保存记录、Scope 和状态，常驻各工具左侧：单击即可切换查看，行内显示流量来源、待处理拦截数以及运行中或已完成的任务。单个会话可启用独立代理端口，与其他会话并行抓包，并拥有独立的浏览器和 TCP 监听器。列表支持分组、置顶和排序，行名称下方可自选展示内容：域名、最后捕获时间、创建时间、请求数 |
-| **Scope** | 在已捕获主机与路径旁配置主机和通配符过滤规则 |
+| **Scope** | 在已捕获主机与路径旁配置主机和通配符过滤规则，并可用开关阻止发往 Scope 外的请求 |
 | **Map** | 基于已捕获流量被动构建 Service Map，呈现各源站、关联关系与提供的 API |
+| **Agent** | 在会话旁的面板中运行已安装的 Claude Code 或 Codex。它读取流量并在 Replay 中准备请求；每次发送由你批准，或仅允许其在 Scope 内发送（[指南](../integrations/agent-panel.md)） |
 | **Themes** | 12 套主题：7 套深色，5 套浅色 |
 | **CLI** | `sniper-cli`，面向脚本的 JSON 优先命令行接口 |
 | **AI Skills** | 基于 `sniper-cli` 的 Claude Code 与 Codex 技能 |
@@ -212,6 +213,7 @@ sniper-cli skills install --all --yes
 | [在 Agent Harness 中使用 Sniper](../zh-cn/guides/agent-harness.md) | Sniper 在 Agent Harness 中的定位以及数据边界 |
 | [在 Claude Code 中使用 Sniper](../zh-cn/integrations/claude-code.md) | 安装技能、验证生效以及常用提问方式 |
 | [在 Codex 中使用 Sniper](../zh-cn/integrations/codex.md) | 面向 Codex 的配置与用法 |
+| [Agent panel](../integrations/agent-panel.md) | 会话旁的 Claude Code / Codex：可发送的范围、离开本机的数据（英文） |
 | [解码值预览](../decoded-preview.md) | 无需离开编辑器直接查看编码后的 token |
 | [架构设计](../zh-cn/architecture.md) | 设计动机、技术栈与各模块职责 |
 | [参与贡献](../../AGENTS.md) | 构建、测试以及不能破坏的不变量 |

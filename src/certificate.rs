@@ -317,24 +317,25 @@ fn load_existing(files: CertificateFiles) -> Result<LoadedCaMaterial> {
     let ca_params = CertificateParams::from_ca_cert_pem(&root_cert_pem)
         .context("failed to load existing root CA certificate parameters")?;
     let certificate_metadata = certificate_metadata_from_params(&ca_params)?;
-    let mut metadata = if files.metadata_path.exists() {
-        let mut metadata = serde_json::from_slice::<CertificateMetadata>(
-            &fs::read(&files.metadata_path)
-                .with_context(|| format!("failed to read {}", files.metadata_path.display()))?,
-        )
-        .with_context(|| format!("failed to parse {}", files.metadata_path.display()))?;
-        metadata.created_at = certificate_metadata.created_at;
-        metadata.expires_at = certificate_metadata.expires_at;
-        metadata
-    } else {
-        certificate_metadata
+    // Only its name is not in the certificate, so a file that cannot be read is
+    // written again like a missing one.
+    let mut metadata = match fs::read(&files.metadata_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<CertificateMetadata>(&bytes).ok())
+    {
+        Some(stored) => CertificateMetadata {
+            common_name: stored.common_name,
+            ..certificate_metadata
+        },
+        None => certificate_metadata,
     };
     if metadata.common_name.trim().is_empty() {
         metadata.common_name = "Sniper Root CA".to_string();
     }
-    if let Err(error) = fs::write(
+    if let Err(error) = crate::templates::library::write_atomically(
         &files.metadata_path,
-        serde_json::to_vec_pretty(&metadata).context("failed to serialize certificate metadata")?,
+        &serde_json::to_vec_pretty(&metadata)
+            .context("failed to serialize certificate metadata")?,
     ) {
         warn!(
             ?error,
@@ -814,6 +815,28 @@ mod tests {
             0o600
         );
 
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    // A full disk or a power cut can leave it empty, and it holds nothing that
+    // the certificate does not: it stopped every start until it was deleted.
+    #[test]
+    fn damaged_root_ca_metadata_does_not_stop_the_start() {
+        let data_dir = temp_data_dir();
+        let created = CertificateAuthority::load_or_create(&data_dir).unwrap();
+        let files = certificate_files(&data_dir);
+        for damaged in ["", "{\"common_name\": \"Sni"] {
+            fs::write(&files.metadata_path, damaged).unwrap();
+
+            let loaded = CertificateAuthority::load_or_create(&data_dir).unwrap();
+
+            assert_eq!(loaded.root_cert_pem, created.root_cert_pem);
+            assert_eq!(loaded.export().common_name, "Sniper Root CA");
+            serde_json::from_slice::<super::CertificateMetadata>(
+                &fs::read(&files.metadata_path).unwrap(),
+            )
+            .unwrap();
+        }
         let _ = fs::remove_dir_all(&data_dir);
     }
 

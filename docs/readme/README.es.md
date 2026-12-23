@@ -139,12 +139,13 @@ ventana en `127.0.0.1:23001`.
 | **Scan ▸ Recon** | Descubrimiento de endpoints por sesión con un rastreador limitado al Scope, urlscan y Wayback, con consentimiento por servicio externo y límites opcionales |
 | **Scan ▸ Active Scan** | Plantillas comunitarias de Nuclei: las plantillas activadas revisan el tráfico capturado dentro del Scope sin enviar nada; un escaneo manual envía las que elijas a los destinos que indiques |
 | **Known vulnerabilities** | Avisos para versiones detectadas de librerías frontend, a partir de retire.js, CISA KEV y FIRST EPSS descargados una vez al día y contrastados en local: hallazgos Info e insignias en Service Map, pistas para confirmar |
-| **Replay** | Edita y reenvía cualquier petición capturada, sobrescribe host y puerto y renderiza la respuesta. **Fields** lee cuerpos Protobuf (sin esquema), MessagePack, CBOR y gRPC, y edita campos de peticiones Protobuf, MessagePack y CBOR. Un cuerpo no textual, como una subida de archivo, se edita un carácter por byte —como en la vista Raw de Burp— y los bytes sin tocar se envían intactos. **Import cURL** lee formularios `-F` |
+| **Replay** | Edita y reenvía cualquier petición capturada, sobrescribe host y puerto y renderiza la respuesta. Las pestañas relacionadas van en grupos que se pliegan. **Fields** lee cuerpos Protobuf (sin esquema), MessagePack, CBOR y gRPC, y edita campos de peticiones Protobuf, MessagePack y CBOR. Un cuerpo no textual, como una subida de archivo, se edita un carácter por byte —como en la vista Raw de Burp— y los bytes sin tocar se envían intactos. **Import cURL** lee formularios `-F` |
 | **Fuzzer** | Listas de payloads enviadas en posiciones marcadas (Sniper o Battering ram), incluso dentro de un cuerpo binario como una subida de archivo, en segundo plano con progreso, Stop, retardo entre peticiones y parada al coincidir una respuesta |
 | **Tools** | Decodificación, codificación, hashes, inspector de JWT y transformaciones de datos |
 | **Sessions** | Espacios de trabajo separados, cada uno con sus registros, Scope y estado, listados junto a cada herramienta: un clic muestra una sesión y su fila indica desde dónde recibe, peticiones retenidas y tareas activas o terminadas. Una sesión puede capturar por un puerto propio mientras las demás también capturan, con su propio navegador y listeners TCP. La lista agrupa, fija y ordena sesiones, y permite elegir qué mostrar bajo el nombre: dominios, última captura, fecha de creación o peticiones |
-| **Scope** | Filtros de hosts y comodines junto a los hosts y rutas capturados |
+| **Scope** | Filtros de hosts y comodines junto a los hosts y rutas capturados, y un interruptor que impide que salgan peticiones a cualquier otro host |
 | **Map** | Service Map pasivo de los orígenes capturados, cómo se relacionan y las APIs que exponen |
+| **Agent** | Ejecuta tu Claude Code o Codex en un panel junto a la sesión. Lee el tráfico y prepara peticiones en Replay; tú permites cada envío, o dejas que envíe dentro de Scope ([guía](../integrations/agent-panel.md)) |
 | **Themes** | 12 temas: 7 oscuros, 5 claros |
 | **CLI** | `sniper-cli`, automatización en JSON para scripts |
 | **AI Skills** | Skills para Claude Code y Codex construidas sobre `sniper-cli` |
@@ -246,6 +247,7 @@ manifiesto y todos los contratos de la CLI.
 | [Sniper en un harness de agentes](../es/guides/agent-harness.md) | Qué parte de un harness cubre Sniper y qué entra y sale |
 | [Uso de Sniper desde Claude Code](../es/integrations/claude-code.md) | Instalación de la skill, comprobación y ejemplos de uso |
 | [Uso de Sniper desde Codex](../es/integrations/codex.md) | Lo mismo para Codex y en qué se diferencian |
+| [Agent panel](../integrations/agent-panel.md) | Claude Code o Codex junto a la sesión: qué puede enviar y qué sale de tu equipo (en inglés) |
 | [Vista previa de valores decodificados](../decoded-preview.md) | Leer un token codificado sin salir del editor (en inglés) |
 | [Arquitectura](../es/architecture.md) | Por qué está diseñado así, stack técnico y dónde vive cada parte |
 | [Contribuir](../../AGENTS.md) | Compilación, pruebas e invariantes que no deben romperse (en inglés) |

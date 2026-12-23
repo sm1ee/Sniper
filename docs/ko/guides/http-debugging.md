@@ -96,7 +96,7 @@ CLI에서는 다음처럼 쓴다.
 
 `capture browser prefer --browser <name|auto> --yes`는 사용자별 기본 브라우저를 저장하고 `auto`(메뉴의 **Use auto**)는 초기화한다. `--browser` 값은 `chrome`, `edge`, `brave`, `chromium`, `ego`, `aside`, `browseros-neo` 중 하나다. 저장된 값이 없으면 ego, Aside, BrowserOS neo, Chrome, Edge, Brave, Chromium 순으로 처음 발견된 브라우저를 연다. 저장한 브라우저가 지워졌으면 같은 순서로 대체하고 `warnings`에 알린다.
 
-활성 세션이 아닌 세션에서 연 브라우저는 자기 프로필을 쓰므로 로그아웃된 상태로 시작한다. **Open browser** 메뉴의 **Share sign-ins**(`capture browser share-sign-ins --enabled true --yes`)를 켜면 같은 종류인 활성 세션 브라우저의 쿠키를 가지고 시작한다. 두 체크박스와 달리 이 스위치는 저장된다. 복사는 브라우저가 시작할 때 디스크의 쿠키로 한다. Chromium은 쿠키를 약 30초마다 디스크에 쓴다. 그 뒤에 한 로그인은 그 창에만 남고, 로컬 스토리지는 복사하지 않는다. 기본값은 꺼짐이다. 두 사용자로 테스트하려면 브라우저를 분리해야 하기 때문이다. `capture browser open` 결과는 창 색(`color`, `color_name`)을 알려 주고, `session port list`는 세션마다 창 색(`browser_color`, `browser_color_name`)을 보여 준다.
+활성 세션이 아닌 세션에서 연 브라우저는 자기 프로필을 쓰므로 로그아웃된 상태로 시작한다. **Open browser** 메뉴의 **Share sign-ins**(`capture browser share-sign-ins --enabled true --yes`)를 켜면 같은 종류인 Sniper 브라우저 전체의 쿠키를 가지고 시작한다. 그래서 어느 브라우저에서든 한 번 로그인하면 다음에 여는 브라우저도 로그인된 상태다. 같은 쿠키가 여러 브라우저에 있으면 가장 나중에 갱신된 것을 쓴다. Windows, 그리고 `sqlite3` 명령이 없는 Linux에서는 쿠키를 가장 최근에 저장한 브라우저의 것만 가져온다. 두 체크박스와 달리 이 스위치는 저장된다. 복사는 브라우저가 시작할 때 디스크의 쿠키로 한다. Chromium은 쿠키를 약 30초마다 디스크에 쓴다. 그 뒤에 한 로그인은 그 창에만 남고, 로컬 스토리지는 복사하지 않는다. 기본값은 꺼짐이다. 두 사용자로 테스트하려면 브라우저를 분리해야 하기 때문이다. `capture browser open` 결과는 창 색(`color`, `color_name`)을 알려 주고, `session port list`는 세션마다 창 색(`browser_color`, `browser_color_name`)을 보여 준다. ego lite 0.6.5부터는 창에 색이 보이지 않는다. ego를 쓰는 에이전트는 대신 작업 공간(task space) 이름에 세션 이름을 넣는다.
 
 | 브라우저 | 플랫폼 | 에이전트 제어 방식 |
 |---|---|---|
@@ -211,7 +211,7 @@ CLI에서는 다음처럼 조회한다.
   capture http search --value A-1 --side request-body
 ```
 
-일치 결과는 트랜잭션별로 묶여 `side`, `offset`, `context`가 함께 나온다. `complete`가 `true`일 때만 빈 결과가 "없음"을 뜻하며 아니면 `stopped_by`에 `--max-matches`나 `--byte-budget` 도달 여부가 적힌다.
+일치 결과는 트랜잭션별로 묶여 `side`, `offset`, `context`가 함께 나온다. `complete`가 `true`일 때만 빈 결과가 "없음"을 뜻하며 아니면 `stopped_by`에 `--max-matches`나 `--byte-budget` 도달 여부가 적힌다. `unsearchable`은 본문을 읽지 못한 트랜잭션 수이고, `partly_searched`는 본문이 캡처 한도에서 잘렸거나 압축된 채로 남은 트랜잭션 수다. 최신 트랜잭션부터 찾는다.
 
 ## 단일 트랜잭션 읽기
 
@@ -269,6 +269,9 @@ UI의 **Scope** 탭은 캡처된 호스트·경로 옆에 포함 목록과 제�
 - `log-*.example.com`: glob 패턴
 - `api.example.com`: 정확 일치
 - 포트나 경로는 버리고 저장(`127.0.0.1:18911/api/*` → `127.0.0.1`)
+- ASCII가 아닌 이름은 브라우저가 보내는 형태로 저장(`bücher.example.com` → `xn--bcher-kva.example.com`)
+- 한 줄에 쉼표나 공백으로 여러 호스트를 적을 수 있음
+- 호스트가 아닌 줄이나 `192.0.2.0/24` 같은 네트워크는 거부하고, 이때 아무것도 저장하지 않음
 
 API에는 `in_scope_only`가 있지만 `capture http list`에는 이 플래그가 없으므로 `--host`로 거른다.
 
@@ -293,11 +296,13 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 멀티파트 파일 업로드 같은 바이너리 본문은 Replay와 Intercept에서 Burp Raw 뷰처럼 1바이트당 1문자로 보인다. `filename="a.png"`만 고치면 건드리지 않은 바이트는 그대로 전송된다. 빈 Replay 탭과 탭 메뉴의 **Import cURL**은 `-F` 폼을 읽지만 로컬 파일은 읽지 않으므로 `@file`이나 `<file` 파트는 비어 있다.
 
-`replay open`과 `replay update`의 `--host`, `--port`, `--scheme`은 요청 원문의 `Host:` 헤더를 건드리지 않고 연결 대상만 바꾼다. 캡처된 호스트가 IP 주소일 때는 `Replay target override is not supported when the request host is an IP address` 오류로 거절된다.
+`replay open`과 `replay update`의 `--host`, `--port`, `--scheme`은 요청 원문의 `Host:` 헤더를 건드리지 않고 연결 대상만 바꾼다. `Host:`가 IP 주소인 요청은 HTTP/1.1로만 다른 대상에 보낼 수 있다.
 
 `--request-file`이나 `--stdin`으로 읽은 요청에는 스킴이 없다. 이때 `--scheme`이나 `--host` URL의 스킴은 오버라이드가 아니라 스킴 지정으로 처리되므로, `--host`와 `--port`가 `Host:` 헤더와 일치하면 `127.0.0.1` 평문 HTTP로도 보낼 수 있다.
 
 `--label`은 Replay 탭에 이름을 붙여 여러 요청을 테스트할 때 구분한다(`replay update --tab-id <tab-id> --label "closed orders" --yes`). `--label ""`은 이름을 비운다. 라벨만 바꾸는 업데이트는 저장된 WebSocket 탭에서도 동작하며 요청을 보내지 않는다. 공백은 하나로 합쳐지고 최대 80자다. 요청이나 대상 옵션과 함께 `--label`을 쓰려면 HTTP 탭이어야 한다.
+
+같은 명령의 `--group`은 탭을 그 이름의 그룹에 넣는다. 없는 이름이면 그룹이 새로 생긴다(`replay open --request-file login.txt --group "login" --yes`). `--group ""`은 탭을 그룹에서 뺀다. HTTP 탭에만 쓸 수 있다. 앱에서는 탭을 우클릭해 그룹으로 옮기거나 끌어다 넣고, 그룹 이름을 클릭해 접는다. Cmd+클릭(Windows와 Linux는 Ctrl+클릭)이나 Shift+클릭으로 여러 탭을 골라 함께 옮긴다.
 
 ## 디스크의 세션 저장 위치
 
@@ -323,7 +328,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 ## 하지 않는 일
 
 - 프록시를 쓰도록 설정되지 않은 클라이언트의 트래픽은 잡지 않는다.
-- 인증서 피닝 앱은 Sniper 루트를 거부한다. **Capture ▸ Settings**의 **SSL passthrough hosts**에 호스트를 넣어 복호화 없이 통과시킨다.
+- 인증서 피닝 앱은 Sniper 루트를 거부한다. **Capture ▸ Settings**의 **TLS passthrough**에 호스트를 넣어 복호화 없이 통과시킨다.
 - MITM 클라이언트 구간은 HTTP/1.1로 통신하므로 HTTP/2 전용 문제를 디버깅하는 용도는 아니다.
 - CLI가 지원하는 작업 목록은 `sniper-cli manifest`에 있다. UI의 in-scope 토글과 Tools 탭은 CLI에 없다.
 - Findings는 이미 지나간 트래픽에 대한 패시브 점검 결과이며 스스로 대상을 크롤링하거나 프로빙하지 않는다. 호스트·엔드포인트·값당 한 번만 기록하고 처음 나타난 요청으로 연결한다.

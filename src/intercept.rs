@@ -1,4 +1,8 @@
 use std::collections::VecDeque;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
@@ -8,11 +12,11 @@ use uuid::Uuid;
 
 use crate::model::{EditableRequest, EditableResponse};
 
-const MAX_INTERCEPT_QUEUE_ENTRIES: usize = 512;
+pub(crate) const MAX_INTERCEPT_QUEUE_ENTRIES: usize = 512;
 
 // ── Intercept Rules ──
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterceptScope {
     #[default]
@@ -106,30 +110,23 @@ impl InterceptRuleStore {
     }
 
     pub async fn matches_any(&self, request: &EditableRequest) -> bool {
-        let rules = self.rules.read().await;
-        if rules.is_empty() {
-            return true; // No rules = intercept everything (backward compat)
-        }
-        rules.iter().any(|rule| {
-            rule.matches(request)
-                && matches!(rule.scope, InterceptScope::Request | InterceptScope::Both)
-        })
+        self.holds(request, InterceptScope::Request).await
     }
 
     pub async fn matches_any_response(&self, request: &EditableRequest) -> bool {
+        self.holds(request, InterceptScope::Response).await
+    }
+
+    /// With no rule on, Intercept holds both directions. That covers an empty
+    /// list and one whose rules are all off: with the switch on and the queue
+    /// empty, nothing on screen said what was missing.
+    async fn holds(&self, request: &EditableRequest, side: InterceptScope) -> bool {
         let rules = self.rules.read().await;
-        if rules.is_empty() {
-            // Same answer as the request side: no rules means intercept
-            // everything. The two used to disagree — an empty list held every
-            // request and no response at all — and nothing in the UI said so, so
-            // turning intercept on and seeing the Response Queue stay empty
-            // looked like a bug with no way to tell what was missing.
-            return true;
-        }
-        rules.iter().any(|rule| {
-            rule.matches(request)
-                && matches!(rule.scope, InterceptScope::Response | InterceptScope::Both)
-        })
+        let mut on = rules.iter().filter(|rule| rule.enabled).peekable();
+        on.peek().is_none()
+            || on.any(|rule| {
+                (rule.scope == side || rule.scope == InterceptScope::Both) && rule.matches(request)
+            })
     }
 
     pub async fn snapshot(&self) -> Vec<InterceptRule> {
@@ -198,6 +195,34 @@ pub enum InterceptResolution {
     Drop(EditableRequest),
 }
 
+/// The held items a full queue let go, for the event log to say it once for
+/// each time the queue is full, and not once an item.
+#[derive(Default)]
+pub(crate) struct LetGo {
+    count: AtomicUsize,
+    told: AtomicBool,
+}
+
+impl LetGo {
+    /// `had_room` is whether the item that came last found the queue not full.
+    fn add(&self, evicted: usize, had_room: bool) {
+        if had_room {
+            self.told.store(false, Ordering::Relaxed);
+        }
+        self.count.fetch_add(evicted, Ordering::Relaxed);
+    }
+
+    /// Whether the caller has to say it: the first one since there was room.
+    pub(crate) fn untold(&self) -> bool {
+        self.count.load(Ordering::Relaxed) > 0 && !self.told.swap(true, Ordering::Relaxed)
+    }
+
+    /// How many went since this was last taken.
+    pub(crate) fn take(&self) -> usize {
+        self.count.swap(0, Ordering::Relaxed)
+    }
+}
+
 struct PendingIntercept {
     record: InterceptRecord,
     responder: oneshot::Sender<InterceptResolution>,
@@ -205,12 +230,14 @@ struct PendingIntercept {
 
 pub struct InterceptQueue {
     queue: Mutex<VecDeque<PendingIntercept>>,
+    pub(crate) let_go: Arc<LetGo>,
 }
 
 impl InterceptQueue {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
+            let_go: Arc::default(),
         }
     }
 
@@ -221,11 +248,13 @@ impl InterceptQueue {
             // Prune disconnected clients before enforcing the queue cap so
             // cancelled callers cannot evict live requests.
             queue.retain(|entry| !entry.responder.is_closed());
+            let had_room = queue.len() < MAX_INTERCEPT_QUEUE_ENTRIES;
             queue.push_back(PendingIntercept {
                 record: record.clone(),
                 responder: sender,
             });
-            trim_pending_request_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
+            let evicted = trim_pending_request_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
+            self.let_go.add(evicted, had_room);
         }
 
         receiver
@@ -402,12 +431,14 @@ struct PendingResponseIntercept {
 
 pub struct ResponseInterceptQueue {
     queue: Mutex<VecDeque<PendingResponseIntercept>>,
+    pub(crate) let_go: Arc<LetGo>,
 }
 
 impl ResponseInterceptQueue {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
+            let_go: Arc::default(),
         }
     }
 
@@ -416,11 +447,13 @@ impl ResponseInterceptQueue {
         {
             let mut queue = self.queue.lock().await;
             queue.retain(|entry| !entry.responder.is_closed());
+            let had_room = queue.len() < MAX_INTERCEPT_QUEUE_ENTRIES;
             queue.push_back(PendingResponseIntercept {
                 record,
                 responder: sender,
             });
-            trim_pending_response_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
+            let evicted = trim_pending_response_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
+            self.let_go.add(evicted, had_room);
         }
 
         receiver.await.unwrap_or(ResponseInterceptResolution::Drop)
@@ -695,6 +728,30 @@ mod tests {
             .await;
         assert!(store.matches_any(&request).await);
         assert!(store.matches_any_response(&request).await);
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_is_off_counts_as_no_rule() {
+        let rule = |enabled, host: &str| InterceptRule {
+            id: Uuid::new_v4(),
+            enabled,
+            scope: InterceptScope::Both,
+            host_pattern: host.to_string(),
+            path_pattern: String::new(),
+            method_filter: Vec::new(),
+        };
+        let request = request();
+
+        // All off: held as with an empty list, not let through without a word.
+        let store = InterceptRuleStore::from_rules(vec![rule(false, "other.example.com")]);
+        assert!(store.matches_any(&request).await);
+        assert!(store.matches_any_response(&request).await);
+
+        // One on: that one decides, and the ones that are off add nothing.
+        let store =
+            InterceptRuleStore::from_rules(vec![rule(false, ""), rule(true, "other.example.com")]);
+        assert!(!store.matches_any(&request).await);
+        assert!(!store.matches_any_response(&request).await);
     }
 
     #[test]

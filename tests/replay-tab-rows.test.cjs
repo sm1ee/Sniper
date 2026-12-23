@@ -11,7 +11,7 @@ function dragFixture(ids, pinnedIds) {
   const tabs = ids.map((id) => ({ id, pinned: pinnedIds.includes(id) }));
   const calls = { persisted: [], saves: 0 };
   const context = loadFunctions(["commitReplayTabDrag", "moveReplayTabBeside", "replayTabById"], {
-    state: { replayTabs: tabs },
+    state: { replayTabs: tabs, replayFoldedGroups: [], replaySelectedTabIds: [] },
     els: {},
     clearReplayTabDropSlot() {},
     renderReplayTabs() {},
@@ -109,7 +109,7 @@ test("the drop row splits stacked rows by height and a side pin zone by width", 
 test("pinned tabs render on their own row, which renders empty when nothing is pinned", () => {
   let markup = "";
   const state = {
-    replayTabs: [{ id: "a", pinned: false }, { id: "p", pinned: true }],
+    replayTabs: [{ id: "a", pinned: false }, { id: "p", pinned: true }], replayFoldedGroups: [], replaySelectedTabIds: [],
     activeReplayTabId: "a", replayRenamingTabId: null,
   };
   const context = loadFunctions(["renderReplayTabs", "getReplayTabVisualOrder"], {
@@ -135,7 +135,7 @@ test("pinned tabs render on their own row, which renders empty when nothing is p
 // alone on a second, empty one.
 test("with every tab pinned, the pinned row shares its line with + and the gear", () => {
   const classes = new Set();
-  const state = { replayTabs: [{ id: "p", pinned: true }], activeReplayTabId: "p", replayRenamingTabId: null };
+  const state = { replayTabs: [{ id: "p", pinned: true }], activeReplayTabId: "p", replayRenamingTabId: null, replayFoldedGroups: [], replaySelectedTabIds: [] };
   const context = loadFunctions(["renderReplayTabs", "getReplayTabVisualOrder"], {
     state,
     els: { replayTabStrip: {
@@ -166,7 +166,7 @@ test("a re-render keeps each row where it was scrolled and reveals the active ta
   let rows = [scrolled(40, 0), scrolled(900, 30)];
   const revealedFrom = [];
   const state = {
-    replayTabs: [{ id: "a", pinned: false }, { id: "b", pinned: false }],
+    replayTabs: [{ id: "a", pinned: false }, { id: "b", pinned: false }], replayFoldedGroups: [], replaySelectedTabIds: [],
     activeReplayTabId: "b", replayRenamingTabId: null,
   };
   const context = loadFunctions(["renderReplayTabs", "getReplayTabVisualOrder"], {

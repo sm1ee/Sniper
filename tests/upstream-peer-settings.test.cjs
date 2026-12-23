@@ -206,3 +206,15 @@ test('verification guidance remains visible after conflict Cancel and a newer ch
   assert.equal(f.els.upstreamPeerRefresh.classList.contains('hidden'), false);
   assert.equal(f.requests.length, 2);
 });
+
+test('a setting refused to a session that does not receive is read again once it does', async () => {
+  let kind = 'none', loads = 0;
+  const state = { activeTool: 'proxy', activeProxyTab: 'proxy-settings', historyRetentionSettings: { loading: true },
+    upstreamPeerSettings: { refused: true, readFailed: true, writeConflict: true, dirty: false } };
+  const context = loadFunctions(['pollAuxiliaryData'], { state, sessionFeed: () => ({ kind }), currentSessionId: () => 'session-a',
+    isWebsocketHistoryVisible: () => false, shouldPollFindingsBadge: () => false, RUNTIME_POLL_MS: 1e9, _lastRuntimePoll: Date.now(),
+    _interceptToggleInFlight: false, tcpCaptureController: null, loadUpstreamPeerSettings: async () => { loads += 1; } });
+  await context.pollAuxiliaryData(); assert.equal(loads, 0);
+  kind = 'port'; await context.pollAuxiliaryData();
+  assert.equal(loads, 1); assert.equal(state.upstreamPeerSettings, null);
+});

@@ -15,7 +15,7 @@ for (const name of [
   'exportHeaderValue', 'exportableHeaderCandidates', 'buildUrlFromTarget',
   'normalizeRepeaterTargetInput', 'authorityToTargetState', 'stripIpv6Brackets',
   'normalizePortValue', 'defaultHttpPortForScheme', 'isDefaultPortForScheme', 'joinAuthority',
-  'requestToCurl', 'curlHttpVersionFlag', 'urlNeedsPathAsIs', 'rawPathFromUrlString',
+  'requestToCurl', 'curlHttpVersionFlag', 'urlNeedsPathAsIs', 'rawPathFromUrlString', 'pathWithoutDotSegments',
   'shellQuote', 'exportableHeaders', 'exportableHeadersForUrl', 'isHttpPseudoHeaderName',
   'hostHeaderDiffersFromUrl', 'httpRequestAuthoritiesEquivalent', 'normalizeHttpRequestAuthority',
   'parseCurlCommand', 'splitShellWords', 'decodeAnsiCStringEscape',

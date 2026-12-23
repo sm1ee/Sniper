@@ -27,7 +27,7 @@ function fixture({ size = 5, total = 12 } = {}) {
   const timers = [];
   const c = loadFunctions([
     "flushTransactionDeltas", "scheduleIncrementalRefresh", "replaceHistoryItemsForGap",
-    "mergeHistoryItems", "trimHistoryCache", "keepLiveEvictedSelection",
+    "mergeHistoryItems", "trimHistoryCache", "keepEvictedSelection",
     "reconcileHistorySelectionAfterTrim", "moveHistorySelectionIfMissing",
     "moveHistorySelection", "selectHistoryTransaction", "canReuseSelectedHistoryRecord",
     "historyRecordSummarySignature", "loadMoreTransactions", "fetchTransactionPage",
@@ -110,15 +110,14 @@ test("later requests leave it alone too, instead of moving it again each time", 
 });
 
 test("the incremental refresh's live gap path leaves the selection alone", async () => {
-  // Paged far past the newest rows, so the refresh's newest 50 cannot overlap the
-  // loaded window and it replaces the window instead of merging into it.
+  // The window missed more than the refresh's newest 50, so they cannot overlap
+  // it and replace it instead of merging into it.
   const f = fixture({ size: 5, total: 70 });
   f.state.items = f.records.slice(60, 65);
-  f.state.historyPaging.trimmedHeadCount = 60;
   f.c.rebuildHistoryItemIndex();
   await f.select("http-62");
-  f.capture();
-  assert.equal(f.timers.length, 1, "the capture was handed to the incremental refresh");
+  f.records.unshift({ id: "live-71", sequence: 71, method: "GET", host: "example.com", path: "/" });
+  f.c.scheduleIncrementalRefresh();
   await f.timers[0]();
   assert.equal(f.c.getHistoryItem("http-62"), null, "the gap replaced the loaded window");
   assert.ok(f.c.getHistoryItem("live-71"), "with the newest rows");
@@ -140,11 +139,16 @@ test("arrow keys continue from a selection live capture pushed out", async () =>
   assert.equal(down.state.selectedId, "http-5", "down loads the next page and lands just below it");
 });
 
-test("a backfill that evicts the selection still moves it, as keyboard paging relies on", async () => {
-  const f = fixture({ size: 5, total: 20 });
-  await f.select("http-0");            // the first row; an older page will push it out
-  await f.c.loadMoreTransactions({ background: true });
-  assert.equal(f.c.getHistoryItem("http-0"), null);
-  assert.notEqual(f.state.selectedId, "http-0", "the paging fallback ran");
-  assert.ok(f.c.getHistoryItem(f.state.selectedId), "and chose a loaded row");
+test("scrolling down past the selection leaves it alone, and a key then takes the first loaded row", async () => {
+  for (const key of [1, -1]) {
+    const f = fixture({ size: 5, total: 20 });
+    await f.select("http-0");            // the first row; an older page will push it out
+    f.selections.length = 0;
+    await f.c.loadMoreTransactions({ background: true });
+    assert.equal(f.c.getHistoryItem("http-0"), null);
+    assert.equal(f.state.selectedId, "http-0");
+    assert.deepEqual(f.selections, []);
+    await f.c.moveHistorySelection(key);
+    assert.equal(f.state.selectedId, f.state.items[0].id);
+  }
 });

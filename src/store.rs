@@ -33,6 +33,8 @@ pub struct ListFilters {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub before_sequence: Option<u64>,
+    /// The page next to this record on its newer side, not the newest page.
+    pub after_sequence: Option<u64>,
     pub sort_key: Option<String>,
     pub sort_direction: Option<String>,
     pub scope_patterns: Vec<String>,
@@ -69,6 +71,7 @@ pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
         || filters.limit.is_some_and(|limit| limit != 0)
         || filters.offset.is_some()
         || filters.before_sequence.is_some()
+        || filters.after_sequence.is_some()
         || filters.sort_key.is_some()
         || filters.sort_direction.is_some()
         || !filters.scope_patterns.is_empty()
@@ -209,8 +212,9 @@ pub struct BodySearchOutcome {
     pub records_considered: usize,
     pub records_scanned: usize,
     pub bytes_scanned: u64,
-    /// True only when every candidate was searched: nothing cut the scan short
-    /// and nothing was unreadable. "No matches" is an answer only when this is.
+    /// True only when every candidate was searched whole: nothing cut the scan
+    /// short, and no body was unreadable or kept in part. "No matches" is an
+    /// answer only when this is.
     pub complete: bool,
     /// Which limit ended the scan early — `max_matches`, `byte_budget` or
     /// `scan_failed` — so the caller knows what to raise rather than guessing.
@@ -218,6 +222,9 @@ pub struct BodySearchOutcome {
     /// Records whose bodies could not be read back, so their absence from the
     /// matches proves nothing.
     pub unsearchable: usize,
+    /// Records searched except for what is missing of a body on a searched
+    /// side: capture cut it at the size limit, or it is still compressed.
+    pub partly_searched: usize,
 }
 
 impl BodySearchOutcome {
@@ -1126,7 +1133,12 @@ impl CachedSummary {
             total_bytes,
             format_size(total_bytes),
             summary.started_at.to_rfc3339(),
-            summary.started_at.format("%b %d, %H:%M:%S"),
+            // As the Time column shows it: in this machine's time, and with a
+            // comma in Chromium but "at" in the desktop app's WebKit.
+            summary
+                .started_at
+                .with_timezone(&chrono::Local)
+                .format("%b %d, %H:%M:%S %b %d at %H:%M:%S"),
         )
         .to_ascii_lowercase();
         let advanced_haystack = format!(
@@ -1449,6 +1461,12 @@ impl TransactionStore {
         (self.insert_locked(record).await, guard)
     }
 
+    /// Keeps every insert waiting while it is held.
+    #[cfg(test)]
+    pub(crate) async fn hold_inserts(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.insert_lock).lock_owned().await
+    }
+
     async fn insert_locked(&self, mut record: TransactionRecord) -> TransactionInsertOutcome {
         record.sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
         let journal_fallback_required = match &self.journal_tx {
@@ -1735,7 +1753,14 @@ impl TransactionStore {
                 Some(offset.saturating_add(limit).saturating_add(1))
             };
 
-            let iter: Box<dyn Iterator<Item = &CachedSummary> + '_> = if descending {
+            // From the cursor up, so that the page has no gap to the rows a
+            // list already holds, however many came since.
+            let upwards = descending && filters.after_sequence.is_some();
+            let iter: Box<dyn Iterator<Item = &CachedSummary> + '_> = if upwards {
+                let after = filters.after_sequence.map(|after| after.saturating_add(1));
+                let start = newest_scan_end(summaries, after).min(scan_end);
+                Box::new(summaries.range(start..scan_end))
+            } else if descending {
                 Box::new(summaries.range(..scan_end).rev())
             } else {
                 Box::new(summaries.iter())
@@ -1788,16 +1813,18 @@ impl TransactionStore {
                 }
             }
             let has_more = limit != 0 && matched_count > offset.saturating_add(items.len());
+            if upwards {
+                items.reverse();
+            }
+            let whole = exhausted && before_sequence.is_none() && !upwards;
 
             return TransactionListPage {
                 has_more,
                 items,
                 total,
-                filtered_total: (exhausted && before_sequence.is_none()).then_some(matched_count),
-                hidden_connect_total: (filters.hide_connect
-                    && exhausted
-                    && before_sequence.is_none())
-                .then_some(hidden_connect_count),
+                filtered_total: whole.then_some(matched_count),
+                hidden_connect_total: (filters.hide_connect && whole)
+                    .then_some(hidden_connect_count),
                 offset,
                 limit,
             };
@@ -3373,7 +3400,7 @@ impl TransactionStore {
                 Default::default();
             let mut omitted = std::collections::BTreeSet::new();
             let mut static_requests = 0;
-            let mut held = 0;
+            let (mut held, mut unread) = (0, 0);
             // ponytail: one read-locked pass over the history; read it in
             // chunks as the map does if exporting a huge session stalls capture.
             let file_generation = {
@@ -3436,9 +3463,11 @@ impl TransactionStore {
                         let mut row = parameter_row(&inner, index, session_id, generation, query);
                         // Unsaved bodies held for the read share its budget,
                         // so thousands of them cannot pile up in memory.
-                        held += row.body.as_ref().map_or(0, String::len);
+                        let size = row.body.as_ref().map_or(0, String::len);
+                        held += size;
                         if held > MAX_TOTAL_BODY_BYTES {
                             row.body = None;
+                            unread += usize::from(size > 0);
                         }
                         rows.push(row);
                     }
@@ -3460,6 +3489,7 @@ impl TransactionStore {
                             &mut budget,
                             &mut row,
                         );
+                        unread += usize::from(body.is_none());
                         tally.add_row(
                             row.query.as_deref(),
                             row.content_type.as_deref(),
@@ -3473,7 +3503,16 @@ impl TransactionStore {
                     (key, operation)
                 })
                 .collect();
-            document(&origin, &operations, omitted.len(), static_requests)
+            let mut document = document(&origin, &operations, omitted.len(), static_requests);
+            if unread > 0 {
+                let description = document["info"]["description"].as_str().unwrap_or("");
+                document["info"]["description"] = format!(
+                    "{description} {unread} requests with a body were not read (size limit), \
+                     so fields of their bodies can be missing."
+                )
+                .into();
+            }
+            document
         });
         task.await.ok()
     }
@@ -3482,6 +3521,30 @@ impl TransactionStore {
     pub async fn traffic_overview(&self) -> crate::session::TrafficOverview {
         let inner = self.inner.read().await;
         crate::session::TrafficOverview::from_records(inner.entries.iter())
+    }
+
+    /// The cookies and credentials in the headers of the records that a text
+    /// has in it, whole or as far as a cut left them.
+    pub async fn sign_in_values(&self, text: &crate::agent::hidden::Text<'_>) -> HashSet<String> {
+        let inner = self.inner.read().await;
+        let values = std::cell::RefCell::new(HashSet::new());
+        let keep = |value: &str| {
+            if !values.borrow().contains(value) {
+                values.borrow_mut().insert(value.to_string());
+            }
+            String::new()
+        };
+        for record in &inner.entries {
+            for message in std::iter::once(&record.request).chain(&record.response) {
+                for header in &message.headers {
+                    crate::service_map_auth::mask(&header.name, &header.value, &keep);
+                }
+            }
+        }
+        drop(inner);
+        let mut values = values.into_inner();
+        values.retain(|value: &String| !text.find(value).is_empty());
+        values
     }
 
     pub async fn site_map_records(&self) -> Vec<SiteMapRecord> {
@@ -3501,6 +3564,10 @@ impl TransactionStore {
                 is_websocket: record.is_websocket(),
             })
             .collect()
+    }
+
+    pub async fn contains(&self, id: Uuid) -> bool {
+        self.inner.read().await.index_of(&id).is_some()
     }
 
     pub async fn get(&self, id: Uuid) -> Option<TransactionRecord> {
@@ -3566,10 +3633,10 @@ impl TransactionStore {
     /// Bodies are not held in memory and are not in the metadata haystack that
     /// `query` searches, so this is the only way to ask whether a value ever
     /// crossed the wire. Candidates are narrowed with the ordinary filters first,
-    /// then their locators are read in file order — one forward pass rather than a
-    /// seek per record. No index is built: a locator map is already maintained for
-    /// every record, and an index would be a second copy to keep correct through
-    /// rewrites, trims and session switches.
+    /// then read from the newest back: a limit that ends the scan must leave out
+    /// the oldest traffic, not what was captured last. No index is built: a
+    /// locator map is already maintained for every record, and an index would be
+    /// a second copy to keep correct through rewrites, trims and session switches.
     pub async fn search_bodies(
         &self,
         filters: &ListFilters,
@@ -3584,19 +3651,19 @@ impl TransactionStore {
             complete: true,
             stopped_by: None,
             unsearchable: 0,
+            partly_searched: 0,
         };
         if request.value.is_empty() {
             return outcome;
         }
 
-        // Keep the original row identity as well as ordering hints. An ID may
+        // Keep the original row identity as well as its index. An ID may
         // occur more than once, so resolving every candidate through by_id would
         // scan the newest duplicate repeatedly and omit older bodies.
         struct Candidate {
             id: Uuid,
             index: usize,
             body_generation: Uuid,
-            sort_offset: u64,
         }
         let candidates: Vec<Candidate> = {
             let inner = self.inner.read().await;
@@ -3630,6 +3697,11 @@ impl TransactionStore {
                 .iter()
                 .enumerate()
                 .filter(|(_, cached)| {
+                    filters
+                        .before_sequence
+                        .is_none_or(|before| cached.summary.sequence < before)
+                })
+                .filter(|(_, cached)| {
                     matches_filters_with_scope(
                         cached,
                         query.as_deref(),
@@ -3645,18 +3717,10 @@ impl TransactionStore {
                         scope_memo.as_mut(),
                     )
                 })
-                .map(|(index, cached)| {
-                    let id = cached.summary.id;
-                    Candidate {
-                        id,
-                        index,
-                        body_generation: inner.body_generations[index],
-                        sort_offset: if inner.is_authoritative(&id, index) {
-                            inner.locators.get(&id).map_or(0, |locator| locator.offset)
-                        } else {
-                            0
-                        },
-                    }
+                .map(|(index, cached)| Candidate {
+                    id: cached.summary.id,
+                    index,
+                    body_generation: inner.body_generations[index],
                 })
                 .collect()
         };
@@ -3677,12 +3741,9 @@ impl TransactionStore {
         let inner = Arc::clone(&self.inner);
         let request = request.clone();
         let scan = tokio::task::spawn_blocking(move || {
-            // File order, so the pass over transactions.ndjson only moves forward.
-            let mut ordered = candidates;
-            ordered.sort_by_key(|candidate| candidate.sort_offset);
             let mut open_file: Option<(Uuid, fs::File, PathBuf)> = None;
             let mut line_buf: Vec<u8> = Vec::new();
-            for candidate in ordered {
+            for candidate in candidates.into_iter().rev() {
                 if outcome.match_count >= request.max_matches {
                     outcome.stop("max_matches");
                     break;
@@ -3763,11 +3824,10 @@ impl TransactionStore {
                     );
                 collect_record_matches(&record, record.sequence, &searcher, &request, &mut outcome);
             }
-            if outcome.unsearchable > 0 {
+            if outcome.unsearchable + outcome.partly_searched > 0 {
                 outcome.complete = false;
             }
-            // Scanned in file order for the disk; reported in capture order for
-            // the reader.
+            // Read from the newest back; reported in capture order.
             outcome.transactions.sort_by_key(|hit| hit.sequence);
             outcome
         });
@@ -3782,6 +3842,7 @@ impl TransactionStore {
                 complete: false,
                 stopped_by: Some("scan_failed"),
                 unsearchable: 0,
+                partly_searched: 0,
             }
         })
     }
@@ -4342,6 +4403,13 @@ impl TransactionStore {
         self.in_progress.notify.notify_one();
     }
 
+    /// Waits until the journal holds all that was given to it, and fails if it
+    /// cannot be written: an empty line goes through the writer like any other.
+    pub(crate) async fn settle_journal(&self) -> io::Result<()> {
+        let tx = self.journal_tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        append_transaction_journal(tx, Vec::new()).await
+    }
+
     fn protected_existing_ids(
         &self,
         inner: &StoreInner,
@@ -4669,22 +4737,23 @@ fn start_transaction_journal_writer(
             drop(file);
             let _ = ready_tx.send(Ok(()));
 
+            // Set while the file ends in half a line that could not be cut off.
+            let mut whole_len = None;
             while let Ok(command) = rx.recv() {
                 #[cfg(windows)]
                 let mut file = match open_private_append_file(&journal_path) {
                     Ok(file) => file,
                     Err(error) => {
+                        // The command goes with its acknowledgement, which
+                        // tells who sent it that nothing was written.
                         warn!(?error, path = %journal_path.display(), "failed to reopen session journal");
-                        return;
+                        continue;
                     }
                 };
                 match command {
                     TransactionJournalCommand::Append { line, ack } => {
-                        let result = file
-                            .write_all(&line)
-                            .and_then(|()| file.flush())
-                            .and_then(|()| crate::platform::sync_journal(&file));
-                        let failed = result.is_err();
+                        let result =
+                            append_journal(&mut file, &journal_path, &line, &mut whole_len);
                         if let Err(error) = &result {
                             warn!(?error, path = %journal_path.display(), "failed to append transaction journal entry");
                         }
@@ -4692,9 +4761,6 @@ fn start_transaction_journal_writer(
                         drop(file);
                         if let Some(ack) = ack {
                             let _ = ack.send(result);
-                        }
-                        if failed {
-                            return;
                         }
                     }
                     #[cfg(test)]
@@ -4704,17 +4770,15 @@ fn start_transaction_journal_writer(
                         return;
                     }
                     TransactionJournalCommand::Rotate { ack } => {
-                        let result = rotate_transaction_journal_file(&mut file, &journal_path);
+                        let result = cut_torn_line(&journal_path, &mut whole_len).and_then(|()| {
+                            rotate_transaction_journal_file(&mut file, &journal_path)
+                        });
                         if let Err(error) = &result {
                             warn!(?error, path = %journal_path.display(), "failed to rotate transaction journal");
                         }
-                        let failed = result.is_err();
                         #[cfg(windows)]
                         drop(file);
                         let _ = ack.send(result);
-                        if failed {
-                            return;
-                        }
                     }
                 }
             }
@@ -4737,6 +4801,51 @@ fn start_transaction_journal_writer(
             None
         }
     }
+}
+
+/// The journals whose disk is full, for a test: an append writes half of what
+/// it was given and fails.
+#[cfg(test)]
+pub(crate) static FULL_DISKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Appends whole lines to a journal, or none of them. A full disk can take half
+/// a line, and a replay ends there, so what follows it would be lost. The file
+/// is cut back to `whole_len`, now or, if that fails too, before the next line.
+pub(crate) fn append_journal(
+    file: &mut fs::File,
+    path: &Path,
+    lines: &[u8],
+    whole_len: &mut Option<u64>,
+) -> io::Result<()> {
+    cut_torn_line(path, whole_len)?;
+    let len = file.metadata()?.len();
+    let result = (|| {
+        #[cfg(test)]
+        if FULL_DISKS.lock().unwrap().iter().any(|full| full == path) {
+            file.write_all(&lines[..lines.len() / 2])?;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        file.write_all(lines)?;
+        file.flush()?;
+        crate::platform::sync_journal(file)
+    })();
+    if result.is_err() {
+        *whole_len = Some(len);
+        let _ = cut_torn_line(path, whole_len);
+    }
+    result
+}
+
+/// Through a handle of its own: Windows does not cut a file by one that only
+/// appends.
+fn cut_torn_line(path: &Path, whole_len: &mut Option<u64>) -> io::Result<()> {
+    if let Some(len) = *whole_len {
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        file.set_len(len)?;
+        file.sync_all()?;
+        *whole_len = None;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -4988,6 +5097,19 @@ fn searchable_body(message: &MessageRecord) -> Option<String> {
     }
 }
 
+/// Whether a body search sees all of the body that was sent. A compressed body
+/// that could not be inflated, because it was cut or is too large, is searched
+/// as compressed bytes, which hold no text.
+fn body_is_all_there(message: &MessageRecord) -> bool {
+    let still_compressed = message.body_encoding == BodyEncoding::Base64
+        && !message.content_decoded
+        && message.headers.iter().any(|header| {
+            header.name.eq_ignore_ascii_case("content-encoding")
+                && !header.value.trim().eq_ignore_ascii_case("identity")
+        });
+    !message.preview_truncated && !still_compressed
+}
+
 fn header_block(message: &MessageRecord) -> String {
     message
         .headers
@@ -5052,7 +5174,8 @@ fn collect_record_matches(
         push_matches(haystack, side, searcher, request, &mut found, outcome)
     };
     if request.sides.url {
-        search(&record.path, "url");
+        let host = host_without_default_port(&record.host, &record.scheme);
+        search(&format!("{}://{host}{}", record.scheme, record.path), "url");
     }
     if request.sides.headers {
         search(&header_block(&record.request), "request-headers");
@@ -5069,6 +5192,12 @@ fn collect_record_matches(
         if let Some(body) = record.response.as_ref().and_then(searchable_body) {
             search(&body, "response-body");
         }
+    }
+    let sides = request.sides;
+    if (sides.request_body && !body_is_all_there(&record.request))
+        || (sides.response_body && !record.response.as_ref().is_none_or(body_is_all_there))
+    {
+        outcome.partly_searched += 1;
     }
     if !found.is_empty() {
         outcome.transactions.push(BodySearchHit {
@@ -5131,6 +5260,12 @@ fn matches_filters_with_scope<'a>(
         if summary.sequence >= before {
             return false;
         }
+    }
+    if filters
+        .after_sequence
+        .is_some_and(|after| summary.sequence <= after)
+    {
+        return false;
     }
 
     if let Some(m) = method {
@@ -5696,6 +5831,30 @@ pub(crate) mod tests {
             " ",
         ] {
             assert!(parse_history_since(since).is_none(), "{since}");
+        }
+    }
+
+    // Seen to fail where local time is not UTC.
+    #[tokio::test]
+    async fn the_quick_search_finds_a_request_by_the_time_its_row_shows() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        let mut record = test_record("example.com");
+        record.started_at = chrono::DateTime::parse_from_rfc3339("2026-12-23T05:05:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        store.insert(record.clone()).await;
+        let shown = record.started_at.with_timezone(&chrono::Local);
+        for query in [
+            shown.format("%H:%M").to_string(),
+            shown.format("%b %d, %H:%M:%S").to_string(),
+            shown.format("%b %d at %H:%M:%S").to_string(),
+            "2026-12-23T05:05:10".to_string(),
+        ] {
+            let filters = ListFilters {
+                query: Some(query.clone()),
+                ..Default::default()
+            };
+            assert_eq!(store.list(&filters).await.len(), 1, "{query}");
         }
     }
 
@@ -8262,6 +8421,61 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        async fn openapi_says_how_many_requests_it_did_not_read() {
+            use crate::service_map_parameters::{
+                MAX_BODY_BYTES, MAX_ROW_BYTES, MAX_TOTAL_BODY_BYTES,
+            };
+            async fn description(rows: &[TransactionRecord], saved: bool) -> String {
+                let (store, dir) = fixture_store(rows, saved).await;
+                let document = store
+                    .service_map_openapi(Uuid::new_v4(), "https://api.example.com")
+                    .await
+                    .unwrap();
+                drop(store);
+                fs::remove_dir_all(dir).unwrap();
+                document["info"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            }
+            let small = api_record(1, "POST", "/search", "q=a", 10);
+            assert!(!description(&[small.clone()], true)
+                .await
+                .contains("not read"));
+
+            // Two are over the row cap by their answers. The GET has no body.
+            let over = |sequence, method, form| {
+                api_record(sequence, method, "/search", form, MAX_ROW_BYTES + 1)
+            };
+            let rows = [
+                small,
+                over(2, "POST", "q=b"),
+                over(3, "POST", "q=c"),
+                over(4, "GET", ""),
+            ];
+            let text = description(&rows, true).await;
+            assert!(
+                text.contains(" 2 requests with a body were not read"),
+                "{text}"
+            );
+
+            // Bodies that are not saved yet share the budget of the export.
+            let body = "x".repeat(MAX_BODY_BYTES);
+            let fit = MAX_TOTAL_BODY_BYTES / MAX_BODY_BYTES;
+            let rows: Vec<_> = (0..fit + 3)
+                .map(|row| {
+                    let path = format!("/bulk/{}", (b'a' + (row / 20) as u8) as char);
+                    api_record(row as u64 + 1, "POST", &path, &body, 10)
+                })
+                .collect();
+            let text = description(&rows, false).await;
+            assert!(
+                text.contains(" 3 requests with a body were not read"),
+                "{text}"
+            );
+        }
+
+        #[tokio::test]
         async fn parameters_count_no_unread_body_for_a_row_that_sent_none() {
             // Over the row cap, all of it the response.
             let row = api_record(
@@ -9780,6 +9994,61 @@ pub(crate) mod tests {
         assert!(store.get(id).await.is_some());
     }
 
+    // The disk was full for a moment. The writer stopped for good then: until a
+    // restart each row asked for a full save, and no row could be deleted.
+    #[tokio::test]
+    async fn the_journal_goes_on_after_a_full_disk() {
+        let dir = std::env::temp_dir().join(format!("sniper-full-disk-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = TransactionStore::from_records_with_journal(Vec::new(), journal.clone(), None);
+        let first = test_record("example.com");
+        let journaled = |outcome: TransactionInsertOutcome| !outcome.immediate_snapshot_required();
+        assert!(journaled(store.insert(first.clone()).await));
+
+        FULL_DISKS.lock().unwrap().push(journal.clone());
+        assert!(!journaled(store.insert(test_record("example.com")).await));
+        // Half a line that cannot be cut off yet either.
+        let open = fs::metadata(&journal).unwrap().permissions();
+        let mut read_only = open.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&journal, read_only).unwrap();
+        assert!(!journaled(store.insert(test_record("example.com")).await));
+        fs::set_permissions(&journal, open).unwrap();
+        FULL_DISKS.lock().unwrap().retain(|full| *full != journal);
+
+        assert!(journaled(store.insert(test_record("example.com")).await));
+        assert_eq!(store.delete_ids(&[first.id]).await.unwrap(), 1);
+        // No half line is left, which would end the replay there.
+        let kinds: Vec<String> = fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["type"].to_string()
+            })
+            .collect();
+        assert_eq!(kinds, ["\"insert\"", "\"insert\"", "\"delete\""]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_journal_goes_on_after_a_failed_rotation() {
+        let dir = std::env::temp_dir().join(format!("sniper-failed-rotate-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = TransactionStore::from_records_with_journal(Vec::new(), journal.clone(), None);
+        store.insert(test_record("example.com")).await;
+        let checkpoint = transaction_journal_checkpoint_path(&journal);
+        fs::create_dir(&checkpoint).unwrap();
+        assert!(store.snapshot_for_persistence(None).await.is_err());
+        fs::remove_dir(&checkpoint).unwrap();
+
+        let outcome = store.insert(test_record("example.com")).await;
+        assert!(!outcome.immediate_snapshot_required());
+        let snapshot = store.snapshot_for_persistence(None).await.unwrap();
+        assert!(snapshot.journal_rotation_confirmed);
+        assert_eq!(fs::read_to_string(&checkpoint).unwrap().lines().count(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn transaction_journal_writer_reports_open_failure() {
         let data_dir = std::env::temp_dir().join(format!(
@@ -10425,6 +10694,34 @@ pub(crate) mod tests {
         assert_eq!(in_header.transactions[0].matches[0].side, "request-headers");
     }
 
+    // The route took `before_sequence` and the search did not look at it, so a
+    // reader who went on with it got the same newest matches again.
+    #[tokio::test]
+    async fn a_body_search_goes_on_from_an_older_record() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        for _ in 0..3 {
+            store
+                .insert(record_with_bodies("orders.example", "", "needle here"))
+                .await;
+        }
+        let found = |before_sequence| {
+            let filters = ListFilters {
+                before_sequence,
+                ..Default::default()
+            };
+            let store = &store;
+            async move {
+                let request = search_request("needle");
+                let found = store.search_bodies(&filters, &request).await;
+                let rows = found.transactions.iter();
+                rows.map(|row| row.sequence).collect::<Vec<_>>()
+            }
+        };
+        let all = found(None).await;
+        assert_eq!(all.len(), 3);
+        assert_eq!(found(Some(all[2])).await, all[..2]);
+    }
+
     // A budget that runs out must not look like an answer. An agent that reads
     // "no matches" as "not present" would clear a finding that was never checked.
     #[tokio::test]
@@ -10452,6 +10749,13 @@ pub(crate) mod tests {
         assert_eq!(limited.transactions.len(), 2);
         assert!(!limited.complete);
         assert_eq!(limited.stopped_by, Some("max_matches"));
+        // What was captured last is what a search is mostly about.
+        let reached = |outcome: &BodySearchOutcome| {
+            let hits = outcome.transactions.iter();
+            hits.map(|hit| hit.sequence).collect::<Vec<_>>()
+        };
+        assert_eq!(reached(&found), [5]);
+        assert_eq!(reached(&limited), [4, 5]);
     }
 
     // After a restart every body lives on disk behind a locator, so this is the
@@ -10509,6 +10813,65 @@ pub(crate) mod tests {
         assert_eq!(found.stopped_by, None, "nothing cut the scan short");
 
         let _ = std::fs::remove_dir_all(storage_dir);
+    }
+
+    // A body over the capture limit is kept without its end, and one that could
+    // not be inflated is kept compressed. "Not found" says nothing about the
+    // rest of either, so the answer must not read as absence.
+    #[tokio::test]
+    async fn a_body_that_is_not_all_there_makes_the_search_partial() {
+        let search = |record: TransactionRecord, side: &'static str| async move {
+            let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+            store.insert(record).await;
+            let mut request = search_request("needle");
+            request.sides = super::BodySearchSides {
+                url: side == "url",
+                request_body: side == "request-body",
+                response_body: side == "response-body",
+                headers: side == "headers",
+            };
+            store.search_bodies(&ListFilters::default(), &request).await
+        };
+        let mut cut = record_with_bodies("example.com", "whole", "the first part");
+        cut.response.as_mut().unwrap().preview_truncated = true;
+        let mut compressed = record_with_bodies("example.com", "whole", "H4sIAAAA");
+        let response = compressed.response.as_mut().unwrap();
+        response.body_encoding = BodyEncoding::Base64;
+        response.headers.push(HeaderRecord {
+            name: "Content-Encoding".into(),
+            value: "gzip".into(),
+        });
+        for record in [cut, compressed] {
+            let found = search(record.clone(), "response-body").await;
+            assert_eq!((found.match_count, found.complete), (0, false));
+            assert_eq!((found.partly_searched, found.unsearchable), (1, 0));
+            // The other sides are all there.
+            for side in ["url", "headers", "request-body"] {
+                let found = search(record.clone(), side).await;
+                assert!(found.complete, "{side}");
+            }
+        }
+        let whole = record_with_bodies("example.com", "whole", "whole");
+        assert!(search(whole, "response-body").await.complete);
+    }
+
+    #[tokio::test]
+    async fn a_url_search_sees_the_url_as_it_is_shown() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        store
+            .insert(record_with_bodies("example.com:443", "", ""))
+            .await;
+        for value in ["example.com", "https://example.com/api/orders"] {
+            let mut request = search_request(value);
+            request.sides = super::BodySearchSides {
+                url: true,
+                request_body: false,
+                response_body: false,
+                headers: false,
+            };
+            let found = store.search_bodies(&ListFilters::default(), &request).await;
+            assert_eq!(found.match_count, 1, "{value}");
+        }
     }
 
     // Bodies are not ASCII. A window edge that lands inside a multi-byte
@@ -12490,6 +12853,27 @@ pub(crate) mod tests {
             vec!["1.local", "0.local"]
         );
         assert!(!final_page.has_more);
+
+        // Back up from the oldest page: the rows next to it, not the newest.
+        let mut newest = final_page.items[0].sequence;
+        for (hosts, has_more) in [
+            (["4.local", "3.local", "2.local"], true),
+            (["7.local", "6.local", "5.local"], false),
+        ] {
+            let page = store
+                .list_page(&ListFilters {
+                    limit: Some(3),
+                    after_sequence: Some(newest),
+                    sort_key: Some("index".into()),
+                    sort_direction: Some("desc".into()),
+                    ..Default::default()
+                })
+                .await;
+            let shown: Vec<_> = page.items.iter().map(|item| item.host.as_str()).collect();
+            assert_eq!(shown, hosts);
+            assert_eq!((page.has_more, page.filtered_total), (has_more, None));
+            newest = page.items[0].sequence;
+        }
     }
 
     #[tokio::test]

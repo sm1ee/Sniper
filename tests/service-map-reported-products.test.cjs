@@ -235,8 +235,8 @@ test('catalog membership is origin-level; selected endpoint inspector keeps inde
   f.filter('product', 'nginx'); assert.deepEqual(plain(f.state.pageAnchor), pageAnchor); assert.equal(f.state.page, 2); assert.equal(f.state.detailPage, 2);
   f.filter('product', 'php'); assert.equal(f.state.detailPage, 2); assert.equal(f.state.endpointSelection.path, '/path-110'); assert.equal(f.state.evidence, evidenceBefore);
   assert.equal(rows(f.els.detail).length, 30); assert.equal(rows(f.els.catalog).length, 2);
-  assert.match(f.els.catalog.innerHTML, /2 matching · 132 loaded · 0 hidden by endpoint filters · 130 hidden by origin products\/versions/);
-  f.search('app'); assert.equal(rows(f.els.catalog).length, 0); assert.match(f.els.catalog.innerHTML, /0 matching · 132 loaded · 0 hidden by endpoint filters · 130 hidden by origin products\/versions · 2 hidden by origin search/);
+  assert.match(f.els.catalog.innerHTML, />2 endpoints · 130 hidden by product</);
+  f.search('app'); assert.equal(rows(f.els.catalog).length, 0); assert.match(f.els.catalog.innerHTML, />0 endpoints · 130 hidden by product · 2 hidden by origin search</);
   f.els.panel.dispatch('input', { target: { value: '/path-11', dataset: { serviceEndpointFilter: 'path' } } }); assert.equal(rows(f.els.detail).length, 11);
   assert.equal(f.state.productId, 'php'); assert.equal(f.requests.length, 2);
 });
@@ -317,7 +317,7 @@ test('catalog rendering and page reconciliation consistently exclude returned ou
   const value = snapshot([outside, origin(A, [observation()], 130)]); await f.load(value);
   f.els.scope.dispatch('click'); f.requests.at(-1).resolve(response(value)); await new Promise(resolve => setImmediate(resolve));
   f.click({ servicePage: '2' }); assert.equal(f.state.pageAnchor.origin, A); assert.equal(f.state.pageAnchor.path, '/path-100');
-  f.filter('product', 'nginx'); assert.equal(f.state.page, 2); assert.equal(rows(f.els.catalog).length, 30); assert.match(f.els.catalog.innerHTML, /130 loaded/);
+  f.filter('product', 'nginx'); assert.equal(f.state.page, 2); assert.equal(rows(f.els.catalog).length, 30); assert.match(f.els.catalog.innerHTML, / of 130 endpoints/);
   f.filter('product', 'php'); assert.equal(rows(f.els.catalog).length, 0); assert.equal(f.state.page, 0);
 });
 
@@ -389,7 +389,7 @@ test('product and API controls use scoped theme colors, sizing, placeholders and
   assert.match(css, /select:not\(\[multiple\]\) \{[^}]*background-image: url\("data:image\/svg\+xml/);
   assert.doesNotMatch(controls, /(?:^|;)\s*background\s*:|background-image\s*:/);
   assert.match(css, /service-map-product-filter-controls select:focus-visible[^}]+outline: 2px solid var\(--point\)/);
-  assert.match(css, /service-map-endpoint-filter-controls input::placeholder \{ color: var\(--text-dim\)/);
+  assert.match(css, /\n::placeholder \{\s*color: var\(--text-dim\)/);
 });
 
 test('a hidden catalog anchor is replaced only when its exact loaded endpoint disappears', async () => {

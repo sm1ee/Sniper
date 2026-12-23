@@ -614,7 +614,7 @@ test('a selected site uses current loaded members and clears when its last membe
   await f.load(snapshot([origin(app), origin(cssCdn, { request_count: 7 })]));
   assert.equal(f.state.selectedSite, 'example.net');
   assert.match(f.els.detail.innerHTML, /1 loaded origin in this site/);
-  assert.match(f.els.detail.innerHTML, /7 sampled rows/);
+  assert.match(f.els.detail.innerHTML, /7 requests/);
   assert.doesNotMatch(f.els.detail.innerHTML, /img\.example\.net/);
   assert.ok(f.els.detail.innerHTML.includes(`data-service-origin="${cssCdn}"`));
   press(f, { serviceOrigin: imgCdn });
@@ -644,10 +644,10 @@ test('site identity survives transient invalidation but no stale member buttons 
   f.requests.at(-1).resolve(response(snapshot([origin(app), origin(cssCdn, { request_count: 9 })])));
   await current;
   assert.equal(f.state.selectedSite, 'example.net');
-  assert.match(f.els.detail.innerHTML, /9 sampled rows/);
+  assert.match(f.els.detail.innerHTML, /9 requests/);
   staleRequest.resolve(response(snapshot(siteOrigins()))); await stale;
   assert.doesNotMatch(f.els.detail.innerHTML, /img\.example\.net/);
-  assert.match(f.els.detail.innerHTML, /9 sampled rows/);
+  assert.match(f.els.detail.innerHTML, /9 requests/);
 });
 
 test('session reset clears a filtered site selection and fences a pending old-session refresh', async () => {

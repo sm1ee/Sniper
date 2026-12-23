@@ -325,7 +325,7 @@ test("a new listener's bind conflict is shown and nothing is retried",async()=>{
 });
 
 test("failure labels are fixed, contextual and unknown-safe", () => {
-  for (const [code, label] of [["guarded_target","Target is Sniper itself"],["tls_failed","TLS handshake failed"],["proxy_failed","Upstream proxy failed"],["resolution_timeout","Name lookup timed out"],["resolution_failed","Name lookup failed"],["connect_timeout","Connection timed out"],["connection_refused","Connection refused"],["connect_failed","Connection failed"],["self_target","Target is this listener"],["relay_failed","Stream interrupted"],["storage_failed","History storage failed"]]) {
+  for (const [code, label] of [["guarded_target","Target is Sniper itself"],["outside_scope","Target is out of scope"],["tls_failed","TLS handshake failed"],["proxy_failed","Upstream proxy failed"],["resolution_timeout","Name lookup timed out"],["resolution_failed","Name lookup failed"],["connect_timeout","Connection timed out"],["connection_refused","Connection refused"],["connect_failed","Connection failed"],["self_target","Target is this listener"],["relay_failed","Stream interrupted"],["storage_failed","History storage failed"]]) {
     assert.equal(tcp.statusLabel({status:"failed",failure:code}),"Failed · "+label);
     assert.equal(tcp.statusLabel({status:"stopped",failure:code}),"Stopped");
   }
@@ -353,6 +353,13 @@ test('active cap shows waiting admission, preserves controls and clears after sl
   assert.doesNotMatch(f.get('tcpListenerStatus').textContent,/new ones wait/);
   await pollStatus(f,{...status,active_count:32,active_limit:32});
   assert.equal(f.get('tcpListenerStatus').textContent,'No listeners');
+});
+test('a UDP listener at its cap makes no client wait', async()=>{
+  const f=fixture(), udp={...runningStatus.listeners[0],settings:{...runningStatus.listeners[0].settings,protocol:"udp"}};
+  await pollStatus(f,{...runningStatus,listeners:[udp],active_count:32,active_limit:32});
+  assert.equal(f.get('tcpListenerStatus').textContent,'1 listening');
+  await pollStatus(f,{...runningStatus,listeners:[udp,...runningStatus.listeners],active_count:64,active_limit:64});
+  assert.equal(f.get('tcpListenerStatus').textContent,'64 of 64 connections; new ones wait');
 });
 test('session switch clears active cap and rejects late status', async()=>{
   const f=fixture(); await pollStatus(f,{...runningStatus,active_count:32,active_limit:32});

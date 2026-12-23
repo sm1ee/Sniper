@@ -34,7 +34,7 @@ function fixture(saved = []) {
     deleteMatchReplaceRuleButton: { disabled: false }, saveMatchReplaceRuleButton: { disabled: false },
   };
   const requests = [];
-  const c = loadFunctions(["renderMatchReplaceRules", "getSelectedMatchReplaceRule", "syncMatchReplaceEditor", "matchReplaceRuleActivity", "setMatchReplaceRuleActivity", "canonicalMatchReplaceRule", "matchReplaceRulesPayload", "matchReplaceRuleActions", "matchReplaceRuleTitle", "getMatchReplaceSaveOwner", "beginMatchReplaceWrite", "matchReplaceWriteIsCurrent", "acknowledgeMatchReplaceRules", "finishMatchReplaceWrite",
+  const c = loadFunctions(["renderMatchReplaceRules", "getSelectedMatchReplaceRule", "matchReplaceRuleAddsHeader", "syncMatchReplaceEditor", "matchReplaceRuleActivity", "setMatchReplaceRuleActivity", "canonicalMatchReplaceRule", "matchReplaceRulesPayload", "matchReplaceRuleActions", "matchReplaceRuleTitle", "getMatchReplaceSaveOwner", "beginMatchReplaceWrite", "matchReplaceWriteIsCurrent", "acknowledgeMatchReplaceRules", "finishMatchReplaceWrite",
     "createNewMatchReplaceRule", "updateMatchReplaceSaveState", "matchReplaceRuleUnsaved",
     "untouchedNewMatchReplaceRule", "saveMatchReplaceSwitch", "jsonArray"], {
     state, els, TextEncoder, HTTP_COLOR_TAG_OPTIONS: new Set(["red", "orange", "yellow", "green", "blue", "purple"]), workspaceStateGeneration: 0, escapeHtml: (value) => String(value).replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`), generateUuid: () => "new-rule",
@@ -121,6 +121,73 @@ test("a button whose state depends on the work can set it once progress has ende
   assert.equal(button.disabled, true, "nothing is left to save, so Save stays off");
 });
 
+test("New header takes the header alone, and Save waits for a name and a value", () => {
+  const f = fixture();
+  f.c.createNewMatchReplaceRule();
+  f.els.matchReplaceRegex.checked = true;
+  f.els.matchReplaceReplaceEnabled.checked = false;
+  f.edit("matchReplaceSearch", "left over");
+  f.edit("matchReplaceTarget", "new_header");
+  for (const text of ["", "X-Test", "X Test: 1", ": 1"]) {
+    f.edit("matchReplaceReplace", text);
+    assert.equal(f.els.saveMatchReplaceRuleButton.disabled, true, text);
+  }
+  f.edit("matchReplaceReplace", "X-Test: 1");
+  assert.equal(f.els.saveMatchReplaceRuleButton.disabled, false);
+  const { target, search, replace, regex, enabled } = f.c.matchReplaceRulesPayload(f.state.matchReplaceRules)[0];
+  assert.deepEqual({ target, search, replace, regex, enabled },
+    { target: "header_name", search: "", replace: "X-Test: 1", regex: false, enabled: true });
+});
+
+test("a saved rule that adds a header reads as one", () => {
+  const f = fixture([rule("a", { target: "header_name", search: "", replace: "X-Test: 1" })]);
+  f.c.renderMatchReplaceRules();
+  assert.equal(f.els.matchReplaceTarget.value, "new_header");
+  assert.equal(f.els.matchReplaceEditorTitle.textContent, "X-Test: 1");
+  assert.match(f.els.matchReplaceTableBody.innerHTML, />new_header</);
+});
+
+// What the HTML standard does to a value: a one-line input drops its line breaks,
+// a textarea gives each of them back as a line feed.
+function readsAs(input, clean) {
+  let value = input.value;
+  Object.defineProperty(input, "value", { get: () => value, set: (next) => { value = clean(String(next)); } });
+}
+
+test("reading the editor back leaves a rule as it is where nobody edited it", () => {
+  const kept = rule("a", { description: "from the CLI", search: "a\nb", replace: "c\r\nd", annotation_note: "x\r\ny" });
+  const f = fixture([kept]);
+  readsAs(f.els.matchReplaceSearch, (text) => text.replace(/[\r\n]/g, ""));
+  readsAs(f.els.matchReplaceReplace, (text) => text.replace(/[\r\n]/g, ""));
+  readsAs(f.els.matchReplaceAnnotationNote, (text) => text.replace(/\r\n?/g, "\n"));
+  f.c.renderMatchReplaceRules();
+  assert.equal(f.els.matchReplaceSearch.value, "ab");
+  f.c.syncMatchReplaceEditor();
+  assert.deepEqual({ ...f.state.matchReplaceRules[0] }, kept);
+  assert.equal(f.state.matchReplaceDirty, false);
+
+  // An edit of one field leaves the others alone.
+  f.edit("matchReplaceReplace", "new");
+  const [edited] = f.c.matchReplaceRulesPayload(f.state.matchReplaceRules);
+  assert.deepEqual({ ...edited }, { ...kept, replace: "new" });
+  assert.equal(f.state.matchReplaceDirty, true);
+  // A line break is an edit in the note, which can hold one.
+  f.edit("matchReplaceAnnotationNote", "x\n\ny");
+  assert.equal(f.state.matchReplaceRules[0].annotation_note, "x\n\ny");
+});
+
+test("a rule that adds a header keeps what the editor does not show of it", () => {
+  const kept = rule("a", { target: "header_name", search: "", replace: "X-A: b", regex: true, case_sensitive: true,
+    annotation_note: "note", annotation_color: "red" });
+  const f = fixture([kept]);
+  f.c.renderMatchReplaceRules();
+  assert.equal(f.els.matchReplaceTarget.value, "new_header");
+  f.c.syncMatchReplaceEditor();
+  assert.deepEqual({ ...f.state.matchReplaceRules[0] }, kept);
+  f.edit("matchReplaceReplace", "X-A: c");
+  assert.deepEqual({ ...f.c.matchReplaceRulesPayload(f.state.matchReplaceRules)[0] }, { ...kept, replace: "X-A: c" });
+});
+
 test("only a new rule with nothing typed in it counts as untouched", () => {
   const f = fixture([rule("a")]);
   assert.equal(f.c.untouchedNewMatchReplaceRule(), null, "a saved rule is never dropped");
@@ -180,7 +247,7 @@ test("ordinary rule clicks retain focus behavior and toggle clicks never select"
   f.row("b").listeners.click({ target: { closest: () => null } });
   assert.equal(f.state.selectedMatchReplaceRuleId, "b");
   assert.equal(f.els.matchReplaceSearch.focused, false);
-  f.row("a").listeners.click({ target: { closest: selector => selector === ".mini-toggle" ? {} : null } });
+  f.row("a").listeners.click({ target: { closest: selector => selector === ".switch-input" ? {} : null } });
   assert.equal(f.state.selectedMatchReplaceRuleId, "b");
   assert.equal(f.state.matchReplaceDirty, false);
   assert.deepEqual(f.requests, []);
@@ -190,7 +257,9 @@ test("rule table edit buttons and transparent toggles expose scoped keyboard foc
   const fs = require("node:fs");
   const path = require("node:path");
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
-  assert.match(css, /#matchReplaceTableBody \.match-replace-edit-rule:focus-visible,\s*#matchReplaceTableBody \.mini-toggle input:focus-visible \+ \.mini-toggle-track\s*\{[^}]*outline: 2px solid var\(--point\);/);
+  assert.match(css, /#matchReplaceTableBody \.match-replace-edit-rule:focus-visible\s*\{[^}]*outline: 2px solid var\(--point\);/);
+  assert.match(css, /input\.switch-input:focus-visible\s*\{[^}]*outline: 2px solid/);
+  assert.doesNotMatch(css, /mini-toggle/, "one switch in the whole app");
 });
 
 test("search options sit next to Search before replacement and annotation actions", () => {
@@ -223,21 +292,17 @@ test("search options wrap without imposing fixed widths", () => {
 });
 
 
-test("compact rule controls target only five single-line fields and retain horizontal padding", () => {
+test("the rule editor has five single-line fields, as tall as every other control", () => {
   const fs = require("node:fs");
   const path = require("node:path");
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
-  const selector = '#matchReplaceForm .settings-field > :is(input[type="text"], select)';
-  assert.equal(css.split(selector).length - 1, 1);
-  const block = css.slice(css.indexOf(selector)).match(/\{([^}]+)\}/)[1];
-  assert.deepEqual(block.trim().split("\n").map(line => line.trim()), ["min-height: var(--control-h);", "padding-block: 4px;"]);
   const form = html.slice(html.indexOf('id="matchReplaceForm"'), html.indexOf('<section class="proxy-panel hidden" id="findingsPanel"'));
   const fields = [...form.matchAll(/<(input|select)\b([^>]+)>/g)]
     .filter(([, tag, attrs]) => tag === "select" || /type="text"/.test(attrs))
     .map(([, , attrs]) => attrs.match(/id="([^"]+)"/)[1]);
   assert.deepEqual(fields, ["matchReplaceScope", "matchReplaceTarget", "matchReplaceSearch", "matchReplaceReplace", "matchReplaceAnnotationColor"]);
-  assert.match(css, /\.settings-field select \{[^}]*padding: 10px 12px;/);
+  assert.match(css, /\.settings-field select \{[^}]*min-height: var\(--control-h\);\s*padding: 4px 10px;/);
   assert.match(css, /--control-h: max\(22px, calc\(var\(--ui-root-size\) \+ 14px\)\);/);
 });
 
@@ -250,7 +315,7 @@ test("Replace categorical columns scale with text while long-content columns sha
   const columns = [...table.matchAll(/<col(?: class="([^"]+)")? \/>/g)].map(match => match[1] || "auto");
   assert.deepEqual(columns, ["match-replace-col-on", "match-replace-col-scope", "match-replace-col-target", "auto", "auto", "match-replace-col-flag", "match-replace-col-flag"]);
   assert.doesNotMatch(table, /<th style=/);
-  assert.deepEqual([...table.matchAll(/<th>([^<]+)<\/th>/g)].map(match => match[1]), ["On", "Scope", "Target", "Search", "Actions", "Re", "Cs"]);
+  assert.deepEqual([...table.matchAll(/<th(?: title="[^"]+")?>([^<]+)<\/th>/g)].map(match => match[1]), ["On", "Scope", "Target", "Search", "Actions", "Re", "Cs"]);
   assert.match(css, /#matchReplacePanel \.match-replace-rules-table \{\s*min-width: calc\(200px \+ 42ch\);\s*\}/);
   for (const [name, width] of [["on", "56px"], ["scope", "calc(10ch + 24px)"], ["target", "calc(13ch + 24px)"], ["flag", "calc(2.5ch + 24px)"]]) {
     assert.ok(css.includes(`#matchReplacePanel .match-replace-col-${name} { width: ${width}; }`));

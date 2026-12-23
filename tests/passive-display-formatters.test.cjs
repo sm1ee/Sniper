@@ -29,6 +29,10 @@ test("timestamp display accepts every server precision and equivalent UTC offset
   ]) assert.equal(c.formatTimestamp(timestamp), expected);
 });
 
+test("the hour after midnight is 00, as the search reads it", () => {
+  assert.equal(fixture().formatTimestamp(new Date(2026, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 00:05:10");
+});
+
 test("missing or unparseable timestamp metadata has a neutral fallback", () => {
   const c = fixture();
   for (const value of [undefined, null, "", "invalid timestamp", "2026-99-99T00:00:00Z"])
@@ -125,6 +129,22 @@ for (const [closed_at, duration_ms, expected] of [
     assert.doesNotMatch(els.websocketTableBody.innerHTML, /undefined|NaN|Infinity|Invalid Date/);
   });
 }
+
+test("drawing the WebSocket list again leaves the space just typed in its search", () => {
+  const els = { websocketSearchInput: node(), websocketMeta: node(), websocketTableBody: node() };
+  els.websocketSearchInput.value = "chat ";
+  const state = { websocketQuery: "chat", websocketSessions: [] };
+  const c = fixture(["renderWebsocketSessionTable"], {
+    els, state, websocketFilterIsActive: () => true,
+    websocketRenderedSessionWindow: entries => ({ renderedEntries: entries, topPadding: 0, bottomPadding: 0 }),
+    scheduleWebsocketQueryBackfill() {}, buildWebsocketFilterSummary: () => "", updateWebsocketSortIndicators() {},
+  });
+  c.renderWebsocketSessionTable([]);
+  assert.equal(els.websocketSearchInput.value, "chat ");
+  state.websocketQuery = "other";
+  c.renderWebsocketSessionTable([]);
+  assert.equal(els.websocketSearchInput.value, "other");
+});
 
 for (const duration_ms of [null, 0, 1250]) {
   test(`saved result table renders nullable duration ${duration_ms} and status without starting work`, () => {

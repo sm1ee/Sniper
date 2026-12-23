@@ -11,7 +11,7 @@ function fixture() {
   const focusListeners = new Set();
   document.addEventListener = (type, listener) => { if (type === 'focusin') focusListeners.add(listener); };
   document.removeEventListener = (type, listener) => { if (type === 'focusin') focusListeners.delete(listener); };
-  const state = { activeTool: 'replay', activeReplayTabId: 'a', replayRenamingTabId: null,
+  const state = { activeTool: 'replay', activeReplayTabId: 'a', replayRenamingTabId: null, replayFoldedGroups: [], replaySelectedTabIds: [],
     replayTabs: [{ id: 'a', customLabel: 'A' }, { id: 'b', customLabel: 'B' }] };
   let rows = [], modal = null, afterReplace = null, sessionId = 'session-a';
   const metadataEdits = [];

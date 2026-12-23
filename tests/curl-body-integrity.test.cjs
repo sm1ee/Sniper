@@ -47,7 +47,9 @@ for (const [name, body] of bodyCases) {
       if (!body) assert.ok(c.requestToCurl(parsed).includes("--data-raw ''"));
       assert.ok(c.requestToPython(parsed).includes(`data = ${JSON.stringify(body)}`));
       assert.ok(c.requestToFetch(parsed).includes(`body: ${JSON.stringify(body)}`));
-      assert.ok(c.requestToPowerShell(parsed).includes(`-Body '${body.replace(/'/g, "''")}'`));
+      const text = `'${body.replace(/'/g, "''")}'`;
+      assert.ok(c.requestToPowerShell(parsed).endsWith(
+        `-Body ${/[^\x00-\x7f]/.test(body) ? `([Text.Encoding]::UTF8.GetBytes(${text}))` : text}`));
     });
   }
 }
@@ -215,7 +217,8 @@ for (const q of powerShellQuotes) {
     const parsed = c.parseRequestForExport(raw, "https", "example.com", "");
     const { strings, outside } = powerShellStrings(c.requestToPowerShell(parsed));
     assert.deepEqual(strings, [`https://example.com/p${q}?k=${q}`, "POST", `X-${q}`, `v${q}`, `b${q}; calc; ${q}`]);
-    assert.equal(outside, "Invoke-WebRequest -Uri  `\n  -Method  `\n  -Headers @{=} `\n  -Body ");
+    const body = q === "'" ? "" : "([Text.Encoding]::UTF8.GetBytes())";
+    assert.equal(outside, `Invoke-WebRequest -Uri  \`\n  -Method  \`\n  -Headers @{=} \`\n  -Body ${body}`);
   });
 }
 

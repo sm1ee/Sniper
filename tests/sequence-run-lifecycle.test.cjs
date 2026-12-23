@@ -106,7 +106,10 @@ for (const outcome of ['success', 'api-error', 'network']) {
     assert.equal(f.state.sequenceRunning, false); assert.equal(f.button.disabled, false); assert.equal(f.button.textContent, 'Run');
     assert.equal(f.renders(), renders); assert.equal(f.editor(), editor); assert.equal(f.document.activeElement, editor);
     assert.equal(editor.value, 'B DOM-only draft'); assert.equal(f.state.editingSequence.steps[0].request_text, 'B model-backed draft');
-    assert.equal(f.state.sequenceRunResult, null); assert.equal(f.toasts.length, 0);
+    assert.equal(f.state.sequenceRunResult, null, 'B keeps its own results');
+    // A's end is told all the same: in Past runs, or as the error it was.
+    assert.equal(f.toasts.length, outcome === 'success' ? 0 : 1);
+    assert.equal(/Sequence a/.test(f.document.getElementById('sequencePastRunsBody').innerHTML), outcome === 'success');
     await f.start(); assert.equal(f.requests.length, 2); await f.settle(1);
   });
 
@@ -130,17 +133,24 @@ for (const outcome of ['true', 'false', 'reject']) test(`navigation during save 
   await f.pending[0];
   assert.equal(f.requests.length, 0); assert.equal(f.state.sequenceRunning, false); assert.equal(f.button.disabled, false);
   assert.equal(f.renders(), renders); assert.equal(f.editor(), editor); assert.equal(f.document.activeElement, editor);
-  assert.equal(editor.value, 'B unsynced draft'); assert.equal(f.toasts.length, 0);
+  assert.equal(editor.value, 'B unsynced draft'); assert.equal(f.toasts.length, outcome === 'reject' ? 1 : 0);
 });
 
-for (const change of ['newer draft', 'A-B-A']) test(`${change} releases busy but preserves current editor`, async () => {
+test('a draft changed while Run saved it does not run, and the person is told', async () => {
+  const f = fixture({ delaySave: true }); await f.start(); f.save(false); await f.pending[0];
+  assert.equal(f.requests.length, 0); assert.equal(f.state.sequenceRunning, false);
+  assert.match(f.toasts[0][0], /Not run/);
+});
+
+for (const change of ['newer draft', 'A-B-A']) test(`${change} releases busy, preserves current editor and shows the result`, async () => {
   const f = fixture(); await f.start();
   if (change === 'A-B-A') { await f.select('b'); await f.select('a'); }
   const editor = f.editor(); editor.focus(); editor.value = 'Current edited draft'; f.container.input();
   editor.value = 'Current DOM-only draft'; const renders = f.renders(); await f.settle();
   assert.equal(f.state.sequenceRunning, false); assert.equal(f.button.disabled, false); assert.equal(f.renders(), renders);
   assert.equal(f.editor(), editor); assert.equal(f.document.activeElement, editor); assert.equal(editor.value, 'Current DOM-only draft');
-  assert.equal(f.state.sequenceRunResult, null);
+  assert.equal(f.state.sequenceRunResult.status, 'completed');
+  assert.match(f.document.getElementById('sequenceRunResultsBody').innerHTML, /Step 1/);
 });
 
 for (const selection of ['empty B', 'no sequence']) test(`stale cleanup leaves Run disabled for ${selection}`, async () => {
@@ -170,7 +180,7 @@ for (const transition of ['same session', 'A-B-A']) test(`${transition} reset an
   const renders = f.renders(); await f.settle();
   assert.equal(f.state.sequenceRunning, false); assert.equal(f.button.disabled, false); assert.equal(f.renders(), renders);
   assert.equal(f.editor(), editor); assert.equal(f.document.activeElement, editor); assert.equal(editor.value, 'Fresh unsynced draft');
-  assert.equal(f.state.sequenceRunResult, null); assert.equal(f.toasts.length, 0);
+  assert.equal(f.state.sequenceRunResult.status, 'completed'); assert.equal(f.toasts.length, 0);
 });
 
 test('preflight parse error releases the control without making save or run requests', async () => {

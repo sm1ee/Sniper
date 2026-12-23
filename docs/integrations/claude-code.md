@@ -6,6 +6,9 @@ Claude Code drives Sniper through [`sniper-cli`](../guides/cli.md), not the
 UI. A bundled skill teaches it the commands, that writes need `--dry-run` before
 `--yes`, and that captures carry real credentials.
 
+To ask Claude Code from inside Sniper instead, use the
+[agent panel](agent-panel.md). It needs no skill.
+
 ## Install the skill
 
 ```bash
@@ -91,7 +94,8 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 ```
 
 Scope filters views and holds; it does not stop capture. Patterns are
-normalised: `127.0.0.1:18913` is saved as `127.0.0.1`.
+normalised: `127.0.0.1:18913` is saved as `127.0.0.1`. To also keep requests to
+other hosts from leaving, add `--block-out-of-scope true`.
 
 **"Hold the next request so I can look at it before it goes out."**
 

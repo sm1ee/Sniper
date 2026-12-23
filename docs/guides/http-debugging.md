@@ -131,15 +131,20 @@ that order and says so in `warnings`.
 
 A browser opened for a session other than the active one has a profile of its
 own, so it starts signed out. **Share sign-ins** in the **Open browser** menu
-(`capture browser share-sign-ins --enabled true --yes`) makes it start with the
-cookies of the active session's browser of the same kind. Unlike the two
-checkboxes, the switch is saved. The copy is made when
-the browser starts, from the cookies on disk, which Chromium writes about every
-30 seconds; a sign-in made later stays in its own window, and local storage is
-not copied. It is off by default: testing as two users needs the browsers apart.
+(`capture browser share-sign-ins --enabled true --yes`) makes a browser start
+with the cookies of all of Sniper's browsers of the same kind, so signing in
+once, in any of them, serves the next one opened. Where two hold the same
+cookie, it takes the one updated last. On Windows, and on Linux without the
+`sqlite3` command, it takes only the cookies of the browser that saved its own
+last. Unlike the two checkboxes, the switch is saved. The copy is made when the
+browser starts, from the cookies on disk, which Chromium writes about every 30
+seconds; a sign-in made later stays in its own window, and local storage is not
+copied. It is off by default: testing as two users needs the browsers apart.
 The result of `capture browser open` names the colour the window wears
 (`color`, `color_name`), and `session port list` gives each session's
-(`browser_color`, `browser_color_name`).
+(`browser_color`, `browser_color_name`). ego lite 0.6.5 and later do not show
+the colour on the window; an agent driving ego names its task space after the
+session instead.
 
 | Browser | Platforms | An agent drives it through |
 |---|---|---|
@@ -332,7 +337,10 @@ path, status and MIME type. To find a value in headers or bodies, search:
 Matches are grouped by transaction, each with its `side`, `offset` and
 `context`. An empty result means the value is absent only when `complete` is
 `true`. Otherwise `stopped_by` says whether `--max-matches` or `--byte-budget`
-ran out.
+ran out; the newest transactions are searched first. `unsearchable` counts the
+transactions whose bodies could not be read, and `partly_searched` those with a
+body that was cut at the capture limit or is still compressed. The `url` side is
+the whole URL, with scheme and host.
 
 ## Reading one transaction
 
@@ -419,6 +427,11 @@ Scope matches hosts only:
 - `api.example.com` is exact.
 - A port or path in a pattern is dropped: `127.0.0.1:18911/api/*` is stored as
   `127.0.0.1`.
+- A name that is not ASCII is stored in the form a browser sends:
+  `bücher.example.com` as `xn--bcher-kva.example.com`.
+- One entry can hold several hosts, with commas or spaces between them.
+- An entry that names no host is refused, and so is a network such as
+  `192.0.2.0/24`. Nothing is saved then.
 
 The API takes the scoped view as `in_scope_only`, but `capture http list` has no
 such flag; filter with `--host` instead.
@@ -451,9 +464,8 @@ character per byte in Replay and Intercept, as Burp's Raw view shows it. Change
 does not read local files, so a part given as `@file` or `<file` stays empty.
 
 `--host`, `--port` and `--scheme` on `replay open` and `replay update` change
-where the request goes without touching its `Host:` header. If the captured host
-is an IP address, as everywhere in this guide, they are refused with
-`Replay target override is not supported when the request host is an IP address`.
+where the request goes without touching its `Host:` header. A request whose
+`Host:` is an IP address reaches another target over HTTP/1.1 only.
 
 A request read with `--request-file` or `--stdin` has no scheme of its own.
 `--scheme`, or the scheme of a URL given to `--host`, sets it and is not an
@@ -466,6 +478,13 @@ several requests can mark what each one tests:
 clears the name. A label-only update also works on a saved WebSocket tab and
 sends no request. Labels collapse whitespace and are limited to 80 characters.
 `--label` with request or target options needs an HTTP tab.
+
+`--group` on the same commands puts the tab in the group of that name, and a new
+name starts one: `replay open --request-file login.txt --group "login" --yes`.
+`--group ""` takes the tab out. It needs an HTTP tab. In the app, right-click a
+tab to move it to a group, or drag it in, and click the group's name to fold it.
+Cmd-click (Ctrl-click on Windows and Linux) or Shift-click selects several tabs
+to move together.
 
 ## Where sessions live on disk
 
@@ -512,8 +531,10 @@ started. Pass `--api` when more than one instance is running.
 
 - Sniper captures only clients that use the proxy.
 - Certificate-pinned apps reject the Sniper root. Add their hosts to
-  **SSL passthrough hosts** under **Capture ▸ Settings** to tunnel their traffic
-  through unread.
+  **TLS passthrough** under **Capture ▸ Settings** to tunnel their traffic
+  through unread. This holds for a client that connects to an address too, by
+  the name it asks for in TLS. An address in the list passes every name on it,
+  one in **Out of scope** too, because Sniper does not read that tunnel.
 - The MITM path speaks HTTP/1.1 to the client, so it is not the tool for an
   HTTP/2-specific problem.
 - `sniper-cli manifest` lists what the CLI covers. The in-scope history toggle and

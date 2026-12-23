@@ -51,7 +51,24 @@ pub struct UpstreamProxy {
     /// checked when it is saved, and a session port can open there afterwards.
     #[serde(skip)]
     pub own_listeners: crate::session_ports::OwnListeners,
+    /// The Scope lists, include and exclude, while the session blocks what is
+    /// outside them. Attached with the bypass list, so that whatever holds a
+    /// session's way out can ask `check_destination`.
+    #[serde(skip)]
+    pub blocks_outside: Option<(Vec<String>, Vec<String>)>,
 }
+
+/// A target that `check_destination` refuses.
+#[derive(Debug)]
+pub struct OutsideScope(String);
+
+impl std::fmt::Display for OutsideScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is out of scope. Sniper blocked the request.", self.0)
+    }
+}
+
+impl std::error::Error for OutsideScope {}
 
 impl std::fmt::Debug for UpstreamProxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -100,6 +117,38 @@ impl UpstreamProxy {
     /// the same here as in scope and TLS passthrough.
     pub fn bypasses(&self, host: &str) -> bool {
         crate::scope::host_matches_any(host, &self.bypass_hosts)
+    }
+
+    /// Refuses a host outside Scope while the session blocks those. Every way
+    /// out of a session asks this before it connects or looks a name up;
+    /// `connect` asks it itself. What counts is where the connection goes: a
+    /// `Host` header that names another host is an ordinary test. Scope
+    /// patterns name hosts alone, so a tunnel and the requests in it get the
+    /// same answer.
+    pub fn check_destination(&self, host: &str) -> std::result::Result<(), OutsideScope> {
+        match &self.blocks_outside {
+            Some((include, exclude))
+                if !crate::special_host::is_special_host(host)
+                    && !crate::scope::is_host_in_scope(host, include, exclude) =>
+            {
+                Err(OutsideScope(crate::scope::normalize_host_for_matching(
+                    host,
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses a name in Out of scope that a client asks a server for, in TLS or
+    /// in `Host`: that leads to the host the entry is about. In scope is about
+    /// where the connection goes, which `check_destination` asks.
+    pub fn check_asked_name(&self, name: &str) -> std::result::Result<(), OutsideScope> {
+        match &self.blocks_outside {
+            Some((_, exclude)) if crate::scope::host_matches_any(name, exclude) => Err(
+                OutsideScope(crate::scope::normalize_host_for_matching(name)),
+            ),
+            _ => Ok(()),
+        }
     }
 
     fn parsed_url(&self) -> Result<url::Url> {
@@ -212,6 +261,7 @@ impl UpstreamProxy {
     }
 
     pub async fn connect(&self, host: &str, port: u16) -> Result<TcpStream> {
+        self.check_destination(host)?;
         tokio::time::timeout(
             Duration::from_secs(10),
             self.connect_inner(host.trim_matches(['[', ']']), port),
@@ -419,6 +469,27 @@ mod peer_route_tests {
         assert!(url.username().contains("%2520"));
         assert!(url.password().unwrap().contains("%2525"));
         assert!(proxy.apply(reqwest::Client::builder()).is_ok());
+    }
+
+    #[test]
+    fn a_blocked_address_is_blocked_however_it_is_written() {
+        let proxy = UpstreamProxy {
+            blocks_outside: Some((Vec::new(), vec!["127.0.0.1".to_string()])),
+            ..Default::default()
+        };
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:80",
+            "127.1",
+            "2130706433:8000",
+            "0x7f.0.0.1",
+            "127.0.0.1.",
+        ] {
+            assert!(proxy.check_destination(host).is_err(), "{host}");
+        }
+        for host in ["127.0.0.2", "example.com", "example.com:443", "[::2]:80"] {
+            assert!(proxy.check_destination(host).is_ok(), "{host}");
+        }
     }
 
     #[test]

@@ -77,7 +77,7 @@ test('paths that differ only in an ID share one row, opened to list them', async
   const html = f.els.detail.innerHTML;
   assert.match(html, /data-service-endpoint-group="[^"]+"[^>]*>[^]*?\/web\/chats\/<span class="service-map-path-id">\{number\}<\/span>\/posts<\/span><small>2 paths<\/small>[^]*?>6</, 'one row, its rows summed');
   assert.deepEqual(rows(f.els.detail), [2, 3], 'closed, and a template seen once keeps its own path');
-  assert.match(html, /1–3 \/ 3 matching \(4 paths\) · 4 loaded · 0 hidden by endpoint filters/);
+  assert.match(html, />3 endpoints · 4 paths</);
   const key = JSON.stringify([A, 'GET', '/web/chats/{number}/posts']);
   f.click({ serviceEndpointGroup: key });
   assert.deepEqual(rows(f.els.detail), [0, 1, 2, 3], 'open, it lists its paths');
@@ -138,7 +138,7 @@ test('exact method filter distinguishes GET, get, unknown methods and literal as
   await f.load(snapshot([origin(A, methods.map(method => endpoint('/same', method)))]));
   for (const [index, method] of methods.entries()) {
     f.filter('method', method); assert.deepEqual(rows(f.els.detail), [index]); assert.deepEqual(rows(f.els.catalog), [index]);
-    assert.equal(f.state.endpointMethod, method); assert.match(f.els.detail.innerHTML, /Method \(exact\)/);
+    assert.equal(f.state.endpointMethod, method); assert.match(f.els.detail.innerHTML, /aria-label="Method"/);
   }
   f.filter('method', 'G'); assert.deepEqual(rows(f.els.detail), []); assert.equal(f.requests.length, 1);
 });
@@ -169,7 +169,7 @@ test('filters reset both pages but preserve verified evidence and graph state ou
   assert.equal(f.state.endpointSelection.path, '/path-110'); assert.equal(f.els.canvas.innerHTML, graph); assert.equal(f.state.zoomScale, zoom);
   assert.match(f.els.detail.innerHTML, /outside the loaded endpoint filters/); assert.match(f.els.detail.innerHTML, /Capture info/);
   tab(f, 'apis'); assert.match(f.els.detail.innerHTML, /No loaded endpoints match/);
-  f.click({ serviceEndpointFilterClear: 'true' }); assert.equal(f.state.endpointMethod, ''); assert.equal(f.state.endpointPath, '');
+  f.filter('method', ''); f.filter('path', ''); assert.equal(f.state.endpointMethod, ''); assert.equal(f.state.endpointPath, '');
   assert.equal(f.state.evidence, verified); assert.doesNotMatch(f.els.detail.innerHTML, /outside the loaded endpoint filters/);
   assert.equal(f.requests.length, 2);
 });
@@ -186,9 +186,9 @@ test('origin search remains independent and local counts disclose each filter se
   const f = fixture(); await f.load(snapshot([origin(A, [endpoint('/keep'), endpoint('/hide')]), origin(B, [endpoint('/keep')])]));
   f.controller.selectOrigin(A, 0); f.search('api.example.com'); f.filter('path', '/keep');
   assert.equal(f.state.query, 'api.example.com'); assert.equal(f.state.endpointSelection.path, '/keep');
-  assert.match(f.els.catalog.innerHTML, /1 matching · 3 loaded · 0 hidden by endpoint filters · 2 hidden by origin search/);
+  assert.match(f.els.catalog.innerHTML, />1 endpoint · 2 hidden by origin search</);
   assert.match(f.els.detail.innerHTML, /Selected origin is outside the origin search/);
-  tab(f, 'apis'); assert.match(f.els.detail.innerHTML, /1 matching · 2 loaded · 1 hidden by endpoint filters/);
+  tab(f, 'apis'); assert.match(f.els.detail.innerHTML, />1 endpoint · 1 hidden by filter</);
   f.search('/keep'); assert.deepEqual(rows(f.els.catalog), []); assert.deepEqual(rows(f.els.detail), [0]);
   assert.equal(f.state.endpointPath, '/keep'); assert.equal(f.requests.length, 1);
 });
@@ -196,7 +196,7 @@ test('origin search remains independent and local counts disclose each filter se
 test('loaded-filter zero results never imply server omissions or exhaustive inventory', async () => {
   const f = fixture(); await f.load(snapshot([origin(A)], { complete: false, stopped_by: ['max_records', 'endpoint_limit'], retained_rows: 20000, considered_rows: 10000, omitted_rows: 900 }));
   const status = f.els.status.textContent; f.filter('path', '/absent');
-  assert.match(f.els.detail.innerHTML, /0–0 \/ 0 matching · 130 loaded · 130 hidden by endpoint filters/);
+  assert.match(f.els.detail.innerHTML, />0 endpoints · 130 hidden by filter</);
   assert.equal(f.els.status.textContent, status); assert.match(status, /900 omitted/); assert.equal(f.requests.length, 1);
 });
 
@@ -242,13 +242,23 @@ test('path filter rerenders restore the owned input caret without stealing anoth
   const unrelated = {}; f.document.activeElement = unrelated; f.filter('path', '/other'); assert.equal(f.document.activeElement, unrelated);
 });
 
+test('the endpoint filters are one row, and the count says only what applies', async () => {
+  const f = fixture(); await f.load(); f.controller.selectOrigin(A);
+  const html = f.els.detail.innerHTML;
+  assert.match(html, /<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints">/);
+  assert.match(html, /<select [^>]*aria-label="Method"/); assert.match(html, /<input type="search" [^>]*aria-label="Path contains"/);
+  assert.doesNotMatch(html, /<fieldset|<legend|Clear</);
+  assert.match(html, />1–50 of 130 endpoints</, 'the range only where there are pages');
+  assert.doesNotMatch(html, /loaded ·|0 hidden/);
+});
+
 test('filter controls are contained in API lists and bounded at narrow widths, without Scope strip changes', () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
   const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
   const toolbar = html.slice(html.indexOf('<div class="service-map-toolbar">'), html.indexOf('<div class="service-map-status"'));
   assert.doesNotMatch(toolbar, /endpoint-filter|Path contains|Method \(exact\)/);
   assert.match(css, /\.service-map-endpoint-filters \{ min-inline-size: 0/);
-  assert.match(css, /grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1.4fr\) auto/);
+  assert.match(css, /grid-template-columns: auto minmax\(0, 1fr\)/);
   assert.match(css, /service-map-endpoint-filter-controls select \{ width: 100%; min-width: 0; max-width: 100%/);
 });
 
@@ -277,5 +287,5 @@ test('a truly empty fresh result clamps both pages after transient invalidation'
   assert.equal(f.state.page, 0); assert.equal(f.state.detailPage, 0);
   assert.equal(f.state.pageAnchor, null); assert.equal(f.state.detailPageAnchor, null);
   assert.deepEqual(rows(f.els.catalog), []); assert.deepEqual(rows(f.els.detail), []);
-  assert.match(f.els.catalog.innerHTML, /0–0 \/ 0 matching · 0 loaded/);
+  assert.match(f.els.catalog.innerHTML, />0 endpoints</);
 });

@@ -47,7 +47,7 @@ const c = loadFunctions(
   [
     "getFilteredFindings", "updateCategoryFilter", "ensureFindingsCategoryOption",
     "isInScopeHost", "hostMatchesScopePattern",
-    "normalizeHostForMatching", "hostWithoutPort",
+    "normalizeHostForMatching", "asciiHost", "hostWithoutPort",
     "summaryMatchesAdvancedSearch", "summaryQuickSearchHaystack", "foldHeaderSearchText",
   ],
   {

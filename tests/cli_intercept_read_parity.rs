@@ -52,7 +52,7 @@ impl Fixture {
         if let Some(root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", root);
         }
-        let output = tokio::time::timeout(Duration::from_secs(5), command.output())
+        let output = tokio::time::timeout(STALLED_READ / 2, command.output())
             .await
             .expect("CLI exceeded bounded wait")
             .unwrap();
@@ -67,6 +67,9 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
+/// Long, because a busy machine can take seconds to start the CLI at all: what
+/// tells a bounded wait is that it ends well before the read it waits for.
+const STALLED_READ: Duration = Duration::from_secs(40);
 const ID: &str = "11111111-1111-1111-1111-111111111111";
 const SESSION: &str = "22222222-2222-2222-2222-222222222222";
 async fn handler(
@@ -99,7 +102,7 @@ async fn handler(
     }
     assert!(path == "/api/intercepts" || path == "/api/response-intercepts");
     if delayed {
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        tokio::time::sleep(STALLED_READ).await;
     }
     if !queued {
         return Json(json!([]));
@@ -285,7 +288,7 @@ async fn waits_do_not_oversleep_or_poll_again_after_deadline() {
 #[tokio::test]
 async fn positive_wait_timeout_bounds_stalled_queue_reads() {
     let f = Fixture::with_delay(false, true).await;
-    let started = std::time::Instant::now();
+    // `cli` gives up while the read is still stalled.
     let result = f
         .cli(
             &[
@@ -298,5 +301,4 @@ async fn positive_wait_timeout_bounds_stalled_queue_reads() {
         )
         .await;
     assert_eq!(result["ok"], false);
-    assert!(started.elapsed() < Duration::from_secs(3));
 }

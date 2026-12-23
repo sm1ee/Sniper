@@ -1,0 +1,1469 @@
+//! `sniper-cli mcp`: Sniper's tools for the agent of the Agent panel, as an MCP
+//! server on stdin and stdout.
+//!
+//! Sniper starts the agent, and the agent starts this. The server holds the run
+//! to what it may do, by the token every call here carries (`src/agent.rs`).
+//! What this adds is what the agent does not get to see: the values of cookies
+//! and sign-in headers. The requests it makes carry them all the same.
+
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
+
+use sniper::{
+    agent::hidden::{Text, CUT},
+    service_map_auth::{mask, signs_in},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::mpsc,
+};
+
+use super::*;
+
+mod actions;
+
+/// Names the run on every call this process makes.
+pub(super) const TOKEN_ENV: &str = "SNIPER_AGENT_TOKEN";
+/// Names the operation a process of ours carries out.
+pub(super) const CALL_ENV: &str = "SNIPER_AGENT_CALL";
+
+/// Begins what stands for a value the agent does not see. The number after it
+/// is the value's, so the agent can tell one sign-in from another. Left in a
+/// header it writes, the value is put back.
+const HIDDEN: &str = "[hidden by Sniper";
+/// Characters of one body in one answer.
+const BODY_PART: usize = 12_000;
+/// Characters of one answer. Claude Code writes one of 50,000 to a file, which
+/// this agent has no tool to open.
+const ANSWER: usize = 45_000;
+
+pub(super) async fn serve(api: Option<String>, session: Option<Uuid>) -> Result<()> {
+    let session = session.context("--session-id is required")?;
+    if env::var_os(TOKEN_ENV).is_none() {
+        bail!("Sniper's Agent panel starts this command");
+    }
+    let tools = Arc::new(Tools {
+        api: ApiClient::discover(api).await?,
+        session,
+        sending: Default::default(),
+        opened: Default::default(),
+        secrets: Default::default(),
+        fuzzer_text: Default::default(),
+    });
+
+    let (answers, mut answered) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let mut out = tokio::io::stdout();
+        while let Some(answer) = answered.recv().await {
+            let line = format!("{answer}\n");
+            if out.write_all(line.as_bytes()).await.is_err() || out.flush().await.is_err() {
+                return;
+            }
+        }
+    });
+
+    // Calls run side by side: one of them can wait for the person for an hour.
+    let mut running = HashMap::<String, tokio::task::AbortHandle>::new();
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await.context("failed to read stdin")? {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let method = message["method"].as_str().unwrap_or_default();
+        let Some(id) = message.get("id").cloned() else {
+            if method == "notifications/cancelled" {
+                let id = message["params"]["requestId"].to_string();
+                if let Some(call) = running.remove(&id) {
+                    call.abort();
+                }
+            }
+            continue;
+        };
+        let answer = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "sniper", "version": env!("CARGO_PKG_VERSION") },
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tool_list() })),
+            "tools/call" => {
+                running.retain(|_, call| !call.is_finished());
+                let (tools, answers) = (tools.clone(), answers.clone());
+                let name = id.to_string();
+                let call = tokio::spawn(async move {
+                    let (text, failed) = match tools.call(&message["params"]).await {
+                        Ok(text) => (text, false),
+                        Err(error) => (format!("{error:#}"), true),
+                    };
+                    let (text, failed) = match tools.hide(&text).await {
+                        Ok(text) => (text, failed),
+                        Err(error) => (format!("{error:#}"), true),
+                    };
+                    let mut text = cut(&text, ANSWER);
+                    if text.ends_with(CUT) {
+                        text += "\n[The answer is cut here. Ask for less at a time.]";
+                    }
+                    let _ = answers.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": failed,
+                        },
+                    }));
+                });
+                running.insert(name, call.abort_handle());
+                continue;
+            }
+            _ => Err(json!({ "code": -32601, "message": "Method not found" })),
+        };
+        let _ = answers.send(match answer {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+        });
+    }
+    // The agent is gone. The calls that still run end with this process.
+    Ok(())
+}
+
+fn tool(name: &str, reads: bool, description: &str, fields: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": fields,
+            "required": required,
+            "additionalProperties": false,
+        },
+        "annotations": { "readOnlyHint": reads },
+    })
+}
+
+fn tool_list() -> Vec<Value> {
+    let text = |description: &str| json!({ "type": "string", "description": description });
+    let number = |description: &str| json!({ "type": "integer", "description": description });
+    let mut tools = vec![
+        tool(
+            "history_search",
+            true,
+            "Requests captured in this session, newest first: number, method, URL, status, type and size.",
+            json!({
+                "contains": text("Text to find in URLs, headers and bodies. Shows where it is."),
+                "query": text("Text to find in the method, host, path, status or type."),
+                "method": text("Such as POST."),
+                "host": text("Part of the host."),
+                "status": text("Such as 403, 4xx or 200-299."),
+                "mime": text("Part of the response type, such as json."),
+                "before": number("Only requests older than this number, to go on from a full list."),
+                "limit": number("How many, 50 unless given, 200 at most."),
+            }),
+            &[],
+        ),
+        tool(
+            "request_read",
+            true,
+            "One captured request with its response, or the request in a Replay tab. A long body comes in parts. \
+             The values of cookies and sign-in headers are hidden and numbered: the same number is the same value.",
+            json!({
+                "request": number("Its number in History."),
+                "id": text("Its id, where another tool gave that instead."),
+                "tab": number("A Replay tab, instead of a captured request."),
+                "request_body_from": number("Read on in the request body from this character."),
+                "response_body_from": number("Read on in the response body from this character."),
+            }),
+            &[],
+        ),
+        tool(
+            "service_map",
+            true,
+            "The hosts of this session: endpoints, how requests sign in, server and front-end technology, known vulnerabilities, and the Scope.",
+            json!({ "origin": text("One origin in full, such as https://shop.example.com.") }),
+            &[],
+        ),
+        tool(
+            "findings_read",
+            true,
+            "What Sniper's scanner and you have found so far. With an id, one finding in full.",
+            json!({ "id": text("The id a list gave.") }),
+            &[],
+        ),
+        tool(
+            "replay_open",
+            false,
+            "Makes a request in a Replay tab, where the person sees it and can edit it. Sends nothing. \
+             Start from a captured request to keep its headers and its sign-in, and name only what is different. \
+             To try the next variant, change the tab you have instead of opening another.",
+            json!({
+                "label": text("A short name for the tab, such as: Order of another user."),
+                "from": number("Start from this captured request."),
+                "from_tab": number("Start from a copy of this Replay tab."),
+                "tab": number("Change this tab, which you opened, instead of opening one."),
+                "url": text("An absolute URL, or a path to stay on the same host."),
+                "method": text("Such as POST."),
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": ["string", "null"] },
+                    "description": "Headers to set. null removes one. Where you want a hidden value back, write what stands for it.",
+                },
+                "body": text("The new body. Content-Length follows it."),
+                "sign_in_from": number("Use the cookies and sign-in headers of this captured request instead."),
+            }),
+            &[],
+        ),
+        tool(
+            "replay_send",
+            false,
+            "Sends the request of a tab you opened, and gives the response. The person may be asked first, \
+             and may edit the request before it goes out.",
+            json!({ "tab": number("The number replay_open gave.") }),
+            &["tab"],
+        ),
+        tool(
+            "finding_add",
+            false,
+            "Writes a finding to Findings. Only for what a response has shown.",
+            json!({
+                "request": number("The captured request that shows it."),
+                "title": text("The problem in one line."),
+                "severity": { "type": "string", "enum": ["info", "low", "medium", "high", "critical"] },
+                "detail": text("What is wrong, how to repeat it, and what an attacker gets."),
+                "evidence": text("The part of the response that shows it."),
+            }),
+            &["request", "title", "severity", "detail"],
+        ),
+    ];
+    tools.extend(actions::tool_list());
+    tools
+}
+
+struct Tools {
+    api: ApiClient,
+    session: Uuid,
+    /// Held while a request waits for the person and goes out: the tab they
+    /// look at stays as it is, and one card is up at a time.
+    sending: tokio::sync::Mutex<()>,
+    /// The tabs this run opened, by number. It changes and sends no other.
+    opened: Mutex<HashMap<usize, String>>,
+    /// What to keep out of bodies and messages too.
+    secrets: Mutex<Secrets>,
+    /// The request this run put in the Fuzzer. Another one there is the
+    /// person's.
+    fuzzer_text: Mutex<Option<String>>,
+}
+
+/// The number of each value the agent was told is hidden.
+#[derive(Default)]
+struct Secrets(HashMap<String, usize>);
+
+impl Secrets {
+    /// What stands for a value, in every answer.
+    fn stand_in(&mut self, value: &str) -> String {
+        let next = self.0.len() + 1;
+        let number = *self.0.entry(value.to_string()).or_insert(next);
+        format!("{HIDDEN}: value {number}]")
+    }
+
+    /// A text without these values and the ones that have a number.
+    fn hide(&mut self, text: &str, mut values: HashSet<String>) -> Result<String> {
+        values.extend(self.0.keys().cloned());
+        let within = Text::new(text)?;
+        let mut found: Vec<_> = values
+            .iter()
+            .flat_map(|value| within.find(value).into_iter().map(move |at| (at, value)))
+            .collect();
+        // A value can be the beginning of another: the longer one goes.
+        found.sort_by_key(|(at, value)| (at.start, Reverse(at.end), value.len()));
+        let (mut shown, mut end) = (String::with_capacity(text.len()), 0);
+        for (at, value) in found {
+            if at.start >= end {
+                shown += &text[end..at.start];
+                shown += &match at.len() == value.len() {
+                    true => self.stand_in(value),
+                    false => format!("{HIDDEN}]"),
+                };
+            }
+            end = end.max(at.end);
+        }
+        Ok(shown + &text[end..])
+    }
+
+    /// A text the agent wrote, with the values it was not shown. Each has to
+    /// be in one of `held`: a value goes back to where it was, and to no
+    /// other place.
+    fn put_back(&self, text: &str, held: &[String]) -> Result<String> {
+        let (mut whole, mut rest) = (String::new(), text);
+        while let Some(at) = rest.find(HIDDEN) {
+            let end = rest[at..].find(']').map(|end| at + end + 1);
+            let shown = &rest[at..end.unwrap_or(rest.len())];
+            let value = self.0.iter().find_map(|(value, number)| {
+                (shown == format!("{HIDDEN}: value {number}]")).then_some(value)
+            });
+            let value = value.filter(|value| held.iter().any(|text| text.contains(*value)));
+            whole += &rest[..at];
+            whole += value.with_context(|| format!("{shown} was not here before"))?;
+            rest = &rest[at + shown.len()..];
+        }
+        Ok(whole + rest)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistorySearch {
+    contains: Option<String>,
+    query: Option<String>,
+    method: Option<String>,
+    host: Option<String>,
+    status: Option<String>,
+    mime: Option<String>,
+    before: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestRead {
+    request: Option<u64>,
+    id: Option<Uuid>,
+    tab: Option<usize>,
+    request_body_from: Option<usize>,
+    response_body_from: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceMapRead {
+    origin: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindingsRead {
+    id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayOpen {
+    label: Option<String>,
+    from: Option<u64>,
+    from_tab: Option<usize>,
+    tab: Option<usize>,
+    url: Option<String>,
+    method: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, Option<String>>,
+    body: Option<String>,
+    sign_in_from: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaySend {
+    tab: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindingAdd {
+    request: u64,
+    title: String,
+    severity: Severity,
+    detail: String,
+    #[serde(default)]
+    evidence: String,
+}
+
+fn input<T: DeserializeOwned>(params: &Value) -> Result<T> {
+    let arguments = match &params["arguments"] {
+        Value::Null => json!({}),
+        arguments => arguments.clone(),
+    };
+    serde_json::from_value(arguments).map_err(|error| anyhow!("{error}"))
+}
+
+impl Tools {
+    async fn call(&self, params: &Value) -> Result<String> {
+        match params["name"].as_str().unwrap_or_default() {
+            "history_search" => self.history_search(input(params)?).await,
+            "request_read" => self.request_read(input(params)?).await,
+            "service_map" => self.service_map(input(params)?).await,
+            "findings_read" => self.findings_read(input(params)?).await,
+            "replay_open" => self.replay_open(input(params)?).await,
+            "replay_send" => self.replay_send(input(params)?).await,
+            "finding_add" => self.finding_add(input(params)?).await,
+            "show" => self.show(input(params)?).await,
+            "sequence_save" => self.sequence_save(input(params)?).await,
+            "fuzzer_run" => self.fuzzer_run(input(params)?).await,
+            "action" => self.action(input(params)?).await,
+            "action_help" => self.action_help(input(params)?),
+            name => bail!("there is no tool {name}"),
+        }
+    }
+
+    /// Says in the panel what was done. The work does not depend on it.
+    async fn step(&self, text: &str, record: Option<Uuid>, tab: Option<&str>) {
+        self.say(json!({ "text": text, "record_id": record, "tab_id": tab }))
+            .await;
+    }
+
+    async fn say(&self, mut step: Value) {
+        // The next program is told these lines too.
+        let text = step["text"].as_str().unwrap_or_default();
+        let Ok(text) = self.hide(text).await else {
+            return;
+        };
+        step["text"] = json!(cut(&text, 300));
+        let _ = self.api.post_status("/api/agent/step", &step).await;
+    }
+
+    /// A read with no time limit: a search of a long session takes its time.
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.api
+            .request_json_with_client(&self.api.long_client, Method::GET, path, None::<()>)
+            .await
+    }
+
+    fn stand_in(&self, value: &str) -> String {
+        self.secrets.lock().unwrap().stand_in(value)
+    }
+
+    /// A text without what signs in anywhere in the session. Sniper knows the
+    /// values, so without its answer nothing is shown.
+    async fn hide(&self, text: &str) -> Result<String> {
+        let body = Some(json!({ "text": text }));
+        let (client, path) = (&self.api.long_client, "/api/agent/hidden");
+        let values = self
+            .api
+            .request_json_with_client(client, Method::POST, path, body)
+            .await?;
+        self.secrets.lock().unwrap().hide(text, values)
+    }
+
+    async fn history_search(&self, search: HistorySearch) -> Result<String> {
+        let limit = search.limit.unwrap_or(50).clamp(1, 200);
+        let status: Option<u16> = search.status.as_ref().and_then(|text| text.parse().ok());
+        let status_range = search.status.filter(|_| status.is_none());
+        if let Some(value) = search.contains.filter(|value| !value.is_empty()) {
+            let args = HistorySearchArgs {
+                query: search.query,
+                method: search.method,
+                host: search.host,
+                status,
+                status_range,
+                mime: search.mime,
+                value,
+                before_sequence: search.before,
+                // Some seconds of reading, so that "no request has it" is
+                // about all of a long session.
+                byte_budget: Some(1 << 30),
+                ..Default::default()
+            };
+            let found: Value = self
+                .get(&history_search_path(Some(self.session), &args))
+                .await?;
+            self.step(&format!("Searched for “{}”", args.value), None, None)
+                .await;
+            return Ok(matches_text(&found, limit));
+        }
+        let args = HistoryListArgs {
+            query: search.query,
+            method: search.method,
+            host: search.host,
+            status,
+            status_range,
+            mime: search.mime,
+            before_sequence: search.before,
+            limit: Some(limit),
+            page: true,
+            ..Default::default()
+        };
+        let rows = self.rows(&args).await?;
+        self.step("Searched History", None, None).await;
+        if rows.is_empty() {
+            return Ok("Nothing in History matches.".to_string());
+        }
+        let mut text: String = rows.iter().map(row_text).collect();
+        if rows.len() == limit {
+            let last = rows[limit - 1].sequence;
+            text += &format!("There may be more: `before`: {last} goes on.\n");
+        }
+        Ok(text)
+    }
+
+    async fn rows(&self, args: &HistoryListArgs) -> Result<Vec<TransactionSummary>> {
+        let page = self
+            .get(&history_list_path(Some(self.session), args)?)
+            .await?;
+        Ok(match page {
+            HistoryListResponse::Items(items) | HistoryListResponse::Page { items, .. } => items,
+        })
+    }
+
+    async fn by_id(&self, id: Uuid) -> Result<TransactionRecord> {
+        self.get(&transaction_detail_path(id, Some(self.session)))
+            .await
+    }
+
+    /// The number in History of a request a tab sent. The tab's own copy was
+    /// made before the request had one.
+    async fn number(&self, sent: &TransactionRecord) -> String {
+        match self.by_id(sent.id).await {
+            Ok(record) => format!("#{}", record.sequence),
+            Err(_) => "a request that is no longer in History".to_string(),
+        }
+    }
+
+    /// A captured request by the number the person sees in History.
+    async fn record(&self, number: u64) -> Result<TransactionRecord> {
+        let args = HistoryListArgs {
+            before_sequence: Some(number.saturating_add(1)),
+            limit: Some(1),
+            page: true,
+            ..Default::default()
+        };
+        let rows = self.rows(&args).await?;
+        let row = rows.iter().find(|row| row.sequence == number);
+        let row = row.with_context(|| format!("History has no request #{number}"))?;
+        self.by_id(row.id).await
+    }
+
+    async fn request_read(&self, read: RequestRead) -> Result<String> {
+        let (from_request, from_response) = (read.request_body_from, read.response_body_from);
+        let record = match (read.request, read.id, read.tab) {
+            (Some(number), None, None) => self.record(number).await?,
+            (None, Some(id), None) => self.by_id(id).await?,
+            (None, None, Some(number)) => {
+                let (_, tab) = self
+                    .tab(|tab| tab.sequence == number)
+                    .await?
+                    .with_context(|| format!("there is no Replay tab {number}"))?;
+                let request = outgoing(&tab)?.request;
+                self.step(
+                    &format!("Read Replay tab {}", replay_tab_label(&tab)),
+                    None,
+                    Some(&tab.id),
+                )
+                .await;
+                let mut text = self
+                    .request_text(&request, from_request.unwrap_or(0))
+                    .await?;
+                if let Some(record) = &tab.response_record {
+                    text += &format!("\n\nLast sent as {}.", self.number(record).await);
+                }
+                return Ok(text);
+            }
+            _ => bail!("give `request` or `tab`"),
+        };
+        let number = record.sequence;
+        self.step(
+            &format!("Read {} {}", record.method, record.path),
+            Some(record.id),
+            None,
+        )
+        .await;
+        let request = record.editable_request();
+        let whole = self.request_text(&request, 0).await?;
+        let response = self.response_text(&record, 0).await?;
+        Ok(match (from_request, from_response) {
+            (None, None) => format!(
+                "#{number} {}, {}, {} ms\n\nRequest\n{whole}\n\n{response}",
+                record.scheme,
+                record.started_at.format("%Y-%m-%d %H:%M:%S UTC"),
+                record.duration_ms,
+            ),
+            (Some(from), _) => format!(
+                "#{number} request body\n\n{}",
+                self.body_text(
+                    &request.body,
+                    &request.body_encoding,
+                    from,
+                    "request_body_from"
+                )
+                .await?
+            ),
+            (None, Some(from)) => {
+                let response = record.response.as_ref().context("there is no response")?;
+                format!(
+                    "#{number} response body\n\n{}",
+                    self.body_text(
+                        &response.body_preview,
+                        &response.body_encoding,
+                        from,
+                        "response_body_from"
+                    )
+                    .await?
+                )
+            }
+        })
+    }
+
+    /// A header as the agent sees it. What is left out is kept out of the rest
+    /// from then on.
+    fn header_text(&self, header: &HeaderRecord) -> String {
+        let shown = mask(&header.name, &header.value, &|value| self.stand_in(value));
+        format!("{}: {shown}\n", header.name)
+    }
+
+    async fn request_text(&self, request: &EditableRequest, from: usize) -> Result<String> {
+        let mut text = format!("{} {} HTTP/1.1\n", request.method, request.path);
+        for header in &request.headers {
+            text += &self.header_text(header);
+        }
+        let body = self
+            .body_text(
+                &request.body,
+                &request.body_encoding,
+                from,
+                "request_body_from",
+            )
+            .await?;
+        Ok(format!("{text}\n{body}"))
+    }
+
+    async fn response_text(&self, record: &TransactionRecord, from: usize) -> Result<String> {
+        let Some(response) = &record.response else {
+            return Ok(format!("No response. {}", record.notes.join(" ")));
+        };
+        let status = record.status.unwrap_or_default();
+        let mut text = format!("Response {status}\n");
+        for header in &response.headers {
+            text += &self.header_text(header);
+        }
+        let mut body = response.body_preview.clone();
+        if response.preview_truncated {
+            body.push(CUT);
+        }
+        let body = self
+            .body_text(&body, &response.body_encoding, from, "response_body_from")
+            .await?;
+        text += &format!("\n{body}");
+        if response.preview_truncated {
+            text += "\n[Sniper kept no more of this body.]";
+        }
+        Ok(text)
+    }
+
+    /// One part of a body, which says how to read on.
+    async fn body_text(
+        &self,
+        body: &str,
+        encoding: &BodyEncoding,
+        from: usize,
+        field: &str,
+    ) -> Result<String> {
+        if body.is_empty() {
+            return Ok("(no body)".to_string());
+        }
+        if matches!(encoding, BodyEncoding::Base64) {
+            return Ok(format!("(binary, {} bytes)", body.len() / 4 * 3));
+        }
+        // Before it is cut: a value can lie across two parts.
+        let body = self.hide(body).await?;
+        let total = body.chars().count();
+        let part: String = body.chars().skip(from).take(BODY_PART).collect();
+        let end = from + part.chars().count();
+        if end >= total {
+            return Ok(part);
+        }
+        Ok(format!(
+            "{part}\n[Characters {from} to {end} of {total} characters. `{field}`: {end} goes on.]"
+        ))
+    }
+
+    async fn service_map(&self, read: ServiceMapRead) -> Result<String> {
+        let mut query = vec![("all_rows".to_string(), "true".to_string())];
+        query.extend(
+            read.origin
+                .clone()
+                .map(|origin| ("origin".to_string(), origin)),
+        );
+        let path = format!("/api/target/service-map?{}", encode_query(query));
+        let map: ServiceMap = self
+            .get(&session_query_path(&path, Some(self.session)))
+            .await?;
+        let runtime: RuntimeSettingsSnapshot = self
+            .get(&session_query_path("/api/runtime", Some(self.session)))
+            .await?;
+        self.step("Read the Service Map", None, None).await;
+        Ok(map_text(&map, &runtime, read.origin.is_some()))
+    }
+
+    async fn findings_read(&self, read: FindingsRead) -> Result<String> {
+        let path = session_query_path("/api/findings", Some(self.session));
+        let mut findings: Vec<FindingSummary> = self.get(&path).await?;
+        let Some(id) = read.id else {
+            self.step("Read Findings", None, None).await;
+            if findings.is_empty() {
+                return Ok("Nothing in Findings.".to_string());
+            }
+            findings.sort_by(|a, b| b.severity.cmp(&a.severity));
+            let mut text: String = findings.iter().take(200).map(finding_text).collect();
+            if findings.len() > 200 {
+                text += &format!("And {} more.\n", findings.len() - 200);
+            }
+            return Ok(text);
+        };
+        let id = id.trim().to_ascii_lowercase();
+        let finding = findings
+            .iter()
+            .find(|finding| id.len() >= 8 && finding.id.to_string().starts_with(&id))
+            .with_context(|| format!("there is no finding {id}"))?;
+        let path = format!("/api/findings/{}", finding.id);
+        let finding: ScannerFinding = self
+            .get(&session_query_path(&path, Some(self.session)))
+            .await?;
+        self.step(
+            &format!("Read the finding “{}”", finding.title),
+            Some(finding.record_id),
+            None,
+        )
+        .await;
+        let request = match self.by_id(finding.record_id).await {
+            Ok(record) => format!("request #{}", record.sequence),
+            Err(_) => "its request is no longer in History".to_string(),
+        };
+        Ok(format!(
+            "{}{request}\n\n{}\n\nEvidence:\n{}",
+            finding_text(&finding.summary()),
+            finding.detail,
+            actions::shown_evidence(
+                !finding.rule_id.is_empty(),
+                finding
+                    .location
+                    .as_ref()
+                    .is_some_and(|location| location.section == "header"),
+                &finding.evidence
+            )
+        ))
+    }
+
+    async fn finding_add(&self, add: FindingAdd) -> Result<String> {
+        let record = self.record(add.request).await?;
+        let finding = json!({
+            "session_id": self.session,
+            "record_id": record.id,
+            "title": add.title,
+            "severity": add.severity,
+            "detail": add.detail,
+            "evidence": add.evidence,
+        });
+        self.api.post_status("/api/findings", &finding).await?;
+        self.step(
+            &format!("Added the finding “{}”", add.title),
+            Some(record.id),
+            None,
+        )
+        .await;
+        Ok("It is in Findings now.".to_string())
+    }
+
+    /// The first Replay tab that is meant, with the workspace it is in.
+    async fn tab(
+        &self,
+        meant: impl Fn(&ReplayTabState) -> bool,
+    ) -> Result<Option<(WorkspaceStateSnapshot, ReplayTabState)>> {
+        let workspace = load_workspace_state(&self.api, Some(self.session)).await?;
+        let tab = workspace.replay.tabs.iter().find(|tab| meant(tab)).cloned();
+        Ok(tab.map(|tab| (workspace, tab)))
+    }
+
+    /// A tab this run opened, as it is now.
+    async fn own_tab(&self, number: usize) -> Result<(WorkspaceStateSnapshot, ReplayTabState)> {
+        let id = self.own(number)?;
+        self.tab(|tab| tab.id == id)
+            .await?
+            .with_context(|| format!("the person closed tab {number}"))
+    }
+
+    fn own(&self, number: usize) -> Result<String> {
+        let id = self.opened.lock().unwrap().get(&number).cloned();
+        id.with_context(|| {
+            format!("you did not open tab {number}: `from_tab` in replay_open makes a copy of it")
+        })
+    }
+
+    async fn change_workspace<T>(
+        &self,
+        change: impl Fn(&mut WorkspaceStateSnapshot) -> Result<T>,
+    ) -> Result<T> {
+        change_workspace(&self.api, Some(self.session), change).await
+    }
+
+    async fn replay_open(&self, open: ReplayOpen) -> Result<String> {
+        let sources = [
+            open.from.is_some(),
+            open.from_tab.is_some(),
+            open.tab.is_some(),
+        ];
+        if sources.iter().filter(|given| **given).count() > 1 {
+            bail!("give one of `from`, `from_tab` and `tab`");
+        }
+        let sign_in = match open.sign_in_from {
+            Some(number) => Some(self.record(number).await?),
+            None => None,
+        };
+        let _still = match open.tab {
+            Some(_) => Some(self.sending.lock().await),
+            None => None,
+        };
+
+        let mut tab = ReplayTabState::default();
+        // What an own tab held when it was read.
+        let mut held = String::new();
+        let (mut request, version) = if let Some(number) = open.from {
+            let record = self.record(number).await?;
+            tab.source_transaction_id = Some(record.id);
+            (record.editable_request(), record.http_version)
+        } else if let Some(number) = open.tab.or(open.from_tab) {
+            let source = if open.tab.is_some() {
+                self.own_tab(number).await?.1
+            } else {
+                self.tab(|tab| tab.sequence == number)
+                    .await?
+                    .with_context(|| format!("there is no Replay tab {number}"))?
+                    .1
+            };
+            let going = outgoing(&source)?;
+            held = source.request_text;
+            tab.source_transaction_id = source.source_transaction_id;
+            tab.target_scheme = source.target_scheme;
+            tab.target_host = source.target_host;
+            tab.target_port = source.target_port;
+            (going.request, going.http_version)
+        } else {
+            let nothing = EditableRequest {
+                scheme: "https".to_string(),
+                host: String::new(),
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                headers: Vec::new(),
+                body: String::new(),
+                body_encoding: BodyEncoding::Utf8,
+                preview_truncated: false,
+            };
+            (nothing, None)
+        };
+        let place = (request.scheme.clone(), request.host.clone());
+        change(&mut request, &open, sign_in.as_ref(), &|value| {
+            self.stand_in(value)
+        })?;
+        if request.host.is_empty() {
+            bail!("give an absolute `url`, or a request to start from");
+        }
+        tab.request_text = build_editable_raw_request_with_version(&request, version.as_deref());
+        // As the send will read it, so what does not parse is said now.
+        let parsed = parse_editable_raw_request_with_version(&tab.request_text, Some(&request))?;
+        if tab.target_host.is_empty() || (&request.scheme, &request.host) != (&place.0, &place.1) {
+            let target = normalize_target_inputs(None, None, None, Some(&request))?;
+            tab.target_scheme = target.scheme;
+            tab.target_host = target.host;
+            tab.target_port = target.port;
+        }
+        tab.http_version_mode = parsed.http_version.unwrap_or_default();
+        tab.base_request = Some(request.clone());
+        tab.custom_label = open
+            .label
+            .as_deref()
+            .map(normalize_replay_tab_label)
+            .unwrap_or_default();
+
+        let own = open.tab.map(|number| self.own(number)).transpose()?;
+        tab.id = own.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+        let (number, label) = self
+            .change_workspace(|workspace| {
+                let mut tab = tab.clone();
+                let replay = &mut workspace.replay;
+                if own.is_some() {
+                    let current = find_replay_tab_mut(replay, &tab.id)?;
+                    if current.request_text != held {
+                        bail!("the person changed this tab just now: read it again");
+                    }
+                    current.request_text = tab.request_text;
+                    current.base_request = tab.base_request;
+                    current.http_version_mode = tab.http_version_mode;
+                    current.target_scheme = tab.target_scheme;
+                    current.target_host = tab.target_host;
+                    current.target_port = tab.target_port;
+                    current.response_record = None;
+                    current.notice.clear();
+                    if !tab.custom_label.is_empty() {
+                        current.custom_label = tab.custom_label;
+                    }
+                    return Ok((current.sequence, replay_tab_label(current)));
+                }
+                tab.sequence = next_replay_tab_sequence(replay)?;
+                let named = (tab.sequence, replay_tab_label(&tab));
+                // The person stays on the tab they are on.
+                replay.active_tab_id.get_or_insert_with(|| tab.id.clone());
+                push_replay_tab(replay, tab)?;
+                Ok(named)
+            })
+            .await?;
+        self.opened.lock().unwrap().insert(number, tab.id.clone());
+        let done = if own.is_some() { "Changed" } else { "Opened" };
+        self.step(&format!("{done} Replay tab “{label}”"), None, Some(&tab.id))
+            .await;
+        Ok(format!(
+            "{done} tab {number}. Nothing is sent yet. It goes to {}://{}:{}.\n\n{}",
+            tab.target_scheme,
+            tab.target_host,
+            tab.target_port,
+            self.request_text(&parsed.request, 0).await?
+        ))
+    }
+
+    async fn replay_send(&self, send: ReplaySend) -> Result<String> {
+        self.own(send.tab)?;
+        let _alone = self.sending.lock().await;
+        let (_, tab) = self.own_tab(send.tab).await?;
+        let asked = tab.request_text.clone();
+        let grant = self.ask(&tab.id, outgoing(&tab)?).await?;
+
+        // What goes out is the tab as it is once the person has pressed Send:
+        // they may have edited it while it waited.
+        let mut tries = 0;
+        let (tab, going, sent) = loop {
+            let (workspace, tab) = self.own_tab(send.tab).await?;
+            let going = outgoing(&tab)?;
+            let payload = ReplaySendPayload {
+                session_id: Some(self.session),
+                expected_active_session_id: None,
+                expected_workspace_revision: Some(workspace.revision),
+                request: going.request.clone(),
+                target: going.target.clone(),
+                source_transaction_id: tab.source_transaction_id,
+                http_version: going.http_version.clone(),
+            };
+            match self.api.send_replay(&payload, Some(&grant)).await {
+                Err(error) if tries < 5 && is_workspace_conflict(&error) => tries += 1,
+                sent => break (tab, going, sent?),
+            }
+        };
+        let (record, notice) = match sent {
+            ReplaySendApiResult::Success(record) => (record, String::new()),
+            ReplaySendApiResult::StoredError(body) => {
+                (body.record.context(body.error.clone())?, body.error)
+            }
+        };
+        // Closed meanwhile, or not saved: History has the response anyway.
+        let _ = self
+            .change_workspace(|workspace| {
+                store_replay_result(
+                    find_replay_tab_mut(&mut workspace.replay, &tab.id)?,
+                    &tab,
+                    going.request.clone(),
+                    going.target.as_ref(),
+                    record.clone(),
+                    notice.clone(),
+                );
+                Ok(())
+            })
+            .await;
+        let status = record.status.map(|status| status.to_string());
+        self.step(
+            &format!(
+                "Sent {} {} {}",
+                record.method,
+                record.path,
+                status.as_deref().unwrap_or("no response")
+            ),
+            Some(record.id),
+            Some(&tab.id),
+        )
+        .await;
+        let number = self.number(&record).await;
+        let sent = format!("{number}: {} {}", record.method, record.path);
+        if !notice.is_empty() {
+            bail!("{sent}\n{notice}");
+        }
+        let mut answer = format!("{sent}\n\n");
+        if tab.request_text != asked {
+            answer += &format!(
+                "The person changed it first. This was sent:\n{}\n\n",
+                self.request_text(&going.request, 0).await?
+            );
+        }
+        Ok(answer + &self.response_text(&record, 0).await?)
+    }
+
+    /// Comes back with the permission to send, or with why there is none.
+    async fn ask(&self, tab: &str, going: Outgoing) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Granted {
+            grant: String,
+        }
+        // The body plays no part in it, and can be long.
+        let request = EditableRequest {
+            body: String::new(),
+            ..going.request
+        };
+        let response = self
+            .api
+            .long_client
+            .post(self.api.url("/api/agent/ask"))
+            .json(&json!({ "tab_id": tab, "request": request, "target": going.target }))
+            .send()
+            .await
+            .context("Sniper did not answer")?;
+        let granted = response.status().is_success();
+        let text = response.text().await.context("Sniper did not answer")?;
+        if !granted {
+            bail!(text);
+        }
+        Ok(serde_json::from_str::<Granted>(&text)?.grant)
+    }
+}
+
+/// What a tab sends.
+struct Outgoing {
+    request: EditableRequest,
+    target: Option<RequestTargetOverride>,
+    http_version: Option<String>,
+}
+
+fn outgoing(tab: &ReplayTabState) -> Result<Outgoing> {
+    ensure_http_replay_tab(tab, &tab.sequence.to_string())?;
+    let parsed =
+        parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref())?;
+    Ok(Outgoing {
+        http_version: replay_send_http_version(tab, &parsed),
+        target: replay_send_target_for_tab(tab, &parsed.request)?,
+        request: parsed.request,
+    })
+}
+
+fn cut(text: &str, longest: usize) -> String {
+    match text.char_indices().nth(longest) {
+        Some((end, _)) => format!("{}{CUT}", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+fn row_text(row: &TransactionSummary) -> String {
+    let status = row.status.map(|status| status.to_string());
+    let mime = row.content_type.as_deref().unwrap_or("-");
+    format!(
+        "#{} {} {}://{}{} {} {} {} B\n",
+        row.sequence,
+        row.method,
+        row.scheme,
+        row.host,
+        cut(&row.path, 300),
+        status.as_deref().unwrap_or("no response"),
+        mime.split(';').next().unwrap_or(mime),
+        row.response_bytes
+    )
+}
+
+fn matches_text(found: &Value, limit: usize) -> String {
+    let hits = found["transactions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut text = String::new();
+    // They come in the order of capture, and the newest is worth the most.
+    let shown = || hits.iter().rev().take(limit);
+    for hit in shown() {
+        text += &format!(
+            "#{} {} {}{}\n",
+            hit["sequence"],
+            hit["method"].as_str().unwrap_or_default(),
+            hit["host"].as_str().unwrap_or_default(),
+            cut(hit["path"].as_str().unwrap_or_default(), 300)
+        );
+        let places = hit["matches"].as_array().map_or(&[][..], Vec::as_slice);
+        for place in places.iter().take(3) {
+            let side = place["side"].as_str().unwrap_or_default();
+            // The words around it can be the value of a cookie.
+            let around = match side {
+                "headers" => "",
+                _ => place["context"].as_str().unwrap_or_default(),
+            };
+            let around = around.split_whitespace().collect::<Vec<_>>().join(" ");
+            text += &match around.as_str() {
+                "" => format!("  {side}\n"),
+                around => format!("  {side}: {CUT}{around}{CUT}\n"),
+            };
+        }
+    }
+    let count = |name: &str| found[name].as_u64().unwrap_or_default();
+    let partly = count("partly_searched") + count("unsearchable");
+    if hits.is_empty() {
+        text += match partly {
+            0 => "No request has it.\n",
+            _ => "Nothing that could be read has it.\n",
+        };
+    }
+    if partly > 0 {
+        let requests = if partly == 1 {
+            "request was"
+        } else {
+            "requests were"
+        };
+        text += &format!(
+            "{partly} {requests} searched in part only: a body is cut or cannot be read.\n"
+        );
+    }
+    if !found["stopped_by"].is_null() {
+        let (read, all) = (&found["records_scanned"], &found["records_considered"]);
+        text += &format!("Searched {read} of {all} requests, the newest first.");
+    } else if hits.len() > limit {
+        text += &format!("{} requests have it.", hits.len());
+    } else {
+        return text;
+    }
+    text += " Narrow it with `host`, `method` or `mime`";
+    if let Some(last) = shown().last() {
+        text += &format!(", or go on with `before`: {}", last["sequence"]);
+    }
+    text + ".\n"
+}
+
+fn finding_text(finding: &FindingSummary) -> String {
+    let severity = serde_json::to_value(&finding.severity).unwrap_or_default();
+    format!(
+        "{} {} {} — {}{}\n",
+        &finding.id.to_string()[..8],
+        severity.as_str().unwrap_or_default(),
+        finding.title,
+        finding.host,
+        cut(&finding.path, 200)
+    )
+}
+
+fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) -> String {
+    let mut text = match runtime.scope_patterns.as_slice() {
+        [] => "Scope: not set\n".to_string(),
+        patterns => format!("Scope: {}\n", patterns.join(", ")),
+    };
+    if !runtime.excluded_scope_patterns.is_empty() {
+        text += &format!(
+            "Out of scope: {}\n",
+            runtime.excluded_scope_patterns.join(", ")
+        );
+    }
+    let endpoints = if whole { 500 } else { 40 };
+    for origin in &map.origins {
+        let place = match (runtime.scope_patterns.is_empty(), origin.in_scope) {
+            (true, _) => "",
+            (_, true) => " (in Scope)",
+            (_, false) => " (out of scope)",
+        };
+        text += &format!(
+            "\n{}{place}, {} requests\n",
+            origin.origin, origin.request_count
+        );
+        let named = |name: &str, version: &Option<String>| match version {
+            Some(version) => format!("{name} {version}"),
+            None => name.to_string(),
+        };
+        let lines = [
+            (
+                "sign-in",
+                origin
+                    .auth
+                    .iter()
+                    .map(|auth| named(&auth.kind, &auth.name))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "server",
+                origin
+                    .server_technologies
+                    .iter()
+                    .map(|item| named(&item.name, &item.version))
+                    .collect(),
+            ),
+            (
+                "front end",
+                origin
+                    .front_technologies
+                    .iter()
+                    .map(|item| named(&item.name, &item.version))
+                    .collect(),
+            ),
+            (
+                "known vulnerabilities",
+                origin
+                    .known_vulnerabilities
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            "{} {}: {}, highest {}",
+                            item.name, item.version, item.count, item.highest_severity
+                        )
+                    })
+                    .collect(),
+            ),
+        ];
+        for (name, items) in lines {
+            if !items.is_empty() {
+                text += &format!("  {name}: {}\n", items.join("; "));
+            }
+        }
+        for endpoint in origin.endpoints.iter().take(endpoints) {
+            let statuses: Vec<_> = endpoint.statuses.iter().map(u16::to_string).collect();
+            text += &format!(
+                "  {} {} {} ×{}\n",
+                endpoint.method,
+                cut(&endpoint.path, 200),
+                statuses.join(","),
+                endpoint.request_count
+            );
+        }
+        if origin.endpoints.len() > endpoints {
+            text += &format!(
+                "  and {} more endpoints: read this origin alone, or search History\n",
+                origin.endpoints.len() - endpoints
+            );
+        }
+    }
+    text
+}
+
+/// A header the agent wrote, with each value it was not shown put back from
+/// the headers the request had.
+fn restored(
+    name: &str,
+    value: &str,
+    had: &[HeaderRecord],
+    stand_in: &dyn Fn(&str) -> String,
+) -> Result<String> {
+    if !value.contains(HIDDEN) {
+        return Ok(value.to_string());
+    }
+    let mut same = had
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(name));
+    if name.eq_ignore_ascii_case("cookie") {
+        let real: HashMap<_, _> = same
+            .flat_map(|header| header.value.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .collect();
+        let pairs: Option<Vec<_>> = value
+            .split(';')
+            .map(|pair| match pair.trim().split_once('=') {
+                Some((cookie, hidden)) if hidden.starts_with(HIDDEN) => real
+                    .get(cookie)
+                    .filter(|value| stand_in(value.trim()) == hidden)
+                    .map(|value| format!("{cookie}={value}")),
+                _ => (!pair.contains(HIDDEN)).then(|| pair.trim().to_string()),
+            })
+            .collect();
+        if let Some(pairs) = pairs {
+            return Ok(pairs.join("; "));
+        }
+    } else if let Some(header) =
+        same.find(|header| mask(name, &header.value, stand_in) == value.trim())
+    {
+        return Ok(header.value.clone());
+    }
+    bail!(
+        "The value of {name} is hidden, and the request this starts from does not have it. \
+         Leave the header out to keep it as it is, or take the sign-in of a captured request with \
+         `sign_in_from`."
+    )
+}
+
+/// Makes the changes the agent named. The rest of the request stays as it is,
+/// the values it was not shown included.
+fn change(
+    request: &mut EditableRequest,
+    open: &ReplayOpen,
+    sign_in: Option<&TransactionRecord>,
+    stand_in: &dyn Fn(&str) -> String,
+) -> Result<()> {
+    let named = |headers: &mut Vec<HeaderRecord>, name: &str, value: String| {
+        let mut first = true;
+        headers.retain_mut(|header| {
+            if !header.name.eq_ignore_ascii_case(name) {
+                return true;
+            }
+            header.value.clone_from(&value);
+            std::mem::take(&mut first)
+        });
+        if first {
+            headers.push(HeaderRecord {
+                name: name.to_string(),
+                value,
+            });
+        }
+    };
+    if let Some(method) = &open.method {
+        request.method = method.trim().to_string();
+    }
+    if let Some(url) = open.url.as_deref().map(str::trim) {
+        if url.contains(HIDDEN) {
+            bail!("a hidden value cannot be put in the URL");
+        }
+        if is_absolute_http_url(url) {
+            // Read as a request line, which keeps the path as it is written.
+            let line = format!("GET {url} HTTP/1.1");
+            let to = parse_editable_raw_request_with_version(&line, None)?.request;
+            if !to.host.eq_ignore_ascii_case(&request.host) {
+                named(&mut request.headers, "Host", to.host.clone());
+            }
+            request.scheme = to.scheme;
+            request.host = to.host;
+            request.path = to.path;
+        } else if url.starts_with('/') {
+            request.path = url.to_string();
+        } else {
+            bail!("`url` is an absolute URL, or a path that starts with /");
+        }
+    }
+    if let Some(body) = &open.body {
+        if body.contains(HIDDEN) {
+            bail!("a hidden value cannot be put in the body");
+        }
+        // They told of the old body.
+        request.headers.retain(|header| {
+            !["content-length", "content-encoding", "transfer-encoding"]
+                .iter()
+                .any(|name| header.name.eq_ignore_ascii_case(name))
+        });
+        request.body.clone_from(body);
+        request.body_encoding = BodyEncoding::Utf8;
+        request.preview_truncated = false;
+        if !body.is_empty() {
+            let length = body.len().to_string();
+            named(&mut request.headers, "Content-Length", length);
+        }
+    }
+    if let Some(from) = sign_in {
+        request.headers.retain(|header| !signs_in(&header.name));
+        let theirs = from.request.headers.iter();
+        request
+            .headers
+            .extend(theirs.filter(|header| signs_in(&header.name)).cloned());
+    }
+    let had = request.headers.clone();
+    for (name, value) in &open.headers {
+        match value {
+            Some(value) => {
+                let value = restored(name, value, &had, stand_in)?;
+                named(&mut request.headers, name.trim(), value);
+            }
+            None => request
+                .headers
+                .retain(|header| !header.name.eq_ignore_ascii_case(name.trim())),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_that_shows_a_part_says_how_to_go_on() {
+        let hit = |sequence: u64| {
+            json!({ "sequence": sequence, "method": "GET", "host": "example.com", "path": "/",
+                "matches": [] })
+        };
+        let found = json!({ "complete": true, "transactions": [hit(3), hit(5), hit(9)] });
+        assert!(matches_text(&found, 2).ends_with("or go on with `before`: 5.\n"));
+        assert!(matches_text(&found, 3).ends_with("#3 GET example.com/\n"));
+        let none = json!({ "complete": false, "transactions": [], "stopped_by": "byte_budget",
+            "records_scanned": 1, "records_considered": 9 });
+        assert!(matches_text(&none, 3).ends_with("`method` or `mime`.\n"));
+    }
+
+    #[test]
+    fn a_search_of_bodies_that_are_not_whole_says_so_and_does_not_send_on() {
+        let hit = json!({ "sequence": 3, "method": "GET", "host": "example.com", "path": "/",
+            "matches": [] });
+        let part = "2 requests were searched in part only: a body is cut or cannot be read.\n";
+        let found = |transactions: Value| {
+            json!({ "complete": false, "partly_searched": 1, "unsearchable": 1,
+                "records_scanned": 9, "records_considered": 9, "transactions": transactions })
+        };
+        let text = matches_text(&found(json!([])), 3);
+        assert_eq!(text, format!("Nothing that could be read has it.\n{part}"));
+        let text = matches_text(&found(json!([hit])), 3);
+        assert_eq!(text, format!("#3 GET example.com/\n{part}"));
+    }
+
+    #[test]
+    fn a_hidden_value_has_one_number_and_a_part_of_it_none() {
+        let mut secrets = Secrets::default();
+        assert_eq!(secrets.stand_in("dark"), format!("{HIDDEN}: value 1]"));
+        // One begins with the other.
+        let values = ["0123456789abcdef", "0123456789abcdefghij"].map(str::to_string);
+        for (text, shown) in [
+            ("a 0123456789abcdefghij b dark", "a <: value 2]> b dark"),
+            ("a 0123456789abcdef b", "a <: value 3]> b"),
+            ("0123456789abcdefghij…", "<: value 2]>…"),
+            ("id=0123456789abc… b", "id=<]>… b"),
+            // Two that lie over each other.
+            ("…56789abcdef0123456789abcdefghij", "…<]><: value 2]>"),
+            ("a … b", "a … b"),
+        ] {
+            let shown = shown.replace('<', HIDDEN).replace('>', "");
+            assert_eq!(
+                secrets.hide(text, values.clone().into()).unwrap(),
+                shown,
+                "{text}"
+            );
+        }
+        let held = ["a 0123456789abcdef b".to_string()];
+        let back = |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held);
+        assert_eq!(back("x <: value 3] y").unwrap(), "x 0123456789abcdef y");
+        assert_eq!(back("x").unwrap(), "x");
+        // Another value of the session, a part of one, and none at all.
+        for text in ["<: value 1]", "<]", "<: value 9]", "<: value 3"] {
+            assert!(back(text).is_err(), "{text}");
+        }
+        // A value with a number needs nobody to name it again.
+        let shown = secrets
+            .hide("a 0123456789abcdef b", HashSet::new())
+            .unwrap();
+        assert_eq!(shown, format!("a {HIDDEN}: value 3] b"));
+    }
+
+    fn header(name: &str, value: &str) -> HeaderRecord {
+        HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    fn stand_in(value: &str) -> String {
+        format!("{HIDDEN}: value {}]", value.len())
+    }
+
+    #[test]
+    fn a_hidden_value_comes_back_or_is_refused() {
+        let had = [
+            header("cookie", "session=s1; theme=dark"),
+            header("authorization", "Bearer t1"),
+        ];
+        let back = |name: &str, value: String| restored(name, &value, &had, &stand_in);
+        let (two, six) = (stand_in("s1"), stand_in("s1-old"));
+        assert_eq!(
+            back("Cookie", format!("theme=light; session={two}")).unwrap(),
+            "theme=light; session=s1"
+        );
+        assert_eq!(
+            back("Authorization", format!("Bearer {two}")).unwrap(),
+            "Bearer t1"
+        );
+        assert_eq!(back("Accept", "*/*".to_string()).unwrap(), "*/*");
+        for (name, value) in [
+            ("Cookie", format!("other={two}")),
+            ("Cookie", format!("session=x{two}")),
+            // The number of another value, which this request does not have.
+            ("Cookie", format!("session={six}")),
+            ("Authorization", format!("Basic {two}")),
+            ("X-Api-Key", two.clone()),
+        ] {
+            assert!(back(name, value.clone()).is_err(), "{name}: {value}");
+        }
+    }
+}

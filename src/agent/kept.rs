@@ -1,0 +1,115 @@
+//! What was said beside a session, kept in the session's own folder: it is
+//! there again after a restart, and goes with the session.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{Agents, AskState, Choice, Conversation, Item, Mode, What};
+
+const FILE: &str = "agent.json";
+
+/// What the file holds. The mode and what is not asked about again are left
+/// out: after a restart the agent asks before it sends.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    conversation: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    choice: Option<Choice>,
+    items: Vec<What>,
+}
+
+impl Conversation {
+    fn from_kept(kept: Kept, revision: u64) -> Self {
+        let items = kept.items.into_iter().zip(1..).map(|(mut what, id)| {
+            if let What::Ask { state, .. } | What::Allow { state, .. } = &mut what {
+                if *state == AskState::Waiting {
+                    *state = AskState::Ended;
+                }
+            }
+            Item { id, revision, what }
+        });
+        Self {
+            id: kept.conversation,
+            choice: kept.choice,
+            items: items.collect(),
+            saved: revision,
+            ..Self::new(Mode::default(), revision)
+        }
+    }
+
+    fn changed_at(&self) -> u64 {
+        let items = self.items.iter().map(|item| item.revision);
+        items.max().unwrap_or(0).max(self.revision)
+    }
+}
+
+impl Agents {
+    /// `folder` has a folder for each session, named by its id.
+    pub fn kept_in(folder: PathBuf) -> Self {
+        Self {
+            folder: Some(folder),
+            ..Self::default()
+        }
+    }
+
+    /// Brings back what was said in a session before Sniper started again.
+    /// Asked before anything is read or changed there.
+    pub async fn open(&self, session: Uuid) {
+        let Some(folder) = &self.folder else { return };
+        if self.sessions().contains_key(&session) {
+            return;
+        }
+        let path = folder.join(session.to_string()).join(FILE);
+        let read = tokio::task::spawn_blocking(move || read(&path)).await;
+        if let Ok(Some(kept)) = read {
+            self.change(|sessions, revision| {
+                sessions
+                    .entry(session)
+                    .or_insert_with(|| Conversation::from_kept(kept, revision));
+            });
+        }
+    }
+
+    /// Writes what was said since the last time. A conversation the agent
+    /// works in is written once it is done.
+    pub async fn save(&self) {
+        let Some(folder) = &self.folder else { return };
+        // One at a time, so that an older state is not written over a newer.
+        let _saving = self.saving.lock().await;
+        let mut due = Vec::new();
+        for (session, it) in self.sessions().iter_mut() {
+            let changed_at = it.changed_at();
+            if it.working || changed_at <= it.saved {
+                continue;
+            }
+            it.saved = changed_at;
+            let kept = Kept {
+                conversation: it.id,
+                choice: it.choice.clone(),
+                items: it.items.iter().map(|item| item.what.clone()).collect(),
+            };
+            due.push((folder.join(session.to_string()).join(FILE), kept));
+        }
+        let written = tokio::task::spawn_blocking(move || {
+            for (path, kept) in due {
+                // The session was deleted meanwhile, and gets no folder again.
+                if !path.parent().is_some_and(Path::is_dir) {
+                    continue;
+                }
+                if let Err(error) = crate::session::write_json(&path, &kept) {
+                    tracing::warn!(?error, "failed to keep what was said to an agent");
+                }
+            }
+        });
+        let _ = written.await;
+    }
+}
+
+fn read(path: &Path) -> Option<Kept> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes)
+        .inspect_err(|error| tracing::warn!(?error, "failed to read what was said to an agent"))
+        .ok()
+}

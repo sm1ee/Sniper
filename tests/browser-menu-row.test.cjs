@@ -16,9 +16,14 @@ test("a browser that is not installed links to its vendor's download page", () =
   const html = browserMenuRowHtml(missing());
   assert.match(html, /<a class="browser-menu-install" href="https:\/\/www\.microsoft\.com\/edge\/download"/);
   assert.match(html, /target="_blank" rel="noopener noreferrer"/, "opens outside the app, without a handle back");
-  assert.match(html, /aria-label="Install edge"/);
+  assert.match(html, /aria-label="Install Edge"/);
   assert.match(html, /data-open="edge"[^>]*disabled/, "the row itself still cannot be opened");
   assert.doesNotMatch(html, /Not installed/, "the link replaces the label");
+});
+
+test("a browser is named as its maker writes it", () => {
+  assert.match(browserMenuRowHtml(missing({ browser: "browseros-neo" })), /<span>BrowserOS neo<\/span>/);
+  assert.match(browserMenuRowHtml(missing({ browser: "chrome" })), /<span>Chrome<\/span>/);
 });
 
 test("only an https address becomes a link", () => {

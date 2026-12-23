@@ -108,12 +108,13 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 | **Scan ▸ Recon** | 범위 지정 크롤러, urlscan, Wayback으로 세션별 엔드포인트를 찾는다. 외부 서비스마다 동의를 따로 받고 요청 한도도 정한다 |
 | **Scan ▸ Active Scan** | Nuclei 커뮤니티 템플릿. 켜 둔 패시브 템플릿은 외부 요청 없이 범위 내 트래픽만 검사하고 수동 스캔은 고른 템플릿을 지정한 대상에만 보낸다 |
 | **Known vulnerabilities** | 감지된 프론트엔드 라이브러리 버전의 취약점 권고. retire.js, CISA KEV, FIRST EPSS 파일을 하루 한 번 받아 로컬에서 대조해 Info finding과 Service Map 배지로 띄운다 |
-| **Replay** | 잡힌 요청을 고쳐 다시 보내고 호스트·포트를 바꿔 응답을 렌더링한다. **Fields**는 스키마 없이 Protobuf, MessagePack, CBOR, gRPC 본문을 읽고 Protobuf·MessagePack·CBOR 요청 필드를 편집한다. 파일 업로드 같은 바이너리 본문은 Burp Raw 뷰처럼 1바이트당 1문자로 편집하며 건드리지 않은 바이트는 그대로 보낸다. **Import cURL**은 `-F` 폼도 읽는다 |
+| **Replay** | 잡힌 요청을 고쳐 다시 보내고 호스트·포트를 바꿔 응답을 렌더링한다. 관련 탭은 그룹으로 묶어 접을 수 있다. **Fields**는 스키마 없이 Protobuf, MessagePack, CBOR, gRPC 본문을 읽고 Protobuf·MessagePack·CBOR 요청 필드를 편집한다. 파일 업로드 같은 바이너리 본문은 Burp Raw 뷰처럼 1바이트당 1문자로 편집하며 건드리지 않은 바이트는 그대로 보낸다. **Import cURL**은 `-F` 폼도 읽는다 |
 | **Fuzzer** | 지정한 위치에 payload 목록을 보낸다(Sniper / Battering ram). 파일 업로드 같은 바이너리 본문 내부에도 넣을 수 있고 백그라운드 진행률, Stop, 요청 간 지연, 응답 일치 시 중지를 지원한다 |
 | **Tools** | 디코드, 인코드, 해시, JWT 인스펙터, 데이터 변환 |
 | **Sessions** | 기록·스코프·상태를 분리한 작업 공간. 모든 도구 옆 목록에서 클릭 한 번으로 전환하고 수신 포트, 보류 요청, 실행 중·완료된 작업을 바로 본다. 세션마다 전용 프록시 포트, 전용 브라우저, TCP 리스너를 따로 띄워 동시에 캡처한다. 그룹·고정·정렬과 행 하단 표시 항목(도메인, 마지막 캡처, 생성 시각, 요청 수)을 고를 수 있다 |
-| **Scope** | 캡처된 호스트·경로 옆에서 호스트·와일드카드 필터를 관리한다 |
+| **Scope** | 캡처된 호스트·경로 옆에서 호스트·와일드카드 필터를 관리하고, 스위치로 Scope 밖 요청이 나가지 않게 한다 |
 | **Map** | 캡처된 오리진, 오리진 간 관계, API 구조를 패시브로 그리는 Service Map |
+| **Agent** | 설치된 Claude Code나 Codex를 세션 옆 패널에서 실행. 트래픽을 읽고 Replay에 요청을 준비하며, 전송은 건마다 허용하거나 Scope 안에서만 맡김([가이드](../integrations/agent-panel.md)) |
 | **Themes** | 다크 7종, 라이트 5종(총 12종) |
 | **CLI** | 스크립트 자동화를 위한 JSON 중심 `sniper-cli` |
 | **AI Skills** | `sniper-cli` 기반 Claude Code·Codex 스킬 |
@@ -212,6 +213,7 @@ sniper-cli skills install --all --yes
 | [에이전트 하네스 안의 Sniper](../ko/guides/agent-harness.md) | 하네스에서 Sniper가 맡는 역할과 데이터 경계 |
 | [Claude Code에서 Sniper 쓰기](../ko/integrations/claude-code.md) | 스킬 설치, 동작 확인, 요청 예시 |
 | [Codex에서 Sniper 쓰기](../ko/integrations/codex.md) | Codex용 설치·사용법 및 차이점 |
+| [Agent panel](../integrations/agent-panel.md) | 세션 옆에서 쓰는 Claude Code·Codex: 전송 범위, 외부로 나가는 데이터(영어) |
 | [디코드 미리보기](../decoded-preview.md) | 편집기를 벗어나지 않고 인코딩된 토큰 읽기 (영문) |
 | [아키텍처](../ko/architecture.md) | 설계 이유, 기술 스택, 모듈 배치 |
 | [기여 가이드](../../AGENTS.md) | 빌드, 테스트, 지켜야 할 불변식 (영문) |

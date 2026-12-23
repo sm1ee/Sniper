@@ -522,6 +522,10 @@ pub const LEGACY_TEMPLATE_SCAN_NOTE: &str = "Sent by Template Scan.";
 /// The note a row a Fuzzer attack sent carries.
 pub const FUZZER_NOTE: &str = "Sent from Fuzzer.";
 
+/// The note a row the agent beside the session sent carries. The event log
+/// says which agent.
+pub const AGENT_NOTE: &str = "Sent by the agent.";
+
 impl TransactionRecord {
     pub fn http(
         started_at: DateTime<Utc>,

@@ -195,10 +195,8 @@ impl Fixture {
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
     fn assert_requests(&self, old: bool, revision: u64, next: Option<bool>) {
-        let query = BTreeMap::from([
-            ("session_id".into(), SESSION.into()),
-            ("expected_active_session_id".into(), SESSION.into()),
-        ]);
+        // A session with its own port open need not be the active one.
+        let query = BTreeMap::from([("session_id".into(), SESSION.into())]);
         let mut expected = vec![
             Request {
                 method: "GET".into(),
@@ -575,7 +573,7 @@ async fn settings_discovery_confirmation_and_dry_runs_are_offline_and_strict() {
         assert!(result["api"]["write"]["path"]
             .as_str()
             .unwrap()
-            .contains("expected_active_session_id="));
+            .ends_with(&format!("?session_id={SESSION}")));
     }
     for operation in [
         "capture.http.upstream_peer.get",

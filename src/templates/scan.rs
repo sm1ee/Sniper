@@ -338,6 +338,12 @@ impl TemplateScanStore {
         Some((job.id, job.targets.first()?.clone()))
     }
 
+    /// Whether origins wait while no scan runs and no pump looks at them.
+    fn waits(&self) -> bool {
+        let waiting = !self.snapshot.lock().unwrap().auto.queued.is_empty();
+        waiting && !self.is_running() && self.pump.try_lock().is_ok()
+    }
+
     /// Takes back the mark of an origin the auto scan did not send to after
     /// all, so that its next sighting queues it again.
     fn unmark(&self, origin: &str) {
@@ -683,8 +689,13 @@ pub async fn start(
     let (oast, metas, oast_unavailable) = with_oast(&session, metas).await;
     let planned = metas.iter().map(|meta| meta.requests).sum::<usize>() * targets.len();
     // The operator named these targets, as they do in Replay and Recon; Scope
-    // bounds only what Sniper sends on its own, the auto scan.
+    // bounds only what Sniper sends on its own, the auto scan, unless the
+    // session blocks what is outside it.
+    let upstream = session.runtime.upstream_proxy().await;
     for target in &targets {
+        upstream
+            .check_destination(&target.authority)
+            .map_err(|refusal| bad_request(refusal.to_string()))?;
         if crate::proxy::targets_own_listener(&state, &session, &target.scheme, &target.authority)
             .await
         {
@@ -1028,6 +1039,11 @@ pub async fn observe(
         || crate::proxy::targets_own_listener(state, session, &target.scheme, &target.authority)
             .await
     {
+        // Hosts that waited when Sniper quit go on here: starting Sniper
+        // sends nothing by itself.
+        if session.template_scans.waits() {
+            tokio::spawn(pump(Arc::clone(state), Arc::clone(session)));
+        }
         return;
     }
     {
@@ -1122,7 +1138,9 @@ pub fn pump(
                 rate,
                 delay: None,
                 concurrency,
-                max_requests: planned.clamp(1, MAX_MAX_REQUESTS),
+                // A manual scan's limit. Redirects count towards it and are not
+                // planned, so the plan alone would cost the last templates.
+                max_requests: planned.max(default_max_requests()).min(MAX_MAX_REQUESTS),
                 apply_match_replace: false,
                 auto_hosts: Some(hosts),
                 // Unattended, it would fill history with every host it met.
@@ -1220,21 +1238,19 @@ pub async fn set_auto_scan(
             "Limits: rate 1–50 requests a second, concurrency 1–8.",
         ));
     }
-    let hosts = request.hosts.map(|hosts| {
-        hosts
-            .into_iter()
-            .map(|host| host.trim().to_ascii_lowercase())
-            .filter(|host| !host.is_empty())
-            .collect::<Vec<_>>()
-    });
+    let hosts = request
+        .hosts
+        .map(|mut hosts| {
+            hosts.retain(|host| !host.trim().is_empty());
+            crate::runtime::scope_hosts(&hosts)
+        })
+        .transpose()
+        .map_err(|error| bad_request(error.to_string()))?;
     if hosts.as_ref().is_some_and(|hosts| {
-        hosts.len() > MAX_AUTO_HOSTS
-            || hosts.iter().any(|host| {
-                host.len() > 253 || host.contains('/') || host.chars().any(char::is_whitespace)
-            })
+        hosts.len() > MAX_AUTO_HOSTS || hosts.iter().any(|host| host.len() > 253)
     }) {
         return Err(bad_request(format!(
-            "Name at most {MAX_AUTO_HOSTS} hosts as Scope takes them: example.com, *.example.com, example.com:8443."
+            "Name at most {MAX_AUTO_HOSTS} hosts as Scope takes them: example.com, *.example.com."
         )));
     }
     if request.enabled && !request.acknowledged {
@@ -1642,6 +1658,10 @@ impl Run {
     /// on its list; for a scan the operator started, one of the targets they
     /// named, so a redirect cannot carry it to a host they did not.
     async fn may_send(&self, authority: &str) -> bool {
+        let upstream = self.session.runtime.upstream_proxy().await;
+        if upstream.check_destination(authority).is_err() {
+            return false;
+        }
         match &self.extra_hosts {
             Some(_) => {
                 // Settings can narrow the auto scan's permission while it
@@ -1867,9 +1887,8 @@ impl Run {
                         // wait to hear them called.
                         let oast_ids = match &self.oast {
                             Some(watch) if block.reads_interaction => {
-                                let ids = run.oast_ids_in(&built);
-                                watch.expect(&ids);
-                                ids
+                                watch.expect(&built.oast_ids);
+                                built.oast_ids.clone()
                             }
                             _ => Vec::new(),
                         };
@@ -2499,7 +2518,8 @@ impl Run {
                 finding.detail.push_str(heard);
             }
             let evidence = finding.evidence.clone();
-            self.session.scanner.push(finding).await;
+            let generation = self.session.scanner.clear_generation();
+            self.session.list_finding(finding, generation).await;
             self.update(|job| {
                 job.matched += 1;
                 if job.results.len() < MAX_RESULTS {
@@ -3223,6 +3243,29 @@ mod tests {
         assert_eq!(status["templates"], 1);
     }
 
+    // A redirect counts towards the limit, and the plan counts requests before
+    // any redirect. With the plan as the limit, a followed redirect took its
+    // request from another template, and the host still counted as sent to.
+    #[tokio::test]
+    async fn redirects_leave_room_for_every_template_of_the_auto_scan() {
+        let (address, _, server) = site(1, false).await;
+        let state = scan_state("auto-redirect", &["127.0.0.1"]).await;
+        let on = ["example-login".into(), "example-config".into()];
+        state.templates.set_auto(&on, true).unwrap();
+        let session = state.session().await;
+        turn_auto(
+            &state,
+            serde_json::json!({"enabled": true, "acknowledged": true, "rate": 50}),
+        )
+        .await;
+        observe(&state, &session, "http", &address.to_string()).await;
+        let jobs = auto_settled(&session).await;
+        server.abort();
+        assert_eq!((jobs[0].planned, jobs[0].sent), (2, 3), "{jobs:?}");
+        assert_eq!(matched_names(&jobs[0]), ["example-config", "example-login"]);
+        assert!(jobs[0].warnings.is_empty(), "{:?}", jobs[0].warnings);
+    }
+
     #[tokio::test]
     async fn a_host_that_arrives_while_the_pump_finishes_is_still_sent_to() {
         let (address, _log, server) = site(1, false).await;
@@ -3292,6 +3335,101 @@ mod tests {
             .filter(|seen| seen.path == "/.git/config")
             .count();
         assert_eq!(sent, 1);
+    }
+
+    fn wait_in_queue(session: &SessionContext, address: &std::net::SocketAddr) {
+        let mut snapshot = session.template_scans.snapshot.lock().unwrap();
+        snapshot.auto.enabled = true;
+        snapshot.auto.queued.push_back(format!("http://{address}"));
+    }
+
+    // The queue comes back with the session after a restart, and nothing is
+    // sent because Sniper started.
+    #[tokio::test]
+    async fn hosts_that_waited_over_a_restart_go_on_with_the_next_request() {
+        let (address, _, server) = site(1, false).await;
+        let state = scan_state_with("auto-restart", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        state
+            .templates
+            .set_auto(&["example-auto-config".into()], true)
+            .unwrap();
+        let session = state.session().await;
+        wait_in_queue(&session, &address);
+        assert!(auto_jobs(&session).is_empty());
+        // The host that waits is seen again.
+        observe(&state, &session, "http", &address.to_string()).await;
+        let jobs = auto_settled(&session).await;
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        // Another one, which the auto scan never sends to, does as well.
+        session.template_scans.unmark(&format!("http://{address}"));
+        wait_in_queue(&session, &address);
+        observe(&state, &session, "https", "outside.example.com").await;
+        assert_eq!(auto_settled(&session).await.len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn templates_turned_on_start_every_session_that_receives() {
+        let (address, _, server) = site(1, false).await;
+        let state = scan_state_with("auto-ports", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        let id = state
+            .create_inactive_session(Some("port".into()))
+            .await
+            .unwrap()
+            .id;
+        state.open_session_port(id).await.unwrap();
+        let port = state.session_port_context(id).unwrap();
+        port.runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                scope_patterns: Some(vec!["127.0.0.1".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let active = state.session().await;
+        wait_in_queue(&active, &address);
+        wait_in_queue(&port, &address);
+        let on = serde_json::json!({"ids": ["example-auto-config"], "enabled": true});
+        let _ = super::super::library::set_auto(
+            State(state.clone()),
+            Json(serde_json::from_value(on).unwrap()),
+        )
+        .await;
+        assert_eq!(auto_settled(&active).await.len(), 1);
+        assert_eq!(auto_settled(&port).await.len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stopping_an_agents_scan_gives_the_next_waiting_host_its_turn() {
+        let (slow, _, slow_server) = site(1, true).await;
+        let (address, _, server) = site(1, false).await;
+        let state = scan_state_with("auto-agent", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        state
+            .templates
+            .set_auto(&["example-auto-config".into()], true)
+            .unwrap();
+        let session = state.session().await;
+        let job = start(
+            State(state.clone()),
+            Json(request(
+                session.id(),
+                serde_json::json!({
+                    "targets": [format!("http://{slow}")],
+                    "ids": ["example-auto-off"],
+                    "acknowledged": true,
+                }),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        let job: Uuid = serde_json::from_value(job["id"].clone()).unwrap();
+        wait_in_queue(&session, &address);
+        crate::api::end_jobs(&state, session.id(), vec![crate::agent::Job::Scan(job)]).await;
+        assert_eq!(auto_settled(&session).await.len(), 1);
+        slow_server.abort();
+        server.abort();
     }
 
     // A scan that could not start sent nothing: its origin is not kept as
@@ -3393,9 +3531,14 @@ mod tests {
         let session = state.session().await;
         turn_auto(
             &state,
-            serde_json::json!({"enabled": true, "acknowledged": true, "rate": 50, "hosts": ["127.0.0.1"]}),
+            serde_json::json!({"enabled": true, "acknowledged": true, "rate": 50, "hosts": ["shop.example.com, 127.0.0.1:8443"]}),
         )
         .await;
+        // One entry can name several, as in a Scope list.
+        assert_eq!(
+            session.template_scans.snapshot.lock().unwrap().auto.hosts,
+            ["shop.example.com", "127.0.0.1"]
+        );
         observe(&state, &session, "http", &address.to_string()).await;
         let jobs = auto_settled(&session).await;
         assert_eq!(jobs.len(), 1);
@@ -3637,6 +3780,8 @@ mod tests {
                                     "GET /x HTTP/1.1\r\nHost: {id}.oast.example.com\r\n\r\n"
                                 ),
                                 correlation_id: id.to_string(),
+                                delivered_once: false,
+                                listing: None,
                             })
                             .await;
                     }
@@ -3747,6 +3892,8 @@ mod tests {
                     remote_addr: "192.0.2.10".into(),
                     raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
                     correlation_id: correlation.clone(),
+                    delivered_once: false,
+                    listing: None,
                 })
                 .await;
             wait_for("the callback to match", || job().matched == 1).await;
@@ -3843,6 +3990,8 @@ mod tests {
                 remote_addr: "192.0.2.10".into(),
                 raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
                 correlation_id: correlation,
+                delivered_once: false,
+                listing: None,
             })
             .await;
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -4174,6 +4323,17 @@ mod tests {
 
     #[tokio::test]
     async fn an_auto_scan_rechecks_scope_after_waiting_for_its_rate_slot() {
+        a_host_leaves_scope_while_paced(Some(Vec::new()), false).await;
+    }
+
+    // Scope bounds a scan the operator started only while the session blocks
+    // what is outside it.
+    #[tokio::test]
+    async fn a_running_scan_stops_when_the_session_starts_to_block_its_target() {
+        a_host_leaves_scope_while_paced(None, true).await;
+    }
+
+    async fn a_host_leaves_scope_while_paced(extra_hosts: Option<Vec<String>>, block: bool) {
         let (address, log, server) = site(1, false).await;
         let state = scan_state("paced-scope", &["127.0.0.1"]).await;
         let session = state.session().await;
@@ -4202,7 +4362,7 @@ mod tests {
             oast: None,
             templates: vec![template],
             targets: vec![target],
-            extra_hosts: Some(Vec::new()),
+            extra_hosts,
             keep_all: true,
             client: crate::proxy::build_template_scan_client(false, &Default::default()).unwrap(),
             apply_match_replace: false,
@@ -4233,6 +4393,7 @@ mod tests {
             .runtime
             .update(crate::runtime::RuntimeSettingsUpdate {
                 excluded_scope_patterns: Some(vec!["127.0.0.1".into()]),
+                block_out_of_scope: Some(block),
                 ..Default::default()
             })
             .await
@@ -4533,6 +4694,8 @@ mod tests {
                     remote_addr: "192.0.2.10".into(),
                     raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
                     correlation_id: correlation,
+                    delivered_once: false,
+                    listing: None,
                 })
                 .await;
         }

@@ -140,7 +140,11 @@ se desinstaló, recurre a ese orden y lo indica en `warnings`.
 Un navegador abierto para una sesión que no es la activa tiene un perfil
 propio, así que empieza sin sesión iniciada. **Share sign-ins** en el menú de
 **Open browser** (`capture browser share-sign-ins --enabled true --yes`) hace
-que empiece con las cookies del navegador de la sesión activa del mismo tipo.
+que un navegador empiece con las cookies de todos los navegadores de Sniper del
+mismo tipo: basta con iniciar sesión una vez, en cualquiera de ellos, para que
+el siguiente que se abra la tenga. Si varios tienen la misma cookie, se usa la
+que se actualizó más tarde. En Windows, y en Linux sin el comando `sqlite3`,
+solo se usan las del navegador que guardó sus cookies por última vez.
 A diferencia de las dos casillas, este interruptor se guarda.
 La copia se hace al arrancar el navegador, desde las cookies en disco, que
 Chromium escribe cada 30 segundos aproximadamente; un inicio de sesión
@@ -148,7 +152,9 @@ posterior queda en su propia ventana, y el almacenamiento local no se copia.
 Viene desactivado: probar como dos usuarios exige navegadores separados. El
 resultado de `capture browser open` indica el color de la ventana (`color`,
 `color_name`), y `session port list` el de cada sesión (`browser_color`,
-`browser_color_name`).
+`browser_color_name`). ego lite 0.6.5 y posteriores no muestran el color en la
+ventana; un agente que maneja ego pone el nombre de la sesión en el nombre de su
+espacio de tareas.
 
 | Navegador | Plataformas | Cómo lo controla un agente |
 |---|---|---|
@@ -349,7 +355,10 @@ host, ruta, estado y tipo MIME. Para buscar un valor en cabeceras o cuerpos, usa
 Las coincidencias se agrupan por transacción, cada una con `side`, `offset` y
 `context`. Un resultado vacío solo significa que el valor no existe cuando
 `complete` es `true`. En caso contrario, `stopped_by` indica si se agotó
-`--max-matches` o `--byte-budget`.
+`--max-matches` o `--byte-budget`; la búsqueda empieza por las transacciones más
+recientes. `unsearchable` cuenta las transacciones cuyo cuerpo no se pudo leer, y
+`partly_searched` las que tienen un cuerpo cortado en el límite de captura o aún
+comprimido.
 
 ## Leer una transacción
 
@@ -442,6 +451,11 @@ Scope solo compara hosts:
 - `api.example.com` es coincidencia exacta.
 - El puerto o la ruta en un patrón se descartan: `127.0.0.1:18911/api/*` se
   guarda como `127.0.0.1`.
+- Un nombre que no es ASCII se guarda como lo envía un navegador:
+  `bücher.example.com` como `xn--bcher-kva.example.com`.
+- Una línea puede llevar varios hosts, separados por comas o espacios.
+- Se rechaza una línea que no nombra ningún host, y también una red como
+  `192.0.2.0/24`. En ese caso no se guarda nada.
 
 La API acepta la vista acotada como `in_scope_only`, pero `capture http list` no
 tiene esa opción; filtra con `--host`.
@@ -476,9 +490,8 @@ lee formularios `-F`. No lee archivos locales, así que cualquier parte dada com
 `@file` o `<file` queda vacía.
 
 `--host`, `--port` y `--scheme` en `replay open` y `replay update` cambian el
-destino al que va la petición sin tocar su cabecera `Host:`. Si el host
-capturado es una dirección IP, como en toda esta guía, se rechazan con
-`Replay target override is not supported when the request host is an IP address`.
+destino al que va la petición sin tocar su cabecera `Host:`. Una petición cuyo
+`Host:` es una dirección IP llega a otro destino solo por HTTP/1.1.
 
 Una petición leída con `--request-file` o `--stdin` no tiene esquema propio.
 `--scheme`, o el esquema de una URL pasada a `--host`, lo fija y no cuenta como
@@ -492,6 +505,13 @@ borra el nombre. Una actualización solo de etiqueta también funciona en una
 pestaña WebSocket guardada y no envía ninguna petición. Las etiquetas colapsan
 espacios y tienen un límite de 80 caracteres. Usar `--label` junto con opciones
 de petición o destino requiere una pestaña HTTP.
+
+`--group` en los mismos comandos pone la pestaña en el grupo con ese nombre, y un
+nombre nuevo crea uno: `replay open --request-file login.txt --group "login" --yes`.
+`--group ""` la saca. Requiere una pestaña HTTP. En la app, haz clic derecho en
+una pestaña para moverla a un grupo, o arrástrala dentro, y haz clic en el nombre
+del grupo para plegarlo. Cmd+clic (Ctrl+clic en Windows y Linux) o Mayús+clic
+selecciona varias pestañas para moverlas juntas.
 
 ## Dónde viven las sesiones en disco
 
@@ -539,7 +559,7 @@ ser la que iniciaste. Pasa `--api` cuando haya más de una instancia en marcha.
 
 - Sniper solo captura clientes que usen el proxy.
 - Las aplicaciones con fijación de certificados (certificate pinning) rechazan
-  la raíz de Sniper. Añade sus hosts a **SSL passthrough hosts** en
+  la raíz de Sniper. Añade sus hosts a **TLS passthrough** en
   **Capture ▸ Settings** para tunelizar su tráfico sin leerlo.
 - La ruta MITM habla HTTP/1.1 con el cliente, así que no es la herramienta
   adecuada para problemas específicos de HTTP/2.

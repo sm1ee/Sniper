@@ -104,7 +104,7 @@ function fixture() {
     "renderReplay", "renderDashboard", "renderEventLog", "renderMatchReplaceRules", "renderTarget", "renderFuzzer",
     "normalizeWorkbenchStackHeight", "initCliPathOnboarding", "applyDisplaySettingsState", "renderShortcutReference",
     "mountBrowserLaunchers", "installBrowserMenuDismissal", "bindCliPathControls", "bindVulndataControls", "loadVulndataStatus",
-    "wireReplayHistorySwipe", "wireTabIndicator", "renderSessionSidebar",
+    "wireReplayHistorySwipe", "wireTabIndicator", "wireTopStripFit", "renderSessionSidebar",
   ]) globals[name] = () => { calls.push(name); return Promise.resolve(); };
 
   const context = loadFunctions([
@@ -190,6 +190,17 @@ test("a check that lands during an update leaves the Update button to the update
   assert.equal(f.els.openUpdateButton.title, "42%");
 });
 
+// The installer works after Sniper has closed: only the next start can say it.
+test("a failed update is told once", async () => {
+  const f = fixture(), toasts = [];
+  f.context.showToast = (...toast) => toasts.push(toast);
+  f.context.updateFailureTold = false;
+  const failed = { ...AVAILABLE, update_failure: "The new version did not start." };
+  await f.read(failed);
+  await f.read(failed);
+  assert.deepEqual(toasts, [["Did not update. The new version did not start.", "error", 12000]]);
+});
+
 test("a slow read that finishes after a newer one cannot replace its answer", async () => {
   const f = fixture();
   const older = f.context.loadAppVersionInfo();
@@ -199,6 +210,26 @@ test("a slow read that finishes after a newer one cannot replace its answer", as
   await older;
   assert.equal(f.state.appVersion.latest_version, "v9.9.9");
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), false);
+});
+
+// Adopting it ends the reads that began before it: they answer for the session
+// that was there.
+test("what belongs to a session is read once its workspace is there, or could not be read", async () => {
+  for (const settle of ["resolve", "reject"]) {
+    const f = fixture();
+    let workspace;
+    f.context.loadWorkspaceState = () => new Promise((resolve, reject) => { workspace = { resolve, reject }; });
+    f.context.console = { ...console, error: () => {} };
+    const started = f.context.init();
+    await nextTurn();
+    const own = ["loadIntercepts", "loadResponseIntercepts", "loadInterceptRules", "loadMatchReplaceRules", "loadSequences", "loadTargetSiteMap"];
+    assert.deepEqual(own.filter((name) => f.calls.includes(name)), []);
+    assert.ok(f.calls.includes("loadEventLog"), "the others do not wait");
+    workspace[settle](new Error("no answer"));
+    await started;
+    assert.deepEqual(own.filter((name) => f.calls.includes(name)), own);
+    assert.ok(f.calls.includes("connectEvents"));
+  }
 });
 
 test("startup read failure is caught without failing application initialization or revealing Update", async () => {

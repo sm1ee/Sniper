@@ -112,8 +112,9 @@ test("startup checks once, stays read-only, and offers optional setup without st
   assert.equal(hidden(f.nodes.cliPathBanner), false);
   assert.equal(f.nodes.installCliPathButton.disabled, false);
   assert.equal(f.document.activeElement, f.opener);
-  assert.match(f.nodes.cliPathBannerDescription.textContent, /optional/i);
-  assert.match(f.nodes.cliPathDescription.textContent, /zsh profile.*ZDOTDIR.*existing ~\/\.bash_profile and ~\/\.bashrc/);
+  for (const id of ["cliPathBannerDescription", "cliPathDescription"]) {
+    assert.match(f.nodes[id].textContent, /startup files \(\.zshrc, \.bash_profile, \.bashrc\)/, "it says what it writes");
+  }
   assert.match(f.nodes.cliPathDirectory.textContent, /\/fixture\/Sniper.app/);
   assert.equal(f.requests.length, 1);
 });
@@ -141,7 +142,7 @@ test("Windows copy describes user PATH rather than shell profiles", async () => 
   await f.ready({ ...AVAILABLE, platform: "windows", directory: "C:\\Fixture\\Sniper" });
   assert.match(f.nodes.cliPathDescription.textContent, /your user PATH/);
   assert.doesNotMatch(f.nodes.cliPathDescription.textContent, /zshrc|bashrc/);
-  assert.match(f.nodes.cliPathDescription.textContent, /restart your terminal app/);
+  assert.match(f.nodes.cliPathDescription.textContent, /may need a restart/);
 });
 
 for (const registered of [false, true]) {
@@ -162,8 +163,7 @@ for (const registered of [false, true]) {
     assert.equal(f.nodes.refreshCliPathButton.disabled, false);
     assert.equal(f.nodes.installCliPathStatus.textContent, message);
     assert.match(f.nodes.cliPathDescription.textContent, /running app's PATH.*differ from your terminal/);
-    assert.match(f.nodes.cliPathDescription.textContent, /Debian package.*portable archive/);
-    assert.match(f.nodes.cliPathDescription.textContent, /does not edit shell profiles on Linux/);
+    assert.match(f.nodes.cliPathDescription.textContent, /Debian package adds.*portable archive/);
     f.nodes.installCliPathButton.click();
     await f.context.installCliPath();
     assert.equal(f.requests.length, 1);

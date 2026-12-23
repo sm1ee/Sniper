@@ -29,8 +29,37 @@ pub struct EndpointParameter {
     pub location: String,
     /// Rows that carried it, counted once per row.
     pub rows: usize,
-    /// Distinct values as seen, each cut to `MAX_EXAMPLE_CHARS`.
+    /// Distinct values as seen. One longer than `MAX_EXAMPLE_CHARS` is cut
+    /// there and ends with an ellipsis.
     pub examples: Vec<String>,
+    /// The type every value read of a query or form field fits, for the API
+    /// docs. The examples are the newest few and say nothing of the rest.
+    #[serde(skip)]
+    pub text_type: Option<&'static str>,
+}
+
+/// The type one text value reads as. A leading zero (`007`) marks a code rather
+/// than a number.
+pub(crate) fn text_type(value: &str) -> &'static str {
+    let coded = value.len() > 1 && value.starts_with('0') && value.as_bytes()[1].is_ascii_digit();
+    if !coded && value.parse::<i64>().is_ok() {
+        "integer"
+    } else if !coded && value.parse::<f64>().is_ok_and(f64::is_finite) {
+        "number"
+    } else if value == "true" || value == "false" {
+        "boolean"
+    } else {
+        "string"
+    }
+}
+
+/// The type the values of both fit.
+pub(crate) fn wider_type(a: &'static str, b: &'static str) -> &'static str {
+    match (a, b) {
+        _ if a == b => a,
+        ("integer", "number") | ("number", "integer") => "number",
+        _ => "string",
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,7 +239,7 @@ pub(crate) struct ParameterRow {
 
 #[derive(Default)]
 pub(crate) struct ParameterTally {
-    by_key: BTreeMap<(&'static str, String), (usize, Vec<String>)>,
+    by_key: BTreeMap<(&'static str, String), (usize, Vec<String>, Option<&'static str>)>,
     // Keep parsed JSON types separately from the bounded, unquoted UI examples.
     // A numeric-looking string and a number can have identical display text.
     json_types: BTreeMap<String, BTreeSet<&'static str>>,
@@ -296,7 +325,14 @@ impl ParameterTally {
                 entry.0 += 1;
             }
             if let Some(value) = value {
-                let value: String = value.chars().take(MAX_EXAMPLE_CHARS).collect();
+                if location != "json" {
+                    let kind = text_type(&value);
+                    entry.2 = Some(entry.2.map_or(kind, |known| wider_type(known, kind)));
+                }
+                let value = match value.char_indices().nth(MAX_EXAMPLE_CHARS) {
+                    Some((end, _)) => format!("{}…", &value[..end]),
+                    None => value,
+                };
                 if entry.1.len() < MAX_EXAMPLES && !entry.1.contains(&value) {
                     entry.1.push(value);
                 }
@@ -318,12 +354,15 @@ impl ParameterTally {
         let mut parameters: Vec<_> = self
             .by_key
             .into_iter()
-            .map(|((location, name), (rows, examples))| EndpointParameter {
-                name,
-                location: location.into(),
-                rows,
-                examples,
-            })
+            .map(
+                |((location, name), (rows, examples, text_type))| EndpointParameter {
+                    name,
+                    location: location.into(),
+                    rows,
+                    examples,
+                    text_type,
+                },
+            )
             .collect();
         parameters.sort_by(|a, b| {
             (order(&a.location), std::cmp::Reverse(a.rows), &a.name).cmp(&(
@@ -583,7 +622,12 @@ mod tests {
         let body = format!("b=1&c={}", "y".repeat(MAX_BODY_BYTES));
         tally.add_row(None, Some("application/x-www-form-urlencoded"), &body);
         let (parameters, _) = tally.finish();
-        assert_eq!(parameters[0].examples[0].chars().count(), MAX_EXAMPLE_CHARS);
+        let cut = format!("{}…", "x".repeat(MAX_EXAMPLE_CHARS));
+        assert_eq!(parameters[0].examples, [cut]);
+        let mut tally = ParameterTally::default();
+        let whole = "x".repeat(MAX_EXAMPLE_CHARS);
+        tally.add_row(Some(&format!("a={whole}")), None, "");
+        assert_eq!(tally.finish().0[0].examples, [whole]);
         assert!(parameters.iter().any(|item| item.name == "b"));
     }
 

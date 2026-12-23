@@ -6,7 +6,7 @@ const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
 function inScope(host, scope_patterns = [], excluded_scope_patterns = []) {
   const state = { runtime: { scope_patterns, excluded_scope_patterns } };
-  const context = loadFunctions(["isInScopeHost", "hostMatchesScopePattern", "normalizeHostForMatching", "hostWithoutPort"], { state, URL });
+  const context = loadFunctions(["isInScopeHost", "hostMatchesScopePattern", "normalizeHostForMatching", "asciiHost", "hostWithoutPort"], { state, URL });
   return context.isInScopeHost(host);
 }
 
@@ -46,4 +46,13 @@ test("excludes work with and without includes", () => {
   assert.equal(inScope("app.example.com", [], ["log-*.example.com"]), true);
   assert.equal(inScope("log-1.example.com", ["*.example.com"], ["log-*.example.com"]), false);
   assert.equal(inScope("app.example.com", ["*.example.com"], ["log-*.example.com"]), true);
+});
+
+test("an IPv4 address is the same however it is written", () => {
+  const written = ["127.0.0.1", "127.1", "2130706433", "0x7f.0.0.1", "0x7f000001"];
+  for (const host of written) {
+    for (const pattern of [...written, "127.0.*"]) assert.equal(inScope(host, [pattern]), true, `${host} and ${pattern}`);
+    assert.equal(inScope(host, ["127.0.0.2"]), false, host);
+  }
+  for (const host of ["1.example.com", "example.com.1x", "127.0.0.1.example.com", "a.0x1"]) assert.equal(inScope(host, [host]), true);
 });

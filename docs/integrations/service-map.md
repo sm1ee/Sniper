@@ -94,7 +94,7 @@ History. Anything seen only in hidden rows disappears with them, and
 `snapshot.filtered_rows` counts those rows. The CLI takes the same conditions as
 flags but hides nothing unless asked.
 
-**Show only requests with query parameters** (`only_parameterized`) matches a
+**Show only requests with a query string** (`only_parameterized`) matches a
 `?` in the captured URL, including an empty query.
 JSON, form and multipart body fields do not match.
 
@@ -279,8 +279,9 @@ by method and path substring, case-sensitive, without new reads.
 
 Opening an endpoint lists its parameters from its newest 200 rows: name, place
 (`query`, `form`, top-level `json` or `multipart`), row count, and up to three
-values as captured. Bodies are read only while the endpoint is open, in the
-active session, up to 64 KiB each; multipart gives names only.
+values as captured. A value over 80 characters is cut there and ends with an
+ellipsis. Bodies are read only while the endpoint is open, in the active
+session, up to 64 KiB each; multipart gives names only.
 
 ```bash
 sniper-cli scope service-map parameters --session-id <active-session-uuid> --origin https://example.com --method GET --path /search
@@ -381,7 +382,7 @@ to a target. All except evidence need the active session and never load another.
 | --- | --- | --- |
 | Evidence | `scope service-map-evidence` | Safe metadata for the row, with no bodies or raw headers. `--include-socket-peer` adds its recorded socket peer (see [Observed socket peer](observed-socket-peer.md)). |
 | Packet | `scope service-map packet --variant current` (or `original`) | Both selected retained messages, ordered headers and body previews under one exact source key. No annotations or reconstructed wire transcript. |
-| Body references | `scope service-map body-references` | Canonical origins of literal absolute HTTP(S) URLs in a UTF-8 HTML or JavaScript response preview, with byte offsets. Nothing is decoded, parsed or run, and relative URLs are not resolved. |
+| Body references | `scope service-map body-references` | Canonical origins of literal absolute HTTP(S) URLs in a UTF-8 HTML or JavaScript response preview, with byte offsets. Nothing is decoded, parsed or run, relative URLs are not resolved, and a URL whose host a template such as `${host}` fills in is left out. |
 | Link declarations | `scope service-map link-declarations` | Target origins of `service-doc`, `service-desc`, `describedby` and `preconnect` in the `Link` headers of a GET or HEAD 200 response. |
 | HTML generators | `scope service-map html-generators` | WordPress or Drupal, with any version, from `<meta name="generator">` in a UTF-8 `text/html` preview. It needs explicit `html` and `head` elements, and unusual markup stops it early. |
 | Socket peer matches | `scope service-map socket-peer-matches` | See [below](#explicit-recorded-socket-peer-matches). |

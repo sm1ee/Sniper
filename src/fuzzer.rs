@@ -11,7 +11,7 @@ use rand::Rng;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{watch, Mutex as AsyncMutex, RwLock},
+    sync::{watch, Mutex as AsyncMutex, Notify, RwLock},
     task::JoinHandle,
     time::Instant,
 };
@@ -27,6 +27,9 @@ const MAX_FUZZER_REQUESTS: usize = 50_000;
 const MAX_FUZZER_CONCURRENCY: usize = 16;
 /// Distinct errors an ended attack keeps as notes; each result keeps its own.
 const MAX_FUZZER_NOTES: usize = 20;
+/// The least time between two saves of the results that come in: each writes
+/// the results of every attack again. The end of an attack is saved at once.
+const RESULTS_SAVE_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a stop waits for requests in flight before abandoning them.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// The longest wait between requests.
@@ -41,7 +44,7 @@ static MARKER_REGEX: LazyLock<Regex> =
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::{
-    event_log::EventLevel,
+    event_log::{count_of, EventLevel},
     model::{BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
     proxy,
     state::AppState,
@@ -342,6 +345,8 @@ pub struct FuzzerAttackOptions {
     pub concurrency: usize,
     pub delay: Option<FuzzerDelay>,
     pub stop_match: Option<FuzzerStopMatch>,
+    /// Whether the agent started it, which may send only where it asked to.
+    pub by_agent: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -441,6 +446,16 @@ impl FuzzerStore {
             .iter()
             .find(|attack| attack.id == id)
             .cloned()
+    }
+
+    /// The attack, and of a running one only the results after the first
+    /// `after`, for who has those. An ended one gives them all: ending sorts them.
+    pub async fn get_after(&self, id: Uuid, after: usize) -> Option<FuzzerAttackRecord> {
+        let mut attack = self.get(id).await?;
+        if attack.running {
+            attack.results.drain(..after.min(attack.results.len()));
+        }
+        Some(attack)
     }
 
     /// Checkpoint running attacks without changing the live worker. Restoring
@@ -769,8 +784,10 @@ pub async fn start_attack(
             "fuzzer",
             "Attack started",
             format!(
-                "Sending {} request(s) against {}{}",
-                record.planned, template.host, template.path
+                "Sending {} to {}{}",
+                count_of(record.planned, "request"),
+                template.host,
+                template.path
             ),
         )
         .await;
@@ -789,6 +806,8 @@ pub async fn start_attack(
         next_start: AsyncMutex::new(Instant::now()),
         stop_matcher,
         stop: cancel.clone(),
+        unsaved: Notify::new(),
+        by_agent: options.by_agent,
     });
     let spawned = {
         // Hold the slot mutex across spawn + store so a fast-finishing worker
@@ -844,6 +863,9 @@ struct AttackRun {
     stop_matcher: Option<StopMatcher>,
     /// The attack's own Stop, for a response that matches.
     stop: watch::Sender<bool>,
+    /// A result came that no save was asked for yet.
+    unsaved: Notify,
+    by_agent: bool,
 }
 
 /// Ends an attack's record with its worker, however the worker goes. One that
@@ -887,7 +909,7 @@ impl AttackRun {
         cancel: watch::Receiver<bool>,
         mut ends: EndsAttack,
     ) {
-        futures_util::stream::iter(requests.into_iter().enumerate())
+        let sending = futures_util::stream::iter(requests.into_iter().enumerate())
             .for_each_concurrent(concurrency, |(index, (position, payload))| {
                 let run = Arc::clone(&self);
                 let mut cancel = cancel.clone();
@@ -911,15 +933,25 @@ impl AttackRun {
                             .fuzzer
                             .update(run.id, |record| record.results.push(result))
                             .await;
-                        run.session.schedule_state_persist();
+                        run.unsaved.notify_one();
                         if matched {
                             // As Stop does: requests still in flight are dropped.
                             let _ = run.stop.send(true);
                         }
                     }
                 }
-            })
-            .await;
+            });
+        let saving = async {
+            loop {
+                self.unsaved.notified().await;
+                self.session.schedule_state_persist();
+                tokio::time::sleep(RESULTS_SAVE_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            () = sending => {}
+            () = saving => {}
+        }
         let stopped = *cancel.borrow();
         let mut ended = None;
         self.session
@@ -945,13 +977,24 @@ impl AttackRun {
                         "Attack completed"
                     },
                     format!(
-                        "{sent} of {planned} request(s) against {}{}",
-                        self.template.host, self.template.path
+                        "{sent} of {} sent to {}{}",
+                        count_of(planned, "request"),
+                        self.template.host,
+                        self.template.path
                     ),
                 )
                 .await;
         }
         self.session.schedule_state_persist();
+    }
+
+    /// Whether a payload changed where a request goes: in the name of a header
+    /// it can make that a Host header.
+    fn goes_elsewhere(&self, request: &EditableRequest) -> bool {
+        // No position has this number, so each keeps its original.
+        build_request(&self.template, "", Some(usize::MAX), false).map_or(true, |original| {
+            proxy::destination(request) != proxy::destination(&original)
+        })
     }
 
     /// One request: its result, or none when the attack stopped first.
@@ -977,7 +1020,12 @@ impl AttackRun {
         let request = match build_request(&self.template, payload_text, position, self.url_encode)
             .map_err(|error| error.to_string())
             .and_then(|request| sendable(&request, self.target.as_ref()).map(|()| request))
-        {
+            .and_then(
+                |request| match self.by_agent && self.goes_elsewhere(&request) {
+                    true => Err("the payload makes it go to another host".to_string()),
+                    false => Ok(request),
+                },
+            ) {
             Ok(request) => request,
             Err(error) => {
                 result.note = Some(format!("Not sent: {error}"));
@@ -992,7 +1040,9 @@ impl AttackRun {
                 self.target.clone(),
                 self.source_transaction_id,
                 self.http_version.clone(),
-                proxy::SentFrom::Fuzzer,
+                proxy::SentFrom::Fuzzer {
+                    by_agent: self.by_agent,
+                },
             ) => sent,
             _ = cancel.wait_for(|stop| *stop) => return None,
         };
@@ -1011,11 +1061,14 @@ impl AttackRun {
                 .response
                 .as_ref()
                 .map_or(0, |response| response.body_size);
-            result.matched = self
-                .stop_matcher
-                .as_ref()
-                .zip(record.response.as_ref())
-                .is_some_and(|(matcher, response)| matcher.matches(response));
+            // The record of a request that got no answer holds Sniper's own
+            // words, such as "Upstream request failed", as its response.
+            result.matched = sent.is_ok()
+                && self
+                    .stop_matcher
+                    .as_ref()
+                    .zip(record.response.as_ref())
+                    .is_some_and(|(matcher, response)| matcher.matches(response));
         }
         Some(result)
     }
@@ -1543,6 +1596,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         for body in ["QUJD§not base64§", "QUJ§QQ==§", "QUJD§QQ==§x"] {
             let error = plan_attack(
@@ -1707,6 +1761,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let error = plan_attack(&request, vec!["demo".to_string()], &options)
             .err()
@@ -1760,6 +1815,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let started = start_attack(
             state,
@@ -2009,6 +2065,7 @@ mod tests {
                 concurrency: 1,
                 delay: None,
                 stop_match: None,
+                by_agent: false,
             },
         )
         .await
@@ -2063,6 +2120,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The save after a result rewrites the results of every attack in the
+    // session, megabytes on a large one, and one was made every 750 ms.
+    #[tokio::test]
+    async fn results_that_come_fast_do_not_each_ask_for_a_save() {
+        let addr = upstream(Duration::ZERO).await;
+        let (state, session, data_dir) = scratch_state("few-checkpoints").await;
+        let started = start_attack(
+            Arc::clone(&state),
+            Arc::clone(&session),
+            local_template(addr, "/$payload$"),
+            (0..40).map(|index| index.to_string()).collect(),
+            None,
+            None,
+            None,
+            FuzzerAttackOptions {
+                attack_type: FuzzerAttackType::BatteringRam,
+                url_encode: true,
+                concurrency: 1,
+                delay: Some(FuzzerDelay {
+                    min_ms: 50,
+                    max_ms: 50,
+                }),
+                stop_match: None,
+                by_agent: false,
+            },
+        )
+        .await
+        .unwrap();
+        let state_path = session.storage_dir().join("state.json");
+        let mut saved = Vec::new();
+        while session.fuzzer.is_running() {
+            if let Ok(bytes) = std::fs::read(&state_path) {
+                let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(results) = state["fuzzer_attacks"][0]["results"].as_array() {
+                    saved.push(results.len());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        saved.dedup();
+        assert!(matches!(saved[..], [first] if first > 0), "{saved:?}");
+        while session.state_persist_pending() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(state["fuzzer_attacks"][0]["id"], started.id.to_string());
+        assert_eq!(
+            state["fuzzer_attacks"][0]["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            40
+        );
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Who follows an attack has the results before this one already.
+    #[tokio::test]
+    async fn a_running_attack_gives_the_results_that_came_since() {
+        let record = |running| {
+            let mut record: FuzzerAttackRecord = serde_json::from_value(serde_json::json!({
+                "id": Uuid::new_v4(),
+                "started_at": Utc::now(),
+                "completed_at": Utc::now(),
+                "status": "completed",
+                "template": local_template("127.0.0.1:1".parse().unwrap(), "/$payload$"),
+                "planned": 9
+            }))
+            .unwrap();
+            record.running = running;
+            record.results = [2, 0, 1]
+                .map(|index| {
+                    serde_json::from_value(serde_json::json!({
+                        "index": index, "transaction_id": null, "status": 200,
+                        "duration_ms": 1, "note": null
+                    }))
+                    .unwrap()
+                })
+                .to_vec();
+            record
+        };
+        let store = FuzzerStore::new(9);
+        for (running, after, given) in [
+            (true, 0, vec![2, 0, 1]),
+            (true, 2, vec![1]),
+            (true, 3, vec![]),
+            (true, 50, vec![]),
+            // They are in their final order now, which the follower's are not.
+            (false, 2, vec![2, 0, 1]),
+        ] {
+            let record = record(running);
+            let id = record.id;
+            store.insert(record).await;
+            let found = store.get_after(id, after).await.unwrap();
+            let indexes: Vec<_> = found.results.iter().map(|result| result.index).collect();
+            assert_eq!(indexes, given, "running {running}, after {after}");
+            assert_eq!(found.planned, 9);
+            assert_eq!(store.get(id).await.unwrap().results.len(), 3);
+        }
+        assert!(store.get_after(Uuid::new_v4(), 0).await.is_none());
+    }
+
     #[tokio::test]
     async fn sniper_runs_in_the_background_and_ends_with_each_position_in_order() {
         let addr = upstream(Duration::ZERO).await;
@@ -2073,6 +2233,7 @@ mod tests {
             concurrency: 2,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let started = start_attack(
             state,
@@ -2145,6 +2306,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let started = start_attack(
             state,
@@ -2182,6 +2344,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let payloads: Vec<String> = (0..20).map(|index| format!("p{index}")).collect();
         let template = local_template(addr, "/$payload$");
@@ -2237,6 +2400,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let payloads: Vec<String> = (0..20).map(|index| format!("p{index}")).collect();
         let template = local_template(addr, "/$payload$");
@@ -2319,6 +2483,7 @@ mod tests {
             concurrency,
             delay,
             stop_match,
+            by_agent: false,
         }
     }
 
@@ -2451,6 +2616,42 @@ mod tests {
         assert!(!attack.stopped);
         assert_eq!(attack.results.len(), 20);
         assert!(matched(&attack).is_empty());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_got_no_answer_does_not_stop_the_attack() {
+        // Nothing listens there any more.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (state, session, data_dir) = scratch_state("stop-no-answer").await;
+        let started = start_attack(
+            state,
+            Arc::clone(&session),
+            local_template(addr, "/$payload$"),
+            vec!["a".into(), "b".into(), "c".into()],
+            None,
+            None,
+            None,
+            options_with(
+                1,
+                None,
+                Some(FuzzerStopMatch {
+                    text: "failed".into(),
+                    regex: false,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        let attack = wait_for_end(&session, started.id).await;
+        assert!(!attack.stopped);
+        assert_eq!(attack.results.len(), 3);
+        assert!(attack
+            .results
+            .iter()
+            .all(|result| !result.matched && result.note.is_some()));
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -2762,6 +2963,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         let plan = plan_attack(&template, vec![payload.clone()], &options)
             .expect("each selected-position request fits the existing limit");
@@ -2838,6 +3040,7 @@ mod tests {
                 concurrency: 1,
                 delay: None,
                 stop_match: None,
+                by_agent: false,
             },
         )
         .unwrap();
@@ -2920,6 +3123,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         plan_attack(&template, vec!["x".to_string()], &options).unwrap();
         let rendered = build_request(&template, "x", Some(0), false).unwrap();
@@ -2942,6 +3146,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         assert!(plan_attack(&template, vec!["x".to_string()], &options).is_err());
         options.attack_type = FuzzerAttackType::BatteringRam;
@@ -2971,6 +3176,7 @@ mod tests {
                 concurrency: 1,
                 delay: None,
                 stop_match: None,
+                by_agent: false,
             },
         )
         .unwrap();
@@ -2999,6 +3205,7 @@ mod tests {
             concurrency: 1,
             delay: None,
             stop_match: None,
+            by_agent: false,
         };
         plan_attack(&template, vec![payload.clone()], &options)
             .expect("legacy pre-normalization admission fits exactly");
@@ -3028,6 +3235,8 @@ mod tests {
             next_start: AsyncMutex::new(Instant::now()),
             stop_matcher: None,
             stop: cancel,
+            unsaved: Notify::new(),
+            by_agent: false,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -3107,6 +3316,7 @@ mod tests {
                 concurrency: 1,
                 delay: None,
                 stop_match: None,
+                by_agent: false,
             },
         );
         assert!(starting.now_or_never().is_none());

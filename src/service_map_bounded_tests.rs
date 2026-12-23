@@ -3217,3 +3217,52 @@ fn flow_distinguishes_missing_redirects_from_unrelated_metadata_limits() {
         assert_eq!(flow.phases[0].steps[0].redirect.is_some(), redirected);
     }
 }
+
+// A Cookie over the length limit hid the Origin and the Referer beside it, so
+// a page's calls to an API it is signed in to had no arrow.
+#[test]
+fn a_long_request_header_hides_only_what_it_says_itself() {
+    let session = Uuid::from_u128(1);
+    let page = "https://www.example.com";
+    let long = "x".repeat(MAX_HEADER_VALUE_BYTES + 1);
+    let long_referer = format!("{page}/?{long}");
+    let (origin, referer) = (("Origin", page), ("Referer", page));
+    let (unread, unread_too) = (("Origin", long.as_str()), ("Referer", &*long_referer));
+    let cookie = ("Cookie", long.as_str());
+    let both = vec!["origin_header", "referer_header"];
+    for (headers, links, unproven) in [
+        (vec![cookie, origin, referer], both.clone(), false),
+        (vec![origin, referer, cookie], both, false),
+        (vec![cookie], vec![], false),
+        (vec![origin, unread_too], vec!["origin_header"], true),
+        (vec![unread, referer], vec!["referer_header"], true),
+        // The one that was read may not be the only one.
+        (vec![referer, unread_too], vec![], true),
+    ] {
+        let mut call = filter_fixture("api.example.com", "/me", 200, "application/json", None, 1);
+        call.request.headers = headers
+            .iter()
+            .map(|(name, value)| HeaderRecord {
+                name: (*name).into(),
+                value: (*value).into(),
+            })
+            .collect();
+        let store = TransactionStore::from_records(vec![call]);
+        let (snapshot, _) = store.service_map_snapshot_blocking_for_catalog(
+            session,
+            DEFAULT_MAX_RECORDS,
+            technology::CatalogVersion::V2,
+            &crate::store::ListFilters::default(),
+        );
+        let row = &snapshot.rows[0];
+        let names: Vec<_> = headers.iter().map(|(name, _)| *name).collect();
+        let found = row.header_links.iter().map(|link| &*link.relationship);
+        assert_eq!(found.collect::<Vec<_>>(), links, "{names:?}");
+        assert_eq!(row.omitted, ["request_header_value_limit"], "{names:?}");
+        assert_eq!(row.initiated, names != ["Cookie"], "{names:?}");
+        // Flow says that links are unproven only where one is.
+        let api = "https://api.example.com";
+        let flow = crate::service_map_flow::build(session, snapshot, api, false, &[], &[]).unwrap();
+        assert_eq!(flow.complete, !unproven, "{names:?}: {:?}", flow.stopped_by);
+    }
+}

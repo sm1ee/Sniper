@@ -4,12 +4,12 @@ const test = require('node:test');
 const { loadFunctions } = require('./frontend-test-helpers.cjs');
 
 function fixture() {
-  const document = { activeElement: null };
-  const state = { activeSession: { id: 'session-a' }, sequenceDefinitions: [
+  const document = { activeElement: null, body: 'body' };
+  const state = { activeTool: 'sequence', activeSession: { id: 'session-a' }, sequenceDefinitions: [
     { id: 'a', name: 'Login', steps: [] }, { id: 'b', name: 'Follow-up', steps: [] },
   ], selectedSequenceId: 'a', editingSequence: { id: 'a', name: 'Login', steps: [] }, sequencePastRuns: [] };
   let rows = [];
-  const node = () => ({ innerHTML: '', querySelectorAll: () => [], addEventListener() {}, classList: { toggle() {} } });
+  const node = () => ({ innerHTML: '', querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, classList: { toggle() {} } });
   const list = node();
   function control(id, action) {
     const c = { dataset: { [action === 'select' ? 'seqSelect' : 'seqDelete']: id },
@@ -22,7 +22,7 @@ function fixture() {
     this.markup = html;
     list.afterReplace?.();
     rows = state.sequenceDefinitions.map(def => ({ dataset: { seqId: def.id },
-      select: control(def.id, 'select'), delete: control(def.id, 'delete'),
+      select: control(def.id, 'select'), delete: control(def.id, 'delete'), querySelector() { return this.select; },
       addEventListener(type, fn) { this[type] = fn; } }));
   } });
   list.contains = c => rows.some(r => r.select === c || r.delete === c);
@@ -30,11 +30,12 @@ function fixture() {
   const nodes = new Map([['sequenceListBody', list]]);
   document.getElementById = id => nodes.get(id) || nodes.set(id, node()).get(id);
   let flush = async () => true; let saves = 0; let deletes = 0; let errors = 0;
-  const c = loadFunctions(['sequenceExtractionGuidance', 'renderSequencePanel', 'renderSequenceList', 'sequenceDisplayName', 'sequenceNameInputValue', 'syncSequenceRunButton', 'selectSequence', 'bumpSequenceDraftVersion'], {
+  const c = loadFunctions(['sequenceExtractionGuidance', 'renderSequencePanel', 'renderSequenceList', 'sequenceDisplayName', 'sequenceNameInputValue', 'syncSequenceRunButton', 'selectSequence', 'bumpSequenceDraftVersion', 'onSequenceListKeydown'], {
+    getActiveModalAction: () => null, isEditableTarget: (target) => target !== 'body',
     document, state, escapeHtml: value => String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;'),
     formatTimestamp: String, normalizeSequenceRunResult: () => null, jsonArray: v => Array.isArray(v) ? v : [],
     flushSequenceDraft: () => { saves++; return flush(); }, syncSequenceStepFromDom() {},
-    onClickWithProgress: (btn, fn) => { btn.click = fn; }, deleteSequence: async () => { deletes++; },
+    onClickWithProgress: (btn, fn) => { btn.click = fn; }, askToDeleteSequence: async () => { deletes++; },
     handleSequenceActionError: () => { errors++; },
   });
   c.renderSequencePanel();
@@ -58,6 +59,24 @@ test('native button activation bubbles once through the row and retains focused 
   assert.equal(f.counts().saves, 1); assert.equal(f.state.selectedSequenceId, 'b');
   assert.equal(f.document.activeElement, f.rows()[1].select);
   assert.notEqual(f.document.activeElement, row.select);
+});
+
+test('the arrow keys walk the list, and take the focus with them', async () => {
+  const f = fixture();
+  const press = async (key, target = 'body', extra = {}) => {
+    const event = { key, target, preventDefault() { this.defaultPrevented = true; }, ...extra };
+    f.c.onSequenceListKeydown(event); await settle();
+    return [f.state.selectedSequenceId, !!event.defaultPrevented];
+  };
+  assert.deepEqual(await press('ArrowDown'), ['b', true]);
+  assert.deepEqual(await press('ArrowDown'), ['b', true], 'the last one stays');
+  assert.deepEqual(await press('ArrowUp', 'field'), ['b', false]);
+  assert.deepEqual(await press('ArrowUp', 'a step'), ['b', false]);
+  const control = f.rows()[1].select; control.focus();
+  assert.deepEqual(await press('ArrowUp', control), ['a', true]);
+  assert.equal(f.document.activeElement, f.rows()[0].select);
+  f.state.activeTool = 'replay';
+  assert.deepEqual(await press('ArrowDown'), ['a', false]);
 });
 
 test('row pointer activation selects; Delete bubbling does not select', async () => {
@@ -135,7 +154,7 @@ test('compact list prioritizes full names while retaining Steps and accessible A
   assert.match(list, /<th><span class="sequence-actions-heading">Actions<\/span><\/th>/);
   assert.match(css, /\.sequence-list-card \.mini-table td:nth-child\(2\) \{\s*width: 48px;\s*padding-inline: 6px;\s*text-align: center;/);
   assert.match(css, /\.sequence-list-card \.mini-table td:nth-child\(3\) \{\s*width: 32px;\s*padding-inline: 4px;\s*text-align: center;/);
-  const name = css.match(/\.sequence-list-card \.seq-select \{([^]*?)\}/)[1];
+  const name = css.match(/\.sequence-shell \.seq-select \{([^]*?)\}/)[1];
   assert.match(name, /overflow-wrap: anywhere/); assert.doesNotMatch(name, /ellipsis|nowrap|overflow: hidden/);
   assert.match(css, /\.sequence-list-card \.sequence-actions-heading \{[^]*?clip: rect\(0, 0, 0, 0\);/);
   assert.match(css, /\.sequence-list-card \.seq-delete:focus-visible \{\s*outline: 2px solid var\(--point\);\s*outline-offset: 1px;/);

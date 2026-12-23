@@ -17,14 +17,14 @@ function normalizeDictLikeString(dictString) {
   });
 }
 
-function formatJsonText(jsonString, quote = '"') {
+function formatJsonText(jsonString, quote = '"', indent = "  ") {
   // Validate without serializing the parsed value: numbers, duplicate keys and
   // escape spelling are evidence that a beautifier must not silently rewrite.
   JSON.parse(jsonString);
   const tokens = jsonString.match(/"(?:\\[\s\S]|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:]+/g);
   const output = [];
   let depth = 0;
-  const newline = () => "\n" + "  ".repeat(depth);
+  const newline = () => "\n" + indent.repeat(depth);
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     if (token === "{" || token === "[") {

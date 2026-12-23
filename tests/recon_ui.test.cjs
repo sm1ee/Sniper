@@ -578,7 +578,7 @@ test("controller keeps and searches endpoints beyond the old 5,000 display cap",
     url: `https://example.com/large/${i}`, method: "GET", raw_urls: [], evidence: [],
   }));
   await f.controller.refresh();
-  assert.match(f.node("InventoryMeta").textContent, /^5,101 endpoints in this session$/);
+  assert.match(f.node("InventoryMeta").textContent, /^5,101 endpoints$/);
   f.node("Search").value = "/large/5100"; f.node("Search").emit("input");
   assert.equal(f.node("Endpoints").childNodes.length, 1);
   assert.match(f.node("Endpoints").textContent, /large\/5100/);
@@ -613,7 +613,7 @@ test("completed sources retain optional budget warnings and accurate counts", as
   await f.controller.refresh();
   assert.match(f.node("Jobs").textContent, /completed.*3 requests.*1 discovered.*LIMIT REACHED \/ PARTIAL/);
   assert.match(f.node("Jobs").textContent, /request budget reached/);
-  assert.match(f.node("InventoryMeta").textContent, /^1 endpoints in this session$/);
+  assert.match(f.node("InventoryMeta").textContent, /^1 endpoint$/);
   assert.equal(descendants(f.node("Jobs")).some(item => item.dataset.stopJob), false);
   f.snapshots.a.jobs[0].sources[0] = { source: "crawler", status: "completed", requests: 4, discovered: 2, truncated: false, warnings: [] };
   await f.controller.refresh();
@@ -749,7 +749,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8").replace(/\r\n/g, "\n");
 function loadAppFunctions(names, globals) {
-  const context = vm.createContext({ console, resetFindingsUiState() {},
+  const context = vm.createContext({ console, resetFindingsUiState() {}, findRunningFuzzerAttack: async () => {},
     currentSessionId: () => globals.state?.activeSession?.id || null, ...globals });
   for (const name of names) {
     const match = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"));
@@ -785,7 +785,7 @@ function panelsFixture(extra = {}) {
   const state = { activeTool: "dashboard" };
   const els = Object.fromEntries(names.map(name => [`${name}Shell`, new NodeFixture()]));
   return loadAppFunctions(["renderToolPanels"], { state, els, mainTabs: [], sanitizeActiveTool: tool => tool,
-    renderDashboard() {}, renderProxyPanels() {}, renderReplay() {}, renderFuzzer() {}, renderSequencePanel() {}, renderTarget() {}, renderEventLog() {},
+    renderDashboard() {}, renderProxyPanels() {}, renderReplay() {}, renderFuzzer() {}, openFirstSequence() {}, renderSequencePanel() {}, renderTarget() {}, renderEventLog() {},
     ensureDecoderWorkbench: async () => {}, ...extra });
 }
 
@@ -942,12 +942,12 @@ for (const filter of ["Search", "Kind"]) {
     assertSelectedEndpoint(f, selected, false);
     pending.succeed({ ...f.snapshots.a, endpoints: f.snapshots.a.endpoints.map(endpoint => ({ ...endpoint, raw_urls: ["/latest-filtered-inventory"] })) });
     await read;
-    assert.equal(f.node("PageMeta").textContent, "1–1 of 1 matching · Page 1 / 1");
+    assert.equal(f.node("PageMeta").textContent, "1 matching");
     assertSelectedEndpoint(f, selected, false);
     assert.match(f.node("Detail").textContent, /latest-filtered-inventory/);
     f.node(filter).value = filter === "Search" ? "no-synthetic-match" : "live";
     f.node(filter).emit(filter === "Search" ? "input" : "change");
-    assert.equal(f.node("PageMeta").textContent, "0 matching endpoints");
+    assert.equal(f.node("PageMeta").textContent, "");
     assert.match(f.node("Endpoints").textContent, /No matching endpoints\./);
     assertSelectedEndpoint(f, selected, false);
     f.node(filter).value = "";
@@ -956,6 +956,21 @@ for (const filter of ["Search", "Kind"]) {
     f.controller.dispose();
   });
 }
+
+test("the footer is there for pages and for what a filter leaves", async () => {
+  const f = controllerFixture(); await settled();
+  const shown = () => !f.node("Pagination").classList.contains("hidden");
+  assert.equal(f.node("PageMeta").textContent, "1–50 of 111"); assert.equal(shown(), true);
+  f.node("Search").value = "/api/110"; f.node("Search").emit("input");
+  assert.equal(f.node("PageMeta").textContent, "1 matching"); assert.equal(shown(), true);
+  f.node("Search").value = "no-synthetic-match"; f.node("Search").emit("input");
+  assert.equal(shown(), false, "the table says there are none");
+  f.snapshots.a.endpoints = f.snapshots.a.endpoints.slice(0, 1);
+  f.node("Search").value = ""; f.node("Search").emit("input");
+  await f.controller.refresh();
+  assert.equal(shown(), false, "one page, all of it shown");
+  f.controller.dispose();
+});
 
 test("paging during an inventory read preserves the selected endpoint and clamps a shrinking page", async () => {
   const f = controllerFixture(); await settled();
@@ -969,7 +984,7 @@ test("paging during an inventory read preserves the selected endpoint and clamps
   assertSelectedEndpoint(f, selected, false);
   pending.succeed({ session_id: "a", jobs: [], endpoints: [{ ...selected, raw_urls: ["/latest-page"] }] });
   await read;
-  assert.equal(f.node("PageMeta").textContent, "1–1 of 1 matching · Page 1 / 1");
+  assert.equal(f.node("PageMeta").textContent, "");
   assertSelectedEndpoint(f, selected);
   assert.equal(f.node("Previous").disabled, true);
   assert.equal(f.node("Next").disabled, true);
@@ -986,7 +1001,7 @@ test("an empty current snapshot clears old detail and never substitutes a differ
   assert.equal(detailFields(f), null);
   assert.match(f.node("Detail").textContent, /Select an endpoint/);
   assert.doesNotMatch(f.node("Detail").textContent, /api\/0/);
-  assert.equal(f.node("PageMeta").textContent, "0 matching endpoints");
+  assert.equal(f.node("PageMeta").textContent, "");
   f.snapshots.a.endpoints = [other];
   await f.controller.refresh();
   assert.equal(detailFields(f), null);
@@ -1076,7 +1091,7 @@ for (const phase of ["fetch", "json", "error body"]) {
       const reachedLegacyReset = new Error("Unrelated reset cleanup boundary");
       const historyFailure = new Error("Synthetic history read failure");
       const forbidden = label => () => assert.fail(`Unexpected ${label}`);
-      const app = loadAppFunctions(["retireFindingActionProgress", "applyWorkspaceState", "readFuzzerWorkspace", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "workspaceSnapshotValueChanged", "reloadSessionWorkspace", "resetSessionScopedUiState", "loadSessions", "loadWorkspaceState", "sessionQueryPath"], {
+      const app = loadAppFunctions(["retireFindingActionProgress", "applyWorkspaceState", "fuzzerDraftOptions", "readFuzzerWorkspace", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "workspaceSnapshotValueChanged", "reloadSessionWorkspace", "resetSessionScopedUiState", "loadSessions", "loadWorkspaceState", "sessionQueryPath"], {
         state: { activeSession: { id: "a" }, replayTabs: [], activeTool: "recon" },
         workspaceLoaded: true, sessionsLoadGeneration: 0, sessionsAppliedLoadGeneration: 0,
         reconController: f.controller, currentSessionId: () => f.session,
@@ -1098,8 +1113,10 @@ for (const phase of ["fetch", "json", "error body"]) {
         scheduleWorkspaceStateSave: forbidden("workspace save"), cleanupWsReplayTab: forbidden("replay cleanup"),
         cleanupWsReplayTabsBeforeStateReset: forbidden("pre-reset cleanup"),
         loadTransactions: async () => { throw historyFailure; },
-        loadIntercepts: forbidden("load after rejected history read"),
-        renderToolPanels: forbidden("final render after rejected history read"),
+        // The other panels are read and drawn all the same; none of them is Recon's.
+        ...Object.fromEntries(["loadIntercepts", "loadResponseIntercepts", "loadInterceptRules", "loadWebsockets", "loadEventLog",
+          "loadMatchReplaceRules", "loadSequences", "loadTargetSiteMap", "refreshScannerQuickToggle"].map(name => [name, async () => {}])),
+        reconcileInterceptQueueTab() {}, connectEvents() {}, renderToolPanels() {},
       });
       Object.defineProperty(app, "workspaceStateGeneration", { get: () => f.generation, set: value => { f.generation = value; } });
       const resetUiOwner = app.resetSessionScopedUiState;
@@ -1144,7 +1161,7 @@ test("filtered JSON has one contextual initially disabled toolbar action", () =>
   const button = markup.match(/<button[^>]*id="reconCopyJson"[^>]*>[^<]*<\/button>/g);
   assert.equal(button?.length, 1);
   assert.match(button[0], /disabled/);
-  assert.match(button[0], />Copy filtered JSON</);
+  assert.match(button[0], />Copy JSON</);
 });
 
 test("filtered JSON copies all matching pages in the current stable sort, not the selected row", async () => {

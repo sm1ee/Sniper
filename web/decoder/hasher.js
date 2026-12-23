@@ -283,7 +283,9 @@ function buildDecoderElements() {
   add("n10", tabs.number, "i4", "Roman to Dec", function (s) { return new RomanConverter().romanToDec(s); });
 
   // Strings
-  add("s1", tabs.string, "i1", "ASCII to Hex", function (s) { return hexEncode(CryptoJS.enc.Latin1)(s); }, { ruler: 2 });
+  add("s1", tabs.string, "i1", "ASCII to Hex", function (s) {
+    return /[^\x00-\xff]/.test(s) ? "Invalid ASCII input" : hexEncode(CryptoJS.enc.Latin1)(s);
+  }, { ruler: 2 });
   addResult("s2", tabs.string, "i2", "Hex to ASCII", function (s) { return hexDecode(CryptoJS.enc.Latin1, 2)(s); });
   add("s3", tabs.string, "utf8-hex", "UTF-8 to Hex", function (s) { return hexEncode(CryptoJS.enc.Utf8)(s); }, { ruler: 2 });
   addResult("s4", tabs.string, "hex-utf8", "Hex to UTF-8", function (s) { return hexDecode(CryptoJS.enc.Utf8, 2)(s); });
@@ -766,6 +768,9 @@ for (let i = 0; i < BASE58_ALPHABET.length; i++) {
     BASE58_MAP[BASE58_ALPHABET[i]] = BigInt(i);
 }
 const BASE = BigInt(58);
+// The time grows with the square of the length: 60,000 characters took five
+// seconds, for a form that is made for keys and addresses.
+const BASE58_LIMIT = 10000;
 
 // 문자열을 Uint8Array로 변환 (UTF-8 기준)
 function stringToUint8Array(str) {
@@ -777,6 +782,8 @@ function base58Encode(buffer) {
     if (!buffer || buffer.length === 0) {
         return '';
     }
+
+    if (buffer.length > BASE58_LIMIT) throw new Error("Too long for Base58");
 
     let num = BigInt(0);
     // 바이트 배열을 BigInt로 변환
@@ -805,6 +812,8 @@ function base58Decode(encoded) {
     if (!encoded || encoded.length === 0) {
         return new Uint8Array(0);
     }
+
+    if (encoded.length > BASE58_LIMIT) throw new Error("Too long for Base58");
 
     let num = BigInt(0);
     let leadingZeros = 0;

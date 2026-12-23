@@ -263,7 +263,8 @@ def main():
 
             # The fixture-only CRL option must not become a TLS verification
             # bypass. Use the wrong valid CA; then trust the correct CA but
-            # CONNECT to an IP leaf while verifying the URL's DNS hostname.
+            # CONNECT to an IP leaf while verifying another address. A DNS name
+            # is sent in the handshake, and Sniper's leaf then carries it.
             # Both use the same reachable MITM endpoint as the positive cases.
             port = origins["https"]
             tls_command = [curl, "--silent", "--show-error", "--max-time", "15",
@@ -275,8 +276,11 @@ def main():
                     ["self-signed certificate", "self signed certificate", "unable to get local issuer",
                      "untrusted_root", "untrusted root", "unknown ca"]),
                 ("hostname mismatch", ["--cacert", ca, "--connect-to",
-                    f"example.com:{port}:127.0.0.1:{port}", f"https://example.com:{port}/tls-negative"],
-                    ["hostname", "host name", "wrong_principal", "principal name is incorrect"]),
+                    f"192.0.2.1:{port}:127.0.0.1:{port}", f"https://192.0.2.1:{port}/tls-negative"],
+                    ["hostname", "host name", "no alternative certificate subject name",
+                     "wrong_principal", "principal name is incorrect",
+                     # Schannel's curl says no more than this of an address.
+                     "peer certificate or ssh remote key was not ok"]),
             ]
             for label, arguments, reasons in negatives:
                 rejected = subprocess.run(tls_command + arguments, env=env, capture_output=True)

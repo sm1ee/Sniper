@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::Result;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use http::HeaderMap;
 use regex::{Regex, RegexBuilder};
@@ -100,6 +101,39 @@ impl MatchReplaceRule {
         self.annotation_only_enabled.is_none() && self.enabled
     }
 
+    fn stage(&self) -> &'static str {
+        match self.scope {
+            MatchReplaceScope::Request => "request",
+            MatchReplaceScope::Response => "response",
+        }
+    }
+
+    /// A rule for header names with nothing to find adds the header written as
+    /// its replacement. Kept in the fields there are, so that an older Sniper
+    /// reads the rule: to it the rule does nothing.
+    pub(crate) fn adds_header(&self) -> bool {
+        matches!(self.target, MatchReplaceTarget::HeaderName) && self.search.is_empty()
+    }
+
+    /// The header to add. None when the message has it: what Replay sends again
+    /// went through the rules before.
+    fn new_header(&self, headers: &[HeaderRecord]) -> Option<HeaderRecord> {
+        if !self.adds_header() {
+            return None;
+        }
+        let (name, value) = self.replace.split_once(':')?;
+        let (name, value) = (name.trim(), value.trim());
+        let there = |header: &HeaderRecord| {
+            header.name.eq_ignore_ascii_case(name) && header.value.trim() == value
+        };
+        (valid_header_name(name) && valid_header_value(value) && !headers.iter().any(there)).then(
+            || HeaderRecord {
+                name: name.to_string(),
+                value: value.to_string(),
+            },
+        )
+    }
+
     fn has_annotation(&self) -> bool {
         self.annotation_note
             .as_ref()
@@ -126,6 +160,7 @@ struct AnnotationCollector {
     effects: RuleAnnotations,
     seen: HashSet<Uuid>,
     body_unavailable: bool,
+    rule_did_not_run: Option<&'static str>,
 }
 
 impl AnnotationCollector {
@@ -148,10 +183,7 @@ impl AnnotationCollector {
             .as_ref()
             .filter(|note| !note.is_empty())
         {
-            let stage = match rule.scope {
-                MatchReplaceScope::Request => "request",
-                MatchReplaceScope::Response => "response",
-            };
+            let stage = rule.stage();
             self.effects.notes.push(format!("Rule ({stage}): {note}"));
         }
         if let Some(color) = &rule.annotation_color {
@@ -164,6 +196,11 @@ impl AnnotationCollector {
             self.effects
                 .notes
                 .push(BODY_ANNOTATION_UNAVAILABLE.to_string());
+        }
+        if let Some(stage) = self.rule_did_not_run {
+            self.effects.notes.push(format!(
+                "The {stage} body is not UTF-8 text, so a rule for the body did not run."
+            ));
         }
         self.effects
     }
@@ -281,10 +318,29 @@ pub(crate) fn annotate_streamed_response(
     collector.finish()
 }
 
-pub(crate) fn response_replacement_enabled(rules: &[MatchReplaceRule]) -> bool {
-    rules
-        .iter()
-        .any(|rule| rule.replacement_enabled() && matches!(rule.scope, MatchReplaceScope::Response))
+/// Whether a rule replaces in the body of responses, for which the body has to
+/// be there in full.
+pub(crate) fn replaces_in_response_body(rules: &[MatchReplaceRule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.replacement_enabled()
+            && !rule.search.is_empty()
+            && matches!(rule.scope, MatchReplaceScope::Response)
+            && matches!(
+                rule.target,
+                MatchReplaceTarget::Any | MatchReplaceTarget::Body
+            )
+    })
+}
+
+/// Applies the response rules to the headers alone, for a response whose body
+/// passes as it arrives. Notes and colors are not here: they wait for the end
+/// of the body, in `annotate_streamed_response`.
+pub(crate) fn apply_response_header_rules(
+    headers: HeaderMap,
+    rules: &[MatchReplaceRule],
+) -> AppliedResponse {
+    let replacing = rules.iter().filter(|rule| rule.replacement_enabled());
+    apply_response_rules_with_bodyless(headers, Bytes::new(), replacing.cloned().collect(), true)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -424,19 +480,25 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
                 MatchReplaceTarget::Any | MatchReplaceTarget::Body
             )
     });
-    let decoded_body_for_rules = needs_request_body
-        .then(|| {
-            request
-                .try_body_bytes()
-                .ok()
-                .and_then(|body| decode_content_encoding_records(&request.headers, body.as_ref()))
-        })
+    let body_for_rules = needs_request_body
+        .then(|| request.try_body_bytes().ok())
         .flatten();
+    let decoded_body_for_rules = body_for_rules
+        .as_ref()
+        .and_then(|body| decode_content_encoding_records(&request.headers, body.as_ref()));
     let mut decoded_body_text_for_rules = decoded_body_for_rules
         .as_ref()
         .and_then(|decoded| std::str::from_utf8(decoded).ok())
         .map(ToOwned::to_owned);
     let mut decoded_body_changed = false;
+    // A body that is not UTF-8, for the rules that can run on its bytes.
+    let text_in_bytes = text_in_bytes(&request.headers, decoded_body_for_rules.is_some());
+    let mut byte_body = (decoded_body_text_for_rules.is_none()
+        && (decoded_body_for_rules.is_some()
+            || matches!(request.body_encoding, BodyEncoding::Base64)))
+    .then(|| decoded_body_for_rules.clone().or(body_for_rules))
+    .flatten();
+    let mut byte_body_changed = false;
     let mut body_annotation_eligible = !request.preview_truncated
         && (!has_content_encoding(&request.headers) || decoded_body_for_rules.is_some());
     let mut annotations = AnnotationCollector::default();
@@ -455,7 +517,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
         } else {
             None
         };
-        let (annotation_matched, unavailable) = annotation_match(
+        let (mut annotation_matched, mut unavailable) = annotation_match(
             &rule,
             &request.headers,
             Some(&request.path),
@@ -463,6 +525,13 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             body,
             compiled.as_ref(),
         );
+        let on_bytes = byte_body
+            .as_ref()
+            .and_then(|body| run_on_bytes(&rule, body, text_in_bytes, &mut annotations));
+        if let Some(run) = on_bytes.as_ref().filter(|_| body_annotation_eligible) {
+            annotation_matched |= run.found;
+            unavailable = false;
+        }
         annotations.observe(&rule, annotation_matched, unavailable);
         if !rule.replacement_enabled() {
             continue;
@@ -484,6 +553,11 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderName
         ) {
+            if let Some(header) = rule.new_header(&request.headers) {
+                request.headers.push(header);
+                headers_changed = true;
+                matched = true;
+            }
             for header in &mut request.headers {
                 if let Some(value) = replace_text_compiled(&header.name, &rule, compiled.as_ref()) {
                     if valid_header_name(&value) {
@@ -533,7 +607,12 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::Body
         ) {
-            if let Some(body_text) = decoded_body_text_for_rules.as_mut() {
+            if let Some(replaced) = on_bytes.and_then(|run| run.replaced) {
+                byte_body = Some(replaced);
+                matched = true;
+                body_changed = true;
+                byte_body_changed = true;
+            } else if let Some(body_text) = decoded_body_text_for_rules.as_mut() {
                 if let Some(value) = replace_text_compiled(body_text, &rule, compiled.as_ref()) {
                     *body_text = value;
                     matched = true;
@@ -562,6 +641,13 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
         if let Some(body_text) = decoded_body_text_for_rules {
             request.body = body_text;
             request.body_encoding = BodyEncoding::Utf8;
+            strip_content_encoding_records(&mut request.headers);
+        }
+    }
+    if let Some(body) = byte_body.filter(|_| byte_body_changed) {
+        request.body = STANDARD.encode(body);
+        request.body_encoding = BodyEncoding::Base64;
+        if decoded_body_for_rules.is_some() {
             strip_content_encoding_records(&mut request.headers);
         }
     }
@@ -643,6 +729,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
         || decoded_body_for_rules.is_some()
         || (known_bodyless && body.is_empty());
     let mut annotations = AnnotationCollector::default();
+    let text_in_bytes = text_in_bytes(&headers, decoded_body_for_rules.is_some());
 
     for rule in rules
         .into_iter()
@@ -652,8 +739,22 @@ pub(crate) fn apply_response_rules_with_bodyless(
         let text = body_annotation_eligible
             .then(|| std::str::from_utf8(body_for_rules.as_ref()).ok())
             .flatten();
-        let (annotation_matched, unavailable) =
+        let (mut annotation_matched, mut unavailable) =
             annotation_match(&rule, &headers, None, None, text, compiled.as_ref());
+        let on_bytes = (!known_bodyless && std::str::from_utf8(body_for_rules.as_ref()).is_err())
+            .then(|| {
+                run_on_bytes(
+                    &rule,
+                    body_for_rules.as_ref(),
+                    text_in_bytes,
+                    &mut annotations,
+                )
+            })
+            .flatten();
+        if let Some(run) = on_bytes.as_ref().filter(|_| body_annotation_eligible) {
+            annotation_matched |= run.found;
+            unavailable = false;
+        }
         annotations.observe(&rule, annotation_matched, unavailable);
         if !rule.replacement_enabled() {
             continue;
@@ -664,6 +765,12 @@ pub(crate) fn apply_response_rules_with_bodyless(
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderName
         ) {
+            if let Some(header) = rule.new_header(&headers) {
+                headers.push(header);
+                raw_header_values.push(None);
+                headers_changed = true;
+                matched = true;
+            }
             for header in &mut headers {
                 if let Some(value) = replace_text_compiled(&header.name, &rule, compiled.as_ref()) {
                     if valid_header_name(&value) {
@@ -710,7 +817,11 @@ pub(crate) fn apply_response_rules_with_bodyless(
                 MatchReplaceTarget::Any | MatchReplaceTarget::Body
             )
         {
-            if let Ok(text) = std::str::from_utf8(body_for_rules.as_ref()) {
+            if let Some(replaced) = on_bytes.and_then(|run| run.replaced) {
+                body_for_rules = Bytes::from(replaced);
+                matched = true;
+                body_changed = true;
+            } else if let Ok(text) = std::str::from_utf8(body_for_rules.as_ref()) {
                 if let Some(value) = replace_text_compiled(text, &rule, compiled.as_ref()) {
                     body_for_rules = Bytes::from(value);
                     matched = true;
@@ -910,6 +1021,38 @@ fn cached_regex(search: &str, is_regex: bool, case_sensitive: bool) -> Result<Re
     Ok(compiled)
 }
 
+/// `$1` is group 1 whatever follows it, as in Burp and JavaScript. The regex
+/// crate reads `$1admin` as a group of that name, and puts nothing for it. The
+/// longest number that has a group is taken, so `$12` can be group 1 and a 2,
+/// and a number that has none is text, such as an amount.
+fn numbered_groups(replace: &str, groups: usize) -> String {
+    let mut out = String::with_capacity(replace.len());
+    let mut rest = replace;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let group = (1..=digits).rev().find(|&len| {
+            rest[..len]
+                .parse()
+                .is_ok_and(|number: usize| number < groups)
+        });
+        if let Some(len) = group {
+            out.push_str(&format!("${{{}}}", &rest[..len]));
+            rest = &rest[len..];
+        } else if digits > 0 {
+            out.push_str("$$");
+        } else if let Some(after) = rest.strip_prefix('$') {
+            out.push_str("$$");
+            rest = after;
+        } else {
+            out.push('$');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn replace_text_compiled(
     value: &str,
     rule: &MatchReplaceRule,
@@ -921,7 +1064,7 @@ fn replace_text_compiled(
 
     if rule.regex {
         let regex = compiled?;
-        match regex.replace_all(value, rule.replace.as_str()) {
+        match regex.replace_all(value, numbered_groups(&rule.replace, regex.captures_len())) {
             Cow::Borrowed(_) => None,
             Cow::Owned(replaced) => (replaced != value).then_some(replaced),
         }
@@ -938,6 +1081,91 @@ fn replace_text_compiled(
             Cow::Owned(replaced) => (replaced != value).then_some(replaced),
         }
     }
+}
+
+/// Whether a body that is not UTF-8 holds text by its type, as a page in EUC-KR
+/// or a form with a file in it does, and then whether its bytes can be read:
+/// not while they are compressed.
+fn text_in_bytes(headers: &[HeaderRecord], decoded: bool) -> Option<bool> {
+    let values = |name: &'static str| {
+        headers
+            .iter()
+            .filter(move |header| header.name.eq_ignore_ascii_case(name))
+            .map(|header| header.value.trim().to_ascii_lowercase())
+    };
+    let content_type = values("content-type").next()?;
+    let essence = content_type.split(';').next()?.trim();
+    (crate::scanner::is_text_mime(essence)
+        || matches!(
+            essence,
+            "application/x-www-form-urlencoded" | "multipart/form-data"
+        ))
+    .then(|| decoded || values("content-encoding").all(|coding| coding == "identity"))
+}
+
+struct BytesRun {
+    found: bool,
+    replaced: Option<Vec<u8>>,
+}
+
+/// Runs a rule that is plain ASCII on the bytes of a body that is not UTF-8, so
+/// that every byte it does not match stays. None when it did not run; the row
+/// then says so if the body holds text.
+fn run_on_bytes(
+    rule: &MatchReplaceRule,
+    body: &[u8],
+    text_in_bytes: Option<bool>,
+    annotations: &mut AnnotationCollector,
+) -> Option<BytesRun> {
+    if !rule.replacement_enabled()
+        || rule.search.is_empty()
+        || !matches!(
+            rule.target,
+            MatchReplaceTarget::Any | MatchReplaceTarget::Body
+        )
+    {
+        return None;
+    }
+    // A letter of UTF-16 is two bytes, so a replacement would shift the rest.
+    let utf16 = [b"\xff\xfe", b"\xfe\xff"]
+        .iter()
+        .any(|mark| body.starts_with(*mark));
+    let runs = text_in_bytes? && !utf16 && rule.search.is_ascii() && rule.replace.is_ascii();
+    let run = runs.then(|| replace_bytes(body, rule)).flatten();
+    if run.is_none() {
+        annotations.rule_did_not_run = Some(rule.stage());
+    }
+    run
+}
+
+/// None for a pattern that needs Unicode, such as `\p{L}`.
+fn replace_bytes(body: &[u8], rule: &MatchReplaceRule) -> Option<BytesRun> {
+    let pattern = if rule.regex {
+        Cow::Borrowed(rule.search.as_str())
+    } else {
+        Cow::Owned(regex::escape(&rule.search))
+    };
+    let regex = regex::bytes::RegexBuilder::new(&pattern)
+        .case_insensitive(!rule.case_sensitive)
+        .unicode(false)
+        .build()
+        .ok()?;
+    let replaced = if rule.regex {
+        let replace = numbered_groups(&rule.replace, regex.captures_len());
+        regex.replace_all(body, replace.as_bytes())
+    } else {
+        regex.replace_all(body, regex::bytes::NoExpand(rule.replace.as_bytes()))
+    };
+    Some(match replaced {
+        Cow::Borrowed(_) => BytesRun {
+            found: false,
+            replaced: None,
+        },
+        Cow::Owned(replaced) => BytesRun {
+            found: true,
+            replaced: (replaced != body).then_some(replaced),
+        },
+    })
 }
 
 fn header_records(headers: HeaderMap) -> Vec<HeaderRecord> {
@@ -987,7 +1215,6 @@ fn header_map_preserving_raw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use flate2::{
         write::{GzEncoder, ZlibEncoder},
         Compression,
@@ -1009,6 +1236,296 @@ mod tests {
             regex: false,
             case_sensitive: true,
         }
+    }
+
+    fn replacing_rule(scope: MatchReplaceScope, search: &str, replace: &str) -> MatchReplaceRule {
+        MatchReplaceRule {
+            enabled: true,
+            annotation_only_enabled: None,
+            annotation_note: None,
+            annotation_color: None,
+            description: "a rule".into(),
+            search: search.into(),
+            replace: replace.into(),
+            ..annotation_rule(scope, MatchReplaceTarget::Body)
+        }
+    }
+
+    #[test]
+    fn a_numbered_group_ends_at_its_number() {
+        let replaced = |search: &str, replace: &str, value: &str| {
+            let rule = MatchReplaceRule {
+                regex: true,
+                ..replacing_rule(MatchReplaceScope::Request, search, replace)
+            };
+            replace_text_compiled(value, &rule, compile_rule_regex(&rule).as_ref()).unwrap()
+        };
+        for (search, replace, expected) in [
+            ("(role=)user", "$1admin", "role=admin"),
+            ("(role=)user", "$1_admin", "role=_admin"),
+            // One group: `$12` is that group and a 2.
+            ("(role=)user", "$12", "role=2"),
+            ("(r)(o)(l)(e)(=)(u)(s)(e)(r)|(-)|(-)|(-)", "$1$12", "r"),
+            // No such group: an amount stays an amount.
+            ("role=user", "$5 or $10", "$5 or $10"),
+            ("(role=)user", "$2$1x", "$2role=x"),
+            ("(role=)user", "$0s", "role=users"),
+            ("(role=)user", "${1}admin", "role=admin"),
+            ("(role=)user", "$$1", "$1"),
+            ("(role=)user", "$$$1a", "$role=a"),
+            ("(?<key>role=)user", "$key-1", "role=-1"),
+            ("(?<key>role=)user", "$keys", ""),
+            ("(role=)user", "$", "$"),
+        ] {
+            assert_eq!(
+                replaced(search, replace, "role=user"),
+                expected,
+                "{search} {replace}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_ascii_rule_runs_on_the_bytes_of_a_page_that_is_not_utf8() {
+        let rule = |search: &str, replace: &str| {
+            replacing_rule(MatchReplaceScope::Response, search, replace)
+        };
+        let page = |content_type: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            headers
+        };
+        let euc_kr = page("text/html; charset=euc-kr");
+        let body = b"<b>\xc8\xab\xb1\xe6\xb5\xbf</b> role=user \xb0\xa1\xff";
+        let changed = b"<b>\xc8\xab\xb1\xe6\xb5\xbf</b> role=admin \xb0\xa1\xff";
+        for rule in [
+            rule("role=user", "role=admin"),
+            MatchReplaceRule {
+                case_sensitive: false,
+                ..rule("ROLE=User", "role=admin")
+            },
+            MatchReplaceRule {
+                regex: true,
+                ..rule(r"(role=)\w+", "$1admin")
+            },
+            MatchReplaceRule {
+                target: MatchReplaceTarget::Any,
+                ..rule("user", "admin")
+            },
+        ] {
+            let mut headers = euc_kr.clone();
+            headers.insert("content-length", body.len().into());
+            let applied = apply_response_rules(headers, Bytes::from_static(body), vec![rule]);
+            assert_eq!(applied.body, changed.as_slice());
+            assert_eq!(
+                applied.headers["content-length"],
+                changed.len().to_string().as_str()
+            );
+            assert!(applied.traffic_changed);
+            assert_eq!(applied.notes.len(), 1);
+            assert!(applied.annotations.notes.is_empty());
+        }
+
+        // `\w` is a letter of ASCII: a name of two-byte letters is not cut.
+        let cut = MatchReplaceRule {
+            regex: true,
+            ..rule(r"<b>\w+", "<b>x")
+        };
+        let applied = apply_response_rules(euc_kr.clone(), Bytes::from_static(body), vec![cut]);
+        assert_eq!(applied.body, body.as_slice());
+        // The rule ran and found nothing, as on any page.
+        assert!(!applied.traffic_changed);
+        assert!(applied.annotations.notes.is_empty());
+
+        // Compressed, it is changed decoded, as a page in UTF-8 is.
+        let mut headers = euc_kr.clone();
+        headers.insert("content-encoding", "gzip".parse().unwrap());
+        let applied = apply_response_rules(
+            headers,
+            Bytes::from(gzip(body)),
+            vec![rule("role=user", "role=admin")],
+        );
+        assert_eq!(applied.body, changed.as_slice());
+        assert!(!applied.headers.contains_key("content-encoding"));
+
+        // A rule's note says what the row's other note says: it matched.
+        let noted = MatchReplaceRule {
+            annotation_note: Some("seen".into()),
+            ..rule("role=user", "role=admin")
+        };
+        let absent = MatchReplaceRule {
+            id: Uuid::new_v4(),
+            search: "absent".into(),
+            ..noted.clone()
+        };
+        let applied = apply_response_rules(
+            euc_kr.clone(),
+            Bytes::from_static(body),
+            vec![noted, absent],
+        );
+        assert_eq!(applied.annotations.notes, ["Rule (response): seen"]);
+    }
+
+    #[test]
+    fn a_rule_that_cannot_run_on_a_body_that_is_not_utf8_leaves_a_note() {
+        let ascii = || replacing_rule(MatchReplaceScope::Response, "a", "bb");
+        let note = "The response body is not UTF-8 text, so a rule for the body did not run.";
+        let utf16 = b"\xff\xfea\0b\0".as_slice();
+        for (content_type, encoding, body, rule, expected) in [
+            (
+                "text/html",
+                None,
+                b"a\xb0\xa1".as_slice(),
+                replacing_rule(MatchReplaceScope::Response, "가", "b"),
+                Some(note),
+            ),
+            (
+                "application/json",
+                None,
+                b"a\xb0\xa1",
+                replacing_rule(MatchReplaceScope::Response, "a", "가"),
+                Some(note),
+            ),
+            // The bytes are not those of the text.
+            ("text/html", Some("x-own"), b"a\xff", ascii(), Some(note)),
+            (
+                "text/plain; charset=utf-16",
+                None,
+                utf16,
+                ascii(),
+                Some(note),
+            ),
+            // No rule for the body was going to meet these.
+            ("image/png", None, b"a\xff", ascii(), None),
+            ("application/grpc+json", None, b"a\xff", ascii(), None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            if let Some(encoding) = encoding {
+                headers.insert("content-encoding", encoding.parse().unwrap());
+            }
+            let applied = apply_response_rules(
+                headers.clone(),
+                Bytes::copy_from_slice(body),
+                vec![rule.clone(), rule],
+            );
+            assert_eq!(applied.body, body, "{content_type}");
+            assert_eq!(applied.headers, headers);
+            assert!(!applied.traffic_changed);
+            assert_eq!(
+                applied.annotations.notes,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{content_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_ascii_rule_changes_a_field_of_a_form_with_a_file_in_it() {
+        let form = |role: &str| {
+            [
+                b"--x\r\nContent-Disposition: form-data; name=\"role\"\r\n\r\n".as_slice(),
+                role.as_bytes(),
+                b"\r\n--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.png\"\r\n\r\n",
+                b"\x89PNG\r\n\x1a\n\0\xff\xfe\r\n--x--\r\n",
+            ]
+            .concat()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "multipart/form-data; boundary=x".parse().unwrap(),
+        );
+        headers.insert("content-length", form("user").len().into());
+        let request = |headers: &HeaderMap, body: &[u8]| {
+            EditableRequest::from_headers_and_body(
+                "https",
+                "example.com",
+                "POST",
+                "/",
+                headers,
+                body,
+            )
+        };
+        let rule = replacing_rule(MatchReplaceScope::Request, "user", "admin");
+        let applied = apply_request_rules(request(&headers, &form("user")), vec![rule.clone()]);
+        assert_eq!(applied.request.body_bytes(), form("admin"));
+        assert!(applied.traffic_changed);
+        assert!(applied.annotations.notes.is_empty());
+        let length = form("admin").len().to_string();
+        assert!(applied
+            .request
+            .headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("content-length")
+                && header.value == length));
+
+        // From Replay the body can still be compressed.
+        let mut compressed = request(&headers, &gzip(&form("user")));
+        compressed.headers.push(HeaderRecord {
+            name: "Content-Encoding".into(),
+            value: "gzip".into(),
+        });
+        let applied = apply_request_rules(compressed, vec![rule]);
+        assert_eq!(applied.request.body_bytes(), form("admin"));
+        assert!(!has_content_encoding(&applied.request.headers));
+
+        let unread = replacing_rule(MatchReplaceScope::Request, "가", "b");
+        let before = request(&headers, &form("user"));
+        let applied = apply_request_rules(before.clone(), vec![unread]);
+        assert_eq!(applied.request.body, before.body);
+        assert_eq!(applied.request.headers, before.headers);
+        assert!(!applied.traffic_changed);
+        assert_eq!(
+            applied.annotations.notes,
+            ["The request body is not UTF-8 text, so a rule for the body did not run."]
+        );
+    }
+
+    #[test]
+    fn a_header_name_rule_with_nothing_to_find_adds_its_header_once() {
+        let rule = |scope, replace: &str| MatchReplaceRule {
+            enabled: true,
+            annotation_only_enabled: None,
+            annotation_note: None,
+            annotation_color: None,
+            search: String::new(),
+            replace: replace.into(),
+            ..annotation_rule(scope, MatchReplaceTarget::HeaderName)
+        };
+        let request: EditableRequest = serde_json::from_value(serde_json::json!({
+            "scheme": "https", "host": "example.com", "method": "POST", "path": "/",
+            "headers": [{"name": "Host", "value": "example.com"}],
+            "body": "hello", "body_encoding": "utf8", "preview_truncated": false
+        }))
+        .unwrap();
+        let add = |request, replace: &str| {
+            apply_request_rules(request, vec![rule(MatchReplaceScope::Request, replace)])
+        };
+
+        let applied = add(request.clone(), "X-Test:  a: b ");
+        let last = applied.request.headers.last().unwrap();
+        assert_eq!(
+            (last.name.as_str(), last.value.as_str()),
+            ("X-Test", "a: b")
+        );
+        assert!(applied.traffic_changed);
+        // A send from Replay goes through the rules again.
+        let again = add(applied.request.clone(), "x-test: a: b");
+        assert_eq!(again.request.headers.len(), applied.request.headers.len());
+        assert!(!again.traffic_changed);
+        for text in ["", "X-Test", ": a", "X Test: a", "X-Test: a\r\nX-Two: b"] {
+            let applied = add(request.clone(), text);
+            assert_eq!(applied.request.headers.len(), 1, "{text:?}");
+            assert!(!applied.traffic_changed);
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-raw", http::HeaderValue::from_bytes(b"\xff").unwrap());
+        let applied =
+            apply_response_header_rules(headers, &[rule(MatchReplaceScope::Response, "X-Test: 1")]);
+        assert_eq!(applied.headers["x-test"], "1");
+        assert_eq!(applied.headers["x-raw"].as_bytes(), b"\xff");
     }
 
     // Exact pre-feature fields: unknown action fields are discarded by old typed clients.
@@ -1087,7 +1604,7 @@ mod tests {
         assert!(applied.notes.is_empty());
         assert_eq!(applied.annotations.notes, ["Rule (response): flag 탐지"]);
         assert_eq!(applied.annotations.color.as_deref(), Some("yellow"));
-        assert!(!response_replacement_enabled(&[rule.clone()]));
+        assert!(!replaces_in_response_body(&[rule.clone()]));
         let mut noop = rule;
         noop.annotation_only_enabled = None;
         noop.enabled = true;

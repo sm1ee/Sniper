@@ -23,7 +23,7 @@ function values(id) {
   return [...contents.matchAll(/<option value="([^"]*)"/g)].map(([, value]) => value);
 }
 
-test('result keyboard help is concise, visible and linked consistently to the focusable shell', () => {
+test('result keyboard help is concise, read out and linked consistently to the focusable shell', () => {
   const hint = byId('fuzzerResultKeyboardHelp');
   assert.equal(hint.tag, 'span');
   assert.deepEqual(hint.attrs, { class: 'fuzzer-help', id: 'fuzzerResultKeyboardHelp' });
@@ -37,6 +37,7 @@ test('result keyboard help is concise, visible and linked consistently to the fo
   assert.equal(shell[0].attrs.style, 'flex:1;min-height:0;overflow:auto');
   const status = fuzzer.slice(fuzzer.indexOf('<div class="fuzzer-result-status"'), fuzzer.indexOf('<table class="mini-table fuzzer-results-table">'));
   assert.match(status, /id="fuzzerResultKeyboardHelp"/);
+  assert.match(css, /#fuzzerResultKeyboardHelp \{[^}]*clip: rect\(0, 0, 0, 0\);/);
   assert.match(css, /\.fuzzer-result-status\s*\{[^}]*flex-wrap:\s*wrap;/);
   assert.match(css, /\.fuzzer-shell\.fuzzer-results-empty \.fuzzer-results-card > \.fuzzer-result-status/);
 });
@@ -44,7 +45,7 @@ test('result keyboard help is concise, visible and linked consistently to the fo
 const buttons = ['resetFuzzerButton', 'stopFuzzerButton', 'startFuzzerButton', 'fuzzerMarkSelectionButton', 'fuzzerRemoveMarkerButton', 'fuzzerClearMarkersButton', 'fuzzerUndoMarkerButton',
   'fuzzerMarkCandidateButton', 'fuzzerImportPayloadButton', 'fuzzerApplyPresetButton', 'fuzzerGenerateRangeButton',
   'fuzzerCompareBaseButton', 'fuzzerCompareButton', 'fuzzerRefreshRunsButton', 'fuzzerViewRunButton', 'fuzzerReuseRunButton'];
-const labeledControls = ['fuzzerCandidateSelect', 'fuzzerAttackType', 'fuzzerTransportSelect', 'fuzzerConcurrency', 'fuzzerUrlEncode', 'fuzzerPayloadImportMode', 'fuzzerPayloadPreset',
+const labeledControls = ['fuzzerCandidateSelect', 'fuzzerAttackType', 'fuzzerTransportSelect', 'fuzzerConcurrency', 'fuzzerUrlEncode', 'fuzzerPayloadPreset',
   'fuzzerRangeStart', 'fuzzerRangeEnd', 'fuzzerRangeStep', 'fuzzerPayloadsEditor', 'fuzzerResultStatus',
   'fuzzerResultMinBytes', 'fuzzerResultMaxBytes', 'fuzzerResultMinMs', 'fuzzerResultMaxMs',
   'fuzzerResultSort', 'fuzzerResultDirection', 'fuzzerSavedRunSelect'];
@@ -64,17 +65,16 @@ test('Fuzzer controls retain unique IDs and keyboard-native button actions', () 
 
 test('payload controls declare append default, exact presets and accessible file picker', () => {
   assert.deepEqual(values('fuzzerPayloadImportMode'), ['append', 'replace']);
-  assert.match(fuzzer, /<option value="append" selected>Append<\/option>/);
-  assert.match(fuzzer, /<option value="replace">Replace<\/option>/);
-  assert.match(fuzzer, /<label class="compact-field fuzzer-import-mode" for="fuzzerPayloadImportMode">\s*<span[^>]*>List action<\/span>/);
+  assert.match(fuzzer, /<option value="append" selected>Add to list<\/option>/);
+  assert.match(fuzzer, /<option value="replace">Replace list<\/option>/);
   assert.deepEqual(values('fuzzerPayloadPreset'), ['text-boundaries', 'number-boundaries']);
   assert.equal(byId('fuzzerPayloadFile').attrs.type, 'file');
   assert.ok('hidden' in byId('fuzzerPayloadFile').attrs);
   assert.ok(byId('fuzzerPayloadFile').attrs['aria-label']);
   assert.equal(byId('fuzzerImportPayloadButton').attrs['aria-controls'], 'fuzzerPayloadFile');
   for (const id of ['fuzzerRangeStart', 'fuzzerRangeEnd', 'fuzzerRangeStep']) assert.equal(byId(id).attrs.type, 'number');
-  assert.equal(byId('fuzzerPayloadsEditor').attrs['aria-describedby'], 'fuzzerPayloadHelp');
-  assert.match(fuzzer, /Spaces kept · blank lines = empty payloads · final newline ignored/);
+  // What a blank line means is on the editor itself, not in a line below it.
+  assert.match(byId('fuzzerPayloadsEditor').attrs.title, /An empty line is an empty payload/);
 });
 
 test('Transport is a labeled native HTTP/HTTPS selector beside the destination with visible contextual help', () => {
@@ -221,7 +221,8 @@ test('existing generators remain in a closed Payloads-local disclosure', () => {
 });
 
 test('manual payload input names replacement values without opening a generator', () => {
-  assert.match(fuzzer, /<div class="fuzzer-payload-input-bar">/);
+  // Its actions are in its heading, as the request's are.
+  assert.match(fuzzer, /id="fuzzerPayloadCount">[^<]*<\/span>\s*<div class="toolbar-actions">[\s\S]*?id="fuzzerPayloadImportMode"[\s\S]*?id="fuzzerImportPayloadButton"[\s\S]*?<\/header>/);
   assert.match(fuzzer, /<h2><label for="fuzzerPayloadsEditor">Payloads<\/label><\/h2>/);
   assert.equal(disclosureDepthAt('fuzzerPayloadsEditor'), 0);
   assert.equal(byId('fuzzerPayloadsEditor').tag, 'textarea');
@@ -229,24 +230,8 @@ test('manual payload input names replacement values without opening a generator'
   assert.equal(byId('fuzzerPayloadsEditor').attrs.spellcheck, 'false');
 });
 
-test('payload whitespace guidance stays outside the generator after the editor and remains its accessible description', () => {
-  const help = byId('fuzzerPayloadHelp');
-  assert.equal(inCard('fuzzerPayloadHelp', 'fuzzer-payloads-card'), true);
-  assert.equal(disclosureDepthAt('fuzzerPayloadHelp'), 0, 'pasted text needs the same guidance as generated payloads');
-  assert.equal(help.tag, 'p');
-  assert.match(help.attrs.class, /\bfuzzer-help\b/);
-  assert.match(help.attrs.class, /\bfuzzer-editor-help\b/);
-  assert.ok(!('hidden' in help.attrs)); assert.ok(!('tabindex' in help.attrs));
-  assert.notEqual(help.attrs['aria-hidden'], 'true');
-  assert.equal(byId('fuzzerPayloadsEditor').attrs['aria-describedby'], help.attrs.id);
-  assert.match(fuzzer, /<textarea id="fuzzerPayloadsEditor"[^>]*><\/textarea>\s*<\/div>\s*<p class="fuzzer-help fuzzer-editor-help" id="fuzzerPayloadHelp">Spaces kept · blank lines = empty payloads · final newline ignored<\/p>/);
-  assert.ok(fuzzer.indexOf('id="fuzzerPayloadsEditor"') < fuzzer.indexOf('id="fuzzerPayloadHelp"'), 'the input must precede the explanatory text at short heights');
-});
-
-test('visible payload guidance uses compact wrapping help without reducing editor minimums or adding a scroller', () => {
+test('help wraps, and the editors keep their least height', () => {
   assert.match(css, /\.fuzzer-shell \.fuzzer-help\s*\{[^}]*font-size: var\(--font-xs\);[^}]*line-height: 1\.5;[^}]*overflow-wrap: anywhere;/);
-  assert.match(css, /\.fuzzer-shell \.fuzzer-editor-help\s*\{[^}]*flex: 0 0 auto;[^}]*padding: 6px 10px;/);
-  assert.match(css, /\.fuzzer-payload-input-bar\s*\{[^}]*flex-wrap: wrap;/);
   assert.match(css, /\.fuzzer-top-row \.editor-panel\s*\{[^}]*flex: 1 0 80px;[^}]*min-height: 80px;/);
   const narrow = css.slice(css.indexOf('@media (max-width: 900px)'));
   assert.match(narrow, /\.fuzzer-top-row \.editor-panel\s*\{[^}]*min-height: 100px;/);
@@ -290,6 +275,6 @@ test('the shared list action sits in the Payloads header above file and generato
     assert.ok(fuzzer.indexOf('id="fuzzerPayloadImportMode"') < fuzzer.indexOf(`id="${id}"`));
     assert.equal(inCard(id, 'fuzzer-payloads-card'), true);
   }
-  assert.match(css, /\.fuzzer-payloads-card > \.panel-toolbar \{ flex-wrap: wrap; \}/);
+  assert.match(css, /\.fuzzer-payloads-card > \.panel-toolbar \{ flex-wrap: wrap; justify-content: flex-start; \}/);
   assert.doesNotMatch(fuzzer, /On import|Applies to imported files/);
 });

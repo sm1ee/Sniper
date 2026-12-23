@@ -26,7 +26,7 @@ test("the CLI's tabs render on a row of their own under who opened them, and a p
   let markup = "";
   const state = {
     replayTabs: [{ id: "a", changedBy: "Codex" }, { id: "g", openedBy: "Claude" }, { id: "x", openedBy: '<b "x">' }],
-    activeReplayTabId: "a", replayRenamingTabId: null,
+    activeReplayTabId: "a", replayRenamingTabId: null, replayFoldedGroups: [], replaySelectedTabIds: [],
   };
   const context = loadFunctions(["renderReplayTabs", "getReplayTabVisualOrder", "escapeHtml"], {
     state,
@@ -60,18 +60,20 @@ test("only the selected tab and a pinned one hold a pin button", () => {
   assert.match(css, /\.replay-tab-button\[data-actor\]::before \{[^}]*content: attr\(data-actor\);/);
 });
 
-// Claude and Codex show as a glyph in the name's colour; the screen reader and
+// The agents show as a glyph in the name's colour; the screen reader and
 // the tooltip still get the name. Any other name stays text.
-test("Claude and Codex show as a glyph that keeps their name", () => {
+test("an agent shows as a glyph that keeps its name", () => {
   const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
-  for (const actor of ["Claude", "Codex"]) {
+  const actors = ["Claude", "Codex", "OMP", "OpenCode"];
+  for (const actor of actors) {
     // Drawn once, for whatever names the actor: a tab here, a session elsewhere.
     assert.equal(css.split(`\n[data-actor="${actor}" i] {\n  --actor-glyph: url("data:image/svg+xml,`).length, 2);
     assert.match(css, new RegExp(`\\.replay-tab-button\\[data-actor="${actor}" i\\]::before \\{[^}]*content: "" / "Opened by ${actor}";`));
   }
-  const mark = css.match(/\.session-actor:is\(\[data-actor="Claude" i\], \[data-actor="Codex" i\]\) \{([^}]*)\}/)[1];
+  const drawn = (rule) => css.split(rule.replace("ACTORS", `:is(${actors.map((actor) => `[data-actor="${actor}" i]`).join(", ")})`) + " {")[1].split("}")[0];
+  const mark = drawn("\n.session-actorACTORS");
   assert.match(mark, /background: currentColor;[^}]*\n  mask: var\(--actor-glyph\)/, "a session's mark is the tab's glyph");
-  const glyph = css.match(/\.replay-tab-button:is\(\[data-actor="Claude" i\], \[data-actor="Codex" i\]\)::before \{([^}]*)\}/)[1];
+  const glyph = drawn("\n.replay-tab-buttonACTORS::before");
   assert.match(glyph, /color: inherit;[^}]*background: currentColor;/, "the name's colour, not the badge's");
   assert.match(glyph, /\n  mask: var\(--actor-glyph\)/);
   const { replayTabTooltipLabel } = loadFunctions(["replayTabTooltipLabel"], {});
@@ -93,7 +95,7 @@ test("no line separates a tab's pin from its name", () => {
 test("with no tab of the person's, the agent's row shares its line with + and the gear", () => {
   const classes = new Set();
   const state = { replayTabs: [{ id: "p", pinned: true }, { id: "g", openedBy: "Claude" }],
-    activeReplayTabId: "g", replayRenamingTabId: null };
+    activeReplayTabId: "g", replayRenamingTabId: null, replayFoldedGroups: [], replaySelectedTabIds: [] };
   const context = loadFunctions(["renderReplayTabs", "getReplayTabVisualOrder"], {
     state,
     els: { replayTabStrip: {
@@ -129,7 +131,7 @@ test("a person's tab cannot be put among an agent's, but an agent's can stay the
 function drop(tabs, draggedId, rowName) {
   const calls = { persisted: [], saves: 0 };
   const context = loadFunctions(["commitReplayTabDrag", "moveReplayTabBeside", "replayTabById"], {
-    state: { replayTabs: tabs }, els: {},
+    state: { replayTabs: tabs, replayFoldedGroups: [], replaySelectedTabIds: [] }, els: {},
     clearReplayTabDropSlot() {}, renderReplayTabs() {},
     persistReplayTabMetadataEdit: (tab, field, previous) => calls.persisted.push([tab.id, field, previous]),
     scheduleWorkspaceStateSave: () => calls.saves++,
@@ -170,7 +172,7 @@ test("the tab in front of the person loses its dot, and that is saved", () => {
   let saves = 0;
   const state = {
     replayTabs: [{ id: "a", changedBy: "Codex" }, { id: "b", changedBy: "Codex" }],
-    activeReplayTabId: "a", replayRenamingTabId: null, activeTool: "history",
+    activeReplayTabId: "a", replayRenamingTabId: null, replayFoldedGroups: [], replaySelectedTabIds: [], activeTool: "history",
   };
   const context = loadFunctions(["renderReplayTabs", "getReplayTabVisualOrder"], {
     state, scheduleWorkspaceStateSave: () => saves++,

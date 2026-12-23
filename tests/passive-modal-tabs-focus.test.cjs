@@ -139,7 +139,7 @@ test("Settings arrow keys, Home and End move selection and the single tab stop t
 });
 
 for (const name of ["runtime", "display", "shortcuts"]) {
-  test(`Settings ${name} selection preserves the underlying Web Socket view and does not schedule a save`, () => {
+  test(`Settings ${name} selection preserves the underlying WebSocket view and does not schedule a save`, () => {
     const f = tabFixture();
     f.context.renderProxyPanels();
     f.context.openDisplaySettingsModal();
@@ -289,7 +289,7 @@ for (const shiftKey of [false, true]) {
 function indicatorFixture() {
   const mutationObservers = [], resizeObservers = [], appended = [];
   const strip = {
-    classList: classList(), offsetWidth: 400, dataset: {},
+    classList: classList(), offsetWidth: 400, dataset: {}, children: [],
     active: { offsetLeft: 35, offsetTop: 1, offsetWidth: 82, offsetHeight: 28 },
     querySelector: selector => { assert.equal(selector, strip.dataset.tabActive || ".active"); return strip.active; },
     appendChild: node => appended.push(node),
@@ -351,6 +351,30 @@ test("tab indicator follows active-class changes and strip resize geometry", () 
   f.strip.active.offsetWidth = 91;
   f.resizeObservers[0].callback();
   assertIndicatorPosition(f.appended[0], f.strip.active);
+});
+
+// Beside the agent panel the last tabs of Capture lie past the edge, and the
+// agent can open one of them.
+test("a strip too narrow for its tabs scrolls to the one that opens", () => {
+  const f = indicatorFixture();
+  Object.assign(f.strip, { clientWidth: 400, scrollLeft: 0 });
+  f.context.wireTabIndicator(f.strip);
+  assert.equal(f.strip.scrollLeft, 0);
+  const first = f.strip.active, last = { offsetLeft: 480, offsetTop: 1, offsetWidth: 90, offsetHeight: 28 };
+  f.strip.active = last;
+  f.mutationObservers[0].callback();
+  assert.equal(f.strip.scrollLeft, 170);
+  // Where the person scrolls it, it stays while the same tab is open.
+  f.strip.scrollLeft = 0;
+  f.mutationObservers[0].callback();
+  assert.equal(f.strip.scrollLeft, 0);
+  // A strip that gets narrower shows the open tab again.
+  f.strip.clientWidth = 300;
+  f.resizeObservers[0].callback();
+  assert.equal(f.strip.scrollLeft, 270);
+  f.strip.active = first;
+  f.mutationObservers[0].callback();
+  assert.equal(f.strip.scrollLeft, 35);
 });
 
 for (const reason of ["hidden strip", "no active tab"]) {

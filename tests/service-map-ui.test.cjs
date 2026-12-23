@@ -468,7 +468,7 @@ for (const hidden of [false, true]) test(`a scope-rule save fences old map data 
   const ctx = loadFunctions(['saveTargetScope', 'postRuntimeSettings', 'formatScopePatternsText'], {
     state: appState, els: { targetScopeEditor: { value: 'api.example.com' }, targetScopeExcludeEditor: { value: '' } },
     currentSessionId: () => 'session-one', workspaceStateGeneration: 1, targetServiceMapController: f.controller,
-    expectedActiveSessionIdForWrite: id => id, fetch: () => runtime.promise, showToast() {}, renderInterceptStatus() {}, renderProxySettings() {}, invalidateVisibleEntriesCache() {}, scheduleRefresh() {},
+    expectedActiveSessionIdForWrite: id => id, fetch: () => runtime.promise, requireOkResponse: async () => {}, showToast() {}, renderInterceptStatus() {}, renderProxySettings() {}, invalidateVisibleEntriesCache() {}, scheduleRefresh() {},
   });
   const save = ctx.saveTargetScope({ skipReload: true });
   runtime.resolve(response({ scope_patterns: ['api.example.com'], excluded_scope_patterns: [] }));
@@ -1485,7 +1485,7 @@ test('100 body origins retain the source and prioritize 23 reference cards with 
   assert.deepEqual(cardIds(f), [originA, refs[99].target_origin]);
   f.controller.selectOrigin(refs[99].target_origin);
   assert.match(f.els.detail.innerHTML, /Literal body URL reference/);
-  assert.doesNotMatch(f.els.detail.innerHTML, /sampled HTTP rows|sampled rows|API paths/);
+  assert.doesNotMatch(f.els.detail.innerHTML, /\d requests? ·|\d API paths?/);
   assert.doesNotMatch(f.els.catalog.innerHTML, /body099/);
   clickOverlay(f, 'clear'); assert.equal(f.state.selectedOrigin, null);
   assert.equal(f.requests.length, 3);
@@ -1509,7 +1509,7 @@ test('body arrows keep their type and metadata arrows merge per direction, with 
   assert.equal(new Set(pair.map(item => item[3])).size, 2, 'same directed pair has distinct bounded curves');
   assert.equal(new Set(pair.map(item => item[2])).size, 2);
   f.controller.selectOrigin(peers[0].origin);
-  assert.match(f.els.detail.innerHTML, /2 sampled HTTP rows/);
+  assert.match(f.els.detail.innerHTML, /2 requests · \d redirects?/);
   const reads = f.requests.length; clickOverlay(f, 'clear');
   assert.equal(f.state.selectedOrigin, peers[0].origin, 'captured target persists after Clear');
   assert.equal(f.requests.length, reads);
@@ -1720,6 +1720,21 @@ test('Origins and Flow are the views; Direct relations and Copy Mermaid sit in t
   assert.equal(f.els.directRelations.classList.contains('hidden'), false);
 });
 
+test('the legend names only the lines the map draws', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
+  assert.deepEqual([...html.matchAll(/class="service-map-legend-item" data-line="([\w-]+)"/g)].map(match => match[1]),
+    ['redirect', 'header-declaration', 'body-reference', 'link-declaration', 'preconnect-hint', 'peer-observation', 'client-request']);
+  const f = fixture();
+  const lines = ['redirect', 'header-declaration', 'client-request'].map(line => Object.assign(node(), { dataset: { line } }));
+  f.els.linkKinds.parentElement = Object.assign(node(), { querySelectorAll: () => lines });
+  const app = origin(originA); app.redirects = [redirect(originB)];
+  await f.load(snapshot([app, origin(originB)]));
+  const drawn = [...f.els.canvas.innerHTML.matchAll(/class="service-map-edge ([\w-]+)/g)].map(match => match[1]);
+  assert.ok(drawn.length);
+  for (const item of lines) assert.equal(item.classList.contains('hidden'), !drawn.includes(item.dataset.line), item.dataset.line);
+  assert.ok(lines.some(item => item.classList.contains('hidden')));
+});
+
 test('in Flow the kind toggles count the flow\'s requests and the legend shows Flow lines', async () => {
   const f = fixture();
   const legend = node();
@@ -1768,6 +1783,34 @@ test('an arrow for Origin and Referer counts each request once', () => {
     assert.deepEqual([...edge.relationships], ['origin_header', 'referer_header']);
     assert.equal(edge.count, 3, 'three requests, not six');
     assert.deepEqual({ ...edge.kinds }, { api: 3 });
+  }
+});
+
+test('an arrow of a site card counts each request once', () => {
+  const page = origin('https://www.example.com'), app = origin('https://app.example.com');
+  const api = origin('https://api.example.net'), login = origin('https://login.example.net');
+  // A page's request names it in both headers; app's to login only in Referer.
+  const link = (target, source, relationships, rows) => {
+    target.header_links.push(...relationships.map(relationship => ({ ...header(source.origin, relationship), request_count: rows, request_kinds: { api: rows }, cors_allowed_count: rows })));
+    target.header_sources = [...(target.header_sources || []), { source_origin: source.origin, request_count: rows, request_kinds: { api: rows }, cors_allowed_count: rows }];
+  };
+  const both = ['origin_header', 'referer_header'];
+  link(api, page, both, 3); link(api, app, both, 2); link(login, page, both, 4); link(login, app, ['referer_header'], 1);
+  const data = map.normalizeSnapshot(snapshot([page, app, api, login]), 'session-one');
+  const [from, to] = ['site:example.com', 'site:example.net'];
+  for (const [apart, rows] of [
+    [[], { [`${from} ${to}`]: 10 }],
+    [['example.net'], { [`${from} ${api.origin}`]: 5, [`${from} ${login.origin}`]: 5 }],
+    [['example.com'], { [`${page.origin} ${to}`]: 7, [`${app.origin} ${to}`]: 3 }],
+  ]) {
+    const { cards } = map.groupSites(data.origins, site => apart.includes(site));
+    const { edges } = map.graphLayout(cards, cards.map(card => card.origin));
+    assert.deepEqual(Object.fromEntries(edges.map(edge => [`${edge.source} ${edge.target}`, edge.count])), rows);
+    for (const edge of edges) {
+      assert.deepEqual([...edge.relationships], both);
+      assert.deepEqual({ ...edge.kinds }, { api: edge.count });
+      assert.deepEqual([...edge.cors], [edge.count, 0, edge.count]);
+    }
   }
 });
 

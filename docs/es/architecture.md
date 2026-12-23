@@ -88,6 +88,12 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
   lecturas de cada dirección con vistas previas acotadas, retiene rangos de
   lectura para Intercept, reenvía conversaciones y guarda un registro por
   conexión en `tcp-history/` de la sesión.
+- `src/agent.rs`, `src/agent/run.rs`, `web/agent.js`: el agente junto a la
+  sesión. Sniper ejecuta el Claude Code o Codex instalado con sus propias
+  herramientas desactivadas; solo llega a Sniper por `sniper-cli mcp`, con un
+  token de esa ejecución. El servidor decide qué se envía según el ajuste de la
+  sesión, Scope y la respuesta de la persona, y lo comprueba de nuevo justo
+  antes de enviar. Véase [Agent panel](../integrations/agent-panel.md).
 - `src/service_map*.rs`, `web/service-map.js`: Service Map, una proyección
   acotada bajo demanda del historial retenido. No inicia descubrimiento en red
   ni mantiene índice persistente; ver [Service Map](../integrations/service-map.md).

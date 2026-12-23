@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
+pub mod agent;
 pub mod api;
 pub mod browser;
 pub mod certificate;
@@ -90,6 +91,7 @@ pub async fn run_with_config(config: AppConfig) -> Result<()> {
         state.templates.clone(),
     ));
     tokio::spawn(vulndata::run_daily_update(state.vulndata.clone()));
+    tokio::spawn(state::run_unused_session_checks(state.clone()));
 
     info!(
         proxy_addr = %config.proxy_addr,

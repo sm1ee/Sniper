@@ -12,6 +12,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::agent::{Choice, Kind};
+
 const UI_SETTINGS_FILE: &str = "ui-settings.json";
 const DISPLAY_THEME_OPTIONS: &[&str] = &[
     "charcoal", "black", "graphite", "midnight", "slate", "obsidian", "dusk", "white", "paper",
@@ -335,8 +337,8 @@ pub struct BrowserSettingsSnapshot {
     /// must be dropped, not fail the parse and discard every other setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preferred: Option<String>,
-    /// A session's own browser starts with the cookies of the main profile of
-    /// the same browser; see `LaunchContext::share_sign_ins`.
+    /// A browser starts with the sign-ins of all of Sniper's browsers of the
+    /// same kind; see `LaunchContext::share_sign_ins`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub share_sign_ins: bool,
 }
@@ -354,6 +356,53 @@ impl BrowserSettingsSnapshot {
 
     fn is_empty(&self) -> bool {
         self.preferred.is_none() && !self.share_sign_ins
+    }
+}
+
+/// The agent, model and effort chosen last, which a new conversation starts
+/// with. The server's own, as the browser settings are. Names rather than an
+/// `agent::Choice`, for the reason `BrowserSettingsSnapshot::preferred` gives.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentSettingsSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl AgentSettingsSnapshot {
+    fn sanitized(self) -> Self {
+        if self.choice().is_none() {
+            return Self::default();
+        }
+        let name = |name: Option<String>| {
+            name.filter(|name| {
+                (1..=200).contains(&name.len()) && !name.chars().any(char::is_control)
+            })
+        };
+        Self {
+            agent: self.agent,
+            model: name(self.model),
+            effort: name(self.effort),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.agent.is_none()
+    }
+
+    pub fn choice(&self) -> Option<Choice> {
+        Some(Choice {
+            agent: Kind::parse(self.agent.as_deref()?)?,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            // Not kept: they cost more, so each session is asked for them.
+            fast: None,
+            helpers: None,
+        })
     }
 }
 
@@ -409,6 +458,9 @@ pub struct AppUiSettingsSnapshot {
     /// Replay's tabs wrap onto as many rows as they need, as Burp's "Wrapped"
     /// tab view does, rather than scrolling along one.
     pub replay_tabs_wrap: bool,
+    /// An edit of a body in Replay or Intercept writes its Content-Length. Off
+    /// to send a wrong one on purpose.
+    pub auto_content_length: bool,
     /// The session list beside the workspace is put away.
     pub session_sidebar_hidden: bool,
     /// The groups of the session list that are folded shut, by name.
@@ -443,6 +495,8 @@ pub struct AppUiSettingsSnapshot {
     pub ws_replay_frame_detail_height: Option<u16>,
     #[serde(default, skip_serializing_if = "BrowserSettingsSnapshot::is_empty")]
     pub browser: BrowserSettingsSnapshot,
+    #[serde(default, skip_serializing_if = "AgentSettingsSnapshot::is_empty")]
+    pub agent: AgentSettingsSnapshot,
 }
 
 impl Default for AppUiSettingsSnapshot {
@@ -478,6 +532,7 @@ impl Default for AppUiSettingsSnapshot {
             websocket_in_scope_only: false,
             websocket_live_only: false,
             replay_tabs_wrap: false,
+            auto_content_length: true,
             session_sidebar_hidden: false,
             session_groups_collapsed: Vec::new(),
             session_sections_collapsed: Vec::new(),
@@ -492,6 +547,7 @@ impl Default for AppUiSettingsSnapshot {
             ws_replay_left_width: None,
             ws_replay_frame_detail_height: None,
             browser: BrowserSettingsSnapshot::default(),
+            agent: AgentSettingsSnapshot::default(),
         }
     }
 }
@@ -562,6 +618,7 @@ impl AppUiSettingsSnapshot {
         sanitized.websocket_in_scope_only = self.websocket_in_scope_only;
         sanitized.websocket_live_only = self.websocket_live_only;
         sanitized.replay_tabs_wrap = self.replay_tabs_wrap;
+        sanitized.auto_content_length = self.auto_content_length;
         sanitized.session_sidebar_hidden = self.session_sidebar_hidden;
         sanitized.session_groups_collapsed = sanitize_group_names(self.session_groups_collapsed);
         sanitized.session_sections_collapsed = ["pinned", "sessions", "default"]
@@ -622,6 +679,7 @@ impl AppUiSettingsSnapshot {
         // Copied here because this is also what reads the file back: a field left out
         // would be written and then lost the next time the app starts.
         sanitized.browser = self.browser.sanitized();
+        sanitized.agent = self.agent.sanitized();
 
         sanitized
     }
@@ -667,6 +725,7 @@ impl AppUiSettingsStore {
             let mut next = next;
             // Whatever the client sent for a server-owned setting is ignored.
             next.browser = current.browser.clone();
+            next.agent = current.agent.clone();
             next.server_revision = current
                 .server_revision
                 .checked_add(1)
@@ -704,6 +763,20 @@ impl AppUiSettingsStore {
         let mut next = self.inner.read().await.clone();
         next.browser.share_sign_ins = enabled;
         Ok(self.commit(next, write_guard).await?.browser.share_sign_ins)
+    }
+
+    /// Keep the agent, model and effort chosen last, as the browser settings
+    /// are kept.
+    pub async fn set_agent_choice(&self, choice: &Choice) -> Result<()> {
+        let write_guard = self.write_lock.clone().lock_owned().await;
+        let mut next = self.inner.read().await.clone();
+        next.agent = AgentSettingsSnapshot {
+            agent: Some(choice.agent.id().to_string()),
+            model: choice.model.clone(),
+            effort: choice.effort.clone(),
+        }
+        .sanitized();
+        self.commit(next, write_guard).await.map(|_| ())
     }
 
     async fn commit(
@@ -967,7 +1040,7 @@ mod tests {
         sync::{LazyLock, Mutex},
     };
 
-    use super::{AppUiSettingsSnapshot, AppUiSettingsStore};
+    use super::{AgentSettingsSnapshot, AppUiSettingsSnapshot, AppUiSettingsStore, Choice, Kind};
 
     static BACKUP_FAILURE_PATHS: LazyLock<Mutex<BTreeMap<PathBuf, usize>>> =
         LazyLock::new(|| Mutex::new(BTreeMap::new()));
@@ -1310,6 +1383,45 @@ mod tests {
         assert!(restarted.snapshot().await.browser.share_sign_ins);
         assert!(!restarted.set_browser_share_sign_ins(false).await.unwrap());
         assert!(!restarted.snapshot().await.browser.share_sign_ins);
+    }
+
+    #[tokio::test]
+    async fn the_agent_chosen_last_outlives_a_ui_save_and_a_restart() {
+        let dir = TestDataDir::new();
+        let store = AppUiSettingsStore::load_or_create(&dir.0).unwrap();
+        let mut loaded = store.snapshot().await;
+        assert_eq!(loaded.agent.choice(), None);
+
+        let mut choice = Choice {
+            agent: Kind::Codex,
+            model: Some("gpt-old".into()),
+            effort: Some("high".into()),
+            fast: Some(true),
+            helpers: Some(true),
+        };
+        store.set_agent_choice(&choice).await.unwrap();
+        // Another session does not start with what costs more.
+        (choice.fast, choice.helpers) = (None, None);
+        loaded.display_settings.theme = "paper".into();
+        store.replace_snapshot(loaded).await.unwrap();
+        drop(store);
+        let restarted = AppUiSettingsStore::load_or_create(&dir.0).unwrap();
+        assert_eq!(restarted.snapshot().await.agent.choice(), Some(choice));
+    }
+
+    #[test]
+    fn an_agent_nobody_knows_is_no_choice() {
+        let kept = |agent: &str, model: &str| {
+            AgentSettingsSnapshot {
+                agent: Some(agent.into()),
+                model: Some(model.into()),
+                effort: None,
+            }
+            .sanitized()
+        };
+        assert!(kept("gemini", "pro").is_empty());
+        assert_eq!(kept("claude", "opus").model.as_deref(), Some("opus"));
+        assert_eq!(kept("claude", "a\nb").model, None);
     }
 
     #[tokio::test]
@@ -1938,6 +2050,7 @@ mod tests {
         snapshot.websocket_in_scope_only = true;
         snapshot.websocket_live_only = true;
         snapshot.replay_tabs_wrap = true;
+        snapshot.auto_content_length = false;
         snapshot.session_sidebar_hidden = true;
         snapshot.session_groups_collapsed = vec![" acme ".into(), "acme".into(), "a\nb".into()];
         snapshot.session_group_order = vec!["beta".into(), "acme".into(), "beta".into()];
@@ -2009,6 +2122,7 @@ mod tests {
         assert!(persisted.websocket_in_scope_only);
         assert!(persisted.websocket_live_only);
         assert!(persisted.replay_tabs_wrap);
+        assert!(!persisted.auto_content_length);
         assert!(persisted.session_sidebar_hidden);
         assert_eq!(persisted.session_groups_collapsed, ["acme"]);
         assert_eq!(persisted.session_group_order, ["beta", "acme"]);
@@ -2466,6 +2580,7 @@ mod tests {
         // Settings saved before findings were marked in HTTP history turn it on.
         assert_eq!(snapshot.display_settings.findings_color, "severity");
         assert!(snapshot.http_show_findings);
+        assert!(snapshot.auto_content_length);
         assert_eq!(snapshot.history_column_widths.get("host"), Some(&320));
         assert_eq!(snapshot.ws_column_widths.get("host"), Some(&260));
         assert_eq!(snapshot.history_column_order, vec!["host".to_string()]);

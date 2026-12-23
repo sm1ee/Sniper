@@ -18,6 +18,9 @@ use uuid::Uuid;
 use crate::model::{BodyEncoding, MessageRecord, TransactionRecord};
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
+/// Rule ids and category of the findings the agent of the Agent panel wrote.
+pub const AGENT_RULE_PREFIX: &str = "agent:";
+pub const AGENT_CATEGORY: &str = "agent";
 pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
@@ -26,17 +29,17 @@ pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
 /// Built-in rule identifiers.
 pub const BUILTIN_RULES: &[(&str, &str)] = &[
-    ("jwt", "JWT Analysis"),
-    ("header", "Security Headers"),
-    ("cookie", "Cookie Flags"),
-    ("disclosure", "Sensitive Data Exposure"),
-    ("cors", "CORS Misconfiguration"),
-    ("server", "Server Disclosure"),
-    ("error", "Error Messages"),
-    ("misconfig", "Security Misconfiguration"),
-    ("info", "Information Disclosure"),
-    ("auth", "Authentication Issues"),
-    ("known_cve", "Known Vulnerabilities"),
+    ("jwt", "JWT analysis"),
+    ("header", "Security headers"),
+    ("cookie", "Cookie flags"),
+    ("disclosure", "Sensitive data exposure"),
+    ("cors", "CORS misconfiguration"),
+    ("server", "Server disclosure"),
+    ("error", "Error messages"),
+    ("misconfig", "Security misconfiguration"),
+    ("info", "Information disclosure"),
+    ("auth", "Authentication issues"),
+    ("known_cve", "Known vulnerabilities"),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -303,6 +306,14 @@ pub struct FindingLocation {
 }
 
 impl ScannerFinding {
+    /// A rescan sends nothing and asks nobody, so it cannot find again what an
+    /// Active Scan or the agent found.
+    pub fn outlives_rescan(&self) -> bool {
+        [crate::templates::ACTIVE_RULE_PREFIX, AGENT_RULE_PREFIX]
+            .iter()
+            .any(|prefix| self.rule_id.starts_with(prefix))
+    }
+
     pub fn summary(&self) -> FindingSummary {
         FindingSummary {
             id: self.id,
@@ -327,9 +338,20 @@ pub struct ScannerStore {
     entries: RwLock<VecDeque<ScannerFinding>>,
     events: broadcast::Sender<FindingSummary>,
     config: RwLock<ScannerConfig>,
-    seen: RwLock<HashSet<FindingDedupKey>>,
+    /// Each issue that is listed, and the request its finding points at.
+    seen: RwLock<HashMap<FindingDedupKey, Uuid>>,
     clear_generation: AtomicU64,
+    cleared_through: AtomicU64,
+    revision: AtomicU64,
     rescanning: AtomicBool,
+}
+
+/// A number no list of findings had before, not even in an earlier run: a
+/// window that is still open compares the new list with the one it has.
+fn next_revision() -> u64 {
+    static LAST: LazyLock<AtomicU64> =
+        LazyLock::new(|| AtomicU64::new(chrono::Utc::now().timestamp_micros().max(0) as u64));
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Held while a rescan runs; dropping it lets the next one start.
@@ -349,8 +371,10 @@ impl ScannerStore {
             entries: RwLock::new(VecDeque::new()),
             events,
             config: RwLock::new(ScannerConfig::default()),
-            seen: RwLock::new(HashSet::new()),
+            seen: RwLock::new(HashMap::new()),
             clear_generation: AtomicU64::new(0),
+            cleared_through: AtomicU64::new(0),
+            revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
         }
     }
@@ -373,6 +397,16 @@ impl ScannerStore {
         self.clear_generation.store(generation, Ordering::Release);
     }
 
+    /// The number of the last History row when the findings were cleared. A load
+    /// does not scan the journal's rows up to it for findings that are missing.
+    pub fn cleared_through(&self) -> u64 {
+        self.cleared_through.load(Ordering::Acquire)
+    }
+
+    pub fn set_cleared_through(&self, row: u64) {
+        self.cleared_through.store(row, Ordering::Release);
+    }
+
     pub async fn push_if_generation(&self, finding: ScannerFinding, generation: u64) -> bool {
         self.push_inner(finding, Some(generation)).await
     }
@@ -385,17 +419,52 @@ impl ScannerStore {
         if generation.is_some_and(|expected| self.clear_generation() != expected) {
             return false;
         }
-        if !seen.insert(dedup_key) {
+        if seen.contains_key(&dedup_key) {
             return false; // duplicate — skip
         }
+        seen.insert(dedup_key, finding.record_id);
         entries.push_front(finding);
         while entries.len() > self.max_entries {
             if let Some(evicted) = entries.pop_back() {
                 seen.remove(&finding_dedup_key(&evicted));
             }
         }
+        self.revision.store(next_revision(), Ordering::Relaxed);
         let _ = self.events.send(summary);
         true
+    }
+
+    /// The request that the listed finding of the same issue points at.
+    pub async fn listed_request(&self, finding: &ScannerFinding) -> Option<Uuid> {
+        let seen = self.seen.read().await;
+        seen.get(&finding_dedup_key(finding)).copied()
+    }
+
+    /// Puts `finding` in the place of the listed one of the same issue, whose
+    /// request `gone` is no longer kept, and returns the ID it stays under.
+    /// It goes to the front with its own time, as what was just found: a rescan
+    /// under way keeps it by that.
+    pub async fn replace_listed(
+        &self,
+        mut finding: ScannerFinding,
+        gone: Uuid,
+        generation: u64,
+    ) -> Option<Uuid> {
+        let dedup_key = finding_dedup_key(&finding);
+        let mut entries = self.entries.write().await;
+        let mut seen = self.seen.write().await;
+        if self.clear_generation() != generation {
+            return None;
+        }
+        let index = entries.iter().position(|listed| {
+            listed.record_id == gone && finding_dedup_key(listed) == dedup_key
+        })?;
+        finding.id = entries.remove(index)?.id;
+        let id = finding.id;
+        seen.insert(dedup_key, finding.record_id);
+        entries.push_front(finding);
+        self.revision.store(next_revision(), Ordering::Relaxed);
+        Some(id)
     }
 
     pub async fn list(&self, limit: Option<usize>) -> Vec<FindingSummary> {
@@ -433,6 +502,7 @@ impl ScannerStore {
         let mut entries = self.entries.write().await;
         let mut seen = self.seen.write().await;
         self.clear_generation.fetch_add(1, Ordering::AcqRel);
+        self.revision.store(next_revision(), Ordering::Relaxed);
         entries.clear();
         seen.clear();
     }
@@ -440,19 +510,26 @@ impl ScannerStore {
     pub async fn replace_all(&self, findings: Vec<ScannerFinding>) {
         let mut entries = self.entries.write().await;
         let mut seen = self.seen.write().await;
+        self.revision.store(next_revision(), Ordering::Relaxed);
         entries.clear();
         seen.clear();
         for finding in distinct_findings(findings)
             .into_iter()
             .take(self.max_entries)
         {
-            seen.insert(finding_dedup_key(&finding));
+            seen.insert(finding_dedup_key(&finding), finding.record_id);
             entries.push_back(finding);
         }
     }
 
     pub async fn count(&self) -> usize {
         self.entries.read().await.len()
+    }
+
+    /// The count, and a number that changes whenever the list does.
+    pub async fn count_and_revision(&self) -> (usize, u64) {
+        let entries = self.entries.read().await;
+        (entries.len(), self.revision.load(Ordering::Relaxed))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<FindingSummary> {
@@ -482,7 +559,10 @@ impl ScannerStore {
             .into_iter()
             .take(max_entries)
             .collect();
-        let seen = findings.iter().map(finding_dedup_key).collect();
+        let seen = findings
+            .iter()
+            .map(|finding| (finding_dedup_key(finding), finding.record_id))
+            .collect();
         Self {
             max_entries,
             entries: RwLock::new(VecDeque::from(findings)),
@@ -490,6 +570,8 @@ impl ScannerStore {
             config: RwLock::new(sanitize_scanner_config(config)),
             seen: RwLock::new(seen),
             clear_generation: AtomicU64::new(0),
+            cleared_through: AtomicU64::new(0),
+            revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
         }
     }
@@ -539,11 +621,9 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         crate::service_map::path_group(path).unwrap_or_else(|| path.to_string())
     };
     // A scan's evidence can be a random value it sent and saw reflected; the
-    // template and the endpoint it matched are the issue.
-    if finding
-        .rule_id
-        .starts_with(crate::templates::ACTIVE_RULE_PREFIX)
-    {
+    // template and the endpoint it matched are the issue. An agent quotes
+    // another part of the response each time.
+    if finding.outlives_rescan() {
         return endpoint();
     }
     if !finding.rule_id.is_empty() {
@@ -647,6 +727,12 @@ impl Rescan {
         }
     }
 
+    /// Leaves out the issues that `listed` has.
+    pub fn beside(mut self, listed: &[ScannerFinding]) -> Self {
+        self.seen.extend(listed.iter().map(finding_dedup_key));
+        self
+    }
+
     pub fn with_templates(mut self, templates: Option<RescanTemplates>) -> Self {
         self.templates = templates;
         self
@@ -707,7 +793,7 @@ impl Rescan {
 
 /// Keeps the first of each issue, newest first, as a store built before
 /// findings were grouped by issue may hold one per request.
-fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFinding> {
+pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFinding> {
     let mut seen = HashSet::new();
     findings
         .into_iter()
@@ -724,6 +810,16 @@ fn is_binary_body(msg: &MessageRecord) -> bool {
     msg.body_encoding == BodyEncoding::Base64
 }
 
+/// Whether a type, in lowercase and without its parameters, is one of text.
+pub(crate) fn is_text_mime(essence: &str) -> bool {
+    (essence.starts_with("text/")
+        || essence.ends_with("/xml")
+        || essence.ends_with("+xml")
+        || essence.contains("json")
+        || essence.contains("javascript"))
+        && !crate::model::is_binary_body_content_type(Some(essence))
+}
+
 /// A text answer that is kept as Base64 because it is not UTF-8, such as a
 /// page in EUC-KR, as text: its bytes read lossily, as the Service Map reads
 /// them. Every rule looks for ASCII, which those encodings keep. None for a
@@ -735,16 +831,11 @@ fn non_utf8_text_response(response: &MessageRecord) -> Option<MessageRecord> {
         return None;
     }
     let essence = response_mime_essence(response);
-    let text = essence.starts_with("text/")
-        || essence.ends_with("/xml")
-        || essence.ends_with("+xml")
-        || essence.contains("json")
-        || essence.contains("javascript");
     let compressed = !response.content_decoded
         && response
             .header_value("content-encoding")
             .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"));
-    if !text || compressed || crate::model::is_binary_body_content_type(Some(&essence)) {
+    if compressed || !is_text_mime(&essence) {
         return None;
     }
     let mut text = response.clone();
@@ -1965,6 +2056,50 @@ fn set_cookie_attribute_value<'a>(value: &'a str, name: &str) -> Option<&'a str>
 
 // ── Rule 4: Sensitive Data Exposure ──
 
+/// How many values of one kind of secret one response can list. A dump holds
+/// thousands, and twenty say what it is.
+const MAX_SECRETS_OF_A_KIND: usize = 20;
+
+/// Lists the secret at `span` of the response's body, unless its value is
+/// among those of its kind already, which begin at `listed`. Says whether the
+/// kind has room for another.
+fn list_secret(
+    record: &TransactionRecord,
+    findings: &mut Vec<ScannerFinding>,
+    listed: usize,
+    severity: &Severity,
+    title: &str,
+    detail: &str,
+    span: std::ops::Range<usize>,
+) -> bool {
+    let Some(response) = &record.response else {
+        return false;
+    };
+    let body = &response.body_preview;
+    let start = span.start;
+    let evidence = truncate_evidence(&body[span], 80);
+    if !findings[listed..]
+        .iter()
+        .any(|secret| secret.evidence == evidence)
+    {
+        let mut secret = make_finding(
+            record,
+            severity.clone(),
+            "disclosure",
+            title,
+            detail,
+            evidence,
+        );
+        // The same text may occur earlier, in a header or as a part of a longer
+        // value. Navigate to this accepted match.
+        let newlines = body[..start].bytes().filter(|byte| *byte == b'\n').count();
+        let line = response.headers.len() + 3 + newlines;
+        secret.location = Some(location_for_line(record, "response", line));
+        findings.push(secret);
+    }
+    findings.len() - listed < MAX_SECRETS_OF_A_KIND
+}
+
 fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     let response = match &record.response {
         Some(r) => r,
@@ -2534,9 +2669,11 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     let mut target_repetitions = None;
     let mut token_grant = None;
     // A connection string's password is reported with the string it opens.
-    let connection = (candidate[conn_idx] && body.as_bytes().contains(&b';'))
-        .then(|| connection_string_password_match(body))
-        .flatten();
+    let connections = if candidate[conn_idx] && body.as_bytes().contains(&b';') {
+        connection_string_password_matches(body)
+    } else {
+        Vec::new()
+    };
     for (idx, &is_cand) in candidate[..PATTERNS.len()].iter().enumerate() {
         if !is_cand {
             continue;
@@ -2546,25 +2683,16 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             continue;
         }
         if let Some(re) = &COMPILED[idx] {
+            let listed = findings.len();
+            let title = format!("{label} detected in response");
+            let detail = format!(
+                "{label} found in response body. This may expose sensitive information to clients."
+            );
             if label == "Password" {
-                let excluded = connection.as_ref().map(|(range, _)| range);
-                if let Some(span) = password_response_match(body, script, re, excluded) {
-                    let mut finding = make_finding(
-                        record,
-                        severity.clone(),
-                        "disclosure",
-                        format!("{label} detected in response"),
-                        format!("{label} found in response body. This may expose sensitive information to clients."),
-                        truncate_evidence(&body[span.clone()], 80),
-                    );
-                    let line = response.headers.len()
-                        + 3
-                        + body[..span.start]
-                            .bytes()
-                            .filter(|byte| *byte == b'\n')
-                            .count();
-                    finding.location = Some(location_for_line(record, "response", line));
-                    findings.push(finding);
+                for span in password_response_matches(body, script, re, &connections) {
+                    if !list_secret(record, findings, listed, severity, &title, &detail, span) {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -2645,40 +2773,34 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 if is_embedded_in_base64(body, &m) {
                     continue;
                 }
-                let mut finding = make_finding(
+                if !list_secret(
                     record,
-                    severity.clone(),
-                    "disclosure",
-                    format!("{label} detected in response"),
-                    format!("{label} found in response body. This may expose sensitive information to clients."),
-                    truncate_evidence(m.as_str(), 80),
-                );
-                if label == "Replicate API Token" {
-                    // The same value may occur earlier inside a rejected opaque
-                    // identifier or header. Navigate to this accepted body match.
-                    let line = response.headers.len()
-                        + 3
-                        + body[..m.start()]
-                            .bytes()
-                            .filter(|byte| *byte == b'\n')
-                            .count();
-                    finding.location = Some(location_for_line(record, "response", line));
+                    findings,
+                    listed,
+                    severity,
+                    &title,
+                    &detail,
+                    m.range(),
+                ) {
+                    break;
                 }
-                findings.push(finding);
-                break;
             }
         }
     }
 
-    if let Some((_, evidence)) = connection {
-        findings.push(make_finding(
+    let listed = findings.len();
+    for span in connections {
+        if !list_secret(
             record,
-            Severity::High,
-            "disclosure",
+            findings,
+            listed,
+            &Severity::High,
             "Connection string with password detected in response",
             "A database connection string with its password was found in the response body. Anyone who reads it can log in to the database it names.",
-            evidence,
-        ));
+            span,
+        ) {
+            break;
+        }
     }
     if candidate[ip_idx] {
         check_internal_ip_disclosure(record, body, findings);
@@ -2693,12 +2815,11 @@ const CONNECTION_STRING_PASSWORD_PATTERN: &str = r#"(?i)\b(?:data source|server|
 static CONNECTION_STRING_PASSWORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(CONNECTION_STRING_PASSWORD_PATTERN).unwrap());
 
-/// The first connection string in `body` with a real password: where it is,
-/// and its evidence.
-fn connection_string_password_match(body: &str) -> Option<(std::ops::Range<usize>, String)> {
+/// The connection strings in `body` with a real password.
+fn connection_string_password_matches(body: &str) -> Vec<std::ops::Range<usize>> {
     CONNECTION_STRING_PASSWORD
         .captures_iter(body)
-        .find(|captures| {
+        .filter(|captures| {
             // A key of a connection string is nothing's property. In a script
             // `t.host=e.host,…;…t.password=e.password` is a run of assignments.
             let of_an_object = |at: usize| body[..at].ends_with('.');
@@ -2719,10 +2840,8 @@ fn connection_string_password_match(body: &str) -> Option<(std::ops::Range<usize
                 && !secret_candidate_is_masked(value)
                 && !secret_candidate_is_placeholder(value)
         })
-        .map(|captures| {
-            let whole = captures.get(0).expect("whole match");
-            (whole.range(), truncate_evidence(whole.as_str(), 80))
-        })
+        .map(|captures| captures.get(0).expect("whole match").range())
+        .collect()
 }
 
 // A supported token can occur inside a longer URL-safe opaque identifier.
@@ -2750,19 +2869,22 @@ fn check_internal_ip_disclosure(
 ) {
     static INTERNAL_IP: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(INTERNAL_IP_PATTERN).unwrap());
+    let listed = findings.len();
     for m in INTERNAL_IP.find_iter(body) {
         if is_embedded_in_base64(body, &m) || !internal_ip_match_has_network_context(body, &m) {
             continue;
         }
-        findings.push(make_finding(
+        if !list_secret(
             record,
-            Severity::Low,
-            "disclosure",
+            findings,
+            listed,
+            &Severity::Low,
             "Internal IP address detected in response",
             "Internal IP address found in response body. This may expose sensitive information to clients.",
-            truncate_evidence(m.as_str(), 80),
-        ));
-        break;
+            m.range(),
+        ) {
+            break;
+        }
     }
 }
 
@@ -2869,17 +2991,20 @@ fn token_mixes_cases_and_digits(token: &str) -> bool {
 // Keep the old accepted candidates as a compatibility floor. Completing a
 // quoted prefix can expose a suffix rejected by existing heuristics; that must
 // improve evidence, not silently remove an already reported finding.
-fn password_response_match(
+fn password_response_matches(
     body: &str,
     script: bool,
     legacy: &Regex,
-    excluded: Option<&std::ops::Range<usize>>,
-) -> Option<std::ops::Range<usize>> {
+    excluded: &[std::ops::Range<usize>],
+) -> Vec<std::ops::Range<usize>> {
     // A key inside the connection string is the string's own. Where its
     // value ends says nothing: the string's password stops at a `;`, and
     // this pattern reads on through `;Encrypt=True`, past the string's end.
-    let is_excluded = |start: usize| excluded.is_some_and(|range| range.contains(&start));
-    let legacy_match = legacy.captures_iter(body).find_map(|captures| {
+    let is_excluded = |start: usize| {
+        let next = excluded.partition_point(|range| range.end <= start);
+        excluded.get(next).is_some_and(|range| range.start <= start)
+    };
+    let legacy_matches = legacy.captures_iter(body).filter_map(|captures| {
         let m = captures.get(0)?;
         if !password_candidate_looks_like_secret(&captures, script)
             || is_embedded_in_base64(body, &m)
@@ -2905,13 +3030,8 @@ fn password_response_match(
         Regex::new(r#"(?i)(?:\b|[_-])(?:password|passwd|pwd)\b\s*["']?\s*[:=]\s*["']"#)
             .expect("valid password key pattern")
     });
+    let mut spans: Vec<_> = legacy_matches.collect();
     for head in HEADS.find_iter(body) {
-        if legacy_match
-            .as_ref()
-            .is_some_and(|span| head.start() >= span.start)
-        {
-            break;
-        }
         if password_key_names_a_package(body, head.start()) {
             continue;
         }
@@ -2928,10 +3048,21 @@ fn password_response_match(
             && password_value_looks_like_secret(value, true, script)
             && !is_span_embedded_in_base64(body, head.start(), end)
         {
-            return Some(head.start()..end);
+            spans.push(head.start()..end);
         }
     }
-    legacy_match
+    // The sort is stable, so a legacy match goes before the literal at the same
+    // key. A key inside a value that is listed is a part of that value.
+    spans.sort_by_key(|span| span.start);
+    let mut listed_to = 0;
+    spans.retain(|span| {
+        let apart = span.start >= listed_to;
+        if apart {
+            listed_to = span.end;
+        }
+        apart
+    });
+    spans
 }
 
 // ASCII quote/backslash offsets are always UTF-8 boundaries. Each discovered
@@ -6737,6 +6868,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_revision_changes_with_the_list_and_only_then() {
+        let store = ScannerStore::new(10);
+        let first = finding("Missing CSP");
+        let mut seen = vec![store.count_and_revision().await];
+        store.push(first.clone()).await;
+        seen.push(store.count_and_revision().await);
+        assert!(!store.push(first.clone()).await);
+        assert_eq!(store.count_and_revision().await, seen[1]);
+        store.replace_all(vec![finding("Another")]).await;
+        seen.push(store.count_and_revision().await);
+        store.clear().await;
+        seen.push(store.count_and_revision().await);
+        // Another load of the session, or another run.
+        let loaded = ScannerStore::from_findings(10, vec![first]);
+        seen.push(loaded.count_and_revision().await);
+        let counts: Vec<_> = seen.iter().map(|(count, _)| *count).collect();
+        assert_eq!(counts, [0, 1, 1, 0, 1]);
+        let revisions: HashSet<_> = seen.iter().map(|(_, revision)| *revision).collect();
+        assert_eq!(revisions.len(), seen.len());
+        // A window reads it as a JavaScript number.
+        assert!(seen.iter().all(|(_, revision)| *revision < 1 << 53));
+    }
+
+    #[tokio::test]
     async fn scanner_store_clear_resets_dedup_state() {
         let store = ScannerStore::new(10);
         let finding = finding("Missing CSP");
@@ -7529,6 +7684,86 @@ mod tests {
                 .any(|finding| finding.title.contains("Google API Key")),
             "browser Google API keys are commonly public identifiers and should not create default Findings"
         );
+    }
+
+    #[test]
+    fn every_secret_of_one_kind_is_listed_once_and_twenty_at_most() {
+        let key = |n: usize| format!("npm_{n:036}");
+        let secrets = |body: &str, title: &str| -> Vec<(String, Option<usize>)> {
+            let record = make_record(vec![], vec![("content-type", "text/plain")], body, 200);
+            scan_transaction(&record, &ScannerConfig::default())
+                .into_iter()
+                .filter(|finding| finding.title == title)
+                .map(|finding| {
+                    let line = finding.location.and_then(|location| location.line);
+                    (finding.evidence, line)
+                })
+                .collect()
+        };
+        let npm = "npm Access Token detected in response";
+        // One header, so the body begins on line 4.
+        assert_eq!(
+            secrets(&format!("{}\n{}\n{}", key(1), key(2), key(1)), npm),
+            [(key(1), Some(4)), (key(2), Some(5))]
+        );
+        let many = (0..25).map(key).collect::<Vec<_>>().join("\n");
+        let listed = secrets(&many, npm);
+        assert_eq!(listed.len(), 20);
+        assert_eq!(listed[19], (key(19), Some(23)));
+        // The second address is also the beginning of the first.
+        assert_eq!(
+            secrets(
+                "host: 10.0.0.12\nhost: 10.0.0.1\nhost: 10.0.0.12",
+                "Internal IP address detected in response"
+            ),
+            [
+                ("10.0.0.12".to_string(), Some(4)),
+                ("10.0.0.1".to_string(), Some(5))
+            ]
+        );
+        assert_eq!(
+            secrets(
+                "db.password=Xk29pLm7Qw\nx=1\nsmtp.password=\"Rt5\\\"8vBn2Zq\"\nftp.password=Xk29pLm7Qw",
+                "Password detected in response"
+            ),
+            [
+                ("password=Xk29pLm7Qw".to_string(), Some(4)),
+                ("password=\"Rt5\\\"8vBn2Zq\"".to_string(), Some(6))
+            ]
+        );
+        let connection = |db: &str| format!("Server={db};User ID=sa;Password=Xk29pLm7{db}");
+        let two = format!("{}\n{}", connection("one"), connection("two"));
+        assert_eq!(
+            secrets(&two, "Connection string with password detected in response"),
+            [(connection("one"), Some(4)), (connection("two"), Some(5))]
+        );
+        // The password of a string is reported with the string.
+        assert!(secrets(&two, "Password detected in response").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_secret_beside_a_listed_one_is_listed_live_and_by_a_rescan() {
+        let page =
+            |body: String| make_record(vec![], vec![("content-type", "text/plain")], &body, 200);
+        let key = |n: usize| format!("npm_{n:036}");
+        let records = [page(key(1)), page(format!("{} {}", key(1), key(2)))];
+        let config = ScannerConfig::default();
+        let store = ScannerStore::new(100);
+        let mut rescan = Rescan::new(config.clone());
+        for record in &records {
+            for finding in scan_transaction(record, &config) {
+                store.push(finding).await;
+            }
+            rescan.scan(record);
+        }
+        let keys = |findings: Vec<ScannerFinding>| -> HashSet<_> {
+            findings.iter().map(finding_dedup_key).collect()
+        };
+        let live = store.snapshot(None).await;
+        for key in [key(1), key(2)] {
+            assert!(live.iter().any(|finding| finding.evidence == key));
+        }
+        assert_eq!(keys(live), keys(rescan.finish().0));
     }
 
     #[test]
@@ -11376,7 +11611,10 @@ mod tests {
     fn password_match_for_test(body: &str, script: bool, corrected: bool) -> Option<String> {
         let legacy = Regex::new(r#"(?i)(?:\b|[_-])(?:password|passwd|pwd)\b\s*["']?\s*[:=]\s*(?:"([^"]{4,})"|'([^']{4,})'|([^\s"'<>{}]{4,}))"#).unwrap();
         if corrected {
-            password_response_match(body, script, &legacy, None).map(|span| body[span].to_string())
+            password_response_matches(body, script, &legacy, &[])
+                .into_iter()
+                .next()
+                .map(|span| body[span].to_string())
         } else {
             legacy.captures_iter(body).find_map(|captures| {
                 let m = captures.get(0)?;
@@ -11623,7 +11861,8 @@ mod tests {
             .iter()
             .filter(|f| f.title == "Password detected in response")
             .collect();
-        assert_eq!(passwords.len(), 1);
+        assert_eq!(passwords.len(), 2);
+        assert_eq!(passwords[1].evidence, r#"password:"Ef56Gh78""#);
         assert_eq!(passwords[0].evidence, evidence);
         assert_eq!(passwords[0].severity, Severity::High);
         assert_eq!(passwords[0].category, "disclosure");

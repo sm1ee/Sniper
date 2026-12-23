@@ -96,3 +96,18 @@ for (const initial of ['loaded', 'pending', 'failed']) test(`Map Details resumes
  assert.equal(packetRequests().length, 2, 'healthy same-view navigation must not reload');
  assert.equal(f.packetNode, host);
 });
+
+test('Pretty lays out a body in any charset that Raw can show', () => {
+ const shown={};let setMode;
+ const {mountServiceMapPacketViewer}=loadFunctions(['mountServiceMapPacketViewer'],{
+  createRecordClipboardOwner:()=>()=>true,buildPacketMessagePresentation:()=>({text:'raw',head:''}),packetRequestTarget:()=>false,
+  shownResponseView:mode=>mode,prettyFormat:(text,body)=>`pretty ${body.body_encoding}`,
+  createPacketViewerController:({onMode})=>{setMode=onMode;return {update(side,text){shown[side]=text;},dispose(){}}},
+ });
+ const container={isConnected:true,querySelector:()=>({querySelector:()=>({})})};
+ const message=body_encoding=>({message:{body:{available:true,body_encoding}}});
+ mountServiceMapPacketViewer(container,{packet:{request:message('utf8'),response:message('base64')},row:{},isCurrent:()=>true});
+ assert.equal(shown.response,'raw');
+ setMode('response','pretty');
+ assert.equal(shown.response,'pretty base64');
+});

@@ -12,7 +12,7 @@ use std::{
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use chrono::{DateTime, Utc};
@@ -211,14 +211,7 @@ impl ReconStore {
     ) -> (usize, bool) {
         let mut snapshot = self.snapshot.lock().unwrap();
         let mut endpoint_index = self.endpoint_index.lock().unwrap();
-        let found_before: usize = snapshot
-            .jobs
-            .iter()
-            .find(|item| item.id == job)
-            .map_or(0, |item| {
-                item.sources.iter().map(|source| source.discovered).sum()
-            });
-        let remaining = (limit != 0).then(|| limit.saturating_sub(found_before));
+        let remaining = (limit != 0).then(|| limit.saturating_sub(added_by(&snapshot, job)));
         let mut added = 0;
         let mut truncated = false;
         for finding in findings {
@@ -559,6 +552,7 @@ pub async fn list(
 
 pub async fn start(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(request): Json<StartRecon>,
 ) -> Result<Json<ReconJob>, ApiError> {
     let scope = validate(&request).map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
@@ -584,6 +578,9 @@ pub async fn start(
         ));
     }
     let upstream = session.runtime.upstream_proxy().await;
+    upstream
+        .check_destination(scope.target.host_str().unwrap_or_default())
+        .map_err(|refusal| api_error(StatusCode::BAD_REQUEST, &refusal.to_string()))?;
     let crawler = upstream
         .apply(
             reqwest::Client::builder()
@@ -643,6 +640,7 @@ pub async fn start(
         job.id,
         request,
         scope,
+        crate::agent::is_from_agent(&headers),
         crawler,
         provider,
         cancel.clone(),
@@ -689,6 +687,7 @@ async fn run(
     id: Uuid,
     request: StartRecon,
     scope: ReconScope,
+    by_agent: bool,
     crawler: reqwest::Client,
     provider: reqwest::Client,
     cancel: Arc<AtomicBool>,
@@ -748,7 +747,7 @@ async fn run(
             .recon
             .update_source(id, source, |s| s.status = "running".into());
         let report = if source == "crawler" {
-            crawl(&session, id, &request, &scope, &crawler, &cancel).await
+            crawl(&session, id, &request, &scope, by_agent, &crawler, &cancel).await
         } else {
             // A provider can have many completed pages before its final return.
             // Commit each batch before the next await so Stop cannot discard it.
@@ -876,6 +875,17 @@ fn checkpoint_provider_batch(
             .recon
             .merge_with_cancel(id, scope, source, findings.to_vec(), limit, Some(cancel));
     checkpoint_source_progress(session, id, source, report, added, truncated);
+}
+
+/// The endpoints a job has added, which its budget counts.
+fn added_by(snapshot: &ReconSnapshot, job: Uuid) -> usize {
+    snapshot
+        .jobs
+        .iter()
+        .find(|item| item.id == job)
+        .map_or(0, |item| {
+            item.sources.iter().map(|source| source.discovered).sum()
+        })
 }
 
 fn checkpoint_source_progress(
@@ -1165,6 +1175,9 @@ async fn crawl(
     id: Uuid,
     request: &StartRecon,
     scope: &ReconScope,
+    // The agent may send only where the session's Scope lets it, which is
+    // narrower than a target with its subdomains.
+    by_agent: bool,
     client: &reqwest::Client,
     cancel: &AtomicBool,
 ) -> SourceReport {
@@ -1180,6 +1193,8 @@ async fn crawl(
     // Deduplicate when scheduling, so repeated links cannot inflate an unlimited queue.
     let mut scheduled: HashSet<String> = queue.iter().map(|(url, _, _)| url.to_string()).collect();
     let mut seen = HashSet::new();
+    // Where each address that answered with a redirect sent the crawler.
+    let mut redirected: HashMap<String, String> = HashMap::new();
     let mut successful_responses = 0;
     while let Some((mut url, depth, redirects)) = queue.pop_front() {
         if cancel.load(Ordering::Acquire) {
@@ -1189,11 +1204,39 @@ async fn crawl(
         if !scope.contains(&url) || !seen.insert(url.to_string()) {
             continue;
         }
+        let blocked = session
+            .runtime
+            .upstream_proxy()
+            .await
+            .check_destination(url.host_str().unwrap_or_default())
+            .is_err();
+        let outside = by_agent
+            && crate::agent::is_out_of_scope(url.as_str(), &session.runtime.scope_lists().await);
+        if blocked || outside {
+            let warning = match blocked {
+                true => "An out-of-scope host was not requested: the session blocks those.",
+                false => "An out-of-scope host was not requested: the agent started this job.",
+            };
+            if !report.warnings.iter().any(|item| item == warning) {
+                report.warnings.push(warning.into());
+            }
+            continue;
+        }
         if request.max_requests != 0 && report.requests >= request.max_requests {
             report.truncated = true;
             report
                 .warnings
                 .push("Crawler request budget reached.".into());
+            break;
+        }
+        // What earlier sources added counts, but the target itself is read,
+        // wherever its redirects lead: they are the first ones asked for.
+        if request.max_endpoints != 0
+            && report.requests > redirects
+            && added_by(&session.recon.snapshot.lock().unwrap(), id) >= request.max_endpoints
+        {
+            report.truncated = true;
+            report.warnings.push("Endpoint budget reached.".into());
             break;
         }
         report.requests += 1;
@@ -1239,7 +1282,20 @@ async fn crawl(
                 if let Ok(mut next) = url.join(location) {
                     next.set_fragment(None);
                     let in_scope = scope.contains(&next);
-                    if in_scope && redirects < 5 {
+                    redirected.insert(url.to_string(), next.to_string());
+                    // Six addresses are as far as five hops go.
+                    let leads_back = std::iter::successors(Some(next.as_str()), |at| {
+                        redirected.get(*at).map(String::as_str)
+                    })
+                    .take(6)
+                    .any(|at| at == url.as_str());
+                    if leads_back {
+                        report.truncated = true;
+                        let warning = "A redirect led back to an address already requested, so its page was not seen. The crawler keeps no cookies.";
+                        if !report.warnings.iter().any(|item| item == warning) {
+                            report.warnings.push(warning.into());
+                        }
+                    } else if in_scope && redirects < 5 {
                         if scheduled.insert(next.to_string()) {
                             queue.push_front((next, depth, redirects + 1));
                         }
@@ -1750,6 +1806,7 @@ mod tests {
             id,
             request,
             scope,
+            false,
             client.clone(),
             client,
             cancel.clone(),
@@ -1925,6 +1982,7 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
@@ -1942,6 +2000,44 @@ mod tests {
         assert!(endpoints
             .iter()
             .any(|endpoint| endpoint.method == "POST" && endpoint.evidence[0].kind == "candidate"));
+
+        // The session's own Scope bounds a crawl too while it blocks.
+        session
+            .runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                excluded_scope_patterns: Some(vec!["127.0.0.1".into()]),
+                block_out_of_scope: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let blocked = crawl(
+            &session,
+            Uuid::new_v4(),
+            &request,
+            &scope,
+            false,
+            &client,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert_eq!(blocked.requests, 0);
+        assert!(blocked.warnings[0].contains("out-of-scope"));
+        // Nor does it for the agent, which Scope binds without that switch.
+        session
+            .runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                block_out_of_scope: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let id = Uuid::new_v4();
+        let bound = crawl(&session, id, &request, &scope, true, &client, &cancel).await;
+        assert_eq!(bound.requests, 0);
+        assert!(bound.warnings[0].contains("agent"));
+        assert_eq!(requested.lock().unwrap().len(), paths.len());
         server.abort();
         let _ = server.await;
         // The debounced writer may still own this isolated directory; unlike a
@@ -2002,6 +2098,7 @@ mod tests {
                 Uuid::new_v4(),
                 &request,
                 &validate(&request).unwrap(),
+                false,
                 &client,
                 &AtomicBool::new(false),
             )
@@ -2022,6 +2119,80 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    // Sites check for cookies this way, and a crawl keeps none: the page behind
+    // the check is never seen, so the crawl did not see the whole site.
+    #[tokio::test]
+    async fn a_redirect_that_leads_back_is_partial_and_one_to_a_known_page_is_not() {
+        use axum::{routing::get, Router};
+        let router = Router::new().fallback(get(|uri: axum::http::Uri| async move {
+            let page = |body: &'static str| (StatusCode::OK, "", body);
+            let (status, location, body) = match uri.to_string().as_str() {
+                "/same" => (StatusCode::FOUND, "/same", ""),
+                "/check" => (StatusCode::FOUND, "/check?cookie=1", ""),
+                "/check?cookie=1" => (StatusCode::FOUND, "/check", ""),
+                // Both are links before either is asked for.
+                "/links" => page("<a href='/there'>a</a><a href='/back'>b</a>"),
+                "/there" => (StatusCode::FOUND, "/back", ""),
+                "/back" => (StatusCode::FOUND, "/there", ""),
+                "/home" => page("<a href='/old'>old</a>"),
+                "/old" => (StatusCode::FOUND, "/home", ""),
+                _ => page(""),
+            };
+            (
+                status,
+                [
+                    (axum::http::header::LOCATION, location),
+                    (axum::http::header::CONTENT_TYPE, "text/html"),
+                ],
+                body,
+            )
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for (path, partial) in [
+            ("/same", true),
+            ("/check", true),
+            ("/links", true),
+            ("/home", false),
+        ] {
+            let dir = std::env::temp_dir().join(format!("sniper-recon-loop-{}", Uuid::new_v4()));
+            let (_, session) =
+                crate::session::SessionRegistry::load_or_create(&dir, 32, 32).unwrap();
+            let request: StartRecon = serde_json::from_value(serde_json::json!({
+                "session_id": session.id(), "target_url": format!("http://{address}{path}"),
+                "sources": ["crawler"]
+            }))
+            .unwrap();
+            let report = crawl(
+                &session,
+                Uuid::new_v4(),
+                &request,
+                &validate(&request).unwrap(),
+                false,
+                &client,
+                &AtomicBool::new(false),
+            )
+            .await;
+            assert_eq!(report.truncated, partial, "{path}");
+            assert_eq!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("led back")),
+                partial,
+                "{path}"
+            );
+        }
+        server.abort();
+        let _ = server.await;
     }
 
     async fn crawl_static_fixture(
@@ -2095,6 +2266,7 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
@@ -2703,6 +2875,7 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
@@ -2721,6 +2894,7 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
@@ -2738,6 +2912,7 @@ mod tests {
             Uuid::new_v4(),
             &request,
             &scope,
+            false,
             &client,
             &AtomicBool::new(false),
         )
@@ -2748,6 +2923,94 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("request budget")));
+        server.abort();
+        let _ = server.await;
+    }
+
+    // A calendar has a next page for ever, so a crawl that cannot store any
+    // more must not go on asking for it.
+    #[tokio::test]
+    async fn a_crawl_ends_when_its_endpoint_budget_is_full() {
+        use axum::{routing::get, Router};
+        let router = Router::new().fallback(get(|uri: axum::http::Uri| async move {
+            let body = match uri.path().trim_start_matches('/').parse::<usize>() {
+                Ok(page) if page < 3 => format!("<a href='/{}'>next</a>", page + 1),
+                _ => String::new(),
+            };
+            let status = match uri.path() {
+                "/start" => axum::http::StatusCode::FOUND,
+                _ => axum::http::StatusCode::OK,
+            };
+            let headers = [
+                (axum::http::header::CONTENT_TYPE, "text/html"),
+                (axum::http::header::LOCATION, "/0"),
+            ];
+            (status, headers, body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        // The site has six: its four pages, robots.txt and sitemap.xml.
+        // What an earlier source found counts, but the target itself is read.
+        // So is the page that the target leads to.
+        for (target, found, budget, requests, partial) in [
+            ("0", 0, 4, 3, true),
+            ("0", 0, 7, 6, false),
+            ("0", 4, 4, 1, true),
+            ("start", 4, 4, 2, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!("sniper-recon-budget-{}", Uuid::new_v4()));
+            let (_, session) =
+                crate::session::SessionRegistry::load_or_create(&dir, 32, 32).unwrap();
+            let request: StartRecon = serde_json::from_value(serde_json::json!({
+                "session_id": session.id(), "target_url": format!("http://{address}/{target}"),
+                "sources": ["wayback", "crawler"], "max_endpoints": budget,
+                "history_acknowledged": true
+            }))
+            .unwrap();
+            let id = Uuid::new_v4();
+            session.recon.snapshot.lock().unwrap().jobs.push(ReconJob {
+                id,
+                target_url: request.target_url.clone(),
+                status: "running".into(),
+                started_at: Utc::now(),
+                finished_at: None,
+                error: None,
+                sources: [("wayback", found), ("crawler", 0)]
+                    .map(|(source, discovered)| ReconSource {
+                        source: source.into(),
+                        status: "running".into(),
+                        requests: 0,
+                        discovered,
+                        truncated: false,
+                        warnings: vec![],
+                    })
+                    .into(),
+            });
+            let report = crawl(
+                &session,
+                id,
+                &request,
+                &validate(&request).unwrap(),
+                false,
+                &client,
+                &AtomicBool::new(false),
+            )
+            .await;
+            assert_eq!((report.requests, report.truncated), (requests, partial));
+            assert_eq!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == "Endpoint budget reached."),
+                partial
+            );
+        }
         server.abort();
         let _ = server.await;
     }
@@ -2788,7 +3051,9 @@ mod tests {
             "session_id": first.id(), "target_url": "http://127.0.0.1:1/", "sources": ["crawler"], "max_requests": 1
         })).unwrap();
         let start_state = state.clone();
-        let starting = tokio::spawn(async move { start(State(start_state), Json(request)).await });
+        let starting = tokio::spawn(async move {
+            start(State(start_state), HeaderMap::new(), Json(request)).await
+        });
         let switch_state = state.clone();
         let switching = tokio::spawn(async move { switch_state.activate_session(second.id).await });
         drop(held);

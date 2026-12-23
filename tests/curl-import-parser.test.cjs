@@ -187,14 +187,69 @@ for (const option of ["-H 'X-Empty;'", "-H'X-Empty;'", "--header 'X-Empty;'", "-
   });
 }
 
-test('unsupported colon-only header suppression stays explicit without creating a tab', () => {
+// curl leaves out what it would add itself; Sniper adds the same for a body.
+test('a header with a colon and no value takes the default away, and Host stays', () => {
+  const { c } = fixture();
+  const url = 'curl https://example.com/synthetic';
+  assert.deepEqual(headers(parsed(c, `${url} -d a=1 -H 'Content-Type:' -H 'Expect:'`), 'content-type'), []);
+  assert.equal(parsed(c, `${url} -d a=1 -H 'Expect:'`).headers.some(h => h.name === 'Expect'), false);
+  const json = parsed(c, `${url} --json '{}' --header='Content-Type:' -H 'Accept: '`);
+  assert.deepEqual([headers(json, 'content-type'), headers(json, 'accept')], [[], []]);
   const f = fixture(); f.c.openCurlImportModal();
-  for (const option of ["-H 'X-Empty:'", "-H 'Accept: '", "--header='Content-Type:'", "-H 'Host:'"]) {
-    f.importText(`curl https://example.com/synthetic --json '{}' ${option}`);
-    assert.equal(f.state.replayTabs.length, 0);
-    assert.equal(f.modal.classList.contains('hidden'), false);
-    assert.match(f.toasts.at(-1)?.[0] || '', /header suppression.*not supported/i);
+  f.importText(`${url} -H 'Host:'`);
+  assert.equal(f.state.replayTabs.length, 0);
+  assert.match(f.toasts.at(-1)?.[0] || '', /Host/);
+});
+
+// Each of these was imported as another request, without a word.
+test('joined short options are read as curl reads them', () => {
+  const { c } = fixture();
+  const at = 'https://example.com/item/1';
+  for (const [command, method, body] of [
+    [`-sXDELETE ${at}`, 'DELETE', ''], [`${at} -sX DELETE`, 'DELETE', ''], [`-skX POST ${at}`, 'POST', ''],
+    [`${at} -sd a=1`, 'POST', 'a=1'], [`${at} -sSLda=1`, 'POST', 'a=1'], [`-isI ${at}`, 'HEAD', ''],
+  ]) {
+    const result = parsed(c, `curl ${command}`);
+    assert.deepEqual([result.method, result.path, result.body, result.notice], [method, '/item/1', body, ''], command);
   }
+  assert.deepEqual(headers(parsed(c, `curl ${at} -sH '-X: 1'`), '-x'), ['1'], 'a value is not read as options');
+});
+
+test('options that curl puts in the request are imported, and the rest are named', () => {
+  const { c } = fixture();
+  const at = 'https://example.com/me';
+  assert.equal(parsed(c, `curl ${at} --data-ascii a=1`).body, 'a=1');
+  assert.deepEqual(headers(parsed(c, `curl ${at} --oauth2-bearer TOKEN`), 'authorization'), ['Bearer TOKEN']);
+  assert.deepEqual(headers(parsed(c, `curl ${at} -r 0-9`), 'range'), ['bytes=0-9']);
+  const quiet = parsed(c, `curl -w '%{http_code}' -x '' -D - --retry 3 --noproxy '*' --max-time 5 -4 --fail ${at}`);
+  assert.deepEqual([quiet.path, quiet.notice], ['/me', '']);
+  const named = parsed(c, `curl --digest -K settings.txt ${at} --brand-new -b cookies.txt https://example.com/other`);
+  assert.equal(named.path, '/me');
+  assert.deepEqual(headers(named, 'cookie'), []);
+  assert.equal(named.notice, 'Not imported: --digest, -K, --brand-new, -b cookies.txt, https://example.com/other');
+  const first = parsed(c, `curl ${at} --next -X DELETE https://example.com/other`);
+  assert.deepEqual([first.method, first.path, first.notice], ['GET', '/me', 'Not imported: --next']);
+});
+
+test('a sign-in comes from the URL too, and an own Authorization header wins', () => {
+  const { c } = fixture();
+  const basic = text => [`Basic ${Buffer.from(text).toString('base64')}`];
+  assert.deepEqual(headers(parsed(c, "curl 'https://us%40er:pa%20ss@example.com/x'"), 'authorization'), basic('us@er:pa ss'));
+  assert.equal(parsed(c, "curl 'https://user:pass@example.com/x'").host, 'example.com');
+  assert.deepEqual(headers(parsed(c, "curl -u a:b -u c:d 'https://e:f@example.com/x'"), 'authorization'), basic('c:d'));
+  assert.deepEqual(headers(parsed(c, "curl -u 'é:b' https://example.com/x"), 'authorization'), basic('é:b'));
+  assert.deepEqual(headers(parsed(c, "curl -u a:b https://example.com/x -H 'authorization: mine'"), 'authorization'), ['mine']);
+});
+
+test('the URL keeps the characters that curl sends as they are', () => {
+  const { c } = fixture();
+  for (const [url, path] of [
+    [`https://example.com/item?id=1'<">`, `/item?id=1'<">`], ['https://example.com/a\\b', '/a\\b'],
+    ['https://example.com/a/../b/./c?next=/../d', '/b/c?next=/../d'], ['https://example.com/a/%2e%2E/', '/'],
+    ['https://example.com/a/..', '/'], ['https://example.com', '/'], ['https://example.com/한 글', '/%ED%95%9C%20%EA%B8%80'],
+  ]) assert.equal(parsed(c, `curl ${c.shellQuote(url)}`).path, path, url);
+  const bare = parsed(c, 'curl localhost:8080/x');
+  assert.deepEqual([bare.scheme, bare.host, bare.path], ['http', 'localhost:8080', '/x'], 'curl takes http without a scheme');
 });
 
 test('empty-field support does not accept malformed or file-backed header arguments', () => {
@@ -271,4 +326,20 @@ test('-F sets POST unless a method is given, keeps a given Content-Type and refu
   assert.equal(parsed(c, 'curl https://example.com/upload -F a=b').notice, '');
   assert.ok(c.parseCurlCommand('curl https://example.com/upload -d x=1 -F a=b').error);
   assert.ok(c.parseCurlCommand('curl https://example.com/upload -I -F a=b').error, 'curl refuses HEAD with a form');
+});
+
+test('credentials in the URL with a bare % are taken as curl takes them', () => {
+  const { c } = fixture();
+  const basic = (command) => atob(headers(parsed(c, command), 'authorization')[0].split(' ')[1]);
+  assert.equal(basic("curl 'https://user:50%off@example.com/'"), 'user:50%off');
+  assert.equal(basic("curl 'https://user:a%40b%zz@example.com/'"), 'user:a@b%zz');
+});
+
+test('a second URL is named, whichever way the two are given', () => {
+  const { c } = fixture();
+  for (const command of ['curl https://example.com/a --url https://example.com/b', 'curl --url https://example.com/a --url https://example.com/b', 'curl https://example.com/a https://example.com/b']) {
+    const result = parsed(c, command);
+    assert.equal(result.path, '/a', command);
+    assert.match(result.notice, /https:\/\/example\.com\/b/, command);
+  }
 });

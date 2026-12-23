@@ -22,7 +22,7 @@ function fixture(kind) {
     matchReplaceAnnotationNote: input(''), matchReplaceAnnotationColor: input(''), matchReplaceRegex: { checked: false }, matchReplaceCaseSensitive: { checked: false } };
   const context = loadFunctions(['currentSessionId', 'expectedActiveSessionIdForWrite', 'sessionWritePath',
     'sessionQueryPath', 'saveTargetScope', 'postRuntimeSettings', 'saveMatchReplaceRules', 'formatScopePatternsText', 'jsonArray',
-    'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'getSelectedMatchReplaceRule', 'flushTargetScopeDraft', 'flushMatchReplaceDraft',
+    'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'getSelectedMatchReplaceRule', 'flushTargetScopeDraft', 'flushMatchReplaceDraft',
     'loadTargetSiteMap', 'syncTargetScopeDraft', 'deleteSelectedMatchReplaceRule', 'canLeaveSessionAfterDraftPreflight',
     'preserveActiveHttpReplayDraftBeforeSessionChange', 'getRenderedHttpReplayDraftOwner', 'saveMatchReplaceSwitch',
     'matchReplaceRuleUnsaved'], {
@@ -51,6 +51,12 @@ function fixture(kind) {
     ? { scope_patterns: ['example.com'], excluded_scope_patterns: [], http_capture_enabled: true } : [{ ...rule }]) });
   return { context, state, els, requests, toasts, renders, rule, edit, draft, dirty, save, flush, success };
 }
+test('a refused scope save says why and keeps the text', async () => {
+  const f = fixture('scope'), saving = f.save();
+  f.requests[0].resolve({ ok: false, status: 400, error: new Error('scope pattern list cannot exceed 500 entries') });
+  await assert.rejects(saving, /cannot exceed 500 entries/);
+  assert.equal(f.draft(), 'example.com'); assert.equal(f.dirty(), true);
+});
 for (const kind of ['scope', 'rules']) {
   const original = kind === 'scope' ? 'example.com' : false, newer = kind === 'scope' ? 'new.example.com' : true;
   for (const mode of ['edit', 'edit then revert', 'same-ID generation', 'different owner', 'programmatic model']) {

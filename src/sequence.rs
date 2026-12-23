@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     error::Error as StdError,
     fmt,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Weak},
 };
 
 use anyhow::{anyhow, Result};
@@ -13,7 +13,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::{
-    event_log::{EventLevel, EventLogEntry},
+    event_log::{count_of, EventLevel, EventLogEntry},
     model::{EditableRequest, RequestTargetOverride},
     proxy,
     session::SessionContext,
@@ -68,6 +68,15 @@ pub struct ExtractionRule {
     pub pattern: String,
     #[serde(default = "default_group")]
     pub group: usize,
+}
+
+/// The header a rule names, and the regex after its colon. Without one the
+/// rule takes the whole value.
+pub fn header_pattern(pattern: &str) -> (&str, Option<&str>) {
+    match pattern.split_once(':') {
+        Some((name, regex)) => (name, Some(regex.trim_start())),
+        None => (pattern, None),
+    }
 }
 
 fn default_group() -> usize {
@@ -385,7 +394,7 @@ fn substitute_variables_bounded(
         output.push_str(literal);
 
         let replacement = variables
-            .get(&captures[1])
+            .get(captures[1].trim())
             .map(String::as_str)
             .unwrap_or(whole.as_str());
         if replacement.len() > *remaining {
@@ -551,41 +560,43 @@ fn extract_from_response(
                 rule.variable_name
             ));
         }
-        let source_text = match rule.source {
-            ExtractionSource::ResponseBody => response_body.to_string(),
-            ExtractionSource::ResponseHeader => response_headers
+        let taken = |pattern: &str, texts: &[&str], from: &str| {
+            let regex = Regex::new(pattern).map_err(|error| {
+                anyhow!(
+                    "Extraction {} has invalid regex {pattern}: {error}",
+                    rule.variable_name
+                )
+            })?;
+            texts
                 .iter()
-                .find(|h| h.name.eq_ignore_ascii_case(&rule.pattern))
-                .map(|h| h.value.clone())
+                .find_map(|text| Some(regex.captures(text)?.get(rule.group)?.as_str().to_string()))
                 .ok_or_else(|| {
                     anyhow!(
-                        "Extraction {} could not find response header {}",
-                        rule.variable_name,
-                        rule.pattern
+                        "Extraction {} did not match response {from}",
+                        rule.variable_name
                     )
-                })?,
+                })
         };
-
         let value = match rule.source {
-            ExtractionSource::ResponseHeader => source_text,
-            ExtractionSource::ResponseBody => {
-                let regex = Regex::new(&rule.pattern).map_err(|error| {
-                    anyhow!(
-                        "Extraction {} has invalid regex {}: {}",
-                        rule.variable_name,
-                        rule.pattern,
-                        error
-                    )
-                })?;
-                regex
-                    .captures(&source_text)
-                    .and_then(|caps| caps.get(rule.group).map(|m| m.as_str().to_string()))
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Extraction {} did not match response body",
+            ExtractionSource::ResponseBody => taken(&rule.pattern, &[response_body], "body")?,
+            ExtractionSource::ResponseHeader => {
+                let (name, regex) = header_pattern(&rule.pattern);
+                let values: Vec<_> = response_headers
+                    .iter()
+                    .filter(|header| header.name.eq_ignore_ascii_case(name))
+                    .map(|header| header.value.as_str())
+                    .collect();
+                match (values.first(), regex) {
+                    (None, _) => {
+                        return Err(anyhow!(
+                            "Extraction {} could not find response header {name}",
                             rule.variable_name
-                        )
-                    })?
+                        ))
+                    }
+                    (Some(value), None) => value.to_string(),
+                    // Each cookie comes in a Set-Cookie header of its own.
+                    (_, Some(regex)) => taken(regex, &values, &format!("header {name}"))?,
+                }
             }
         };
 
@@ -595,15 +606,43 @@ fn extract_from_response(
                 rule.variable_name
             ));
         }
-        extracted.insert(rule.variable_name.clone(), value);
+        extracted.insert(rule.variable_name.trim().to_string(), value);
     }
     Ok(extracted)
 }
 
+/// A variable of this sequence that `request` uses and no step has set yet. A
+/// name that no step takes stays as written: `{{7*7}}` can be what is tested.
+fn unset_variable<'a>(
+    request: &'a EditableRequest,
+    definition: &SequenceDefinition,
+    variables: &HashMap<String, String>,
+) -> Option<&'a str> {
+    let texts = [&request.host, &request.path, &request.body];
+    let headers = request.headers.iter().map(|header| &header.value);
+    texts
+        .into_iter()
+        .chain(headers)
+        .flat_map(|text| SEQUENCE_VARIABLE_REGEX.captures_iter(text))
+        .filter_map(|captures| Some(captures.get(1)?.as_str().trim()))
+        .find(|name| {
+            !variables.contains_key(*name)
+                && definition
+                    .steps
+                    .iter()
+                    .flat_map(|step| &step.extractions)
+                    .any(|rule| rule.variable_name.trim() == *name)
+        })
+}
+
+/// `agent` is the token of the run that asked. Each request stays where the
+/// agent asked to send it then, and none follows once the run may not send.
 pub async fn run_sequence(
     state: Arc<AppState>,
     session: Arc<SessionContext>,
     definition: SequenceDefinition,
+    agent: Option<&str>,
+    caller: Option<Weak<()>>,
 ) -> Result<SequenceRunRecord> {
     if definition.steps.is_empty() {
         return Err(anyhow!("Sequence has no steps"));
@@ -622,14 +661,35 @@ pub async fn run_sequence(
             "sequence",
             "Sequence started",
             format!(
-                "Running \"{}\" with {} step(s)",
+                "Running \"{}\" with {}",
                 definition.name,
-                definition.steps.len()
+                count_of(definition.steps.len(), "step")
             ),
         )
         .await;
 
     for step in &definition.steps {
+        let stopped = if agent.is_some_and(|token| !state.agents.may_send(token)) {
+            Some("The person stopped the agent.".to_string())
+        } else if caller.as_ref().is_some_and(|it| it.strong_count() == 0) {
+            Some("The run ended here: the program or window that started it went away.".to_string())
+        } else {
+            unset_variable(&step.request, &definition, &variables)
+                .map(|name| format!("Not sent: no earlier step sets {{{{{name}}}}}."))
+        };
+        if let Some(reason) = stopped {
+            step_results.push(StepResult {
+                step_id: step.id,
+                label: step.label.clone(),
+                transaction_id: None,
+                status: None,
+                duration_ms: None,
+                extracted: HashMap::new(),
+                error: Some(reason),
+            });
+            failed = true;
+            break;
+        }
         let request = match apply_variables_to_request(&step.request, &variables) {
             Ok(request) => request,
             Err(error) => {
@@ -706,7 +766,9 @@ pub async fn run_sequence(
             step.target.clone(),
             step.source_transaction_id,
             step.http_version.clone(),
-            proxy::SentFrom::Replay,
+            proxy::SentFrom::Sequence {
+                by_agent: agent.is_some(),
+            },
         )
         .await
         {
@@ -808,21 +870,32 @@ pub async fn run_sequence(
         step_results,
     };
 
-    let _mutation_guard = session.mutation_guard().await;
-    let (completed_event, evicted_events) = session
-        .event_log
-        .push_with_evicted(
-            EventLevel::Info,
-            "sequence",
-            "Sequence completed",
+    let (level, title, message) = if failed {
+        (
+            EventLevel::Warn,
+            "Sequence failed",
             format!(
-                "\"{}\" finished with status {:?} ({}/{} steps)",
+                "\"{}\" stopped at step {} of {}",
                 definition.name,
-                record.status,
                 record.step_results.len(),
                 definition.steps.len()
             ),
         )
+    } else {
+        (
+            EventLevel::Info,
+            "Sequence completed",
+            format!(
+                "\"{}\" ran {}",
+                definition.name,
+                count_of(definition.steps.len(), "step")
+            ),
+        )
+    };
+    let _mutation_guard = session.mutation_guard().await;
+    let (completed_event, evicted_events) = session
+        .event_log
+        .push_with_evicted(level, "sequence", title, message)
         .await;
     let evicted_runs = session.sequence.insert_run(record.clone()).await;
     if let Err(error) = state.persist_session_state_mutation_locked(&session).await {
@@ -1144,6 +1217,21 @@ mod tests {
     }
 
     #[test]
+    fn spaces_around_a_variable_name_do_not_count() {
+        let rule = ExtractionRule {
+            variable_name: "token ".to_string(),
+            source: ExtractionSource::ResponseBody,
+            pattern: "token=(.+)".to_string(),
+            group: 1,
+        };
+        let variables = extract_from_response(&[rule], "token=abc", &[], false).unwrap();
+        assert_eq!(
+            substitute_variables("{{token}} {{ token }} {{7*7}}", &variables),
+            "abc abc {{7*7}}"
+        );
+    }
+
+    #[test]
     fn sequence_variables_normalize_content_length_after_body_expansion() {
         let request = EditableRequest {
             scheme: "https".to_string(),
@@ -1323,6 +1411,32 @@ mod tests {
         assert!(error.to_string().contains("could not find response header"));
     }
 
+    #[test]
+    fn a_regex_takes_one_cookie_out_of_the_set_cookie_headers() {
+        let mut rules = vec![ExtractionRule {
+            variable_name: "sid".to_string(),
+            source: ExtractionSource::ResponseHeader,
+            pattern: "set-cookie: sid=([^;]+)".to_string(),
+            group: 1,
+        }];
+        let cookie = |value: &str| HeaderRecord {
+            name: "Set-Cookie".to_string(),
+            value: value.to_string(),
+        };
+        let headers = [
+            cookie("theme=dark; Path=/"),
+            cookie("sid=abc; HttpOnly; Path=/"),
+        ];
+        let extracted = extract_from_response(&rules, "", &headers, false).unwrap();
+        assert_eq!(extracted["sid"], "abc");
+
+        rules[0].pattern = "set-cookie: token=([^;]+)".to_string();
+        let error = extract_from_response(&rules, "", &headers, false).unwrap_err();
+        assert!(error.to_string().contains("did not match"), "{error}");
+        // What the header holds stays out of the error, which the log keeps.
+        assert!(!error.to_string().contains("abc"), "{error}");
+    }
+
     #[tokio::test]
     async fn variable_substitution_revalidates_request_before_replay() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1408,7 +1522,7 @@ mod tests {
             ],
         };
 
-        let run = run_sequence(state, session.clone(), definition)
+        let run = run_sequence(state, session.clone(), definition, None, None)
             .await
             .unwrap();
 
@@ -1426,20 +1540,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn variable_substitution_revalidates_target_override_before_replay() {
+    async fn a_step_whose_variable_a_later_step_takes_is_not_sent() {
+        let config = AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 32,
+            max_transaction_entries: 32,
+            body_preview_bytes: 4096,
+            data_dir: std::env::temp_dir()
+                .join(format!("sniper-sequence-variable-order-{}", Uuid::new_v4())),
+        };
+        let data_dir = config.data_dir.clone();
+        let state = Arc::new(AppState::new(config).unwrap());
+        let session = state.session().await;
+        let step = |label: &str, path: &str, extractions| SequenceStep {
+            id: Uuid::new_v4(),
+            label: label.to_string(),
+            request: EditableRequest {
+                scheme: "http".to_string(),
+                host: "127.0.0.1:9".to_string(),
+                method: "GET".to_string(),
+                path: path.to_string(),
+                headers: Vec::new(),
+                body: String::new(),
+                body_encoding: BodyEncoding::Utf8,
+                preview_truncated: false,
+            },
+            source_transaction_id: None,
+            http_version: None,
+            target: None,
+            request_text: None,
+            request_parse_error: None,
+            extractions,
+        };
+        let definition = SequenceDefinition {
+            id: Uuid::new_v4(),
+            name: "Wrong order".to_string(),
+            steps: vec![
+                step("account", "/account?t={{token}}", Vec::new()),
+                step(
+                    "login",
+                    "/login",
+                    vec![ExtractionRule {
+                        variable_name: "token".to_string(),
+                        source: ExtractionSource::ResponseBody,
+                        pattern: "token=(.+)".to_string(),
+                        group: 1,
+                    }],
+                ),
+            ],
+        };
+
+        let run = run_sequence(state, session.clone(), definition, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(run.status, SequenceRunStatus::Failed);
+        assert_eq!(run.step_results.len(), 1);
+        assert_eq!(
+            run.step_results[0].error.as_deref(),
+            Some("Not sent: no earlier step sets {{token}}.")
+        );
+        assert!(session.store.snapshot(Some(10)).await.is_empty());
+        let events = session.event_log.snapshot(None).await;
+        assert!(
+            events.iter().any(|event| event.title == "Sequence failed"
+                && event.message == "\"Wrong order\" stopped at step 1 of 2"),
+            "{events:?}"
+        );
+        assert!(!events
+            .iter()
+            .any(|event| event.title == "Sequence completed"));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_variable_can_make_the_host_an_address_the_target_is_not() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         let upstream_handle = tokio::spawn(async move {
-            let (mut stream, _) = upstream.accept().await.unwrap();
-            let mut buffer = [0u8; 1024];
-            let _ = stream.read(&mut buffer).await.unwrap();
-            let body = b"host=127.0.0.1";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                String::from_utf8_lossy(body)
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            let mut received = String::new();
+            for _ in 0..2 {
+                let (mut stream, _) = upstream.accept().await.unwrap();
+                let mut buffer = [0u8; 1024];
+                let read = stream.read(&mut buffer).await.unwrap();
+                received = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let body = "host=192.0.2.1";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            received
         });
         let config = AppConfig {
             proxy_addr: "127.0.0.1:0".parse().unwrap(),
@@ -1504,8 +1697,8 @@ mod tests {
                     http_version: None,
                     target: Some(crate::model::RequestTargetOverride {
                         scheme: "http".to_string(),
-                        host: "example.test".to_string(),
-                        port: "80".to_string(),
+                        host: upstream_addr.ip().to_string(),
+                        port: upstream_addr.port().to_string(),
                     }),
                     request_text: None,
                     request_parse_error: None,
@@ -1514,20 +1707,15 @@ mod tests {
             ],
         };
 
-        let run = run_sequence(state, session.clone(), definition)
+        let run = run_sequence(state, session.clone(), definition, None, None)
             .await
             .unwrap();
 
-        assert_eq!(run.status, SequenceRunStatus::Failed);
-        assert_eq!(run.step_results.len(), 2);
-        assert!(run.step_results[1]
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("request host is an IP address"));
-        assert_eq!(session.store.snapshot(Some(10)).await.len(), 1);
+        assert_eq!(run.status, SequenceRunStatus::Completed, "{run:?}");
+        assert_eq!(session.store.snapshot(Some(10)).await.len(), 2);
 
-        upstream_handle.await.unwrap();
+        let received = upstream_handle.await.unwrap();
+        assert!(received.contains("\r\nhost: 192.0.2.1\r\n"), "{received}");
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -1583,7 +1771,7 @@ mod tests {
             }],
         };
 
-        let run = run_sequence(state, session.clone(), definition)
+        let run = run_sequence(state, session.clone(), definition, None, None)
             .await
             .unwrap();
         assert_eq!(run.status, SequenceRunStatus::Failed);
@@ -1643,7 +1831,7 @@ mod tests {
             }],
         };
 
-        let run = run_sequence(state, session.clone(), definition)
+        let run = run_sequence(state, session.clone(), definition, None, None)
             .await
             .unwrap();
 
@@ -1716,7 +1904,7 @@ mod tests {
         std::fs::remove_file(&registry_path).unwrap();
         std::fs::create_dir(&registry_path).unwrap();
 
-        let error = run_sequence(state.clone(), session.clone(), definition)
+        let error = run_sequence(state.clone(), session.clone(), definition, None, None)
             .await
             .unwrap_err();
 

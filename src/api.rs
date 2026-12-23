@@ -35,15 +35,21 @@ use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::{
+    agent::{
+        self,
+        acts::{read_act, Act},
+        is_from_agent, About, Answer, Changes, Choice, Installed, Job, Mode, Outgoing, Place, Step,
+        RUN_HEADER,
+    },
     browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest},
     config::{StartupSettingsUpdate, StartupSettingsView},
-    event_log::{EventLevel, EventLogEntry},
+    event_log::{count_of, EventLevel, EventLogEntry},
     fuzzer::{self, FuzzerAttackPayload},
     history_selection::{selection_token, HistorySelection},
     match_replace::{MatchReplaceRule, MatchReplaceRulesPayload},
     model::{BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, RequestTargetOverride},
     proxy,
-    runtime::RuntimeSettingsUpdate,
+    runtime::{RuntimeSettingsSnapshot, RuntimeSettingsUpdate},
     runtime_state::{self, RuntimeStateSnapshot},
     scanner::{scanner_config_token, validate_scanner_config, ScannerConfigSnapshot},
     sequence::{self, SequenceDefinition},
@@ -446,6 +452,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/decoder/*path", get(decoder_asset))
         .route("/app.js", get(app_js))
         .route("/tcp-capture.js", get(tcp_capture_js))
+        .route("/agent.js", get(agent_js))
         .route("/fuzzer-workflow.js", get(fuzzer_workflow_js))
         .route("/grpc-envelope.js", get(grpc_envelope_js))
         .route("/cbor-reader.js", get(cbor_reader_js))
@@ -589,7 +596,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             "/api/match-replace",
             get(list_match_replace_rules).post(update_match_replace_rules),
         )
-        .route("/api/findings", get(list_findings))
+        .route("/api/findings", get(list_findings).post(add_finding))
         .route("/api/findings/count", get(count_findings))
         .route("/api/findings/:id", get(get_finding))
         .route("/api/findings/clear", post(clear_findings))
@@ -721,7 +728,22 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/replay/ws-snapshot/:id", get(ws_replay_snapshot))
         .route("/api/replay/ws-frames/:id", get(ws_replay_frames))
         .route("/api/events", get(events))
+        .route("/api/agent", get(list_agents))
+        .route("/api/agent/message", post(message_agent))
+        .route("/api/agent/choice", post(choose_agent))
+        .route("/api/agent/settings", post(set_agent_settings))
+        .route("/api/agent/answer", post(answer_agent))
+        .route("/api/agent/stop", post(stop_agent))
+        .route("/api/agent/new", post(new_agent_conversation))
+        .route("/api/agent/ask", post(agent_ask))
+        .route("/api/agent/step", post(agent_step))
+        .route("/api/agent/hidden", post(agent_hidden))
+        .route("/api/agent/refused/:call", get(agent_refused))
         .fallback(any(spa_or_api_not_found))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            agent_run_guard,
+        ))
         .layer(middleware::from_fn(local_api_write_guard))
         .layer(middleware::from_fn_with_state(
             access_control,
@@ -869,6 +891,168 @@ async fn local_api_write_guard(request: Request, next: Next) -> Response {
         }
     }
     next.run(request).await
+}
+
+/// The run a call comes from, as `sniper-cli mcp` names it.
+fn agent_token(headers: &HeaderMap) -> Option<&str> {
+    headers.get(RUN_HEADER)?.to_str().ok()
+}
+
+/// Holds a run of the agent to what the person lets it do. A run that was
+/// stopped does nothing, not even read.
+async fn agent_run_guard(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(token) = request.headers().get(RUN_HEADER) else {
+        return next.run(request).await;
+    };
+    let token = token.to_str().unwrap_or_default().to_string();
+    let Some(session) = state.agents.session_of(&token) else {
+        return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
+    };
+    let reads = matches!(*request.method(), Method::GET | Method::HEAD);
+    // These are the tools' own, and look at the call themselves.
+    let own = matches!(
+        request.uri().path(),
+        "/api/agent/ask"
+            | "/api/agent/step"
+            | "/api/agent/hidden"
+            | "/api/replay/send"
+            | "/api/workspace-state"
+            | "/api/findings"
+    );
+    if reads || own {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, 64 * 1024 * 1024).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let act = match allow_act(&state, &token, session, &parts, &body).await {
+        Ok(act) => act,
+        Err(why) => {
+            let call = parts.headers.get(crate::agent::CALL_HEADER);
+            if let Some(call) = call.and_then(|call| call.to_str().ok()) {
+                state.agents.refused(&token, call, &why);
+            }
+            return (StatusCode::FORBIDDEN, why).into_response();
+        }
+    };
+    let starts: Option<fn(Uuid) -> Job> = match parts.uri.path() {
+        "/api/fuzzer/attacks" => Some(Job::Attack),
+        "/api/templates/scans" => Some(Job::Scan),
+        "/api/recon/jobs" => Some(Job::Recon),
+        _ => None,
+    };
+    let mut response = next.run(Request::from_parts(parts, body.into())).await;
+    if response.status().is_success() && !act.done.is_empty() {
+        let mut item_id = act.item_id;
+        if let Some(job) = starts {
+            // Its id is in the answer alone.
+            let (parts, body) = response.into_parts();
+            let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            let answer: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            if let Some(id) = answer["id"].as_str().and_then(|id| id.parse().ok()) {
+                let job = job(id);
+                if matches!(job, Job::Attack(_)) {
+                    item_id = Some(id);
+                }
+                // The person stopped the run while this began.
+                if !state.agents.started(&token, job) {
+                    end_jobs(&state, session, vec![job]).await;
+                }
+            }
+            response = Response::from_parts(parts, body.into());
+        }
+        let step = Step {
+            text: act.done,
+            record_id: act.record_id,
+            screen: act.screen.map(str::to_string),
+            item_id,
+            ..Step::default()
+        };
+        state.agents.step(&token, step);
+    }
+    response
+}
+
+/// Comes back once a write of the agent may be made, with what it does. The
+/// error is for the agent.
+async fn allow_act(
+    state: &Arc<AppState>,
+    token: &str,
+    session: Uuid,
+    parts: &axum::http::request::Parts,
+    body: &[u8],
+) -> std::result::Result<Act, String> {
+    let path = parts.uri.path();
+    let mut fields = match body {
+        [] => serde_json::Value::Null,
+        body => serde_json::from_slice(body).map_err(|error| error.to_string())?,
+    };
+    let query = parts.uri.query().unwrap_or_default();
+    // The one write whose query changes what it does, which its card must say.
+    // The route reads no body.
+    if path.ends_with("/activate") {
+        let forced = |(name, value): (std::borrow::Cow<str>, std::borrow::Cow<str>)| {
+            name == "force" && value != "false"
+        };
+        let force = url::form_urlencoded::parse(query.as_bytes()).any(forced);
+        fields = serde_json::json!({ "force": force });
+    }
+    let mut named: Vec<_> = url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(name, _)| name == "session_id")
+        .map(|(_, id)| id.into_owned())
+        .collect();
+    named.extend(fields["session_id"].as_str().map(str::to_string));
+    // A write that names no session goes to the one the proxy records into.
+    let of_no_session = ["/api/sessions", "/api/session-groups/"]
+        .iter()
+        .any(|start| path.starts_with(start))
+        || matches!(
+            path,
+            "/api/browser/preference"
+                | "/api/browser/share-sign-ins"
+                | "/api/templates/passive"
+                | "/api/templates/auto/templates"
+        );
+    if named.iter().any(|id| Uuid::parse_str(id) != Ok(session))
+        || (named.is_empty() && !of_no_session)
+    {
+        return Err("The agent changes only the session it works in.".to_string());
+    }
+    let look = || async {
+        let context = resolve_session_for_required_id(state, Some(session))
+            .await
+            .map_err(|_| "This session is gone.".to_string())?;
+        let act = read_act(state, &context, &parts.method, path, &fields).await?;
+        Ok::<_, String>((act, context.runtime.scope_lists().await, context))
+    };
+    let (act, scope, context) = look().await?;
+    for to in &act.sends {
+        proxy::check_agent_target(state, None, &to.request, to.target.as_ref())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    // Not held while the person thinks.
+    drop(context);
+    let grant = state.agents.allow(token, &act, &scope).await?;
+    let (now, scope, context) = look().await?;
+    if now != act {
+        return Err("It changed while the person looked at it. Ask again.".to_string());
+    }
+    state.agents.take_allowance(token, grant, &act, &scope)?;
+    // Looking a name up tells it to others, so not before this.
+    for to in &act.sends {
+        proxy::check_agent_target(state, Some(&context), &to.request, to.target.as_ref())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(act)
 }
 
 async fn spa_or_api_not_found(request: Request) -> Response {
@@ -1036,6 +1220,7 @@ struct TransactionQuery {
     limit: Option<usize>,
     offset: Option<usize>,
     before_sequence: Option<u64>,
+    after_sequence: Option<u64>,
     sort_key: Option<String>,
     sort_direction: Option<String>,
     in_scope_only: Option<bool>,
@@ -1136,6 +1321,7 @@ fn transaction_list_filters(
         limit: query.limit,
         offset: query.offset,
         before_sequence: query.before_sequence,
+        after_sequence: query.after_sequence,
         sort_key: query.sort_key,
         sort_direction: normalize_sort_direction(query.sort_direction.as_deref()),
         scope_patterns,
@@ -1280,12 +1466,17 @@ fn validate_transaction_sort_key(sort_key: Option<&str>) -> std::result::Result<
 }
 
 fn validate_transaction_cursor_sort(query: &TransactionQuery) -> std::result::Result<(), String> {
-    if query.before_sequence.is_none() {
-        return Ok(());
-    }
+    let cursor = match (query.before_sequence, query.after_sequence) {
+        (None, None) => return Ok(()),
+        (Some(_), Some(_)) => {
+            return Err("before_sequence cannot be combined with after_sequence".to_string())
+        }
+        (Some(_), None) => "before_sequence",
+        (None, Some(_)) => "after_sequence",
+    };
 
     if query.offset.is_some() {
-        return Err("before_sequence cannot be combined with offset".to_string());
+        return Err(format!("{cursor} cannot be combined with offset"));
     }
 
     let sort_key = query
@@ -1297,7 +1488,9 @@ fn validate_transaction_cursor_sort(query: &TransactionQuery) -> std::result::Re
     let sort_direction = normalize_sort_direction(query.sort_direction.as_deref())
         .unwrap_or_else(|| "desc".to_string());
     if sort_key != "index" || sort_direction != "desc" {
-        return Err("before_sequence requires sort_key=index and sort_direction=desc".to_string());
+        return Err(format!(
+            "{cursor} requires sort_key=index and sort_direction=desc"
+        ));
     }
 
     Ok(())
@@ -1393,7 +1586,9 @@ fn validate_editable_request_with(
     for header in &request.headers {
         validate_editable_header(header)?;
     }
-    validate_unique_host_header(&request.headers)?;
+    if !stored_draft {
+        validate_unique_host_header(&request.headers)?;
+    }
     // Still parsed unless a draft contains a template placeholder like {{var}}
     // in a Base64 body that will only decode after variable substitution.
     let body = match request.try_body_bytes() {
@@ -1618,6 +1813,20 @@ fn canonicalize_intercept_forward_request(
     Ok(request)
 }
 
+/// The editors read where a request goes from its `Host`. One that came through
+/// a tunnel may name another site there than the host the tunnel goes to, and
+/// an edit that leaves `Host` alone does not send it elsewhere.
+fn keep_held_destination(held: &EditableRequest, edited: &mut EditableRequest) {
+    fn host(request: &EditableRequest) -> Option<&str> {
+        let mut headers = request.headers.iter();
+        let header = headers.find(|header| header.name.eq_ignore_ascii_case("host"))?;
+        Some(header.value.trim())
+    }
+    if host(held) == host(edited) && host(edited) == Some(edited.host.as_str()) {
+        edited.host.clone_from(&held.host);
+    }
+}
+
 fn canonicalize_intercept_forward_response(
     mut response: EditableResponse,
     request_method: &str,
@@ -1782,10 +1991,6 @@ fn validate_request_target_override(
     validate_workspace_target_fields(&target.scheme, &target.host, &target.port)
 }
 
-fn request_has_target_validation_authority(request: &EditableRequest) -> bool {
-    !request.scheme.trim().is_empty() && !request.host.trim().is_empty()
-}
-
 pub(crate) fn validate_request_target_override_for_request(
     request: &EditableRequest,
     target: &RequestTargetOverride,
@@ -1816,7 +2021,7 @@ pub(crate) fn validate_request_target_override_for_request(
             effective_scheme,
         )?)
     };
-    let target_port = replay_validation_target_port(
+    replay_validation_target_port(
         target.port.trim(),
         effective_scheme,
         target_authority
@@ -1824,30 +2029,10 @@ pub(crate) fn validate_request_target_override_for_request(
             .and_then(|authority| authority.port)
             .or(request_authority.port),
     )?;
-    let request_port = request_authority
-        .port
-        .unwrap_or(default_replay_validation_port(request_scheme)?);
-    let dial_host = target_authority
-        .as_ref()
-        .map(|authority| authority.host.as_str())
-        .unwrap_or(request_authority.host.as_str());
-    if effective_scheme.eq_ignore_ascii_case(request_scheme)
-        && dial_host.eq_ignore_ascii_case(&request_authority.host)
-        && target_port == request_port
-    {
-        return Ok(());
-    }
-    if request_authority.host.parse::<IpAddr>().is_ok() {
-        return Err(
-            "Replay target override is not supported when the request host is an IP address"
-                .to_string(),
-        );
-    }
     Ok(())
 }
 
 struct ReplayValidationAuthority {
-    host: String,
     port: Option<u16>,
 }
 
@@ -1857,12 +2042,10 @@ fn parse_replay_validation_authority(
 ) -> std::result::Result<ReplayValidationAuthority, String> {
     let parsed = url::Url::parse(&format!("{scheme}://{authority}"))
         .map_err(|_| format!("failed to parse authority {authority}"))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "authority is missing a valid host".to_string())?
-        .to_string();
+    if parsed.host_str().is_none() {
+        return Err("authority is missing a valid host".to_string());
+    }
     Ok(ReplayValidationAuthority {
-        host,
         port: parsed.port(),
     })
 }
@@ -1984,6 +2167,19 @@ pub(crate) fn validate_workspace_state(
             active_tab_id,
             MAX_WORKSPACE_REPLAY_ACTIVE_TAB_ID_BYTES,
         )?;
+    }
+    if snapshot.replay.folded_groups.len() > MAX_WORKSPACE_REPLAY_TABS {
+        return Err(format!(
+            "workspace has too many folded replay groups: {}",
+            snapshot.replay.folded_groups.len()
+        ));
+    }
+    let tab_groups = snapshot.replay.tabs.iter().flat_map(|tab| &tab.group);
+    if tab_groups
+        .chain(&snapshot.replay.folded_groups)
+        .any(|group| group.chars().count() > 80)
+    {
+        return Err("replay tab group name is too long".to_string());
     }
     for tab in &snapshot.replay.tabs {
         if tab.id.trim().is_empty() {
@@ -2139,17 +2335,6 @@ pub(crate) fn validate_workspace_state(
         }
         validate_workspace_target_fields(&tab.target_scheme, &tab.target_host, &tab.target_port)
             .map_err(|error| format!("invalid replay target: {error}"))?;
-        if let Some(request) = &tab.base_request {
-            let target = RequestTargetOverride {
-                scheme: tab.target_scheme.clone(),
-                host: tab.target_host.clone(),
-                port: tab.target_port.clone(),
-            };
-            if request_has_target_validation_authority(request) {
-                validate_request_target_override_for_request(request, &target)
-                    .map_err(|error| format!("invalid replay target: {error}"))?;
-            }
-        }
         for entry in &tab.history_entries {
             add_workspace_text_bytes(
                 &mut stored_bytes_total,
@@ -2164,13 +2349,12 @@ pub(crate) fn validate_workspace_state(
                 MAX_WORKSPACE_TEXT_FIELD_BYTES,
             )?;
             if let Some(request) = &entry.request {
-                // Lenient on the path, exactly like the tab's base request above.
-                // A history entry is stored traffic; a placeholder like
-                // `?id=<VICTIM_ID>` in one of them must not fail the *whole*
-                // workspace save, which wedges every later save (and every other
-                // tab) until the offending entry is gone. The path is checked
-                // strictly at send time, where it belongs.
-                validate_editable_request_with(request, true)
+                // Lenient, exactly like the tab's base request above. A history
+                // entry is what was sent or refused; one that cannot be sent
+                // must not fail the *whole* workspace save, which wedges every
+                // later save (and every other tab) until the offending entry is
+                // gone. It is checked strictly at send time, where that belongs.
+                validate_workspace_draft_request(request)
                     .map_err(|error| format!("invalid replay history request: {error}"))?;
                 add_workspace_json_bytes(
                     &mut stored_bytes_total,
@@ -2193,15 +2377,6 @@ pub(crate) fn validate_workspace_state(
                 &entry.target_port,
             )
             .map_err(|error| format!("invalid replay history target: {error}"))?;
-            if let Some(request) = &entry.request {
-                let target = RequestTargetOverride {
-                    scheme: entry.target_scheme.clone(),
-                    host: entry.target_host.clone(),
-                    port: entry.target_port.clone(),
-                };
-                validate_request_target_override_for_request(request, &target)
-                    .map_err(|error| format!("invalid replay history target: {error}"))?;
-            }
         }
     }
     if let Some(active_tab_id) = snapshot.replay.active_tab_id.as_deref() {
@@ -2220,16 +2395,8 @@ pub(crate) fn validate_workspace_state(
         )?;
     }
     if let Some(target) = &snapshot.fuzzer.target {
-        let target_result = if let Some(request) = &snapshot.fuzzer.base_request {
-            if !request_has_target_validation_authority(request) {
-                validate_request_target_override(target)
-            } else {
-                validate_request_target_override_for_request(request, target)
-            }
-        } else {
-            validate_request_target_override(target)
-        };
-        target_result.map_err(|error| format!("invalid fuzzer target: {error}"))?;
+        validate_request_target_override(target)
+            .map_err(|error| format!("invalid fuzzer target: {error}"))?;
     }
     if let Some(authority) = snapshot.fuzzer.target_request_authority.as_deref() {
         validate_fuzzer_target_request_authority(authority, snapshot.fuzzer.base_request.as_ref())
@@ -2351,30 +2518,16 @@ fn validate_workspace_string_bytes(
     Ok(())
 }
 
+/// What a stored draft has to fulfil: only that it can be read back. Whether it
+/// can be sent is asked when it is. A Host such as `a.example.com:99999` or a
+/// header name with a space is what a tester writes on purpose; the send refuses
+/// it, and the tab's history keeps the refusal. Refusing it here as well failed
+/// the save of the whole workspace, and with it every later save and send.
 fn validate_workspace_draft_request(request: &EditableRequest) -> std::result::Result<(), String> {
-    if !request.host.trim().is_empty() {
-        return validate_editable_request_with(request, true);
+    let has_template = request.body.contains("{{") && request.body.contains("}}");
+    if request.try_body_bytes().is_err() && !has_template {
+        return Err("request body is not valid base64".to_string());
     }
-    if request.host.trim() != request.host {
-        return Err("draft request host must not include whitespace".to_string());
-    }
-    if !request.scheme.trim().is_empty() {
-        validate_http_scheme_field(&request.scheme, "request scheme")?;
-    }
-    if !request.path.trim().is_empty() {
-        validate_editable_request_path_with(&request.path, true)?;
-    }
-    if !request.method.trim().is_empty() {
-        validate_http_method(&request.method)?;
-    }
-    for header in &request.headers {
-        validate_editable_header(header)?;
-    }
-    request
-        .try_body_bytes()
-        .map_err(|_| "request body is not valid base64".to_string())?;
-    // Same reasoning as validate_editable_request_with: framing is a send-time
-    // concern, and enforcing it here wedges the whole workspace save.
     Ok(())
 }
 
@@ -2707,7 +2860,7 @@ pub(crate) fn validate_sequence_definition(
             validate_text_field(
                 "sequence step request text",
                 request_text,
-                MAX_SEQUENCE_TEXT_FIELD_BYTES,
+                MAX_WORKSPACE_EDITABLE_MESSAGE_BYTES,
             )?;
         }
         let has_request_parse_error = step
@@ -2768,24 +2921,30 @@ pub(crate) fn validate_sequence_definition(
                     step.label
                 ));
             }
-            match rule.source {
-                crate::sequence::ExtractionSource::ResponseBody => {
-                    let regex = RegexBuilder::new(&rule.pattern).build().map_err(|error| {
-                        format!(
-                            "sequence step {} extraction {} has invalid regex: {error}",
-                            step.label, rule.variable_name
-                        )
-                    })?;
-                    if rule.group >= regex.captures_len() {
-                        return Err(format!(
-                            "sequence step {} extraction {} references missing capture group {}",
-                            step.label, rule.variable_name, rule.group
-                        ));
-                    }
+            let valid_regex = |pattern: &str| {
+                let regex = RegexBuilder::new(pattern).build().map_err(|error| {
+                    format!(
+                        "sequence step {} extraction {} has invalid regex: {error}",
+                        step.label, rule.variable_name
+                    )
+                })?;
+                if rule.group >= regex.captures_len() {
+                    return Err(format!(
+                        "sequence step {} extraction {} references missing capture group {}",
+                        step.label, rule.variable_name, rule.group
+                    ));
                 }
+                Ok(())
+            };
+            match rule.source {
+                crate::sequence::ExtractionSource::ResponseBody => valid_regex(&rule.pattern)?,
                 crate::sequence::ExtractionSource::ResponseHeader => {
-                    let header_name = rule.pattern.trim();
-                    if header_name.is_empty() || header_name != rule.pattern {
+                    let (name, regex) = crate::sequence::header_pattern(&rule.pattern);
+                    if let Some(regex) = regex {
+                        valid_regex(regex)?;
+                    }
+                    let header_name = name.trim();
+                    if header_name.is_empty() || header_name != name || regex == Some("") {
                         return Err(format!(
                             "sequence step {} extraction {} has an invalid response header name",
                             step.label, rule.variable_name
@@ -2958,6 +3117,13 @@ struct EventsQuery {
 struct FuzzerQuery {
     session_id: Option<Uuid>,
     limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FuzzerAttackQuery {
+    session_id: Option<Uuid>,
+    /// How many results of a running attack the caller has already.
+    after: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3962,6 +4128,7 @@ fn merge_workspace_keepalive_snapshot(
         .replay
         .tab_sequence
         .max(incoming.replay.tab_sequence);
+    current.replay.folded_groups = incoming.replay.folded_groups;
 
     let mut incoming_payload_tab_ids = HashSet::new();
     let mut skipped_new_tab_ids = HashSet::new();
@@ -4267,6 +4434,9 @@ fn merge_workspace_keepalive_fuzzer(
     }
     if !incoming.payloads_text.is_empty() {
         current.payloads_text = incoming.payloads_text;
+    }
+    if incoming.options.is_some() {
+        current.options = incoming.options;
     }
     if incoming.attack_record_id.is_some() {
         current.attack_record_id = incoming.attack_record_id;
@@ -4597,18 +4767,23 @@ async fn update_runtime_settings(
         Ok(snapshot) => snapshot,
         Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     };
+    let scope = |runtime: &RuntimeSettingsSnapshot| {
+        (
+            runtime.block_out_of_scope,
+            runtime.scope_patterns.clone(),
+            runtime.excluded_scope_patterns.clone(),
+        )
+    };
+    if scope(&previous) != scope(&snapshot) {
+        session.listed_refusals.forget();
+    }
     session
         .event_log
         .push(
             EventLevel::Info,
             "runtime",
             "Runtime settings updated",
-            format!(
-                "intercept={}, websocket_capture={}, scope_entries={}",
-                snapshot.intercept_enabled,
-                snapshot.websocket_capture_enabled,
-                snapshot.scope_patterns.len()
-            ),
+            snapshot.changes_from(&previous),
         )
         .await;
     // Sync OAST config when runtime settings change
@@ -4659,7 +4834,9 @@ async fn update_runtime_settings(
                     "intercept",
                     "Held traffic forwarded",
                     format!(
-                        "Intercept turned off: {requests} request(s) and {responses} response(s) forwarded"
+                        "Intercept turned off: {} and {} forwarded",
+                        count_of(requests, "request"),
+                        count_of(responses, "response")
                     ),
                 )
                 .await;
@@ -4929,6 +5106,7 @@ struct FindingsQuery {
 #[derive(Debug, Serialize)]
 struct FindingsCountResponse {
     count: usize,
+    revision: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5028,10 +5206,8 @@ async fn count_findings(
 ) -> Response {
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    Json(FindingsCountResponse {
-        count: session.scanner.count().await,
-    })
-    .into_response()
+    let (count, revision) = session.scanner.count_and_revision().await;
+    Json(FindingsCountResponse { count, revision }).into_response()
 }
 
 async fn get_finding(
@@ -5055,6 +5231,77 @@ async fn get_finding(
         }
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct AddFindingPayload {
+    session_id: Uuid,
+    record_id: Uuid,
+    title: String,
+    severity: crate::scanner::Severity,
+    detail: String,
+    #[serde(default)]
+    evidence: String,
+}
+
+/// A finding the agent of the Agent panel wrote. The scanner makes the others.
+async fn add_finding(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AddFindingPayload>,
+) -> Response {
+    let Some((session_id, kind)) =
+        agent_token(&headers).and_then(|token| state.agents.run_of(token))
+    else {
+        return (StatusCode::FORBIDDEN, "Only the agent writes findings.").into_response();
+    };
+    if session_id != payload.session_id {
+        return (StatusCode::FORBIDDEN, "The agent works in another session.").into_response();
+    }
+    let title = payload.title.trim();
+    if title.is_empty()
+        || [title, &payload.detail, &payload.evidence]
+            .iter()
+            .any(|text| text.len() > crate::scanner::MAX_SCANNER_FIELD_BYTES)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "The title is empty or a text is too long.",
+        )
+            .into_response();
+    }
+    let session =
+        ok_or_return!(resolve_session_for_optional_id(&state, Some(payload.session_id)).await);
+    let _operation_guard =
+        ok_or_return!(guard_session_write_operation(&state, &session, false).await);
+    let Some(record) = session.store.get(payload.record_id).await else {
+        return (StatusCode::NOT_FOUND, "History does not have that request.").into_response();
+    };
+    let finding = crate::scanner::ScannerFinding {
+        id: Uuid::new_v4(),
+        record_id: record.id,
+        found_at: chrono::Utc::now(),
+        rule_id: format!("{}{}", crate::scanner::AGENT_RULE_PREFIX, kind.id()),
+        severity: payload.severity,
+        category: crate::scanner::AGENT_CATEGORY.to_string(),
+        title: title.to_string(),
+        detail: payload.detail,
+        evidence: payload.evidence,
+        scheme: record.scheme,
+        host: record.host,
+        path: record.path,
+        location: None,
+    };
+    let generation = session.scanner.clear_generation();
+    let Some(id) = session.list_finding(finding, generation).await else {
+        return (
+            StatusCode::CONFLICT,
+            "Findings already has this one for this endpoint.",
+        )
+            .into_response();
+    };
+    session.schedule_state_persist();
+    (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response()
 }
 
 async fn clear_findings(
@@ -5081,7 +5328,11 @@ async fn clear_findings(
         .snapshot(Some(state.config.max_entries))
         .await;
     let previous_generation = session.scanner.clear_generation();
+    let previous_row = session.scanner.cleared_through();
+    // Read before the clear: a row captured between the two keeps its findings.
+    let last_row = session.store.latest_sequence();
     session.scanner.clear().await;
+    session.scanner.set_cleared_through(last_row);
     if persist_session_mutation_locked_or_status(&state, &session)
         .await
         .is_err()
@@ -5090,6 +5341,7 @@ async fn clear_findings(
         session
             .scanner
             .restore_clear_generation(previous_generation);
+        session.scanner.set_cleared_through(previous_row);
         persist_rolled_back_session_snapshot(&state, &session, "scanner findings clear").await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -5192,15 +5444,12 @@ async fn rescan_findings(
         .scanner
         .snapshot(Some(state.config.max_entries))
         .await;
-    // Rows captured during the rescan were scanned as they arrived, and a
-    // Template Scan's findings came from requests a rescan does not send.
+    // Rows captured during the rescan were scanned as they arrived.
     let mut findings: Vec<_> = previous
         .iter()
         .filter(|finding| {
             (finding.found_at >= started_at && !scanned.contains(&finding.record_id))
-                || finding
-                    .rule_id
-                    .starts_with(crate::templates::ACTIVE_RULE_PREFIX)
+                || finding.outlives_rescan()
         })
         .cloned()
         .collect();
@@ -5254,7 +5503,7 @@ fn upstream_peer_settings_session_conflict() -> Response {
     upstream_peer_settings_error(
         StatusCode::CONFLICT,
         "UPSTREAM_PEER_SESSION_CHANGED",
-        "Observed socket peers are recorded for the session the proxy listener records into.",
+        "This setting can be read and changed while its session receives traffic: from the proxy, or on an open port of its own.",
     )
 }
 
@@ -5263,18 +5512,20 @@ async fn pin_upstream_peer_settings_session(
     query: &UpstreamPeerSettingsQuery,
 ) -> std::result::Result<Arc<SessionContext>, Response> {
     // Never resolve an inactive saved context: even a Check must be bounded and
-    // must not hydrate retained history or activate background work.
-    let session = state.active_session_for_read().await;
-    if query.session_id.is_some_and(|id| id != session.id())
-        || query
-            .expected_active_session_id
-            .is_some_and(|id| id != session.id())
-        || state.sessions.active_session_id() != session.id()
-        || !state.sessions.contains_session(session.id())
-    {
-        return Err(upstream_peer_settings_session_conflict());
+    // must not hydrate retained history or activate background work. A session
+    // with an open port is loaded, and records peers as the active one does.
+    let session = match query.session_id {
+        Some(id) => resolve_live_service_map_session(state, id).await,
+        None => Some(state.active_session_for_read().await),
+    };
+    match session {
+        Some(session)
+            if upstream_peer_settings_context_is_current(state, &session, query).await =>
+        {
+            Ok(session)
+        }
+        _ => Err(upstream_peer_settings_session_conflict()),
     }
-    Ok(session)
 }
 
 async fn upstream_peer_settings_context_is_current(
@@ -5282,13 +5533,13 @@ async fn upstream_peer_settings_context_is_current(
     session: &Arc<SessionContext>,
     query: &UpstreamPeerSettingsQuery,
 ) -> bool {
-    let current = state.active_session_for_read().await;
-    Arc::ptr_eq(&current, session)
-        && state.sessions.active_session_id() == session.id()
-        && state.sessions.contains_session(session.id())
-        && query
-            .expected_active_session_id
-            .is_none_or(|id| id == session.id())
+    service_map_live_session_still_valid(state, session).await
+        && expected_active_session_conflict_response(
+            state,
+            query.expected_active_session_id,
+            Some(session.id()),
+        )
+        .is_none()
 }
 
 async fn get_upstream_peer_settings(
@@ -5823,10 +6074,24 @@ async fn list_match_replace_rules(
     Json(session.match_replace.snapshot().await).into_response()
 }
 
+/// The rules to save, and the lists they may take the place of: the one a window
+/// read, and those of its own saves that are under way. A writer that names none,
+/// as sniper-cli, replaces whatever is there.
+#[derive(Deserialize)]
+struct MatchReplaceRulesUpdate {
+    #[serde(flatten)]
+    payload: MatchReplaceRulesPayload,
+    #[serde(default)]
+    expected_rules: Option<Vec<Vec<MatchReplaceRule>>>,
+}
+
 async fn update_match_replace_rules(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionWriteQuery>,
-    Json(payload): Json<MatchReplaceRulesPayload>,
+    Json(MatchReplaceRulesUpdate {
+        payload,
+        expected_rules,
+    }): Json<MatchReplaceRulesUpdate>,
 ) -> Response {
     let (target_session_id, session_id_is_explicit) = ok_or_return!(reconcile_write_session_id(
         query.session_id,
@@ -5852,6 +6117,19 @@ async fn update_match_replace_rules(
     );
     let _mutation_guard = session.mutation_guard().await;
     let previous_rules = session.match_replace.snapshot().await;
+    if let Some(expected) = expected_rules {
+        let current = serde_json::to_value(&previous_rules).ok();
+        if !expected
+            .iter()
+            .any(|rules| serde_json::to_value(rules).ok() == current)
+        {
+            return (
+                StatusCode::CONFLICT,
+                "The rules changed. Read them again before saving.",
+            )
+                .into_response();
+        }
+    }
     let previous_events = session
         .event_log
         .snapshot(Some(state.config.max_entries))
@@ -5863,7 +6141,11 @@ async fn update_match_replace_rules(
             EventLevel::Info,
             "match_replace",
             "Rules updated",
-            format!("{} rule(s) active in configuration", rules.len()),
+            format!(
+                "{}, {} on",
+                count_of(rules.len(), "rule"),
+                rules.iter().filter(|rule| rule.is_enabled()).count()
+            ),
         )
         .await;
     if let Err(response) = persist_session_mutation_locked_or_response(&state, &session).await {
@@ -6214,17 +6496,8 @@ async fn get_target_service_map_impl(
     }
     // The Map asks again every five seconds and is mostly answered from the
     // cache: a tag of the bytes lets it skip downloading and parsing the same
-    // map again. The comparison is the weak one this header asks for: a proxy
-    // that compresses the answer sends its tag on as `W/"…"`.
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|candidate| candidate.trim().trim_start_matches("W/") == tag)
-        })
-    {
+    // map again.
+    if holds_tagged(&headers, &tag) {
         return (
             StatusCode::NOT_MODIFIED,
             [
@@ -6245,6 +6518,20 @@ async fn get_target_service_map_impl(
         bytes,
     )
         .into_response()
+}
+
+/// Whether `If-None-Match` names this tag. The comparison is the weak one the
+/// header asks for: a proxy that compresses the answer sends its tag on as
+/// `W/"…"`.
+fn holds_tagged(headers: &HeaderMap, tag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|candidate| candidate.trim().trim_start_matches("W/") == tag)
+        })
 }
 
 async fn get_target_service_map_evidence(
@@ -6886,6 +7173,7 @@ async fn service_map_body_source_changed(
 
 async fn get_target_site_map(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query): Query<TargetSiteMapQuery>,
 ) -> Response {
     let session =
@@ -6925,7 +7213,24 @@ async fn get_target_site_map(
         });
     }
 
-    Json(site_map).into_response()
+    let bytes = match serde_json::to_vec(&site_map) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
+    };
+    // Scope asks again every 1.2 seconds, and a large history's paths are
+    // megabytes: the tag lets it keep the ones it holds.
+    let tag = crate::store::service_map_etag(&bytes);
+    let unchanged = holds_tagged(&headers, &tag);
+    let head = [
+        (header::ETAG, tag),
+        (header::CACHE_CONTROL, "no-store".to_string()),
+    ];
+    if unchanged {
+        return (StatusCode::NOT_MODIFIED, head).into_response();
+    }
+    (head, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
 fn target_site_map_hosts(
@@ -7374,8 +7679,8 @@ struct BrowserShareSignInsPayload {
     enabled: bool,
 }
 
-/// Whether a session's own browser starts with the cookies of the main profile
-/// of the same browser.
+/// Whether a browser starts with the sign-ins of all of Sniper's browsers of
+/// the same kind.
 async fn get_browser_share_sign_ins(State(state): State<Arc<AppState>>) -> Response {
     let enabled = state.ui_settings.snapshot().await.browser.share_sign_ins;
     Json(serde_json::json!({ "enabled": enabled })).into_response()
@@ -7690,7 +7995,7 @@ async fn forward_all_intercept_queue(
             (
                 count,
                 "All requests forwarded",
-                format!("{count} intercepted request(s) forwarded"),
+                format!("{} forwarded", count_of(count, "intercepted request")),
                 "request intercept forward all",
             )
         }
@@ -7699,7 +8004,7 @@ async fn forward_all_intercept_queue(
             (
                 count,
                 "All responses forwarded",
-                format!("{count} intercepted response(s) forwarded"),
+                format!("{} forwarded", count_of(count, "intercepted response")),
                 "response intercept forward all",
             )
         }
@@ -7752,15 +8057,21 @@ async fn forward_intercept(
     let payload_edited = payload
         .edited
         .unwrap_or_else(|| payload.request != intercept_record.request);
-    let request =
-        if payload_edited {
-            ok_or_return!(canonicalize_intercept_forward_request(payload.request)
-                .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()))
-        } else {
-            // Forwarding untouched preserves the original raw request on the proxy
-            // path; avoid rejecting non-editable headers/framing on unedited forwards.
-            intercept_record.request
-        };
+    let request = if payload_edited {
+        let mut edited = payload.request;
+        keep_held_destination(&intercept_record.request, &mut edited);
+        ok_or_return!(
+            canonicalize_intercept_forward_request(edited).map_err(|error| (
+                StatusCode::BAD_REQUEST,
+                error
+            )
+                .into_response())
+        )
+    } else {
+        // Forwarding untouched preserves the original raw request on the proxy
+        // path; avoid rejecting non-editable headers/framing on unedited forwards.
+        intercept_record.request
+    };
     let _operation_guard =
         ok_or_return!(guard_session_write_operation(&state, &session, require_active).await);
     let _mutation_guard = session.mutation_guard().await;
@@ -7942,6 +8253,7 @@ async fn clear_transactions(
             Ok(removed) => removed,
             Err(error) => return saved_transaction_delete_error(error),
         };
+        session.listed_refusals.forget();
         // Even when nothing was removed: clearing again after a failed purge finds
         // nothing to delete, and is the only way left to take it off disk.
         let purged = state
@@ -7953,7 +8265,7 @@ async fn clear_transactions(
                 EventLevel::Info,
                 "capture",
                 "History cleared",
-                format!("{removed} captured transaction(s) removed"),
+                format!("{} removed", count_of(removed, "captured request")),
             )
             .await;
 
@@ -8373,6 +8685,7 @@ async fn delete_sequence(
 
 async fn run_sequence(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(payload): Json<SequenceRunPayload>,
 ) -> Response {
@@ -8386,7 +8699,7 @@ async fn run_sequence(
         payload.expected_active_session_id,
         Some(session.id()),
     ));
-    let _session_owner = ok_or_return!(
+    let session_owner = ok_or_return!(
         begin_session_proxy_operation(&state, &session, payload.expected_active_session_id, None,)
             .await
     );
@@ -8397,10 +8710,27 @@ async fn run_sequence(
     if let Err(error) = validate_sequence_definition(&definition) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    match sequence::run_sequence(state, session, definition).await {
-        Ok(record) => Json(record).into_response(),
-        Err(error) => (sequence_run_error_status(&error), error.to_string()).into_response(),
-    }
+    let agent = agent_token(&headers).map(str::to_string);
+    // A run is recorded at its end, so it outlives its caller: the requests it
+    // had sent would otherwise belong to no run. It sends no further step then,
+    // as Ctrl+C in sniper-cli asks for.
+    let waits = Arc::new(());
+    let caller = Some(Arc::downgrade(&waits));
+    tokio::spawn(async move {
+        let _session_owner = session_owner;
+        match sequence::run_sequence(state, session, definition, agent.as_deref(), caller).await {
+            Ok(record) => Json(record).into_response(),
+            Err(error) => (sequence_run_error_status(&error), error.to_string()).into_response(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Sequence run outcome is unknown; look at its past runs and at History before retrying.",
+        )
+            .into_response()
+    })
 }
 
 async fn list_sequence_runs(
@@ -8431,6 +8761,7 @@ async fn get_sequence_run(
 
 async fn send_replay(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<ReplaySendPayload>,
 ) -> Response {
     let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
@@ -8470,6 +8801,23 @@ async fn send_replay(
             return response;
         }
     };
+    let sent_from = match agent_token(&headers) {
+        None => proxy::SentFrom::Replay,
+        Some(token) => {
+            let grant = headers
+                .get("x-sniper-agent-grant")
+                .and_then(|value| Uuid::parse_str(value.to_str().ok()?).ok());
+            let request = Outgoing::new(&payload.request, payload.target.as_ref());
+            let scope = session.runtime.scope_lists().await;
+            match state
+                .agents
+                .take_grant(token, session.id(), grant, &request, &scope)
+            {
+                Ok(agent) => proxy::SentFrom::Agent(agent.name()),
+                Err(why) => return (StatusCode::FORBIDDEN, why).into_response(),
+            }
+        }
+    };
     match proxy::try_send_replay_request_for_session(
         state,
         session,
@@ -8477,7 +8825,7 @@ async fn send_replay(
         payload.target,
         payload.source_transaction_id,
         http_version,
-        proxy::SentFrom::Replay,
+        sent_from,
     )
     .await
     {
@@ -8491,6 +8839,349 @@ async fn send_replay(
         )
             .into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentSessionPayload {
+    session_id: Uuid,
+}
+
+/// The folder the agent programs run in; see `Place`.
+fn agent_folder(state: &AppState) -> PathBuf {
+    state.config.data_dir.join("agent")
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentsQuery {
+    /// The lists of models to read first. This starts the programs, so only an
+    /// open panel asks for it.
+    #[serde(default)]
+    models: agent::Read,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentsResponse {
+    agents: Vec<Installed>,
+    /// What a new conversation starts with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    choice: Option<Choice>,
+}
+
+/// The choice made last, or the first program there is.
+async fn last_agent_choice(state: &AppState, agents: &[Installed]) -> Option<Choice> {
+    let last = state.ui_settings.snapshot().await.agent.choice();
+    last.filter(|choice| agents.iter().any(|agent| agent.id == choice.agent))
+        .or_else(|| {
+            agents.first().map(|agent| Choice {
+                agent: agent.id,
+                model: None,
+                effort: None,
+                fast: None,
+                helpers: None,
+            })
+        })
+}
+
+async fn list_agents(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AgentsQuery>,
+) -> Json<AgentsResponse> {
+    let folder = agent_folder(&state);
+    let agents = state.agents.installed(query.models, &folder).await;
+    let choice = last_agent_choice(&state, &agents).await;
+    Json(AgentsResponse { agents, choice })
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentMessagePayload {
+    session_id: Uuid,
+    text: String,
+    about: Option<About>,
+}
+
+async fn message_agent(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentMessagePayload>,
+) -> Response {
+    if !state.sessions.contains_session(payload.session_id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if payload.text.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "The message is empty.").into_response();
+    }
+    let folder = agent_folder(&state);
+    let agents = state.agents.installed(agent::Read::None, &folder).await;
+    let Some(last) = last_agent_choice(&state, &agents).await else {
+        return (StatusCode::CONFLICT, "No agent is installed.").into_response();
+    };
+    let cli = std::env::current_exe()
+        .map(|exe| exe.with_file_name(format!("sniper-cli{}", std::env::consts::EXE_SUFFIX)));
+    let place = match cli {
+        Ok(cli) => Place {
+            api: state.get_active_ui_addr().await.to_string(),
+            cli,
+            folder,
+        },
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
+    };
+    let AgentMessagePayload {
+        session_id,
+        text,
+        about,
+    } = payload;
+    state.agents.open(session_id).await;
+    match state.agents.message(session_id, text, about, last, place) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(why) => (StatusCode::CONFLICT, why).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentChoicePayload {
+    session_id: Uuid,
+    #[serde(flatten)]
+    choice: Choice,
+}
+
+/// Sets which program, model and effort answer the next message of a session,
+/// and what the next new conversation starts with. Answers with the choice as
+/// it is kept: a model without the level that was chosen runs at its own.
+async fn choose_agent(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentChoicePayload>,
+) -> Response {
+    if !state.sessions.contains_session(payload.session_id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    state.agents.open(payload.session_id).await;
+    let choice = state.agents.choose(payload.session_id, payload.choice);
+    state.agents.save().await;
+    if let Err(error) = state.ui_settings.set_agent_choice(&choice).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+    }
+    Json(choice).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentSettingsPayload {
+    session_id: Uuid,
+    mode: Mode,
+}
+
+async fn set_agent_settings(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentSettingsPayload>,
+) -> Response {
+    if !state.sessions.contains_session(payload.session_id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    state.agents.open(payload.session_id).await;
+    state.agents.set_mode(payload.session_id, payload.mode);
+    // Nothing is sent then, and what it started sends.
+    if payload.mode == Mode::Look {
+        let jobs = state.agents.take_jobs(payload.session_id);
+        end_jobs(&state, payload.session_id, jobs).await;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentAnswerPayload {
+    session_id: Uuid,
+    /// The card's item.
+    item: u64,
+    answer: Answer,
+    /// The request the card showed. Nothing when its tab is closed.
+    shown: Option<ShownRequest>,
+}
+
+/// A Replay tab's request, by the fields the window saves it with.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct ShownRequest {
+    request_text: String,
+    target_scheme: String,
+    target_host: String,
+    target_port: String,
+}
+
+async fn answer_agent(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentAnswerPayload>,
+) -> Response {
+    // The tab as it is stored is what goes out. A window can still show an
+    // older one: a tab with an edit under way does not take what the agent
+    // changed in it.
+    let card = state.agents.waiting_tab(payload.session_id, payload.item);
+    if let (Some(id), false) = (card, matches!(payload.answer, Answer::Skip)) {
+        let session =
+            ok_or_return!(resolve_session_for_required_id(&state, Some(payload.session_id)).await);
+        let tabs = session.workspace.snapshot().await.replay.tabs;
+        let stored = tabs
+            .into_iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| ShownRequest {
+                request_text: tab.request_text,
+                target_scheme: tab.target_scheme,
+                target_host: tab.target_host,
+                target_port: tab.target_port,
+            });
+        if stored != payload.shown {
+            let why = "The request changed. Look at it again before it is sent.";
+            return (StatusCode::CONFLICT, why).into_response();
+        }
+    }
+    if state
+        .agents
+        .answer(payload.session_id, payload.item, payload.answer)
+    {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (StatusCode::CONFLICT, "This request no longer waits.").into_response()
+    }
+}
+
+/// Ends what an agent started and left running.
+pub(crate) async fn end_jobs(state: &Arc<AppState>, session_id: Uuid, jobs: Vec<Job>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let Ok(session) = resolve_session_for_required_id(state, Some(session_id)).await else {
+        return;
+    };
+    let operation_lock = state.session_operation_lock(session_id).await;
+    let _operation_guard = operation_lock.lock().await;
+    for job in jobs {
+        match job {
+            Job::Attack(id) => session.fuzzer.stop(Some(id)).await,
+            Job::Scan(id) => {
+                let stopped = session.template_scans.stop(Some(id)).await;
+                if stopped {
+                    // The auto scan's hosts may have waited for this one.
+                    let session = Arc::clone(&session);
+                    tokio::spawn(crate::templates::scan::pump(Arc::clone(state), session));
+                }
+                stopped
+            }
+            Job::Recon(id) => session.recon.stop(Some(id)).await,
+        };
+    }
+    session.schedule_state_persist();
+}
+
+async fn stop_agent(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentSessionPayload>,
+) -> Response {
+    state.agents.stop(payload.session_id);
+    let jobs = state.agents.take_jobs(payload.session_id);
+    end_jobs(&state, payload.session_id, jobs).await;
+    state.agents.save().await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn new_agent_conversation(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentSessionPayload>,
+) -> Response {
+    // While it works this is a Stop as well. What an agent that is done left
+    // running has its own Stop, on its screen.
+    let (working, _) = state.agents.activity(payload.session_id);
+    let jobs = state.agents.take_jobs(payload.session_id);
+    state.agents.new_conversation(payload.session_id);
+    if working {
+        end_jobs(&state, payload.session_id, jobs).await;
+    }
+    state.agents.save().await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentAskPayload {
+    tab_id: String,
+    request: EditableRequest,
+    target: Option<RequestTargetOverride>,
+}
+
+/// Asks to send a Replay tab, and holds the call until the person has
+/// answered. A caller that leaves takes its card with it.
+async fn agent_ask(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AgentAskPayload>,
+) -> Response {
+    let Some((token, session_id)) =
+        agent_token(&headers).and_then(|token| Some((token, state.agents.session_of(token)?)))
+    else {
+        return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
+    };
+    let session = ok_or_return!(resolve_session_for_required_id(&state, Some(session_id)).await);
+    // The person would be asked in vain. A name is looked up once they let it:
+    // looking it up tells the name to others.
+    if let Err(why) =
+        proxy::check_agent_target(&state, None, &payload.request, payload.target.as_ref()).await
+    {
+        return (StatusCode::FORBIDDEN, why.to_string()).into_response();
+    }
+    let scope = session.runtime.scope_lists().await;
+    // Not held while the person thinks.
+    drop(session);
+    let request = Outgoing::new(&payload.request, payload.target.as_ref());
+    match state
+        .agents
+        .ask(token, payload.tab_id, request, &scope)
+        .await
+    {
+        Ok(grant) => Json(serde_json::json!({ "grant": grant })).into_response(),
+        Err(why) => (StatusCode::FORBIDDEN, why).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentHiddenPayload {
+    text: String,
+}
+
+/// Why an operation of the run was refused; `null` when it was not.
+async fn agent_refused(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(call): Path<String>,
+) -> Response {
+    let why = agent_token(&headers).and_then(|token| state.agents.why_refused(token, &call));
+    Json(why).into_response()
+}
+
+/// What a text has of the values the session's requests sign in with, for the
+/// bridge to keep from the agent. A body can hold one whose header the agent
+/// has not read: the answer to a sign-in does.
+async fn agent_hidden(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AgentHiddenPayload>,
+) -> Response {
+    let session_id = agent_token(&headers).and_then(|token| state.agents.session_of(token));
+    let Some(session_id) = session_id else {
+        return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
+    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, Some(session_id)).await);
+    match crate::agent::hidden::Text::new(&payload.text) {
+        Ok(text) => Json(session.store.sign_in_values(&text).await).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
+async fn agent_step(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(step): Json<Step>,
+) -> Response {
+    if let Some(token) = agent_token(&headers) {
+        state.agents.step(token, step);
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn intercept_action_error_status(error: &anyhow::Error) -> StatusCode {
@@ -8527,12 +9218,12 @@ async fn list_fuzzer_attacks(
 async fn get_fuzzer_attack(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Query(query): Query<FuzzerQuery>,
+    Query(query): Query<FuzzerAttackQuery>,
 ) -> Response {
     let id = ok_or_return!(parse_uuid_param(&id));
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    match session.fuzzer.get(id).await {
+    match session.fuzzer.get_after(id, query.after.unwrap_or(0)).await {
         Some(record) => Json(record).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -8540,6 +9231,7 @@ async fn get_fuzzer_attack(
 
 async fn run_fuzzer_attack(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<FuzzerAttackPayload>,
 ) -> Response {
     let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
@@ -8586,6 +9278,7 @@ async fn run_fuzzer_attack(
             concurrency: payload.concurrency,
             delay: payload.delay,
             stop_match: payload.stop_match,
+            by_agent: is_from_agent(&headers),
         },
     )
     .await;
@@ -9241,6 +9934,13 @@ async fn events(
     let mut workspace_receiver = session.workspace.subscribe();
     let latest_sequence = session.store.latest_event_sequence();
     let mut retention_event_boundary = 0;
+    state.agents.open(session_id).await;
+    // Marked, so that what was said before the window came is sent first.
+    let mut agent_receiver = state.agents.subscribe();
+    agent_receiver.mark_changed();
+    let mut agent_seen = 0;
+    let mut agent_due = tokio::time::Instant::now();
+    let mut oast_told = None;
 
     let stream = stream! {
         let mut session_check = tokio::time::interval(Duration::from_millis(500));
@@ -9374,6 +10074,27 @@ async fn events(
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
+                // An answer comes a few letters at a time, and each change
+                // carries the whole line: ten times a second is enough.
+                result = async {
+                    tokio::time::sleep_until(agent_due).await;
+                    agent_receiver.changed().await
+                } => {
+                    if result.is_err() { break; }
+                    let now = *agent_receiver.borrow();
+                    // Nothing was said: the first event tells that too, to a
+                    // window that shows what was said before Sniper started
+                    // again.
+                    let changes = state.agents.changes_since(session_id, agent_seen)
+                        .or_else(|| (agent_seen == 0).then(|| (now, Changes::none())));
+                    if let Some((seen, changes)) = changes {
+                        agent_seen = seen;
+                        agent_due = tokio::time::Instant::now() + Duration::from_millis(100);
+                        if let Ok(payload) = serde_json::to_string(&changes) {
+                            yield Ok(Event::default().event("agent").data(payload));
+                        }
+                    }
+                }
                 _ = session_check.tick() => {
                     if !state.sessions.contains_session(session_id) {
                         yield Ok(Event::default()
@@ -9397,6 +10118,12 @@ async fn events(
                             .event("session_changed")
                             .data(active_session_id.to_string()));
                         break;
+                    }
+                    // The first tick tells it too, to a window that opens on
+                    // callbacks saved before, and a Clear from elsewhere shows.
+                    let count = session.oast.count().await;
+                    if oast_told.replace(count) != Some(count) {
+                        yield Ok(Event::default().event("oast").data(count.to_string()));
                     }
                 }
             }
@@ -9480,6 +10207,13 @@ async fn tcp_capture_js() -> Response {
     asset_response(
         "application/javascript; charset=utf-8",
         include_str!("../web/tcp-capture.js"),
+    )
+}
+
+async fn agent_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../web/agent.js"),
     )
 }
 
@@ -9852,7 +10586,7 @@ async fn generate_oast_payload(
 ) -> Response {
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    // Try provider-aware generation first (uses registered Interactsh state)
+    // Try provider-aware generation first (uses the registration)
     if let Some((cid, payload)) = crate::oast::generate_payload(&session.oast).await {
         return Json(OastPayloadResponse {
             correlation_id: cid,
@@ -9868,10 +10602,15 @@ async fn generate_oast_payload(
         )
             .into_response();
     }
-    if config.oast_provider == crate::oast::OastProvider::Interactsh {
+    let registers_as = match config.oast_provider {
+        crate::oast::OastProvider::Interactsh => Some("Interactsh"),
+        crate::oast::OastProvider::Boast => Some("BOAST"),
+        crate::oast::OastProvider::Custom => None,
+    };
+    if let Some(name) = registers_as {
         return (
             StatusCode::CONFLICT,
-            "Interactsh is not registered yet. Wait for OAST registration or check provider settings.",
+            format!("{name} is not registered yet. Wait for OAST registration or check provider settings."),
         )
             .into_response();
     }
@@ -9882,7 +10621,7 @@ async fn generate_oast_payload(
         )
             .into_response();
     }
-    // Fallback: generic generation for BOAST/custom-compatible providers.
+    // Fallback: generic generation for custom-compatible providers.
     let correlation_id = crate::oast::generate_correlation_id();
     let payload =
         match crate::oast::build_oast_payload_checked(&config.oast_server_url, &correlation_id) {
@@ -9902,6 +10641,9 @@ struct OastStatusResponse {
     registered: bool,
     correlation_id: Option<String>,
     payload_domain: Option<String>,
+    /// Why the last poll or registration failed; absent once one works.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_failure: Option<String>,
 }
 
 async fn oast_status(
@@ -9912,12 +10654,13 @@ async fn oast_status(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let config = session.oast.get_config().await;
     let provider = format!("{}", config.provider);
-    let reg = session.oast.get_registration_info().await;
+    let reg = session.oast.registration_status().await;
     Json(OastStatusResponse {
         provider,
         registered: reg.is_some(),
         correlation_id: reg.as_ref().map(|(cid, _)| cid.clone()),
         payload_domain: reg.map(|(_, domain)| domain),
+        last_failure: session.oast.last_failure().await,
     })
     .into_response()
 }
@@ -9971,6 +10714,7 @@ mod tests {
         validate_ws_replay_headers, validate_ws_replay_text_payload, AnnotationsPayload,
         TransactionQuery, MAX_WS_REPLAY_OUTBOUND_MESSAGE_BYTES,
     };
+    use crate::agent::{Mode, What};
     use crate::{
         config::{AppConfig, StartupSettingsUpdate},
         event_log::EventLevel,
@@ -10915,6 +11659,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The page said "Scope saved" for a network it had stored as one address.
+    #[tokio::test]
+    async fn a_scope_entry_that_is_no_host_is_refused_with_its_name() {
+        let (state, data_dir) = test_state("sniper-route-scope-refused");
+        let session = state.session().await;
+        let save = |excluded: serde_json::Value| {
+            let body = serde_json::json!({
+                "session_id": session.id(),
+                "scope_patterns": ["*.example.com"],
+                "excluded_scope_patterns": excluded,
+            });
+            api_route_json(state.clone(), reqwest::Method::POST, "/api/runtime", body)
+        };
+        let (status, body) = save(serde_json::json!(["a.example.com, b.example.com"])).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        let saved = session.runtime.scope_lists().await;
+        assert_eq!(saved.1, ["a.example.com", "b.example.com"]);
+
+        let (status, body) = save(serde_json::json!([
+            "192.0.2.0/24",
+            "c.example.com",
+            "https://user:pass@/admin"
+        ]))
+        .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+        assert!(
+            body.starts_with("Not a host: 192.0.2.0/24, https:///admin. "),
+            "{body}"
+        );
+        assert_eq!(session.runtime.scope_lists().await, saved);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn render_resource_route_refuses_while_off_and_for_sniper_itself() {
         let (state, data_dir) = test_state("sniper-route-render-resource");
@@ -10944,6 +11721,1544 @@ mod tests {
             assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{addr}: {body}");
         }
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// A running API, for calls that carry headers or that overlap.
+    async fn serve_api(state: Arc<AppState>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, super::router(state)).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// The card that waits, as soon as there is one.
+    async fn waiting_card(state: &AppState, session: Uuid) -> u64 {
+        let mut changed = state.agents.subscribe();
+        loop {
+            let waits = state
+                .agents
+                .changes_since(session, 0)
+                .and_then(|(_, changes)| {
+                    changes.items.into_iter().find(|item| {
+                        matches!(
+                            item.what,
+                            crate::agent::What::Ask {
+                                state: crate::agent::AskState::Waiting,
+                                ..
+                            }
+                        )
+                    })
+                });
+            if let Some(item) = waits {
+                return item.id;
+            }
+            tokio::time::timeout(Duration::from_secs(5), changed.changed())
+                .await
+                .expect("the card comes up")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_sends_only_what_it_was_let_send() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_state("sniper-route-agent-send");
+        let session = state.session().await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let base = serve_api(state.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (token, _messages) = state.agents.begin(session.id(), crate::agent::Kind::Claude);
+        let mut request = test_editable_request("/orders/1002");
+        request.scheme = "http".to_string();
+        request.host = upstream.to_string();
+        let ask = serde_json::json!({ "tab_id": "tab", "request": request });
+        let send = serde_json::json!({ "session_id": session.id(), "request": request });
+        let call = |path: &str, grant: Option<&str>, body: &serde_json::Value| {
+            let mut call = client
+                .post(format!("{base}{path}"))
+                .header("x-sniper-agent", &token)
+                .json(body);
+            if let Some(grant) = grant {
+                call = call.header("x-sniper-agent-grant", grant);
+            }
+            async move {
+                let response = call.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+
+        // Not without asking, and not by another way.
+        let (status, body) = call("/api/replay/send", None, &send).await;
+        assert_eq!((status, body.contains("asking")), (403, true), "{body}");
+        for path in ["/api/agent/settings", "/api/self-update", "/api/nothing"] {
+            let (status, body) = call(path, None, &send).await;
+            assert_eq!((status, body.contains("cannot do this")), (403, true));
+        }
+        assert!(session.store.list(&Default::default()).await.is_empty());
+
+        // The person lets it through, once.
+        let asked = tokio::spawn(call("/api/agent/ask", None, &ask));
+        let answer = serde_json::json!({
+            "session_id": session.id(),
+            "item": waiting_card(&state, session.id()).await,
+            "answer": "send",
+        });
+        for expected in [204, 409] {
+            let (status, _) = api_route_json(
+                state.clone(),
+                reqwest::Method::POST,
+                "/api/agent/answer",
+                answer.clone(),
+            )
+            .await;
+            assert_eq!(status.as_u16(), expected);
+        }
+        let (status, body) = asked.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        let grant: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let grant = grant["grant"].as_str().unwrap();
+        let (status, body) = call("/api/replay/send", Some(grant), &send).await;
+        assert_eq!(status, 200, "{body}");
+        let record: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(record["status"], 200);
+        assert_eq!(record["notes"], serde_json::json!(["Sent by the agent."]));
+        let log = session.event_log.list(Some(1)).await;
+        assert_eq!(log[0].source, "agent");
+        assert!(log[0].message.starts_with("Claude Code: "), "{log:?}");
+        let (status, _) = call("/api/replay/send", Some(grant), &send).await;
+        assert_eq!(status, 403);
+
+        // Scope is asked of the session, whatever the person set before.
+        session
+            .runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                scope_patterns: Some(vec!["shop.example.com".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (status, body) = call("/api/agent/ask", None, &ask).await;
+        assert_eq!((status, body.contains("Out of scope")), (403, true));
+
+        // A stopped run reads nothing either.
+        let read = |token: &str| {
+            let call = client
+                .get(format!("{base}/api/sessions"))
+                .header("x-sniper-agent", token);
+            async move { call.send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(read(&token).await, 200);
+        state.agents.stop(session.id());
+        assert_eq!(read(&token).await, 403);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// What the agent's run changes, with a person who answers each card.
+    struct AgentActs {
+        state: Arc<AppState>,
+        data_dir: PathBuf,
+        base: String,
+        token: String,
+        session: Uuid,
+        _messages: tokio::sync::mpsc::UnboundedReceiver<crate::agent::Turn>,
+    }
+
+    impl AgentActs {
+        async fn new(name: &str) -> Self {
+            let (state, data_dir) = test_state(name);
+            let session = state.session().await.id();
+            let base = serve_api(state.clone()).await;
+            let (token, _messages) = state.agents.begin(session, crate::agent::Kind::Claude);
+            Self {
+                state,
+                data_dir,
+                base,
+                token,
+                session,
+                _messages,
+            }
+        }
+
+        fn call(
+            &self,
+            method: &str,
+            path: &str,
+            body: serde_json::Value,
+        ) -> tokio::task::JoinHandle<(u16, String)> {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut call = client
+                .request(method.parse().unwrap(), format!("{}{path}", self.base))
+                .header("x-sniper-agent", &self.token);
+            if !body.is_null() {
+                call = call.json(&body);
+            }
+            tokio::spawn(async move {
+                let response = call.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            })
+        }
+
+        /// A call without a card: what it answers.
+        async fn at_once(
+            &self,
+            method: &str,
+            path: &str,
+            body: serde_json::Value,
+        ) -> (u16, String) {
+            let cards = self.items().len();
+            let call = self.call(method, path, body);
+            let answer = tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .unwrap_or_else(|_| panic!("{path} waits: {:?}", self.items()))
+                .unwrap();
+            let asked = |what: &What| matches!(what, What::Allow { .. });
+            assert!(!self.items()[cards..].iter().any(asked), "{path}");
+            answer
+        }
+
+        /// A call with a card: what the card says, and what it answers once the
+        /// person has.
+        async fn asked(
+            &self,
+            method: &str,
+            path: &str,
+            body: serde_json::Value,
+            answer: super::Answer,
+        ) -> (String, String, u16, String) {
+            let call = self.call(method, path, body);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let (at, title, detail) = loop {
+                let card = self
+                    .items()
+                    .into_iter()
+                    .enumerate()
+                    .find_map(|(at, what)| match what {
+                        What::Allow {
+                            title,
+                            detail,
+                            state: crate::agent::AskState::Waiting,
+                            ..
+                        } => Some((at as u64 + 1, title, detail)),
+                        _ => None,
+                    });
+                if let Some(card) = card {
+                    break card;
+                }
+                if call.is_finished() || tokio::time::Instant::now() > deadline {
+                    panic!("{path} brought up no card: {:?}", call.await);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert!(self.state.agents.answer(self.session, at, answer));
+            let (status, text) = call.await.unwrap();
+            (title, detail, status, text)
+        }
+
+        fn items(&self) -> Vec<What> {
+            let changes = self.state.agents.changes_since(self.session, 0);
+            changes.map_or(Vec::new(), |(_, changes)| {
+                changes.items.into_iter().map(|item| item.what).collect()
+            })
+        }
+
+        fn last_step(&self) -> (String, Option<String>) {
+            match self.items().pop() {
+                Some(What::Step(step)) => (step.text, step.screen),
+                what => panic!("no step: {what:?}"),
+            }
+        }
+    }
+
+    impl Drop for AgentActs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.data_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_changes_scope_when_the_person_lets_it() {
+        let it = AgentActs::new("sniper-route-agent-scope").await;
+        let wanted = serde_json::json!({
+            "session_id": it.session,
+            "scope_patterns": ["shop.example.com"],
+            "excluded_scope_patterns": ["static.example.com"],
+        });
+        let (title, detail, status, text) = it
+            .asked("POST", "/api/runtime", wanted.clone(), super::Answer::Skip)
+            .await;
+        assert_eq!((status, text.contains("skipped")), (403, true), "{text}");
+        assert_eq!(title, "Change Scope?");
+        assert_eq!(
+            detail,
+            "+ shop.example.com\n+ static.example.com (out of scope)\n"
+        );
+        let scope = || async { it.state.session().await.runtime.scope_lists().await };
+        assert_eq!(scope().await, (vec![], vec![]));
+
+        let (_, _, status, text) = it
+            .asked("POST", "/api/runtime", wanted.clone(), super::Answer::Send)
+            .await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(scope().await.0, ["shop.example.com"]);
+        assert_eq!(
+            it.last_step(),
+            ("Changed Scope".to_string(), Some("scope".to_string()))
+        );
+
+        // As it is already: nothing to ask, and nothing to say.
+        let said = it.items().len();
+        let (status, _) = it.at_once("POST", "/api/runtime", wanted).await;
+        assert_eq!((status, it.items().len()), (200, said));
+
+        // Emptying it lets every host in.
+        let none = serde_json::json!({ "session_id": it.session, "scope_patterns": [] });
+        let (_, detail, _, _) = it
+            .asked("POST", "/api/runtime", none, super::Answer::Skip)
+            .await;
+        assert_eq!(
+            detail,
+            "− shop.example.com\nEvery host counts as in scope then.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn what_is_risky_is_asked_about_when_nothing_else_is() {
+        let it = AgentActs::new("sniper-route-agent-any").await;
+        it.state.agents.set_mode(it.session, Mode::Any);
+        let settings = |mut body: serde_json::Value| {
+            body["session_id"] = serde_json::json!(it.session);
+            body
+        };
+        let intercept = settings(serde_json::json!({ "intercept_enabled": true }));
+        let (status, text) = it.at_once("POST", "/api/runtime", intercept).await;
+        assert_eq!(status, 200, "{text}");
+        for change in [
+            serde_json::json!({ "scope_patterns": ["shop.example.com"] }),
+            serde_json::json!({ "excluded_scope_patterns": ["static.example.com"] }),
+            serde_json::json!({ "block_out_of_scope": true }),
+            serde_json::json!({ "upstream_insecure": true }),
+            serde_json::json!({ "upstream_bypass_hosts": ["shop.example.com"] }),
+            // Among other settings it is one as well.
+            serde_json::json!({ "scope_patterns": ["a.example.com"], "intercept_enabled": false }),
+        ] {
+            let (_, _, status, _) = it
+                .asked(
+                    "POST",
+                    "/api/runtime",
+                    settings(change),
+                    super::Answer::Skip,
+                )
+                .await;
+            assert_eq!(status, 403);
+        }
+        // The person's: a sequence, a Replay tab.
+        let context = it.state.session().await;
+        let sequence = serde_json::json!({
+            "id": Uuid::new_v4(), "name": "Order", "steps": [{
+                "id": Uuid::new_v4(), "label": "List",
+                "request": test_editable_request("/orders"), "extractions": [],
+            }],
+        });
+        let kept = serde_json::from_value(sequence.clone()).unwrap();
+        context.sequence.upsert_definition(kept).await;
+        let mut workspace = context.workspace.snapshot().await;
+        workspace.replay.tabs.push(ReplayTabState {
+            id: "tab-1".to_string(),
+            sequence: 1,
+            ..ReplayTabState::default()
+        });
+        context.workspace.replace_snapshot(workspace).await;
+        let of_session = format!("?session_id={}", it.session);
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/match-replace",
+                settings(serde_json::json!({ "rules": [{
+                    "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+                    "target": "any", "search": "a", "replace": "b", "regex": false,
+                    "case_sensitive": false,
+                }] })),
+            ),
+            (
+                "DELETE",
+                &*format!("/api/transactions{of_session}"),
+                serde_json::Value::Null,
+            ),
+            // The browser's traffic goes under another Scope and other rules.
+            (
+                "POST",
+                &*format!("/api/sessions/{}/activate", it.session),
+                serde_json::json!({}),
+            ),
+            (
+                "POST",
+                "/api/sessions",
+                serde_json::json!({ "name": "Next" }),
+            ),
+            (
+                "POST",
+                "/api/runtime",
+                settings(serde_json::json!({ "oast_provider": "boast" })),
+            ),
+            (
+                "POST",
+                "/api/templates/auto",
+                settings(serde_json::json!({ "enabled": true, "acknowledged": true })),
+            ),
+            // Nothing keeps what was there.
+            ("POST", "/api/sequences", settings(sequence)),
+            (
+                "POST",
+                "/api/replay/tabs/close",
+                settings(serde_json::json!({ "tab_id": "tab-1" })),
+            ),
+            // It is a scan of a public service, which cannot be taken back.
+            (
+                "POST",
+                "/api/recon/jobs",
+                settings(serde_json::json!({
+                    "target_url": "https://shop.example.com/", "sources": ["urlscan_submit"],
+                    "scan_acknowledged": true, "scan_visibility": "public",
+                })),
+            ),
+        ] {
+            let (_, _, status, _) = it.asked(method, path, body, super::Answer::Skip).await;
+            assert_eq!(status, 403);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_list_says_where_an_agent_waits_for_the_person() {
+        let it = AgentActs::new("sniper-route-agent-waits").await;
+        let path = format!("/api/transactions?session_id={}", it.session);
+        let call = it.call("DELETE", &path, serde_json::Value::Null);
+        let waits = |count| {
+            let state = it.state.clone();
+            async move {
+                while state.session_activity().await[0].agent_waits != count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let within = Duration::from_secs(10);
+        tokio::time::timeout(within, waits(1)).await.unwrap();
+        it.state.agents.stop(it.session);
+        assert_eq!(call.await.unwrap().0, 403);
+        tokio::time::timeout(within, waits(0)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_agent_changes_no_session_but_its_own() {
+        let it = AgentActs::new("sniper-route-agent-own-session").await;
+        let other = Uuid::new_v4();
+        for (path, body) in [
+            (
+                "/api/runtime",
+                serde_json::json!({ "intercept_enabled": true }),
+            ),
+            (
+                "/api/runtime",
+                serde_json::json!({ "session_id": other, "intercept_enabled": true }),
+            ),
+            (
+                &*format!("/api/runtime?session_id={other}"),
+                serde_json::json!({ "session_id": it.session, "intercept_enabled": true }),
+            ),
+        ] {
+            let (status, text) = it.at_once("POST", path, body).await;
+            assert_eq!((status, text.contains("only the session")), (403, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attack_asks_with_its_host_and_its_number_of_requests() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-attack").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let mut template = test_editable_request("/orders/§1002§");
+        template.scheme = "http".to_string();
+        template.host = upstream.to_string();
+        // Its Host header names another host, which counts as one it goes to.
+        template.headers.clear();
+        let attack = |template: &EditableRequest| {
+            serde_json::json!({
+                "session_id": it.session, "template": template, "payloads": ["1", "2", "3"],
+            })
+        };
+        let path = "/api/fuzzer/attacks";
+        let (title, detail, status, _) = it
+            .asked("POST", path, attack(&template), super::Answer::Skip)
+            .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            title,
+            format!("Send 3 Fuzzer requests to http://{upstream}?")
+        );
+        assert!(detail.contains("/orders/§1002§"), "{detail}");
+        assert!(detail.contains("Payloads (3): 1, 2, 3"), "{detail}");
+
+        // Not to Sniper, and not to a host that a payload chooses.
+        let mut own = template.clone();
+        own.host = it.base.trim_start_matches("http://").to_string();
+        it.state.set_active_ui_addr(own.host.parse().unwrap()).await;
+        let mut any = template.clone();
+        any.host = "§shop§.example.com".to_string();
+        let mut named = template.clone();
+        named.headers.push(crate::model::HeaderRecord {
+            name: "Host".to_string(),
+            value: "$payload$".to_string(),
+        });
+        for (template, why) in [
+            (&own, "Sniper itself"),
+            (&any, "choose the host"),
+            (&named, "choose the host"),
+        ] {
+            let (status, text) = it.at_once("POST", path, attack(template)).await;
+            assert_eq!((status, text.contains(why)), (403, true), "{text}");
+        }
+
+        // "Send in Scope" needs no card for a host in Scope.
+        it.state.agents.set_mode(it.session, Mode::Scope);
+        it.state
+            .session()
+            .await
+            .runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                scope_patterns: Some(vec!["127.0.0.1".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (status, text) = it.at_once("POST", path, attack(&template)).await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(it.last_step().1.as_deref(), Some("fuzzer"));
+        let attack: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            matches!(it.items().pop(), Some(What::Step(step))
+                if serde_json::json!(step.item_id) == attack["id"]),
+            "{:?}",
+            it.items()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sequence_is_saved_at_once_and_runs_when_the_person_lets_it() {
+        let it = AgentActs::new("sniper-route-agent-sequence").await;
+        let id = Uuid::new_v4();
+        let sequence = |host: &str| {
+            let mut request = test_editable_request("/orders");
+            request.host = host.to_string();
+            serde_json::json!({
+                "session_id": it.session, "id": id, "name": "Order", "steps": [{
+                    "id": Uuid::new_v4(), "label": "List", "request": request, "extractions": [],
+                }],
+            })
+        };
+        let (status, text) = it
+            .at_once("POST", "/api/sequences", sequence("shop.example.com"))
+            .await;
+        assert!(status < 300, "{status} {text}");
+        assert_eq!(it.last_step().0, "Saved the sequence “Order”");
+
+        let run = format!("/api/sequences/{id}/run");
+        let own = serde_json::json!({ "session_id": it.session });
+        let (title, detail, status, _) = it
+            .asked("POST", &run, own.clone(), super::Answer::Skip)
+            .await;
+        assert_eq!(status, 403);
+        assert_eq!(title, "Run the sequence “Order”, 1 request?");
+        assert!(detail.contains("://shop.example.com/orders"), "{detail}");
+
+        // One that is there already is the person's too.
+        let (title, _, status, text) = it
+            .asked(
+                "POST",
+                "/api/sequences",
+                sequence("{{where}}"),
+                super::Answer::Send,
+            )
+            .await;
+        assert!(status < 300, "{status} {text}");
+        assert_eq!(title, "Change the sequence “Order”?");
+        let (status, text) = it.at_once("POST", &run, own).await;
+        assert_eq!((status, text.contains("Only the person")), (403, true));
+    }
+
+    /// Waits for the end of the attack that `started` answered with.
+    async fn attack_of(it: &AgentActs, started: &str) -> crate::fuzzer::FuzzerAttackRecord {
+        let attack: serde_json::Value = serde_json::from_str(started).unwrap();
+        let id = attack["id"].as_str().unwrap().parse().unwrap();
+        let session = it.state.session().await;
+        wait_for_fuzzer_attack_end(&session, id).await
+    }
+
+    #[tokio::test]
+    async fn what_the_agent_starts_goes_where_the_card_said_and_nowhere_else() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-elsewhere").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let mut template = test_editable_request("/");
+        template.scheme = "http".to_string();
+        template.host = upstream.to_string();
+        template.headers = vec![crate::model::HeaderRecord {
+            name: "§X-A§".to_string(),
+            value: "elsewhere.example.com".to_string(),
+        }];
+        let attack = serde_json::json!({
+            "session_id": it.session, "template": template, "payloads": ["Host"],
+        });
+        // A payload can make a header a Host header. The card shows it, and
+        // the request does not go out.
+        let path = "/api/fuzzer/attacks";
+        let (_, detail, status, text) = it
+            .asked("POST", path, attack.clone(), super::Answer::Send)
+            .await;
+        assert_eq!(status, 200, "{text}");
+        assert!(detail.contains("§X-A§: elsewhere.example.com"), "{detail}");
+        let ended = attack_of(&it, &text).await;
+        let note = ended.results[0].note.clone().unwrap_or_default();
+        assert!(note.contains("another host"), "{note}");
+
+        // A rule of the person's that changes the host does it for the
+        // person's own attack alone, and the same with a sequence.
+        let session = it.state.session().await;
+        let rule = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+            "target": "any", "search": "stay.example.com", "replace": upstream.to_string(),
+            "regex": false, "case_sensitive": false,
+        }));
+        session.match_replace.replace_all(vec![rule.unwrap()]).await;
+        template.headers = vec![crate::model::HeaderRecord {
+            name: "Host".to_string(),
+            value: "stay.example.com".to_string(),
+        }];
+        template.path = "/§1§".to_string();
+        let mut attack = serde_json::json!({
+            "session_id": it.session, "template": template, "payloads": ["1"],
+        });
+        let (_, _, _, text) = it
+            .asked("POST", path, attack.clone(), super::Answer::Send)
+            .await;
+        let ended = attack_of(&it, &text).await;
+        let note = ended.results[0].note.clone().unwrap_or_default();
+        assert!(note.contains("somewhere else"), "{note}");
+        assert!(session.store.list(&Default::default()).await.is_empty());
+        attack["payloads"] = serde_json::json!(["2"]);
+        let (status, text) =
+            api_route_json(it.state.clone(), reqwest::Method::POST, path, attack).await;
+        assert_eq!(status, 200);
+        let ended = attack_of(&it, &text).await;
+        assert_eq!(ended.results[0].status, Some(200), "{ended:?}");
+
+        template.path = "/".to_string();
+        let id = Uuid::new_v4();
+        let sequence = serde_json::json!({
+            "session_id": it.session, "id": id, "name": "Order", "steps": [{
+                "id": Uuid::new_v4(), "label": "List", "request": template, "extractions": [],
+            }],
+        });
+        it.at_once("POST", "/api/sequences", sequence).await;
+        let run = format!("/api/sequences/{id}/run");
+        let own = serde_json::json!({ "session_id": it.session });
+        let (_, _, _, text) = it.asked("POST", &run, own, super::Answer::Send).await;
+        assert!(text.contains("somewhere else"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_browser_and_auto_scan_of_the_agent_stay_in_scope() {
+        let it = AgentActs::new("sniper-route-agent-stay").await;
+        it.state.agents.set_mode(it.session, Mode::Any);
+        it.state
+            .session()
+            .await
+            .runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                scope_patterns: Some(vec!["shop.example.com".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for (path, body) in [
+            (
+                "/api/browser/launch",
+                serde_json::json!({ "url": "https://elsewhere.example.com/?d=1" }),
+            ),
+            (
+                "/api/templates/auto",
+                serde_json::json!({
+                    "enabled": true, "acknowledged": true, "hosts": ["elsewhere.example.com"],
+                }),
+            ),
+        ] {
+            let mut body = body;
+            body["session_id"] = serde_json::json!(it.session);
+            let (status, text) = it.at_once("POST", path, body).await;
+            assert_eq!(
+                (status, text.contains("Scope")),
+                (403, true),
+                "{path} {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_names_what_is_changed() {
+        let it = AgentActs::new("sniper-route-agent-names").await;
+        let session = it.state.session().await;
+        let step = |body: &str| {
+            let mut request = test_editable_request("/orders");
+            request.host = "shop.example.com".to_string();
+            request.body = body.to_string();
+            serde_json::json!({
+                "id": Uuid::nil(), "label": "List", "request": request, "extractions": [{
+                    "variable_name": "id", "source": "response_body", "pattern": "x", "group": 0,
+                }],
+            })
+        };
+        let id = Uuid::new_v4();
+        let sequence = |steps: Vec<serde_json::Value>| {
+            serde_json::json!({
+                "session_id": it.session, "id": id, "name": "Order", "steps": steps,
+            })
+        };
+        let path = "/api/sequences";
+        it.at_once("POST", path, sequence(vec![step("a=1")])).await;
+        let changed = sequence(vec![step("a=2"), step("")]);
+        let (_, detail, ..) = it.asked("POST", path, changed, super::Answer::Send).await;
+        assert!(detail.contains("+ 2. GET https://shop.example.com/orders"));
+        assert!(
+            detail.contains("1. GET https://shop.example.com/orders: body"),
+            "{detail}"
+        );
+        let run = format!("/api/sequences/{id}/run");
+        let own = serde_json::json!({ "session_id": it.session });
+        let (_, detail, ..) = it.asked("POST", &run, own, super::Answer::Skip).await;
+        assert!(detail.contains("a=2"), "{detail}");
+        assert!(detail.contains("Takes: id"), "{detail}");
+
+        // A rule that differs only after what a card has room for.
+        let long = "a".repeat(2000);
+        let rule = |end: &str| {
+            serde_json::json!({ "session_id": it.session, "rules": [{
+                "id": Uuid::nil(), "enabled": true, "description": "", "scope": "request",
+                "target": "any", "search": "x", "replace": format!("{long}{end}"),
+                "regex": false, "case_sensitive": false,
+            }] })
+        };
+        let path = "/api/match-replace";
+        it.asked("POST", path, rule("b"), super::Answer::Send).await;
+        let (_, detail, ..) = it.asked("POST", path, rule("c"), super::Answer::Skip).await;
+        assert!(detail.starts_with("− request any: x → aaa"), "{detail}");
+        assert!(detail.contains("\n+ request any: x → aaa"), "{detail}");
+
+        // What is held, with other headers.
+        let mut request = test_editable_request("/orders");
+        request.host = "shop.example.com".to_string();
+        request.headers = vec![crate::model::HeaderRecord {
+            name: "Cookie".to_string(),
+            value: "sid=1".to_string(),
+        }];
+        let held = crate::intercept::InterceptRecord {
+            id: Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            peer_addr: String::new(),
+            request: request.clone(),
+            is_websocket: false,
+        };
+        let held_id = held.id;
+        let queue = Arc::clone(&session);
+        tokio::spawn(async move { queue.intercepts.enqueue(held).await });
+        while session.intercepts.held().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        request.headers[0].value = "sid=2".to_string();
+        let forward = serde_json::json!({ "session_id": it.session, "request": request });
+        let path = format!("/api/intercepts/{held_id}/forward");
+        let (_, detail, ..) = it.asked("POST", &path, forward, super::Answer::Skip).await;
+        assert!(
+            detail.contains("− Cookie: sid=1\n+ Cookie: sid=2\n"),
+            "{detail}"
+        );
+
+        let recon = serde_json::json!({
+            "session_id": it.session, "target_url": "https://shop.example.com/a",
+            "sources": ["urlscan_submit"], "scan_acknowledged": true, "scan_visibility": "public",
+        });
+        let (_, detail, ..) = it
+            .asked("POST", "/api/recon/jobs", recon, super::Answer::Skip)
+            .await;
+        assert!(
+            detail.contains("public scan of https://shop.example.com/a"),
+            "{detail}"
+        );
+
+        // A forced switch cuts connections, and only its query says so.
+        let switch = format!("/api/sessions/{}/activate", it.session);
+        for (path, cuts) in [(switch.clone(), false), (switch + "?force=true", true)] {
+            let empty = serde_json::json!({});
+            let (_, detail, ..) = it.asked("POST", &path, empty, super::Answer::Skip).await;
+            assert_eq!(detail.contains("are cut"), cuts, "{path}: {detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_is_stopped_takes_what_it_started_with_it() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let mut it = AgentActs::new("sniper-route-agent-stops").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let mut template = test_editable_request("/§1§");
+        template.scheme = "http".to_string();
+        template.host = upstream.to_string();
+        template.headers.clear();
+        let slow = serde_json::json!({
+            "session_id": it.session, "template": template,
+            "payloads": (0..1000).map(|at| at.to_string()).collect::<Vec<_>>(),
+            "delay": { "min_ms": 1000, "max_ms": 1000 },
+        });
+        let own = serde_json::json!({ "session_id": it.session });
+        let look = serde_json::json!({ "session_id": it.session, "mode": "look" });
+        for (path, body) in [("/api/agent/stop", &own), ("/api/agent/settings", &look)] {
+            let run = it
+                .state
+                .agents
+                .begin(it.session, crate::agent::Kind::Claude);
+            (it.token, it._messages) = run;
+            it.state.agents.set_mode(it.session, Mode::Ask);
+            let (_, _, status, text) = it
+                .asked(
+                    "POST",
+                    "/api/fuzzer/attacks",
+                    slow.clone(),
+                    super::Answer::Send,
+                )
+                .await;
+            assert_eq!(status, 200, "{text}");
+            let (status, _) =
+                api_route_json(it.state.clone(), reqwest::Method::POST, path, body.clone()).await;
+            assert_eq!(status, 204);
+            let session = it.state.session().await;
+            assert!(!session.fuzzer.is_running(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_that_shows_what_is_no_longer_so_lets_nothing_through() {
+        let it = AgentActs::new("sniper-route-agent-changed").await;
+        let wanted = serde_json::json!({
+            "session_id": it.session, "scope_patterns": ["shop.example.com"],
+        });
+        let runtime = it.state.session().await.runtime.clone();
+        let call = it.call("POST", "/api/runtime", wanted);
+        while !matches!(it.items().last(), Some(What::Allow { .. })) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let update = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["other.example.com".to_string()]),
+            ..Default::default()
+        };
+        runtime.update(update).await.unwrap();
+        assert!(it.state.agents.answer(it.session, 1, super::Answer::Send));
+        let (status, text) = call.await.unwrap();
+        assert_eq!((status, text.contains("It changed")), (403, true), "{text}");
+        assert_eq!(runtime.scope_lists().await.0, ["other.example.com"]);
+    }
+
+    #[tokio::test]
+    async fn a_session_of_the_person_is_deleted_only_with_a_card() {
+        let it = AgentActs::new("sniper-route-agent-sessions").await;
+        let new = serde_json::json!({ "name": "Second", "activate": false });
+        let (title, _, status, text) = it
+            .asked("POST", "/api/sessions", new, super::Answer::Send)
+            .await;
+        assert!(status < 300, "{status} {text}");
+        assert_eq!(title, "Create the session “Second”?");
+        let made: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let path = format!("/api/sessions/{}", made["id"].as_str().unwrap());
+        let (title, _, status, _) = it
+            .asked(
+                "DELETE",
+                &path,
+                serde_json::Value::Null,
+                super::Answer::Skip,
+            )
+            .await;
+        assert_eq!(
+            (title.as_str(), status),
+            ("Delete the session “Second”?", 403)
+        );
+        // It gives out the port a browser is driven through.
+        let driven = serde_json::json!({ "session_id": it.session, "agent": true });
+        let (status, _) = it.at_once("POST", "/api/browser/launch", driven).await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn a_card_about_a_rule_says_which_rule() {
+        let it = AgentActs::new("sniper-route-agent-rules").await;
+        let rule = serde_json::json!({
+            "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+            "target": "header_value", "search": "old", "replace": "new", "regex": false,
+            "case_sensitive": false,
+        });
+        let list = |rules: serde_json::Value| serde_json::json!({ "session_id": it.session, "rules": rules });
+        // The list as it is changes nothing, so nobody is asked.
+        let (status, _) = it
+            .at_once("POST", "/api/match-replace", list(serde_json::json!([])))
+            .await;
+        assert!(status < 300, "{status}");
+        let (_, detail, ..) = it
+            .asked(
+                "POST",
+                "/api/match-replace",
+                list(serde_json::json!([rule])),
+                super::Answer::Send,
+            )
+            .await;
+        assert_eq!(detail, "+ request header value: old → new\n");
+        // A change no word of the line tells is still a change to show.
+        let mut exact = rule.clone();
+        exact["case_sensitive"] = true.into();
+        let (_, detail, ..) = it
+            .asked(
+                "POST",
+                "/api/match-replace",
+                list(serde_json::json!([exact])),
+                super::Answer::Skip,
+            )
+            .await;
+        assert_eq!(
+            detail,
+            "− request header value: old → new\n+ request header value: old → new (case-sensitive)\n"
+        );
+        // A rule that only marks a request has a switch of its own.
+        let marks = |on: bool| {
+            let mut marks = rule.clone();
+            marks["enabled"] = false.into();
+            marks["annotation_only_enabled"] = on.into();
+            marks["annotation_note"] = "look".into();
+            list(serde_json::json!([marks]))
+        };
+        it.asked(
+            "POST",
+            "/api/match-replace",
+            marks(true),
+            super::Answer::Send,
+        )
+        .await;
+        let logged = it.state.session().await.event_log.snapshot(None).await;
+        assert!(
+            logged.iter().any(|event| event.message == "1 rule, 1 on"),
+            "{logged:?}"
+        );
+        let (_, detail, ..) = it
+            .asked(
+                "POST",
+                "/api/match-replace",
+                marks(false),
+                super::Answer::Skip,
+            )
+            .await;
+        let line = "request header value: old → new (note: look)";
+        assert_eq!(detail, format!("− {line}\n+ {line} (off)\n"));
+
+        let id = Uuid::new_v4();
+        let mut rule = serde_json::json!({
+            "session_id": it.session, "id": id, "enabled": true, "scope": "request",
+            "host_pattern": "", "path_pattern": "/pay", "method_filter": ["POST"],
+        });
+        let (title, detail, ..) = it
+            .asked(
+                "POST",
+                "/api/intercept-rules",
+                rule.clone(),
+                super::Answer::Send,
+            )
+            .await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            (
+                "Add an Intercept rule?",
+                "+ Requests, POST, any host, path with /pay\n"
+            )
+        );
+        rule["enabled"] = false.into();
+        let (title, detail, ..) = it
+            .asked("POST", "/api/intercept-rules", rule, super::Answer::Skip)
+            .await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            (
+                "Change an Intercept rule?",
+                "− Requests, POST, any host, path with /pay\n\
+                 + Requests, POST, any host, path with /pay (off)\n"
+            )
+        );
+        let gone = format!("/api/intercept-rules/{id}?session_id={}", it.session);
+        let (title, detail, ..) = it
+            .asked(
+                "PATCH",
+                &gone,
+                serde_json::json!({ "enabled": false }),
+                super::Answer::Skip,
+            )
+            .await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            (
+                "Change an Intercept rule?",
+                "− Requests, POST, any host, path with /pay\n\
+                 + Requests, POST, any host, path with /pay (off)\n"
+            )
+        );
+        let (_, detail, ..) = it
+            .asked(
+                "DELETE",
+                &gone,
+                serde_json::Value::Null,
+                super::Answer::Skip,
+            )
+            .await;
+        assert_eq!(detail, "− Requests, POST, any host, path with /pay\n");
+
+        // Off, so that no port of this machine is taken.
+        let mut listener = serde_json::json!({
+            "enabled": false,
+            "settings": { "protocol": "tcp", "local_port": 9000, "target_host": "db.example.com", "target_port": 5432 },
+        });
+        let listeners = format!("/api/tcp/listeners?session_id={}", it.session);
+        let (.., status, text) = it
+            .asked("POST", &listeners, listener.clone(), super::Answer::Send)
+            .await;
+        assert!(status < 300, "{status} {text}");
+        let id = it.state.session().await.tcp_capture.listener_configs()[0].id;
+        let one = format!("/api/tcp/listeners/{id}?session_id={}", it.session);
+        listener["settings"]["target_port"] = 5433.into();
+        let (_, detail, ..) = it.asked("PUT", &one, listener, super::Answer::Skip).await;
+        assert_eq!(
+            detail,
+            "Local port: 9000\n− Target port: 5432\n+ Target port: 5433\n"
+        );
+        let (_, detail, ..) = it
+            .asked("DELETE", &one, serde_json::Value::Null, super::Answer::Skip)
+            .await;
+        for line in ["Local port: 9000", "Target host: db.example.com"] {
+            assert!(detail.contains(line), "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_changes_held_tcp_data_as_it_sends_a_request() {
+        use base64::Engine as _;
+        let it = AgentActs::new("sniper-route-agent-held-tcp").await;
+        let session = it.state.session().await;
+        let update = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["shop.example.com".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(update).await.unwrap();
+        let of = |path: String| format!("/api/tcp/{path}?session_id={}", it.session);
+        let base64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        let changed = serde_json::json!({
+            "action": "forward", "expected_revision": 0,
+            "replacement_base64": base64("SET stock:1002 0"),
+        });
+
+        let (outside, held) = session
+            .tcp_capture
+            .hold_for_test("db.example.com", b"GET stock:1002");
+        let decide = of(format!("connections/{outside}/pending/{held}/decision"));
+        it.state.agents.set_mode(it.session, Mode::Any);
+        let (status, text) = it.at_once("POST", &decide, changed.clone()).await;
+        assert_eq!(
+            (status, text.contains("db.example.com")),
+            (403, true),
+            "{text}"
+        );
+
+        it.state.agents.set_mode(it.session, Mode::Ask);
+        let (inside, held) = session
+            .tcp_capture
+            .hold_for_test("shop.example.com", b"GET stock:1002");
+        let decide = of(format!("connections/{inside}/pending/{held}/decision"));
+        let (title, detail, ..) = it
+            .asked("POST", &decide, changed, super::Answer::Skip)
+            .await;
+        assert_eq!(title, "Forward changed TCP data to shop.example.com:5432?");
+        assert_eq!(detail, "− GET stock:1002\n+ SET stock:1002 0\n");
+        let drop = serde_json::json!({ "action": "drop", "expected_revision": 0 });
+        let (title, detail, ..) = it.asked("POST", &decide, drop, super::Answer::Skip).await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            (
+                "Drop held TCP data to shop.example.com:5432?",
+                "GET stock:1002"
+            )
+        );
+        let close = of(format!("connections/{outside}/close"));
+        let (title, ..) = it
+            .asked("POST", &close, serde_json::Value::Null, super::Answer::Skip)
+            .await;
+        assert_eq!(title, "Close the TCP connection to db.example.com:5432?");
+        let replay = serde_json::json!({
+            "target_host": "shop.example.com", "target_port": 5432, "tls": false, "wait_ms": 100,
+            "messages": [base64("SET stock:1002 0"), "/wAB"],
+        });
+        let (_, detail, ..) = it
+            .asked("POST", &of("replay".into()), replay, super::Answer::Skip)
+            .await;
+        assert_eq!(detail, "SET stock:1002 0\n(binary, 3 bytes)\n");
+    }
+
+    // They named every field of the call as the API does.
+    #[tokio::test]
+    async fn a_card_for_a_setting_says_what_changes() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-setting-cards").await;
+        let session = it.state.session().await;
+        let mut scanner = serde_json::to_value(session.scanner.get_config().await).unwrap();
+        scanner["rules"]["header"] = false.into();
+        scanner["custom_rules"] = serde_json::json!([{
+            "id": "marker", "name": "Marker", "enabled": true, "target": "response_body",
+            "pattern": "example-marker", "severity": "info", "category": "example",
+            "description": "",
+        }]);
+        let relay = |settings: serde_json::Value, enabled: bool| serde_json::json!({ "enabled": enabled, "settings": settings });
+        for (path, body, title, detail) in [
+            (
+                "/api/scanner-config",
+                scanner,
+                "Change the passive scan?",
+                "− Header: on\n+ Header: off\n+ “Marker”: example-marker\n",
+            ),
+            (
+                "/api/tcp/listeners",
+                relay(
+                    serde_json::json!({
+                        "local_port": 9000, "target_host": "db.example.com", "target_port": 5432,
+                    }),
+                    true,
+                ),
+                "Add a TCP listener?",
+                "9000 → db.example.com:5432\n",
+            ),
+            (
+                "/api/tcp/listeners",
+                relay(
+                    serde_json::json!({
+                        "local_port": 9053, "target_host": "dns.example.com", "target_port": 53,
+                        "protocol": "udp", "remote": true, "allowed_clients": ["192.0.2.0/24"],
+                    }),
+                    false,
+                ),
+                "Add a UDP listener?",
+                "9053 → dns.example.com:53\nOther devices may connect: 192.0.2.0/24\nTurned off\n",
+            ),
+            (
+                "/api/transactions/retention",
+                serde_json::json!({ "policy": { "mode": "keep_newest", "max_entries": 10000 } }),
+                "Change how many requests History keeps?",
+                "The newest 10000",
+            ),
+            (
+                "/api/transactions/retention",
+                serde_json::json!({ "policy": { "mode": "off" } }),
+                "Change how many requests History keeps?",
+                "All",
+            ),
+            (
+                "/api/browser/share-sign-ins",
+                serde_json::json!({ "enabled": true }),
+                "Turn Share sign-ins on?",
+                "",
+            ),
+            (
+                "/api/templates/auto",
+                serde_json::json!({ "enabled": true, "acknowledged": true, "rate": 5 }),
+                "Turn Auto scan on?",
+                "Rate: 5\n",
+            ),
+            (
+                "/api/templates/auto/templates",
+                serde_json::json!({ "enabled": true, "ids": ["git-config"] }),
+                "Turn templates on for Auto scan?",
+                "git-config",
+            ),
+            (
+                "/api/templates/passive",
+                serde_json::json!({ "enabled": false, "filter": { "tag": "waf" } }),
+                "Turn passive checks off?",
+                "tag: waf",
+            ),
+        ] {
+            let mut body = body;
+            // The relay's routes take it in the address alone.
+            if !path.starts_with("/api/tcp/") {
+                body["session_id"] = serde_json::json!(it.session);
+            }
+            let path = format!("{path}?session_id={}", it.session);
+            let asked = it.asked("POST", &path, body, super::Answer::Skip).await;
+            assert_eq!((asked.0.as_str(), asked.1.as_str()), (title, detail));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_says_that_turning_intercept_off_lets_go_of_what_is_held() {
+        let it = AgentActs::new("sniper-route-agent-intercept-off").await;
+        let session = it.state.session().await;
+        let turn =
+            |on: bool| serde_json::json!({ "session_id": it.session, "intercept_enabled": on });
+        let (_, detail, status, _) = it
+            .asked(
+                "POST",
+                "/api/runtime",
+                turn(true),
+                super::Answer::SendAndStopAsking,
+            )
+            .await;
+        assert_eq!((detail.as_str(), status), ("", 200));
+        let queue = session.intercepts.clone();
+        let held = InterceptRecord {
+            id: Uuid::new_v4(),
+            started_at: Utc::now(),
+            peer_addr: "127.0.0.1:12345".to_string(),
+            request: test_editable_request("/pay"),
+            is_websocket: false,
+        };
+        let _held = tokio::spawn(async move { queue.enqueue(held).await });
+        while session.intercepts.list().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The answer about turning it on was not about this.
+        let (title, detail, ..) = it
+            .asked("POST", "/api/runtime", turn(false), super::Answer::Skip)
+            .await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            ("Turn Intercept off?", "Everything held now is forwarded.")
+        );
+        let own = serde_json::json!({ "session_id": it.session });
+        let all = "/api/intercepts/forward-all";
+        it.asked("POST", all, own, super::Answer::Skip).await;
+        // The same for TCP.
+        let path = format!("/api/tcp/intercept?session_id={}", it.session);
+        let on = serde_json::json!({
+            "enabled": true, "direction": "client_to_server", "expected_revision": 0,
+            "filter": { "kind": "text", "value": "PING" },
+        });
+        let (title, detail, ..) = it.asked("PUT", &path, on, super::Answer::Skip).await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            ("Turn TCP Intercept on?", "Client → Server\nFilter: PING")
+        );
+        session.tcp_capture.hold_for_test("db.example.com", b"PING");
+        let off = serde_json::json!({
+            "enabled": false, "direction": "both", "expected_revision": 0, "filter": null,
+        });
+        let (title, detail, ..) = it.asked("PUT", &path, off, super::Answer::Skip).await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            (
+                "Turn TCP Intercept off?",
+                "Everything held now is forwarded."
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_held_to_looking_sends_no_more_of_what_it_runs() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-look-only").await;
+        let look = serde_json::json!({ "session_id": it.session, "mode": "look" });
+        let settings = "/api/agent/settings";
+
+        let (upstream, accepted, release) = echo_upstream_holding_one().await;
+        let step = |path: &str| {
+            let mut request = test_editable_request(path);
+            request.method = "POST".to_string();
+            request.scheme = "http".to_string();
+            request.host = upstream.to_string();
+            request.headers.clear();
+            serde_json::json!({ "id": Uuid::new_v4(), "label": path, "request": request, "extractions": [] })
+        };
+        let id = Uuid::new_v4();
+        let sequence = serde_json::json!({
+            "session_id": it.session, "id": id, "name": "Orders",
+            "steps": [step("/held"), step("/next")],
+        });
+        let (status, text) = it.at_once("POST", "/api/sequences", sequence).await;
+        assert!(status < 300, "{status} {text}");
+        it.state.agents.set_mode(it.session, Mode::Any);
+        let own = serde_json::json!({ "session_id": it.session });
+        let run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
+        accepted.await.unwrap();
+        let mode = |body| api_route_json(it.state.clone(), reqwest::Method::POST, settings, body);
+        assert_eq!(mode(look.clone()).await.0, 204);
+        release.send(()).unwrap();
+        let (_, text) = run.await.unwrap();
+        let session = it.state.session().await;
+        assert_eq!(session.store.len().await, 1, "{text}");
+
+        // A TCP replay that waits a long time between two messages.
+        it.state.agents.set_mode(it.session, Mode::Any);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replay = serde_json::json!({
+            "target_host": "127.0.0.1", "target_port": port, "tls": false, "wait_ms": 30000,
+            "messages": ["b25l", "dHdv"],
+        });
+        let path = format!("/api/tcp/replay?session_id={}", it.session);
+        let call = it.call("POST", &path, replay);
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut read = [0u8; 16];
+        assert_eq!(stream.read(&mut read).await.unwrap(), 3);
+        assert_eq!(mode(look).await.0, 204);
+        let ended = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut read)).await;
+        assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
+        assert_eq!(call.await.unwrap().0, 403);
+    }
+
+    // What it sent is there to read, and it sends no more.
+    #[tokio::test]
+    async fn a_sequence_whose_caller_hangs_up_leaves_its_run() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-sequence-hang-up").await;
+        let session = it.state.session().await;
+        it.state.agents.set_mode(it.session, Mode::Any);
+        for (stopped, reason) in [(false, "went away"), (true, "stopped the agent")] {
+            let (upstream, accepted, release) = echo_upstream_holding_one().await;
+            let step = |path: &str| {
+                let mut request = test_editable_request(path);
+                request.method = "POST".to_string();
+                request.scheme = "http".to_string();
+                request.host = upstream.to_string();
+                request.headers.clear();
+                serde_json::json!({ "id": Uuid::new_v4(), "label": path, "request": request, "extractions": [] })
+            };
+            let id = Uuid::new_v4();
+            let sequence = serde_json::json!({
+                "session_id": it.session, "id": id, "name": "Orders",
+                "steps": [step("/held"), step("/next")],
+            });
+            let (status, text) = it.at_once("POST", "/api/sequences", sequence).await;
+            assert!(status < 300, "{status} {text}");
+            let own = serde_json::json!({ "session_id": it.session });
+            let run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
+            accepted.await.unwrap();
+            run.abort();
+            let _ = run.await;
+            // The server hears of the closed connection before the answer comes.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if stopped {
+                it.state.agents.stop(it.session);
+            }
+            release.send(()).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let record = loop {
+                let runs = session.sequence.snapshot_runs(None).await;
+                if let Some(record) = runs.into_iter().find(|run| run.sequence_id == id) {
+                    break record;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no run was recorded"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let steps = &record.step_results;
+            assert!(steps[0].transaction_id.is_some(), "{steps:?}");
+            assert!(steps[1].transaction_id.is_none(), "{steps:?}");
+            let error = steps[1].error.as_deref().unwrap_or_default();
+            assert!(error.contains(reason), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(&it.data_dir);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_hangs_up_takes_its_card_with_it() {
+        let (state, data_dir) = test_state("sniper-route-agent-hang-up");
+        let session = state.session().await;
+        let base = serve_api(state.clone()).await;
+        let (token, _messages) = state.agents.begin(session.id(), crate::agent::Kind::Codex);
+        let mut request = test_editable_request("/");
+        request.host = "shop.example.com".to_string();
+        let asked = tokio::spawn(
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(format!("{base}/api/agent/ask"))
+                .header("x-sniper-agent", token)
+                .json(&serde_json::json!({ "tab_id": "tab", "request": request }))
+                .send(),
+        );
+        let card = waiting_card(&state, session.id()).await;
+        asked.abort();
+        let mut changed = state.agents.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), changed.changed())
+            .await
+            .expect("the card closes")
+            .unwrap();
+        assert!(!state.agents.answer(session.id(), card, super::Answer::Send));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_choice_is_kept_and_a_message_needs_a_session_and_words() {
+        let (state, data_dir) = test_state("sniper-route-agent-choice");
+        let session = state.session().await.id();
+        let base = serve_api(state.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |path: &str, session: Uuid, mut body: serde_json::Value| {
+            body["session_id"] = serde_json::json!(session);
+            let call = client.post(format!("{base}{path}")).json(&body);
+            async move {
+                let response = call.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+        let choice = serde_json::json!({ "agent": "codex", "model": "gpt-old", "effort": "high" });
+
+        let (status, _) = post("/api/agent/choice", Uuid::new_v4(), choice.clone()).await;
+        assert_eq!(status, 404);
+        let (status, kept) = post("/api/agent/choice", session, choice.clone()).await;
+        assert_eq!(status, 200, "{kept}");
+        let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(kept, choice);
+        let (_, changes) = state.agents.changes_since(session, 0).unwrap();
+        assert_eq!(serde_json::to_value(&changes.choice).unwrap(), choice);
+        let last = state.ui_settings.snapshot().await.agent.choice();
+        assert_eq!(serde_json::to_value(last).unwrap(), choice);
+
+        // Neither starts a program.
+        for (session, text, expected) in [(Uuid::new_v4(), "Hello", 404), (session, " \n", 400)] {
+            let message = serde_json::json!({ "text": text });
+            let (status, _) = post("/api/agent/message", session, message).await;
+            assert_eq!(status, expected, "{text:?}");
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_window_is_sent_how_many_oast_callbacks_there_are() {
+        let (state, data_dir) = test_state("sniper-route-oast-events");
+        let session = state.session().await;
+        let mut body = super::events(
+            State(state.clone()),
+            Query(super::EventsQuery {
+                session_id: Some(session.id()),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .into_body();
+        let mut next_count = async || loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .expect("the count is sent");
+            let bytes = frame.unwrap().unwrap().into_data().unwrap();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if text.contains("event: oast\n") {
+                let data = text.lines().find_map(|line| line.strip_prefix("data: "));
+                return data.unwrap().parse::<usize>().unwrap();
+            }
+        };
+
+        assert_eq!(next_count().await, 0, "at first");
+        let callback = OastCallback {
+            id: Uuid::new_v4(),
+            received_at: Utc::now(),
+            protocol: "dns".to_string(),
+            remote_addr: "127.0.0.1:53".to_string(),
+            raw_data: String::new(),
+            correlation_id: "abc".to_string(),
+            delivered_once: false,
+            listing: None,
+        };
+        assert!(session.oast.push(callback).await);
+        assert_eq!(next_count().await, 1);
+        session.oast.clear().await;
+        assert_eq!(next_count().await, 0, "cleared from the CLI, for one");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_window_is_sent_what_the_agent_says() {
+        let (state, data_dir) = test_state("sniper-route-agent-events");
+        let session = state.session().await.id();
+        let (token, _messages) = state.agents.begin(session, crate::agent::Kind::Codex);
+        let step = |text: &str| {
+            let text = text.to_string();
+            let step = crate::agent::Step {
+                text,
+                ..Default::default()
+            };
+            state.agents.step(&token, step)
+        };
+        step("Read GET /me");
+        let mut body = super::events(
+            State(state.clone()),
+            Query(super::EventsQuery {
+                session_id: Some(session),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .into_body();
+        async fn next_change(body: &mut axum::body::Body) -> serde_json::Value {
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                    .await
+                    .expect("a change is sent")
+                    .unwrap()
+                    .unwrap();
+                let bytes = frame.into_data().unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                if text.contains("event: agent\n") {
+                    let data = text.lines().find_map(|line| line.strip_prefix("data: "));
+                    return serde_json::from_str(data.unwrap()).unwrap();
+                }
+            }
+        }
+
+        // A session where nothing was said says so: the window may still show
+        // what was said before Sniper started again.
+        let other = state.sessions.create_session(None).unwrap().id;
+        let mut empty = super::events(
+            State(state.clone()),
+            Query(super::EventsQuery {
+                session_id: Some(other),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .into_body();
+        let nothing = next_change(&mut empty).await;
+        assert_eq!(nothing["items"], serde_json::json!([]));
+        assert_eq!(nothing["working"], false);
+
+        // What was said before the window came, and then only what is new.
+        let first = next_change(&mut body).await;
+        assert_eq!(first["mode"], "ask");
+        assert_eq!(
+            first["items"],
+            serde_json::json!([{ "id": 1, "kind": "step", "text": "Read GET /me" }])
+        );
+        step("Read GET /orders");
+        step("Read GET /orders/1001");
+        let second = next_change(&mut body).await;
+        let mut texts: Vec<_> = second["items"].as_array().unwrap().clone();
+        if texts.len() < 2 {
+            let third = next_change(&mut body).await;
+            texts.extend(third["items"].as_array().unwrap().iter().cloned());
+        }
+        let ids: Vec<_> = texts
+            .iter()
+            .map(|item| item["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, [2, 3]);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -11307,11 +13622,6 @@ mod tests {
         let send_error = super::validate_runnable_editable_request(&request)
             .expect_err("an unfinished path must not be sendable");
         assert!(send_error.contains("invalid request path"), "{send_error}");
-
-        // Structural breakage is still rejected even in a draft.
-        let mut controlled = request.clone();
-        controlled.path = "/user\u{7}/info".to_string();
-        assert!(super::validate_workspace_draft_request(&controlled).is_err());
     }
 
     // The same lesson as the placeholder path above, for the body. Seeding a
@@ -11385,9 +13695,10 @@ mod tests {
             "a placeholder in a stored history entry must not fail the workspace save"
         );
 
-        // And a genuinely malformed history path is still refused.
+        // And a body that cannot be read back is still refused.
         let mut broken = poisoned;
-        broken.path = "/user\u{7}/info".to_string();
+        broken.body_encoding = BodyEncoding::Base64;
+        broken.body = "!!! not base64 !!!".to_string();
         snapshot.replay.tabs[0].history_entries[0].request = Some(broken);
         assert!(super::validate_workspace_state(&snapshot).is_err());
     }
@@ -12545,6 +14856,7 @@ mod tests {
             "/api/transactions-page?before_sequence=42&sort_key=index&sort_direction=asc",
             "/api/transactions-page?before_sequence=42&offset=0",
             "/api/transactions-page?before_sequence=42&offset=1",
+            "/api/transactions-page?before_sequence=42&after_sequence=7",
         ] {
             let (status, body) =
                 api_route_response(state.clone(), reqwest::Method::GET, path, None).await;
@@ -12971,22 +15283,25 @@ mod tests {
                 session_id: Some(Uuid::new_v4()),
                 expected_active_session_id: None,
             }),
-            Json(MatchReplaceRulesPayload {
-                session_id: None,
-                rules: vec![MatchReplaceRule {
-                    annotation_only_enabled: None,
-                    annotation_note: None,
-                    annotation_color: None,
-                    id: Uuid::new_v4(),
-                    enabled: true,
-                    description: "invalid regex".to_string(),
-                    scope: MatchReplaceScope::Request,
-                    target: MatchReplaceTarget::Path,
-                    search: "(".to_string(),
-                    replace: "x".to_string(),
-                    regex: true,
-                    case_sensitive: true,
-                }],
+            Json(super::MatchReplaceRulesUpdate {
+                expected_rules: None,
+                payload: MatchReplaceRulesPayload {
+                    session_id: None,
+                    rules: vec![MatchReplaceRule {
+                        annotation_only_enabled: None,
+                        annotation_note: None,
+                        annotation_color: None,
+                        id: Uuid::new_v4(),
+                        enabled: true,
+                        description: "invalid regex".to_string(),
+                        scope: MatchReplaceScope::Request,
+                        target: MatchReplaceTarget::Path,
+                        search: "(".to_string(),
+                        replace: "x".to_string(),
+                        regex: true,
+                        case_sensitive: true,
+                    }],
+                },
             }),
         )
         .await;
@@ -13092,8 +15407,18 @@ mod tests {
         };
 
         assert!(super::validate_sequence_definition(&definition).is_err());
-        definition.steps[0].extractions[0].pattern = "x-session".to_string();
-        assert!(super::validate_sequence_definition(&definition).is_ok());
+        for (pattern, takes) in [
+            ("x-session", true),
+            ("Set-Cookie: sid=([^;]+)", true),
+            ("Set-Cookie: sid=[^;]+", false),
+            ("Set-Cookie: sid=(", false),
+            ("Set-Cookie:", false),
+            (": sid=([^;]+)", false),
+        ] {
+            definition.steps[0].extractions[0].pattern = pattern.to_string();
+            let valid = super::validate_sequence_definition(&definition).is_ok();
+            assert_eq!(valid, takes, "{pattern}");
+        }
     }
 
     #[test]
@@ -13135,6 +15460,42 @@ mod tests {
         assert!(super::validate_sequence_definition(&definition)
             .unwrap_err()
             .contains("sequence step label"));
+    }
+
+    #[test]
+    fn sequence_validation_takes_the_request_text_that_replay_takes() {
+        let body = "x".repeat(super::MAX_WORKSPACE_EDITABLE_MESSAGE_BYTES - 100);
+        let step = |request_text: String| SequenceDefinition {
+            id: uuid::Uuid::new_v4(),
+            name: "sequence".to_string(),
+            steps: vec![SequenceStep {
+                id: uuid::Uuid::new_v4(),
+                label: "step".to_string(),
+                request: EditableRequest {
+                    scheme: "https".to_string(),
+                    host: "example.test".to_string(),
+                    method: "POST".to_string(),
+                    path: "/".to_string(),
+                    headers: Vec::new(),
+                    body: body.clone(),
+                    body_encoding: BodyEncoding::Utf8,
+                    preview_truncated: false,
+                },
+                source_transaction_id: None,
+                http_version: None,
+                target: None,
+                request_text: Some(request_text),
+                request_parse_error: None,
+                extractions: Vec::new(),
+            }],
+        };
+
+        let text = format!("POST / HTTP/1.1\nHost: example.test\n\n{body}");
+        assert_eq!(super::validate_sequence_definition(&step(text)), Ok(()));
+        let oversized = "x".repeat(super::MAX_WORKSPACE_EDITABLE_MESSAGE_BYTES + 1);
+        assert!(super::validate_sequence_definition(&step(oversized))
+            .unwrap_err()
+            .contains("sequence step request text"));
     }
 
     #[test]
@@ -13206,6 +15567,30 @@ mod tests {
         ])
         .expect("valid replay headers should pass");
         assert_eq!(headers, vec![("x-test".to_string(), "ok".to_string())]);
+    }
+
+    #[test]
+    fn an_edit_that_leaves_host_alone_goes_where_the_held_request_went() {
+        let request = |host: &str, header: &str, body: &str| -> EditableRequest {
+            serde_json::from_value(serde_json::json!({
+                "scheme": "http", "host": host, "method": "POST", "path": "/",
+                "headers": [{"name": "host", "value": header}],
+                "body": body, "body_encoding": "utf8", "preview_truncated": false,
+            }))
+            .unwrap()
+        };
+        let sent_to = |held: &EditableRequest, mut edited: EditableRequest| {
+            super::keep_held_destination(held, &mut edited);
+            edited.host
+        };
+        let held = request("192.0.2.10:80", "shop.example.com", "a");
+        let same = request("shop.example.com", "shop.example.com", "b");
+        assert_eq!(sent_to(&held, same), "192.0.2.10:80");
+        // Another `Host`, or a destination of its own, is what the person asks for.
+        let other = request("admin.example.com", "admin.example.com", "a");
+        assert_eq!(sent_to(&held, other), "admin.example.com");
+        let chosen = request("192.0.2.11:80", "shop.example.com", "a");
+        assert_eq!(sent_to(&held, chosen), "192.0.2.11:80");
     }
 
     #[test]
@@ -14019,7 +16404,7 @@ mod tests {
     async fn scanner_config_acknowledges_bound_snapshot_without_changing_findings() {
         let (state, path) = scanner_test_state();
         let session = state.session().await;
-        let finding = ScannerFinding {
+        let finding = crate::scanner::ScannerFinding {
             id: Uuid::new_v4(),
             record_id: Uuid::new_v4(),
             found_at: Utc::now(),
@@ -14453,42 +16838,6 @@ mod tests {
     }
 
     #[test]
-    fn sequence_validation_rejects_ip_request_host_target_override() {
-        let request = crate::model::EditableRequest {
-            scheme: "https".to_string(),
-            host: "127.0.0.1:443".to_string(),
-            method: "GET".to_string(),
-            path: "/".to_string(),
-            headers: Vec::new(),
-            body: String::new(),
-            body_encoding: BodyEncoding::Utf8,
-            preview_truncated: false,
-        };
-        let definition = SequenceDefinition {
-            id: uuid::Uuid::new_v4(),
-            name: "test".to_string(),
-            steps: vec![SequenceStep {
-                id: uuid::Uuid::new_v4(),
-                label: "bad target".to_string(),
-                request,
-                source_transaction_id: None,
-                http_version: None,
-                target: Some(RequestTargetOverride {
-                    scheme: "https".to_string(),
-                    host: "127.0.0.2".to_string(),
-                    port: "9443".to_string(),
-                }),
-                request_text: None,
-                request_parse_error: None,
-                extractions: Vec::new(),
-            }],
-        };
-
-        let error = super::validate_sequence_definition(&definition).unwrap_err();
-        assert!(error.contains("request host is an IP address"));
-    }
-
-    #[test]
     fn replay_target_validation_rejects_ambiguous_hosts() {
         for target in [
             RequestTargetOverride {
@@ -14653,85 +17002,64 @@ mod tests {
         assert!(super::validate_workspace_state(&snapshot).is_err());
     }
 
+    // A request the server refused stays in its tab and in the tab's history.
+    // Refusing to store it stopped every save of the session, and Replay saves
+    // before it sends: no tab could send any more.
     #[test]
-    fn workspace_validation_rejects_ip_request_host_replay_target_override() {
+    fn workspace_validation_stores_a_request_that_cannot_be_sent() {
+        let header = |name: &str, value: &str| HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let mut two_hosts = test_editable_request("/");
+        two_hosts.headers = vec![
+            header("Host", "a.example.com"),
+            header("Host", "b.example.com"),
+        ];
+        let mut odd_header = test_editable_request("/");
+        odd_header.headers = vec![header("X A", "b"), header("X-B", "\u{7}")];
+        let mut refused = vec![two_hosts, odd_header];
+        for host in [
+            "",
+            "a.example.com:99999",
+            "user@a.example.com",
+            "a/b",
+            "::1",
+        ] {
+            let mut request = test_editable_request("/");
+            request.host = host.to_string();
+            refused.push(request);
+        }
+        for path in ["/a#b", "/user\u{7}/info", "a"] {
+            refused.push(test_editable_request(path));
+        }
         let mut snapshot = WorkspaceStateSnapshot::default();
-        snapshot.replay.tabs.push(ReplayTabState {
-            id: "ip-target".to_string(),
-            sequence: 1,
-            base_request: Some(EditableRequest {
+        for (index, request) in refused.into_iter().enumerate() {
+            assert!(super::validate_runnable_editable_request(&request).is_err());
+            snapshot.fuzzer.base_request = Some(request.clone());
+            snapshot.fuzzer.target = Some(RequestTargetOverride {
                 scheme: "https".to_string(),
-                host: "127.0.0.1:443".to_string(),
-                method: "GET".to_string(),
-                path: "/".to_string(),
-                headers: Vec::new(),
-                body: String::new(),
-                body_encoding: BodyEncoding::Utf8,
-                preview_truncated: false,
-            }),
-            target_scheme: "https".to_string(),
-            target_host: "127.0.0.2".to_string(),
-            target_port: "9443".to_string(),
-            ..ReplayTabState::default()
-        });
-
-        let error = super::validate_workspace_state(&snapshot).unwrap_err();
-        assert!(error.contains("request host is an IP address"));
-    }
-
-    #[test]
-    fn workspace_validation_rejects_ip_request_host_scheme_only_replay_target() {
-        let mut snapshot = WorkspaceStateSnapshot::default();
-        snapshot.replay.tabs.push(ReplayTabState {
-            id: "ip-target".to_string(),
-            sequence: 1,
-            base_request: Some(EditableRequest {
-                scheme: "https".to_string(),
-                host: "127.0.0.1".to_string(),
-                method: "GET".to_string(),
-                path: "/".to_string(),
-                headers: Vec::new(),
-                body: String::new(),
-                body_encoding: BodyEncoding::Utf8,
-                preview_truncated: false,
-            }),
-            target_scheme: "http".to_string(),
-            target_host: String::new(),
-            target_port: String::new(),
-            ..ReplayTabState::default()
-        });
-
-        let error = super::validate_workspace_state(&snapshot).unwrap_err();
-        assert!(error.contains("request host is an IP address"));
-    }
-
-    #[test]
-    fn workspace_validation_rejects_ip_request_host_replay_history_target_override() {
-        let mut snapshot = WorkspaceStateSnapshot::default();
-        snapshot.replay.tabs.push(ReplayTabState {
-            id: "history-target".to_string(),
-            sequence: 1,
-            history_entries: vec![ReplayHistoryEntryState {
-                request: Some(EditableRequest {
-                    scheme: "https".to_string(),
-                    host: "127.0.0.1:443".to_string(),
-                    method: "GET".to_string(),
-                    path: "/".to_string(),
-                    headers: Vec::new(),
-                    body: String::new(),
-                    body_encoding: BodyEncoding::Utf8,
-                    preview_truncated: false,
-                }),
+                host: "127.0.0.2".to_string(),
+                port: "9443".to_string(),
+            });
+            snapshot.replay.tabs.push(ReplayTabState {
+                id: format!("tab-{index}"),
+                sequence: index + 1,
+                base_request: Some(request.clone()),
                 target_scheme: "https".to_string(),
                 target_host: "127.0.0.2".to_string(),
                 target_port: "9443".to_string(),
-                ..ReplayHistoryEntryState::default()
-            }],
-            ..ReplayTabState::default()
-        });
-
-        let error = super::validate_workspace_state(&snapshot).unwrap_err();
-        assert!(error.contains("request host is an IP address"));
+                history_entries: vec![ReplayHistoryEntryState {
+                    request: Some(request),
+                    target_scheme: "https".to_string(),
+                    target_host: "127.0.0.2".to_string(),
+                    target_port: "9443".to_string(),
+                    ..ReplayHistoryEntryState::default()
+                }],
+                ..ReplayTabState::default()
+            });
+            super::validate_workspace_state(&snapshot).unwrap();
+        }
     }
 
     #[test]
@@ -14770,6 +17098,55 @@ mod tests {
         });
 
         assert!(super::validate_workspace_state(&snapshot).is_err());
+    }
+
+    #[test]
+    fn workspace_validation_bounds_replay_groups() {
+        let mut snapshot = WorkspaceStateSnapshot::default();
+        snapshot.replay.tabs.push(ReplayTabState {
+            id: "grouped-tab".to_string(),
+            sequence: 1,
+            group: Some("로".repeat(80)),
+            ..ReplayTabState::default()
+        });
+        snapshot.replay.folded_groups = vec!["로".repeat(80)];
+        assert!(super::validate_workspace_state(&snapshot).is_ok());
+
+        let mut long_name = snapshot.clone();
+        long_name.replay.tabs[0].group = Some("로".repeat(81));
+        assert!(super::validate_workspace_state(&long_name).is_err());
+        let mut long_folded = snapshot.clone();
+        long_folded.replay.folded_groups = vec!["로".repeat(81)];
+        assert!(super::validate_workspace_state(&long_folded).is_err());
+        snapshot.replay.folded_groups =
+            vec!["login".to_string(); super::MAX_WORKSPACE_REPLAY_TABS + 1];
+        assert!(super::validate_workspace_state(&snapshot).is_err());
+    }
+
+    #[test]
+    fn workspace_keepalive_carries_replay_groups_and_what_is_folded() {
+        let tab = |group: &str| ReplayTabState {
+            id: "tab".to_string(),
+            sequence: 1,
+            group: Some(group.to_string()),
+            ..ReplayTabState::default()
+        };
+        let snapshot = |tab: ReplayTabState, folded: &str| WorkspaceStateSnapshot {
+            replay: ReplayWorkspaceState {
+                tabs: vec![tab],
+                active_tab_id: Some("tab".to_string()),
+                tab_sequence: 1,
+                folded_groups: vec![folded.to_string()],
+            },
+            ..WorkspaceStateSnapshot::default()
+        };
+        let merged = super::merge_workspace_keepalive_snapshot(
+            snapshot(tab("login"), "login"),
+            snapshot(tab("admin"), "admin"),
+            super::WorkspaceKeepaliveMetadata::default(),
+        );
+        assert_eq!(merged.replay.tabs[0].group.as_deref(), Some("admin"));
+        assert_eq!(merged.replay.folded_groups, ["admin"]);
     }
 
     #[test]
@@ -14845,6 +17222,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..crate::workspace::ReplayWorkspaceState::default()
             },
             fuzzer: FuzzerWorkspaceState {
                 request_text: "FUZZ /old HTTP/1.1".to_string(),
@@ -14873,6 +17251,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..crate::workspace::ReplayWorkspaceState::default()
             },
             fuzzer: FuzzerWorkspaceState::default(),
             expected_active_session_id: None,
@@ -14920,6 +17299,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -14929,6 +17309,7 @@ mod tests {
                 active_tab_id: None,
                 tab_sequence: 2,
                 tabs: Vec::new(),
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -14977,6 +17358,7 @@ mod tests {
                     ws_frames_truncated: true,
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -14995,6 +17377,7 @@ mod tests {
                     ws_frames_truncated: false,
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15034,6 +17417,7 @@ mod tests {
                     ws_frame_window_start: Some(1),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15052,6 +17436,7 @@ mod tests {
                     ws_frames_complete: Some(false),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15104,6 +17489,7 @@ mod tests {
                     ws_frame_window_start: Some(1),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15132,6 +17518,7 @@ mod tests {
                     ws_frames_complete: Some(false),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15181,6 +17568,7 @@ mod tests {
                     ws_frame_window_start: Some(1),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15209,6 +17597,7 @@ mod tests {
                     ws_frames_truncated: false,
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15253,6 +17642,7 @@ mod tests {
                     ws_frames_truncated: true,
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15266,6 +17656,7 @@ mod tests {
                     request_text: "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15324,6 +17715,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15354,6 +17746,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15406,6 +17799,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15419,6 +17813,7 @@ mod tests {
                     request_text: "GET /active-edited HTTP/1.1\r\n\r\n".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15466,6 +17861,7 @@ mod tests {
                         ..ReplayTabState::default()
                     },
                 ],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15479,6 +17875,7 @@ mod tests {
                     request_text: "GET /active-edited HTTP/1.1\r\n\r\n".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15670,6 +18067,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15688,6 +18086,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15721,6 +18120,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15740,6 +18140,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15769,6 +18170,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15785,6 +18187,7 @@ mod tests {
                     target_port: "443".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15837,6 +18240,7 @@ mod tests {
                     history_index: Some(7),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15883,6 +18287,7 @@ mod tests {
                     ws_frames_complete: Some(false),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15934,6 +18339,7 @@ mod tests {
                     ws_frames_complete: Some(false),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -15985,6 +18391,7 @@ mod tests {
                     ws_frames_complete: Some(true),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -16024,6 +18431,7 @@ mod tests {
                     ws_editor_text: "hello".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -16058,6 +18466,7 @@ mod tests {
                     ws_message_type: "text".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -16076,6 +18485,7 @@ mod tests {
                     ws_message_type: "binary".to_string(),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             ..WorkspaceStateSnapshot::default()
         };
@@ -16133,6 +18543,7 @@ mod tests {
                     history_index: Some(0),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             fuzzer: FuzzerWorkspaceState {
                 base_request: Some(test_editable_request("/fuzz-large")),
@@ -16165,6 +18576,7 @@ mod tests {
                     history_entries_complete: Some(true),
                     ..ReplayTabState::default()
                 }],
+                ..ReplayWorkspaceState::default()
             },
             fuzzer: FuzzerWorkspaceState {
                 base_request: Some(test_editable_request("/fuzz-truncated")),
@@ -16235,30 +18647,6 @@ mod tests {
         let error = super::validate_workspace_state(&snapshot).unwrap_err();
 
         assert!(error.contains("invalid fuzzer target request authority"));
-    }
-
-    #[test]
-    fn workspace_validation_rejects_ip_request_host_fuzzer_target_override() {
-        let mut snapshot = WorkspaceStateSnapshot::default();
-        snapshot.fuzzer.base_request = Some(EditableRequest {
-            scheme: "https".to_string(),
-            host: "127.0.0.1:443".to_string(),
-            method: "GET".to_string(),
-            path: "/fuzz".to_string(),
-            headers: Vec::new(),
-            body: String::new(),
-            body_encoding: BodyEncoding::Utf8,
-            preview_truncated: false,
-        });
-        snapshot.fuzzer.target = Some(RequestTargetOverride {
-            scheme: "https".to_string(),
-            host: "127.0.0.2".to_string(),
-            port: "9443".to_string(),
-        });
-
-        let error = super::validate_workspace_state(&snapshot).unwrap_err();
-
-        assert!(error.contains("request host is an IP address"));
     }
 
     #[test]
@@ -16920,9 +19308,12 @@ mod tests {
         let match_response = super::update_match_replace_rules(
             State(state.clone()),
             Query(stale_query.clone()),
-            Json(MatchReplaceRulesPayload {
-                session_id: None,
-                rules: vec![match_rule],
+            Json(super::MatchReplaceRulesUpdate {
+                expected_rules: None,
+                payload: MatchReplaceRulesPayload {
+                    session_id: None,
+                    rules: vec![match_rule],
+                },
             }),
         )
         .await;
@@ -20083,6 +22474,7 @@ mod tests {
         let active_map: Vec<crate::target::TargetHostNode> = response_json(
             get_target_site_map(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery { session_id: None }),
             )
             .await,
@@ -20103,6 +22495,7 @@ mod tests {
         let inactive_map: Vec<crate::target::TargetHostNode> = response_json(
             get_target_site_map(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery {
                     session_id: Some(inactive_metadata.id),
                 }),
@@ -20147,6 +22540,7 @@ mod tests {
         let map: Vec<crate::target::TargetHostNode> = response_json(
             get_target_site_map(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery { session_id: None }),
             )
             .await,
@@ -20165,6 +22559,7 @@ mod tests {
         assert_eq!(
             get_target_site_map(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery {
                     session_id: Some(inactive_metadata.id),
                 }),
@@ -20225,6 +22620,7 @@ mod tests {
         let site_map: Vec<crate::target::TargetHostNode> = response_json(
             get_target_site_map(
                 State(state),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery { session_id: None }),
             )
             .await,
@@ -20233,6 +22629,91 @@ mod tests {
         assert_eq!(site_map.len(), 1);
         assert_eq!(site_map[0].paths.len(), 1);
         assert_eq!(site_map[0].paths[0].note_count, 2);
+    }
+
+    // The Scope screen asks every 1.2 seconds. With 20,000 paths each answer was
+    // 3.6 MB, and nearly every one was the answer it already had.
+    #[tokio::test]
+    async fn an_unchanged_site_map_is_not_sent_again() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-test-map-tag-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 100,
+                max_transaction_entries: 100,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let record = |path: &str| {
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".to_string(),
+                "https".to_string(),
+                "example.test".to_string(),
+                path.to_string(),
+                Some(200),
+                1,
+                MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 4096),
+                None,
+                Vec::new(),
+                None,
+                None,
+            )
+        };
+        let read = |known: Option<String>| {
+            let mut headers = HeaderMap::new();
+            if let Some(known) = known {
+                headers.insert(axum::http::header::IF_NONE_MATCH, known.parse().unwrap());
+            }
+            get_target_site_map(
+                State(state.clone()),
+                headers,
+                Query(super::TargetSiteMapQuery { session_id: None }),
+            )
+        };
+        let tag = |response: &axum::response::Response| {
+            let tag = response.headers().get(axum::http::header::ETAG);
+            tag.expect("a site map carries its tag")
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let session = state.session().await;
+        session.store.insert(record("/one")).await;
+        let first = read(None).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let known = tag(&first);
+        for same in [known.clone(), format!("\"map-other\", W/{known}")] {
+            let again = read(Some(same)).await;
+            assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(tag(&again), known);
+            let body = axum::body::to_bytes(again.into_body(), usize::MAX).await;
+            assert!(body.unwrap().is_empty());
+        }
+
+        session.store.insert(record("/two")).await;
+        let captured = read(Some(known.clone())).await;
+        assert_eq!(captured.status(), StatusCode::OK);
+        let captured_tag = tag(&captured);
+        let hosts: Vec<crate::target::TargetHostNode> = response_json(captured).await;
+        assert_eq!(hosts[0].paths.len(), 2);
+
+        // The scope is not in the history, and its badges are in the map.
+        session
+            .runtime
+            .update(
+                serde_json::from_value(serde_json::json!({ "scope_patterns": ["other.test"] }))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read(Some(captured_tag)).await.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -20651,6 +23132,8 @@ mod tests {
                 remote_addr: "127.0.0.1".to_string(),
                 raw_data: "callback".to_string(),
                 correlation_id: "correlation".to_string(),
+                delivered_once: false,
+                listing: None,
             })
             .await;
         let operation_lock = state.session_operation_lock(session.id()).await;
@@ -20868,6 +23351,8 @@ mod tests {
                 remote_addr: "127.0.0.1".to_string(),
                 raw_data: "inactive callback".to_string(),
                 correlation_id: "inactive-correlation".to_string(),
+                delivered_once: false,
+                listing: None,
             })
             .await;
         inactive.persist().await.unwrap();
@@ -20940,6 +23425,7 @@ mod tests {
         let site_map: Vec<crate::target::TargetHostNode> = response_json(
             get_target_site_map(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TargetSiteMapQuery {
                     session_id: Some(inactive.id()),
                 }),
@@ -20991,16 +23477,34 @@ mod tests {
         )
         .await;
         assert_eq!(oast_status["provider"], "boast");
+        assert_eq!(oast_status["registered"], false);
 
-        let payload_response = super::generate_oast_payload(
-            State(state.clone()),
+        // A BOAST server knows the ids it gave, and no other.
+        let query = || {
             Query(super::OastQuery {
                 session_id: Some(inactive.id()),
                 limit: None,
-            }),
-        )
-        .await;
-        assert_eq!(payload_response.status(), StatusCode::OK);
+            })
+        };
+        let refused = super::generate_oast_payload(State(state.clone()), query()).await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let shown = super::resolve_read_session_for_optional_id(&state, Some(inactive.id())).await;
+        shown.unwrap().oast.restore_registration_blocking(Some(
+            crate::oast::StoredOastRegistration {
+                server_url: "https://inactive-oast.test".to_string(),
+                token: String::new(),
+                correlation_id: "given-id".to_string(),
+                secret_key: "c2VjcmV0".to_string(),
+                private_key_pkcs1_pem: String::new(),
+            },
+        ));
+        let payload: serde_json::Value =
+            response_json(super::generate_oast_payload(State(state.clone()), query()).await).await;
+        assert_eq!(payload["payload"], "given-id.inactive-oast.test");
+        let oast_status: serde_json::Value =
+            response_json(super::oast_status(State(state.clone()), query()).await).await;
+        assert_eq!(oast_status["registered"], true);
+        assert_eq!(oast_status["payload_domain"], "inactive-oast.test");
 
         let events_response = super::events(
             State(state.clone()),
@@ -21181,9 +23685,12 @@ mod tests {
                 session_id: Some(inactive_id),
                 expected_active_session_id: None,
             }),
-            Json(MatchReplaceRulesPayload {
-                session_id: None,
-                rules: vec![match_rule.clone()],
+            Json(super::MatchReplaceRulesUpdate {
+                expected_rules: None,
+                payload: MatchReplaceRulesPayload {
+                    session_id: None,
+                    rules: vec![match_rule.clone()],
+                },
             }),
         )
         .await;
@@ -21325,6 +23832,143 @@ mod tests {
         assert_eq!(active.scanner.list(Some(10)).await.len(), 1);
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn rules_saved_over_newer_ones_are_refused() {
+        let (state, path) = test_state("match-replace-stale");
+        let session = state.session().await;
+        let rule = |search: &str| {
+            serde_json::json!({
+                "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+                "target": "body", "search": search, "replace": "x", "regex": false,
+                "case_sensitive": false,
+            })
+        };
+        let save = |body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let response = super::update_match_replace_rules(
+                    State(state),
+                    Query(super::SessionWriteQuery {
+                        session_id: None,
+                        expected_active_session_id: None,
+                    }),
+                    Json(serde_json::from_value(body).unwrap()),
+                )
+                .await;
+                response.status()
+            }
+        };
+        let searches = || async {
+            let rules = session.match_replace.snapshot().await;
+            rules
+                .into_iter()
+                .map(|rule| rule.search)
+                .collect::<Vec<_>>()
+        };
+        let (a, b, c) = (rule("a"), rule("b"), rule("c"));
+
+        // A window read A, then sniper-cli, which names no list, added B.
+        assert_eq!(
+            save(serde_json::json!({ "rules": [a] })).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            save(serde_json::json!({ "rules": [a, b] })).await,
+            StatusCode::OK
+        );
+        let events = session.event_log.snapshot(None).await.len();
+        let stale = serde_json::json!({ "rules": [a, c], "expected_rules": [[a]] });
+        assert_eq!(save(stale).await, StatusCode::CONFLICT);
+        assert_eq!(searches().await, ["a", "b"]);
+        assert_eq!(session.event_log.snapshot(None).await.len(), events);
+
+        // One of the lists it names is enough: a window's own save under way may
+        // have come first or not.
+        let fresh = serde_json::json!({ "rules": [a, b, c], "expected_rules": [[a], [a, b]] });
+        assert_eq!(save(fresh).await, StatusCode::OK);
+        assert_eq!(searches().await, ["a", "b", "c"]);
+
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn cleared_findings_do_not_come_back_with_the_journal() {
+        let (state, path) = test_state("findings-stay-cleared");
+        let session = state.session().await;
+        let id = session.id();
+        let page = |host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "text/html".parse().unwrap());
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".into(),
+                "https".into(),
+                host.into(),
+                "/".into(),
+                Some(200),
+                1,
+                MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096),
+                Some(MessageRecord::from_headers_and_body(
+                    &headers,
+                    b"<html></html>",
+                    4096,
+                )),
+                vec![],
+                None,
+                None,
+            )
+        };
+        let clear = || async {
+            let query = super::SessionWriteQuery {
+                session_id: Some(id),
+                expected_active_session_id: None,
+            };
+            let response = super::clear_findings(State(state.clone()), Query(query)).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        };
+        // What the next start lists: `state.json` and the journal are on disk,
+        // as they are for a session no full save came to.
+        let hosts_after_a_start = || async {
+            let session = state.sessions.load_context(id).unwrap();
+            let hosts: std::collections::BTreeSet<String> = session
+                .scanner
+                .list(None)
+                .await
+                .into_iter()
+                .map(|finding| finding.host)
+                .collect();
+            (session, hosts)
+        };
+
+        session.store.insert(page("one.example.com")).await;
+        clear().await;
+        let journal = session.storage_dir().join("transactions.journal");
+        assert!(std::fs::metadata(&journal).unwrap().len() > 0);
+        let (loaded, hosts) = hosts_after_a_start().await;
+        assert!(hosts.is_empty(), "{hosts:?}");
+
+        // A page captured after the clear is recovered.
+        loaded.store.insert(page("two.example.com")).await;
+        let (loaded, hosts) = hosts_after_a_start().await;
+        assert_eq!(hosts.into_iter().collect::<Vec<_>>(), ["two.example.com"]);
+
+        // Without rows, the numbers begin again at the next start.
+        loaded.scanner.clear().await;
+        loaded
+            .scanner
+            .set_cleared_through(loaded.store.latest_sequence());
+        loaded.store.delete_all().await.unwrap();
+        loaded.persist().await.unwrap();
+        let (loaded, hosts) = hosts_after_a_start().await;
+        assert!(hosts.is_empty(), "{hosts:?}");
+        loaded.store.insert(page("three.example.com")).await;
+        assert!(loaded.store.latest_sequence() <= 2);
+        let (_, hosts) = hosts_after_a_start().await;
+        assert_eq!(hosts.into_iter().collect::<Vec<_>>(), ["three.example.com"]);
+
+        let _ = std::fs::remove_dir_all(path);
     }
 
     // A session captured under older rules keeps their findings until it is
@@ -21619,9 +24263,12 @@ mod tests {
                 session_id: None,
                 expected_active_session_id: None,
             }),
-            Json(MatchReplaceRulesPayload {
-                session_id: Some(inactive_id),
-                rules: vec![match_rule.clone()],
+            Json(super::MatchReplaceRulesUpdate {
+                expected_rules: None,
+                payload: MatchReplaceRulesPayload {
+                    session_id: Some(inactive_id),
+                    rules: vec![match_rule.clone()],
+                },
             }),
         )
         .await;
@@ -21645,9 +24292,12 @@ mod tests {
                 session_id: Some(active_id),
                 expected_active_session_id: None,
             }),
-            Json(MatchReplaceRulesPayload {
-                session_id: Some(inactive_id),
-                rules: Vec::new(),
+            Json(super::MatchReplaceRulesUpdate {
+                expected_rules: None,
+                payload: MatchReplaceRulesPayload {
+                    session_id: Some(inactive_id),
+                    rules: Vec::new(),
+                },
             }),
         )
         .await;
@@ -22801,6 +25451,7 @@ mod tests {
         let replay = |state: &Arc<AppState>, path: &str, body: &str| {
             super::send_replay(
                 State(state.clone()),
+                HeaderMap::new(),
                 Json(super::ReplaySendPayload {
                     session_id: Some(viewed),
                     expected_active_session_id: None,
@@ -23021,6 +25672,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(Uuid::new_v4()),
                 expected_active_session_id: None,
@@ -23067,6 +25719,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: None,
                 expected_active_session_id: None,
@@ -23118,6 +25771,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(original_id),
                 expected_active_session_id: Some(original_id),
@@ -23178,6 +25832,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(inactive.id),
                 expected_active_session_id: Some(active_id),
@@ -23236,6 +25891,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(session.id()),
                 expected_active_session_id: None,
@@ -23271,62 +25927,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_send_rejects_ip_request_host_target_override_before_sending() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "sniper-test-replay-send-ip-target-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let config = AppConfig {
-            proxy_addr: "127.0.0.1:0".parse().unwrap(),
-            ui_addr: "127.0.0.1:0".parse().unwrap(),
-            max_entries: 100,
-            max_transaction_entries: 100,
-            body_preview_bytes: 4096,
-            data_dir: data_dir.clone(),
-        };
-        let state = Arc::new(AppState::new(config).unwrap());
-        let session = state.session().await;
-
-        let response = super::send_replay(
-            State(state.clone()),
-            Json(super::ReplaySendPayload {
-                session_id: Some(session.id()),
-                expected_active_session_id: None,
-                expected_workspace_revision: None,
-                request: EditableRequest {
-                    scheme: "https".to_string(),
-                    host: "127.0.0.1".to_string(),
-                    method: "GET".to_string(),
-                    path: "/".to_string(),
-                    headers: Vec::new(),
-                    body: String::new(),
-                    body_encoding: BodyEncoding::Utf8,
-                    preview_truncated: false,
-                },
-                target: Some(RequestTargetOverride {
-                    scheme: "http".to_string(),
-                    host: String::new(),
-                    port: String::new(),
-                }),
-                source_transaction_id: None,
-                http_version: None,
-            }),
-        )
-        .await;
-
-        assert_eq!(response.status(), super::StatusCode::BAD_REQUEST);
-        let body = response_body_json(response).await;
-        assert!(body
-            .get("error")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .contains("request host is an IP address"));
-        assert!(session.store.snapshot(Some(10)).await.is_empty());
-
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[tokio::test]
     async fn replay_send_rejects_preview_truncated_request_before_sending() {
         let data_dir = std::env::temp_dir().join(format!(
             "sniper-test-replay-send-truncated-{}",
@@ -23345,6 +25945,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(session.id()),
                 expected_active_session_id: None,
@@ -23405,6 +26006,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(session_id),
                 expected_active_session_id: None,
@@ -23478,6 +26080,7 @@ mod tests {
 
         let response_task = tokio::spawn(super::send_replay(
             State(state.clone()),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(session_id),
                 expected_active_session_id: None,
@@ -23538,6 +26141,7 @@ mod tests {
 
         let response = super::send_replay(
             State(state),
+            HeaderMap::new(),
             Json(super::ReplaySendPayload {
                 session_id: Some(Uuid::new_v4()),
                 expected_active_session_id: None,
@@ -23583,6 +26187,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -23635,6 +26240,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -23715,6 +26321,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: true,
@@ -23764,9 +26371,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fuzzer_run_never_sends_a_payload_that_makes_the_host_an_ip_address() {
+    async fn fuzzer_run_never_sends_a_payload_that_makes_the_host_invalid() {
         let data_dir = std::env::temp_dir().join(format!(
-            "sniper-test-fuzzer-expanded-ip-target-{}",
+            "sniper-test-fuzzer-expanded-host-{}",
             uuid::Uuid::new_v4()
         ));
         let config = AppConfig {
@@ -23782,6 +26389,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -23799,7 +26407,7 @@ mod tests {
                     body_encoding: BodyEncoding::Utf8,
                     preview_truncated: false,
                 },
-                payloads: vec!["127.0.0.1".to_string()],
+                payloads: vec!["a/b".to_string()],
                 source_transaction_id: None,
                 http_version: None,
                 target: Some(RequestTargetOverride {
@@ -23818,7 +26426,7 @@ mod tests {
         let attack = wait_for_fuzzer_attack_end(&session, started.id).await;
         let note = attack.results[0].note.as_deref().unwrap_or_default();
         assert!(note.starts_with("Not sent:"), "{note}");
-        assert!(note.contains("request host is an IP address"), "{note}");
+        assert!(note.contains("invalid request host"), "{note}");
         assert_eq!(attack.results[0].transaction_id, None);
         assert!(session.store.snapshot(Some(10)).await.is_empty());
 
@@ -23849,6 +26457,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -23919,6 +26528,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -23980,6 +26590,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -24043,6 +26654,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -24094,6 +26706,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -24192,11 +26805,20 @@ mod tests {
         };
 
         // Each piece around a position is Base64 by itself, and `AA` is not.
-        let refused = super::run_fuzzer_attack(State(state.clone()), attack("AA$payload$")).await;
+        let refused = super::run_fuzzer_attack(
+            State(state.clone()),
+            HeaderMap::new(),
+            attack("AA$payload$"),
+        )
+        .await;
         assert_eq!(refused.status(), super::StatusCode::BAD_REQUEST);
 
-        let response =
-            super::run_fuzzer_attack(State(state.clone()), attack("AAEC$payload$")).await;
+        let response = super::run_fuzzer_attack(
+            State(state.clone()),
+            HeaderMap::new(),
+            attack("AAEC$payload$"),
+        )
+        .await;
         assert_eq!(response.status(), super::StatusCode::OK);
         let started: crate::fuzzer::FuzzerAttackRecord = response_json(response).await;
         assert!(started.running);
@@ -24232,6 +26854,7 @@ mod tests {
 
         let response = super::run_fuzzer_attack(
             State(state.clone()),
+            HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
                 attack_type: Default::default(),
                 url_encode: false,
@@ -25395,9 +28018,9 @@ mod tests {
         let active_fuzzer_response = super::get_fuzzer_attack(
             State(state.clone()),
             Path(attack_id.to_string()),
-            Query(super::FuzzerQuery {
+            Query(super::FuzzerAttackQuery {
                 session_id: None,
-                limit: None,
+                after: None,
             }),
         )
         .await;
@@ -25413,9 +28036,9 @@ mod tests {
         let pinned_fuzzer_response = super::get_fuzzer_attack(
             State(state.clone()),
             Path(attack_id.to_string()),
-            Query(super::FuzzerQuery {
+            Query(super::FuzzerAttackQuery {
                 session_id: Some(original_id),
-                limit: None,
+                after: None,
             }),
         )
         .await;
@@ -26379,6 +29002,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state),
+            HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
                 session_id: Some(Uuid::new_v4()),
@@ -26426,6 +29050,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state.clone()),
+            HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
                 session_id: Some(original_id),
@@ -26485,6 +29110,7 @@ mod tests {
 
         let mut run_future = Box::pin(super::run_sequence(
             State(state.clone()),
+            HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
                 session_id: Some(original_id),
@@ -26569,6 +29195,7 @@ mod tests {
 
         let response_task = tokio::spawn(super::run_sequence(
             State(state.clone()),
+            HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
                 session_id: Some(session_id),
@@ -26812,6 +29439,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state),
+            HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
                 session_id: Some(session.id()),
@@ -27350,6 +29978,53 @@ mod tests {
         assert!(!active.upstream_peer_capture_eligible().await);
         drop(active);
         drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    // A session records peers from its own port too, so its switch is read and
+    // written while that port is open, by the context the port records into.
+    #[tokio::test]
+    async fn peer_settings_of_a_session_with_its_own_port_are_read_and_written() {
+        let (state, path) = test_state("peer-settings-own-port");
+        let id = state
+            .create_inactive_session(Some("Own port".into()))
+            .await
+            .unwrap()
+            .id;
+        state.open_session_port(id).await.unwrap();
+        let session = state.session_port_context(id).unwrap();
+        let uri = format!("/api/transactions/upstream-peer-settings?session_id={id}");
+
+        let read = peer_settings_request(state.clone(), "GET", &uri, None).await;
+        assert_eq!(read.status(), StatusCode::OK);
+        let read: crate::upstream_peer_settings::UpstreamPeerSettingsSnapshot =
+            response_json(read).await;
+        assert_eq!((read.session_id, read.enabled), (id, false));
+        let body = serde_json::json!({"enabled":true,"expected_config_token":read.config_token})
+            .to_string();
+        let saved = peer_settings_request(state.clone(), "POST", &uri, Some(&body)).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert!(session.upstream_peer_capture_eligible().await);
+        let active = state.active_session_for_read().await;
+        assert!(!active.upstream_peer_capture_eligible().await);
+
+        // A caller that expects this session to be the proxy's is still told.
+        let guarded = format!("{uri}&expected_active_session_id={id}");
+        assert_eq!(
+            peer_settings_request(state.clone(), "GET", &guarded, None)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        state.close_session_port(id).await.unwrap();
+        assert_eq!(
+            peer_settings_request(state.clone(), "GET", &uri, None)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        drop((session, active, state));
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -29168,14 +31843,25 @@ async fn tcp_intercept_set_policy(
 
 async fn tcp_replay(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query): Query<SessionWriteQuery>,
     Json(request): Json<crate::tcp_capture::ReplayRequest>,
 ) -> Result<Json<crate::tcp_capture::TcpConnection>, (StatusCode, String)> {
-    state
-        .replay_tcp(request, query.session_id, query.expected_active_session_id)
-        .await
-        .map(Json)
-        .map_err(tcp_intercept_error)
+    let stopped = async {
+        match agent_token(&headers) {
+            Some(token) => state.agents.sends_no_more(token).await,
+            None => std::future::pending().await,
+        }
+    };
+    let replay = state.replay_tcp(request, query.session_id, query.expected_active_session_id);
+    tokio::select! {
+        sent = replay => sent.map(Json).map_err(tcp_intercept_error),
+        // The replay closes its connection when nobody waits for it.
+        _ = stopped => Err((
+            StatusCode::FORBIDDEN,
+            "The person stopped the agent.".to_string(),
+        )),
+    }
 }
 
 async fn tcp_intercept_forward_all(

@@ -30,6 +30,11 @@ A rule with a note or color and Replace on is a replacement rule, and an empty
 replacement still deletes the matched text. An annotation-only rule with neither
 a note nor a color does nothing. An empty search matches nothing.
 
+To add a header, use the target `header_name`, an empty `search`, and the whole
+header as `replace`, for example `X-Test: 1`. In the editor this is the target
+**New header**. A message that already has that header with that value stays as
+it is.
+
 ## Order
 
 Rules run in saved order. The last matching color wins, and response colors come
@@ -37,6 +42,11 @@ after request colors. Once you set or clear a capture's color, or edit its note,
 rules no longer change its color.
 
 ## Streamed responses
+
+A rule that replaces in the body of responses holds each response until all of
+it is there. An event stream (`text/event-stream`) and a response over 64 MiB
+pass as they arrive: rules for headers run, rules for the body do not, and a
+note on the row says so. A rule for headers alone holds nothing.
 
 Annotation-only rules do not make Sniper buffer a streamed response. Their body
 conditions run on the complete retained text when the stream completes. A body

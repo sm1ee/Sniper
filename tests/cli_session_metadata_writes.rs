@@ -311,8 +311,13 @@ fn assert_http_error(status: u16, operation: &str, result: &(i32, Value)) {
             reqwest::StatusCode::from_u16(status).unwrap()
         )
     );
-    assert_eq!(result.1["error"]["hint"],
-        "Inspect session list and current state before deliberately issuing another write; never automatically retry.");
+    // A refused switch has one usual reason, and a way on.
+    let hint = if (status, operation) == (409, "switch") {
+        "Work may still run in the session the proxy records into, such as an open WebSocket, or the session has its own port open. Close that, or cut the work with --force."
+    } else {
+        "Inspect session list and current state before deliberately issuing another write; never automatically retry."
+    };
+    assert_eq!(result.1["error"]["hint"], hint);
     assert!(!result.1.to_string().contains(PRIVATE_MARKER));
     assert!(!result.1.to_string().contains("saved.v1"));
 }

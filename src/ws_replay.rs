@@ -12,14 +12,14 @@ use http::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, RwLock};
-use tokio_tungstenite::{
-    client_async_tls_with_config,
-    tungstenite::{client::IntoClientRequest, protocol::Message as WsMessage},
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Message as WsMessage};
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::model::{BodyEncoding, WebSocketFrameDirection, WebSocketFrameKind};
+use crate::{
+    model::{BodyEncoding, WebSocketFrameDirection, WebSocketFrameKind},
+    proxy::{open_upstream_websocket, UpstreamWebSocketConnectError},
+};
 
 const MAX_WS_REPLAY_FRAMES_PER_CONNECTION: usize = 10_000;
 const MAX_WS_REPLAY_FRAMES_PER_RESPONSE: usize = 1_000;
@@ -415,32 +415,9 @@ impl WsReplayStore {
         let connections = Arc::clone(&self.connections);
         tokio::spawn(Abortable::new(
             async move {
-                let result = async {
-                    let host = request.uri().host().context("Missing WebSocket host")?;
-                    let port = request.uri().port_u16().unwrap_or(
-                        if request.uri().scheme_str() == Some("wss") {
-                            443
-                        } else {
-                            80
-                        },
-                    );
-                    let stream = proxy.connect(host, port).await?;
-                    let connected = tokio::time::timeout(
-                        Duration::from_secs(15),
-                        client_async_tls_with_config(
-                            request,
-                            stream,
-                            None,
-                            crate::ws_tls::insecure_connector(upstream_insecure),
-                        ),
-                    )
-                    .await
-                    .context("WebSocket handshake timed out")??;
-                    Ok::<_, anyhow::Error>(connected)
-                }
-                .await;
-                match result {
-                    Ok((mut ws_stream, _response)) => {
+                match open_upstream_websocket(request, upstream_insecure, &proxy, None).await {
+                    Ok(connected) => {
+                        let mut ws_stream = connected.websocket;
                         if !connection_is_current(&connections, id, &conn).await {
                             let _ = ws_stream.close(None).await;
                             return;
@@ -581,7 +558,7 @@ impl WsReplayStore {
                         c.task_abort = None;
                         c.writer_abort = None;
                     }
-                    Err(e) => {
+                    Err(error) => {
                         if !connection_is_current(&connections, id, &conn).await {
                             return;
                         }
@@ -590,7 +567,12 @@ impl WsReplayStore {
                             return;
                         }
                         c.status = WsReplayStatus::Error;
-                        c.error = Some(e.to_string());
+                        c.error = Some(match error {
+                            UpstreamWebSocketConnectError::Http { status, .. } => {
+                                format!("HTTP error: {status}")
+                            }
+                            UpstreamWebSocketConnectError::Other(error) => format!("{error:#}"),
+                        });
                         c.sender = None;
                         c.task_abort = None;
                         c.writer_abort = None;
@@ -1451,6 +1433,70 @@ mod tests {
         assert!(matches!(snapshot.frames[1].kind, WebSocketFrameKind::Pong));
 
         store.remove(id).await;
+    }
+
+    // A server may name other tokens in Connection. Only "Upgrade" alone was
+    // taken, so a WebSocket that a browser opens did not open here.
+    #[tokio::test]
+    async fn connects_when_the_server_names_keep_alive_too() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for refused in [false, true] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let key = head.lines().find_map(|line| {
+                    let (name, value) = line.split_once(": ")?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then_some(value)
+                });
+                let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                    key.unwrap().as_bytes(),
+                );
+                let answer = if refused {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                         Connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    )
+                };
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                if !refused {
+                    stream.write_all(b"\x81\x05hello").await.unwrap();
+                }
+                let _ = stream.read_u8().await;
+            }
+        });
+
+        let store = WsReplayStore::new();
+        let owner = Uuid::new_v4();
+        let url = format!("ws://{addr}/");
+        for error in [None, Some("HTTP error: 403 Forbidden")] {
+            let id = Uuid::new_v4();
+            store
+                .connect(id, owner, &url, Vec::new(), false, Default::default())
+                .await
+                .unwrap();
+            let mut snapshot = store.snapshot(id).await.unwrap();
+            for _ in 0..200 {
+                if snapshot.error.is_some() || !snapshot.frames.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                snapshot = store.snapshot(id).await.unwrap();
+            }
+            assert_eq!(snapshot.error.as_deref(), error);
+            let received: Vec<_> = snapshot.frames.iter().map(|frame| &frame.body).collect();
+            assert_eq!(received, vec!["hello"; usize::from(error.is_none())]);
+            store.remove(id).await;
+        }
     }
 
     #[tokio::test]

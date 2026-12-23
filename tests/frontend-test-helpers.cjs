@@ -10,11 +10,20 @@ const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8")
 // Load only the named functions: running app.js itself would start the UI and
 // make API requests. Top-level functions in this file end at column zero.
 function loadFunctions(names, globals = {}) {
-  const context = vm.createContext({ console, ...globals });
+  const context = vm.createContext({ console, agentController: null, findRunningFuzzerAttack: async () => {}, ...globals });
   if (names.includes("persistUiSettings")) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
   }
+  if (names.includes("renderSequencePanel")) {
+    names = [...new Set([...names, "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
+  }
+  if (names.includes("visibleFuzzerResults")) names = [...new Set([...names, "fuzzerResultStatus"])];
+  if (names.includes("readFuzzerWorkspace") || names.includes("resetSessionScopedUiState")) names = [...new Set([...names, "fuzzerDraftOptions"])];
+  if (names.includes("renderSequencePanel") || names.includes("syncSequenceStepFromDom")) {
+    names = [...new Set([...names, "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin"])];
+  }
+  if (names.includes("renderToolPanels") && !("openFirstSequence" in globals)) context.openFirstSequence = () => {};
   const hexCallers = ["replayRequestHexText", "renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "updateReplaySearchPane"];
   if (names.some(name => hexCallers.includes(name))) {
     names = [...new Set([...names, "replayHexTextSource", "replayHexPageText", "syncReplayHexPager"])];
@@ -34,13 +43,58 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "replayTabBodyIsBinary", "replayDraftFromEditor", "replayDraftShown",
       "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "binaryBodyText", "binaryBodyBase64"])];
   }
-  if (names.includes("parseCurlCommand")) names = [...new Set([...names, "parseCurlFormField"])];
+  // A refused save of the Replace rules reads them again.
+  if (names.some(name => ["saveMatchReplaceRules", "saveMatchReplaceSwitch"].includes(name))) {
+    names = [...new Set([...names, "adoptNewerMatchReplaceRules"])];
+  }
+  // A page in another charset is read as text by whatever shows a body.
+  if (names.some(name => ["renderBody", "prettyFormat", "responseRenderModel", "copyResponseContentForRecord",
+    "buildPacketMessagePresentation", "packetActionReason", "runPacketMenuAction"].includes(name))) {
+    names = [...new Set([...names, "readableMessage", "base64ToBytes"])];
+    context.TextDecoder ??= TextDecoder;
+    context.Uint8Array ??= Uint8Array;
+    context.atob ??= atob;
+  }
+  // What takes a captured request keeps the place it went to.
+  if (names.some(name => ["openFuzzerFromRecord", "openFuzzerFromPacket", "sendRecordToSequence"].includes(name))) {
+    names = [...new Set([...names, "draftOfCapturedRequest"])];
+  }
+  if (names.includes("draftOfCapturedRequest")) {
+    context.URL ??= URL;
+    names = [...new Set([...names, ...["headerValue", "normalizedHeaders", "headerNameEquals", "httpRequestAuthoritiesEquivalent",
+      "normalizeHttpRequestAuthority", "authorityToTargetState", "stripIpv6Brackets", "normalizePortValue", "defaultHttpPortForScheme",
+      "normalizeFuzzerTargetOverride", "normalizeRepeaterTargetInput", "fuzzerTargetAuthorityFromEditableRequest"]
+      .filter(name => !(name in globals))])];
+  }
+  // A copied command says what its library changes in the URL.
+  if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell"].includes(name))) {
+    names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString"].filter(name => !(name in globals))])];
+  }
+  if (names.includes("init")) context.takeOverAutoContentLength ??= () => {};
+  if (names.includes("connectEvents")) names = [...new Set([...names, "followMatchReplaceChange"])];
+  if (names.includes("parseCurlCommand")) {
+    names = [...new Set([...names, "parseCurlFormField", "pathWithoutDotSegments", "rawPathFromUrlString"])];
+    context.btoa ??= btoa;
+  }
   // The Fuzzer editor shows a binary body as bytes and keeps the draft in Base64.
   const fuzzerBodyCallers = ["renderFuzzer", "fuzzerRequestTextForAction", "markFuzzerPosition", "markFuzzerEditorSelection",
     "fuzzerMarkerRemoval", "removeFuzzerEditorPosition", "clearFuzzerMarkers", "runFuzzerAttack", "readFuzzerSavedRun"];
   if (names.some(name => fuzzerBodyCallers.includes(name))) {
     names = [...new Set([...names, "fuzzerBodyIsBinary", "fuzzerShownText", "fuzzerStoredText", "fuzzerDraftShowsBytes",
       "fuzzerMarkerDraft", "fuzzerBaseRequestFor"])];
+  }
+  // What draws rows again lets them slide. The rows of a fixture do not move.
+  const moving = ["renderSessionSidebar", "renderInterceptRules", "renderSequencePanel", "renderReplayTabs", "animateReplayTabStrip", "showToast"];
+  if (names.some(name => moving.includes(name))) {
+    names = [...new Set([...names, ...["trackMoves", "slideIn", "prefersReducedMotion"].filter(name => !(name in globals))])];
+  }
+  if (names.includes("renderTarget")) {
+    names = [...new Set([...names, ...("slideHeight" in globals ? [] : ["slideHeight"])])];
+  }
+  // A confirmation is taken away once it has gone out of view: at once here.
+  if (names.includes("showConfirmDialog")) {
+    context.MOTION ??= { duration: 0 };
+    context.setTimeout ??= (callback) => { callback(); };
   }
   // The Session table names a session as the sidebar does, and a severity as
   // the Findings table does.
@@ -69,14 +123,40 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["sessionSidebarLayout", "sidebarDropTarget", "dropSidebarSession"].includes(name))) {
     names = [...new Set([...names, "sessionSortOrder"])];
   }
+  // The Replay strip draws its tabs by row and by group, and whatever picks the
+  // next tab picks one that is on it.
+  const stripCallers = ["renderReplayTabs", "getReplayTabVisualOrder", "closeRepeaterTab", "commitReplayTabDrag", "showReplayTabMenu"];
+  if (names.some(name => stripCallers.includes(name))) {
+    names = [...new Set([...names, ...["getReplayTabVisualOrder", "replayTabRow", "shownReplayTabs", "gatherReplayTabGroups",
+      "replayGroupTabs", "replayTabsWith", "selectReplayTabs"].filter(name => !(name in globals))])];
+  }
   // Intercept shows a held binary body as bytes through the raw build and parse.
   const rawBodyCallers = ["buildEditableRawRequest", "parseEditableRawRequest", "buildEditableRawResponse", "parseEditableRawResponse"];
   if (names.some(name => rawBodyCallers.includes(name))) {
     names = [...new Set([...names, "binaryBodyText", "binaryBodyBase64"])];
   }
+  // Rows that come in above the list, and a reload of it, keep the place in it.
+  if (names.includes("mergeHistoryItems")) {
+    names = [...new Set([...names, ...["holdHistoryScroll", "compareHistorySequence", "canUseSequenceCursorForHistoryPaging"]
+      .filter(name => !(name in globals))])];
+  }
+  if (names.includes("applyLiveSummaryUpdate") && !("observeAnnotationRevision" in globals)) {
+    names = [...new Set([...names, "observeAnnotationRevision"])];
+    context.annotationSaveVersion ??= 0;
+  }
+  if (names.includes("loadTransactions")) {
+    names = [...new Set([...names, ...["holdHistoryScroll", "heldHistoryRange", "sequenceCursorAfter", "canUseSequenceCursorForHistoryPaging"]
+      .filter(name => !(name in globals))])];
+  }
+  // The count on the Findings tab also tells how much of it the list holds.
+  if (names.includes("updateFindingsBadge")) names = [...new Set([...names, "updateFindingsLimitNote"])];
   // The lists read on a timer write their rows through one function.
   const rowWriters = ["renderFindings", "renderFindingsVirtual", "renderOastCallbacks", "renderIntercepts", "renderResponseIntercepts"];
   if (names.some(name => rowWriters.includes(name)) && !("writeRows" in globals)) names = [...new Set([...names, "writeRows"])];
+  // The Settings form is filled through one function, which knows what was typed.
+  if (names.some(name => ["renderProxySettings", "renderOastSettingsControls"].includes(name))) {
+    names = [...new Set([...names, "fillProxySetting"])];
+  }
   // The two Intercept queues say when each message was held.
   if (names.some(name => ["renderIntercepts", "renderResponseIntercepts"].includes(name)) && !("formatHeldTime" in globals)) {
     names = [...new Set([...names, "formatHeldTime"])];
@@ -91,6 +171,10 @@ function loadFunctions(names, globals = {}) {
   ];
   if (names.some(name => dragResizers.includes(name))) {
     names = [...new Set([...names, "startDragResize", "bindHorizontalWidthResizer"])];
+  }
+  // Forward and the queue's menu read the request from the editor.
+  if (names.some(name => ["forwardSelectedIntercept", "runInterceptMenuAction"].includes(name))) {
+    names = [...new Set([...names, "interceptRequestDraft"])];
   }
   // Request and response intercept queues share one queue loader/action helper.
   const interceptQueueCallers = [

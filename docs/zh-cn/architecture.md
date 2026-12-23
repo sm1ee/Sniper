@@ -52,6 +52,7 @@ flowchart LR
 - `src/intercept.rs`、`src/match_replace.rs`：请求拦截队列与匹配替换规则。
 - `src/fuzzer.rs`、`src/websocket.rs`：Payload Fuzzer 引擎与 WebSocket 捕获。
 - `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP 与 UDP 中继。每个会话的监听器各自中继到一个目标，默认监听回环，在允许指定设备时可监听所有网卡，并可用 Sniper 的 CA 解密 TLS。代理会将非 TLS 且非 HTTP 的 CONNECT 隧道以及透传隧道交给它（`src/proxy.rs` 中的 `serve_connect_tunnel`）。它按有界预览记录双向读取、为 Intercept 暂留读取片段、支持对话重放，并在会话的 `tcp-history/` 下按连接各存一条记录。
+- `src/agent.rs`、`src/agent/run.rs`、`web/agent.js`：会话旁运行的代理程序。Sniper 运行已安装的 Claude Code 或 Codex，并关闭其自带工具；它只能凭该次运行的令牌通过 `sniper-cli mcp` 访问 Sniper。能否发送由服务端根据会话设置、Scope 和用户的答复决定，并在发送前再次检查，见 [Agent panel](../integrations/agent-panel.md)。
 - `src/service_map*.rs`、`web/service-map.js`：Service Map，基于当前保留的历史记录按需生成的有界投影；不发起网络探测，也不维护持久化索引，见 [Service Map](../integrations/service-map.md)。
 - `src/api.rs`：列表与详情 API、内嵌 UI、根 CA 下载以及非回环 UI 监听器的认证逻辑。
 - `src/bin/sniper-desktop.rs`：在单进程中同时运行代理与 UI 监听器，并在原生窗口中打开 UI。

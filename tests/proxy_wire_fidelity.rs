@@ -15,6 +15,7 @@ use rustls::{
 };
 use sniper::{
     config::AppConfig,
+    fuzzer::{start_attack, FuzzerAttackOptions, FuzzerAttackType},
     model::{EditableRequest, HeaderRecord, TransactionRecord},
     proxy::{send_replay_request, serve_proxy},
     runtime::RuntimeSettingsUpdate,
@@ -807,4 +808,122 @@ async fn a_request_whose_client_leaves_before_the_answer_keeps_its_row() {
             record.notes
         );
     }
+}
+
+/// Sends the request as Replay does, in a task that can be stopped as a
+/// caller that goes away stops it.
+fn replay_in_a_task(
+    state: &Arc<AppState>,
+    request: EditableRequest,
+) -> tokio::task::JoinHandle<()> {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _ = send_replay_request(state, request, None, None, None).await;
+    })
+}
+
+// Cancel in Replay ends the call that sends, and the send was dropped with it:
+// the server had the request, and History had no row for it. Pausing capture
+// takes no Replay row away, so it does not take this one.
+#[tokio::test]
+async fn a_replay_send_that_is_cancelled_before_the_answer_keeps_its_row() {
+    for (method, body) in [("POST", "body"), ("GET", "")] {
+        let (addr, mut has_request) = silent_origin().await;
+        let origin = Origin {
+            addr,
+            seen: Default::default(),
+        };
+        let (state, _) = start_proxy("wire-replay-cancelled").await;
+        let session = state.session().await;
+        session
+            .runtime
+            .update(RuntimeSettingsUpdate {
+                http_capture_enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut request = editable(&origin, method, "/cancelled", &[]);
+        request.body = body.into();
+        let send = replay_in_a_task(&state, request);
+        tokio::time::timeout(Duration::from_secs(5), has_request.recv())
+            .await
+            .expect("the origin has the request");
+
+        send.abort();
+
+        let record = record_for(&state, "/cancelled").await;
+        assert_eq!((record.status, record.response.is_none()), (None, true));
+        assert_eq!(record.request.body_preview, body);
+        for part in ["Replay", "may have reached the server"] {
+            assert!(
+                record.notes.iter().any(|note| note.contains(part)),
+                "{method}: {part}: {:?}",
+                record.notes
+            );
+        }
+    }
+}
+
+// Stopping an attack drops the requests that wait for their answers.
+#[tokio::test]
+async fn a_request_of_a_stopped_attack_keeps_its_row() {
+    let (addr, mut has_request) = silent_origin().await;
+    let origin = Origin {
+        addr,
+        seen: Default::default(),
+    };
+    let (state, _) = start_proxy("wire-attack-stopped").await;
+    let session = state.session().await;
+    let attack = start_attack(
+        state.clone(),
+        session.clone(),
+        editable(&origin, "GET", "/$payload$", &[]),
+        vec!["stopped".into()],
+        None,
+        None,
+        None,
+        FuzzerAttackOptions {
+            attack_type: FuzzerAttackType::BatteringRam,
+            url_encode: true,
+            concurrency: 1,
+            delay: None,
+            stop_match: None,
+            by_agent: false,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), has_request.recv())
+        .await
+        .expect("the origin has the request");
+
+    assert!(session.fuzzer.stop(Some(attack.id)).await);
+
+    let record = record_for(&state, "/stopped").await;
+    assert_eq!((record.status, record.response.is_none()), (None, true));
+}
+
+// So does a send that is cancelled while its connection is still being made,
+// like one whose connection fails.
+#[tokio::test]
+async fn a_replay_send_that_is_cancelled_while_it_connects_keeps_its_row() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = Origin {
+        addr: listener.local_addr().unwrap(),
+        seen: Default::default(),
+    };
+    let (state, _) = start_proxy("wire-replay-not-sent").await;
+    let mut request = editable(&origin, "POST", "/not-sent", &[]);
+    request.scheme = "https".into();
+    request.body = "body".into();
+    let send = replay_in_a_task(&state, request);
+    // The server takes the connection and never answers in TLS.
+    let (mut stream, _) = listener.accept().await.unwrap();
+    stream.read_exact(&mut [0; 5]).await.unwrap();
+
+    send.abort();
+
+    let record = record_for(&state, "/not-sent").await;
+    assert_eq!((record.status, record.response.is_none()), (None, true));
 }

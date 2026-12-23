@@ -63,7 +63,7 @@
   function librarySummary(status) {
     if (!status) return { name: "Loading…", badge: null, detail: "", counts: "", title: "" };
     const library = status.library;
-    if (!library) return { name: "No templates", badge: null, detail: "", counts: "Download a release or import an archive.", title: "" };
+    if (!library) return { name: "No templates", badge: null, detail: "", counts: "", title: "" };
     const on = Number(status.passive_enabled) || 0;
     const counts = `${plural(status.templates, "template")} · ${count(status.passive_supported)} passive${on ? ` (${count(on)} on)` : ""} · ${count(status.active_supported)} scan`;
     const commit = library.commit ? library.commit.slice(0, 12) : "";
@@ -322,7 +322,7 @@
     if (hosts.length > 50) throw new Error("List at most 50 hosts.");
     for (const host of hosts) {
       if (host.includes("/") || host.length > 253) {
-        throw new Error(`${host}: list a host as Scope takes it, such as *.example.com or example.com:8443.`);
+        throw new Error(`${host}: list a host as Scope takes it, such as *.example.com.`);
       }
     }
     const body = { session_id: sessionId, enabled: !!enabled, hosts, rate: boundedInteger(values.rate, 1, 50, "Requests a second") };

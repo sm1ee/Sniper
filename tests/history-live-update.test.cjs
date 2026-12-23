@@ -27,17 +27,18 @@ function fixture(items = []) {
   };
   const pending = [];
   const reloads = [];
+  const refreshes = [];
   const c = loadFunctions([
     "flushTransactionDeltas", "applyLiveSummaryUpdate", "mergeHistoryItems",
     "rebuildHistoryItemIndex", "getHistoryItem", "canReuseSelectedHistoryRecord",
     "historyRecordSummarySignature", "applyPendingAnnotationsToItems",
   ], {
     state, _pendingTransactionSummaries: pending, _historyFullLoadInFlight: false, _searchActiveUntil: 0,
-    console, Date,
+    console, Date, els: {},
     isHttpHistoryVisible: () => true, canMergeRecentTransactions: () => true,
-    summaryMatchesActiveHistoryFilters: () => true, canUseSequenceCursorForHistoryPaging: () => false,
+    summaryMatchesActiveHistoryFilters: () => true, canUseSequenceCursorForHistoryPaging: () => true,
     isKnownCount: (value) => Number.isFinite(value),
-    scheduleTransactionDeltaFlush: noop, scheduleIncrementalRefresh: noop,
+    scheduleTransactionDeltaFlush: noop, scheduleIncrementalRefresh: () => refreshes.push(1),
     prepareHistoryItem: (item) => item, trimHistoryCache: noop,
     invalidateVisibleEntriesCache: noop, resortLoadedHistoryItemsForCurrentSort: noop, renderHistory: noop,
     async loadTransactionDetail(id) { reloads.push(id); return null; },
@@ -48,7 +49,7 @@ function fixture(items = []) {
     for (const summary of summaries) pending.push({ sessionId: "session-a", summary });
     c.flushTransactionDeltas();
   };
-  return { c, state, deliver, reloads };
+  return { c, state, deliver, reloads, refreshes };
 }
 
 test("a streamed response that finishes updates its row", () => {
@@ -91,4 +92,51 @@ test("the inspector reloads a selected record that changed underneath it", () =>
     status: 200, response: { body_size: 0 }, notes: [STREAMING] };
   f.deliver(completed());
   assert.deepEqual(f.reloads, ["stream-1"]);
+});
+
+test("a tag or a note set elsewhere shows on a listed row, unless an edit of it is under way", () => {
+  const f = fixture([completed({ color_tag: "red", annotation_revision: 7 })]);
+  const row = () => f.c.getHistoryItem("stream-1");
+  f.deliver(completed({ color_tag: "blue", has_user_note: true, note_preview: "from the CLI", annotation_revision: 9 }));
+  assert.deepEqual([row().color_tag, row().has_user_note, row().note_preview, row().annotation_revision], ["blue", true, "from the CLI", 9]);
+  f.deliver(completed({ color_tag: "red", annotation_revision: 8 }));
+  assert.equal(row().color_tag, "blue", "an older one does not undo it");
+  f.state._annotationInFlight = new Set(["stream-1"]);
+  f.deliver(completed({ color_tag: "green", annotation_revision: 10 }));
+  assert.equal(row().color_tag, "blue");
+  f.state._annotationInFlight.clear();
+  f.deliver(completed({ annotation_revision: 11 }));
+  assert.deepEqual([row().color_tag, row().has_user_note, row().note_preview], [null, false, null], "a cleared one is left out of a summary");
+});
+
+// The server tells of a change to any request as it tells of a new one.
+const row = (sequence, more = {}) => ({ id: `r${sequence}`, sequence, method: "GET", host: "example.com", path: "/", status: 200, has_response: true, ...more });
+const listed = (f) => Array.from(f.state.items, (item) => item.sequence);
+
+test("a change to a request that is not read yet is not listed as a new one", () => {
+  const f = fixture([row(20), row(19), row(18)]);
+  Object.assign(f.state.historyPaging, { hasMore: true, total: 20, filteredTotal: 20 });
+  f.deliver(row(5, { color_tag: "red" }));
+  assert.deepEqual(listed(f), [20, 19, 18]);
+  assert.deepEqual([f.state.historyPaging.total, f.state.historyPaging.filteredTotal], [20, 20]);
+  f.deliver(row(21));
+  assert.deepEqual([listed(f), f.state.historyPaging.total], [[21, 20, 19, 18], 21]);
+});
+
+test("a change that lets a request match the filter puts it in its place", () => {
+  const f = fixture([row(20), row(15), row(10)]);
+  Object.assign(f.state.historyPaging, { hasMore: false, total: 20, filteredTotal: 3 });
+  f.deliver(row(12), row(3));
+  assert.deepEqual(listed(f), [20, 15, 12, 10, 3]);
+  assert.deepEqual([f.state.historyPaging.total, f.state.historyPaging.filteredTotal], [20, 5]);
+  assert.equal(f.refreshes.length > 0, true, "the counts come with the next read");
+});
+
+test("with the newest rows let go, only a new request counts above", () => {
+  const f = fixture([row(12), row(10)]);
+  Object.assign(f.state.historyPaging, { hasMore: false, trimmedHeadCount: 8, total: 20, filteredTotal: 10 });
+  f.state._historyNewestSequence = 20;
+  f.deliver(row(18), row(11), row(21));
+  assert.deepEqual(listed(f), [12, 11, 10]);
+  assert.deepEqual([f.state.historyPaging.trimmedHeadCount, f.state.historyPaging.total], [9, 21]);
 });

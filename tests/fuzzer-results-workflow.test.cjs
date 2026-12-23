@@ -68,7 +68,7 @@ function fixture() {
     requestAnimationFrame: callback => { callback(); return 1; },
     fetch(url, options) {
       assert.equal(options, undefined, 'This workflow must not start a run or use mutating requests.');
-      assert.match(url, /^\/api\/(?:fuzzer\/attacks(?:\/[^?]+)?|transactions\/[^?]+)\?session_id=/);
+      assert.match(url, /^\/api\/(?:fuzzer\/attacks(?:\/[^?]+)?|transactions\/[^?]+)\?(?:after=\d+&)?session_id=/);
       const request = { url, ...deferred() }; requests.push(request); return request.promise;
     },
   });
@@ -246,6 +246,14 @@ test('status, byte and time filters are local, inclusive and leave the run untou
   assert.deepEqual(indexes(f), [3]); assert.equal(f.els.fuzzerResultFilterCount.textContent, '1 of 5 results');
   assert.equal(saved.results.length, 5); assert.equal(f.requests.length, 0); assert.equal(f.saves, 0);
 });
+test('a request that got no answer is an error, not a 5xx of the target, and its row says why', () => {
+  const f = fixture(), note = 'Upstream request failed: connection refused';
+  f.c.setFuzzerAttackRecord(run('run-a', [result(0, 502, 10, 5), { ...result(1, 502, 40, 9), note }]));
+  f.setFilter('fuzzerResultStatus', '5xx'); assert.deepEqual(indexes(f), [0]);
+  f.setFilter('fuzzerResultStatus', 'error'); assert.deepEqual(indexes(f), [1]);
+  const row = f.els.fuzzerResultsBody.innerHTML;
+  assert.match(row, /<td>Error<\/td>/); assert.match(row, />Upstream request failed: connection refused</);
+});
 for (const [sort, values] of [['status', [200, 404]], ['bytes', [10, 20]], ['duration', [1, 2]]]) {
   test(`${sort} sorting has stable ties and puts unknown metrics last both ways`, () => {
     const f = fixture(), rows = [result(8), result(8), result(8), result(8)];
@@ -375,14 +383,16 @@ test('arrow boundaries use the filtered sorted order rather than source indexes'
 });
 test('with no results there is nothing to compare or count, and one empty message', () => {
   const f = fixture();
-  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton', 'fuzzerResultFilterCount']) {
-    assert.equal(f.els[id].classList.contains('hidden'), false, id);
-  }
+  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton']) assert.equal(f.els[id].classList.contains('hidden'), false, id);
+  // The heading counts them; how many are left is for a filter to say.
+  assert.equal(f.els.fuzzerResultStatusRow.classList.contains('hidden'), true);
+  f.setFilter('fuzzerResultStatus', '2xx');
+  assert.equal(f.els.fuzzerResultStatusRow.classList.contains('hidden'), false);
+  f.els.fuzzerClearResultFiltersButton.dispatch('click');
+  assert.equal(f.els.fuzzerResultStatusRow.classList.contains('hidden'), true);
   f.state.fuzzerNotice = '';
   f.c.clearFuzzerAttackRecord(); f.c.renderFuzzer();
-  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton', 'fuzzerResultFilterCount']) {
-    assert.equal(f.els[id].classList.contains('hidden'), true, id);
-  }
+  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton']) assert.equal(f.els[id].classList.contains('hidden'), true, id);
   assert.equal(f.els.fuzzerMeta.textContent, '');
   assert.match(f.els.fuzzerResultsBody.innerHTML, /Results appear here after running\./);
   // The row that holds the count and Clear filters leaves no gap until
@@ -1289,7 +1299,7 @@ for (const selection of ['none', 'visible', 'filtered-away']) {
     f.c.visibleFuzzerResults = () => { projections++; return original(); };
     f.shell.dispatch('scroll');
     assert.equal(projections, 1);
-    assert.equal(f.els.fuzzerResultFilterCount.textContent, '500 of 1000 results');
+    assert.equal(f.els.fuzzerResultFilterCount.textContent, `500 of ${(1000).toLocaleString()} results`);
     assert.equal(f.els.fuzzerCompareBaseButton.disabled, selection !== 'visible');
     assert.equal(f.els.fuzzerCompareButton.disabled, selection !== 'visible');
     if (selection === 'filtered-away') assert.equal(f.state._selectedFuzzerResultKey, null);

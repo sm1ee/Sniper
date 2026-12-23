@@ -126,11 +126,11 @@ test('field is labelled, static outside step markup, unconstrained, and scoped t
   assert.ok(editor.indexOf('sequenceNameInput') < editor.indexOf('</header>'));
   assert.ok(editor.indexOf('</header>') < editor.indexOf('sequenceStepsContainer'));
   assert.match(css, /\.sequence-editor-card > \.sequence-editor-header \{\s*flex-wrap: wrap;/);
-  assert.match(css, /\.sequence-name-field \{[^]*?flex: 1 0 100%/);
+  assert.match(css, /\.sequence-name-field \{[^]*?flex: 1 1 140px/);
   assert.match(css, /\.sequence-name-field input \{\s*box-sizing: border-box;\s*width: 100%/);
   assert.match(css, /\.sequence-editor-heading \{\s*flex: 1 1 0;\s*min-width: 0;/);
   assert.match(css, /\.sequence-editor-heading h2 \{[^]*?text-overflow: ellipsis;/);
-  const list = css.match(/\.sequence-list-card \.seq-select \{([^]*?)\}/)[1];
+  const list = css.match(/\.sequence-shell \.seq-select \{([^]*?)\}/)[1];
   assert.match(list, /overflow-wrap: anywhere/); assert.doesNotMatch(list, /ellipsis|nowrap|overflow: hidden/);
 });
 
@@ -225,10 +225,10 @@ test('name edit supersedes pending New while list-only completion preserves name
   assert.match(f.list.innerHTML, /data-seq-select="new-1"/); assert.equal(f.saves.length, 0);
 });
 
-test('name edit supersedes pending Run feedback without resetting the field on completion', async () => {
+test('a name edited during a Run stays, and the run still shows how it ended', async () => {
   const f = fixture(); await f.click('runSequenceButton'); await f.finishSave(); assert.equal(f.runs.length, 1);
   f.type('Newer run-era name'); const before = caret(f); await f.finishRun();
-  assert.equal(f.state.sequenceRunResult.id, 'old-run'); assert.equal(f.state.sequenceRunning, false);
+  assert.equal(f.state.sequenceRunResult.id, 'new-run'); assert.equal(f.state.sequenceRunning, false);
   assert.equal(f.state.editingSequence.name, 'Newer run-era name'); sameCaret(f, before);
 });
 

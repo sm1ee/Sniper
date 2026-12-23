@@ -1421,6 +1421,170 @@ fn static_discovery(url: String, method: String, kind: &str, label: &str, base: 
     }
 }
 
+/// Where what opened before `from` closes. A string and a regular expression
+/// end with their line; the error is where the search for the end stopped.
+fn js_close(text: &[u8], from: usize, closer: u8, lines: bool) -> Result<usize, usize> {
+    let mut class = false;
+    let mut at = from;
+    while let Some(&byte) = text.get(at) {
+        match byte {
+            b'\\' if closer != b'*' => {
+                at += 1;
+                match text.get(at) {
+                    Some(b'\n' | b'\r') if closer == b'/' => return Err(at),
+                    Some(b'\r') if text.get(at + 1) == Some(&b'\n') => at += 1,
+                    _ => {}
+                }
+            }
+            b'\n' | b'\r' if !lines => return Err(at),
+            b'[' if closer == b'/' => class = true,
+            b']' => class = false,
+            b'*' if closer == b'*' && text.get(at + 1) != Some(&b'/') => {}
+            _ if byte == closer && !class => return Ok(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    Err(text.len())
+}
+
+/// The string literals of a script, templates included, in order. It reads
+/// just enough of JavaScript to pass over the quotes in comments and regular
+/// expressions, where one odd quote would turn strings and code around.
+fn js_literals(body: &str) -> impl Iterator<Item = &str> {
+    const BEFORE_VALUE: [&str; 14] = [
+        "await",
+        "case",
+        "delete",
+        "do",
+        "else",
+        "in",
+        "instanceof",
+        "new",
+        "of",
+        "return",
+        "throw",
+        "typeof",
+        "void",
+        "yield",
+    ];
+    const BEFORE_STATEMENT: [&str; 4] = ["for", "if", "while", "with"];
+    const CLOSERS: [u8; 5] = *b"\"'`/*";
+    let text = body.as_bytes();
+    let mut at = 0;
+    // The last token, by its last byte: `a` for a value, `=` for a word that
+    // a value follows, `i` for one like `if`.
+    let mut last = b';';
+    // For each open parenthesis, whether a statement follows its end.
+    let mut statements = Vec::new();
+    // In a template inside another one's `${}`. Templates are read from one
+    // backtick to the next, so its text comes up as if it were code.
+    let mut nested = false;
+    // This line has a `/` that the token before it did not settle.
+    let mut guessed = false;
+    // How far there is no end for each of CLOSERS, so that no part of the
+    // text is searched again and again.
+    let mut unclosed = [0; CLOSERS.len()];
+    std::iter::from_fn(move || loop {
+        let start = at;
+        let byte = *text.get(start)?;
+        at += 1;
+        let next = text.get(at).copied();
+        let closer = match byte {
+            b'\n' | b'\r' => {
+                guessed = false;
+                continue;
+            }
+            _ if byte.is_ascii_whitespace() => continue,
+            b'"' | b'\'' | b'`' => byte,
+            b'/' if !nested && next == Some(b'/') => {
+                let rest = text[at..].iter();
+                at += rest
+                    .take_while(|&&byte| !matches!(byte, b'\n' | b'\r'))
+                    .count();
+                continue;
+            }
+            b'/' if !nested && next == Some(b'*') => {
+                at += 1;
+                b'*'
+            }
+            // After an operator a regular expression starts, though not in
+            // `</` and `*/`. After `}` it is a guess: a regular expression is
+            // rare there, and `${id}/path` in a nested template is not.
+            b'/' if !nested
+                && !matches!(last, b'a' | b'i' | b')' | b']' | b'}' | b'.' | b'<' | b'*') =>
+            {
+                b'/'
+            }
+            b'(' => {
+                statements.push(last == b'i');
+                last = byte;
+                continue;
+            }
+            b')' => {
+                let statement = statements.pop() == Some(true);
+                last = if statement { b'=' } else { byte };
+                continue;
+            }
+            _ if is_js_word(byte) => {
+                while text.get(at).is_some_and(|&byte| is_js_word(byte)) {
+                    at += 1;
+                }
+                let word = &body[start..at];
+                last = match word {
+                    _ if last == b'.' => b'a',
+                    _ if BEFORE_VALUE.contains(&word) => b'=',
+                    _ if BEFORE_STATEMENT.contains(&word) => b'i',
+                    _ => b'a',
+                };
+                continue;
+            }
+            _ => {
+                guessed |= byte == b'/' && last == b'}';
+                let step = matches!(byte, b'+' | b'-') && text[..start].last() == Some(&byte);
+                last = if step { b'a' } else { byte };
+                continue;
+            }
+        };
+        let kind = CLOSERS.iter().position(|&known| known == closer)?;
+        if start < unclosed[kind] {
+            continue;
+        }
+        // A comment after a wrong guess may be part of a string.
+        let lines = closer == b'`' || (closer == b'*' && !guessed);
+        let end = match js_close(text, at, closer, lines) {
+            Ok(end) => end,
+            Err(end) => {
+                unclosed[kind] = end;
+                continue;
+            }
+        };
+        let literal = &body[at..end];
+        at = end + 1;
+        match closer {
+            b'*' => {
+                at += 1;
+                continue;
+            }
+            b'`' => {
+                let (open, close) = (literal.rfind("${"), literal.rfind('}'));
+                if open != close {
+                    nested = open > close;
+                }
+            }
+            _ => {}
+        }
+        last = b'a';
+        if closer != b'/' {
+            return Some(literal);
+        }
+    })
+}
+
+fn is_js_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
+}
+
 fn js_candidates(
     base: &Url,
     body: &str,
@@ -1430,21 +1594,10 @@ fn js_candidates(
 ) -> bool {
     // String-literal heuristics only. No interpolation, JS evaluation, guessed
     // variable contents, or inferred response/HTTP-method claims.
-    static LITERALS: OnceLock<Regex> = OnceLock::new();
-    let regex = LITERALS.get_or_init(|| {
-        Regex::new(r#"(?s)"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)'|`((?:\\.|[^`\\])+)`"#)
-            .expect("JS literal pattern")
-    });
-    for capture in regex.captures_iter(body) {
+    for literal in js_literals(body) {
         if is_cancelled(cancel) {
             return true;
         }
-        let literal = capture
-            .get(1)
-            .or_else(|| capture.get(2))
-            .or_else(|| capture.get(3))
-            .unwrap()
-            .as_str();
         let literal = literal
             .replace("\\/", "/")
             .replace("\\u002f", "/")
@@ -2500,6 +2653,80 @@ mod tests {
             .all(|d| d.kind == "candidate" && !is_followable(d)));
         assert!(found.iter().any(|d| d.url == "https://example.com/status"));
         assert!(found.iter().any(|d| d.url == "wss://example.com/events"));
+    }
+
+    fn script_paths(body: &str) -> Vec<String> {
+        let base = Url::parse("https://example.com/assets/app.js").unwrap();
+        extract_document(&base, "application/javascript", body)
+            .0
+            .into_iter()
+            .map(|found| found.url.replacen("https://example.com", "", 1))
+            .collect()
+    }
+
+    #[test]
+    fn a_quote_outside_a_javascript_string_hides_no_path_and_makes_none() {
+        for body in [
+            // A comment.
+            "// don't cache this\nfetch('/api');\nvar mode = 'x';",
+            "// kept in C:\\cache\\\nfetch('/api')",
+            "/* don't\n * \"cache */ fetch('/api'); var mode = 'x';",
+            // A regular expression, by what stands before it.
+            r#"s=e.replace(/"/g,"&quot;");fetch("/api")"#,
+            r#"return/["/]/.test(e);fetch("/api")"#,
+            r#"x = a.b ? /\/"/ : /'/; fetch("/api")"#,
+            r#"if (a) /"/.test(b); fetch("/api")"#,
+            r#"while(f(a))/"/.exec(b);fetch("/api")"#,
+            // A division.
+            r#"a = (b + c) / 2; fetch("/api"); d = e / 2"#,
+            r#"a[0]/2;b.in/2;i++/2;1./2;fetch("/api")"#,
+            // Strings that are empty, or end with their line.
+            r#"x="";y='';fetch("/api")"#,
+            "x = 'unclosed\nfetch('/api')",
+            "x = \"unclosed\r\nfetch(\"/api\")",
+            "x = 'one \\\n don\"t \\\r\n two'; fetch('/api')",
+            // Closing tags and addresses in a template inside another are its
+            // text, not regular expressions and comments.
+            "t = `\n<a>${s ? `https://${h}` : 'x'}</a>\n`; fetch('/api')",
+            "t = `${l.map(i => `<li>${i}</li>`)}<br/>`; fetch('/api')",
+            "t = `${a ? `/x/${b}/c?d=/e` : 'f/g'}`; fetch('/api')",
+        ] {
+            assert_eq!(script_paths(body), ["/api"], "{body}");
+        }
+    }
+
+    // `}` may end a block or a value, so what a `/` after it means is a guess.
+    #[test]
+    fn a_wrong_guess_about_a_slash_costs_no_more_than_its_line() {
+        for line in [
+            r#"{ a() } /"/.test(b); c("*/*")"#,
+            r#"{ a() } /'/.test(b); c('/*')"#,
+            r#"a = {} / 2 / "x"#,
+            "a = {} / [ \\",
+        ] {
+            let body = format!("fetch('/one')\n{line}\nfetch('/two')\n/* c */ fetch('/three')");
+            let found = script_paths(&body);
+            for path in ["/one", "/two", "/three"] {
+                assert!(
+                    found.iter().any(|url| url == path),
+                    "{path} {line} {found:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_script_that_is_not_javascript_is_read_to_its_end_in_linear_time() {
+        for part in [
+            "'", "\"", "`", "/", "\\", "/*", "*/", "=/", "=/[", "=/\\", "(/", "}/", "'\\", "'é",
+            "=/é", "\\é", "`\\", "`${", "é", "\u{2028}", "\r", "'\\\r\n", "/**/", "}/1/*",
+        ] {
+            script_paths(part);
+            script_paths(&format!("{part}\n"));
+            // Read again from each start, this would not end.
+            script_paths(&part.repeat(1024 * 1024 / part.len()));
+            script_paths(&format!("{{}}/{}", format!("'\\{part}").repeat(200_000)));
+        }
     }
 
     #[test]

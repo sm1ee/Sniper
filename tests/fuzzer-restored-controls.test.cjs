@@ -8,7 +8,7 @@ function fixture() {
     fuzzerRequestText: 'GET /?q=§x§ HTTP/1.1\r\nHost: example.com\r\n\r\n',
     fuzzerPayloadsText: 'a\nb', fuzzerRunning: false, fuzzerRunToken: 0 };
   const timers = [], requests = [];
-  const c = loadFunctions(['followRestoredFuzzerAttack', 'hydrateFuzzerAttackRecordById', 'followFuzzerAttack', 'setFuzzerAttackRecord',
+  const c = loadFunctions(['findRunningFuzzerAttack', 'followRestoredFuzzerAttack', 'hydrateFuzzerAttackRecordById', 'followFuzzerAttack', 'setFuzzerAttackRecord',
     'clearFuzzerAttackRecord', 'normalizeFuzzerAttackRecord', 'jsonArray', 'sessionQueryPath', 'currentSessionId',
     'resetFuzzer', 'invalidateFuzzerRun', 'updateFuzzerRequestText', 'updateFuzzerPayloadsText', 'markFuzzerDraftChanged',
     'runFuzzerAttack', 'stopFuzzerAttack'], {
@@ -130,5 +130,40 @@ for (const running of [true, false]) {
     await latest;
     assert.equal(f.state.fuzzerRunningAttackId, null);
     assert.equal(f.state.fuzzerRestoredRun, null);
+  });
+}
+
+const ACTIVE = 'Draft changed. The current run is still active; edits apply to the next run.';
+const CHANGED = 'Fuzzer draft changed. Start a new run to see results for the current template.';
+const list = (...runs) => ({ ok: true, status: 200, json: async () => runs });
+
+test('a session opened again finds the attack its changed draft let go of', async () => {
+  const f = fixture(); Object.assign(f.state, { fuzzerAttackRecordId: null, fuzzerNotice: ACTIVE });
+  const found = f.c.findRunningFuzzerAttack('session-a');
+  assert.equal(f.requests[0].url, '/api/fuzzer/attacks?session_id=session-a');
+  f.requests.shift().resolve(list({ id: 'old', running: undefined }, { id: 'run-a', running: true }));
+  await found;
+  assert.equal(f.state.fuzzerRunningAttackId, 'run-a', 'Stop has its attack, and the load does not wait for its end');
+  assert.equal(f.state.fuzzerAttackRecord ?? null, null, 'the results of another draft are not put over this one');
+  f.timers.shift()(); await tick(); f.requests.shift().resolve(f.reply(false)); await tick();
+  assert.equal(f.state.fuzzerRunningAttackId, null); assert.equal(f.state.fuzzerNotice, CHANGED);
+});
+
+test('a notice of an active run does not outlive the run', async () => {
+  const f = fixture(); Object.assign(f.state, { fuzzerAttackRecordId: null, fuzzerNotice: ACTIVE });
+  const found = f.c.findRunningFuzzerAttack('session-a');
+  f.requests.shift().resolve(list({ id: 'run-a' })); await found;
+  assert.equal(f.state.fuzzerNotice, CHANGED); assert.equal(f.timers.length, 0);
+});
+
+for (const other of ['the shown run', 'a run this window follows', 'another session']) {
+  test(`the look for a running attack leaves ${other} alone`, async () => {
+    const f = fixture(); f.state.fuzzerAttackRecordId = other === 'the shown run' ? 'run-a' : null;
+    const found = f.c.findRunningFuzzerAttack('session-a');
+    if (other === 'a run this window follows') f.state.fuzzerRunningAttackId = 'run-a';
+    if (other === 'another session') f.state.activeSession = { id: 'session-b' };
+    const before = JSON.stringify(f.state);
+    f.requests.shift().resolve(list({ id: 'run-a', running: true })); await found;
+    assert.equal(JSON.stringify(f.state), before); assert.equal(f.timers.length, 0);
   });
 }

@@ -731,7 +731,7 @@ function windowSettings(revision, edits = {}) {
   return {
     ...snapshot(revision), client_id: "other", client_version: 1,
     session_sidebar_width: null, session_sidebar_hidden: false, session_sort: "manual",
-    session_groups_collapsed: [], session_sections_collapsed: [], session_row_details: ["domains"],
+    session_groups_collapsed: [], session_sections_collapsed: [], session_row_details: ["domains"], auto_content_length: true,
     session_order: [], session_group_order: [], session_default_after: "", session_pinned: [],
     ...edits,
   };
@@ -785,6 +785,28 @@ test("a conflicting theme save preserves the other window's font and the new dra
   assert.deepEqual(f.payload(3).display_settings, f.payload(2).display_settings);
   f.succeed(3, 9);
   await nextTurn();
+});
+
+test("a save refused for another window's leaves this window's search, filters and columns alone", async () => {
+  const f = fixture();
+  await f.ready(windowSettings(7));
+  f.state.query = "login";
+  f.context.uiSettingsDirty = true;
+  const saving = f.context.persistUiSettings();
+  f.respond(1, windowSettings(8, {
+    http_query: "other", http_method: "POST", history_column_widths: { host: 400 }, websocket_query: "chat",
+  }));
+  await nextTurn();
+  assert.equal(f.state.query, "login");
+  assert.equal(f.state.method, "");
+  assert.equal(f.state.websocketQuery, "");
+  assert.equal(f.state.historyColumnWidths.host, 276);
+  assert.equal(f.payload(2).server_revision, 8);
+  assert.equal(f.payload(2).http_query, "login");
+  f.succeed(2, 9);
+  await saving;
+  f.runTimers();
+  assert.equal(f.requests.length, 3);
 });
 
 test("the server wins a changed sort and an identical width needs no second save", async () => {

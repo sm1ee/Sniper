@@ -187,7 +187,7 @@ test('a started attack is followed to its end with the chosen options, then show
   const reads = [];
   Object.assign(f.c, {
     FUZZER_POLL_MS: 1, setTimeout,
-    sessionQueryPath: (path, session) => `${path}?session_id=${session}`,
+    sessionQueryPath: (path, session) => `${path}&session_id=${session}`,
     requireOkResponse: async () => {},
     fetch: async (url, options = {}) => {
       if (options.method === 'POST') {
@@ -201,7 +201,7 @@ test('a started attack is followed to its end with the chosen options, then show
   });
   const job = f.c.runFuzzerAttack(); f.pending.resolve(7); await job;
   assert.deepEqual([f.requests[0].body.attack_type, f.requests[0].body.url_encode, f.requests[0].body.concurrency], ['sniper', true, 4]);
-  assert.deepEqual(reads, Array(2).fill('/api/fuzzer/attacks/run-a?session_id=session-a'));
+  assert.deepEqual(reads, [0, 1].map(after => `/api/fuzzer/attacks/run-a?after=${after}&session_id=session-a`));
   assert.equal(f.state.fuzzerAttackRecord.results.length, 2);
   assert.equal(f.state.fuzzerRunning, false);
   assert.equal(f.state.fuzzerRunningAttackId, null);
@@ -215,7 +215,7 @@ test('render enables exact candidates and recomputes safety when source flags ch
   f.c.renderFuzzerSetup();
   assert.equal(nodes.fuzzerCandidateSelect.disabled, false);
   assert.equal(nodes.fuzzerCandidateSelect._fuzzerCandidates.length, 3);
-  assert.match(nodes.fuzzerPreflightSummary.textContent, /1 payload.*0 planned requests/);
+  assert.match(nodes.fuzzerPreflightSummary.textContent, /^0 requests$/);
   f.state.fuzzerBaseRequest.preview_truncated = true;
   f.c.renderFuzzerSetup();
   assert.equal(nodes.fuzzerCandidateSelect._fuzzerCandidates.length, 2);
@@ -317,17 +317,17 @@ test('ready setup keeps target, count and protocol visible with details off the 
   const f = fixture(), nodes = setupNodes(f);
   f.state.fuzzerRequestText = raw.replace('one', '$payload$');
   f.c.renderFuzzerSetup();
-  assert.match(nodes.fuzzerPreflightSummary.textContent, /1 payload → 1 planned request/);
+  assert.match(nodes.fuzzerPreflightSummary.textContent, /^1 request$/);
   assert.equal(nodes.fuzzerPositionCount.textContent, '1 position');
   assert.match(nodes.fuzzerTargetSummary.textContent, /127\.0\.0\.1:8443.*HTTP\/1\.0/);
   assert.equal(nodes.fuzzerPreflightNotice.textContent, '');
   assert.match(nodes.fuzzerPreviewNotes.textContent, /Match and Replace/);
   f.state.fuzzerRequestText = raw.replace('one', '$payload$').replace('two%2Fthree', '$payload$');
   f.c.renderFuzzerSetup();
-  assert.match(nodes.fuzzerPreflightSummary.textContent, /1 payload → 2 planned requests/);
+  assert.match(nodes.fuzzerPreflightSummary.textContent, /^2 requests$/);
   f.state.fuzzerAttackType = 'battering_ram';
   f.c.renderFuzzerSetup();
-  assert.match(nodes.fuzzerPreflightSummary.textContent, /1 payload → 1 planned request/);
+  assert.match(nodes.fuzzerPreflightSummary.textContent, /^1 request$/);
 });
 test('empty setup gives one actionable next step; running state remains honest', () => {
   const f = fixture(), nodes = setupNodes(f);

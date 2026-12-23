@@ -261,9 +261,9 @@ test('move during Run preflight Save prevents sending the older order', async ()
   assert.deepEqual(ids(f), ['step-2', 'step-1', 'step-3']); assert.equal(f.state.sequenceDirty, true); assert.equal(f.document.activeElement, active);
 });
 
-test('move supersedes pending Run feedback without changing historical results or repainting controls', async () => {
+test('a move during a Run leaves the moved controls alone and still shows how the run ended', async () => {
   const f = fixture(); await f.click('runSequenceButton'); await f.finishSave(); assert.equal(f.runs.length, 1);
   f.move(1, -1); const active = f.document.activeElement, writes = f.container.writes; await f.finishRun();
-  assert.equal(f.state.sequenceRunResult.id, 'old-run'); assert.equal(f.state.sequenceRunning, false);
+  assert.equal(f.state.sequenceRunResult.id, 'new-run'); assert.equal(f.state.sequenceRunning, false);
   assert.deepEqual(ids(f), ['step-2', 'step-1', 'step-3']); assert.equal(f.document.activeElement, active); assert.equal(f.container.writes, writes);
 });

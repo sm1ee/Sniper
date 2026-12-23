@@ -9,6 +9,7 @@ const { fixture, plain } = require("./replay-workspace-fixture.cjs");
 const remoteFuzzer = {
   base_request: null, source_transaction_id: null, target: null, target_request_authority: null,
   notice: "", request_text: "GET /remote-fuzzer HTTP/1.1", payloads_text: "remote-one\nremote-two",
+  options: { attack_type: "battering_ram", url_encode: false, concurrency: 1, delay: "500", stop_match: "locked", stop_regex: false },
   attack_record_id: null,
 };
 
@@ -46,6 +47,7 @@ test("the same Fuzzer change made here and elsewhere is no conflict", async () =
   const f = seeded();
   f.state.fuzzerRequestText = remoteFuzzer.request_text;
   f.state.fuzzerPayloadsText = remoteFuzzer.payloads_text;
+  Object.assign(f.state, f.context.fuzzerDraftOptions(remoteFuzzer.options));
   f.state.fuzzerNotice = "";
   await f.adopt({ ...f.remote([f.a]), fuzzer: plain(remoteFuzzer) });
   assert.equal(f.context.workspaceSaveConflictPending, false);

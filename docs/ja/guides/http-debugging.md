@@ -96,7 +96,7 @@ CLIからの実行例：
 
 `capture browser prefer --browser <name|auto> --yes` はユーザー単位で既定ブラウザを保存し、`auto`（メニューの **Use auto**）で解除します。`--browser` には `chrome`、`edge`、`brave`、`chromium`、`ego`、`aside`、`browseros-neo` を指定できます。未設定時は ego、Aside、BrowserOS neo、Chrome、Edge、Brave、Chromium の順で最初にインストール済みのブラウザを開きます。保存したブラウザがアンインストールされている場合は同じ順でフォールバックし、`warnings` にその旨を出力します。
 
-アクティブでないセッション用に開いたブラウザは専用のプロファイルを使うため、ログアウトした状態で起動します。**Open browser** メニューの **Share sign-ins**（`capture browser share-sign-ins --enabled true --yes`）をオンにすると、同じ種類のアクティブセッション用ブラウザの Cookie を持って起動します。2 つのチェックボックスと違い、このスイッチは保存されます。コピーは起動時にディスク上の Cookie から行います。Chromium は約 30 秒ごとに Cookie をディスクに書き込みます。起動後のログインはそのウィンドウにだけ残り、ローカルストレージはコピーしません。既定はオフです。2 人のユーザーとしてテストするにはブラウザを分ける必要があるためです。`capture browser open` の結果はウィンドウの色（`color`、`color_name`）を示し、`session port list` はセッションごとの色（`browser_color`、`browser_color_name`）を示します。
+アクティブでないセッション用に開いたブラウザは専用のプロファイルを使うため、ログアウトした状態で起動します。**Open browser** メニューの **Share sign-ins**（`capture browser share-sign-ins --enabled true --yes`）をオンにすると、同じ種類の Sniper ブラウザすべての Cookie を持って起動します。どれか 1 つでログインすれば、次に開くブラウザもログイン済みになります。同じ Cookie が複数のブラウザにある場合は、最後に更新されたものを使います。Windows と、`sqlite3` コマンドのない Linux では、最後に Cookie を保存したブラウザの分だけを使います。2 つのチェックボックスと違い、このスイッチは保存されます。コピーは起動時にディスク上の Cookie から行います。Chromium は約 30 秒ごとに Cookie をディスクに書き込みます。起動後のログインはそのウィンドウにだけ残り、ローカルストレージはコピーしません。既定はオフです。2 人のユーザーとしてテストするにはブラウザを分ける必要があるためです。`capture browser open` の結果はウィンドウの色（`color`、`color_name`）を示し、`session port list` はセッションごとの色（`browser_color`、`browser_color_name`）を示します。ego lite 0.6.5 以降はウィンドウに色が表示されません。ego を操作するエージェントは代わりにタスクスペース名にセッション名を入れます。
 
 | ブラウザ | プラットフォーム | エージェントからの操作手段 |
 |---|---|---|
@@ -211,7 +211,7 @@ JSON配列が返ります。先ほどの2件のリクエストを要約すると
   capture http search --value A-1 --side request-body
 ```
 
-一致結果はトランザクション単位でまとまり、各項目に `side`、`offset`、`context` が付きます。結果が空であっても、値が存在しないと断言できるのは `complete` が `true` のときだけです。それ以外は `--max-matches` と `--byte-budget` のどちらに達したかが `stopped_by` に入ります。
+一致結果はトランザクション単位でまとまり、各項目に `side`、`offset`、`context` が付きます。結果が空であっても、値が存在しないと断言できるのは `complete` が `true` のときだけです。それ以外は `--max-matches` と `--byte-budget` のどちらに達したかが `stopped_by` に入ります。`unsearchable` は本文を読めなかったトランザクションの数、`partly_searched` は本文がキャプチャ上限で切れているか圧縮されたままのトランザクションの数です。検索は新しいトランザクションから順に行います。
 
 ## 1件のトランザクションを読む
 
@@ -269,6 +269,9 @@ UIの **Scope** タブでは、キャプチャ済みホスト・パスの横にi
 - `log-*.example.com` はグロブ一致。
 - `api.example.com` は完全一致。
 - パターン内のポートやパスは除去され、`127.0.0.1:18911/api/*` は `127.0.0.1` として保存されます。
+- ASCII 以外の名前は、ブラウザーが送る形式で保存されます（`bücher.example.com` は `xn--bcher-kva.example.com`）。
+- 1 行に、カンマや空白で区切って複数のホストを書けます。
+- ホストを含まない行や、`192.0.2.0/24` のようなネットワークは拒否され、何も保存されません。
 
 APIには `in_scope_only` パラメータがありますが、`capture http list` に該当フラグはないため `--host` で絞り込んでください。
 
@@ -293,11 +296,13 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 マルチパートアップロードのファイルなど非テキストボディは、ReplayとInterceptでBurpのRawビューと同様に1バイト1文字として表示されます。`filename="a.png"` などを直接書き換えても、触れていないバイトはそのまま送信されます。空のReplayタブやタブメニューの **Import cURL** は `-F` フォームを読み取りますが、ローカルファイルは読まないため `@file` や `<file` で指定されたパートは空になります。
 
-`replay open` や `replay update` の `--host`、`--port`、`--scheme` は、`Host:` ヘッダーを変えずに送信先だけを変更します。このガイドのように元のホストがIPアドレスの場合は `Replay target override is not supported when the request host is an IP address` で拒否されます。
+`replay open` や `replay update` の `--host`、`--port`、`--scheme` は、`Host:` ヘッダーを変えずに送信先だけを変更します。`Host:` がIPアドレスのリクエストを別の送信先へ送れるのはHTTP/1.1だけです。
 
 `--request-file` や `--stdin` で読み込むリクエストにはスキームが含まれません。`--scheme` または `--host` に渡したURLのスキームでそれを指定でき、これはターゲット上書きとは見なされません。`--host` と `--port` がリクエストの `Host:` ヘッダーと一致していれば、`127.0.0.1` への平文HTTP送信も可能です。
 
 `replay open` や `replay update` の `--label` でタブ名を付けられます。複数リクエストを送るエージェントが用途を記録するのに使えます（例：`replay update --tab-id <tab-id> --label "closed orders" --yes`）。`--label ""` で名前を消せます。ラベルのみの更新は保存済みWebSocketタブにも使え、リクエストは送信しません。ラベルの連続空白は圧縮され、最大80文字です。リクエストやターゲットのオプションと併用する場合はHTTPタブである必要があります。
+
+同じコマンドの `--group` は、その名前のグループにタブを入れます。新しい名前ならグループが作られます（例：`replay open --request-file login.txt --group "login" --yes`）。`--group ""` でグループから外します。対象はHTTPタブだけです。アプリでは、タブを右クリックしてグループに移すかドラッグして入れ、グループ名をクリックして折りたたみます。Cmd+クリック（WindowsとLinuxはCtrl+クリック）やShift+クリックで複数のタブを選ぶと、まとめて移せます。
 
 ## セッションの保存場所
 
@@ -323,7 +328,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 ## このツールができないこと
 
 - プロキシを経由しないクライアントの通信はキャプチャしません。
-- 証明書ピンニングを行うアプリはSniperのルートCAを拒否します。**Capture ▸ Settings** の **SSL passthrough hosts** にホストを追加すると、復号せずトンネル通過させます。
+- 証明書ピンニングを行うアプリはSniperのルートCAを拒否します。**Capture ▸ Settings** の **TLS passthrough** にホストを追加すると、復号せずトンネル通過させます。
 - MITM経路のクライアント側はHTTP/1.1で話すため、HTTP/2固有の問題の検証には向きません。
 - CLIが対応する機能は `sniper-cli manifest` で一覧できます。履歴のインスコープ切替とToolsタブはCLI対象外です。
 - Findingsは通過済みトラフィックに対するパッシブ検査の結果であり、自動でクロールやプローブは行いません。各問題はホスト・エンドポイント・値ごとに1件として記録され、最初に検出したリクエストへリンクします。

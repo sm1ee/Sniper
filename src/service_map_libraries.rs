@@ -319,7 +319,9 @@ const PRODUCTS: &[(&str, &str, &str)] = &[
 // letters, digits, `.`, `-` or `+`. A rule without one names the product only.
 const SCRIPT_SIGNATURES: &[(&str, &str)] = &[
     ("react", r#"version:"§",rendererPackageName:"react-dom""#),
-    ("react", r"@license React v§"),
+    // `react_version` reads the version: the banner of React's other packages
+    // has their own.
+    ("react", r"@license React v[0-9]"),
     ("react", r"__REACT_DEVTOOLS_GLOBAL_HOOK__"),
     (
         "vue",
@@ -904,6 +906,9 @@ fn package_product(name: &str) -> Option<&'static str> {
 /// A product in the table, with the version found for it.
 pub(crate) fn known(id: &str, version: Option<&str>) -> Option<Detection> {
     let (id, name, category) = PRODUCTS.iter().find(|(known, _, _)| *known == id)?;
+    // `§` takes letters and dots, so in `jquery.easing.1.3.min.js` it takes
+    // the file's `.min` too.
+    let version = version.map(|v| v.strip_suffix(".min").unwrap_or(v));
     Some(Detection {
         product_id: (*id).into(),
         name: (*name).into(),
@@ -995,6 +1000,9 @@ fn detect_inner(body: &str, kind: Kind, include_exposures: bool) -> Vec<Detectio
                 merge(&mut found, detection);
             }
             scan(&SCRIPTS, body, &mut found);
+            if let Some(detection) = react_version(body).and_then(|v| known("react", Some(v))) {
+                merge(&mut found, detection);
+            }
         }
         Kind::Page => {
             scan(&PAGES, body, &mut found);
@@ -1260,6 +1268,32 @@ fn next_version(script: &str) -> Option<String> {
     None
 }
 
+/// The version in the first license banner of a `react` or `react-dom` file.
+/// `scheduler`, `react-is` and React's other packages write the same banner
+/// with their own version, and its second line names the file. A banner that
+/// names no file is taken for React's.
+fn react_version(script: &str) -> Option<&str> {
+    static BANNER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"@license React v{VERSION}(?:(?:\s|\\[nr])*\*\s*([\w.-]+\.js))?"
+        ))
+        .expect("valid React banner")
+    });
+    BANNER
+        .captures_iter(script)
+        .find(|banner| {
+            banner.get(2).is_none_or(|file| {
+                file.as_str().strip_prefix("react").is_some_and(|rest| {
+                    [".", "-dom", "-jsx"]
+                        .iter()
+                        .any(|next| rest.starts_with(next))
+                })
+            })
+        })
+        .and_then(|banner| banner.get(1))
+        .map(|version| version.as_str())
+}
+
 // Only the response body is kept; serde skips every other field of the row.
 #[derive(Deserialize)]
 struct DiskRow {
@@ -1506,6 +1540,47 @@ mod tests {
             None
         );
         assert_eq!(next_version(r#"window.next={version:x,router:r}"#), None);
+    }
+
+    // `scheduler` 0.13.6 was shown as React 0.13.6: React's other packages put
+    // the same banner on their own versions.
+    #[test]
+    fn a_react_banner_gives_the_version_of_react_and_react_dom_files_only() {
+        let react = |script: &str| found(detect(script, Kind::Script));
+        let banner = |version: &str, file: &str| {
+            format!("/** @license React v{version}\n * {file}\n *\n * Copyright (c)\n */\nx();\n")
+        };
+        for file in [
+            "react.production.min.js",
+            "react.development.js",
+            "react-jsx-runtime.production.min.js",
+            "react-dom.production.min.js",
+            "react-dom-server.browser.production.min.js",
+        ] {
+            let script = banner("17.0.2", file);
+            assert_eq!(react(&script), [one("react", Some("17.0.2"))], "{file}");
+        }
+        let others = [
+            banner("0.13.6", "scheduler.production.min.js"),
+            banner("16.13.1", "react-is.production.min.js"),
+            banner("0.25.1", "react-reconciler.production.min.js"),
+        ];
+        for script in &others {
+            assert_eq!(react(script), [one("react", None)], "{script}");
+        }
+        // In a bundle, React's own banner is read wherever it is.
+        let bundle = others.concat() + &banner("16.14.0", "react.production.min.js");
+        assert_eq!(react(&bundle), [one("react", Some("16.14.0"))]);
+        // Webpack's eval build keeps the banner inside a string.
+        let string = others[0].replace('\n', "\\n");
+        assert_eq!(react(&string), [one("react", None)], "{string}");
+        // With no file named, the banner is all there is to go by.
+        for script in [
+            "/** @license React v17.0.2 */",
+            "/** @license React v17.0.2\n *\n * Copyright (c)\n */",
+        ] {
+            assert_eq!(react(script), [one("react", Some("17.0.2"))], "{script}");
+        }
     }
 
     // One sample per script rule, as each library writes it.
@@ -1848,12 +1923,16 @@ mod tests {
             ("https://example.com/js/jquery.blockUI.js", "jquery_blockui", None),
             ("https://example.com/js/jquery.cookie.js", "jquery_cookie", None),
             ("https://example.com/js/jquery.simplemodal-1.4.4.js", "simplemodal", Some("1.4.4")),
+            ("https://example.com/js/jquery.simplemodal-1.4.4.min.js", "simplemodal", Some("1.4.4")),
             ("https://example.com/_lib/jquery.bxslider.min.js", "bxslider", None),
             ("https://example.com/js/jquery.easing.1.3.js", "jquery_easing", Some("1.3")),
+            ("https://example.com/js/jquery.easing.1.3.min.js", "jquery_easing", Some("1.3")),
             ("https://example.com/js/owl.carousel.min.js", "owl_carousel", None),
             ("https://example.com/js/jquery.form.min.js", "jquery_form", None),
             ("https://static.nid.example.com/js/naveridlogin_js_sdk_2.0.0.js", "naver_login", Some("2.0.0")),
+            ("https://static.nid.example.com/js/naveridlogin_js_sdk_2.0.2.min.js", "naver_login", Some("2.0.2")),
             ("https://example.com/pluginfree/js/nppfs-1.13.0.js", "nprotect", Some("1.13.0")),
+            ("https://example.com/pluginfree/js/nppfs-1.13.0.min.js", "nprotect", Some("1.13.0")),
             ("https://example.com/livewire/livewire.min.js", "livewire", None),
             ("https://www.googletagmanager.com/gtm.js", "google_tag_manager", None),
             ("https://www.google-analytics.com/analytics.js", "google_analytics", None),

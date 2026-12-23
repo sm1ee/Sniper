@@ -28,6 +28,7 @@ sniper-cli capture browser open --yes
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
+sniper-cli scope set-scope --block-out-of-scope true --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -38,6 +39,26 @@ sniper-cli --output compact tcp list --contains PING
 
 The TCP and UDP relay is under `sniper-cli tcp`; see the
 [TCP and UDP relay guide](tcp-relay.md).
+
+## Block out-of-scope requests
+
+`scope set-scope --block-out-of-scope true` is the switch **Block out-of-scope
+requests** on the Scope screen. It is off by default, belongs to one
+session, and blocks nothing while no Scope is set.
+
+While it is on, the session connects to no host outside its Scope, whoever
+asks: a browser on the proxy, Replay, the Fuzzer, a scan, Recon or a TCP or UDP
+relay. Hosts listed under **Out of scope** count too. Scope is by host, so a pattern with a
+path covers the whole host.
+
+- A blocked request is answered with 403 and the reason. The first one to a
+  host is listed in History.
+- A blocked tunnel, which has no request to list, is in the Event log.
+- Intercept and match and replace come first, so a rule that sends a request
+  to a host in Scope still works.
+- Connections that were open when the switch turned on stay open.
+- An OAST server, Recon's public archives and template downloads are not
+  targets, and the switch does not stop them.
 
 ## A proxy port for each session
 

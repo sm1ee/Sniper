@@ -223,7 +223,7 @@ function renameClosePointerdown(f) {
   f.document.addEventListener = () => {};
   f.document.removeEventListener = () => {};
   const render = f.context.renderReplayTabs, listeners = {};
-  for (const name of ['renderReplayTabs', 'commitReplayTabRename']) {
+  for (const name of ['trackMoves', 'renderReplayTabs', 'commitReplayTabRename']) {
     const source = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, 'm'))[0];
     vm.runInContext(source, f.context);
   }

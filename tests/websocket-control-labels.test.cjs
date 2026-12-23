@@ -212,52 +212,11 @@ test("empty, notice-only and non-WebSocket setup queues retain visibility behavi
 });
 
 
-// Source cascade contract, not browser geometry: only the two equal-specificity
-// toolbar selectors are evaluated. Rendering/font fit is verified separately.
-function toolbarColumnRules(source, conditions = []) {
-  const rules = [];
-  source = source.replace(/\/\*[^]*?\*\//g, "");
-  let cursor = 0;
-  while (cursor < source.length) {
-    const open = source.indexOf("{", cursor);
-    if (open < 0) break;
-    let end = open + 1, depth = 1;
-    while (end < source.length && depth) {
-      if (source[end] === "{") depth++;
-      if (source[end] === "}") depth--;
-      end++;
-    }
-    assert.equal(depth, 0);
-    const selector = source.slice(cursor, open).trim();
-    const body = source.slice(open + 1, end - 1);
-    if (selector.startsWith("@media")) {
-      rules.push(...toolbarColumnRules(body, [...conditions, selector]));
-    } else if ([".filter-bar", ".websocket-filter-bar"].includes(selector)) {
-      const columns = body.match(/grid-template-columns:\s*([^;]+);/);
-      if (columns) rules.push({ selector, conditions, columns: columns[1].trim() });
-    }
-    cursor = end;
-  }
-  return rules;
-}
-
-test("captured WebSocket toolbar keeps desktop columns and existing narrow fallback", () => {
-  const rules = toolbarColumnRules(css);
-  assert.deepEqual(rules.filter(rule => rule.selector === ".websocket-filter-bar"), [{
-    selector: ".websocket-filter-bar", conditions: [],
-    columns: "minmax(0, 1fr) minmax(200px, 320px) auto",
-  }]);
-  assert.ok(rules.some(rule => rule.selector === ".filter-bar"
-    && rule.conditions.includes("@media (max-width: 980px)") && rule.columns === "1fr"));
-  for (const [width, height] of [[1184, 757], [1120, 720], [900, 568], [981, 720], [980, 720]]) {
-    const applicable = rules.filter(rule => rule.conditions.every(condition => {
-      const match = condition.match(/^@media \(max-(width|height): (\d+)px\)$/);
-      assert.ok(match, `Review new toolbar condition: ${condition}`);
-      return (match[1] === "width" ? width : height) <= Number(match[2]);
-    }));
-    assert.equal(applicable.at(-1).columns,
-      width > 980 ? "minmax(0, 1fr) minmax(200px, 320px) auto" : "1fr");
-  }
+// By their own width, not the window's: the agent's panel takes some of it.
+test("the History toolbars wrap when they have no room for their fields", () => {
+  const rules = [...css.matchAll(/^ *\.filter-bar \{([^}]*)\}/gm)].map((match) => match[1]);
+  assert.match(rules[0], /display: flex;\s+flex-wrap: wrap;/);
+  assert.ok(rules.every((rule) => !rule.includes("grid-template-columns")));
 });
 
 test("toolbar change retains the original stack allocation and lower-pane minima", () => {

@@ -96,7 +96,7 @@ Sniper 也可以直接启动一个配好代理和证书的浏览器：点击顶�
 
 `capture browser prefer --browser <name|auto> --yes` 按用户保存默认浏览器，`auto`（菜单中的 **Use auto**）用于清除偏好。`--browser` 支持 `chrome`、`edge`、`brave`、`chromium`、`ego`、`aside` 或 `browseros-neo`。未保存偏好时，Sniper 按 ego、Aside、BrowserOS neo、Chrome、Edge、Brave、Chromium 的顺序打开第一个已安装的浏览器。如果保存的浏览器已被卸载，则回退到该顺序，并在 `warnings` 中提示。
 
-为非活动会话打开的浏览器使用自己的配置文件，因此启动时处于未登录状态。开启 **Open browser** 菜单中的 **Share sign-ins**（`capture browser share-sign-ins --enabled true --yes`）后，它会带着同类活动会话浏览器的 Cookie 启动。与两个复选框不同，这个开关会被保存。复制在浏览器启动时进行，来源是磁盘上的 Cookie；Chromium 大约每 30 秒写入一次。之后的登录只留在该窗口中，本地存储不会被复制。默认关闭，因为以两个用户身份测试需要把浏览器分开。`capture browser open` 的结果给出窗口的颜色（`color`、`color_name`），`session port list` 给出每个会话的窗口颜色（`browser_color`、`browser_color_name`）。
+为非活动会话打开的浏览器使用自己的配置文件，因此启动时处于未登录状态。开启 **Open browser** 菜单中的 **Share sign-ins**（`capture browser share-sign-ins --enabled true --yes`）后，它会带着所有同类 Sniper 浏览器的 Cookie 启动：在任意一个中登录一次，下一个打开的浏览器也会处于登录状态。多个浏览器有同一个 Cookie 时，使用最后更新的那个。在 Windows 上，以及没有 `sqlite3` 命令的 Linux 上，只使用最后保存 Cookie 的那个浏览器的 Cookie。与两个复选框不同，这个开关会被保存。复制在浏览器启动时进行，来源是磁盘上的 Cookie；Chromium 大约每 30 秒写入一次。之后的登录只留在该窗口中，本地存储不会被复制。默认关闭，因为以两个用户身份测试需要把浏览器分开。`capture browser open` 的结果给出窗口的颜色（`color`、`color_name`），`session port list` 给出每个会话的窗口颜色（`browser_color`、`browser_color_name`）。ego lite 0.6.5 及以后的版本不在窗口上显示颜色；驱动 ego 的 Agent 会改为在任务空间名称中写入会话名。
 
 | 浏览器 | 平台 | Agent 驱动方式 |
 |---|---|---|
@@ -211,7 +211,7 @@ console.log(String(await page.snapshot()));
   capture http search --value A-1 --side request-body
 ```
 
-命中结果按事务分组，每条附带 `side`、`offset` 和 `context`。仅当 `complete` 为 `true` 时，空结果才代表确实不存在该值；否则 `stopped_by` 会说明是触发了 `--max-matches` 还是 `--byte-budget` 上限。
+命中结果按事务分组，每条附带 `side`、`offset` 和 `context`。仅当 `complete` 为 `true` 时，空结果才代表确实不存在该值；否则 `stopped_by` 会说明是触发了 `--max-matches` 还是 `--byte-budget` 上限。`unsearchable` 是正文无法读取的事务数，`partly_searched` 是正文在捕获上限处被截断或仍处于压缩状态的事务数。搜索从最新的事务开始。
 
 ## 查看单条事务详情
 
@@ -269,6 +269,9 @@ Scope 只匹配主机名：
 - `log-*.example.com` 为通配符模式（glob）。
 - `api.example.com` 为精确匹配。
 - 规则中的端口和路径会被丢弃：`127.0.0.1:18911/api/*` 实际保存为 `127.0.0.1`。
+- 非 ASCII 名称按浏览器发送的形式保存：`bücher.example.com` 保存为 `xn--bcher-kva.example.com`。
+- 一行可以写多个主机，用逗号或空格分隔。
+- 不含主机的行以及 `192.0.2.0/24` 这样的网段会被拒绝，此时不保存任何内容。
 
 本地 API 支持用 `in_scope_only` 筛选，但 `capture http list` 没有对应参数，请改用 `--host` 过滤。
 
@@ -293,11 +296,13 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 对于 multipart 文件上传等非文本正文，Replay 和 Intercept 会按每字节一个字符显示（与 Burp 的 Raw 视图一致）。原地修改 `filename="a.png"`，其余未动字节会原封不动发出。空白 Replay 标签页和标签菜单中的 **Import cURL** 支持解析 `-F` 表单；它不读取本地文件，因此 `@file` 或 `<file` 形式的分段内容会保持为空。
 
-在 `replay open` 和 `replay update` 上传入 `--host`、`--port`、`--scheme` 可在不改动请求 `Host:` 头的情况下修改连接目的地。若捕获请求的主机是 IP 地址（如本指南所有示例），目标覆盖会被拒绝并报错 `Replay target override is not supported when the request host is an IP address`。
+在 `replay open` 和 `replay update` 上传入 `--host`、`--port`、`--scheme` 可在不改动请求 `Host:` 头的情况下修改连接目的地。`Host:` 为 IP 地址的请求只能通过 HTTP/1.1 发往其他目标。
 
 通过 `--request-file` 或 `--stdin` 读入的请求本身不含协议方案（scheme）。此时传入 `--scheme`，或给 `--host` 传入带协议的 URL，只是补全协议而非覆盖目标。只要 `--host` 和 `--port` 与请求中的 `Host:` 头一致，这类请求就可以通过明文 HTTP 发往 `127.0.0.1`。
 
 在 `replay open` 和 `replay update` 中使用 `--label` 可以给标签页命名，方便连续发送多个测试请求的 Agent 标注每条请求的用途：`replay update --tab-id <tab-id> --label "closed orders" --yes`。传入 `--label ""` 清除名称。仅修改标签名的操作也适用于已保存的 WebSocket 标签页，不会发送请求。标签名会折叠连续空白并限制在 80 个字符以内。将 `--label` 与请求正文或目标参数合用时，目标必须是 HTTP 标签页。
+
+同样的命令加上 `--group` 会把标签页放进该名称的分组，名称不存在时会新建分组：`replay open --request-file login.txt --group "login" --yes`。传入 `--group ""` 会把标签页移出分组。仅支持 HTTP 标签页。在应用中，右键点击标签页即可移入分组，也可以直接拖进去；点击分组名可折叠。用 Cmd+点击（Windows 和 Linux 为 Ctrl+点击）或 Shift+点击可选中多个标签页一起移动。
 
 ## 会话在磁盘上的存储位置
 
@@ -323,7 +328,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 ## 能力边界
 
 - Sniper 只能捕获走代理的客户端流量。
-- 启用证书固定（certificate pinning）的应用会拒绝 Sniper 的根 CA。在 **Capture ▸ Settings** 的 **SSL passthrough hosts** 中加入其主机名，即可不解密直接透传。
+- 启用证书固定（certificate pinning）的应用会拒绝 Sniper 的根 CA。在 **Capture ▸ Settings** 的 **TLS passthrough** 中加入其主机名，即可不解密直接透传。
 - MITM 路径面向客户端侧使用 HTTP/1.1，不适合排查 HTTP/2 专有问题。
 - `sniper-cli manifest` 列出 CLI 支持的全部操作；历史视图的 In scope 开关和 Tools 标签页不在其中。
 - Findings 仅来自对已捕获流量的被动扫描，不会自行爬取或探测目标。同一主机、端点或值的同类问题只列出一条，并链接到首次出现的请求。

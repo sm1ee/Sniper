@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::{Duration, Instant},
 };
@@ -38,6 +38,10 @@ const APP_LATEST_RELEASE_API_URL: &str =
 const SESSION_SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a forced switch waits before and after stopping streamed responses.
 const SESSION_SWITCH_FORCE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often a loaded session that does not receive is looked at, and dropped if
+/// nobody has used it since. It holds all the session's records in memory, and
+/// loading it again takes a fraction of a second.
+const UNREAD_SESSION_CHECK: Duration = Duration::from_secs(10 * 60);
 const APP_VERSION_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const APP_VERSION_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const APP_RELEASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,6 +57,54 @@ const PLIST_BUDDY_PATH: &str = "/usr/libexec/PlistBuddy";
 const LIPO_PATH: &str = "/usr/bin/lipo";
 const SH_PATH: &str = "/bin/sh";
 const SELF_UPDATE_INSTALLER_LOG_FILE: &str = "self-update-installer.log";
+
+/// Drops the sessions that no longer receive and that nobody uses, for as long
+/// as Sniper runs; see `AppState::drop_unused_session`.
+pub async fn run_unused_session_checks(state: Arc<AppState>) {
+    loop {
+        tokio::time::sleep(UNREAD_SESSION_CHECK).await;
+        let loaded: Vec<_> = state
+            .session_contexts
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .collect();
+        for id in loaded {
+            if state.drop_unused_session(id).await {
+                tracing::info!(session_id = %id, "dropped an unused session from memory");
+            }
+        }
+    }
+}
+
+/// Drops a session loaded for reading from the cache, and says whether it is out
+/// of it. One that was read since the last call stays, and so does one somebody
+/// holds, as the event stream of a window that shows it does.
+async fn drop_if_unread(
+    contexts: &AsyncMutex<HashMap<uuid::Uuid, Arc<SessionContext>>>,
+    session: &Weak<SessionContext>,
+) -> bool {
+    let mut contexts = contexts.lock().await;
+    let Some(session) = session.upgrade() else {
+        return true;
+    };
+    let id = session.id();
+    if !contexts
+        .get(&id)
+        .is_some_and(|cached| Arc::ptr_eq(cached, &session))
+    {
+        return true;
+    }
+    // Two holds are the cache's and this one.
+    if session.was_read.swap(false, Ordering::Relaxed) || Arc::strong_count(&session) > 2 {
+        return false;
+    }
+    contexts.remove(&id);
+    // Freeing every record of a large session takes a while.
+    tokio::task::spawn_blocking(move || drop(session));
+    true
+}
 
 fn validate_self_update_app_bundle_path(app_bundle: &Path) -> Result<()> {
     if app_bundle.file_name().and_then(|value| value.to_str()) != Some("Sniper.app")
@@ -106,6 +158,8 @@ pub struct AppState {
     proxy_listener_status: Arc<AtomicU64>,
     active_session: Arc<RwLock<Arc<SessionContext>>>,
     app_version_cache: Arc<RwLock<Option<CachedAppVersionInfo>>>,
+    /// Why the update that ended the run before this one failed.
+    update_failure: Option<String>,
     update_in_progress: Arc<AtomicBool>,
     /// Checked under session_activation_lock so no TCP listener can start after
     /// shutdown takes its final snapshot, including on existing API keep-alives.
@@ -147,6 +201,8 @@ pub struct AppState {
     own_listeners: crate::session_ports::OwnListeners,
     /// WebSocket replay connections.
     pub ws_replay: Arc<WsReplayStore>,
+    /// The agent beside each session.
+    pub agents: Arc<crate::agent::Agents>,
     /// Stable owner token for runtime-state writes from this app process.
     pub runtime_instance_id: uuid::Uuid,
     /// Session-keyed so an uncertain read-only workspace commit remains gated
@@ -260,6 +316,13 @@ impl AppState {
             sessions.contains_session(id)
         });
 
+        // What an agent program wrote for a Sniper that did not end by itself.
+        let _ = std::fs::remove_dir_all(config.data_dir.join(crate::agent::KEPT));
+        let agents = Arc::new(crate::agent::Agents::kept_in(
+            config.data_dir.join(crate::session::SESSIONS_DIR),
+        ));
+
+        let update_failure = take_update_failure(&config.data_dir);
         let saved_operations = Arc::new(SavedOperationLedger::new(&config.data_dir));
         let own_listeners = crate::session_ports::OwnListeners::default();
         own_listeners.set_main(config.proxy_addr);
@@ -285,6 +348,7 @@ impl AppState {
             proxy_listener_status: Arc::new(AtomicU64::new(proxy_listener_status_word(0, false))),
             active_session: Arc::new(RwLock::new(active_session)),
             app_version_cache: Arc::new(RwLock::new(None)),
+            update_failure,
             update_in_progress: Arc::new(AtomicBool::new(false)),
             tcp_shutdown: Arc::new(AtomicBool::new(false)),
             active_proxy_addr: Arc::new(RwLock::new(active_proxy_addr)),
@@ -301,6 +365,7 @@ impl AppState {
             session_ports,
             own_listeners,
             ws_replay: Arc::new(WsReplayStore::new()),
+            agents,
             runtime_instance_id,
             workspace_retention_uncertain: Arc::new(Default::default()),
             retention_persistence_uncertain: Arc::new(Default::default()),
@@ -898,6 +963,7 @@ impl AppState {
             let mut contexts = self.session_contexts.lock().await;
             if let Some(session) = contexts.get(&id) {
                 if self.sessions.contains_session(id) {
+                    session.was_read.store(true, Ordering::Relaxed);
                     return Ok(session.clone());
                 }
                 contexts.remove(&id);
@@ -910,6 +976,7 @@ impl AppState {
             let mut read_only_contexts = self.read_only_session_contexts.lock().await;
             if let Some(session) = read_only_contexts.get(&id) {
                 if self.sessions.contains_session(id) {
+                    session.was_read.store(true, Ordering::Relaxed);
                     return Ok(session.clone());
                 }
                 read_only_contexts.remove(&id);
@@ -936,6 +1003,19 @@ impl AppState {
         }
         self.bind_upstream_peer_durability(&session);
         read_only_contexts.insert(id, session.clone());
+        let contexts = Arc::downgrade(&self.read_only_session_contexts);
+        let loaded = Arc::downgrade(&session);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(UNREAD_SESSION_CHECK).await;
+                let Some(contexts) = contexts.upgrade() else {
+                    return;
+                };
+                if drop_if_unread(&contexts, &loaded).await {
+                    return;
+                }
+            }
+        });
         Ok(session)
     }
 
@@ -973,6 +1053,7 @@ impl AppState {
             let mut contexts = self.session_contexts.lock().await;
             if let Some(session) = contexts.get(&id) {
                 if self.sessions.contains_session(id) {
+                    session.was_read.store(true, Ordering::Relaxed);
                     return Ok(session.clone());
                 }
                 contexts.remove(&id);
@@ -993,6 +1074,7 @@ impl AppState {
             return Ok(existing.clone());
         }
         self.bind_upstream_peer_durability(&session);
+        session.was_read.store(true, Ordering::Relaxed);
         contexts.insert(id, session.clone());
         self.start_history_retention_worker(&session);
         Ok(session)
@@ -1084,6 +1166,11 @@ impl AppState {
                     row.tcp = session_tcp_listeners(session).await;
                 }
                 row.capture_paused = !session.runtime.http_capture_enabled().await;
+            }
+            let working;
+            (working, row.agent_waits) = self.agents.activity(row.id);
+            if working {
+                row.running.push("agent");
             }
             let browser = browser_sends_to(row.active, &port, main_port, &browser_ports);
             row.browser = browser.is_some();
@@ -1401,28 +1488,8 @@ impl AppState {
                     continue;
                 }
             }
-            // Only a full save tells the registry how much a session holds.
-            // Without this the session list would show the counts of the
-            // last one until the session is loaded again.
-            let counts = session_live_counts(&session).await;
-            let overview = session.overview().await;
-            let sessions = self.sessions.clone();
-            let id = session.id();
-            let refreshed = tokio::task::spawn_blocking(move || {
-                sessions.refresh_metadata(id, |metadata| {
-                    metadata.request_count = counts.request_count;
-                    metadata.websocket_count = counts.websocket_count;
-                    metadata.event_count = counts.event_count;
-                    metadata.fuzzer_count = counts.fuzzer_count;
-                    metadata.rule_count = counts.rule_count;
-                    metadata.overview = overview;
-                })
-            })
-            .await;
-            match refreshed {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => failures.push(format!("{id}: {error:#}")),
-                Err(error) => failures.push(format!("{id}: {error}")),
+            if let Err(error) = self.register_live_counts(&session).await {
+                failures.push(format!("{}: {error:#}", session.id()));
             }
         }
         anyhow::ensure!(
@@ -1432,6 +1499,84 @@ impl AppState {
             failures.join("; ")
         );
         Ok(())
+    }
+
+    /// Tells the registry how much a session holds before its context goes.
+    /// Otherwise only a full save does, and the session list would show the
+    /// counts of the last one until the session is loaded again.
+    async fn register_live_counts(&self, session: &Arc<SessionContext>) -> Result<()> {
+        let counts = session_live_counts(session).await;
+        let overview = session.overview().await;
+        let sessions = self.sessions.clone();
+        let id = session.id();
+        tokio::task::spawn_blocking(move || {
+            sessions.refresh_metadata(id, |metadata| {
+                metadata.request_count = counts.request_count;
+                metadata.websocket_count = counts.websocket_count;
+                metadata.event_count = counts.event_count;
+                metadata.fuzzer_count = counts.fuzzer_count;
+                metadata.rule_count = counts.rule_count;
+                metadata.overview = overview;
+            })
+        })
+        .await?
+    }
+
+    /// Whether only the cache and the caller hold a session. Traffic, a port,
+    /// a job, a window that shows it and a queued save each hold its context,
+    /// or a part of it.
+    fn session_is_unused(&self, session: &Arc<SessionContext>) -> bool {
+        let id = session.id();
+        Arc::strong_count(session) == 2
+            && !session.parts_in_use()
+            // Not in the session's files.
+            && !session.tcp_capture.policy_is_set()
+            && !crate::proxy::session_has_active_proxy_work(id)
+            && !crate::proxy::session_has_pending_persist(id)
+            // Memory has what a failed save could not write.
+            && !self.retention_persistence_is_uncertain(id)
+            && !self.workspace_retention_is_uncertain(id)
+    }
+
+    /// Saves a session that no longer receives and drops it from memory, where
+    /// it holds all its records. One that was used since the last call stays.
+    /// Says whether it is dropped.
+    async fn drop_unused_session(&self, id: uuid::Uuid) -> bool {
+        // Nothing loads, activates or deletes the session meanwhile, and no
+        // port opens for it.
+        let operation_lock = self.session_operation_lock(id).await;
+        let _operation_guard = operation_lock.lock().await;
+        let Some(session) = self.session_contexts.lock().await.get(&id).cloned() else {
+            return false;
+        };
+        if session.was_read.swap(false, Ordering::Relaxed) || !self.session_is_unused(&session) {
+            return false;
+        }
+        let saved: Result<()> = async {
+            let _mutation_guard = session.mutation_guard().await;
+            session.tcp_capture.stop().await?;
+            // A journal's writer must be done with the file before the session
+            // is loaded again.
+            session.settle_journals().await?;
+            session.persist_state_only().await?;
+            self.register_live_counts(&session).await
+        }
+        .await;
+        if let Err(error) = saved {
+            tracing::warn!(?error, session_id = %id, "an unused session stays in memory: it could not be saved");
+            return false;
+        }
+        let mut contexts = self.session_contexts.lock().await;
+        if session.was_read.load(Ordering::Relaxed) || !self.session_is_unused(&session) {
+            return false;
+        }
+        contexts.remove(&id);
+        drop(contexts);
+        // Its cleanup worker sees that the session is gone, and ends.
+        session.store.notify_retention_work();
+        // Freeing every record of a large session takes a while.
+        let _ = tokio::task::spawn_blocking(move || drop(session)).await;
+        true
     }
 
     /// Brings back what a shutdown stopped when the shutdown does not go
@@ -1856,6 +2001,7 @@ impl AppState {
                 self.persist_session_context(&current).await?;
                 {
                     let mut contexts = self.session_contexts.lock().await;
+                    current.was_read.store(true, Ordering::Relaxed);
                     contexts.insert(current_id, current.clone());
                 }
                 self.read_only_session_contexts
@@ -2111,6 +2257,7 @@ impl AppState {
                     .await
                     .context("session delete writer panicked")??;
             state.ws_replay.remove_session(id).await;
+            state.agents.forget(id);
             // The number goes with the session and is given to no other. A
             // failed save leaves it held, which only keeps it unused.
             if let Err(error) = state.session_ports.forget(id).await {
@@ -2201,6 +2348,9 @@ impl AppState {
     /// shutdown. A switched-away session may still own a job, so persisting
     /// only the active one loses it.
     pub async fn stop_background_jobs(&self) -> Result<()> {
+        self.agents.stop_all();
+        self.agents.save().await;
+        self.agents.forgotten().await;
         self.stop_tcp_captures_for_shutdown().await?;
         let mut contexts: Vec<_> = self
             .session_contexts
@@ -2578,17 +2728,16 @@ impl AppState {
 
     pub async fn app_version_info(&self) -> AppVersionInfo {
         let cached = self.app_version_cache.read().await.clone();
-        if let Some(cached) = cached.as_ref() {
-            if cached.checked_at.elapsed() < APP_VERSION_CACHE_TTL {
-                return cached.info.clone();
-            }
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|cached| cached.checked_at.elapsed() < APP_VERSION_CACHE_TTL);
+        let mut info = cached.map(|cached| cached.info);
+        if !fresh {
+            info = self.check_app_version_now().await.ok().or(info);
         }
-
-        match self.check_app_version_now().await {
-            Ok(info) => info,
-            Err(_) => cached
-                .map(|cached| cached.info)
-                .unwrap_or_else(AppVersionInfo::current_only),
+        AppVersionInfo {
+            update_failure: self.update_failure.clone(),
+            ..info.unwrap_or_else(AppVersionInfo::current_only)
         }
     }
 
@@ -3124,6 +3273,9 @@ pub struct AppVersionInfo {
     pub self_update_supported: bool,
     pub releases_url: String,
     pub latest_release_url: Option<String>,
+    /// Why the update before this start failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_failure: Option<String>,
 }
 
 impl AppVersionInfo {
@@ -3135,6 +3287,7 @@ impl AppVersionInfo {
             self_update_supported: cfg!(target_os = "macos"),
             releases_url: APP_RELEASES_URL.to_string(),
             latest_release_url: None,
+            update_failure: None,
         }
     }
 }
@@ -3614,11 +3767,24 @@ case "$expected_version" in
   v*|V*) expected_version="${expected_version#?}" ;;
 esac
 expected_team="$6"
+# Without a UTF-8 locale, as after a start from Finder, ps writes every letter
+# that is not ASCII as an escape, and the path below is never found in it.
+LC_ALL=en_US.UTF-8
+export LC_ALL
 backup="${bundle}.previous.$$"
 bundle_parent="$(/usr/bin/dirname "$bundle")"
 backup_name="$(/usr/bin/basename "$backup")"
 log_installer() {
   echo "sniper-installer: $1"
+}
+# The last line is what the next start tells the person.
+give_up() {
+  log_installer "update failed: $1"
+  rm -rf "$tmp"
+  if [ -d "$bundle" ]; then
+    /usr/bin/open "$bundle"
+  fi
+  exit 1
 }
 sniper_app_path_shape_ok() {
   candidate="$1"
@@ -3632,7 +3798,8 @@ sniper_app_path_shape_ok() {
 sniper_app_identity_ok_if_present() {
   candidate="$1"
   info_plist="$candidate/Contents/Info.plist"
-  if [ ! -f "$info_plist" ]; then
+  # One that cannot be read is that of a copy cut short, not of another program.
+  if [ ! -f "$info_plist" ] || ! /usr/bin/plutil -lint -s "$info_plist"; then
     return 0
   fi
   candidate_bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info_plist" 2>/dev/null || true)"
@@ -3669,7 +3836,9 @@ remove_sniper_backup_dir() {
 }
 matching_sniper_pids() {
   sniper_executable="$bundle/Contents/MacOS/Sniper"
-  /bin/ps -axww -o pid= -o command= | /usr/bin/awk -v exe="$sniper_executable" '
+  # Through the environment: awk -v reads a backslash as an escape.
+  /bin/ps -axww -o pid= -o command= | SNIPER_EXECUTABLE="$sniper_executable" /usr/bin/awk '
+    BEGIN { exe=ENVIRON["SNIPER_EXECUTABLE"] }
     {
       pid=$1
       sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", $0)
@@ -3711,6 +3880,7 @@ while kill -0 "$pid" 2>/dev/null; do
   wait_attempts=$((wait_attempts + 1))
   if [ "$wait_attempts" -ge 150 ]; then
     log_installer "timed out waiting for old process $pid"
+    log_installer "update failed: Sniper did not quit in time."
     rm -rf "$tmp"
     exit 1
   fi
@@ -3719,18 +3889,17 @@ done
 sleep 0.5
 if [ -e "$backup" ]; then
   if ! remove_sniper_backup_dir "$backup"; then
-    rm -rf "$tmp"
-    exit 1
+    give_up "$backup is in the way."
   fi
 fi
 if [ -e "$bundle" ]; then
   if ! mv "$bundle" "$backup"; then
     log_installer "failed to move existing app bundle to backup"
-    rm -rf "$tmp"
-    exit 1
+    give_up "Sniper.app could not be replaced. It may be locked."
   fi
 fi
 log_installer "installing staged app"
+reason="The new version could not be copied."
 if /usr/bin/ditto "$staged" "$bundle" && /usr/bin/codesign --verify --deep --strict "$bundle"; then
   installed_bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Contents/Info.plist" 2>/dev/null || true)"
   installed_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Contents/Info.plist" 2>/dev/null || true)"
@@ -3754,32 +3923,81 @@ if /usr/bin/ditto "$staged" "$bundle" && /usr/bin/codesign --verify --deep --str
       exit 0
     fi
     log_installer "launch health check failed"
+    reason="The new version did not start."
   else
     log_installer "installed app validation failed"
+    reason="The new version did not pass its check."
   fi
 else
   log_installer "failed to copy or verify staged app"
 fi
 if [ -e "$bundle" ]; then
   if ! remove_sniper_app_dir "$bundle"; then
-    rm -rf "$tmp"
-    exit 1
+    give_up "$reason The version before it is in $backup."
   fi
 fi
 if [ -e "$backup" ]; then
   if mv "$backup" "$bundle"; then
     log_installer "restored previous app bundle after update failure"
-    /usr/bin/codesign --verify --deep --strict "$bundle" && /usr/bin/open "$bundle" || true
   else
     log_installer "failed to restore previous app bundle"
-    rm -rf "$tmp"
-    exit 1
+    give_up "$reason The version before it is in $backup."
   fi
 fi
-rm -rf "$tmp"
 log_installer "self-update installer failed"
-exit 1
+give_up "$reason"
 "#
+}
+
+/// Whether the installer of an update opened this app and still looks whether
+/// it stays open. The version before it is then beside it, under the
+/// installer's process number, and comes back only if this one ends.
+#[cfg(target_os = "macos")]
+pub fn update_installer_is_watching() -> bool {
+    std::env::current_exe()
+        .is_ok_and(|exe| exe.ancestors().nth(3).is_some_and(installer_watches_bundle))
+}
+
+#[cfg(target_os = "macos")]
+fn installer_watches_bundle(bundle: &Path) -> bool {
+    let (Some(folder), Some(name)) = (bundle.parent(), bundle.file_name()) else {
+        return false;
+    };
+    let backup = format!("{}.previous.", name.to_string_lossy());
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(&backup)?.parse::<libc::pid_t>().ok())
+                // SAFETY: signal 0 only asks whether the process is there.
+                .is_some_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
+        })
+}
+
+/// Why the last update failed, from the installer's log, when its last line
+/// says so. Installers before this one ended without a reason.
+fn failed_update_reason(log: &str) -> Option<&str> {
+    log.trim_end()
+        .lines()
+        .last()?
+        .strip_prefix("sniper-installer: update failed: ")
+}
+
+/// The same once: the log then says that it was told.
+fn take_update_failure(data_dir: &Path) -> Option<String> {
+    let path = self_update_installer_log_path(data_dir);
+    let log = fs::read(&path).ok()?;
+    let reason = failed_update_reason(&String::from_utf8_lossy(&log))?.to_owned();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .and_then(|mut log| writeln!(log, "told"))
+        .ok()?;
+    Some(reason)
 }
 
 fn verify_app_signature(app_path: &Path, label: &str) -> Result<()> {
@@ -4055,17 +4273,17 @@ fn proxy_url_targets_loopback(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        browser_sends_to, ensure_release_is_newer, find_update_app_bundle,
+        browser_sends_to, ensure_release_is_newer, failed_update_reason, find_update_app_bundle,
         find_update_app_bundle_in_mounts, native_release_asset_arch,
         open_self_update_installer_log, parse_codesign_team_identifier,
         parse_hdiutil_attach_output, proxy_url_targets_loopback,
         release_asset_archs_match_binary_archs, release_asset_matches_arch,
         release_proxy_env_targets_loopback, release_query_failure, release_update_available,
         select_release_dmg_asset, self_update_bundle_is_writable, self_update_installer_log_path,
-        signing_team_update_verdict, update_installer_script, validate_downloaded_update_size,
-        validate_self_update_app_bundle_path, AppState, GitHubAsset, GitHubRelease,
-        UpdateArtifactGuard, CODESIGN_PATH, DITTO_PATH, HDIUTIL_PATH, LIPO_PATH, PLIST_BUDDY_PATH,
-        SH_PATH, SPCTL_PATH,
+        signing_team_update_verdict, take_update_failure, update_installer_script,
+        validate_downloaded_update_size, validate_self_update_app_bundle_path, AppState,
+        GitHubAsset, GitHubRelease, UpdateArtifactGuard, CODESIGN_PATH, DITTO_PATH, HDIUTIL_PATH,
+        LIPO_PATH, PLIST_BUDDY_PATH, SH_PATH, SPCTL_PATH,
     };
     #[cfg(target_os = "macos")]
     use super::{verify_app_identity, EXPECTED_APP_BUNDLE_IDENTIFIER, EXPECTED_APP_EXECUTABLE};
@@ -5698,6 +5916,155 @@ mod tests {
             .unwrap();
         assert!(std::sync::Arc::ptr_eq(&writable, &read_after_write_load));
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A search across the sessions loads each of them for reading, with all its
+    // records. They stayed in memory until Sniper quit.
+    #[tokio::test]
+    async fn a_session_loaded_for_reading_is_dropped_once_nobody_reads_it() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-unread-session-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+        let read = state.active_session_summary().await.id;
+        state
+            .create_session(Some("Second".to_string()))
+            .await
+            .unwrap();
+        state.session_contexts.lock().await.remove(&read);
+
+        let shown = state.read_session_context_for_id(read).await.unwrap();
+        let loaded = std::sync::Arc::downgrade(&shown);
+        let contexts = state.read_only_session_contexts.clone();
+        for _ in 0..3 {
+            assert!(
+                !super::drop_if_unread(&contexts, &loaded).await,
+                "dropped under a window that shows it"
+            );
+        }
+        drop(shown);
+        drop(state.read_session_context_for_id(read).await.unwrap());
+        assert!(
+            !super::drop_if_unread(&contexts, &loaded).await,
+            "dropped although it was read since the last look"
+        );
+        assert!(contexts.lock().await.contains_key(&read));
+
+        assert!(super::drop_if_unread(&contexts, &loaded).await);
+        assert!(!contexts.lock().await.contains_key(&read));
+        // Its records are freed off the runtime.
+        for _ in 0..200 {
+            if loaded.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(loaded.upgrade().is_none(), "still in memory");
+
+        let again = state.read_session_context_for_id(read).await.unwrap();
+        assert!(state.is_current_session_context(&again).await);
+        // The look that began for the first load ends with it.
+        assert!(super::drop_if_unread(&contexts, &loaded).await);
+        assert!(contexts.lock().await.contains_key(&read));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // One that received once, or that the API changed once, kept all its
+    // records in memory until Sniper quit.
+    #[tokio::test]
+    async fn a_session_that_no_longer_receives_is_saved_and_dropped_once_unused() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-unused-session-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+        let first = state.session().await;
+        let id = first.id();
+        let loaded = std::sync::Arc::downgrade(&first);
+        assert!(!state.drop_unused_session(id).await, "it receives");
+        state
+            .create_session(Some("Second".to_string()))
+            .await
+            .unwrap();
+        assert!(state.session_contexts.lock().await.contains_key(&id));
+        // In its journal and in memory, which no save has written since.
+        let record = crate::model::TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".to_string(),
+            "http".to_string(),
+            "example.com".to_string(),
+            "/kept".to_string(),
+            Some(200),
+            1,
+            crate::model::MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 64),
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        first.store.insert(record.clone()).await;
+        first
+            .event_log
+            .push(crate::event_log::EventLevel::Info, "test", "Said once", "")
+            .await;
+
+        for _ in 0..2 {
+            assert!(!state.drop_unused_session(id).await, "somebody holds it");
+        }
+        let replaying = first.tcp_capture.clone();
+        drop(first);
+        drop(state.read_session_context_for_id(id).await.unwrap());
+        assert!(!state.drop_unused_session(id).await, "it was read since");
+        assert!(!state.drop_unused_session(id).await, "a TCP replay runs");
+        drop(replaying);
+        // No file has what TCP Intercept is set to.
+        for enabled in [true, false] {
+            let session = state.writable_session_context(Some(id)).await.unwrap();
+            let policy = crate::tcp_capture::PolicyUpdate {
+                enabled,
+                direction: crate::tcp_capture::PolicyDirection::Both,
+                expected_revision: session.tcp_capture.policy().revision,
+                filter: None,
+            };
+            session.tcp_capture.set_policy(policy).unwrap();
+            drop(session);
+            assert!(!state.drop_unused_session(id).await, "it was changed since");
+            assert_eq!(state.drop_unused_session(id).await, !enabled);
+        }
+        assert!(!state.session_contexts.lock().await.contains_key(&id));
+        for _ in 0..200 {
+            if loaded.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(loaded.upgrade().is_none(), "still in memory");
+
+        let listed = state.list_session_listings().await;
+        let listed = listed.iter().find(|session| session.summary.id == id);
+        assert_eq!(listed.unwrap().summary.request_count, 1);
+        for again in [
+            state.read_session_context_for_id(id).await.unwrap(),
+            state.writable_session_context(Some(id)).await.unwrap(),
+        ] {
+            assert!(again.store.get(record.id).await.is_some());
+            let events = again.event_log.snapshot(None).await;
+            assert!(events.iter().any(|event| event.title == "Said once"));
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -7862,6 +8229,188 @@ mod tests {
         assert!(script.contains("sleep 2"));
         assert!(script.contains("v*|V*) expected_version="));
         assert!(script.contains("v*|V*) installed_version="));
+    }
+
+    /// Runs the installer over made-up bundles in a folder with a Korean name,
+    /// without a locale, as after a start from Finder. `open` only notes what
+    /// it was given. Returns the log, the opened path and the folder.
+    #[cfg(target_os = "macos")]
+    fn run_update_installer(
+        prepare: impl FnOnce(&std::path::Path, &std::path::Path),
+    ) -> (String, String, std::path::PathBuf) {
+        let folder =
+            std::env::temp_dir().join(format!("sniper-installer-보안-{}", uuid::Uuid::new_v4()));
+        let app = |place: &str, version: &str| {
+            let bundle = folder.join(place).join("Sniper.app");
+            let contents = bundle.join("Contents");
+            std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+            std::fs::copy("/usr/bin/true", contents.join("MacOS/Sniper")).unwrap();
+            write_test_info_plist(&bundle, "com.sm1ee.sniper", "Sniper", version);
+            bundle
+        };
+        let (bundle, staged) = (app("installed", "0.1.0"), app("tmp/staged", "0.2.0"));
+        prepare(&bundle, &staged);
+        let open = folder.join("open");
+        std::fs::write(
+            &open,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\necho \"$last\" > '{}'\n",
+                folder.join("opened").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let output = std::process::Command::new(super::SH_PATH)
+            .env_clear()
+            .arg("-c")
+            .arg(update_installer_script().replace("/usr/bin/open", &open.display().to_string()))
+            // No process has this number, so there is none to wait for.
+            .args(["sniper-installer", "99999999"])
+            .args([&staged, &bundle, &folder.join("tmp")])
+            .args(["v0.2.0", ""])
+            .output()
+            .unwrap();
+        let opened = std::fs::read_to_string(folder.join("opened")).unwrap_or_default();
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            opened.trim_end().to_owned(),
+            folder,
+        )
+    }
+
+    // `ps` writes the letters of such a path as escapes without a UTF-8
+    // locale, so the new version was never found and always taken back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_installer_finds_a_process_under_any_path() {
+        use std::os::unix::process::CommandExt as _;
+
+        let bundle = format!("/tmp/보안 도구\\n{}/Sniper.app", uuid::Uuid::new_v4());
+        let mut running = std::process::Command::new("/bin/sleep")
+            .arg0(format!("{bundle}/Contents/MacOS/Sniper"))
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let script = update_installer_script();
+        let functions = &script[..script.find("log_installer \"waiting for").unwrap()];
+        let output = std::process::Command::new(super::SH_PATH)
+            .env_clear()
+            .arg("-c")
+            .arg(format!("{functions}\nmatching_sniper_pids"))
+            .args(["sniper-installer", "1", "/staged", &bundle, "/tmp", "1", ""])
+            .output()
+            .unwrap();
+        running.kill().unwrap();
+        running.wait().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            running.id().to_string(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // An update that failed left nothing on the screen, and after some
+    // failures no Sniper either.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_update_opens_the_old_version_and_says_why() {
+        let version = |bundle: &std::path::Path| {
+            std::fs::read_to_string(bundle.join("Contents/Info.plist")).unwrap_or_default()
+        };
+        for (case, prepare) in [
+            (
+                "a copy cut short",
+                (|_: &std::path::Path, staged: &std::path::Path| {
+                    std::fs::write(staged.join("Contents/Info.plist"), "<?xml").unwrap()
+                }) as fn(&std::path::Path, &std::path::Path),
+            ),
+            ("a locked app", |bundle, _| {
+                assert!(std::process::Command::new("/usr/bin/chflags")
+                    .arg("uchg")
+                    .arg(bundle)
+                    .status()
+                    .unwrap()
+                    .success())
+            }),
+        ] {
+            let (log, opened, folder) = run_update_installer(prepare);
+            let bundle = folder.join("installed/Sniper.app");
+            let _ = std::process::Command::new("/usr/bin/chflags")
+                .arg("nouchg")
+                .arg(&bundle)
+                .status();
+            assert!(version(&bundle).contains("0.1.0"), "{case}: {log}");
+            assert_eq!(opened, bundle.display().to_string(), "{case}: {log}");
+            assert_eq!(
+                std::fs::read_dir(folder.join("installed")).unwrap().count(),
+                1,
+                "{case}: {log}"
+            );
+            assert!(failed_update_reason(&log).is_some(), "{case}: {log}");
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+
+    // The installer takes the new version for started when it is still open
+    // after two seconds. An alert kept it open, and the version before it,
+    // which worked, was deleted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_start_knows_that_an_installer_waits_for_it() {
+        use super::installer_watches_bundle;
+
+        let folder =
+            std::env::temp_dir().join(format!("sniper-installer-watch-{}", uuid::Uuid::new_v4()));
+        let bundle = folder.join("Sniper.app");
+        std::fs::create_dir_all(&bundle).unwrap();
+        assert!(!installer_watches_bundle(&bundle));
+
+        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        ended.wait().unwrap();
+        std::fs::create_dir(folder.join(format!("Sniper.app.previous.{}", ended.id()))).unwrap();
+        std::fs::create_dir(folder.join("Sniper.app.previous.old")).unwrap();
+        assert!(
+            !installer_watches_bundle(&bundle),
+            "one that was left behind"
+        );
+
+        std::fs::create_dir(folder.join(format!("Sniper.app.previous.{}", std::process::id())))
+            .unwrap();
+        assert!(installer_watches_bundle(&bundle));
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(update_installer_script().contains("backup=\"${bundle}.previous.$$\""));
+    }
+
+    #[test]
+    fn a_failed_update_is_told_once() {
+        use std::io::Write as _;
+
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-update-failure-{}", uuid::Uuid::new_v4()));
+        assert_eq!(take_update_failure(&data_dir), None);
+        let path = self_update_installer_log_path(&data_dir);
+        let mut log = open_self_update_installer_log(&path).unwrap();
+        writeln!(
+            log,
+            "sniper-installer: update failed: The new version did not start."
+        )
+        .unwrap();
+        assert_eq!(
+            take_update_failure(&data_dir).as_deref(),
+            Some("The new version did not start.")
+        );
+        assert_eq!(take_update_failure(&data_dir), None);
+        // The next update that works says nothing of the one before it.
+        writeln!(log, "sniper-installer: update failed: Again.").unwrap();
+        writeln!(
+            log,
+            "sniper-installer: update installed and launched successfully"
+        )
+        .unwrap();
+        assert_eq!(take_update_failure(&data_dir), None);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]

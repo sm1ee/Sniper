@@ -118,10 +118,17 @@ function extractJwtParts(input) {
   const signature = input.slice(payload.endIndex).replace(/^\s*\.\s*/, "").trim();
 
   return {
-    header: JSON.parse(header.value),
-    payload: JSON.parse(payload.value),
+    header: compactJsonText(header.value),
+    payload: compactJsonText(payload.value),
     signature: signature
   };
+}
+
+function compactJsonText(jsonString) {
+  // As formatJsonText does, keep every token: a token rebuilt from the parsed
+  // value would carry a rounded id, or lack a repeated key.
+  JSON.parse(jsonString);
+  return jsonString.replace(/"(?:\\[\s\S]|[^"\\])*"|\s+/g, (part) => part[0] === '"' ? part : "");
 }
 
 function encodeJsonObject(object) {
@@ -152,10 +159,9 @@ const customjwt = {
         throw new Error("Invalid token");
       }
 
-      const header = parseJsonSegment(parts.header);
-      const payload = parseJsonSegment(parts.payload);
+      const show = (segment) => formatJsonText(decodeUtf8Base64Url(segment), '"', "    ");
 
-      return JSON.stringify(header, null, 4) + "." + JSON.stringify(payload, null, 4) + "." + parts.signature;
+      return show(parts.header) + "." + show(parts.payload) + "." + parts.signature;
     } catch (error) {
       return "";
     }
@@ -169,7 +175,7 @@ const customjwt = {
 
       const parts = extractJwtParts(token);
 
-      return encodeJsonObject(parts.header) + "." + encodeJsonObject(parts.payload) + "." + parts.signature;
+      return encodeUtf8Base64Url(parts.header) + "." + encodeUtf8Base64Url(parts.payload) + "." + parts.signature;
     } catch (error) {
       return "";
     }

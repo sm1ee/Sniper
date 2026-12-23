@@ -123,6 +123,14 @@ test('failed full load remains unavailable with failure notice and successful re
   assert.equal(f.els.fuzzerPayloadsEditor.disabled, false);
 });
 
+test('a failed workspace read leaves no stream and no agent of the old session', async () => {
+  const f = fixture(), connected = [];
+  f.context.connectEvents = () => connected.push(f.state.activeSession.id);
+  const { pending } = await f.begin(), rejected = assert.rejects(pending, /Could not load session workspace/);
+  f.requests[0].resolve({ ok: false, text: async () => 'synthetic load failure' }); await rejected;
+  assert.deepEqual(connected, ['session-b']);
+});
+
 test('adoption restores editing before unrelated later history read fails', async () => {
   const f = fixture(); f.context.loadTransactions = async () => { throw new Error('history failed'); };
   const { pending } = await f.begin(), rejected = assert.rejects(pending, /history failed/);
@@ -130,6 +138,39 @@ test('adoption restores editing before unrelated later history read fails', asyn
   assert.equal(f.context.workspaceLoaded, true);
   assert.equal(f.cv().view.state.facet(CM.EditorState.readOnly), false);
   assert.equal(f.els.fuzzerPayloadsEditor.disabled, false);
+});
+
+// A message sent, and what is typed, belong to the session the window names.
+test('the agent changes with the session on screen, before the reads of that session end', async () => {
+  const f = fixture(), agents = [];
+  f.context.agentController = { show: id => agents.push(id), tabsChanged() {}, isWorking: () => false };
+  const { pending } = await f.begin();
+  assert.deepEqual(agents, ['session-b']);
+  f.succeed(0, f.snapshot()); await pending;
+});
+
+// A filter the server refuses fails this read on every switch.
+test('a failed history read still connects the new session: its stream, its agent and its other panels', async () => {
+  const f = fixture(), streams = [], agents = [], read = [];
+  f.context.EventSource = class { constructor(url) { streams.push(url); } addEventListener() {} close() {} };
+  Object.assign(f.context, { eventSource: null, targetServiceMapEventStreamReady: null,
+    agentController: { show: id => agents.push(id), tabsChanged() {}, isWorking: () => false } });
+  vm.runInContext(source('connectEvents'), f.context);
+  f.context.loadTransactions = async () => { throw new Error('history failed'); };
+  for (const name of ['loadIntercepts', 'loadInterceptRules', 'loadWebsockets', 'loadTargetSiteMap']) {
+    f.context[name] = async () => { read.push(name); };
+  }
+  const { pending } = await f.begin(), rejected = assert.rejects(pending, /history failed/);
+  f.succeed(0, f.snapshot()); await rejected;
+  assert.deepEqual(streams, ['/api/events?session_id=session-b']);
+  assert.equal(agents.at(-1), 'session-b');
+  assert.deepEqual(read, ['loadIntercepts', 'loadInterceptRules', 'loadWebsockets', 'loadTargetSiteMap']);
+});
+
+test('a switch lets the new session fill every Capture setting, typed in or not', async () => {
+  const f = fixture(); f.state.proxySettingsFilled = new Map([[{ value: 'typed for the old session' }, { key: 'value', value: '' }]]);
+  const { pending } = await f.begin(); assert.equal(f.state.proxySettingsFilled, null);
+  f.succeed(0, f.snapshot()); await pending;
 });
 
 test('retired pre-load callbacks cannot change newly loaded destination', async () => {

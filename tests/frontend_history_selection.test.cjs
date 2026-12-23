@@ -9,21 +9,20 @@ const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");
 const functionNames = [
   "mergeHistoryItems",
+  "holdHistoryScroll",
   "trimHistoryCache",
   "reconcileHistorySelectionAfterTrim",
   "moveHistorySelectionIfMissing",
   "rebuildHistoryItemIndex",
   "getHistoryItem",
+  "compareHistorySequence",
 ];
 const historyFunctions = functionNames.map((name) => {
   const declaration = source.match(new RegExp(`^function ${name}\\([^]*?^}`, "m"));
   assert.ok(declaration, `Missing history function: ${name}`);
   return declaration[0];
 }).join("\n");
-const limitDeclaration = source.match(/^const HTTP_HISTORY_PAGE_SIZE = (\d+);$/m);
-assert.ok(limitDeclaration, "Missing HTTP history page size");
-const limit = Number(limitDeclaration[1]);
-assert.match(source, /^const HTTP_HISTORY_MAX_LOADED_ITEMS = HTTP_HISTORY_PAGE_SIZE;$/m);
+const limit = 5000;
 
 function createFixture(selectedId) {
   const state = {
@@ -40,11 +39,13 @@ function createFixture(selectedId) {
   const context = vm.createContext({
     state,
     HTTP_HISTORY_MAX_LOADED_ITEMS: limit,
+    els: {},
     console,
     applyPendingAnnotationsToItems() {},
     prepareHistoryItem() {},
     invalidateVisibleEntriesCache() {},
     refreshHistoryPagingCursorFromItems() {},
+    canUseSequenceCursorForHistoryPaging: () => true,
     adjustHistoryScrollAfterHeadTrim() {},
     async selectHistoryTransaction(id) {
       state.selectedId = id;

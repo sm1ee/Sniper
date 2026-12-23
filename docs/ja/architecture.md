@@ -52,6 +52,7 @@ flowchart LR
 - `src/intercept.rs`、`src/match_replace.rs`：リクエストInterceptキューとMatch & Replaceルール。
 - `src/fuzzer.rs`、`src/websocket.rs`：ペイロードFuzzerエンジンとWebSocketキャプチャ。
 - `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP・UDPリレー。各セッションのリスナーがループバック（または許可された端末向けには全インターフェース）で1つのターゲットへ中継し、SniperのCAによるTLS復号にも対応します。TLSでもHTTPでもないCONNECTトンネルおよびパススルートンネルをプロキシから引き継ぎます（`src/proxy.rs` の `serve_connect_tunnel`）。双方向の読み込みを有界プレビュー付きで記録し、Interceptでの保留や会話のリプレイを提供し、接続ごとにセッション配下の `tcp-history/` へ保存します。
+- `src/agent.rs`、`src/agent/run.rs`、`web/agent.js`：セッション横で動くエージェント。インストール済みのClaude CodeまたはCodexを、それ自身のツールを無効にして実行します。エージェントは実行ごとのトークンを使い、`sniper-cli mcp` 経由でのみSniperにアクセスします。送信の可否はセッションの設定、Scope、ユーザーの回答からサーバーが決め、送信直前にもう一度確認します。詳細は [Agent panel](../integrations/agent-panel.md) を参照してください。
 - `src/service_map*.rs`、`web/service-map.js`：保持中の履歴からオンデマンドに生成する有界なService Map。ネットワーク探索は行わず永続インデックスも持ちません。詳細は [Service Map](../integrations/service-map.md) を参照してください。
 - `src/api.rs`：レコード・詳細API、埋め込みUI、ルートCAダウンロード、ループバック以外のUIリスナー向け認証。
 - `src/bin/sniper-desktop.rs`：プロキシとUIリスナーを1プロセスで起動し、ネイティブウィンドウでUIを開きます。

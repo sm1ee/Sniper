@@ -118,11 +118,14 @@ const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   hour: "2-digit",
   minute: "2-digit",
   second: "2-digit",
-  hour12: false,
+  // Not hour12: false, which older browsers take to write midnight as 24.
+  hourCycle: "h23",
 });
 const HISTORY_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const HTTP_HISTORY_PAGE_SIZE = 5000;
-const HTTP_HISTORY_MAX_LOADED_ITEMS = HTTP_HISTORY_PAGE_SIZE;
+// Two pages: with one, each page read put out all the rows on screen, and the
+// list went back and forth between the two. The server gives this many at once.
+const HTTP_HISTORY_MAX_LOADED_ITEMS = 2 * HTTP_HISTORY_PAGE_SIZE;
 const HTTP_HISTORY_BACKFILL_DELAY_MS = 80;
 const HTTP_HISTORY_SCROLL_PREFETCH_ROWS = 120;
 const HTTP_HISTORY_POLL_FALLBACK_MS = 30000;
@@ -293,7 +296,8 @@ async function withButtonProgress(button, work) {
   }
 }
 
-function showToast(message, type = "success", durationMs = 2000) {
+// An error says why, which takes longer to read than "Saved".
+function showToast(message, type = "success", durationMs = type === "error" ? 6000 : 2000) {
   const container = document.getElementById("toastContainer");
   if (!container) return;
   const toast = document.createElement("div");
@@ -302,7 +306,11 @@ function showToast(message, type = "success", durationMs = 2000) {
   container.appendChild(toast);
   setTimeout(() => {
     toast.style.opacity = "0";
-    setTimeout(() => toast.remove(), 300);
+    setTimeout(() => {
+      const play = trackMoves(container, ".toast", (box) => box);
+      toast.remove();
+      play();
+    }, 300);
   }, durationMs);
 }
 
@@ -585,6 +593,7 @@ const state = {
   intercepts: [],
   responseIntercepts: [],
   interceptRules: [],
+  newInterceptRule: null,
   interceptQueueTab: "request",
   interceptLoadGeneration: 0,
   interceptAcceptedLoadGeneration: 0,
@@ -622,6 +631,9 @@ const state = {
   activeReplayTabId: null,
   replayTabSequence: 0,
   replayRenamingTabId: null,
+  replayFoldedGroups: [],
+  // The tabs a menu or a drag takes together. Not saved.
+  replaySelectedTabIds: [],
   replayMessageViews: { request: "pretty", response: "pretty" },
   interceptEditorSeedId: null,
   interceptInScopeOnly: false,
@@ -636,6 +648,7 @@ const state = {
   matchReplaceEditorSessionId: null,
   targetSiteMap: [],
   oastCallbacks: [],
+  oastSort: { key: "received_at", direction: "desc" },
   selectedOastId: null,
   sequenceDefinitions: [],
   selectedSequenceId: null,
@@ -674,6 +687,7 @@ const state = {
   fuzzerRunToken: 0,
   fuzzerResultsWorkflow: null,
   oastTokenClearPending: false,
+  proxySettingsFilled: null,
   _cachedVisibleEntries: null,
   _cachedVisibleEntriesKey: "",
   _visibleEntriesSearchCache: null,
@@ -745,7 +759,7 @@ for (const id of `
   proxyStatusLabel remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
   historyMeta historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
-  replayTabSettings replayTabsWrapInput replayEmptyState replayEmptyNewTabButton
+  replayTabSettings replayTabsWrapInput proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
@@ -809,7 +823,7 @@ for (const id of `
   matchReplaceSearch matchReplaceReplace matchReplaceReplaceEnabled matchReplaceAnnotationNote
   matchReplaceAnnotationColor matchReplaceAnnotation matchReplaceRegex matchReplaceCaseSensitive
   saveMatchReplaceRuleButton addMatchReplaceRuleButton deleteMatchReplaceRuleButton
-  targetScopeEditor targetScopeExcludeEditor saveTargetScopeButton targetTree
+  targetScopeEditor targetScopeExcludeEditor targetScopeBlock saveTargetScopeButton targetTree
   fuzzerRequestHighlight fuzzerRequestEditor fuzzerPayloadsEditor fuzzerMeta
   fuzzerRetryWorkspaceButton fuzzerResultStatus fuzzerResultMinBytes fuzzerResultMaxBytes
   fuzzerResultMinMs fuzzerResultMaxMs fuzzerResultSort fuzzerResultDirection
@@ -839,6 +853,7 @@ let sortHeaders = Array.from(document.querySelectorAll(".sort-header"));
 let historyColumnHandles = Array.from(document.querySelectorAll(".column-resize-handle"));
 
 let tcpCaptureController = null;
+let agentController = null;
 let reconController = null;
 let templatesController = null;
 let targetServiceMapController = null;
@@ -963,9 +978,8 @@ async function init() {
   hydrateFilterForm();
   syncHttpInScopePill();
   syncHttpCapturePill();
-  const aclInit = document.getElementById("proxySettingAutoContentLength");
-  if (aclInit) aclInit.checked = localStorage.getItem("sniper_auto_content_length") !== "false";
   await loadUiSettings();
+  takeOverAutoContentLength();
   // The list was drawn as shown before the saved settings arrived. Revealed
   // only now, it starts in their state instead of sliding there.
   renderSessionSidebar();
@@ -983,18 +997,13 @@ async function init() {
   if (!shouldLoadInitialWebsocketHistory) {
     state.websocketHistoryDirty = true;
   }
-  const loads = [
-    loadWorkspaceState(),
+  const workspace = loadWorkspaceState();
+  const loads = Promise.allSettled([
+    workspace,
     shouldLoadInitialHttpHistory ? loadTransactions(false) : Promise.resolve(),
-    loadIntercepts(false),
-    loadResponseIntercepts(false),
-    loadInterceptRules(),
     shouldLoadInitialWebsocketHistory ? loadWebsockets(false) : Promise.resolve(),
     loadEventLog(),
-    loadMatchReplaceRules(),
-    loadSequences(),
-    loadTargetSiteMap(),
-  ];
+  ]);
   loadAppVersionInfo().catch((error) => console.error(error));
   // Checked again every hour, not only at launch: an app left open for days
   // never heard of a release made after it started. The server asks GitHub at
@@ -1002,8 +1011,19 @@ async function init() {
   window.setInterval(() => {
     loadAppVersionInfo().catch((error) => console.error(error));
   }, 60 * 60 * 1000);
-  const results = await Promise.allSettled(loads);
-  for (const result of results) {
+  // These drop an answer they asked for before the workspace was adopted, and
+  // nothing asks again: the saved sequences and rules were then not listed.
+  await workspace.catch(() => {});
+  const ownLoads = Promise.allSettled([
+    loadIntercepts(false),
+    loadResponseIntercepts(false),
+    loadInterceptRules(),
+    loadMatchReplaceRules(),
+    loadSequences(),
+    findRunningFuzzerAttack(),
+    loadTargetSiteMap(),
+  ]);
+  for (const result of [...await loads, ...await ownLoads]) {
     if (result.status === "rejected") {
       console.error("init load failed:", result.reason);
     }
@@ -1116,6 +1136,7 @@ function copyReconEndpointUrl(text, label, isCurrent) {
 }
 
 function bindEvents() {
+  ignoreDragsOntoBackdrops();
   tcpCaptureController = window.SniperTcpCapture?.createController({
     intercept: true,
     document,
@@ -1139,6 +1160,7 @@ function bindEvents() {
     changed: () => { refreshSessionFeeds().catch((error) => console.error(error)); },
   });
 
+  bindAgentPanel();
   initializeTargetWorkspace();
   if (window.SniperRecon && els.reconShell) {
     reconController = window.SniperRecon.createController({
@@ -1275,7 +1297,7 @@ function bindEvents() {
 
   sectionToggles.forEach((toggle) => {
     toggle.addEventListener("click", () => {
-      toggle.parentElement.classList.toggle("collapsed");
+      slideHeight(toggle.parentElement, () => toggle.parentElement.classList.toggle("collapsed"));
     });
   });
 
@@ -1668,6 +1690,7 @@ function bindEvents() {
   });
   wireReplayHistorySwipe();
   wireTabIndicator(document.querySelector(".main-tabs"));
+  wireTopStripFit(document.querySelector(".top-strip"));
   document.querySelectorAll(".sub-tabs, .target-tabs, .compare-tabs, .view-tabs").forEach(wireTabIndicator);
   wireTabIndicator(els.displaySettingsModal.querySelector(".settings-tabs"));
   wireTabIndicator(document.getElementById("tabs"));
@@ -1957,11 +1980,15 @@ function bindEvents() {
     if (ownsFocus) focusPaneCloseTarget(returnFocus);
   });
 
-  onClickWithProgress(document.getElementById("addInterceptRuleButton"), () =>
-    addInterceptRule().catch(handleInterceptRuleError));
+  document.getElementById("addInterceptRuleButton").addEventListener("click", addInterceptRule);
   document.getElementById("interceptRulesList").addEventListener("click", (event) => {
     const deleteBtn = event.target.closest("[data-rule-delete]");
-    if (deleteBtn) { deleteInterceptRule(deleteBtn.dataset.ruleDelete).catch(handleInterceptRuleError); return; }
+    if (deleteBtn) {
+      const row = deleteBtn.closest("[data-rule-id]");
+      if (row && row.dataset.ruleId === state.newInterceptRule?.id) closeInterceptRuleEdit(row);
+      else deleteInterceptRule(deleteBtn.dataset.ruleDelete).catch(handleInterceptRuleError);
+      return;
+    }
     const saveBtn = event.target.closest("[data-rule-save]");
     if (saveBtn) { saveInterceptRuleFromRow(saveBtn.dataset.ruleSave).catch(handleInterceptRuleError); return; }
     const editBtn = event.target.closest("[data-rule-edit]");
@@ -1973,9 +2000,17 @@ function bindEvents() {
   });
   document.getElementById("interceptRulesList").addEventListener("change", (event) => {
     const toggle = event.target.closest("[data-rule-toggle]");
+    // Save reads the box of a row being edited. Alone it would turn on the rule
+    // as it was, and a new one still matches every message.
+    if (event.target.closest("[data-rule-id]")?.querySelector('[data-field="scope"]')) return;
     if (toggle) { toggleInterceptRuleEnabled(toggle.dataset.ruleToggle, toggle.checked).catch(handleInterceptRuleError); }
   });
   document.getElementById("interceptRulesList").addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !event.isComposing) {
+      const row = event.target.closest("[data-rule-id]");
+      if (row?.querySelector('[data-field="scope"]')) closeInterceptRuleEdit(row);
+      return;
+    }
     if (event.key !== "Enter" || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229
       || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     const input = event.target;
@@ -2078,6 +2113,7 @@ function bindEvents() {
   });
   onClickWithProgress(els.reloadProxySettingsButton, () => {
     state.oastTokenClearPending = false;
+    state.proxySettingsFilled = null;
     return loadSettings()
       .then(renderProxySettings)
       .catch((error) => console.error(error));
@@ -2099,7 +2135,8 @@ function bindEvents() {
   els.historyRetentionCancel?.addEventListener("click", cancelHistoryRetentionSettings);
   els.historyRetentionRefresh?.addEventListener("click", loadHistoryRetentionSettings);
   document.getElementById("proxySettingAutoContentLength")?.addEventListener("change", (e) => {
-    localStorage.setItem("sniper_auto_content_length", e.target.checked);
+    state.autoContentLength = e.target.checked;
+    scheduleUiSettingsSave();
   });
 
   // Pane context menu (right-click on Request/Response code-view)
@@ -2109,7 +2146,9 @@ function bindEvents() {
     paneMenuOpen = (event, target) => {
       paneContextMenuTarget = target;
       for (const button of paneCtx.querySelectorAll?.("[data-pane-action]") || []) {
-        const reason = target.kind === "retained-packet" ? packetActionReason(target, button.dataset.paneAction) : "";
+        const reason = target.kind === "retained-packet" ? packetActionReason(target, button.dataset.paneAction)
+          : button.dataset.paneAction === "send-to-fuzzer" && isWebSocketUpgradeRecord(target.record)
+            ? "The Fuzzer cannot send a WebSocket upgrade" : "";
         button.disabled = !!reason;
         button.title = reason;
       }
@@ -2140,6 +2179,36 @@ function bindEvents() {
         paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()));
       });
     });
+    // These panes hold the record they show, and the menu acts on that one: a
+    // Replay response outlives its row in History, and a handshake has none.
+    for (const [views, shownRecord] of [
+      [[els.fuzzerDetailReqCM, els.fuzzerDetailResCM], () => state._fuzzerDetailRecord],
+      [[els.replayResponseCM], () => getActiveReplayTab()?.responseRecord],
+      [[els.websocketHandshakeCM], () => state.selectedWebsocketRecord && { ...state.selectedWebsocketRecord, method: "GET" }],
+    ]) {
+      for (const view of views) {
+        view?.addEventListener("contextmenu", (e) => {
+          const record = shownRecord();
+          if (!record) return;
+          e.preventDefault();
+          paneMenuOpen(e, createTransactionRecordMenuTarget(record.id, currentSessionId(), record));
+        });
+      }
+    }
+    // So does a row of results, for the request it is about: what follows a
+    // good result is to try it again in Replay. A click selects the row, but on
+    // a step of a Sequence run it leaves for HTTP history.
+    const sequenceSteps = document.getElementById("sequenceRunResultsBody");
+    for (const rows of [els.fuzzerResultsBody, els.findingsBody, sequenceSteps]) {
+      rows?.addEventListener("contextmenu", (e) => {
+        const row = e.target.closest("tr");
+        const recordId = row?.dataset.transactionId || row?.dataset.recordId;
+        if (!recordId) return;
+        e.preventDefault();
+        if (rows !== sequenceSteps) row.click();
+        paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()));
+      });
+    }
     document.addEventListener("click", () => {
       paneCtx.classList.add("hidden");
       paneContextMenuTarget = null;
@@ -2200,6 +2269,21 @@ function bindEvents() {
   els.newReplayTabButton.addEventListener("click", () => {
     openBlankReplayTab();
   });
+  // Groups are wired on the strip, which outlives what is drawn in it.
+  els.replayTabStrip.addEventListener("click", (event) => {
+    const name = event.target.closest(".replay-tab-group-name");
+    if (name) toggleReplayTabGroup(name.parentElement.dataset.replayTabGroup);
+  });
+  els.replayTabStrip.addEventListener("contextmenu", (event) => {
+    const id = event.target.closest(".replay-tab")?.dataset.replayTabId;
+    const group = event.target.closest(".replay-tab-group")?.dataset.replayTabGroup;
+    // A name being typed keeps the browser's own menu.
+    if ((!id && !group) || event.target.closest("input")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (id) showReplayTabMenu(event, id);
+    else showReplayTabGroupMenu(event, group);
+  });
   els.replayTabsWrapInput.addEventListener("change", () => {
     state.replayTabsWrap = els.replayTabsWrapInput.checked;
     els.replayTabStrip.classList.toggle("wrap", state.replayTabsWrap);
@@ -2228,7 +2312,7 @@ function bindEvents() {
     syncMatchReplaceEditor();
     return saveMatchReplaceRules()
       .then((saved) => { if (saved !== false) showToast("Rule saved"); })
-      .catch((error) => { console.error(error); showToast("Failed to save rule", "error"); });
+      .catch((error) => { console.error(error); showToast(error?.message || "Failed to save rule", "error"); });
   }, updateMatchReplaceSaveState);
   els.addMatchReplaceRuleButton.addEventListener("click", () => {
     syncMatchReplaceEditor();
@@ -2284,6 +2368,7 @@ function bindEvents() {
     state.targetScopeEditorSessionId = currentSessionId();
     els.saveTargetScopeButton.classList.remove("hidden");
   });
+  els.targetScopeBlock.addEventListener("change", saveTargetScopeBlock);
   els.startFuzzerButton.addEventListener("click", () => {
     runFuzzerAttack().catch((error) => {
       console.error("Fuzzer start error:", error);
@@ -2385,6 +2470,15 @@ function bindEvents() {
     saveCurrentSequence().catch(handleSequenceActionError));
   document.getElementById("runSequenceButton").addEventListener("click", () => {
     runCurrentSequence().catch(handleSequenceActionError);
+  });
+  document.addEventListener("keydown", onSequenceListKeydown);
+  document.getElementById("sequenceRunResultsBody").addEventListener("click", (event) => {
+    const id = event.target.closest("tr")?.dataset.transactionId;
+    if (id) jumpToTransaction(id);
+  });
+  document.getElementById("sequencePastRunsBody").addEventListener("click", (event) => {
+    const id = event.target.closest("tr")?.dataset.runId;
+    if (id) showPastSequenceRun(id).catch(handleSequenceActionError);
   });
 
   // The replay request editor uses a contenteditable <pre> for editing so that
@@ -2559,19 +2653,7 @@ function bindEvents() {
       }
     });
   }
-  if (els.oastTableBody) {
-    els.oastTableBody.addEventListener("click", (event) => {
-      const row = event.target.closest("tr[data-oast-id]");
-      if (!row) return;
-      const id = row.dataset.oastId;
-      if (state.selectedOastId !== id) {
-        renderOastDetailLoading();
-      }
-      state.selectedOastId = id;
-      loadOastDetail(id).catch(handleOastActionError);
-      renderOastCallbacks();
-    });
-  }
+  bindOastTable();
   els.replaySchemeSelect.addEventListener("change", () => {
     applyReplayTargetFields().catch((error) => console.error(error));
   });
@@ -2809,10 +2891,13 @@ function bindEvents() {
       }
     }
 
+    // One pressed in the Agent panel or in the session list is not for the tool.
     if (
+      !event.defaultPrevented &&
       (event.metaKey || event.ctrlKey) &&
       !event.altKey &&
       event.key === "Enter" &&
+      !event.target?.closest?.("#agentPanel, #sessionSidebar") &&
       state.activeTool === "proxy" &&
       state.activeProxyTab === "intercept"
     ) {
@@ -2846,6 +2931,26 @@ function bindEvents() {
         }
         return;
       }
+    }
+
+    // Cmd+Enter sends the request of the open Replay tab, as it does the message
+    // of a WebSocket tab in its editor.
+    if (
+      !event.defaultPrevented &&
+      !event.repeat &&
+      !event.isComposing &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.key === "Enter" &&
+      !event.target?.closest?.("#agentPanel, #sessionSidebar") &&
+      state.activeTool === "replay" &&
+      getActiveReplayTab() &&
+      getActiveReplayTab().type !== "websocket"
+    ) {
+      event.preventDefault();
+      sendReplay().catch(handleReplayActionError);
+      return;
     }
 
     // Ctrl+Cmd+1~6 (Ctrl+Shift+1~6 on Windows/Linux): filter by colour tag.
@@ -3013,7 +3118,7 @@ function bindEvents() {
       !(event.target instanceof Element && event.target.closest(".replay-tab-name-input"))
     ) {
       event.preventDefault();
-      const visualOrder = getReplayTabVisualOrder();
+      const visualOrder = shownReplayTabs();
       const idx = visualOrder.findIndex((t) => t.id === state.activeReplayTabId);
       const len = visualOrder.length;
       const next = event.shiftKey ? (idx - 1 + len) % len : (idx + 1) % len;
@@ -3139,12 +3244,28 @@ function bindEvents() {
       !event.altKey &&
       event.key.toLowerCase() === "i"
     ) {
+      // To the Fuzzer, wherever a menu names the chord.
+      const findingRecordId = els.findingsDetailJump?.dataset.recordId;
       if (state.activeTool === "proxy" && state.activeProxyTab === "http-history" && state.selectedId) {
         event.preventDefault();
         openFuzzerFromSelection().catch(handleSendActionError);
       } else if (state.activeTool === "replay" && state.activeReplayTabId) {
         event.preventDefault();
         openFuzzerFromReplay().catch(handleSendActionError);
+      } else if (state.activeTool === "proxy" && state.activeProxyTab === "findings" && findingRecordId) {
+        event.preventDefault();
+        sendFindingToFuzzer(findingRecordId).catch(handleFindingActionError);
+      } else if (state.activeTool === "map" && serviceMapPacketMenuTarget?.isCurrent()) {
+        event.preventDefault();
+        runPacketMenuAction(serviceMapPacketMenuTarget, "send-to-fuzzer").catch(handleSendActionError);
+      } else if (
+        state.activeTool === "fuzzer" &&
+        fuzzerSelectedTransactionId() &&
+        !event.target?.closest?.("input, textarea, select, #fuzzerRequestCM")
+      ) {
+        event.preventDefault();
+        const record = state._fuzzerDetailRecord;
+        openFuzzerFromRecordLoader(() => record).catch(handleSendActionError);
       }
     }
 
@@ -3305,7 +3426,6 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
   if (previousActiveSessionId !== currentSessionId()) resetFindingsUiState();
   if (typeof reconController !== "undefined") reconController?.syncSession();
   if (typeof templatesController !== "undefined") templatesController?.syncSession();
-  state.oastTokenClearPending = false;
   // Sync intercept scope pill with server state
   const interceptScopePill = document.getElementById("interceptInScopeToggle");
   if (interceptScopePill) {
@@ -3341,6 +3461,7 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
 // The hourly check and Check for Updates… can overlap, so reads are numbered
 // and a slow one cannot replace a newer one's answer.
 let appVersionReadGeneration = 0;
+let updateFailureTold = false;
 
 async function loadAppVersionInfo({ refresh = false } = {}) {
   const generation = ++appVersionReadGeneration;
@@ -3354,6 +3475,11 @@ async function loadAppVersionInfo({ refresh = false } = {}) {
   state.appVersion = info;
   els.appVersionLabel.textContent = `v${state.appVersion.current_version}`;
   els.appVersionLabel.title = `Current version ${state.appVersion.current_version}`;
+  // The installer works after Sniper has closed, so it is this start that can say it.
+  if (info.update_failure && !updateFailureTold) {
+    updateFailureTold = true;
+    showToast(`Did not update. ${info.update_failure}`, "error", 12000);
+  }
 
   // An update in progress owns the button: a check landing mid-download must
   // not hide it or replace the percentage in its tooltip.
@@ -3520,6 +3646,10 @@ async function performSelfUpdate() {
       show(data.percent);
     } else if (UPDATE_STEPS.has(normalizedStep)) {
       show(null, normalizedStep);
+      // What was written during the download, while the server still takes it.
+      if (normalizedStep === "Installing update…" || normalizedStep === "Verifying signature…") {
+        flushBeforeNativeClose({ closing: false }).catch((error) => console.error("Failed to save before the update:", error));
+      }
     }
     return true;
   };
@@ -3532,6 +3662,12 @@ async function performSelfUpdate() {
   show(null);
 
   try {
+    // The server ends the app when the update is ready, without the save and
+    // the questions of a quit.
+    await flushBeforeNativeClose({ closing: false }).catch((error) => {
+      showToast(`Did not update. ${error.message}`, "error", 8000);
+      throw error;
+    });
     const response = await fetch("/api/self-update", { method: "POST" });
     await requireOkResponse(response, "Failed to start update.");
     if (!response.body) {
@@ -3770,6 +3906,8 @@ function applyWorkspaceState(snapshot) {
     : [];
 
   state.replayTabs = tabs;
+  state.replayFoldedGroups = Array.isArray(replayWS.folded_groups) ? [...replayWS.folded_groups] : [];
+  state.replaySelectedTabIds = [];
   state.replayTabSequence = Math.max(
     Number.isFinite(replayWS.tab_sequence) ? replayWS.tab_sequence : 0,
     ...tabs.map((tab) => tab.sequence || 0),
@@ -3782,6 +3920,19 @@ function applyWorkspaceState(snapshot) {
 
   applyFuzzerWorkspace(readFuzzerWorkspace(snapshot?.fuzzer || {}), snapshot?.session_id || currentSessionId());
   workspaceSaveCommittedSnapshot = cloneWorkspaceSnapshotForBaseline(snapshotWorkspaceState());
+}
+
+// How a draft sends. A session that has not saved this gets what the Fuzzer
+// starts with, not what the session shown before it had.
+function fuzzerDraftOptions(saved) {
+  return {
+    fuzzerAttackType: saved?.attack_type || "sniper",
+    fuzzerUrlEncode: saved?.url_encode !== false,
+    fuzzerConcurrency: saved?.concurrency || 4,
+    fuzzerDelayText: saved?.delay || "",
+    fuzzerStopMatchText: saved?.stop_match || "",
+    fuzzerStopRegex: !!saved?.stop_regex,
+  };
 }
 
 // The Fuzzer half of a saved workspace, read into the fields `state` keeps it in.
@@ -3804,6 +3955,7 @@ function readFuzzerWorkspace(fuzzerWS) {
     fuzzerNotice: fuzzerWS.notice || "",
     fuzzerRequestText: fuzzerWS.request_text || "",
     fuzzerPayloadsText: fuzzerWS.payloads_text || "",
+    ...fuzzerDraftOptions(fuzzerWS.options),
     fuzzerAttackRecordId: fuzzerWorkspaceAttackRecordId(fuzzerWS, legacyAttackRecord),
     legacyAttackRecord,
   };
@@ -3931,6 +4083,7 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
   const previousActiveId = state.activeReplayTabId;
   const added = [];
   let activeUpdated = false;
+  let activeResultUpdated = false;
   let updated = false;
   for (const tab of incoming) {
     if (!tab?.id) continue;
@@ -3957,9 +4110,9 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
     if (baseline && baseline.type !== "websocket"
       && existing.type !== "websocket" && tab.type !== "websocket") {
       // The CLI's marks merge the same way: sniper-cli sets them, a person
-      // clears them by taking the tab or selecting it.
+      // clears them by taking the tab or selecting it. Both set its group.
       const name = (value) => value || null;
-      for (const [field, key, value] of [["pinned", "pinned", Boolean], ["openedBy", "opened_by", name], ["changedBy", "changed_by", name]]) {
+      for (const [field, key, value] of [["pinned", "pinned", Boolean], ["openedBy", "opened_by", name], ["changedBy", "changed_by", name], ["group", "group", (value) => value || ""]]) {
         const next = value(tab[key]);
         if (value(existing[field]) === value(baseline[key]) || value(existing[field]) === next) {
           if (value(existing[field]) !== next) {
@@ -3970,10 +4123,15 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
         }
       }
     }
-    if (replayTabHasUncommittedEditorState(existing)) continue;
-    if (adoptExternalReplayResult(existing, tab)) {
+    // Its own result is on the way.
+    if (isReplayTabSending(existing.id)) continue;
+    const resultOnly = replayTabHasUncommittedEditorState(existing);
+    if (adoptExternalReplayResult(existing, tab, { resultOnly })) {
       updated = true;
-      if (existing.id === previousActiveId) activeUpdated = true;
+      if (existing.id === previousActiveId) {
+        if (resultOnly) activeResultUpdated = true;
+        else activeUpdated = true;
+      }
     }
   }
   state.replayTabs = [...state.replayTabs.filter((tab) => !removed.has(tab.id)), ...added];
@@ -3988,9 +4146,17 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
     previousSequence, snapshot.replay?.tab_sequence || 0,
     ...added.map((tab) => tab.sequence || 0),
   );
-  if (workspaceSaveCommittedSnapshot?.replay) {
-    workspaceSaveCommittedSnapshot.replay.tabs = workspaceSaveCommittedSnapshot.replay.tabs
-      .filter((tab) => !removed.has(tab.id));
+  const committedReplay = workspaceSaveCommittedSnapshot?.replay;
+  if (committedReplay) {
+    committedReplay.tabs = committedReplay.tabs.filter((tab) => !removed.has(tab.id));
+    // Another window's folding is taken unless some was done here since.
+    const folded = snapshot.replay.folded_groups || [];
+    if (!workspaceSnapshotValueChanged(state.replayFoldedGroups, committedReplay.folded_groups)
+      && workspaceSnapshotValueChanged(state.replayFoldedGroups, folded)) {
+      state.replayFoldedGroups = [...folded];
+      committedReplay.folded_groups = [...folded];
+      updated = true;
+    }
   }
   if (fuzzerChanged && !fuzzerConflict) {
     applyFuzzerWorkspace(incomingFuzzer, sessionId, { keepShownRun: true });
@@ -4007,10 +4173,23 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
   if (!added.length && !updated && !removed.size) return;
   if (state.activeReplayTabId !== previousActiveId || activeUpdated) {
     renderReplay({ preserveTabStrip: !!state.replayRenamingTabId });
-  } else if (!state.replayRenamingTabId) {
+  } else {
     // Keep unsynced editor text, binary bytes, cursor and modal state intact.
+    if (activeResultUpdated) {
+      const tab = getActiveReplayTab();
+      renderReplayResponseOnly(tab);
+      renderReplayViewTabs();
+      // Not syncReplayToolbar: it would put back a target still being typed.
+      els.replayBackButton.disabled = !canNavigateReplayHistory(tab, -1);
+      els.replayForwardButton.disabled = !canNavigateReplayHistory(tab, 1);
+    }
     // A surviving rename refreshes the strip when it is committed/cancelled.
-    renderReplayTabs();
+    if (!state.replayRenamingTabId) renderReplayTabs();
+  }
+  if (typeof agentController !== "undefined") {
+    agentController?.tabsChanged();
+    // The panel says what the agent opens.
+    if (agentController?.isWorking()) return;
   }
   if (added.length) {
     showToast(`${added.length} replay tab${added.length === 1 ? "" : "s"} added from another client.`, "info");
@@ -4038,15 +4217,22 @@ function replayTabHasUncommittedEditorState(tab) {
 // appends to a tab that already exists here, so the "new tab" test above misses
 // it entirely and the result only appeared after a reload.
 //
-// Only the result is taken: the request editor, the draft request and the target
-// fields stay exactly as the operator left them. That split is the whole reason
-// the old code refused to touch a known tab, and it still holds — someone else's
-// send must never overwrite an edit in progress.
-function adoptExternalReplayResult(existing, incoming) {
+// With `resultOnly`, for a tab with an edit under way, only the result is taken:
+// the request editor, the draft request and the target fields stay exactly as the
+// operator left them. That split is the whole reason the old code refused to touch
+// a known tab, and it still holds — someone else's send must never overwrite an
+// edit in progress.
+function adoptExternalReplayResult(existing, incoming, { resultOnly = false } = {}) {
   if (existing.type === "websocket" || incoming.type === "websocket") return false;
 
-  const labelAdopted = adoptExternalReplayLabel(existing, incoming);
-  const requestAdopted = adoptExternalReplayRequest(existing, incoming) || labelAdopted;
+  const labelAdopted = !resultOnly && adoptExternalReplayLabel(existing, incoming);
+  const requestAdopted = (!resultOnly && adoptExternalReplayRequest(existing, incoming)) || labelAdopted;
+  const baseline = workspaceReplayTabsById(workspaceSaveCommittedSnapshot).get(existing.id);
+  // A write about something else carries the result as last saved here. Taking
+  // that would drop a newer one this window has not saved yet.
+  if (baseline && !workspaceSnapshotValueChanged(replayTabResultShape(incoming), replayTabResultShape(baseline))) {
+    return requestAdopted;
+  }
   const entries = Array.isArray(incoming.history_entries) ? incoming.history_entries : [];
   const sameLength = entries.length === (existing.historyEntries?.length || 0);
   const sameResponse = (incoming.response_record?.id ?? null) === (existing.responseRecord?.id ?? null);
@@ -4068,7 +4254,6 @@ function adoptExternalReplayResult(existing, incoming) {
   );
   existing.responseRecord = incoming.response_record || null;
   existing.notice = incoming.notice || "";
-  const baseline = workspaceReplayTabsById(workspaceSaveCommittedSnapshot).get(existing.id);
   if (baseline) {
     const adopted = snapshotHttpReplayTab(existing);
     for (const key of ["history_entries", "history_index", "response_record", "notice"]) {
@@ -4094,6 +4279,11 @@ function adoptExternalReplayLabel(existing, incoming) {
   if (local === next) return false;
   existing.customLabel = next;
   return true;
+}
+
+function replayTabResultShape(tab) {
+  const shape = (part) => [part?.response_record?.id ?? null, part?.notice || ""];
+  return [shape(tab), tab?.history_index ?? null, (tab?.history_entries || []).map(shape)];
 }
 
 function replayTabRequestShape(tab) {
@@ -4179,6 +4369,7 @@ function hydrateReplayTab(tab) {
       customLabel: normalizeReplayTabCustomLabel(tab.custom_label || ""),
       pinned: !!tab.pinned,
       openedBy: tab.opened_by || null, changedBy: tab.changed_by || null,
+      group: tab.group || "",
       label: `WS ${tab.ws_host || "draft"}`,
       wsScheme,
       wsHost: tab.ws_host || "",
@@ -4229,6 +4420,7 @@ function hydrateReplayTab(tab) {
     customLabel: normalizeReplayTabCustomLabel(tab.custom_label || ""),
     pinned: !!tab.pinned,
     openedBy: tab.opened_by || null, changedBy: tab.changed_by || null,
+    group: tab.group || "",
     baseRequest: fallbackRequest,
     sourceTransactionId: tab.source_transaction_id || null,
     notice: tab.notice || "",
@@ -4392,6 +4584,7 @@ function snapshotHttpReplayTab(tab) {
     custom_label: tab.customLabel || "",
     pinned: !!tab.pinned,
     opened_by: tab.openedBy || null, changed_by: tab.changedBy || null,
+    group: tab.group || "",
     base_request: tab.baseRequest ? cloneEditableRequest(tab.baseRequest) : null,
     source_transaction_id: tab.sourceTransactionId || null,
     notice: tab.notice || "",
@@ -4437,6 +4630,7 @@ function snapshotWorkspaceState(options = {}) {
         custom_label: tab.customLabel || "",
         pinned: !!tab.pinned,
         opened_by: tab.openedBy || null, changed_by: tab.changedBy || null,
+        group: tab.group || "",
         ws_scheme: tab.wsScheme || "wss",
         ws_host: tab.wsHost || "",
         ws_port: tab.wsPort || defaultWsPortForScheme(tab.wsScheme),
@@ -4481,6 +4675,7 @@ function snapshotWorkspaceState(options = {}) {
       tabs: replayTabs.map((tab) => replayTabSnapshots.get(tab.id)),
       active_tab_id: state.activeReplayTabId,
       tab_sequence: state.replayTabSequence,
+      folded_groups: [...state.replayFoldedGroups],
     },
     fuzzer: snapshotFuzzerWorkspace(state),
   };
@@ -4496,6 +4691,14 @@ function snapshotFuzzerWorkspace(source) {
     notice: source.fuzzerNotice || "",
     request_text: source.fuzzerRequestText || "",
     payloads_text: source.fuzzerPayloadsText || "",
+    options: {
+      attack_type: source.fuzzerAttackType || "sniper",
+      url_encode: source.fuzzerUrlEncode !== false,
+      concurrency: source.fuzzerConcurrency || 4,
+      delay: source.fuzzerDelayText || "",
+      stop_match: source.fuzzerStopMatchText || "",
+      stop_regex: !!source.fuzzerStopRegex,
+    },
     attack_record_id: source.fuzzerAttackRecordId || source.fuzzerAttackRecord?.id || null,
   };
 }
@@ -4515,6 +4718,7 @@ function scheduleWorkspaceStateSave() {
     workspaceSaveTimer = null;
     flushQueuedWorkspaceStateSave().catch((error) => console.error(error));
   }, 250);
+  if (typeof agentController !== "undefined") agentController?.tabsChanged();
 }
 
 function scheduleWsTranscriptWorkspaceSave() {
@@ -4648,7 +4852,7 @@ async function runQueuedWorkspaceStateSaves(options = {}) {
           // A correction may arrive while the refused POST is in flight. It
           // still deserves its own save; only unchanged invalid data is stopped.
           if (workspaceSaveVersion !== version) continue;
-          showToast(`Workspace was not saved: ${error.message} Keep the app open and correct the draft before closing.`, "error", 10000);
+          showToast(`Workspace was not saved: ${error.message.replace(/[.\s]*$/, ".")} Keep the app open and correct the draft before closing.`, "error", 10000);
           throw error;
         }
         workspaceSaveTimer = window.setTimeout(() => {
@@ -5014,12 +5218,14 @@ async function drainWsReplayFramesBeforeHidden() {
   }
 }
 
-async function flushBeforeNativeClose() {
+// Saves what the window alone holds, and throws for what it cannot save. An
+// app that may stay open keeps its WebSocket connections.
+async function flushBeforeNativeClose({ closing = true } = {}) {
   await flushAllPendingAnnotations();
   await flushProxySettingsSaveBeforeClose();
   await flushSequenceDraft({ preserveSelection: true });
   syncReplayDraftsBeforeWorkspaceClose();
-  await flushWsReplayTabsBeforeClose();
+  if (closing) await flushWsReplayTabsBeforeClose();
   await flushWorkspaceState();
   window.clearTimeout(uiSettingsSaveTimer);
   uiSettingsSaveTimer = null;
@@ -5514,6 +5720,7 @@ function compactWorkspaceUnloadSnapshot(snapshot, options = {}) {
       tabs,
       active_tab_id: activeTabId,
       tab_sequence: replay.tab_sequence || state.replayTabSequence || 0,
+      folded_groups: replay.folded_groups || [],
     },
     keepalive: {
       replay_tabs_complete: !options.activeOnly && !replayTabIdFilter,
@@ -5612,6 +5819,7 @@ function compactWorkspaceUnloadReplayTab(tab, options = {}, liveTab = null) {
       custom_label: tab.custom_label || "",
       pinned: !!tab.pinned,
       opened_by: tab.opened_by || null, changed_by: tab.changed_by || null,
+      group: tab.group || "",
       ws_scheme: tab.ws_scheme || "wss",
       ws_host: tab.ws_host || "",
       ws_port: tab.ws_port || defaultWsPortForScheme(tab.ws_scheme),
@@ -5650,6 +5858,7 @@ function compactWorkspaceUnloadReplayTab(tab, options = {}, liveTab = null) {
     custom_label: tab.custom_label || "",
     pinned: !!tab.pinned,
     opened_by: tab.opened_by || null, changed_by: tab.changed_by || null,
+    group: tab.group || "",
     base_request: compactWorkspaceUnloadEditableRequest(tab.base_request, options),
     source_transaction_id: tab.source_transaction_id || null,
     notice: tab.notice || "",
@@ -5765,6 +5974,7 @@ function resetSessionScopedUiState() {
   state._historyRetentionEpoch = (state._historyRetentionEpoch || 0) + 1;
   state._historyRetentionEvents = null;
   state._historyDeletedIds = new Set();
+  state._historyNewestSequence = 0;
   state._historyRetentionClearedSelection = false;
   state._historyRetentionReconcile = false;
   workspaceLoaded = false;
@@ -5813,6 +6023,7 @@ function resetSessionScopedUiState() {
   state.interceptDetailGeneration = (state.interceptDetailGeneration || 0) + 1;
   state.responseInterceptDetailGeneration = (state.responseInterceptDetailGeneration || 0) + 1;
   state.interceptRules = [];
+  state.newInterceptRule = null;
   state.interceptDetailRead = null;
   state.responseInterceptDetailRead = null;
   state.selectedInterceptId = null;
@@ -5864,6 +6075,7 @@ function resetSessionScopedUiState() {
   state.targetSiteMap = [];
   if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.reset();
   resetOastUiState();
+  state.proxySettingsFilled = null;
   state.targetScopeDraft = "";
   state.targetScopeExcludeDraft = "";
   state.targetScopeDirty = false;
@@ -5875,6 +6087,8 @@ function resetSessionScopedUiState() {
   state.activeReplayTabId = null;
   state.replayTabSequence = 0;
   state.replayRenamingTabId = null;
+  state.replayFoldedGroups = [];
+  state.replaySelectedTabIds = [];
   state.fuzzerRunToken = (state.fuzzerRunToken || 0) + 1;
   state._fuzzerPayloadImportStatus = null;
   state.fuzzerRunning = false;
@@ -5889,6 +6103,7 @@ function resetSessionScopedUiState() {
   state.fuzzerNotice = "";
   state.fuzzerRequestText = "";
   state.fuzzerPayloadsText = "";
+  Object.assign(state, fuzzerDraftOptions());
   clearFuzzerAttackRecord();
   state._selectedFuzzerResultKey = null;
   state._fuzzerDetailRecord = null;
@@ -5957,6 +6172,9 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await loadSessions({ isCurrent });
       if (!isCurrent()) return false;
+      // The window names this session from here on, so what is typed to the agent
+      // is for it.
+      if (typeof agentController !== "undefined") agentController?.show(currentSessionId());
       try {
         await loadSettings(5, { isCurrent });
         if (!isCurrent()) return false;
@@ -5977,16 +6195,17 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
       state.workspaceLoadError = "Could not load session. Editing is unavailable.";
       renderFuzzer();
     }
+    // The session is on screen, so its stream and its agent are too.
+    if (isCurrent()) connectEvents();
     throw error;
   }
-  await loadTransactions(false);
-  if (!isCurrent()) return false;
   // Each of these reads its own part of the session, keeps its own owner and
   // renders its own panel. Read one after another they were most of a
   // switch's wait; together they take as long as the slowest. All of them
   // finish before a failure is reported, so one panel's error does not leave
   // the others showing the previous session.
   const results = await Promise.allSettled([
+    loadTransactions(false),
     loadIntercepts(false, { autoSwitch: false }),
     loadResponseIntercepts(false, { autoSwitch: false }),
     loadInterceptRules(),
@@ -5994,6 +6213,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
     loadEventLog(),
     loadMatchReplaceRules(),
     loadSequences(),
+    findRunningFuzzerAttack(),
     loadTargetSiteMap(true),
     state.activeTool === "proxy" && state.activeProxyTab === "oast" ? loadOastCallbacks() : null,
     refreshScannerQuickToggle(),
@@ -6397,11 +6617,13 @@ function isCurrentHistoryQuerySignature(querySignature) {
   return querySignature === historyQuerySignature();
 }
 
-function buildTransactionsPageUrl({ limit, offset = 0, beforeSequence = null, queryState = createHistoryQueryState() } = {}) {
+function buildTransactionsPageUrl({ limit, offset = 0, beforeSequence = null, afterSequence = null, queryState = createHistoryQueryState() } = {}) {
   const params = new URLSearchParams();
   params.set("limit", String(limit ?? HTTP_HISTORY_PAGE_SIZE));
   if (beforeSequence != null) {
     params.set("before_sequence", String(beforeSequence));
+  } else if (afterSequence != null) {
+    params.set("after_sequence", String(afterSequence));
   } else {
     params.set("offset", String(offset));
   }
@@ -6465,9 +6687,10 @@ async function fetchTransactionPage(offsetOrOptions = 0) {
   const queryState = options.queryState || createHistoryQueryState();
   const querySignature = options.querySignature || historyQuerySignature(queryState);
   const response = await fetch(buildTransactionsPageUrl({
-    limit: state.historyPaging.pageSize,
+    limit: options.limit ?? state.historyPaging.pageSize,
     offset: options.offset ?? 0,
     beforeSequence: options.beforeSequence ?? null,
+    afterSequence: options.afterSequence ?? null,
     queryState,
   }));
   if (!isCurrent()) return null;
@@ -6550,6 +6773,17 @@ function adjustHistoryPagingAfterLocalRemoval(removedCount = 1, options = {}) {
     : Math.max(state.items.length, (Number(paging.offset) || 0) - count);
 }
 
+// Where the server finds the rows of a scrolled list again. By number their
+// place is fixed; in another order it is counted from the start.
+function heldHistoryRange(held) {
+  if (!held) return { offset: 0 };
+  const range = { limit: Math.max(held.count, HTTP_HISTORY_PAGE_SIZE) };
+  if (!held.head) return { ...range, offset: 0 };
+  return canUseSequenceCursorForHistoryPaging()
+    ? { ...range, beforeSequence: sequenceCursorAfter(held.newest) }
+    : { ...range, offset: held.head };
+}
+
 async function loadTransactions(preserveSelection = true, options = {}) {
   _historyFullLoadInFlight += 1;
   try {
@@ -6557,6 +6791,12 @@ async function loadTransactions(preserveSelection = true, options = {}) {
     const querySignature = historyQuerySignature(queryState);
     const previousQuerySignature = state.historyPaging?.querySignature || "";
     const queryChanged = Boolean(previousQuerySignature) && previousQuerySignature !== querySignature;
+    // A reload of a list that is scrolled down reads the rows it holds again,
+    // and not the first page: that put the reader, and the selection, at the top.
+    let held = preserveSelection && !queryChanged && !options.resetScroll && state.items.length
+      && (state.historyPaging.trimmedHeadCount > 0 || state.items.length > state.historyPaging.pageSize)
+      ? { count: state.items.length, head: state.historyPaging.trimmedHeadCount, newest: state.items[0].sequence }
+      : null;
     clearHistoryBackfill();
     state.historyPaging = createHistoryPagingState();
     state.historyPaging.generation = ++_historyPagingGeneration;
@@ -6576,7 +6816,7 @@ async function loadTransactions(preserveSelection = true, options = {}) {
     try {
       while (true) {
         const annotationGeneration = state.historyPaging.annotationMutationGeneration || 0;
-        page = await fetchTransactionPage({ offset: 0, queryState, querySignature });
+        page = await fetchTransactionPage({ ...heldHistoryRange(held), queryState, querySignature });
         if (
           !page
           || state.historyPaging.generation !== generation
@@ -6584,6 +6824,12 @@ async function loadTransactions(preserveSelection = true, options = {}) {
           || !isCurrentHistoryQuerySignature(querySignature)
         ) {
           return;
+        }
+        // None of the held rows is left, as after a Scope change: start over at
+        // the newest. An empty list has nothing to scroll up to them from.
+        if (held?.head && !jsonArray(page.items).length) {
+          held = null;
+          continue;
         }
         // A completed annotation save is no longer in the pending overlay. Read
         // again so its values, filter membership, order, and counts stay current.
@@ -6611,13 +6857,15 @@ async function loadTransactions(preserveSelection = true, options = {}) {
 
     // Preserve in-flight annotation changes (optimistic updates)
     applyPendingAnnotationsToItems(freshItems);
+    if (held) holdHistoryScroll({ live: !held.head });
     state.items = freshItems;
     state._itemsVersion += 1;
     state.historyListError = "";
     // Pre-compute search haystacks and CONNECT count to avoid first-search latency
     precomputeItemIndexes();
     updateHistoryPagingCursor(freshItems);
-    state.historyPaging.offset = freshItems.length;
+    state.historyPaging.trimmedHeadCount = held?.head || 0;
+    state.historyPaging.offset = freshItems.length + (canUseSequenceCursorForHistoryPaging() ? 0 : held?.head || 0);
     state.historyPaging.total = page.total ?? freshItems.length;
     state.historyPaging.filteredTotal = page.filtered_total ?? null;
     state.historyPaging.hiddenConnectTotal = page.hidden_connect_total ?? null;
@@ -6846,11 +7094,11 @@ async function loadTransactionRecordById(id, sessionId = currentSessionId()) {
   return record;
 }
 
-function createTransactionRecordMenuTarget(id, sessionId = currentSessionId()) {
+function createTransactionRecordMenuTarget(id, sessionId = currentSessionId(), record = null) {
   const target = {
     id,
     sessionId,
-    record: state.selectedRecord?.id === id ? state.selectedRecord : null,
+    record: record || (state.selectedRecord?.id === id ? state.selectedRecord : null),
     loadPromise: null,
     loadError: null,
     clipboardSessionGeneration: state._recordClipboardSessionGeneration || 0,
@@ -7096,13 +7344,26 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
   const sessionId = currentSessionId();
   const id = record.id;
 
-  // Optimistic: remove from UI immediately
-  state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
-  state[q.recordKey] = null;
-  state[q.seedKey] = null;
-  state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
-  q.render();
-  updateInterceptQueueBadges();
+  const takeOffScreen = () => {
+    state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
+    if (state[q.selectedIdKey] === id) {
+      state[q.recordKey] = null;
+      state[q.seedKey] = null;
+      state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
+    }
+    q.render();
+    updateInterceptQueueBadges();
+  };
+  // The server can refuse an edit, and the text exists nowhere but in the
+  // editor: an edited message leaves the screen once the server has taken it.
+  // Anything else goes at once.
+  const edited = Boolean(bodyPayload?.edited);
+  if (edited) {
+    if (state.interceptEditSending === id) return;
+    state.interceptEditSending = id;
+  } else {
+    takeOffScreen();
+  }
 
   const errorMessage = `Failed to ${action} intercepted ${q.noun}.`;
   try {
@@ -7112,13 +7373,16 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     const response = await fetch(sessionWritePath(`${q.basePath}/${id}/${action}`, sessionId), fetchOpts);
     await requireOkResponse(response, errorMessage);
     if (sessionId !== currentSessionId()) return;
+    if (edited) takeOffScreen();
     await q.loadList(true);
     scheduleRefresh();
   } catch (e) {
     if (sessionId !== currentSessionId()) return;
     console.error(e);
     showToast(e?.message || errorMessage, "error");
-    await q.loadList(false).catch(console.error);
+    await q.loadList(edited).catch(console.error);
+  } finally {
+    if (edited) state.interceptEditSending = null;
   }
 }
 
@@ -7155,11 +7419,18 @@ function handleInterceptRuleError(error) {
 function renderInterceptRules() {
   const container = document.getElementById("interceptRulesList");
   if (!container) return;
-  const rules = state.interceptRules || [];
+  const rules = listedInterceptRules();
+  const play = trackMoves(container, ".intercept-rule-row", (row) => row.dataset.ruleId);
   if (!rules.length) {
     container.innerHTML = `<div class="intercept-rules-empty">No rules, so both requests and responses are held.</div>`;
     return;
   }
+  // A row being edited stays: another rule's change, a new read or a refused
+  // save must not drop what was typed in it.
+  const focused = document.activeElement;
+  const editing = [...container.querySelectorAll("[data-rule-id]")].filter((row) => row.querySelector('[data-field="scope"]'));
+  const noneOn = state.interceptRules?.length && !state.interceptRules.some((rule) => rule.enabled)
+    ? `<div class="intercept-rules-empty">No rule is on, so both requests and responses are held.</div>` : "";
   container.innerHTML = rules.map((rule, index) => {
     const methods = rule.method_filter?.length ? rule.method_filter.join(", ") : "Any";
     const host = rule.host_pattern || "*";
@@ -7177,40 +7448,40 @@ function renderInterceptRules() {
       <button class="secondary-action" type="button" data-rule-edit="${rule.id}" aria-label="Edit intercept rule ${index + 1}">Edit</button>
       <button class="intercept-rule-delete" type="button" data-rule-delete="${rule.id}" aria-label="Delete intercept rule ${index + 1}" title="Delete rule">&times;</button>
     </div>`;
-  }).join("");
+  }).join("") + noneOn;
+  for (const row of editing) {
+    container.querySelector(`[data-rule-id="${row.dataset.ruleId}"]`)?.replaceWith(row);
+    if (row.contains(focused)) focused.focus();
+  }
+  play();
 }
 
-async function addInterceptRule() {
-  const sessionId = currentSessionId();
-  const rule = {
-    id: generateUuid(),
-    enabled: false,
-    scope: "request",
-    host_pattern: "",
-    path_pattern: "",
-    method_filter: [],
-  };
-  const response = await fetch(sessionWritePath("/api/intercept-rules", sessionId), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(rule),
-  });
-  await requireOkResponse(response, "Failed to add intercept rule.");
-  if (sessionId !== currentSessionId()) {
-    return;
+// The session's rules, and the one being added. That one is only here until it
+// is saved: with a rule in the list Intercept holds what the rules match, so an
+// empty one saved at once would change what is held while it is typed.
+function listedInterceptRules() {
+  return [...(state.interceptRules || []), ...(state.newInterceptRule ? [state.newInterceptRule] : [])];
+}
+
+function addInterceptRule() {
+  if (!state.newInterceptRule) {
+    state.newInterceptRule = { id: generateUuid(), enabled: true, scope: "request" };
+    renderInterceptRules();
+    editInterceptRule(state.newInterceptRule.id);
   }
-  await loadInterceptRules();
-  editInterceptRule(rule.id);
+  document.getElementById("interceptRulesList")
+    .querySelector(`[data-rule-id="${state.newInterceptRule.id}"]`)?.querySelector('[data-field="scope"]')?.focus();
 }
 
 function editInterceptRule(ruleId, { focusScope = false } = {}) {
-  const rule = (state.interceptRules || []).find((r) => r.id === ruleId);
+  const rules = listedInterceptRules();
+  const rule = rules.find((r) => r.id === ruleId);
   if (!rule) return;
   const container = document.getElementById("interceptRulesList");
   const row = container.querySelector(`[data-rule-id="${ruleId}"]`);
   if (!row) return;
   const scope = rule.scope || "request";
-  const context = `intercept rule ${state.interceptRules.indexOf(rule) + 1}`;
+  const context = `intercept rule ${rules.indexOf(rule) + 1}`;
   row.innerHTML = `
     <label class="intercept-rule-toggle"><input type="checkbox" ${rule.enabled ? "checked" : ""} data-rule-toggle="${rule.id}" aria-label="Enable ${context}" /></label>
     <select class="intercept-rule-input intercept-rule-scope-select" data-field="scope" aria-label="Direction for ${context}">
@@ -7227,12 +7498,22 @@ function editInterceptRule(ruleId, { focusScope = false } = {}) {
   if (focusScope) row.querySelector('[data-field="scope"]')?.focus();
 }
 
+// Without saving. No redraw does it: one for another rule keeps this row open.
+function closeInterceptRuleEdit(row) {
+  const { ruleId } = row.dataset;
+  const added = state.newInterceptRule?.id === ruleId;
+  if (added) state.newInterceptRule = null;
+  delete row.dataset.ruleId;
+  renderInterceptRules();
+  document.querySelector(added ? "#addInterceptRuleButton" : `#interceptRulesList [data-rule-edit="${ruleId}"]`)?.focus();
+}
+
 async function saveInterceptRuleFromRow(ruleId) {
   const sessionId = currentSessionId();
   const container = document.getElementById("interceptRulesList");
   const row = container.querySelector(`[data-rule-id="${ruleId}"]`);
   if (!row) return;
-  const rule = (state.interceptRules || []).find((r) => r.id === ruleId);
+  const rule = listedInterceptRules().find((r) => r.id === ruleId);
   if (!rule) return;
   const methodInput = row.querySelector('[data-field="method_filter"]');
   const hostInput = row.querySelector('[data-field="host_pattern"]');
@@ -7256,6 +7537,9 @@ async function saveInterceptRuleFromRow(ruleId) {
   if (sessionId !== currentSessionId()) {
     return;
   }
+  // Saved: the redraw shows the rule instead of keeping this row open.
+  if (state.newInterceptRule?.id === ruleId) state.newInterceptRule = null;
+  delete row.dataset.ruleId;
   await loadInterceptRules();
 }
 
@@ -8595,6 +8879,7 @@ async function loadMatchReplaceRules() {
   const owner = getMatchReplaceSaveOwner();
   const saveToken = state.matchReplaceSaveToken || 0;
   const acknowledgedToken = owner.acknowledgedToken;
+  const draftVersion = state.matchReplaceDraftVersion || 0;
   if (owner.pendingWriteCount) return;
   if (state.matchReplaceDirty && state.matchReplaceEditorSessionId === sessionId) {
     return;
@@ -8603,7 +8888,8 @@ async function loadMatchReplaceRules() {
   await requireOkResponse(response, "Failed to load match-replace rules.");
   const rules = jsonArray(await response.json());
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration
-    || saveToken !== (state.matchReplaceSaveToken || 0) || acknowledgedToken !== owner.acknowledgedToken) {
+    || saveToken !== (state.matchReplaceSaveToken || 0) || acknowledgedToken !== owner.acknowledgedToken
+    || draftVersion !== (state.matchReplaceDraftVersion || 0)) {
     return;
   }
   if (state.matchReplaceDirty && state.matchReplaceEditorSessionId === sessionId) {
@@ -8617,6 +8903,49 @@ async function loadMatchReplaceRules() {
   state.matchReplaceDirty = false;
   state.matchReplaceEditorSessionId = sessionId;
   renderMatchReplaceRules();
+}
+
+// sniper-cli, an agent or another window saved rules while Replace shows them.
+// An edit or a new rule here stays: its save is refused, and reads them then.
+function followMatchReplaceChange(event) {
+  if (state.activeTool !== "proxy" || state.activeProxyTab !== "replace") return;
+  // "Rules applied" has the same source, for each request a rule changes.
+  if (!String(event.data).includes('"Rules updated"') || untouchedNewMatchReplaceRule()) return;
+  loadMatchReplaceRules().catch((error) => console.error(error));
+}
+
+// After a refused save: reads the rules again, puts what is not saved yet on top
+// and says so. False where the refusal had another reason than newer rules.
+async function adoptNewerMatchReplaceRules(response, write) {
+  if (response.status !== 409) return false;
+  // A later save of this window holds this change too, and speaks for both.
+  if (write.token !== state.matchReplaceSaveToken) return true;
+  if (!matchReplaceWriteIsCurrent(write)) return false;
+  const read = await fetch(sessionQueryPath("/api/match-replace", write.owner.sessionId));
+  if (!read.ok) return false;
+  const rules = jsonArray(await read.json());
+  // Another refused save of this window has read them already.
+  if (!matchReplaceWriteIsCurrent(write)) return true;
+  const before = state.matchReplaceSavedRules;
+  if (JSON.stringify(rules) === JSON.stringify(before)) return false;
+  const edits = state.matchReplaceRules.filter((rule) => matchReplaceRuleUnsaved(rule, before));
+  const merged = rules.map((rule) => {
+    const edit = edits.find((item) => item.id === rule.id) || {};
+    const saved = before.find((item) => item.id === rule.id) || {};
+    return { ...rule, ...Object.fromEntries(Object.entries(edit)
+      .filter(([field, value]) => (value ?? null) !== (saved[field] ?? null))) };
+  });
+  state.matchReplaceRules = [...edits.filter((edit) => !rules.some((rule) => rule.id === edit.id)), ...merged];
+  state.matchReplaceSavedRules = rules;
+  // A later switch must not go by the list that the refused saves were made of.
+  state.matchReplaceSaveOwner = null;
+  state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
+  state.matchReplaceDirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
+  state.matchReplaceEditorSessionId = write.owner.sessionId;
+  if (!getSelectedMatchReplaceRule()) state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
+  renderMatchReplaceRules();
+  showToast("The rules changed elsewhere, so nothing was saved. Review them and try again.", "error", 7000);
+  return true;
 }
 
 async function saveMatchReplaceRules(options = {}) {
@@ -8637,8 +8966,9 @@ async function saveMatchReplaceRules(options = {}) {
     const response = await fetch(sessionWritePath("/api/match-replace", sessionId, options), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId, rules: payload }),
+      body: JSON.stringify({ session_id: sessionId, rules: payload, expected_rules: write.expected }),
     });
+    if (sessionId === currentSessionId() && await adoptNewerMatchReplaceRules(response, write)) return false;
     await requireOkResponse(response, "Failed to save match-replace rules.");
     const rules = jsonArray(await response.json());
     if (sessionId !== currentSessionId() || !matchReplaceWriteIsCurrent(write)) return false;
@@ -8716,6 +9046,9 @@ async function loadTargetSiteMap(forceScopeSync = false, saveContext = null) {
   // The legacy Paths projection is unbounded and carries raw paths. Load it only
   // for Scope, where it is shown, never for the Map tool.
   const loadPaths = state.activeTool === "target";
+  // They can be megabytes, asked for every 1.2 seconds: the tag the ones on
+  // screen came with lets the server answer that they are unchanged.
+  const held = state._targetSiteMapTag?.map === state.targetSiteMap ? state._targetSiteMapTag : null;
   const writes = state._runtimeWrites || 0;
   const readVersion = state._runtimeReadVersion = (state._runtimeReadVersion || 0) + 1;
   const editorDraft = {
@@ -8742,12 +9075,14 @@ async function loadTargetSiteMap(forceScopeSync = false, saveContext = null) {
   try {
     const [runtimeResponse, siteMapResponse] = await Promise.all([
       fetch(sessionQueryPath("/api/runtime", sessionId)),
-      loadPaths ? fetch(sessionQueryPath("/api/target/site-map", sessionId)) : null,
+      loadPaths ? fetch(sessionQueryPath("/api/target/site-map", sessionId),
+        held ? { cache: "no-store", headers: { "if-none-match": held.tag } } : undefined) : null,
     ]);
     await requireOkResponse(runtimeResponse, "Failed to load runtime settings.");
-    if (siteMapResponse) await requireOkResponse(siteMapResponse, "Failed to load target site map.");
+    const unchanged = held && siteMapResponse?.status === 304;
+    if (siteMapResponse && !unchanged) await requireOkResponse(siteMapResponse, "Failed to load target site map.");
     const runtime = await runtimeResponse.json();
-    const siteMap = siteMapResponse ? jsonArray(await siteMapResponse.json()) : null;
+    const siteMap = unchanged ? held.map : siteMapResponse ? jsonArray(await siteMapResponse.json()) : null;
     if (!ownsRead()) return false;
     // Reject the whole compound result: old paths carry old scope badges.
     // This is a successful no-op, not a failed acknowledged scope save.
@@ -8759,6 +9094,10 @@ async function loadTargetSiteMap(forceScopeSync = false, saveContext = null) {
     state.runtime = runtime;
     if (state.httpCaptureUnconfirmedSessions?.has(sessionId)) syncHttpCapturePill({ confirmed: true });
     if (siteMap) state.targetSiteMap = siteMap;
+    if (siteMap && !unchanged) {
+      const tag = siteMapResponse.headers?.get("etag");
+      state._targetSiteMapTag = tag ? { map: siteMap, tag } : null;
+    }
     if (typeof targetServiceMapController !== "undefined" && state.activeTool === "map") {
       targetServiceMapController?.refresh();
     }
@@ -8831,6 +9170,9 @@ async function pollAuxiliaryData() {
     tasks.push(loadHistoryRetentionSettings());
   }
 
+  // A session that did not receive was refused its setting. Ask afresh once it does.
+  if (state.upstreamPeerSettings?.refused && !state.upstreamPeerSettings.dirty
+    && sessionFeed(currentSessionId()).kind !== "none") state.upstreamPeerSettings = null;
   if (state.activeTool === "proxy" && state.activeProxyTab === "proxy-settings"
     && !state.upstreamPeerSettings?.loading && !state.upstreamPeerSettings?.saving
     && !state.upstreamPeerSettings?.uncertain && !state.upstreamPeerSettings?.writeConflict
@@ -8854,12 +9196,12 @@ async function pollAuxiliaryData() {
   }
 
   if (state.activeTool === "proxy" && state.activeProxyTab === "findings") {
-    tasks.push(loadFindings());
+    tasks.push(pollFindings());
   } else if (shouldPollFindingsBadge(now)) {
     // HTTP history only needs the list when findings arrive, so its fallback
     // read keeps the badge's slow pace rather than Findings' every tick.
     const marksHistory = state.activeTool === "proxy" && state.activeProxyTab === "http-history" && state.httpShowFindings;
-    tasks.push(marksHistory ? loadFindings() : updateFindingsBadgeOnly());
+    tasks.push(marksHistory ? pollFindings() : updateFindingsBadgeOnly());
   }
 
   if (state.activeTool === "proxy" && state.activeProxyTab === "oast") {
@@ -9064,6 +9406,7 @@ function connectEvents() {
   const ownsHistoryEvents = () => eventSource === eventStreamOwner
     && eventWorkspaceGeneration === workspaceStateGeneration && eventSessionId === currentSessionId();
   targetServiceMapEventStreamReady = () => ownsHistoryEvents() && eventStreamOwner.readyState === 1;
+  if (typeof agentController !== "undefined") agentController?.show(eventSessionId);
   let openedOnce = false;
 
   eventSource.onopen = () => {
@@ -9072,6 +9415,7 @@ function connectEvents() {
     // reuse low sequence values, so retire the previous stream's boundary.
     state._historyRetentionEvents = null;
     state._historyDeletedIds = new Set();
+    state._historyNewestSequence = 0;
     // A deletion may fall between the initial page and subscription, or while
     // disconnected. Reconcile even if the server cannot replay deleted IDs.
     invalidateHistoryAfterEventGap();
@@ -9105,6 +9449,15 @@ function connectEvents() {
     }
   });
 
+  eventSource.addEventListener("agent", (event) => {
+    if (ownsHistoryEvents()) agentController?.apply(JSON.parse(event.data));
+  });
+
+  // The callbacks themselves are read in their own tab alone.
+  eventSource.addEventListener("oast", (event) => {
+    if (ownsHistoryEvents()) updateOastBadge(Number(event.data));
+  });
+
   eventSource.addEventListener("retention_deleted", (event) => {
     if (!ownsHistoryEvents()) return;
     if (!applyHistoryRetentionDeletedEvent(event, eventSessionId)) scheduleRefresh();
@@ -9121,6 +9474,7 @@ function connectEvents() {
     if (eventSessionId !== currentSessionId()) {
       return;
     }
+    followMatchReplaceChange(event);
     if (state.activeTool === "logger") {
       if (!applyEventLogEvent(event)) {
         loadEventLog().catch((error) => console.error(error));
@@ -9215,6 +9569,7 @@ function resetHistoryScrollPosition() {
   if (shell) {
     shell.scrollTop = 0;
   }
+  state._historyScrollAnchor = null;
 }
 
 function consumeHistoryLoadOptions() {
@@ -9266,7 +9621,7 @@ function clearHttpHistoryLoadedRowsForPendingQuery() {
   renderHistory();
 }
 
-function mergeHistoryItems(items, { prepend = false, live = false } = {}) {
+function mergeHistoryItems(items, { prepend = false, live = false, background = false } = {}) {
   applyPendingAnnotationsToItems(items);
   const newItems = [];
   const seen = new Set();
@@ -9281,7 +9636,11 @@ function mergeHistoryItems(items, { prepend = false, live = false } = {}) {
   if (!newItems.length) return 0;
 
   if (prepend) {
+    holdHistoryScroll({ live });
+    // A change to an older request can list it for the first time.
+    const between = canUseSequenceCursorForHistoryPaging() && newItems.at(-1).sequence < state.items[0]?.sequence;
     state.items = newItems.concat(state.items);
+    if (between) state.items.sort((left, right) => compareHistorySequence(right, left));
   } else {
     state.items.push(...newItems);
   }
@@ -9289,14 +9648,26 @@ function mergeHistoryItems(items, { prepend = false, live = false } = {}) {
   if (state.historyPaging) {
     state.historyPaging._trimmedTailOnLastMerge = false;
   }
-  trimHistoryCache(prepend ? "recent" : "older", { live });
+  trimHistoryCache(prepend ? "recent" : "older", { keepSelection: live || background });
   rebuildHistoryItemIndex();
   state._itemsVersion += 1;
   invalidateVisibleEntriesCache();
   return newItems.length;
 }
 
-function replaceHistoryItemsForGap(items, { live = false } = {}) {
+// Rows are about to come in above the ones on screen. The next render puts the
+// row at the top of the view back where it is, so nothing moves under the reader
+// or the pointer. At the top of the list, live rows show as they come in.
+function holdHistoryScroll({ live = false } = {}) {
+  const shell = els.historyTable?.closest(".history-table-shell");
+  if (!shell || state._historyScrollAnchor) return;
+  const rowHeight = measuredHistoryRowHeight || HISTORY_ROW_HEIGHT;
+  const index = Math.floor(shell.scrollTop / rowHeight);
+  const id = live && index === 0 ? null : state._historyEntries?.[index]?.item.id;
+  if (id) state._historyScrollAnchor = { id, offset: shell.scrollTop - index * rowHeight };
+}
+
+function replaceHistoryItemsForGap(items, { live = false, newer = false } = {}) {
   applyPendingAnnotationsToItems(items);
   const seen = new Set();
   const freshItems = [];
@@ -9312,15 +9683,15 @@ function replaceHistoryItemsForGap(items, { live = false } = {}) {
   state.items = freshItems;
   state._connectCount = connectCount;
   if (state.historyPaging) {
-    // Replacing from server offset 0 re-anchors the loaded window at the newest
-    // row, so any previously trimmed head rows no longer precede state.items[0].
-    state.historyPaging.trimmedHeadCount = 0;
+    // Rows from server offset 0 start at the newest, so none precede them. How
+    // many precede others is not known; the read upwards ends when none are left.
+    state.historyPaging.trimmedHeadCount = newer ? 1 : 0;
   }
   rebuildHistoryItemIndex();
   state._itemsVersion += 1;
   invalidateVisibleEntriesCache();
   if (live) {
-    keepLiveEvictedSelection();
+    keepEvictedSelection(true);
   } else {
     moveHistorySelectionIfMissing("first");
   }
@@ -9328,7 +9699,7 @@ function replaceHistoryItemsForGap(items, { live = false } = {}) {
   return freshItems.length;
 }
 
-function trimHistoryCache(prefer = "recent", { live = false } = {}) {
+function trimHistoryCache(prefer = "recent", { keepSelection = false } = {}) {
   const overflow = state.items.length - HTTP_HISTORY_MAX_LOADED_ITEMS;
   if (overflow <= 0) {
     refreshHistoryPagingCursorFromItems();
@@ -9349,13 +9720,12 @@ function trimHistoryCache(prefer = "recent", { live = false } = {}) {
   }
 
   state._connectCount = state.items.reduce((count, item) => count + (item.method === "CONNECT" ? 1 : 0), 0);
-  // Live capture evicts rows nobody touched. Moving the selection for it swapped
-  // the inspector to a record the person never chose and scrolled the list to it,
-  // and once the replacement sat at the edge being trimmed, it happened again on
-  // every request. Paging, including the backfill an arrow key at the last loaded
-  // row sets off, keeps the fallback: that is how the key lands on the next row.
-  if (live) {
-    keepLiveEvictedSelection();
+  // Live capture and scrolling evict rows nobody touched. Moving the selection for
+  // it swapped the inspector to a record the person never chose and scrolled the
+  // list to it, and once the replacement sat at the edge being trimmed, it happened
+  // again on every request. A page an arrow key asked for keeps the fallback.
+  if (keepSelection) {
+    keepEvictedSelection(prefer === "recent");
   } else {
     reconcileHistorySelectionAfterTrim(removed, prefer === "older" ? "first" : "last");
   }
@@ -9363,12 +9733,12 @@ function trimHistoryCache(prefer = "recent", { live = false } = {}) {
   return removed.length;
 }
 
-// Live capture pushed the selected record out of the loaded rows. It still
-// exists, so it stays selected and the inspector keeps showing it; this notes that
-// it now sits just past the last loaded row, which is where arrow keys resume.
-function keepLiveEvictedSelection() {
+// The selected record was pushed out of the loaded rows. It still exists, so it
+// stays selected and the inspector keeps showing it; this notes whether it now sits
+// just past the last loaded row, which is where arrow keys resume.
+function keepEvictedSelection(pastEnd) {
   if (state.selectedId && !state.items.some((item) => item.id === state.selectedId)) {
-    state._selectionPastEndId = state.selectedId;
+    state._selectionPastEndId = pastEnd ? state.selectedId : null;
   }
 }
 
@@ -9438,7 +9808,7 @@ async function loadMoreTransactions({ background = false } = {}) {
     }
     const pageItems = jsonArray(page.items);
     updateHistoryPagingCursor(pageItems);
-    const added = mergeHistoryItems(pageItems);
+    const added = mergeHistoryItems(pageItems, { background });
     const hadMore = paging.hasMore;
     paging.offset = canUseSequenceCursorForHistoryPaging()
       ? state.items.length
@@ -9485,10 +9855,16 @@ async function loadNewerTransactions({ background = false } = {}) {
   try {
     let page;
     let newerOffset;
+    let afterSequence;
     while (true) {
       const removalGeneration = paging.localRemovalGeneration || 0;
       newerOffset = Math.max(0, paging.trimmedHeadCount - paging.pageSize);
-      page = await fetchTransactionPage({ offset: newerOffset, queryState, querySignature });
+      afterSequence = usesSequenceCursor ? state.items[0]?.sequence : null;
+      page = await fetchTransactionPage({
+        ...(afterSequence == null ? { offset: newerOffset } : { afterSequence }),
+        queryState,
+        querySignature,
+      });
       if (
         !page
         || state.historyPaging !== paging
@@ -9502,19 +9878,21 @@ async function loadNewerTransactions({ background = false } = {}) {
       if (removalGeneration === (paging.localRemovalGeneration || 0)) break;
     }
     const pageItems = jsonArray(page.items);
-    const added = mergeHistoryItems(pageItems, { prepend: true });
-    if (usesSequenceCursor) {
-      paging.trimmedHeadCount = Math.max(0, paging.trimmedHeadCount - pageItems.length);
+    const added = mergeHistoryItems(pageItems, { prepend: true, background });
+    if (afterSequence != null) {
+      // Only the server knows if any are left: a filter can match other rows
+      // there than here.
+      paging.trimmedHeadCount = page.has_more ? Math.max(1, paging.trimmedHeadCount - pageItems.length) : 0;
       paging.offset = state.items.length;
     } else {
       paging.trimmedHeadCount = newerOffset;
-      paging.offset = paging.trimmedHeadCount + state.items.length;
+      paging.offset = state.items.length + (usesSequenceCursor ? 0 : newerOffset);
+      paging.hasMore = Boolean(page.has_more) || paging.trimmedTailCount > 0;
+      paging.fullyLoaded = !paging.hasMore;
     }
     paging.total = page.total ?? paging.total;
     paging.filteredTotal = page.filtered_total ?? paging.filteredTotal;
     if (page.hidden_connect_total != null) paging.hiddenConnectTotal = page.hidden_connect_total;
-    paging.hasMore = Boolean(page.has_more) || paging.trimmedTailCount > 0;
-    paging.fullyLoaded = !paging.hasMore;
     if (added || !background) {
       shouldRenderAfterLoad = true;
     }
@@ -9604,7 +9982,7 @@ function applyTransactionDeltaEvent(event, sessionId = currentSessionId()) {
     state.historyDirty = true;
     return true;
   }
-  if (!canMergeRecentTransactions() || _searchActiveUntil > Date.now()) {
+  if (!canMergeRecentTransactions()) {
     return false;
   }
 
@@ -9644,15 +10022,25 @@ function flushTransactionDeltas() {
     scheduleTransactionDeltaFlush();
     return;
   }
-  const pending = _pendingTransactionSummaries.splice(0);
+  let pending = _pendingTransactionSummaries.splice(0);
+  // A page being read was asked for by the rows listed now, and one added before
+  // it arrives would leave a gap beside it. A listed row that changes does not
+  // wait: when it no longer matches, the page is read again.
+  if (state.historyPaging?.loading) {
+    _pendingTransactionSummaries.push(...pending.filter(({ summary }) => !getHistoryItem(summary?.id)));
+    pending = pending.filter(({ summary }) => getHistoryItem(summary?.id));
+    if (_pendingTransactionSummaries.length) scheduleTransactionDeltaFlush();
+    if (!pending.length) return;
+  }
   if (!isHttpHistoryVisible()) {
     state.historyDirty = true;
     return;
   }
-  if (!canMergeRecentTransactions() || _searchActiveUntil > Date.now()) {
+  if (!canMergeRecentTransactions()) {
     scheduleIncrementalRefresh();
     return;
   }
+  const typing = _searchActiveUntil > Date.now();
 
   // Only the newest summary per record counts: a streamed response is listed when
   // it starts and changes when its body finishes, often within one flush.
@@ -9661,6 +10049,8 @@ function flushTransactionDeltas() {
     if (summary?.id && !state._historyDeletedIds?.has(summary.id)) latest.set(summary.id, summary);
   }
   const fresh = [];
+  const placed = [];
+  const newest = Math.max(state._historyNewestSequence || 0, state.items[0]?.sequence || 0);
   let totalAdded = 0;
   let hiddenConnectAdded = 0;
   let updated = 0;
@@ -9670,10 +10060,26 @@ function flushTransactionDeltas() {
     const existing = getHistoryItem(summary.id);
     if (existing) {
       applyLiveSummaryUpdate(existing, summary);
-      if (!summaryMatchesActiveHistoryFilters(existing)) removed.push(existing);
+      if (!typing && !summaryMatchesActiveHistoryFilters(existing)) removed.push(existing);
       updated += 1;
       continue;
     }
+    // New rows wait for the search to settle. A change to a listed one cannot:
+    // it is told once, and the reads that follow leave listed rows as they are.
+    if (typing) {
+      scheduleIncrementalRefresh();
+      continue;
+    }
+    // A change to a request is told as a new one is. One that is not listed did
+    // not match, or is on a page not read yet; the next read brings the counts.
+    if (summary.sequence <= newest) {
+      scheduleIncrementalRefresh();
+      const read = (!state.historyPaging?.hasMore || summary.sequence > state.items.at(-1)?.sequence)
+        && (!(state.historyPaging?.trimmedHeadCount > 0) || summary.sequence < state.items[0]?.sequence);
+      if (read && summaryMatchesActiveHistoryFilters(summary)) placed.push(summary);
+      continue;
+    }
+    state._historyNewestSequence = Math.max(state._historyNewestSequence || 0, summary.sequence || 0);
     totalAdded += 1;
     if (String(summary.method || "").toUpperCase() === "CONNECT") {
       if (summaryMatchesActiveHistoryFilters(summary, { includeConnect: true })) hiddenConnectAdded += 1;
@@ -9683,12 +10089,10 @@ function flushTransactionDeltas() {
     fresh.push(summary);
   }
 
-  if (fresh.length && state.historyPaging?.trimmedHeadCount > 0 && canUseSequenceCursorForHistoryPaging()) {
-    scheduleIncrementalRefresh();
-    fresh.length = 0;
-    totalAdded = 0;
-    hiddenConnectAdded = 0;
-  }
+  // The rows on screen are older ones, and more than these are missing between.
+  // Count them; scrolling up reads them.
+  const above = state.historyPaging?.trimmedHeadCount > 0 ? fresh.splice(0).length : 0;
+  if (above) state.historyPaging.trimmedHeadCount += above;
 
   if (removed.length) {
     const inputs = typeof document === "undefined" ? [] : document.querySelectorAll("input.note-inline-input");
@@ -9716,12 +10120,13 @@ function flushTransactionDeltas() {
     }
   }
 
+  fresh.push(...placed);
   fresh.sort((a, b) => Number(b.sequence ?? 0) - Number(a.sequence ?? 0));
   const added = mergeHistoryItems(fresh, { prepend: true, live: true });
   if (state.historyPaging) {
     state.historyPaging.total += totalAdded;
     if (isKnownCount(state.historyPaging.filteredTotal)) {
-      state.historyPaging.filteredTotal += added;
+      state.historyPaging.filteredTotal += added + above;
     }
     if (isKnownCount(state.historyPaging.hiddenConnectTotal)) {
       state.historyPaging.hiddenConnectTotal += hiddenConnectAdded;
@@ -9747,20 +10152,29 @@ function flushTransactionDeltas() {
 
 // A summary for a row already listed means its record changed after it was
 // listed, most often a streamed response finishing. Dropping it left the row on
-// "0 B" and the streaming note for good. Only the record's own fields are taken:
-// annotations have their own save and acknowledgement path, which an event
-// racing an edit must not undo. A cleared field is omitted from a summary rather
-// than sent as null, so the system-note preview is reset, not merged.
+// "0 B" and the streaming note for good. A tag and a note come with it when they
+// are newer, from the CLI, the agent or another window; an edit of them under way
+// here has its own save and acknowledgement, which an event must not undo. A
+// cleared field is omitted from a summary rather than sent as null, so these are
+// reset, not merged.
 function applyLiveSummaryUpdate(item, summary) {
   const {
-    color_tag: _colorTag,
-    has_user_note: _hasUserNote,
-    annotation_revision: _annotationRevision,
+    color_tag: colorTag,
+    has_user_note: hasUserNote,
+    annotation_revision: annotationRevision,
     note_preview: notePreview,
     header_search_text: headerSearchText,
     ...record
   } = summary;
   Object.assign(item, record);
+  if (annotationRevision > (item.annotation_revision || 0)
+    && !state._pendingAnnotations?.has(item.id) && !state._annotationInFlight?.has(item.id)) {
+    observeAnnotationRevision(summary);
+    Object.assign(item, {
+      color_tag: colorTag ?? null, has_user_note: Boolean(hasUserNote),
+      note_preview: notePreview ?? null, annotation_revision: annotationRevision,
+    });
+  }
   if (!item.has_user_note) item.note_preview = notePreview ?? null;
   // Absent when the subscriber did not ask for header text, not only when empty.
   if (headerSearchText) item.header_search_text = headerSearchText;
@@ -9979,6 +10393,14 @@ function scheduleIncrementalRefresh() {
       ) {
         return;
       }
+      if (state.historyPaging.trimmedHeadCount > 0 && canUseSequenceCursorForHistoryPaging()) {
+        // The rows on screen are older ones, and these are not next to them.
+        if (page.total != null && page.total !== state.historyPaging.total) {
+          state.historyPaging.total = page.total;
+          renderHistory();
+        }
+        return;
+      }
       const recent = jsonArray(page.items);
       const previousTotal = state.historyPaging?.total;
       const previousFilteredTotal = state.historyPaging?.filteredTotal;
@@ -10106,6 +10528,7 @@ function renderToolPanels() {
   }
 
   if (sequenceVisible) {
+    openFirstSequence();
     renderSequencePanel();
     return;
   }
@@ -10424,7 +10847,7 @@ function renderDashboard({ selectedRow = null } = {}) {
         + `${more(overview.scope.length, overview.scope_count)}</div>`
       : "";
     const excludedBody = (overview.excluded_scope || []).length
-      ? `<p class="dashboard-dim">Excluded: ${escapeHtml(overview.excluded_scope.join(", "))}${more(overview.excluded_scope.length, overview.excluded_scope_count)}</p>`
+      ? `<p class="dashboard-dim">Out of scope: ${escapeHtml(overview.excluded_scope.join(", "))}${more(overview.excluded_scope.length, overview.excluded_scope_count)}</p>`
       : "";
     const kept = [
       overview.marked_requests ? `${Number(overview.marked_requests).toLocaleString()} marked in HTTP history` : "",
@@ -10440,15 +10863,13 @@ function renderDashboard({ selectedRow = null } = {}) {
     const findingBadges = SEVERITIES.filter((name) => overview.findings?.[name])
       .map((name) => `<span class="dashboard-severity"><span class="severity-badge severity-${name}">${severityLabel(name)}</span>${Number(overview.findings[name]).toLocaleString()}</span>`)
       .join("");
-    // Its TCP history is in Capture, once the session is the one on screen.
-    const tcpWhere = session.id === state.activeSession?.id ? "Capture → TCP" : "Open this session, then Capture → TCP";
     const sections = [
       section("Scope", scopeBody + excludedBody),
       section("Hosts", list((overview.top_hosts || []).map((entry) => `${escapeHtml(entry.host)} <span class="dashboard-dim">${Number(entry.requests).toLocaleString()}</span>`))),
       section("Marked and kept", list(kept)),
       section("TCP", session.tcp_connection_count > 0
-        ? `<p>${Number(session.tcp_connection_count).toLocaleString()} retained connection${session.tcp_connection_count === 1 ? "" : "s"} · ${tcpWhere}.</p>`
-        : session.tcp_connection_count === null ? `<p class="dashboard-dim">History count unavailable. ${tcpWhere} to inspect.</p>` : ""),
+        ? `<p>${Number(session.tcp_connection_count).toLocaleString()} connection${session.tcp_connection_count === 1 ? "" : "s"}</p>`
+        : session.tcp_connection_count === null ? '<p class="dashboard-dim">Count unavailable</p>' : ""),
       section("Scans", list(scans) + (overview.activity_count > scans.length ? `<p class="dashboard-dim">${more(scans.length, overview.activity_count).trim()} earlier</p>` : "")),
       section("Findings", findingBadges ? `<div class="dashboard-severities">${findingBadges}</div>` : ""),
     ].join("");
@@ -10473,8 +10894,8 @@ function renderDashboard({ selectedRow = null } = {}) {
     const tcp = Number(shown?.tcp_connection_count) || 0;
     els.sessionOverviewTiles.innerHTML = shown ? [
       tile("Requests", formatCappedCount(shown.request_count),
-        [websockets ? `and ${websockets.toLocaleString()} WebSocket session${websockets === 1 ? "" : "s"}` : "",
-          tcp ? `${tcp.toLocaleString()} TCP connection${tcp === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")),
+        [websockets ? `${websockets.toLocaleString()} WebSocket` : "",
+          tcp ? `${tcp.toLocaleString()} TCP` : ""].filter(Boolean).join(" · ")),
       tile("Findings", sessionFindingCount(shown).toLocaleString(), severityLine(shown.overview?.findings)),
       tile("Last HTTP capture", shown.overview?.last_captured_at ? escapeHtml(formatTimestamp(shown.overview.last_captured_at)) : "None yet"),
       tile("On disk", formatSize(shown.storage_bytes)),
@@ -10525,8 +10946,8 @@ function renderDashboard({ selectedRow = null } = {}) {
   els.dashboardTiles.innerHTML = sessionCount ? [
     tile("On disk", formatSize(totals.bytes), `${sessionCount} session${sessionCount === 1 ? "" : "s"}`),
     tile("Requests", totals.requests.toLocaleString(),
-      [totals.websockets ? `and ${totals.websockets.toLocaleString()} WebSocket session${totals.websockets === 1 ? "" : "s"}` : "",
-        totals.tcp || totals.tcpUnknown ? `${totals.tcp.toLocaleString()}${totals.tcpUnknown ? "+" : ""} TCP connections${totals.tcpUnknown ? " · some unavailable" : ""}` : ""].filter(Boolean).join(" · ")),
+      [totals.websockets ? `${totals.websockets.toLocaleString()} WebSocket` : "",
+        totals.tcp || totals.tcpUnknown ? `${totals.tcp.toLocaleString()}${totals.tcpUnknown ? "+" : ""} TCP${totals.tcpUnknown ? " · some unavailable" : ""}` : ""].filter(Boolean).join(" · ")),
     tile("Findings", findingTotal.toLocaleString(), severityLine(totals.findings)),
     tile("Last HTTP capture", totals.latest ? escapeHtml(formatTimestamp(totals.latest.at)) : "None yet",
       totals.latest ? escapeHtml(totals.latest.name) : ""),
@@ -10548,7 +10969,7 @@ function renderDashboard({ selectedRow = null } = {}) {
         const arrow = document.createElement("span");
         arrow.className = "sort-arrow";
         arrow.setAttribute("aria-hidden", "true");
-        arrow.textContent = state.sessionSortDir === "asc" ? "\u25B2" : "\u25BC";
+        arrow.textContent = state.sessionSortDir === "asc" ? "↑" : "↓";
         th.querySelector(".session-sort-button").appendChild(arrow);
       }
     });
@@ -10778,11 +11199,17 @@ function renderSessionSidebar(changedIds = null) {
   const selection = focused?.classList?.contains("session-sidebar-rename")
     ? [focused.selectionStart, focused.selectionEnd] : null;
   if (editing) sessionRenameInput = null;
+  // A search draws the list for every letter: nothing should slide under it.
+  const play = query ? () => {} : trackMoves(list, ".session-sidebar-group-head, .session-sidebar-group-list > li", (box) => {
+    const { id, group, section } = box.querySelector(".session-sidebar-row, .session-sidebar-group-toggle")?.dataset || {};
+    return id ?? (group === undefined ? section && `section ${section}` : `group ${group}`);
+  });
   list.innerHTML = markup;
   if (!query && state.sessionSidebarScrollTop != null) {
     list.scrollTop = state.sessionSidebarScrollTop;
     state.sessionSidebarScrollTop = null;
   }
+  play();
   // A folded folder or a filter can hide the usual tab stop.
   if (!list.querySelector(".session-sidebar-row.active")) {
     const first = list.querySelector(".session-sidebar-row");
@@ -10812,11 +11239,13 @@ function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinn
     return `<li><input class="session-name-input session-sidebar-rename" type="text" value="${escapeHtml(editing.draft)}"`
       + ` aria-label="Rename session ${name}" spellcheck="false" autocomplete="off" /></li>`;
   }
-  const JOBS = { fuzzer: "Fuzzer", scan: "Scan", recon: "Recon" };
+  const JOBS = { fuzzer: "Fuzzer", scan: "Scan", recon: "Recon", agent: "Agent" };
   const jobs = (kinds) => kinds.map((kind) => JOBS[kind] || kind).join(", ");
   const activity = state.sessionActivity.get(session.id);
-  const held = activity?.held || 0;
-  const heldLabel = held ? `${held.toLocaleString()} held in Intercept` : "";
+  // What waits for the person: in Intercept, and on the cards of the agent.
+  const held = (activity?.held || 0) + (activity?.agentWaits || 0);
+  const heldLabel = [activity?.held && `${activity.held.toLocaleString()} held in Intercept`,
+    activity?.agentWaits && "Agent waits for you"].filter(Boolean).join(", ");
   const running = activity?.running?.length ? `Running: ${jobs(activity.running)}` : "";
   const finished = !running && state.sessionsFinished.has(session.id)
     ? `${jobs(state.sessionsFinished.get(session.id))} finished` : "";
@@ -11328,6 +11757,7 @@ function applySessionActivity(entries) {
       name: entry.name,
       running: Array.isArray(entry.running) ? entry.running.filter((kind) => typeof kind === "string") : [],
       held: Number.isSafeInteger(entry.held) && entry.held > 0 ? entry.held : 0,
+      agentWaits: Number.isSafeInteger(entry.agent_waits) && entry.agent_waits > 0 ? entry.agent_waits : 0,
       // Where the session's traffic comes from.
       active: entry.active === true,
       port: Number.isSafeInteger(entry.proxy_port) ? entry.proxy_port : null,
@@ -11359,7 +11789,7 @@ function applySessionActivity(entries) {
     if (!after) continue;
     const runningChanged = before.running.length !== after.running.length
       || before.running.some((kind, i) => kind !== after.running[i]);
-    if (runningChanged || before.held !== after.held || before.browser !== after.browser
+    if (runningChanged || before.held !== after.held || before.agentWaits !== after.agentWaits || before.browser !== after.browser
       || before.browserColor !== after.browserColor || before.capturePaused !== after.capturePaused
       || before.tcp?.length !== after.tcp.length || after.tcp.some((item, i) => {
         const old = before.tcp[i];
@@ -11373,6 +11803,9 @@ function applySessionActivity(entries) {
     if (!next.has(id)) state.sessionsFinished.delete(id);
   }
   state.sessionActivity = next;
+  if (typeof agentController !== "undefined") {
+    agentController?.rested([...next].filter(([, entry]) => !entry.running.includes("agent")).map(([id]) => id));
+  }
   // Another client can move the proxy listener. The rows follow without a
   // list read, and the window keeps the session it shows.
   for (const session of state.sessions) {
@@ -11620,6 +12053,336 @@ async function revealSessionFolder(sessionId) {
   showToast(`Opened ${result.path}`);
 }
 
+// A menu of choices for a button: under it, or over it where the window ends.
+// Each section is { label, rows: [{ label, on, pick }] }, and `on` is left out
+// of a row that does something rather than choose.
+function showChoiceMenu(anchor, sections) {
+  closeSessionContextMenu();
+  const rows = sections.flatMap((section) => section.rows);
+  const menu = document.createElement("div");
+  menu.className = "context-menu session-context-menu choice-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = sections.map((section) => (section.label ? `<div class="context-menu-section"><span class="context-menu-label">${escapeHtml(section.label)}</span></div>` : "")
+    + section.rows.map(({ label, on }) => `<button class="context-menu-item" type="button" role="${on === undefined ? "menuitem" : `menuitemradio" aria-checked="${on}`}">${escapeHtml(label)}`
+      + `${on ? '<span class="context-menu-shortcut" aria-hidden="true">✓</span>' : ""}</button>`).join("")).join("");
+  placeMenuAt(anchor, menu);
+  const buttons = [...menu.querySelectorAll(".context-menu-item")];
+  menu.addEventListener("click", (event) => {
+    const row = rows[buttons.indexOf(event.target.closest(".context-menu-item"))];
+    if (!row) return;
+    closeSessionContextMenu();
+    anchor.focus();
+    row.pick();
+  });
+  menu.addEventListener("keydown", (event) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (!step && event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (step) {
+      buttons[(buttons.indexOf(document.activeElement) + step + buttons.length) % buttons.length].focus();
+    } else {
+      closeSessionContextMenu();
+      anchor.focus();
+    }
+  });
+  (buttons.find((button) => button.getAttribute("aria-checked") === "true") || buttons[0])?.focus();
+}
+
+function placeMenuAt(anchor, menu) {
+  document.body.appendChild(menu);
+  const at = anchor.getBoundingClientRect();
+  const size = menu.getBoundingClientRect();
+  const below = at.bottom + 4 + size.height <= window.innerHeight;
+  menu.style.left = `${Math.max(4, Math.min(at.left, window.innerWidth - size.width - 4))}px`;
+  menu.style.top = `${below ? at.bottom + 4 : Math.max(4, at.top - size.height - 4)}px`;
+  // It comes from its button.
+  if (!below) menu.style.setProperty("--menu-from", "4px");
+  sessionContextMenuEl = menu;
+}
+
+// ─── Agent panel ───
+
+// What the picker lists: the models of the program shown, or for a search the
+// models of every program that have all its words.
+function modelPickerGroups(programs, shown, query) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return programs.filter((program) => program.id === shown);
+  return programs
+    .map((program) => ({
+      ...program,
+      rows: program.rows.filter((row) => {
+        const text = `${program.name} ${row.label} ${row.detail || ""}`.toLowerCase();
+        return words.every((word) => text.includes(word));
+      }),
+    }))
+    .filter((program) => program.rows.length);
+}
+
+// The programs on the left and the models of one on the right. Its size stays
+// the same whatever it lists, so nothing moves under the pointer.
+// `reread` gives the programs again, with lists read anew.
+function showModelPicker(anchor, programs, reread) {
+  closeSessionContextMenu();
+  const picker = document.createElement("div");
+  picker.className = "session-context-menu model-picker";
+  picker.setAttribute("role", "dialog");
+  picker.setAttribute("aria-label", "Agent and model");
+  picker.innerHTML = `<input class="model-picker-search" type="text" placeholder="Search models" aria-label="Search models" spellcheck="false" autocomplete="off">
+    <button class="model-picker-refresh" type="button" title="Refresh models" aria-label="Refresh models">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 11A8 8 0 1 0 18.5 16.5" /><path d="M20 4v7h-7" /></svg>
+    </button>
+    <div class="model-picker-programs" role="tablist" aria-label="Agent" aria-orientation="vertical"></div>
+    <div class="model-picker-models" role="listbox" aria-label="Model"></div>`;
+  const search = picker.querySelector("input");
+  const list = picker.querySelector(".model-picker-models");
+  const refresh = picker.querySelector(".model-picker-refresh");
+  let tabs = [];
+  let shown = (programs.find((program) => program.on) || programs[0])?.id;
+  let rows = [], at = -1;
+
+  const options = () => [...list.querySelectorAll(".model-picker-model")];
+  function mark(index) {
+    at = index;
+    options().forEach((option, position) => option.classList.toggle("is-at", position === at));
+    options()[at]?.scrollIntoView({ block: "nearest" });
+  }
+  function drawPrograms() {
+    const side = picker.querySelector(".model-picker-programs");
+    side.innerHTML = programs.map((program) =>
+      `<button class="model-picker-program" type="button" role="tab" data-actor="${escapeHtml(program.id)}" tabindex="-1">${escapeHtml(program.name)}</button>`).join("");
+    tabs = [...side.children];
+    draw();
+  }
+  function draw() {
+    const searching = Boolean(search.value.trim());
+    const groups = modelPickerGroups(programs, shown, search.value);
+    rows = groups.flatMap((group) => group.rows);
+    tabs.forEach((tab, index) => tab.setAttribute("aria-selected", String(!searching && programs[index].id === shown)));
+    list.innerHTML = groups.map((group) => (searching ? `<div class="model-picker-name">${escapeHtml(group.name)}</div>` : "")
+      + (group.error ? `<p class="model-picker-error">${escapeHtml(group.error)}</p>` : "")
+      + group.rows.map((row) => `<button class="model-picker-model" type="button" role="option" aria-selected="${Boolean(row.on)}" tabindex="-1"><span>${escapeHtml(row.label)}</span>`
+        + `${row.detail ? `<small>${escapeHtml(row.detail)}</small>` : ""}</button>`).join("")).join("")
+      || '<p class="model-picker-error">No models found</p>';
+    list.scrollTop = 0;
+    mark(Math.max(0, searching ? 0 : rows.findIndex((row) => row.on)));
+  }
+  function show(id) {
+    shown = id;
+    search.value = "";
+    draw();
+  }
+  function close() {
+    closeSessionContextMenu();
+    anchor.focus();
+  }
+
+  refresh.addEventListener("click", async () => {
+    refresh.disabled = true;
+    try {
+      programs = await reread();
+      if (!programs.some((program) => program.id === shown)) shown = programs[0]?.id;
+      drawPrograms();
+    } catch (error) {
+      handleWorkspaceActionError(error);
+    }
+    refresh.disabled = false;
+  });
+  search.addEventListener("input", draw);
+  picker.addEventListener("click", (event) => {
+    // A click in here is not one beside it, which closes it.
+    event.stopPropagation();
+    const tab = tabs.indexOf(event.target.closest(".model-picker-program"));
+    const row = rows[options().indexOf(event.target.closest(".model-picker-model"))];
+    if (tab >= 0) show(programs[tab].id);
+    if (row) {
+      close();
+      row.pick();
+    } else {
+      search.focus();
+    }
+  });
+  // The field keeps the focus, so typing and the arrows work at any time.
+  picker.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    const side = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (step && rows.length) {
+      mark((at + step + rows.length) % rows.length);
+    } else if (side && !search.value) {
+      const index = programs.findIndex((program) => program.id === shown);
+      show(programs[(index + side + programs.length) % programs.length].id);
+    } else if (event.key === "Enter") {
+      const row = rows[at];
+      if (row) {
+        close();
+        row.pick();
+      }
+    } else if (event.key === "Escape" || event.key === "Tab") {
+      close();
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  placeMenuAt(anchor, picker);
+  drawPrograms();
+  search.focus();
+}
+
+function bindAgentPanel() {
+  agentController = window.SniperAgent?.createController({
+    document,
+    request: fetch.bind(window),
+    // `shown` is the tab a card shows. It is stored even when nothing changed
+    // here: adoptExternalWorkspace leaves the request of a tab with an edit under
+    // way as it is, and Send is for the request on the card.
+    save(shown) {
+      if (shown) workspaceSaveDirty = true;
+      return flushWorkspaceState();
+    },
+    fail: handleWorkspaceActionError,
+    slideIn,
+    copy: copyTextToClipboard,
+    menu: showChoiceMenu,
+    pick: showModelPicker,
+    pointed: agentPointedAt,
+    openRecord: jumpToTransaction,
+    openNumber: openRequestNumber,
+    openTab: openAgentTab,
+    openScreen: openAgentScreen,
+    changed: (screen) => reloadForAgent(screen).catch((error) => console.error(error)),
+    tab(id) {
+      const tab = replayTabById(id);
+      if (!tab) return null;
+      const { scheme, host, port } = getRepeaterTargetConfig(tab);
+      const usual = { http: "80", https: "443" }[scheme];
+      return {
+        text: tab.requestText,
+        origin: `${scheme}://${joinAuthority(host, String(port) === usual ? "" : port)}`,
+        // As snapshotHttpReplayTab stores them.
+        shown: {
+          request_text: tab.requestText || "", target_scheme: tab.targetScheme || "https",
+          target_host: tab.targetHost || "", target_port: normalizePortValue(tab.targetPort),
+        },
+      };
+    },
+  });
+  if (!agentController) return;
+  agentController.start();
+  const panel = document.getElementById("agentPanel");
+  bindHorizontalWidthResizer(document.getElementById("agentResizer"), {
+    sign: -1,
+    getWidth: () => panel.getBoundingClientRect().width,
+    setWidth: (width) => panel.style.setProperty("--agent-panel-width", `${clamp(Math.round(width), 300, 720)}px`),
+    reset: () => panel.style.removeProperty("--agent-panel-width"),
+  });
+}
+
+// The request a person who writes to the agent has in front of them.
+function agentPointedAt() {
+  if (state.activeTool === "replay") {
+    const tab = getActiveReplayTab();
+    return tab && tab.type !== "websocket"
+      ? { key: tab.id, label: `Replay ${tab.customLabel ? `${tab.sequence}. ` : ""}${replayTabLabel(tab)}`, tab: tab.sequence } : null;
+  }
+  const finding = state.activeTool === "proxy" && state.activeProxyTab === "findings"
+    && state._findingsEntries?.find((entry) => entry.id === selectedFindingId);
+  const row = (finding || isHttpHistoryVisible())
+    && state.items.find((item) => item.id === (finding ? finding.record_id : state.selectedId));
+  if (!row) return null;
+  return { key: finding?.id || row.id, label: `#${row.sequence} ${finding?.title || `${row.method} ${row.path}`}`, request: row.sequence };
+}
+
+// A request by its number in History, which is how the agent names it.
+async function openRequestNumber(number) {
+  const sessionId = currentSessionId();
+  const params = new URLSearchParams({ limit: "1", before_sequence: String(number + 1) });
+  if (sessionId) params.set("session_id", sessionId);
+  const response = await fetch(`/api/transactions-page?${params}`);
+  if (!response.ok) throw new Error(`Request #${number} could not be read.`);
+  const [row] = (await response.json()).items;
+  if (sessionId !== currentSessionId()) return;
+  if (row?.sequence !== number) throw new Error(`History has no request #${number}.`);
+  jumpToTransaction(row.id);
+}
+
+// The screens by the names the agent's tools have for them (SCREENS in
+// src/bin/sniper-cli/actions.rs): the main tab, and the tab inside it.
+const AGENT_SCREENS = {
+  scope: ["target"], map: ["map"], replay: ["replay"], fuzzer: ["fuzzer"], sequence: ["sequence"], tools: ["tools"], logger: ["logger"],
+  intercept: ["proxy", "intercept"], history: ["proxy", "http-history"], websockets: ["proxy", "websockets-history"],
+  tcp: ["proxy", "tcp-history"], replace: ["proxy", "replace"], findings: ["proxy", "findings"], oast: ["proxy", "oast"],
+  "capture-settings": ["proxy", "proxy-settings"], scan: ["templates", "templates"], recon: ["templates", "recon"],
+};
+
+function openAgentScreen(name, itemId) {
+  if (name === "sessions") {
+    if (state.activeTool !== "dashboard") toggleSessionPage();
+    setSessionPageView("all");
+    return;
+  }
+  const [tool, inside] = AGENT_SCREENS[name] || [];
+  // As clicks on the tabs, which also load what they show.
+  mainTabs.find((tab) => tab.dataset.tool === tool)?.click();
+  if (inside) (tool === "proxy" ? proxyTabs : els.scanTabs).find((tab) => (tab.dataset.proxyTab || tab.dataset.scanTool) === inside)?.click();
+  if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId).catch(handleSequenceActionError);
+}
+
+// Its results, beside the request the person has there.
+async function openAgentAttack(id) {
+  if (state.fuzzerAttackRecordId === id) return;
+  // The list drops a selection it does not have.
+  await refreshFuzzerSavedRuns();
+  fuzzerResultsWorkflowState().selectedRunId = id;
+  await readFuzzerSavedRun("view");
+}
+
+async function openAgentSequence(id) {
+  const isHere = () => state.sequenceDefinitions.some((sequence) => sequence.id === id);
+  if (!isHere()) await refreshSequences();
+  if (isHere()) await selectSequence(id);
+  else showToast("This sequence is deleted.", "info");
+}
+
+// One it has just made may still be on its way to this window.
+async function openAgentTab(id) {
+  if (!replayTabById(id)) await adoptExternalWorkspace().catch((error) => console.error(error));
+  openReplayTab(id);
+}
+
+// What the agent changed, where no event of its own says so. Edits under way
+// here stay.
+async function reloadForAgent(screen) {
+  if (screen === "scope") await loadTargetSiteMap();
+  else if (screen === "capture-settings") await loadRuntimeSettings();
+  else if (screen === "replace") await loadMatchReplaceRules();
+  else if (screen === "sessions") await loadSessions();
+  else if (screen === "fuzzer") await refreshFuzzerSavedRuns();
+  else if (screen === "sequence") await refreshSequences();
+  else if (screen === "intercept") {
+    await Promise.all([loadRuntimeSettings(), loadInterceptRules(),
+      loadIntercepts(true, { autoSwitch: false }), loadResponseIntercepts(true, { autoSwitch: false })]);
+  }
+}
+
+function openReplayTab(id) {
+  if (!replayTabById(id)) {
+    showToast("This Replay tab is closed.", "info");
+    return;
+  }
+  if (id !== state.activeReplayTabId) {
+    if (!preserveActiveHttpReplayDraftBeforeNavigation(getActiveReplayTab(), "switching tabs")) return;
+    state.activeReplayTabId = id;
+    state.replayRenamingTabId = null;
+    scheduleWorkspaceStateSave();
+  }
+  setActiveTool("replay");
+  renderToolPanels();
+  renderReplay({ forceToolbarSync: true });
+}
+
 function closeSessionContextMenu() {
   if (sessionContextMenuEl) {
     sessionContextMenuEl.remove();
@@ -11628,6 +12391,7 @@ function closeSessionContextMenu() {
 }
 
 document.addEventListener("click", () => closeSessionContextMenu());
+document.addEventListener("click", slideDetails);
 document.addEventListener("contextmenu", () => closeSessionContextMenu());
 
 function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel = "Delete", cancelLabel = "Cancel", confirmClass = "danger-action" } = {}) {
@@ -11651,9 +12415,13 @@ function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel
     </div>
   `;
   document.body.appendChild(backdrop);
+  let closed = false;
   const close = () => {
-    if (!backdrop.isConnected) return;
-    backdrop.remove();
+    if (closed) return;
+    closed = true;
+    // It goes out of view like the other windows, and then for good.
+    backdrop.classList.add("hidden");
+    setTimeout(() => backdrop.remove(), MOTION.duration);
     if (activeConfirmDialog?.modal === backdrop) activeConfirmDialog = null;
     restoreModalFocus(returnFocus);
   };
@@ -11767,17 +12535,17 @@ let findingsSortDir = "desc";
 const FINDINGS_LIST_LIMIT = 5000;
 
 const BUILTIN_RULE_LABELS = {
-  jwt: "JWT Analysis",
-  header: "Security Headers",
-  cookie: "Cookie Flags",
-  disclosure: "Sensitive Data Exposure",
-  cors: "CORS Misconfiguration",
-  server: "Server Disclosure",
-  error: "Error Messages",
-  misconfig: "Security Misconfiguration",
-  info: "Information Disclosure",
-  auth: "Authentication Issues",
-  known_cve: "Known Vulnerabilities",
+  jwt: "JWT analysis",
+  header: "Security headers",
+  cookie: "Cookie flags",
+  disclosure: "Sensitive data exposure",
+  cors: "CORS misconfiguration",
+  server: "Server disclosure",
+  error: "Error messages",
+  misconfig: "Security misconfiguration",
+  info: "Information disclosure",
+  auth: "Authentication issues",
+  known_cve: "Known vulnerabilities",
 };
 
 const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));
@@ -11846,6 +12614,20 @@ async function loadFindings() {
   return findingsLoadPromise;
 }
 
+// The list can be megabytes, so a poll reads it only when it changed since the
+// last whole read. Its revision is asked for first: the list is then as new.
+let findingsPolled = "";
+async function pollFindings() {
+  const sessionId = currentSessionId();
+  const response = await fetch(sessionQueryPath("/api/findings/count", sessionId));
+  const { revision } = response.ok ? await response.json() : {};
+  const polled = [sessionId, findingsStateGeneration, revision].join();
+  if (sessionId !== currentSessionId() || (revision && polled === findingsPolled)) return;
+  // One that is under way was perhaps read before that revision.
+  const underWay = findingsLoadPromise && findingsLoadSessionId === sessionId;
+  if (await loadFindings() !== false && !underWay) findingsPolled = polled;
+}
+
 async function updateFindingsBadgeOnly() {
   const sessionId = currentSessionId();
   const countRead = {
@@ -11890,7 +12672,7 @@ async function fetchFindingsCount(sessionId) {
 function formatCappedCount(count, cap) {
   const value = Number.isFinite(Number(count)) ? Number(count) : 0;
   const limit = Number(cap);
-  return Number.isFinite(limit) && limit > 0 && value >= limit ? `${value}+` : String(value);
+  return Number.isFinite(limit) && limit > 0 && value >= limit ? `${value.toLocaleString()}+` : value.toLocaleString();
 }
 
 function retainedEntriesCap() {
@@ -11909,6 +12691,25 @@ function updateFindingsBadge() {
     ? `${count} findings retained (oldest are dropped past this limit)`
     : "";
   els.findingsBadge.classList.toggle("hidden", count === 0);
+  updateFindingsLimitNote();
+}
+
+// The filters and the search see only the findings loadFindings read, so say
+// beside them when there are more: a High filter that lists none is not proof.
+function updateFindingsLimitNote() {
+  const bar = els.findingsFilterSearch?.parentElement;
+  if (!bar) return;
+  let note = bar.querySelector(".findings-limit-note");
+  if (findingsData.length < FINDINGS_LIST_LIMIT || findingsBadgeCount <= findingsData.length) {
+    note?.remove();
+    return;
+  }
+  if (!note) {
+    note = document.createElement("span");
+    note.className = "findings-limit-note recon-help";
+    bar.append(note);
+  }
+  note.textContent = `Newest ${findingsData.length.toLocaleString()} of ${findingsBadgeCount.toLocaleString()}`;
 }
 
 function shouldPollFindingsBadge(now = Date.now()) {
@@ -12889,7 +13690,7 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
       return false;
     }
 
-    replaceHistoryItemsForGap(pageItems);
+    replaceHistoryItemsForGap(pageItems, { newer: true });
     if (page.total != null) paging.total = page.total;
     if (page.filtered_total != null) paging.filteredTotal = page.filtered_total;
     if (page.hidden_connect_total != null) paging.hiddenConnectTotal = page.hidden_connect_total;
@@ -13196,9 +13997,9 @@ function renderCustomRulesEditor(customRules) {
         </div>
         <div class="scanner-custom-rule-fields">
           <select class="custom-rule-target">
-            <option value="response_body" ${rule.target === "response_body" ? "selected" : ""}>Response Body</option>
-            <option value="response_header" ${rule.target === "response_header" ? "selected" : ""}>Response Header</option>
-            <option value="request_header" ${rule.target === "request_header" ? "selected" : ""}>Request Header</option>
+            <option value="response_body" ${rule.target === "response_body" ? "selected" : ""}>Response body</option>
+            <option value="response_header" ${rule.target === "response_header" ? "selected" : ""}>Response header</option>
+            <option value="request_header" ${rule.target === "request_header" ? "selected" : ""}>Request header</option>
           </select>
           <input type="text" class="custom-rule-header-name" value="${escapeHtml(rule.header_name || "")}" placeholder="Header name (optional)" />
           <input type="text" class="custom-rule-pattern scanner-custom-rule-fullrow" value="${escapeHtml(rule.pattern)}" placeholder="Regex pattern" />
@@ -13490,8 +14291,8 @@ async function loadOastCallbacks() {
   } catch (_) { /* ignore status fetch errors */ }
 }
 
-// The line under Callbacks: off, missing its server, registered, or the
-// custom server it polls. Provider names are the Settings select's.
+// The line under Callbacks: off, missing its server, why the last poll failed,
+// registered, or the custom server it polls. Provider names are the Settings select's.
 function oastStatusLine(status, runtime) {
   if (!runtime?.oast_enabled) return { text: "Off", registered: false };
   // Callbacks are polled for one session only.
@@ -13499,6 +14300,7 @@ function oastStatusLine(status, runtime) {
     return { text: "Polled only in the session the proxy records into", registered: false };
   }
   const provider = { interactsh: "Interactsh", boast: "BOAST", custom: "Custom" }[status?.provider] || "Custom";
+  if (status.last_failure) return { text: `${provider} · ${status.last_failure}`, registered: false };
   if (status.registered) {
     return { text: `${provider} · Registered (${status.payload_domain || status.correlation_id || ""})`, registered: true };
   }
@@ -13514,14 +14316,75 @@ function oastStatusLine(status, runtime) {
   return { text: `${provider} · ${host}`, registered: false };
 }
 
+function bindOastTable() {
+  if (!els.oastTableBody) return;
+  els.oastTableBody.addEventListener("click", (event) => {
+    const row = event.target.closest("tr[data-oast-id]");
+    if (!row) return;
+    selectOastCallback(row.dataset.oastId);
+  });
+  document.querySelectorAll("[data-oast-sort]").forEach((button) => {
+    button.addEventListener("click", () => toggleOastSort(button.dataset.oastSort));
+  });
+  document.addEventListener("keydown", (event) => {
+    if (state.activeTool !== "proxy" || state.activeProxyTab !== "oast") return;
+    const step = tableArrowStep(event);
+    if (!step) return;
+    event.preventDefault();
+    moveOastSelection(step);
+  });
+}
+
+function sortedOastCallbacks() {
+  const { key, direction } = state.oastSort;
+  const value = (cb) => key === "received_at" ? Date.parse(cb.received_at) : cb[key];
+  const compare = (a, b) => key === "received_at" ? a - b : String(a).localeCompare(String(b), undefined, { numeric: true });
+  // The server's list has the newest first, and equal ones stay in its order.
+  const sorted = [...state.oastCallbacks].sort((a, b) => compare(value(b), value(a)));
+  return direction === "desc" ? sorted : sorted.reverse();
+}
+
+function toggleOastSort(key) {
+  const same = state.oastSort.key === key;
+  const direction = same
+    ? (state.oastSort.direction === "asc" ? "desc" : "asc")
+    : key === "received_at" ? "desc" : "asc";
+  state.oastSort = { key, direction };
+  renderOastCallbacks();
+}
+
+function selectOastCallback(id) {
+  if (state.selectedOastId !== id) renderOastDetailLoading();
+  state.selectedOastId = id;
+  loadOastDetail(id).catch(handleOastActionError);
+  renderOastCallbacks();
+}
+
+function moveOastSelection(step) {
+  const list = sortedOastCallbacks();
+  if (!list.length) return;
+  const at = list.findIndex((cb) => cb.id === state.selectedOastId);
+  const next = list[at < 0 ? 0 : clamp(at + step, 0, list.length - 1)];
+  if (next.id === state.selectedOastId) return;
+  selectOastCallback(next.id);
+  els.oastTableBody.querySelector("tr.selected")?.scrollIntoView({ block: "nearest" });
+}
+
 function renderOastCallbacks() {
   if (!els.oastTableBody) return;
+  document.querySelectorAll("[data-oast-sort]").forEach((button) => {
+    const active = button.dataset.oastSort === state.oastSort.key;
+    const up = state.oastSort.direction === "asc";
+    button.classList.toggle("active", active);
+    button.querySelector(".sort-indicator").textContent = active ? (up ? "↑" : "↓") : "↕";
+    button.closest("th").setAttribute("aria-sort", active ? (up ? "ascending" : "descending") : "none");
+  });
   writeRows(els.oastTableBody, state.oastCallbacks.length
-    ? state.oastCallbacks.map((cb) => {
+    ? sortedOastCallbacks().map((cb) => {
         const selected = cb.id === state.selectedOastId ? "selected" : "";
         return `<tr class="history-row ${selected}" data-oast-id="${cb.id}">
           <td>${escapeHtml(formatTimestamp(cb.received_at))}</td>
-          <td>${escapeHtml(cb.protocol)}</td>
+          <td>${escapeHtml(cb.protocol.toUpperCase())}</td>
           <td>${escapeHtml(cb.remote_addr)}</td>
           <td>${escapeHtml(cb.correlation_id)}</td>
         </tr>`;
@@ -13529,9 +14392,8 @@ function renderOastCallbacks() {
     : '<tr class="empty-row"><td colspan="4">No callbacks yet.</td></tr>');
 }
 
-function updateOastBadge() {
+function updateOastBadge(count = state.oastCallbacks.length) {
   if (!els.oastBadge) return;
-  const count = state.oastCallbacks.length;
   els.oastBadge.textContent = count > 0 ? String(count) : "";
   els.oastBadge.classList.toggle("hidden", count === 0);
 }
@@ -13590,7 +14452,7 @@ async function loadOastDetail(id) {
     || state._oastDetailGeneration !== generation) {
     return;
   }
-  if (els.oastDetailTitle) els.oastDetailTitle.textContent = `${cb.protocol} from ${cb.remote_addr}`;
+  if (els.oastDetailTitle) els.oastDetailTitle.textContent = `${cb.protocol.toUpperCase()} from ${cb.remote_addr}`;
   if (els.oastDetailView) {
     els.oastDetailView.textContent = [
       `Protocol: ${cb.protocol}`,
@@ -13997,7 +14859,10 @@ function renderInspectorPanels() {
   if (!els.lowerWorkbench) {
     return;
   }
+  const opens = els.lowerWorkbench.classList.contains("inspector-collapsed") && !state.inspectorCollapsed;
   els.lowerWorkbench.classList.toggle("inspector-collapsed", state.inspectorCollapsed);
+  // From the rail it is opened by.
+  if (opens) slideIn(els.lowerWorkbench.querySelector(".inspector-layout"), "12px, 0");
   railTabs.forEach((tab) => {
     tab.classList.toggle("active", tab.dataset.inspectorTab === state.activeInspectorTab);
   });
@@ -14021,6 +14886,13 @@ function renderInspectorPanels() {
 
 function renderInterceptStatus() {
   els.interceptStatus.setAttribute("aria-checked", String(Boolean(state.runtime?.intercept_enabled)));
+  // Another client can change In scope too. The queues leave out what is outside
+  // Scope while it is on, so a request held after that change was not listed.
+  const scopeOnly = state.runtime?.intercept_scope_only ?? true;
+  if (scopeOnly === state.interceptInScopeOnly) return;
+  state.interceptInScopeOnly = scopeOnly;
+  document.getElementById("interceptInScopeToggle")?.classList.toggle("active", scopeOnly);
+  applyInterceptScopeFilterLocally().catch((error) => console.error(error));
 }
 
 // The UI listener is normally loopback-only. When it is not, say so wherever the
@@ -14245,6 +15117,9 @@ function renderHistoryVirtual() {
 
   const shell = els.historyTable.closest(".history-table-shell");
   if (!shell) return;
+  const anchor = state._historyScrollAnchor;
+  state._historyScrollAnchor = null;
+  const anchorIndex = anchor ? entries.findIndex((entry) => entry.item.id === anchor.id) : -1;
 
   const viewportHeight = shell.clientHeight;
   const totalCount = entries.length;
@@ -14257,7 +15132,8 @@ function renderHistoryVirtual() {
   for (let attempt = 0; attempt < 2; attempt++) {
     const rowHeight = getHistoryRowHeight();
     const maxScrollTop = Math.max(0, headerHeight + totalCount * rowHeight - viewportHeight);
-    const scrollTop = Math.max(0, Math.min(requestedScrollTop, maxScrollTop));
+    const wantedScrollTop = anchorIndex < 0 ? requestedScrollTop : anchorIndex * rowHeight + anchor.offset;
+    const scrollTop = Math.max(0, Math.min(wantedScrollTop, maxScrollTop));
     const startIdx = Math.max(0, Math.floor(scrollTop / rowHeight) - HISTORY_BUFFER_ROWS);
     const endIdx = Math.min(totalCount, Math.ceil((scrollTop + viewportHeight) / rowHeight) + HISTORY_BUFFER_ROWS);
     const topPadding = startIdx * rowHeight;
@@ -14391,7 +15267,9 @@ async function moveHistorySelection(offset) {
   if (currentIndex === -1 && state.selectedId && state._selectionPastEndId === state.selectedId) {
     currentIndex = offset > 0 ? visibleEntries.length - 1 : visibleEntries.length;
   }
-  const fallbackIndex = offset > 0 ? 0 : visibleEntries.length - 1;
+  // Scrolling down left the selected record above the loaded rows.
+  const aboveLoaded = state.historyPaging?.trimmedHeadCount > 0 && state.selectedId && !getHistoryItem(state.selectedId);
+  const fallbackIndex = offset > 0 || aboveLoaded ? 0 : visibleEntries.length - 1;
   if (offset > 0
     && currentIndex === visibleEntries.length - 1
     && state.historyPaging?.hasMore
@@ -15106,7 +15984,7 @@ function mountServiceMapPacketViewer(container, { packet, row, isCurrent }) {
     const message = packet[side]?.message, raw = buildPacketMessagePresentation(message, side);
     const mode = side === "response" ? shownResponseView(modes.response, message?.body) : modes[side];
     let text = raw.text;
-    if (mode === "pretty" && message?.body.available && message.body.body_encoding === "utf8") text = prettyFormat(text, message.body);
+    if (mode === "pretty" && message?.body.available) text = prettyFormat(text, message.body);
     else if (mode === "hex") text = message?.body.available ? toHexDumpFromHttpParts(raw.head, message.body) : toHexDump(text);
     const marks = side === "response" && packet.variant === "current" && mode === "raw" && message
       ? packetEvidenceRanges(message, row.technology_observations, raw) : [];
@@ -15325,6 +16203,7 @@ function responseRenderModel(response) {
   if (!response) {
     return { note: "This request has no response to render." };
   }
+  response = readableMessage(response);
   const mime = String(response.content_type || "").split(";")[0].trim().toLowerCase();
   const html = mime === "text/html" || mime === "application/xhtml+xml";
   const image = /^image\/[\w.+-]+$/.test(mime);
@@ -16076,7 +16955,8 @@ function renderIntercepts() {
 function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()) {
   const windowed = websocketRenderedSessionWindow(sortedEntries);
   scheduleWebsocketQueryBackfill(sortedEntries.length);
-  if (els.websocketSearchInput.value !== state.websocketQuery) {
+  // The state holds the search without the space just typed after a word.
+  if (els.websocketSearchInput.value?.trim() !== state.websocketQuery) {
     els.websocketSearchInput.value = state.websocketQuery;
   }
   els.websocketMeta.textContent = buildWebsocketFilterSummary(
@@ -16722,6 +17602,7 @@ async function loadUpstreamPeerSettings() {
     if (response.status === 409 && ownsRead()) {
       settings.conflict = true;
       settings.writeConflict = true;
+      settings.refused = true;
     }
     await requireOkResponse(response, "Failed to check the upstream socket peer setting.");
     const snapshot = validateUpstreamPeerSnapshot(await response.json(), settings.sessionId);
@@ -17125,6 +18006,18 @@ function renderHistoryRetentionSettings() {
   els.historyRetentionStatus.textContent = parts.join(" ");
 }
 
+// Puts a saved value in a field of the Settings form. A field that no longer
+// holds what was last put in it was changed here, and keeps the change until it
+// is saved or reverted, or the window shows another session.
+function fillProxySetting(input, saved) {
+  if (!input) return;
+  const filled = state.proxySettingsFilled ||= new Map();
+  const key = typeof saved === "boolean" ? "checked" : "value";
+  if (filled.has(input) && input[key] !== filled.get(input).value && input[key] !== saved) return;
+  if (input[key] !== saved) input[key] = saved;
+  filled.set(input, { key, value: input[key] });
+}
+
 function renderProxySettings() {
   if (els.upstreamPeerSection) renderUpstreamPeerSettings();
   if (els.historyRetentionSection) renderHistoryRetentionSettings();
@@ -17142,38 +18035,25 @@ function renderProxySettings() {
   const startup = state.settings.startup;
   const chain = state.runtime.upstream_proxy || {};
   state.proxySettingsShown = proxySettingsFromRuntime(state.runtime);
-  document.getElementById("proxyChainEnabled").checked = Boolean(chain.enabled);
+  fillProxySetting(document.getElementById("proxyChainEnabled"), Boolean(chain.enabled));
   for (const [id, key] of [["proxyChainUrl", "url"], ["proxyChainUsername", "username"], ["proxyChainPassword", "password"]]) {
-    const input = document.getElementById(id);
-    if (document.activeElement !== input) input.value = chain[key] || "";
+    fillProxySetting(document.getElementById(id), chain[key] || "");
   }
-  els.proxySettingIntercept.checked = Boolean(state.runtime.intercept_enabled);
-  els.proxySettingWebsocketCapture.checked = Boolean(state.runtime.websocket_capture_enabled);
-  els.proxySettingUpstreamInsecure.checked = state.runtime.upstream_insecure !== false;
-  if (document.activeElement !== els.proxySettingScopePatterns) {
-    els.proxySettingScopePatterns.value = (state.runtime.scope_patterns || []).join("\n");
-  }
-  if (document.activeElement !== els.proxySettingPassthroughHosts) {
-    els.proxySettingPassthroughHosts.value = (state.runtime.passthrough_hosts || []).join("\n");
-  }
-  if (document.activeElement !== els.proxyChainBypassHosts) {
-    els.proxyChainBypassHosts.value = (state.runtime.upstream_bypass_hosts || []).join("\n");
-  }
-  if (startup && document.activeElement !== els.proxySettingBindHost) {
-    els.proxySettingBindHost.value = startup.proxy_bind_host;
-  }
-  if (startup && document.activeElement !== els.proxySettingPort) {
-    els.proxySettingPort.value = String(startup.proxy_port);
+  fillProxySetting(els.proxySettingIntercept, Boolean(state.runtime.intercept_enabled));
+  fillProxySetting(els.proxySettingWebsocketCapture, Boolean(state.runtime.websocket_capture_enabled));
+  fillProxySetting(els.proxySettingUpstreamInsecure, state.runtime.upstream_insecure !== false);
+  fillProxySetting(els.proxySettingScopePatterns, (state.runtime.scope_patterns || []).join("\n"));
+  fillProxySetting(els.proxySettingPassthroughHosts, (state.runtime.passthrough_hosts || []).join("\n"));
+  fillProxySetting(els.proxyChainBypassHosts, (state.runtime.upstream_bypass_hosts || []).join("\n"));
+  if (startup) {
+    fillProxySetting(els.proxySettingBindHost, startup.proxy_bind_host);
+    fillProxySetting(els.proxySettingPort, String(startup.proxy_port));
   }
   els.proxySettingsProxyAddr.textContent = state.settings.proxy_addr;
   els.proxySettingsNextProxyAddr.textContent = startup?.proxy_addr || state.settings.proxy_addr;
   els.proxySettingsUiAddr.textContent = state.settings.ui_addr;
   els.proxySettingsCaptureCap.textContent = formatSize(state.settings.body_preview_bytes);
   els.proxySettingsBootstrap.textContent = state.settings.certificate.special_host_https;
-  // Auto Content-Length (local UI setting, not server-side)
-  const aclEl = document.getElementById("proxySettingAutoContentLength");
-  if (aclEl) aclEl.checked = localStorage.getItem("sniper_auto_content_length") !== "false";
-
   renderOastSettingsControls({ hydrateValues: true });
 
   els.proxySettingsDataDir.textContent = state.settings.data_dir;
@@ -17271,17 +18151,14 @@ function renderOastSettingsControls(options = {}) {
   const oastUrlHint = document.getElementById("oastServerUrlHint");
   const oastTokenField = document.getElementById("oastTokenField");
   const tokenConfigured = state.runtime.oast_token === OAST_TOKEN_REDACTION;
-  if (hydrateValues && oastEnabled) oastEnabled.checked = Boolean(state.runtime.oast_enabled);
-  if (hydrateValues && oastProvider && document.activeElement !== oastProvider) {
-    oastProvider.value = state.runtime.oast_provider || "custom";
+  if (hydrateValues) {
+    fillProxySetting(oastEnabled, Boolean(state.runtime.oast_enabled));
+    fillProxySetting(oastProvider, state.runtime.oast_provider || "custom");
+    fillProxySetting(oastUrl, state.runtime.oast_server_url || "");
+    fillProxySetting(oastToken, "");
+    fillProxySetting(oastInterval, String(state.runtime.oast_polling_interval_secs || 5));
   }
-  if (hydrateValues && oastUrl && document.activeElement !== oastUrl) oastUrl.value = state.runtime.oast_server_url || "";
-  if (hydrateValues && oastToken && document.activeElement !== oastToken) {
-    oastToken.value = "";
-    oastToken.placeholder = tokenConfigured
-      ? "Token configured; leave blank to keep it"
-      : "Optional token";
-  } else if (oastToken) {
+  if (oastToken) {
     oastToken.placeholder = tokenConfigured
       ? "Token configured; leave blank to keep it"
       : "Optional token";
@@ -17295,9 +18172,6 @@ function renderOastSettingsControls(options = {}) {
     els.proxySettingOastTokenHint.textContent = state.oastTokenClearPending
       ? "Token will be cleared when settings are saved."
       : "";
-  }
-  if (hydrateValues && oastInterval && document.activeElement !== oastInterval) {
-    oastInterval.value = state.runtime.oast_polling_interval_secs || 5;
   }
   // Update UI based on provider
   const prov = oastProvider?.value || state.runtime.oast_provider || "custom";
@@ -17354,10 +18228,10 @@ function renderReplay(options = {}) {
     els.replayPortInput.value = "";
     els.replaySchemeSelect.value = "https";
     setReplayTargetInputValidity({ hostError: "", portError: "" });
-    els.replayResponseMeta.textContent = "No response yet.";
-    renderReplayResponseView("Send a request from Replay to capture the response here.");
+    els.replayResponseMeta.textContent = "";
+    renderReplayResponseView("No response yet.");
     updateReplaySearchPane("request", "");
-    updateReplaySearchPane("response", "Send a request from Replay to capture the response here.");
+    updateReplaySearchPane("response", "No response yet.");
     els.sendReplayButton.disabled = true;
     els.cancelReplayButton.disabled = true;
     els.replayBackButton.disabled = true;
@@ -17775,8 +18649,8 @@ function syncReplayResponsePreview(placeholder) {
 }
 
 function renderReplayEmptyResponse(tab) {
-  const notice = tab?.notice || "Send a request from Replay to capture the response here.";
-  els.replayResponseMeta.textContent = tab?.notice || "No response yet.";
+  const notice = tab?.notice || "No response yet.";
+  els.replayResponseMeta.textContent = tab?.notice || "";
   renderReplayResponseView(notice);
   updateReplaySearchPane("response", notice);
   els.replayFollowRedirectButton.classList.add("hidden");
@@ -18230,7 +19104,7 @@ function renderEventLog() {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="5">No runtime events have been recorded yet.</td>
+          <td colspan="5">No events yet.</td>
         </tr>
       `;
   if (els.eventLogTableBody._rows !== markup) {
@@ -18245,12 +19119,13 @@ function renderMatchReplaceRules() {
     ? state.matchReplaceRules
         .map((rule, index) => {
           const active = rule.id === state.selectedMatchReplaceRuleId ? "selected" : "";
-          const controlContext = escapeHtml(`rule ${index + 1}: ${rule.scope} / ${rule.target}`);
+          const target = matchReplaceRuleAddsHeader(rule) ? "new_header" : rule.target;
+          const controlContext = escapeHtml(`rule ${index + 1}: ${rule.scope} / ${target}`);
           return `
             <tr class="history-row ${active}" data-id="${rule.id}">
-              <td><label class="mini-toggle"><input type="checkbox" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /><span class="mini-toggle-track"></span></label></td>
+              <td><input class="switch-input" type="checkbox" role="switch" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /></td>
               <td>${escapeHtml(rule.scope)}</td>
-              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(rule.target)}</button></td>
+              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(target)}</button></td>
               <td class="text-truncate" title="${escapeHtml(rule.search || "")}">${escapeHtml(rule.search || "—")}</td>
               <td class="text-truncate" title="${escapeHtml(matchReplaceRuleActions(rule))}">${escapeHtml(matchReplaceRuleActions(rule))}</td>
               <td>${rule.regex ? "✓" : ""}</td>
@@ -18261,13 +19136,13 @@ function renderMatchReplaceRules() {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="7">No replace rules are configured.</td>
+          <td colspan="7">No rules yet.</td>
         </tr>
       `;
 
   Array.from(els.matchReplaceTableBody.querySelectorAll(".history-row")).forEach((row) => {
     row.addEventListener("click", (event) => {
-      if (event.target.closest(".mini-toggle")) return;
+      if (event.target.closest(".switch-input")) return;
       const editButton = event.target.closest(".match-replace-edit-rule");
       // A new rule left empty goes away rather than waiting to be saved blank.
       const untouched = untouchedNewMatchReplaceRule();
@@ -18315,7 +19190,7 @@ function renderMatchReplaceRules() {
 
   els.matchReplaceEditorTitle.textContent = matchReplaceRuleTitle(selected);
   els.matchReplaceScope.value = selected.scope;
-  els.matchReplaceTarget.value = selected.target;
+  els.matchReplaceTarget.value = matchReplaceRuleAddsHeader(selected) ? "new_header" : selected.target;
   els.matchReplaceSearch.value = selected.search;
   els.matchReplaceReplace.value = selected.replace;
   els.matchReplaceReplaceEnabled.checked = selected.annotation_only_enabled == null;
@@ -18486,6 +19361,7 @@ function renderTarget() {
     state.targetScopeEditorSessionId = sessionId;
   }
   els.saveTargetScopeButton.classList.toggle("hidden", !state.targetScopeDirty);
+  renderTargetScopeBlock();
 
   const siteMap = Array.isArray(state.targetSiteMap) ? state.targetSiteMap : [];
   const liveHosts = new Set(siteMap.map((host) => String(host.host || "")));
@@ -18514,7 +19390,7 @@ function renderTarget() {
               >
                 <div class="target-host-copy">
                   <div class="target-host-title">${escapeHtml(hostName)}</div>
-                  <div class="target-path-meta">${requestCount} captured request${requestCount === 1 ? "" : "s"} · ${paths.length} path${paths.length === 1 ? "" : "s"} · ${escapeHtml(schemes.join(", ") || "http")}</div>
+                  <div class="target-path-meta">${requestCount.toLocaleString()} request${requestCount === 1 ? "" : "s"} · ${paths.length.toLocaleString()} path${paths.length === 1 ? "" : "s"} · ${escapeHtml(schemes.join(", ") || "http")}</div>
                 </div>
                 <div class="target-host-actions">
                   ${host.in_scope ? '<span class="detail-chip ok">In scope</span>' : '<span class="detail-chip none">Out of scope</span>'}
@@ -18569,7 +19445,11 @@ function renderTarget() {
         state.targetExpandedHosts.add(host);
       }
 
-      renderTarget();
+      slideHeight(button.parentElement, () => {
+        renderTarget();
+        return Array.from(targetTree.querySelectorAll(".target-host-toggle"))
+          .find((drawn) => drawn.dataset.targetHost === host)?.parentElement;
+      });
     });
   });
   targetTree.dataset.renderedSessionId = sessionId || "";
@@ -18759,9 +19639,9 @@ function renderFuzzer() {
   const sent = attackRecord.results.length;
   const matched = attackRecord.results.find((result) => result?.matched);
   els.fuzzerMeta.textContent = [
-    attackRecord.running ? `Sending… ${sent} of ${planned} requests`
-      : attackRecord.stopped ? `Stopped after ${sent} of ${planned} requests${matched ? `: #${Number(matched.index) + 1} matched` : ""}`
-        : `${attackRecord.payload_count ?? sent} payload${(attackRecord.payload_count ?? sent) === 1 ? "" : "s"}`,
+    attackRecord.running ? `Sending… ${sent.toLocaleString()} of ${planned.toLocaleString()} requests`
+      : attackRecord.stopped ? `Stopped after ${sent.toLocaleString()} of ${planned.toLocaleString()} requests${matched ? `: #${Number(matched.index) + 1} matched` : ""}`
+        : `${(attackRecord.payload_count ?? sent).toLocaleString()} payload${(attackRecord.payload_count ?? sent) === 1 ? "" : "s"}`,
     `${attackRecord.marker_count ?? 0} position${attackRecord.marker_count === 1 ? "" : "s"}`,
     ...(attackRecord.running || attackRecord.stopped ? [] : [attackRecord.status || "completed"]),
   ].join(" · ");
@@ -18807,6 +19687,12 @@ function fuzzerResultFilterValidation(view = fuzzerResultsWorkflowState()) {
   return { valid: !Object.keys(errors).length, errors, message: [...new Set(Object.values(errors))].join(" ") };
 }
 
+// A result with a note got no answer. The status its record holds is that of
+// Sniper's own error page, not of the target.
+function fuzzerResultStatus(result) {
+  return result.note ? null : fuzzerResultMetric(result.status);
+}
+
 function visibleFuzzerResults() {
   const view = fuzzerResultsWorkflowState();
   const rawResults = state.fuzzerAttackRecord?.results;
@@ -18846,7 +19732,7 @@ function visibleFuzzerResults() {
     || (value != null && (min == null || value >= min) && (max == null || value <= max));
   const entries = jsonArray(rawResults).map((result, sourceIndex) => ({ result, sourceIndex }));
   const filtered = entries.filter(({ result }) => {
-    const status = fuzzerResultMetric(result.status);
+    const status = fuzzerResultStatus(result);
     if (view.status === "error" && status != null && status > 0) return false;
     if (/^[2-5]xx$/.test(view.status) && Math.floor((status || 0) / 100) !== Number(view.status[0])) return false;
     return inRange(fuzzerResultMetric(result.response_bytes), minBytes, maxBytes)
@@ -18854,7 +19740,7 @@ function visibleFuzzerResults() {
   });
   const valueFor = ({ result, sourceIndex }) => {
     if (view.sort === "payload") return String(result.payload ?? "");
-    if (view.sort === "status") return fuzzerResultMetric(result.status);
+    if (view.sort === "status") return fuzzerResultStatus(result);
     if (view.sort === "bytes") return fuzzerResultMetric(result.response_bytes);
     if (view.sort === "duration") return fuzzerResultMetric(result.duration_ms);
     return fuzzerResultMetric(result.index) ?? sourceIndex;
@@ -18967,11 +19853,11 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
   const resultCount = jsonArray(state.fuzzerAttackRecord?.results).length;
   if (els.fuzzerResultFilterCount) {
     els.fuzzerResultFilterCount.textContent = validation.valid
-      ? `${results.length} of ${resultCount} results`
+      ? `${results.length.toLocaleString()} of ${resultCount.toLocaleString()} results`
       : `Invalid filters: ${validation.message}`;
   }
-  // Counting and comparing wait for results; the table says there are none.
-  for (const node of [els.fuzzerResultFilterCount, els.fuzzerCompareBaseButton, els.fuzzerCompareButton]) {
+  // Comparing waits for results; the table says there are none.
+  for (const node of [els.fuzzerCompareBaseButton, els.fuzzerCompareButton]) {
     node?.classList.toggle("hidden", resultCount === 0);
   }
   const activeFilterCount = Number(workflow.status !== "all") + ["minBytes", "maxBytes", "minMs", "maxMs"]
@@ -18981,8 +19867,8 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
     els.fuzzerResultFilterBadge.classList.toggle("hidden", !activeFilterCount);
   }
   els.fuzzerClearResultFiltersButton?.classList.toggle("hidden", !activeFilterCount);
-  // Their row goes too while neither shows, so it leaves no gap.
-  els.fuzzerResultStatusRow?.classList.toggle("hidden", resultCount === 0 && !activeFilterCount);
+  // The heading counts the results; this row is for what a filter leaves.
+  els.fuzzerResultStatusRow?.classList.toggle("hidden", !activeFilterCount);
   const transactionId = fuzzerSelectedTransactionId(results);
   if (els.fuzzerCompareBaseButton) els.fuzzerCompareBaseButton.disabled = !transactionId;
   if (els.fuzzerCompareButton) {
@@ -19313,10 +20199,10 @@ function renderFuzzerResultsVirtual() {
       <tr class="fuzzer-result-row${selectedClass}${matchedClass}" data-transaction-id="${escapeHtml(result.transaction_id || "")}" data-result-index="${resultIndex}" data-row-index="${rowIndex}" data-source-index="${sourceIndex}">
         <td>${resultIndex + 1}</td>
         <td class="cell-url">${result.position != null && (state.fuzzerAttackRecord?.marker_count || 0) > 1 ? `<span class="fuzzer-position">§${Number(result.position) + 1}</span> ` : ""}${escapeHtml(result.payload)}</td>
-        <td>${escapeHtml(formatStatus(result.status))}</td>
+        <td>${result.note ? "Error" : escapeHtml(formatStatus(result.status))}</td>
         <td>${result.duration_ms == null ? "-" : `${result.duration_ms} ms`}</td>
         <td>${escapeHtml(formatSize(result.response_bytes))}</td>
-        <td>${result.transaction_id ? escapeHtml(String(result.transaction_id).slice(0, 8)) : escapeHtml(result.note || "-")}</td>
+        <td title="${escapeHtml(result.note || "")}">${escapeHtml(result.note || String(result.transaction_id || "-").slice(0, 8))}</td>
       </tr>
     `);
   }
@@ -19458,6 +20344,27 @@ async function followRestoredFuzzerAttack(attackRecord, sessionId, ownsView) {
     state.fuzzerNotice = "Fuzzer draft changed. Start a new run to see results for the current template.";
   }
   renderFuzzer();
+}
+
+// A draft edited while its attack ran no longer names that attack. The attack
+// goes on sending, and holds the session's next Start, so opening the session
+// looks for it: Stop must have something to stop.
+async function findRunningFuzzerAttack(sessionId = currentSessionId()) {
+  if (!sessionId) return;
+  const response = await fetch(sessionQueryPath("/api/fuzzer/attacks", sessionId));
+  if (!response.ok) return;
+  const running = jsonArray(await response.json()).find((run) => run?.running);
+  if (currentSessionId() !== sessionId || state.fuzzerRunning || state.fuzzerRunningAttackId) return;
+  const active = "Draft changed. The current run is still active; edits apply to the next run.";
+  if (!running) {
+    if (state.fuzzerNotice !== active) return;
+    state.fuzzerNotice = "Fuzzer draft changed. Start a new run to see results for the current template.";
+    renderFuzzer();
+  } else if (running.id !== state.fuzzerAttackRecordId) {
+    // Not waited for: it can run for hours.
+    followRestoredFuzzerAttack(running, sessionId, () => false).catch((error) => console.error(error));
+    if (state.fuzzerRestoredRun && state.fuzzerNotice === active) state.fuzzerRestoredRun.draftNotice = active;
+  }
 }
 
 async function hydrateFuzzerAttackRecordById(recordId, sessionId) {
@@ -19659,7 +20566,7 @@ function getMatchReplaceSaveOwner() {
   if (current?.sessionId === currentSessionId() && current.generation === workspaceStateGeneration) return current;
   return state.matchReplaceSaveOwner = {
     sessionId: currentSessionId(), generation: workspaceStateGeneration,
-    pendingWriteCount: 0, acknowledgedToken: 0, rules: null, activity: [],
+    pendingWriteCount: 0, acknowledgedToken: 0, rules: null, activity: [], sent: [],
   };
 }
 
@@ -19680,7 +20587,11 @@ function beginMatchReplaceWrite(rules) {
     }
   });
   owner.pendingWriteCount += 1;
-  return { owner, token };
+  // The server refuses a save over any other list than these: the one read last,
+  // and those that this window's own saves under way may have put there.
+  const expected = [state.matchReplaceSavedRules, ...owner.sent];
+  owner.sent.push(rules);
+  return { owner, token, expected };
 }
 
 function matchReplaceWriteIsCurrent(write) {
@@ -19702,6 +20613,7 @@ function finishMatchReplaceWrite(write, rules) {
     else if (write.token > activity.lastOffToken) activity.on -= 1;
   });
   write.owner.pendingWriteCount -= 1;
+  write.owner.sent = write.owner.sent.filter((sent) => sent !== rules);
   if (!write.owner.pendingWriteCount) {
     write.owner.rules = null;
     write.owner.activity = [];
@@ -19746,8 +20658,14 @@ function matchReplaceRulesPayload(rules) {
   });
 }
 
+// A rule for header names with nothing to find adds its replacement as a header.
+function matchReplaceRuleAddsHeader(rule) {
+  return rule.target === "header_name" && !rule.search && rule.annotation_only_enabled == null;
+}
+
 function matchReplaceRuleTitle(rule) {
   if (!state.matchReplaceSavedRules.some((saved) => saved.id === rule.id)) return "New rule";
+  if (matchReplaceRuleAddsHeader(rule) && rule.replace) return rule.replace;
   if (!rule.search) return "Edit rule";
   return rule.annotation_only_enabled == null ? `${rule.search} → ${rule.replace || "∅"}` : rule.search;
 }
@@ -19796,7 +20714,9 @@ function matchReplaceRuleUnsaved(rule, savedRules) {
 // term; a rule without one matches nothing. Unsaved rows are marked.
 function updateMatchReplaceSaveState() {
   const selected = getSelectedMatchReplaceRule();
-  els.saveMatchReplaceRuleButton.disabled = !selected?.search
+  const ready = selected?.search
+    || (selected && matchReplaceRuleAddsHeader(selected) && /^\s*[!#$%&'*+.^_`|~\w-]+\s*:/.test(selected.replace));
+  els.saveMatchReplaceRuleButton.disabled = !ready
     || !state.matchReplaceRules.some(matchReplaceRuleUnsaved);
   els.matchReplaceTableBody.querySelectorAll("tr[data-id]").forEach((row) => {
     const rule = state.matchReplaceRules.find((item) => item.id === row.dataset.id);
@@ -19851,8 +20771,9 @@ async function saveMatchReplaceSwitch(ruleId, enabled) {
     const response = await fetch(sessionWritePath("/api/match-replace", owner.sessionId), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ session_id: owner.sessionId, rules: payload }),
+      body: JSON.stringify({ session_id: owner.sessionId, rules: payload, expected_rules: write.expected }),
     });
+    if (await adoptNewerMatchReplaceRules(response, write)) return false;
     await requireOkResponse(response, "Failed to save match-replace rules.");
     const rules = jsonArray(await response.json());
     if (!matchReplaceWriteIsCurrent(write)) return false;
@@ -19876,32 +20797,36 @@ function syncMatchReplaceEditor() {
     return;
   }
 
-  const replaceEnabled = els.matchReplaceReplaceEnabled.checked;
+  // A field that still shows the rule's value was not edited, and the rule keeps
+  // the value itself: a one-line field shows no line breaks.
+  const oneLine = (text) => text.replace(/[\r\n]/g, "");
+  const read = (field, value, shown = oneLine) => (field.value === shown(value ?? "") ? value : field.value);
+  const addsHeader = els.matchReplaceTarget.value === "new_header";
+  const replaceEnabled = addsHeader || els.matchReplaceReplaceEnabled.checked;
   const activity = matchReplaceRuleActivity(rule);
   const next = {
     enabled: replaceEnabled ? activity : false,
     annotation_only_enabled: replaceEnabled ? null : activity,
-    annotation_note: els.matchReplaceAnnotationNote.value || null,
-    annotation_color: els.matchReplaceAnnotationColor.value || null,
-    description: "",
     scope: els.matchReplaceScope.value,
-    target: els.matchReplaceTarget.value,
-    search: els.matchReplaceSearch.value,
-    replace: els.matchReplaceReplace.value,
-    regex: els.matchReplaceRegex.checked,
-    case_sensitive: els.matchReplaceCaseSensitive.checked,
+    target: addsHeader ? "header_name" : els.matchReplaceTarget.value,
+    replace: read(els.matchReplaceReplace, rule.replace),
   };
-  const changed = rule.enabled !== next.enabled
-    || (rule.annotation_only_enabled ?? null) !== next.annotation_only_enabled
-    || (rule.annotation_note || null) !== next.annotation_note
-    || (rule.annotation_color || null) !== next.annotation_color
-    || rule.description !== next.description
-    || rule.scope !== next.scope
-    || rule.target !== next.target
-    || rule.search !== next.search
-    || rule.replace !== next.replace
-    || Boolean(rule.regex) !== next.regex
-    || Boolean(rule.case_sensitive) !== next.case_sensitive;
+  if (!addsHeader) {
+    Object.assign(next, {
+      annotation_note: read(els.matchReplaceAnnotationNote, rule.annotation_note, (text) => text.replace(/\r\n?/g, "\n")) || null,
+      annotation_color: els.matchReplaceAnnotationColor.value || null,
+      search: read(els.matchReplaceSearch, rule.search),
+      regex: els.matchReplaceRegex.checked,
+      case_sensitive: els.matchReplaceCaseSensitive.checked,
+    });
+  } else if (!matchReplaceRuleAddsHeader(rule)) {
+    // The fields New header hides keep what is in them, for the way back.
+    Object.assign(next, { annotation_note: null, annotation_color: null, search: "", regex: false, case_sensitive: false });
+  }
+  // An absent mode is not the mode that is off; every other field reads empty.
+  const same = (field) => (field === "annotation_only_enabled"
+    ? (rule[field] ?? null) === next[field] : (rule[field] || null) === (next[field] || null));
+  const changed = !Object.keys(next).every(same);
   els.matchReplaceReplace.disabled = !replaceEnabled;
   if (!replaceEnabled) els.matchReplaceAnnotation.open = true;
   if (changed) {
@@ -19924,6 +20849,38 @@ async function deleteSelectedMatchReplaceRule() {
   renderMatchReplaceRules();
   const saved = await saveMatchReplaceRules();
   if (saved !== false) showToast("Rule deleted");
+}
+
+// With both saved lists empty every host is in Scope, so there is nothing to
+// block: the switch reads off and waits for a host, whatever is saved.
+function renderTargetScopeBlock() {
+  const runtime = state.runtime;
+  const hasScope = Boolean(runtime?.scope_patterns?.length || runtime?.excluded_scope_patterns?.length);
+  els.targetScopeBlock.disabled = !hasScope;
+  els.targetScopeBlock.checked = hasScope && Boolean(runtime.block_out_of_scope);
+  els.targetScopeBlock.title = hasScope ? "" : "Save a host in or out of scope first";
+}
+
+async function saveTargetScopeBlock() {
+  const sessionId = currentSessionId();
+  const previous = state.runtime;
+  const next = els.targetScopeBlock.checked;
+  state.runtime = { ...previous, block_out_of_scope: next };
+  try {
+    const response = await postRuntimeSettings("/api/runtime", {
+      session_id: sessionId,
+      expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
+      block_out_of_scope: next,
+    });
+    await requireOkResponse(response, "Failed to save scope.");
+    const runtime = await response.json();
+    if (sessionId === currentSessionId()) state.runtime = runtime;
+  } catch (error) {
+    console.error(error);
+    if (sessionId === currentSessionId()) state.runtime = previous;
+    showToast(error?.message || "Failed to save scope.", "error");
+  }
+  renderTargetScopeBlock();
 }
 
 async function saveTargetScope(options = {}) {
@@ -19968,9 +20925,7 @@ async function saveTargetScope(options = {}) {
     scope_patterns: scopePatterns,
     excluded_scope_patterns: excludedScopePatterns,
   });
-  if (!response.ok) {
-    throw new Error(`saveTargetScope failed: ${response.status}`);
-  }
+  await requireOkResponse(response, "Failed to save scope.");
   const runtime = await response.json();
   // Even a save superseded by a newer editor changed server-side scope. Fence
   // map reads from before that acknowledgement without touching the newer draft.
@@ -20221,10 +21176,8 @@ function fuzzerTransportState(raw = fuzzerRequestTextForAction(), template = und
     if (!target && /^\S+\s+https?:\/\//i.test(firstLine)) {
       return { scheme, disabled: true, help: "To change transport, edit http:// or https:// in the request URL.", target: null };
     }
-    const notes = [];
-    if (target) notes.push(target.port ? "Connection override; port is kept." : "Connection override.");
-    if (state.fuzzerRunning || state.fuzzerRunningAttackId) notes.push("Edits apply to the next Start.");
-    return { scheme, disabled: false, help: notes.join(" "), target };
+    const running = state.fuzzerRunning || state.fuzzerRunningAttackId;
+    return { scheme, disabled: false, help: running ? "Edits apply to the next Start." : "", target };
   } catch (_) {
     return { ...unavailable, help: "Fix the request to choose transport." };
   }
@@ -20236,12 +21189,22 @@ function renderFuzzerTransport(raw = fuzzerRequestTextForAction(), template = un
   const transport = fuzzerTransportState(raw, template);
   select.value = transport.scheme;
   select.disabled = transport.disabled;
+  fuzzerSetupNode("fuzzerClearTargetButton")?.classList.toggle("hidden", !transport.target);
   const help = fuzzerSetupNode("fuzzerTransportHelp");
   if (help) {
     const message = workspaceLoaded && !raw.trim() ? "" : transport.help;
     help.textContent = message;
     help.classList.toggle("hidden", !message);
   }
+}
+
+// An upstream proxy takes no other target than the host: this is the way back.
+function clearFuzzerTarget() {
+  state.fuzzerTarget = null;
+  state.fuzzerTargetRequestText = null;
+  markFuzzerDraftChanged();
+  scheduleWorkspaceStateSave();
+  renderFuzzer();
 }
 
 function setFuzzerTransport(scheme) {
@@ -20347,7 +21310,7 @@ function renderFuzzerSetup() {
   if (positions) positions.textContent = model ? `${model.markerCount} position${model.markerCount === 1 ? "" : "s"}` : raw.trim() ? "— positions" : "0 positions";
   const payloadCount = fuzzerPayloadCount(state.fuzzerPayloadsText || "");
   const payloadLabel = fuzzerSetupNode("fuzzerPayloadCount");
-  if (payloadLabel) payloadLabel.textContent = `${payloadCount} payload${payloadCount === 1 ? "" : "s"}`;
+  if (payloadLabel) payloadLabel.textContent = payloadCount.toLocaleString();
   const clearButton = fuzzerSetupNode("fuzzerClearMarkersButton");
   if (clearButton) clearButton.disabled = busy || SniperFuzzerWorkflow.clearRequestPositions(raw) === raw;
   const summary = fuzzerSetupNode("fuzzerPreflightSummary");
@@ -20365,7 +21328,7 @@ function renderFuzzerSetup() {
     return;
   }
   if (!model) {
-    summary.textContent = raw.trim() ? `${fuzzerPayloadCount(state.fuzzerPayloadsText || "")} payloads` : "";
+    summary.textContent = raw.trim() ? `${payloadCount.toLocaleString()} payloads` : "";
     notice.textContent = raw.trim() ? error : "";
     notice.classList?.toggle("fuzzer-notice-error", !!raw.trim() && !!error);
     if (previewNotes) previewNotes.textContent = "";
@@ -20374,13 +21337,13 @@ function renderFuzzerSetup() {
   }
   const destination = typeof model.effectiveTarget === "string" ? model.effectiveTarget : JSON.stringify(model.effectiveTarget);
   const authorityMayChange = (model.warnings || []).some((message) => /^(Host markers|Header-name markers)/.test(message));
-  summary.textContent = `${model.payloadCount} payload${model.payloadCount === 1 ? "" : "s"} → ${model.requestCount} planned request${model.requestCount === 1 ? "" : "s"}`;
-  if (targetSummary) targetSummary.textContent = `${authorityMayChange ? "Template target: " : ""}${destination || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
+  summary.textContent = `${model.requestCount.toLocaleString()} request${model.requestCount === 1 ? "" : "s"}`;
+  if (targetSummary) targetSummary.textContent = `${authorityMayChange && model.samples?.some((sample) => sample.effectiveTarget !== model.effectiveTarget) ? "Template target: " : ""}${destination || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
   const errors = (model.errors || []).filter((message) => !message.startsWith("Mark at least one position") && message !== "Fuzzer needs at least one payload.");
   const running = state.fuzzerAttackRecord?.running ? state.fuzzerAttackRecord : null;
   // A start that failed says so here, beside Start, until the draft changes.
   const failed = state.fuzzerNoticeError && state.fuzzerNotice ? state.fuzzerNotice : "";
-  notice.textContent = failed || (busy ? (running ? `Sending… ${running.results.length} of ${running.planned || model.requestCount}` : state.fuzzerRunningAttackId ? "Run in progress…" : "Starting…")
+  notice.textContent = failed || (busy ? (running ? `Sending… ${running.results.length.toLocaleString()} of ${(running.planned || model.requestCount).toLocaleString()}` : state.fuzzerRunningAttackId ? "Run in progress…" : "Starting…")
     : errors[0] || (!model.markerCount ? "Select a value to replace." : !model.payloadCount ? "Add payloads." : ""));
   notice.classList?.toggle("fuzzer-notice-error", !!failed || (!busy && !!errors[0]));
   if (!notice.textContent && authorityMayChange) {
@@ -20628,7 +21591,10 @@ async function importFuzzerPayloadFile(file, mode = "append") {
 }
 
 function finishFuzzerOptionChange(changed) {
-  if (changed) state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
+  if (changed) {
+    state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
+    scheduleWorkspaceStateSave();
+  }
   // A settled Start failure belongs to the old draft. Polling/unavailable-run
   // warnings still belong to their retained results and must remain visible.
   if (changed && state.fuzzerNoticeError && !state.fuzzerRunning && !state.fuzzerRunningAttackId
@@ -20646,6 +21612,7 @@ function initFuzzerSetupControls() {
     if (!workspaceLoaded) return;
     try { callback(); } catch (error) { fuzzerSetupError(error); }
   });
+  fuzzerSetupNode("fuzzerClearTargetButton")?.addEventListener("click", clearFuzzerTarget);
   fuzzerSetupNode("fuzzerTransportSelect")?.addEventListener("change", (event) => {
     setFuzzerTransport(event.target.value);
   });
@@ -20794,6 +21761,24 @@ async function openFuzzerFromSelection() {
   );
 }
 
+// A draft says where it goes in its Host alone. A captured request that went
+// elsewhere, as through a tunnel to an address, keeps that as its target.
+function draftOfCapturedRequest(captured) {
+  const named = headerValue(captured.headers, "host")?.trim();
+  let isHost = false;
+  try {
+    const url = new URL(`${captured.scheme}://${named}`);
+    isHost = url.pathname === "/" && !(url.username || url.password || url.search || url.hash);
+  } catch (_error) { /* The editor says what is wrong with it. */ }
+  if (!named || !isHost || httpRequestAuthoritiesEquivalent(named, captured.host, captured.scheme)) {
+    return { request: captured, target: null };
+  }
+  return {
+    request: { ...captured, host: named },
+    target: normalizeFuzzerTargetOverride(authorityToTargetState(captured.host, captured.scheme)),
+  };
+}
+
 function openFuzzerFromRecord(record) {
   if (!workspaceLoaded) return false;
   if (state.fuzzerRunning) throw new Error("Wait for the current Fuzzer run to finish before replacing its request.");
@@ -20801,12 +21786,12 @@ function openFuzzerFromRecord(record) {
     throw new Error("Tunnel records cannot be sent to Fuzzer.");
   }
 
-  const request = editableRequestFromRecord(record);
+  const { request, target } = draftOfCapturedRequest(editableRequestFromRecord(record));
   invalidateFuzzerRun();
   state.fuzzerBaseRequest = request;
   state.fuzzerSourceTransactionId = record.id;
-  state.fuzzerTarget = null;
-  state.fuzzerTargetRequestText = null;
+  state.fuzzerTarget = target;
+  state.fuzzerTargetRequestText = target && fuzzerTargetAuthorityFromEditableRequest(request);
   state.fuzzerNotice = isRequestPreviewTruncated(record)
     ? buildTruncatedBodyNotice(record, "Fuzzer")
     : "";
@@ -20828,7 +21813,7 @@ async function sendRecordToSequence(record, isCurrent = null) {
     throw new Error("Tunnel records cannot be sent to Sequence.");
   }
 
-  const request = editableRequestFromRecord(record);
+  const { request, target } = draftOfCapturedRequest(editableRequestFromRecord(record));
   if (!state.editingSequence) {
     if (!(await createNewSequence())) {
       return;
@@ -20846,7 +21831,7 @@ async function sendRecordToSequence(record, isCurrent = null) {
     request,
     source_transaction_id: record.id,
     http_version: normalizeReplayHttpVersion(request.http_version || ""),
-    target: null,
+    target,
     extractions: [],
   });
   markSequenceDraftDirty();
@@ -21050,7 +22035,9 @@ function fuzzerRequestAuthorityFromText(requestText, fallbackRequest = state.fuz
       requestText,
       fallbackRequest || createDefaultEditableRequest(),
     );
-    return { scheme: request.scheme || "https", host: request.host || "" };
+    // A marked value is still the value: marking the Host to try others on one
+    // server must not let go of the server.
+    return { scheme: request.scheme || "https", host: String(request.host || "").replaceAll("§", "") };
   } catch (_error) {
     return null;
   }
@@ -21324,11 +22311,14 @@ const FUZZER_POLL_MS = 700;
 // of a mutable result view. Null when that run ownership is released.
 async function followFuzzerAttack(recordId, sessionId, owns, ownsView = owns) {
   let readErrorNotice = "";
+  // Each read of a running attack gives the results since the one before it;
+  // its end gives them all, in their order.
+  let results = [];
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, FUZZER_POLL_MS));
     if (!owns()) return null;
     try {
-      const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}`, sessionId));
+      const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?after=${results.length}`, sessionId));
       if (!owns()) return null;
       if (response.status === 404) {
         if (ownsView() && state.fuzzerAttackRecord?.id === recordId) {
@@ -21350,6 +22340,7 @@ async function followFuzzerAttack(recordId, sessionId, owns, ownsView = owns) {
       }
       readErrorNotice = "";
       if (!record.running) return record;
+      results = record.results = results.concat(record.results);
       if (ownsView() && state.fuzzerAttackRecord?.id === record.id) state.fuzzerAttackRecord = record;
       renderFuzzer();
     } catch (error) {
@@ -21450,6 +22441,18 @@ async function loadSequences({ sessionId = currentSequenceSessionId() } = {}) {
   state.sequenceDefinitions = definitions;
   state.sequencePastRuns = pastRuns;
   return true;
+}
+
+// Another client changed them.
+async function refreshSequences() {
+  if (!(await loadSequences())) return;
+  if (!state.sequenceDirty && !state.sequenceRunning) {
+    const now = state.sequenceDefinitions.find((def) => def.id === state.selectedSequenceId);
+    state.selectedSequenceId = now?.id || null;
+    state.editingSequence = now ? JSON.parse(JSON.stringify(now)) : null;
+    bumpSequenceDraftVersion();
+  }
+  renderSequencePanel();
 }
 
 function handleSequenceActionError(error) {
@@ -21664,8 +22667,9 @@ function removeExtractionRule(stepIndex, ruleIndex) {
 }
 
 function sequenceExtractionGuidance(rule) {
+  const use = `Write {{${String(rule.variable_name ?? "").trim() || "token"}}} in a later step.`;
   if (rule.source === "response_header") {
-    return { label: "Header name", placeholder: "X-Example", help: "Name only; saves its full value." };
+    return { label: "Header", placeholder: "Set-Cookie: sid=([^;]+)", help: `A name alone saves its full value. ${use}` };
   }
   // Imported rules can use group 0 or a later capture; do not describe every
   // rule as the UI's group-1 default or normalize its saved group.
@@ -21673,13 +22677,64 @@ function sequenceExtractionGuidance(rule) {
   return {
     label: "Body regex",
     placeholder: group === 1 ? "csrf=([a-z]+)" : group === 0 ? "csrf=[a-z]+" : `Regex with capture group ${group}`,
-    help: group === 0 ? "Saves the whole match (group 0)." : `Saves capture group ${group}.`,
+    help: `${group === 0 ? "Saves the whole match (group 0)." : `Saves capture group ${group}.`} ${use}`,
   };
 }
 
 function sequenceRequestErrorMessage(step, index, error) {
   const label = String(step.label || "").trim();
   return `Step ${index + 1}${label ? ` (${label})` : ""} raw HTTP request: ${error}`;
+}
+
+// A text field gives every line break as LF, and a multipart body needs its
+// CRLFs. Lines the edit left alone keep their endings; a break in an edited
+// part takes the ending of the break after it, or else of the one before.
+function withLineEndingsOf(source, edited) {
+  const endings = source.match(/\r\n?|\n/g) || [];
+  if (!endings.some((ending) => ending !== "\n")) return edited;
+  const before = source.split(/\r\n?|\n/);
+  const after = edited.split(/\r\n?|\n/);
+  const most = Math.min(before.length, after.length);
+  let start = 0;
+  while (start < most && before[start] === after[start]) start += 1;
+  let end = 0;
+  while (end < most - start && before.at(-1 - end) === after.at(-1 - end)) end += 1;
+  const breaks = after.length - 1;
+  const found = Array.from({ length: breaks }, (_, i) => (breaks - i <= end ? endings[endings.length - (breaks - i)]
+    : i < start ? endings[i] : undefined));
+  for (let i = breaks - 2; i >= 0; i -= 1) found[i] ??= found[i + 1];
+  for (let i = 0; i < breaks; i += 1) found[i] ??= found[i - 1] ?? endings.at(-1);
+  return after.map((line, i) => line + (found[i] ?? "")).join("");
+}
+
+function sequenceTargetOrigin(scheme, authority) {
+  try {
+    return new URL(`${scheme}://${authority}`).origin;
+  } catch (_error) {
+    return `${scheme}://${authority}`;
+  }
+}
+
+// What a step's request does not show: a target that is not its host, and
+// variables that will go out as written.
+function renderSequenceStepNotes() {
+  const cards = document.getElementById("sequenceStepsContainer")?.querySelectorAll(".sequence-step-card") || [];
+  const known = new Set();
+  cards.forEach((card, i) => {
+    const step = state.editingSequence?.steps[i];
+    const targetNote = card.querySelector(".step-target");
+    const unsetNote = card.querySelector(".step-unset");
+    if (!step || !targetNote || !unsetNote) return;
+    const { target, request } = step;
+    const origin = target ? sequenceTargetOrigin(target.scheme, `${target.host}:${target.port}`) : "";
+    targetNote.classList.toggle("hidden", !origin || origin === sequenceTargetOrigin(request?.scheme, request?.host));
+    card.querySelector(".step-target-text").textContent = `Connects to ${origin}`;
+    const used = [...(card.querySelector(".step-request-text")?.value || "").matchAll(/\{\{\s*([A-Za-z_][\w.-]*)\s*\}\}/g)];
+    const unset = [...new Set(used.map((match) => match[1]))].filter((name) => !known.has(name));
+    unsetNote.classList.toggle("hidden", !unset.length);
+    unsetNote.textContent = `No earlier step sets ${unset.map((name) => `{{${name}}}`).join(", ")}`;
+    for (const rule of step.extractions || []) known.add(String(rule.variable_name || "").trim());
+  });
 }
 
 function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
@@ -21695,12 +22750,14 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
     if (labelInput) step.label = labelInput.value;
     const reqTextarea = card.querySelector(".step-request-text");
     if (reqTextarea) {
-      if (!step.binary_body_blocked) step.request_text = reqTextarea.value;
-      const httpVersion = replayHttpVersionFromText(reqTextarea.value);
+      const text = step.binary_body_blocked ? reqTextarea.value
+        : withLineEndingsOf(step.request_text ?? buildEditableRawRequest(step.request), reqTextarea.value);
+      if (!step.binary_body_blocked) step.request_text = text;
+      const httpVersion = replayHttpVersionFromText(text);
       step.http_version = httpVersion || null;
       try {
         if (step.binary_body_blocked) throw new Error(step.binary_body_blocked);
-        const parsed = parseEditableRawRequest(reqTextarea.value, step.request);
+        const parsed = parseEditableRawRequest(text, step.request);
         parsed.http_version = httpVersion || undefined;
         Object.assign(step.request, parsed);
         delete step.request_parse_error;
@@ -21738,6 +22795,7 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
       if (patternHelp) patternHelp.textContent = guidance.help;
     });
   });
+  renderSequenceStepNotes();
   // Finish syncing every draft before reporting the first invalid request.
   // Focus the live field synchronously; no async completion may steal it later.
   if (firstInvalidRequest) {
@@ -21839,6 +22897,20 @@ async function flushSequenceDraftBeforeExternalSessionReload(options = {}) {
   return !state.sequenceDirty || !state.editingSequence;
 }
 
+async function askToDeleteSequence(id) {
+  // The open one with what is not saved yet.
+  const definition = state.editingSequence?.id === id
+    ? state.editingSequence
+    : state.sequenceDefinitions.find((def) => def.id === id);
+  const steps = definition?.steps?.length || 0;
+  if (!steps) return deleteSequence(id);
+  showConfirmDialog(
+    `Delete "${sequenceDisplayName(definition.name)}" and its ${steps} step${steps === 1 ? "" : "s"}?`,
+    () => deleteSequence(id).catch(handleSequenceActionError),
+    { title: "Delete sequence" },
+  );
+}
+
 async function deleteSequence(id) {
   const sessionId = currentSequenceSessionId();
   const response = await fetch(sessionWritePath(`/api/sequences/${id}`, sessionId), { method: "DELETE" });
@@ -21852,9 +22924,11 @@ async function deleteSequence(id) {
   if (state.selectedSequenceId === id) {
     state.selectedSequenceId = null;
     state.editingSequence = null;
+    state.sequenceDefinitions = state.sequenceDefinitions.filter((def) => def.id !== id);
     bumpSequenceDraftVersion();
   }
   await loadSequences({ sessionId });
+  openFirstSequence();
   renderSequencePanel();
 }
 
@@ -21874,18 +22948,16 @@ async function runCurrentSequence() {
   const sessionId = currentSequenceSessionId();
   const runGeneration = (state.sequenceRunGeneration || 0) + 1;
   state.sequenceRunGeneration = runGeneration;
+  const ownsRun = () => state.sequenceRunGeneration === runGeneration && isCurrentSequenceSession(sessionId);
   let runDraftVersion = null;
 
   try {
     const saved = await saveCurrentSequence();
-    if (!saved) {
+    if (!ownsRun() || state.selectedSequenceId !== runSequenceId) {
       return;
     }
-    if (
-      state.sequenceRunGeneration !== runGeneration
-      || state.selectedSequenceId !== runSequenceId
-      || !isCurrentSequenceSession(sessionId)
-    ) {
+    if (!saved) {
+      showToast("Not run: the sequence changed while it was saved. Run it again.", "error");
       return;
     }
     runDraftVersion = state.sequenceDraftVersion || 0;
@@ -21902,45 +22974,29 @@ async function runCurrentSequence() {
         expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
       }),
     });
-    if (!isCurrentSequenceRun(runGeneration, runSequenceId, sessionId, runDraftVersion)) {
-      return;
-    }
+    if (!ownsRun()) return;
     if (!response.ok) {
       const errText = await readApiErrorMessage(response, `Sequence failed (${response.status})`);
-      if (!isCurrentSequenceRun(runGeneration, runSequenceId, sessionId, runDraftVersion)) {
-        return;
-      }
-      showToast(`Sequence failed: ${errText}`, "error");
+      if (ownsRun()) showToast(`Sequence failed: ${errText}`, "error");
       return;
     }
     const result = normalizeSequenceRunResult(await response.json());
-    if (!isCurrentSequenceRun(runGeneration, runSequenceId, sessionId, runDraftVersion)) {
-      return;
-    }
-    state.sequenceRunResult = result;
+    if (!ownsRun()) return;
+    // An edit made meanwhile does not hide how the run ended.
+    if (state.selectedSequenceId === runSequenceId) state.sequenceRunResult = result;
     await loadSequences({ sessionId });
     scheduleRefresh();
   } catch (err) {
-    const currentRun = runDraftVersion == null
-      ? state.sequenceRunGeneration === runGeneration
-        && state.selectedSequenceId === runSequenceId
-        && isCurrentSequenceSession(sessionId)
-      : isCurrentSequenceRun(runGeneration, runSequenceId, sessionId, runDraftVersion);
-    if (!currentRun) {
-      return;
-    }
-    showToast(`Sequence error: ${err.message}`, "error");
+    if (ownsRun()) showToast(`Sequence error: ${err.message}`, "error");
   } finally {
-    if (
-      state.sequenceRunGeneration === runGeneration
-      && isCurrentSequenceSession(sessionId)
-    ) {
+    if (ownsRun()) {
       state.sequenceRunning = false;
       // Settling a run releases its shared control even after navigation, but
       // must not replace an editor that now belongs to another draft.
       if (isCurrentSequenceRun(runGeneration, runSequenceId, sessionId, runDraftVersion)) {
         renderSequencePanel();
       } else {
+        renderSequenceRuns();
         syncSequenceRunButton();
       }
     }
@@ -21961,7 +23017,6 @@ function renderSequenceList() {
   // sequence does and the button that makes one stand in for the panes.
   const none = !state.sequenceDefinitions.length;
   document.getElementById("sequenceEmpty").classList.toggle("hidden", !none);
-  document.getElementById("sequenceHeader").classList.toggle("hidden", none);
   document.getElementById("sequenceLayout").classList.toggle("hidden", none);
 
   // Capture focus at render time, not before an asynchronous draft save: the
@@ -21983,7 +23038,7 @@ function renderSequenceList() {
         return `<tr class="history-row ${selected}" data-seq-id="${def.id}">
           <td><button type="button" class="seq-select" data-seq-select="${escapeHtml(def.id)}" aria-pressed="${def.id === state.selectedSequenceId}">${escapeHtml(displayName)}</button></td>
           <td>${def.steps.length}</td>
-          <td><button type="button" class="secondary-action seq-delete" data-seq-delete="${escapeHtml(def.id)}" aria-label="Delete sequence ${escapeHtml(displayName)}" style="font-size:0.7rem;padding:2px 6px">&times;</button></td>
+          <td><button type="button" class="seq-delete" data-seq-delete="${escapeHtml(def.id)}" aria-label="Delete sequence ${escapeHtml(displayName)}">&times;</button></td>
         </tr>`;
       }).join("")
     : `<tr class="empty-row"><td colspan="3">No sequences yet.</td></tr>`;
@@ -21995,7 +23050,7 @@ function renderSequenceList() {
     });
   });
   listBody.querySelectorAll(".seq-delete").forEach((btn) => {
-    onClickWithProgress(btn, () => deleteSequence(btn.dataset.seqDelete).catch(handleSequenceActionError));
+    onClickWithProgress(btn, () => askToDeleteSequence(btn.dataset.seqDelete).catch(handleSequenceActionError));
   });
 
   if (restoreListFocus && (!document.activeElement || document.activeElement === document.body
@@ -22006,15 +23061,31 @@ function renderSequenceList() {
   }
 }
 
+// ↑/↓ walk the sequences, from the list or with nothing in focus: a step has
+// keys of its own.
+function onSequenceListKeydown(event) {
+  const list = document.getElementById("sequenceListBody");
+  if (state.activeTool !== "sequence" || (event.target !== document.body && !list.contains(event.target))) return;
+  // Not tableArrowStep: it leaves a button alone, and each name here is one.
+  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+  if (!step || event.defaultPrevented || getActiveModalAction()
+    || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  event.preventDefault();
+  const rows = Array.from(list.querySelectorAll(".history-row"));
+  const next = rows[rows.findIndex((row) => row.dataset.seqId === state.selectedSequenceId) + step];
+  if (!next) return;
+  if (list.contains(document.activeElement)) next.querySelector(".seq-select").focus();
+  selectSequence(next.dataset.seqId)
+    .then(() => list.querySelector(".selected")?.scrollIntoView({ block: "nearest" }))
+    .catch(handleSequenceActionError);
+}
+
 function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   const editorTitle = document.getElementById("sequenceEditorTitle");
   const stepsContainer = document.getElementById("sequenceStepsContainer");
   const addStepBtn = document.getElementById("addSequenceStepButton");
   const saveBtn = document.getElementById("saveSequenceButton");
   const runBtn = document.getElementById("runSequenceButton");
-  const runMeta = document.getElementById("sequenceRunMeta");
-  const resultsBody = document.getElementById("sequenceRunResultsBody");
-  const pastBody = document.getElementById("sequencePastRunsBody");
 
   // DOM expansion belongs to this sequence in this session, not to an index
   // that may now identify a different step after removal.
@@ -22038,6 +23109,8 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   // The editor's buttons wait for a sequence to act on.
   for (const button of [addStepBtn, saveBtn, runBtn]) button.classList.toggle("hidden", !hasSequence);
   syncSequenceRunButton();
+  // The name's own field stands in for the title.
+  editorTitle.classList.toggle("hidden", hasSequence);
   editorTitle.textContent = hasSequence ? sequenceDisplayName(editing.name) : "No sequence selected";
   editorTitle.title = hasSequence ? editorTitle.textContent : "";
   const nameInput = document.getElementById("sequenceNameInput");
@@ -22047,6 +23120,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   if (nameInput.value !== nameValue) nameInput.value = nameValue;
 
   if (hasSequence) {
+    const play = trackMoves(stepsContainer, ".sequence-step-card", (card) => card.dataset.stepId);
     stepsContainer.innerHTML = editing.steps.map((step, idx) => {
       // Migrate legacy binary drafts before textarea newline normalization.
       // Body template substitution operates on text: do not silently encode it.
@@ -22117,12 +23191,19 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         </div>
         <textarea class="step-request-text"${step.binary_body_blocked ? " readonly" : ""} spellcheck="false" aria-label="Step ${idx + 1} raw HTTP request" aria-invalid="${Boolean(requestError)}" aria-describedby="${requestErrorId}">${escapeHtml(reqText)}</textarea>
         <p class="step-request-error${requestError ? "" : " hidden"}" id="${requestErrorId}">${escapeHtml(requestError)}</p>
-        <details class="step-extractions"${expandedSteps.has(step.id) || focusExtractionStepId === step.id ? " open" : ""}>
-          <summary>Extractions (${step.extractions.length}) <button class="secondary-action ext-add" data-add-ext="${idx}" aria-label="Add extraction to step ${idx + 1}">+ Extract</button></summary>
+        <p class="step-note step-target hidden"><span class="step-target-text"></span><button type="button" data-clear-target="${idx}" title="Connect to the host instead" aria-label="Connect step ${idx + 1} to its host instead">&times;</button></p>
+        <p class="step-note step-unset hidden"></p>
+        <div class="step-extractions-row">
+          ${extractionsHtml ? `<details class="step-extractions"${expandedSteps.has(step.id) || focusExtractionStepId === step.id ? " open" : ""}>
+          <summary>${step.extractions.length} extraction${step.extractions.length === 1 ? "" : "s"}</summary>
           ${extractionsHtml}
-        </details>
+        </details>` : ""}
+          <button class="secondary-action ext-add" type="button" data-add-ext="${idx}" aria-label="Add extraction to step ${idx + 1}">Add extraction</button>
+        </div>
       </div>`;
-    }).join("") || '<p class="empty-copy">No steps yet. Choose <strong>+ Step</strong>, then paste a raw HTTP request into the step.</p>';
+    }).join("") || '<p class="empty-copy">No steps yet.</p>';
+    renderSequenceStepNotes();
+    play();
 
     if (!stepsContainer._sequenceDraftSyncWired) {
       stepsContainer._sequenceDraftSyncWired = true;
@@ -22137,6 +23218,13 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
     stepsContainer.querySelectorAll(".step-move").forEach((btn) => {
       btn.addEventListener("click", () => {
         moveSequenceStep(Number(btn.dataset.moveStep), Number(btn.dataset.moveDirection));
+      });
+    });
+    stepsContainer.querySelectorAll("[data-clear-target]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.editingSequence.steps[Number(btn.dataset.clearTarget)].target = null;
+        renderSequenceStepNotes();
+        markSequenceDraftDirty();
       });
     });
     stepsContainer.querySelectorAll(".step-remove").forEach((btn) => {
@@ -22165,39 +23253,74 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
       variables?.[variables.length - 1]?.focus();
     }
   } else {
-    stepsContainer.innerHTML = `<div style="padding:20px;color:var(--text-muted);font-size:0.85rem">Select or create a sequence to start building steps.</div>`;
+    stepsContainer.innerHTML = "";
   }
 
-  // Run results
+  renderSequenceRuns();
+}
+
+function sequenceRunStatusLabel(status) {
+  return status === "completed" ? "Completed" : status === "failed" ? "Failed" : "Unknown";
+}
+
+function renderSequenceRuns() {
   const run = normalizeSequenceRunResult(state.sequenceRunResult);
   state.sequenceRunResult = run;
-  if (run) {
-    const stepResults = jsonArray(run.step_results);
-    runMeta.textContent = `${run.sequence_name || "Sequence"} — ${run.status || "unknown"} — ${stepResults.length} steps`;
-    resultsBody.innerHTML = stepResults.map((sr, i) => {
-      const extracted = Object.entries((sr && typeof sr.extracted === "object" && sr.extracted) || {}).map(([k, v]) => `${k}=${v}`).join(", ");
-      return `<tr>
+  document.getElementById("sequenceRunMeta").textContent = run
+    ? `${sequenceDisplayName(run.sequence_name)} · ${sequenceRunStatusLabel(run.status)}` : "";
+  document.getElementById("sequenceRunResultsBody").innerHTML = run
+    ? run.step_results.map((sr, i) => {
+        const label = escapeHtml(sr?.label || `Step ${i + 1}`);
+        const values = Object.entries((sr && typeof sr.extracted === "object" && sr.extracted) || {})
+          .map(([name, value]) => `<p class="sequence-step-values">${escapeHtml(`${name} = ${value}`)}</p>`).join("");
+        const error = sr?.error ? `<p class="sequence-step-error">${escapeHtml(sr.error)}</p>` : "";
+        // A step that failed before it was sent has no request to open.
+        const row = sr?.transaction_id
+          ? { tag: `<tr class="history-row" data-transaction-id="${escapeHtml(sr.transaction_id)}">`,
+              name: `<button type="button" class="seq-select">${label}</button>` }
+          : { tag: "<tr>", name: label };
+        return `${row.tag}
         <td>${i + 1}</td>
-        <td>${escapeHtml(sr?.label || `Step ${i + 1}`)}</td>
-        <td>${sr?.error ? `<span style="color:var(--danger)">${escapeHtml(sr.error)}</span>` : escapeHtml(String(sr?.status ?? "-"))}</td>
-        <td>${sr?.duration_ms != null ? `${sr.duration_ms} ms` : "-"}</td>
-        <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(extracted || "-")}</td>
+        <td>${row.name}${values}${error}</td>
+        <td>${escapeHtml(String(sr?.status ?? "-"))}</td>
+        <td>${sr?.duration_ms != null ? `${sr.duration_ms.toLocaleString()} ms` : "-"}</td>
       </tr>`;
-    }).join("");
-  } else {
-    runMeta.textContent = "No sequence run yet.";
-    resultsBody.innerHTML = `<tr class="empty-row"><td colspan="5">Run a sequence to see results.</td></tr>`;
-  }
+      }).join("")
+    : `<tr class="empty-row"><td colspan="4">No results yet.</td></tr>`;
 
-  // Past runs
-  pastBody.innerHTML = state.sequencePastRuns.length
-    ? state.sequencePastRuns.map((r) => `<tr>
-        <td>${escapeHtml(r.sequence_name)}</td>
-        <td>${escapeHtml(r.status)}</td>
-        <td>${r.step_count}</td>
+  document.getElementById("sequencePastRunsBody").innerHTML = state.sequencePastRuns.length
+    ? state.sequencePastRuns.map((r) => `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
+        <td><button type="button" class="seq-select">${escapeHtml(sequenceDisplayName(r.sequence_name))}</button></td>
+        <td>${sequenceRunStatusLabel(r.status)}</td>
         <td>${escapeHtml(formatTimestamp(r.started_at))}</td>
       </tr>`).join("")
-    : `<tr class="empty-row"><td colspan="4">No past runs.</td></tr>`;
+    : `<tr class="empty-row"><td colspan="3">No past runs</td></tr>`;
+}
+
+async function showPastSequenceRun(id) {
+  const request = {};
+  state.sequencePastRunRequest = request;
+  const sessionId = currentSequenceSessionId();
+  const selectionGeneration = state.sequenceSelectionGeneration;
+  const shownId = state.sequenceRunResult?.id;
+  const response = await fetch(sequenceSessionPath(`/api/sequence-runs/${encodeURIComponent(id)}`, sessionId));
+  await requireOkResponse(response, "Failed to load the run.");
+  const run = normalizeSequenceRunResult(await response.json());
+  // A newer click, another sequence or a run that ended meanwhile owns the pane.
+  if (state.sequencePastRunRequest !== request || !isCurrentSequenceSession(sessionId)
+    || state.sequenceSelectionGeneration !== selectionGeneration || state.sequenceRunResult?.id !== shownId) return;
+  state.sequenceRunResult = run;
+  renderSequenceRuns();
+}
+
+// Opened with none picked, the tool shows the first one, not an empty editor.
+function openFirstSequence() {
+  const first = state.sequenceDefinitions[0];
+  if (state.editingSequence || !first) return;
+  state.selectedSequenceId = first.id;
+  state.editingSequence = JSON.parse(JSON.stringify(first));
+  state.sequenceDirty = false;
+  bumpSequenceDraftVersion();
 }
 
 function normalizeSequenceRunResult(run) {
@@ -22273,6 +23396,9 @@ async function toggleIntercept() {
 
 async function saveProxySettings() {
   const sessionId = currentSessionId();
+  // Accepted, these are what the form was filled with. What is typed while the
+  // save runs is not part of it.
+  const submitted = new Map([...(state.proxySettingsFilled || [])].map(([input, { key }]) => [input, { key, value: input[key] }]));
   const scopePatterns = els.proxySettingScopePatterns.value
     .split("\n")
     .map((line) => line.trim())
@@ -22359,7 +23485,6 @@ async function saveProxySettings() {
     runtimeUpdate.oast_token = oastTokenValue;
   }
 
-  const tokenWillBeUpdated = Object.prototype.hasOwnProperty.call(runtimeUpdate, "oast_token");
   let startupResult = currentStartup;
   if (startupChanged) {
     const startupResponse = await fetch("/api/startup-settings", {
@@ -22395,7 +23520,7 @@ async function saveProxySettings() {
         console.error(reloadError);
       }
     }
-    throw new Error(message);
+    throw new Error(startupChanged ? `The listen address was saved, but the other settings were not. ${message}`.trim() : message);
   }
   const runtimeResult = await runtimeResponse.json();
   if (sessionId !== currentSessionId()) {
@@ -22404,6 +23529,7 @@ async function saveProxySettings() {
   if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.scopeChanged?.(state.runtime, runtimeResult);
   state.runtime = runtimeResult;
   state.oastTokenClearPending = false;
+  state.proxySettingsFilled = submitted;
   if (startupResult) {
     state.settings.startup = startupResult;
   }
@@ -22418,12 +23544,6 @@ async function saveProxySettings() {
 
   renderInterceptStatus();
   renderProxySettings();
-  if (tokenWillBeUpdated) {
-    const oastTokenInput = document.getElementById("proxySettingOastToken");
-    if (oastTokenInput) {
-      oastTokenInput.value = "";
-    }
-  }
   invalidateVisibleEntriesCache();
   scheduleRefresh();
   return startupResult;
@@ -22628,6 +23748,8 @@ async function fetchBrowserCatalog() {
 
 // One row of the browser menu, as markup. Pure so it can be tested without a DOM.
 function browserMenuRowHtml(entry) {
+  const id = String(entry.browser);
+  const name = id === "browseros-neo" ? "BrowserOS neo" : id.charAt(0).toUpperCase() + id.slice(1);
   const missing = entry.requirements?.filter((item) => !item.found) || [];
   // The address comes from the server's catalog, and only an https one becomes a
   // link: the page it points to is the vendor's, opened outside Sniper.
@@ -22651,13 +23773,13 @@ function browserMenuRowHtml(entry) {
     ? ` <span class="browser-menu-agent" title="Built for AI agents">AI</span>`
     : "";
   const install = installUrl
-    ? `<a class="browser-menu-install" href="${escapeHtml(installUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Install ${escapeHtml(entry.browser)}">Install &#8599;</a>`
+    ? `<a class="browser-menu-install" href="${escapeHtml(installUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Install ${escapeHtml(name)}">Install &#8599;</a>`
     : "";
   return `
     <div class="browser-menu-row${pin ? " has-pin" : ""}${install ? " has-install" : ""}">
       <button class="context-menu-item browser-menu-open" type="button" role="menuitem"
         data-open="${escapeHtml(entry.browser)}" title="${escapeHtml(title)}" ${entry.installed ? "" : "disabled"}>
-        <span class="browser-menu-name">${escapeHtml(entry.browser)}${agentMark}</span>
+        <span>${escapeHtml(name)}${agentMark}</span>
         <span class="browser-menu-note">${escapeHtml(note)}</span>
       </button>
       ${pin}
@@ -22676,7 +23798,7 @@ function renderBrowserMenu(catalog) {
   // could not be read: a switch showing a guess would mislead.
   const share = typeof menu.shareSignIns === "boolean" ? `
     <div class="context-menu-divider"></div>
-    <label class="browser-menu-option browser-menu-share" title="Saved for every launch. A browser opened for another session starts with the cookies of the same browser in the active session. Turn it off to test as different users.">
+    <label class="browser-menu-option browser-menu-share" title="Saved for every launch. A browser starts with the sign-ins of all of Sniper's browsers of the same kind, so signing in once serves every session. Turn it off to test as different users.">
       Share sign-ins
       <button class="switch" type="button" role="switch" aria-checked="${menu.shareSignIns}" aria-label="Share sign-ins" data-share-sign-ins></button>
     </label>` : "";
@@ -22803,18 +23925,24 @@ function formatStructuredApiErrorMessage(payload) {
   return error;
 }
 
-async function forwardSelectedIntercept() {
-  if (!state.selectedInterceptRecord || state.selectedInterceptRecord.id !== state.selectedInterceptId) return;
+// The selected held request as the editor has it.
+function interceptRequestDraft(record) {
   const view = getCMView("interceptReq");
-  const interceptReqText = view ? view.getText() : (els.interceptRequestEditor ? els.interceptRequestEditor.value : "");
+  const text = view ? view.getText() : (els.interceptRequestEditor ? els.interceptRequestEditor.value : "");
   // CM shows a binary body as bytes; a native textarea keeps it as Base64.
   const bytes = Boolean(view);
-  const request = parseEditableRawRequest(interceptReqText, state.selectedInterceptRecord.request, true, { bytes });
   // The editor is the only place that knows whether anything was actually typed.
-  const originalReqText = buildEditableRawRequest(state.selectedInterceptRecord.request, true, { bytes });
+  const original = buildEditableRawRequest(record.request, true, { bytes });
   const edited = view?.preservesLineEndings
-    ? interceptReqText !== originalReqText
-    : interceptReqText.replace(/\r\n?/g, "\n") !== originalReqText.replace(/\r\n?/g, "\n");
+    ? text !== original
+    : text.replace(/\r\n?/g, "\n") !== original.replace(/\r\n?/g, "\n");
+  return { text, bytes, edited };
+}
+
+async function forwardSelectedIntercept() {
+  if (!state.selectedInterceptRecord || state.selectedInterceptRecord.id !== state.selectedInterceptId) return;
+  const { text, bytes, edited } = interceptRequestDraft(state.selectedInterceptRecord);
+  const request = parseEditableRawRequest(text, state.selectedInterceptRecord.request, true, { bytes });
   if (state.selectedInterceptRecord.is_websocket && request.body) {
     showToast("WebSocket upgrade requests must not include a request body.", "error");
     return;
@@ -23865,6 +24993,7 @@ function duplicateActiveReplayTab() {
       frameWindowStart: tab.wsFrameWindowStart,
       framesTruncated: !!tab.wsFramesTruncated,
       customLabel: tab.customLabel || "",
+      group: tab.group,
     });
     return;
   }
@@ -23891,6 +25020,7 @@ function duplicateActiveReplayTab() {
     requestText,
     httpVersionMode: replayHttpVersionState(request, requestText, tab.httpVersionMode),
     customLabel: tab.customLabel || "",
+    group: tab.group,
     responseRecord: cloneTransactionRecord(tab.responseRecord),
     targetScheme: target.scheme,
     targetHost: target.host,
@@ -24000,6 +25130,7 @@ function createReplayTab(seed = {}) {
     id: generateUuid(),
     sequence: state.replayTabSequence,
     customLabel: normalizeReplayTabCustomLabel(seed.customLabel || ""),
+    group: seed.group || "",
     pinned: !!seed.pinned,
     baseRequest,
     sourceTransactionId: seed.sourceTransactionId || null,
@@ -24035,54 +25166,202 @@ function getActiveReplayTab() {
   return state.replayTabs.find((tab) => tab.id === state.activeReplayTabId) || null;
 }
 
-// The rows top to bottom: pinned, an agent's, then the rest.
+// The strip's rows, top to bottom: pinned, an agent's, then the rest. A group
+// is an agent's until a person's tab is in it.
+function replayTabRow(tab) {
+  if (tab.pinned) return "pinned";
+  const agents = tab.openedBy && (!tab.group || replayGroupTabs(tab.group).every((other) => other.openedBy));
+  return agents ? "agent" : "tabs";
+}
+
 function getReplayTabVisualOrder() {
-  const row = (tab) => (tab.pinned ? 0 : tab.openedBy ? 1 : 2);
-  return [...state.replayTabs].sort((a, b) => row(a) - row(b));
+  const rows = ["pinned", "agent", "tabs"];
+  const place = new Map(state.replayTabs.map((tab) => [tab, rows.indexOf(replayTabRow(tab))]));
+  return [...state.replayTabs].sort((a, b) => place.get(a) - place.get(b));
+}
+
+// The tabs that are on the strip: a folded group shows the open one alone.
+function shownReplayTabs() {
+  return getReplayTabVisualOrder().filter((tab) => tab.pinned || tab.id === state.activeReplayTabId
+    || !state.replayFoldedGroups.includes(tab.group));
+}
+
+// ─── Replay tab groups ───
+
+// A group is the tabs that carry its name, drawn as one box where the first of
+// them is. The CLI, a copy and an unpin leave a tab elsewhere in the list, so
+// they are put side by side before the strip is drawn. A group that has ended
+// is no longer folded, or a new one of that name would hide its tabs at once.
+function gatherReplayTabGroups() {
+  const first = new Map();
+  const place = new Map(state.replayTabs.map((tab, index) => {
+    if (!tab.group || tab.pinned) return [tab, index];
+    if (!first.has(tab.group)) first.set(tab.group, index);
+    return [tab, first.get(tab.group)];
+  }));
+  state.replayTabs.sort((a, b) => place.get(a) - place.get(b));
+  state.replayFoldedGroups = state.replayFoldedGroups.filter((name) => first.has(name));
+}
+
+// Not a pinned one, which is on the pinned row until it is unpinned.
+function replayGroupTabs(name) {
+  return state.replayTabs.filter((tab) => tab.group === name && !tab.pinned);
+}
+
+function toggleReplayTabGroup(name) {
+  const folded = state.replayFoldedGroups;
+  state.replayFoldedGroups = folded.includes(name) ? folded.filter((other) => other !== name) : [...folded, name];
+  scheduleWorkspaceStateSave();
+  renderReplayTabs({ keepScroll: true });
+}
+
+// Puts tabs in a group, or in none when there is no name. They go to its end,
+// and a new group is where the first of them was. Out of a group, a tab is
+// beside it.
+function moveReplayTabsToGroup(ids, name) {
+  const tabs = getReplayTabVisualOrder().filter((tab) => ids.includes(tab.id) && (tab.pinned || tab.group !== name));
+  // Each goes right behind the group, so the last one goes first.
+  if (!name) tabs.reverse();
+  for (const tab of tabs) {
+    const beside = replayGroupTabs(name || tab.group).filter((other) => other !== tab).at(-1);
+    if (beside?.group && !(tab.pinned && !name)) moveReplayTabBeside(tab.id, beside.id, true);
+    tab.group = name;
+    if (name) tab.pinned = false;
+  }
+  state.replaySelectedTabIds = [];
+  scheduleWorkspaceStateSave();
+  renderReplayTabs({ keepScroll: true });
+}
+
+// The name of a group that is there joins the two, and no name ends it.
+function renameReplayTabGroup(from, to) {
+  for (const tab of state.replayTabs) {
+    if (tab.group === from) tab.group = to;
+  }
+  state.replayFoldedGroups = state.replayFoldedGroups.map((name) => (name === from ? to : name));
+  scheduleWorkspaceStateSave();
+  renderReplayTabs({ keepScroll: true });
+}
+
+function closeReplayTabGroup(name) {
+  const tabs = replayGroupTabs(name);
+  showConfirmDialog(`Close ${tabs.length} tab${tabs.length === 1 ? "" : "s"} in "${name}"? Their Replay history is deleted.`, () => {
+    // The open one last, or each tab beside it would be opened in its turn.
+    const isOpen = (tab) => tab.id === state.activeReplayTabId;
+    tabs.sort((a, b) => isOpen(a) - isOpen(b));
+    return Promise.all(tabs.map((tab) => closeRepeaterTab(tab.id))).catch(handleWorkspaceActionError);
+  }, { title: "Close group", confirmLabel: "Close tabs" });
+}
+
+// Cmd- or Ctrl-click selects one more tab beside the open one, Shift-click
+// every tab from the open one to it, and a plain click ends the selection.
+// True when the click opens no tab.
+function selectReplayTabs(id, event) {
+  const selected = state.replaySelectedTabIds.filter((other) => replayTabById(other));
+  const toggles = event.metaKey || event.ctrlKey;
+  if (event.shiftKey) {
+    const shown = shownReplayTabs().map((tab) => tab.id);
+    const ends = [shown.indexOf(state.activeReplayTabId), shown.indexOf(id)];
+    state.replaySelectedTabIds = shown.slice(Math.min(...ends), Math.max(...ends) + 1);
+  } else if (toggles) {
+    const from = selected.length ? selected : [state.activeReplayTabId];
+    state.replaySelectedTabIds = from.includes(id) ? from.filter((other) => other !== id) : [...from, id];
+  } else if (selected.length) {
+    state.replaySelectedTabIds = [];
+  } else {
+    return false;
+  }
+  renderReplayTabs({ keepScroll: true });
+  return !!(event.shiftKey || toggles) || id === state.activeReplayTabId;
+}
+
+// What the menu and a drag of a tab take: all the selected when it is one.
+function replayTabsWith(id) {
+  return state.replaySelectedTabIds.includes(id) ? state.replaySelectedTabIds : [id];
+}
+
+function showReplayTabMenu(event, id) {
+  const ids = replayTabsWith(id);
+  // A pinned tab is not in its group while it is pinned.
+  const groupOf = (tab) => (tab.pinned ? "" : tab.group || "");
+  const own = new Set(state.replayTabs.filter((tab) => ids.includes(tab.id)).map(groupOf));
+  const groups = [...new Set(state.replayTabs.map(groupOf))].filter(Boolean).sort((a, b) => a.localeCompare(b));
+  openReplayStripMenu(event, [
+    ...groups.filter((name) => own.size > 1 || !own.has(name))
+      .map((name) => [`Move to ${name}`, () => moveReplayTabsToGroup(ids, name)]),
+    ["New group…", (click) => askReplayGroupName(click, "", (name) => moveReplayTabsToGroup(ids, name))],
+    ...(groups.some((name) => own.has(name)) ? [["Remove from group", () => moveReplayTabsToGroup(ids, "")]] : []),
+    ...(agentController?.isThere() && replayTabById(id)?.type !== "websocket"
+      ? [["Ask agent", () => { openReplayTab(id); agentController.ask(); }]] : []),
+  ]);
+}
+
+function showReplayTabGroupMenu(event, name) {
+  openReplayStripMenu(event, [
+    ["Rename group", (click) => askReplayGroupName(click, name, (next) => renameReplayTabGroup(name, next))],
+    ["Ungroup", () => renameReplayTabGroup(name, "")],
+    ["Close group", () => closeReplayTabGroup(name)],
+  ]);
+}
+
+// Each item is its label and what a click on it does. The click then reaches
+// the document, which closes the menu.
+function openReplayStripMenu(event, items) {
+  closeSessionContextMenu();
+  const menu = document.createElement("div");
+  menu.className = "context-menu session-context-menu";
+  menu.innerHTML = items.map(([label], index) => `<button class="context-menu-item" data-action="${index}">${escapeHtml(label)}</button>`).join("");
+  document.body.appendChild(menu);
+  const size = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(event.clientX, window.innerWidth - size.width - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(event.clientY, window.innerHeight - size.height - 4))}px`;
+  sessionContextMenuEl = menu;
+  menu.addEventListener("click", (click) => {
+    const item = items[click.target.closest("[data-action]")?.dataset.action];
+    if (item) item[1](click);
+    else click.stopPropagation();
+  });
+}
+
+// The menu becomes a field for a group's name. A field on the strip would go
+// when the strip is drawn again, as it is at every send.
+function askReplayGroupName(click, name, save) {
+  click.stopPropagation();
+  sessionContextMenuEl.innerHTML = `<input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="Group name" maxlength="80" aria-label="Group name" spellcheck="false" autocomplete="off">`;
+  const input = sessionContextMenuEl.querySelector("input");
+  input.addEventListener("keydown", (event) => {
+    event.stopPropagation();
+    if (event.isComposing || event.keyCode === 229) return;
+    const next = event.key === "Enter" ? normalizeReplayTabCustomLabel(input.value) : "";
+    if (event.key === "Escape" || next) closeSessionContextMenu();
+    if (next) save(next);
+  });
+  input.focus();
+  input.select();
 }
 
 // ─── Replay tab drag reorder ───
 
 // Pinned tabs sit on their own row above the others, so which row a tab is
 // dropped on says whether it is pinned: dragging between the rows pins or
-// unpins it, the way dragging within a row reorders it.
+// unpins it, the way dragging within a row reorders it. Dropped in a group it
+// joins it, and beside one it is in none. A group dragged by its name is its
+// first tab here, and its slot is the whole box.
 let replayTabDragId = null;
 
 function clearReplayTabDropSlot() {
-  els.replayTabStrip?.classList.remove("tab-dragging", "pin-zone", "agent-drag");
-  els.replayTabStrip?.querySelectorAll(".replay-tab").forEach((element) => {
+  els.replayTabStrip?.classList.remove("tab-dragging", "pin-zone", "agent-drag", "drag-selected");
+  els.replayTabStrip?.querySelectorAll(".dragging").forEach((element) => {
     element.classList.remove("dragging");
   });
 }
 
-// Moving the slot in the DOM relocates every tab after it in one frame, which
-// reads as a jump. Record where the tabs were, let the move happen, then play
-// them back from their old positions (FLIP) so the gap looks like it opens.
+// Moving the slot in the DOM relocates every tab after it. The tabs stay the
+// same elements while one is dragged.
 function animateReplayTabStrip(mutate) {
-  const strip = els.replayTabStrip;
-  if (!strip) {
-    mutate();
-    return;
-  }
-  const tabs = Array.from(strip.querySelectorAll(".replay-tab"));
-  const before = tabs.map((tab) => tab.getBoundingClientRect());
+  const play = trackMoves(els.replayTabStrip, ".replay-tab, .replay-tab-group", (box) => box);
   mutate();
-  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-  tabs.forEach((tab, index) => {
-    // Vertical too: wrapped rows and the pinned row move tabs between lines.
-    const after = tab.getBoundingClientRect();
-    const dx = before[index].left - after.left;
-    const dy = before[index].top - after.top;
-    if (!dx && !dy) return;
-    // Web Animations rather than a transition on an inline transform: releasing
-    // one of those needs requestAnimationFrame, which does not run while the
-    // window is hidden or occluded — the strip would stay frozen mid-slide with
-    // the tabs offset. This also leaves no inline styles to clean up.
-    tab.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], {
-      duration: 180,
-      easing: "cubic-bezier(0.2, 0, 0, 1)",
-    });
-  });
+  play();
 }
 
 function replayTabById(id) {
@@ -24108,26 +25387,59 @@ function moveReplayTabBeside(draggedId, targetId, placeAfter) {
 // already sitting where the operator dropped it.
 function commitReplayTabDrag() {
   const draggedId = replayTabDragId;
-  const tab = replayTabById(draggedId);
-  const slot = els.replayTabStrip?.querySelector(".replay-tab.dragging");
+  const slot = els.replayTabStrip?.querySelector(".dragging");
   let moved = false;
-  let previousPinned = null;
-  if (tab && slot) {
-    const before = slot.previousElementSibling?.dataset?.replayTabId;
-    const after = slot.nextElementSibling?.dataset?.replayTabId;
-    if (before) moved = moveReplayTabBeside(draggedId, before, true);
-    else if (after) moved = moveReplayTabBeside(draggedId, after, false);
-    const rowName = slot.parentElement?.dataset?.replayTabRow;
-    const pinned = rowName === "pinned";
-    if (!!tab.pinned !== pinned) {
-      previousPinned = !!tab.pinned;
-      tab.pinned = pinned;
+  const repinned = [];
+  if (replayTabById(draggedId) && slot) {
+    const wholeGroup = slot.dataset?.replayTabGroup;
+    const ids = wholeGroup ? replayGroupTabs(wholeGroup).map((tab) => tab.id) : replayTabsWith(draggedId);
+    const { replayTabRow: row, replayTabGroup: group } = slot.parentElement?.dataset || {};
+    const takesGroup = wholeGroup && row === "tabs" && replayTabRow(replayTabById(draggedId)) === "agent";
+    // The nearest tab on that side of the slot that stays where it is. A group
+    // stands there for its tabs, from its end after one and its start before.
+    const neighbour = (side, end) => {
+      for (let element = slot[side]; element; element = element[side]) {
+        const { replayTabId: id, replayTabGroup: name } = element.dataset;
+        const tabs = name ? replayGroupTabs(name) : [replayTabById(id)];
+        const found = tabs.filter((tab) => tab && !ids.includes(tab.id)).at(end);
+        if (found) return found.id;
+      }
+      return null;
+    };
+    const before = neighbour("previousElementSibling", -1);
+    const after = !before && neighbour("nextElementSibling", 0);
+    // A folded group has no tab on the strip to be put beside: its last is.
+    let beside = before || after
+      || (group && replayGroupTabs(group).filter((tab) => !ids.includes(tab.id)).at(-1)?.id);
+    let placeAfter = !after;
+    for (const tab of getReplayTabVisualOrder().filter((other) => ids.includes(other.id))) {
+      if (beside) moved = moveReplayTabBeside(tab.id, beside, placeAfter) || moved;
+      beside = tab.id;
+      placeAfter = true;
+      if (takesGroup) {
+        tab.openedBy = null;
+        moved = true;
+      }
+      if (wholeGroup) continue;
+      const pinned = row === "pinned";
+      if (!!tab.pinned !== pinned) {
+        repinned.push([tab, !!tab.pinned]);
+        tab.pinned = pinned;
+      }
+      // Pinned, a tab keeps its group for when it is unpinned.
+      const next = group || (pinned && tab.group) || "";
+      if ((tab.group || "") !== next) {
+        tab.group = next;
+        moved = true;
+      }
+      // Taken out of the CLI's row, the tab is the person's. A group still
+      // says who opened it.
+      if (tab.openedBy && row !== "agent" && !group) {
+        tab.openedBy = null;
+        moved = true;
+      }
     }
-    // Taken out of the CLI's row, the tab is the person's.
-    if (tab.openedBy && rowName !== "agent") {
-      tab.openedBy = null;
-      moved = true;
-    }
+    state.replaySelectedTabIds = [];
   }
   replayTabDragId = null;
   clearReplayTabDropSlot();
@@ -24135,16 +25447,16 @@ function commitReplayTabDrag() {
   // drag has to be put back too.
   renderReplayTabs({ keepScroll: true });
   // A pin changed by dragging saves the way the pin button does.
-  if (previousPinned !== null) persistReplayTabMetadataEdit(tab, "pinned", previousPinned);
-  else if (moved) scheduleWorkspaceStateSave();
+  for (const [tab, previousPinned] of repinned) persistReplayTabMetadataEdit(tab, "pinned", previousPinned);
+  if (moved && !repinned.length) scheduleWorkspaceStateSave();
 }
 
 // Which row the pointer is aiming at. The rows shown are read in their
 // on-screen order, and two neighbours split at the gap between them: by height
 // when stacked, sideways when they share a line, as a pin zone opened beside
 // the tabs does (see dragstart). A person cannot put a tab among an agent's, so
-// over that row theirs stays with the rest.
-function replayTabDropRow(event) {
+// over that row theirs stays with the rest. A group is not pinned as one.
+function replayTabDropRow(event, slot) {
   const middle = (box) => (box.top + box.bottom) / 2;
   const sameLine = (a, b) => Math.abs(middle(a) - middle(b)) < Math.min(a.height, b.height) / 2;
   const rows = Array.from(els.replayTabStrip.querySelectorAll(".replay-tab-list"),
@@ -24162,18 +25474,32 @@ function replayTabDropRow(event) {
   }
   const target = rows[index]?.row || null;
   const dragged = replayTabById(replayTabDragId);
-  if (target?.dataset?.replayTabRow === "agent" && !(dragged?.openedBy && !dragged.pinned)) {
-    return rows.find(({ row }) => row.dataset?.replayTabRow === "tabs")?.row || null;
+  const group = slot?.dataset.replayTabGroup;
+  const agents = group ? replayTabRow(dragged) === "agent" : dragged?.openedBy && !dragged.pinned;
+  const aimed = target?.dataset?.replayTabRow;
+  if ((aimed === "agent" && !agents) || (aimed === "pinned" && group)) {
+    const name = agents ? "agent" : "tabs";
+    return rows.find(({ row }) => row.dataset?.replayTabRow === name)?.row || null;
   }
   return target;
 }
 
-// The tab that should follow the dropped one in this row: the first one on a
-// line below the pointer, or on its line and right of it. The pointer's height
-// is held inside the row's lines so that the bar's padding, or the + button
-// past the end, still lands on the nearest line.
-function replayTabDropAnchor(row, slot, event) {
-  const run = Array.from(row.querySelectorAll(".replay-tab")).filter((element) => element !== slot);
+// A tab goes into the group it is held over, and beside it at the group's very
+// edges, or there would be no way to put one between two groups.
+function replayTabDropPlace(row, slot, event) {
+  const group = event.target.closest?.(".replay-tab-group");
+  if (!group || !row.contains(group) || slot.dataset.replayTabGroup) return row;
+  const box = group.getBoundingClientRect();
+  return event.clientX < box.left + 8 || event.clientX > box.right - 8 ? row : group;
+}
+
+// The tab or group that should follow the dropped one in this row or group:
+// the first one on a line below the pointer, or on its line and right of it.
+// The pointer's height is held inside the row's lines so that the bar's
+// padding, or the + button past the end, still lands on the nearest line.
+function replayTabDropAnchor(place, slot, event) {
+  const run = Array.from(place.querySelectorAll(":scope > .replay-tab, :scope > .replay-tab-group"))
+    .filter((element) => element !== slot);
   const bounds = run.map((element) => element.getBoundingClientRect());
   const centers = bounds.map((box) => (box.top + box.bottom) / 2);
   const y = Math.min(Math.max(event.clientY, Math.min(...centers)), Math.max(...centers));
@@ -24196,16 +25522,17 @@ function wireReplayTabStripDragCleanup() {
     if (!replayTabDragId) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
-    const slot = els.replayTabStrip?.querySelector(".replay-tab.dragging");
-    const row = slot && replayTabDropRow(event);
+    const slot = els.replayTabStrip?.querySelector(".dragging");
+    const row = slot && replayTabDropRow(event, slot);
     if (!row) return;
+    const place = replayTabDropPlace(row, slot, event);
     // Scanning the row's tabs beats looking at whatever is under the pointer:
     // past the last tab, over the + button, or in the bar's padding there is
     // nothing under it, and the drag would just stop moving — which is what "I
     // dragged it to the end and it stayed put" was.
-    const anchor = replayTabDropAnchor(row, slot, event);
-    if (slot.parentElement !== row || slot.nextElementSibling !== anchor) {
-      animateReplayTabStrip(() => row.insertBefore(slot, anchor));
+    const anchor = replayTabDropAnchor(place, slot, event);
+    if (slot.parentElement !== place || slot.nextElementSibling !== anchor) {
+      animateReplayTabStrip(() => place.insertBefore(slot, anchor));
     }
   });
 
@@ -24225,25 +25552,32 @@ function wireReplayTabStripDragCleanup() {
   });
 }
 
-function wireReplayTabDragReorder(tabElement, id) {
+// `element` is a tab, or a group with the id of its first.
+function wireReplayTabDragReorder(element, id) {
   wireReplayTabStripDragCleanup();
-  tabElement.addEventListener("dragstart", (event) => {
+  element.addEventListener("dragstart", (event) => {
+    // A tab's own drag bubbles to its group.
+    if (event.target !== element) return;
     replayTabDragId = id;
     // Emptying the tab has to wait a tick: the browser takes the drag image from
     // the element as it is at the end of this handler, and an already-emptied
     // one gives it nothing to carry.
     setTimeout(() => {
       if (replayTabDragId !== id) return;
-      tabElement.classList.add("dragging");
+      element.classList.add("dragging");
+      // What is an agent's can go back to its row, so the row stays up even
+      // when the drag has emptied it, or the tab is in a group.
+      const tab = replayTabById(id);
+      els.replayTabStrip.classList.toggle("agent-drag", element.dataset.replayTabGroup
+        ? replayTabRow(tab) === "agent" : !!tab?.openedBy && !tab.pinned);
+      if (element.dataset.replayTabGroup) return;
       // With nothing pinned the pinned row is hidden, so the drag opens a pin
       // zone for it — beside the tabs, not on a row above them: a new row would
       // push every tab down a line under the still pointer, which would then
       // be aiming at the pin zone before it had moved.
       els.replayTabStrip.classList.add("tab-dragging");
       els.replayTabStrip.classList.toggle("pin-zone", !els.replayTabStrip.querySelector(".replay-tab.pinned"));
-      // An agent's tab can go back to its row, so the row stays up even when
-      // the tab was the only one on it.
-      els.replayTabStrip.classList.toggle("agent-drag", tabElement.classList.contains("agent"));
+      els.replayTabStrip.classList.toggle("drag-selected", replayTabsWith(id).length > 1);
     }, 0);
     event.dataTransfer.effectAllowed = "move";
     // Firefox will not start a drag without data on the transfer, but the type
@@ -24253,7 +25587,7 @@ function wireReplayTabDragReorder(tabElement, id) {
     event.dataTransfer.setData("application/x-sniper-replay-tab", id);
   });
 
-  tabElement.addEventListener("dragend", () => {
+  element.addEventListener("dragend", () => {
     // A committed drop already cleared this; only a cancelled drag gets here
     // with the preview still in the DOM.
     if (!replayTabDragId) return;
@@ -24274,6 +25608,9 @@ function renderReplayTabs(options = {}) {
     ? focused?.closest?.(".replay-tab")?.dataset.replayTabId : null;
   const focusedControl = [".replay-tab-button", ".replay-tab-pin-btn", ".replay-tab-close"]
     .find((selector) => focused?.matches?.(selector));
+  const focusedGroup = focused?.matches?.(".replay-tab-group-name")
+    ? focused.parentElement.dataset.replayTabGroup : null;
+  gatherReplayTabGroups();
   const sortedTabs = getReplayTabVisualOrder();
   // What the CLI changed on the tab in front of the person is seen.
   const shownTab = state.activeTool === "replay"
@@ -24302,17 +25639,18 @@ function renderReplayTabs(options = {}) {
   const tabMarkup = (tab) => {
     const isActive = tab.id === state.activeReplayTabId;
     const active = isActive ? "active" : "";
-    const row = tab.pinned ? "pinned" : tab.openedBy ? "agent" : "";
+    const selected = state.replaySelectedTabIds.includes(tab.id) ? "selected" : "";
+    const row = replayTabRow(tab);
     const changedBy = tab.changedBy ? escapeHtml(`Changed by ${tab.changedBy}`) : "";
     const agentDot = changedBy
       ? `<span class="replay-tab-agent-dot" role="img" aria-label="${changedBy}" title="${changedBy}"></span>` : "";
     // Who opened it shows before its name, drawn by CSS so the name can be
     // replaced alone and a click on it still selects the tab.
-    const actor = row === "agent" ? ` data-actor="${escapeHtml(tab.openedBy)}"` : "";
+    const actor = tab.openedBy && !tab.pinned ? ` data-actor="${escapeHtml(tab.openedBy)}"` : "";
     const pinBtnState = tab.pinned ? "on" : (!isActive ? "idle" : "");
     const pinHiddenAttrs = pinBtnState === "idle" ? 'tabindex="-1"' : "";
     const pinLabel = tab.pinned ? "Unpin tab" : "Pin tab";
-    const pinBtn = `<button class="replay-tab-pin-btn ${pinBtnState}" type="button" aria-label="${pinLabel}" title="${pinLabel}" aria-pressed="${tab.pinned ? "true" : "false"}" ${pinHiddenAttrs}>\uD83D\uDCCC</button>`;
+    const pinBtn = `<button class="replay-tab-pin-btn ${pinBtnState}" type="button" aria-label="${pinLabel}" title="${pinLabel}" aria-pressed="${tab.pinned ? "true" : "false"}" ${pinHiddenAttrs}></button>`;
     const autoLabel = replayTabAutoLabel(tab);
     const label = replayTabLabel(tab);
     const title = replayTabTooltipLabel(tab, label, autoLabel);
@@ -24323,7 +25661,7 @@ function renderReplayTabs(options = {}) {
     // the browser letting you select text inside the input.
     const dragAttr = state.replayRenamingTabId === tab.id ? "" : ' draggable="true"';
     return `
-      <div class="replay-tab ${active} ${row}" data-replay-tab-id="${tab.id}"${dragAttr}>
+      <div class="replay-tab ${active} ${selected} ${row}" data-replay-tab-id="${tab.id}"${dragAttr}>
         ${pinBtn}
         ${agentDot}
         ${labelControl}
@@ -24331,15 +25669,32 @@ function renderReplayTabs(options = {}) {
       </div>
     `.trim();
   };
+  const shownTabs = shownReplayTabs();
+  const groupMarkup = (name) => {
+    const tabs = replayGroupTabs(name);
+    const label = escapeHtml(name);
+    // Not draggable around a name that is being edited, like the tab itself.
+    const dragAttr = tabs.some((tab) => tab.id === state.replayRenamingTabId) ? "" : ' draggable="true"';
+    return `<div class="replay-tab-group" role="group" aria-label="${label}" data-replay-tab-group="${label}"${dragAttr}>`
+      + `<button class="replay-tab-group-name" type="button" title="${label}\n${tabs.length} tab${tabs.length === 1 ? "" : "s"}"`
+      + ` aria-expanded="${!state.replayFoldedGroups.includes(name)}">${label}</button>`
+      + `${tabs.filter((tab) => shownTabs.includes(tab)).map(tabMarkup).join("")}</div>`;
+  };
   // The pinned and agent rows render with nothing in them when they have no
   // tabs, so that :empty hides them and a drag can still drop into them.
-  const pinnedTabs = sortedTabs.filter((tab) => tab.pinned);
-  const agentTabs = sortedTabs.filter((tab) => !tab.pinned && tab.openedBy);
-  const otherTabs = sortedTabs.filter((tab) => !tab.pinned && !tab.openedBy);
+  const [pinnedTabs, agentTabs, otherTabs] = ["pinned", "agent", "tabs"]
+    .map((row) => sortedTabs.filter((tab) => replayTabRow(tab) === row));
+  // A group's tabs are side by side: the first of them draws it.
+  const rowMarkup = (tabs) => tabs.map((tab, index) => {
+    if (!tab.group) return tabMarkup(tab);
+    return tab.group === tabs[index - 1]?.group ? "" : groupMarkup(tab.group);
+  }).join("");
+  const play = trackMoves(els.replayTabStrip, ".replay-tab, .replay-tab-group, .replay-tab-group-name",
+    (box) => box.dataset.replayTabId ?? `group ${box.dataset.replayTabGroup ?? `name ${box.textContent}`}`);
   els.replayTabStrip.innerHTML =
     `<div class="replay-tab-list replay-tab-list-pinned" data-replay-tab-row="pinned" aria-label="Pinned tabs">${pinnedTabs.map(tabMarkup).join("")}</div>`
-    + `<div class="replay-tab-list replay-tab-list-agent" data-replay-tab-row="agent" aria-label="Opened from sniper-cli">${agentTabs.map(tabMarkup).join("")}</div>`
-    + `<div class="replay-tab-list" data-replay-tab-row="tabs">${otherTabs.map(tabMarkup).join("")}</div>`;
+    + `<div class="replay-tab-list replay-tab-list-agent" data-replay-tab-row="agent" aria-label="Opened from sniper-cli">${rowMarkup(agentTabs)}</div>`
+    + `<div class="replay-tab-list" data-replay-tab-row="tabs">${rowMarkup(otherTabs)}</div>`;
   // With no tab row to start a last line, the row above it shares its line
   // with + and the gear. Set here rather than with :has(), so the layout holds
   // while a drag moves a tab between the rows.
@@ -24352,7 +25707,8 @@ function renderReplayTabs(options = {}) {
     wireReplayTabDragReorder(tabElement, id);
     tabElement.addEventListener("pointerdown", (event) => {
       const editingId = state.replayRenamingTabId;
-      if (!editingId || event.target.closest(".replay-tab-name-input")) {
+      // The other buttons open no tab: losing the focus ends the rename.
+      if (!editingId || event.button || event.target.closest(".replay-tab-name-input")) {
         return;
       }
       const actionTabElement = event.target.closest(".replay-tab");
@@ -24381,7 +25737,7 @@ function renderReplayTabs(options = {}) {
       commitReplayTabRename(editingId, editingInput?.value || "");
       if (pinButton) {
         toggleReplayTabPin(actionTabId);
-      } else if (tabButton && state.activeReplayTabId !== actionTabId) {
+      } else if (tabButton && !selectReplayTabs(actionTabId, event) && state.activeReplayTabId !== actionTabId) {
         state.activeReplayTabId = actionTabId;
         state.replayRenamingTabId = null;
         scheduleWorkspaceStateSave();
@@ -24459,7 +25815,8 @@ function renderReplayTabs(options = {}) {
         nameInput.select();
       });
     }
-    tabElement.querySelector(".replay-tab-button")?.addEventListener("click", () => {
+    tabElement.querySelector(".replay-tab-button")?.addEventListener("click", (event) => {
+      if (selectReplayTabs(id, event)) return;
       if (state.activeReplayTabId === id) {
         beginReplayTabRename(id);
         return;
@@ -24479,6 +25836,9 @@ function renderReplayTabs(options = {}) {
       closeRepeaterTab(id).catch(handleWorkspaceActionError);
     });
   });
+  els.replayTabStrip.querySelectorAll(".replay-tab-group").forEach((group) => {
+    wireReplayTabDragReorder(group, replayGroupTabs(group.dataset.replayTabGroup)[0]?.id);
+  });
 
   els.replayTabStrip.querySelectorAll(".replay-tab-list").forEach((row, index) => {
     row.scrollLeft = rowScroll[index]?.left || 0;
@@ -24488,19 +25848,22 @@ function renderReplayTabs(options = {}) {
   // the tab they dragged is usually not the active one, so jumping to the active
   // tab throws the strip somewhere they were not looking.
   if (!options.keepScroll) scrollActiveReplayTabIntoView();
+  play();
 
   // Rebuilding the strip detaches its focused button. Keep keyboard actions on
   // their logical control, without taking focus from an editor or newer dialog.
-  if (focusedTabId && focusedControl && state.activeTool === "replay"
+  if ((focusedTabId && focusedControl || focusedGroup) && state.activeTool === "replay"
     && !state.replayRenamingTabId && !getActiveModalAction()
     && (document.activeElement === document.body || document.activeElement === focused && !focused.isConnected)) {
     const tabElement = Array.from(els.replayTabStrip.querySelectorAll(".replay-tab"))
       .find((element) => element.dataset.replayTabId === focusedTabId);
     const activeElement = Array.from(els.replayTabStrip.querySelectorAll(".replay-tab"))
       .find((element) => element.dataset.replayTabId === state.activeReplayTabId);
+    const groupName = focusedGroup && Array.from(els.replayTabStrip.querySelectorAll(".replay-tab-group"))
+      .find((element) => element.dataset.replayTabGroup === focusedGroup)?.querySelector(".replay-tab-group-name");
     const canFocus = (element) => element?.isConnected && !element.disabled && element.tabIndex >= 0
       && element.getClientRects().length && window.getComputedStyle(element).visibility !== "hidden";
-    const target = [tabElement?.querySelector(focusedControl), tabElement?.querySelector(".replay-tab-button"),
+    const target = [groupName, tabElement?.querySelector(focusedControl), tabElement?.querySelector(".replay-tab-button"),
       activeElement?.querySelector(".replay-tab-button"), els.newReplayTabButton].find(canFocus);
     target?.focus({ preventScroll: true });
   }
@@ -24773,7 +26136,7 @@ async function closeRepeaterTab(id, pendingRename = null) {
   const closeOwner = { generation, sessionId };
   const originalIds = state.replayTabs.map((tab) => tab.id);
   const previousActiveId = state.activeReplayTabId;
-  const visualOrderBeforeClose = getReplayTabVisualOrder().map((tab) => tab.id);
+  const visualOrderBeforeClose = shownReplayTabs().map((tab) => tab.id);
   const visualIndex = visualOrderBeforeClose.indexOf(id);
   const currentIndex = state.replayTabs.findIndex((tab) => tab.id === id);
   if (currentIndex === -1) {
@@ -25370,7 +26733,7 @@ function cloneReplayTabState(tab) {
       sequence: tab.sequence,
       customLabel: normalizeReplayTabCustomLabel(tab.customLabel || ""),
       pinned: !!tab.pinned,
-      openedBy: tab.openedBy || null, changedBy: tab.changedBy || null,
+      openedBy: tab.openedBy || null, changedBy: tab.changedBy || null, group: tab.group || "",
       label: tab.label || `WS ${tab.wsHost || "draft"}`,
       wsScheme: tab.wsScheme || "wss",
       wsHost: tab.wsHost || "",
@@ -25413,7 +26776,7 @@ function cloneReplayTabState(tab) {
     sequence: tab.sequence,
     customLabel: normalizeReplayTabCustomLabel(tab.customLabel || ""),
     pinned: !!tab.pinned,
-    openedBy: tab.openedBy || null, changedBy: tab.changedBy || null,
+    openedBy: tab.openedBy || null, changedBy: tab.changedBy || null, group: tab.group || "",
     baseRequest: tab.baseRequest ? cloneEditableRequest(tab.baseRequest) : createDefaultEditableRequest(),
     sourceTransactionId: tab.sourceTransactionId || null,
     notice: tab.notice || "",
@@ -25451,6 +26814,7 @@ function snapshotReplayTabsState() {
     activeReplayTabId: state.activeReplayTabId,
     replayTabSequence: state.replayTabSequence,
     replayRenamingTabId: state.replayRenamingTabId,
+    replayFoldedGroups: state.replayFoldedGroups,
   };
 }
 
@@ -25459,6 +26823,7 @@ function restoreReplayTabsState(snapshot) {
     return;
   }
   state.replayTabs = snapshot.tabs.map(cloneReplayTabState).filter(Boolean);
+  state.replayFoldedGroups = snapshot.replayFoldedGroups || [];
   state.activeReplayTabId = state.replayTabs.some((tab) => tab.id === snapshot.activeReplayTabId)
     ? snapshot.activeReplayTabId
     : state.replayTabs[0]?.id ?? null;
@@ -25766,6 +27131,81 @@ function prefersReducedMotion() {
   return !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 }
 
+// ─── Motion ───
+// Whatever opens, folds or moves does it as the session list does: as long and
+// along the same curve. styles.css has the same two as --motion.
+// Web Animations rather than a transition on an inline style: releasing one of
+// those needs requestAnimationFrame, which does not run while the window is
+// hidden, and the thing would stay where it was mid-slide.
+const MOTION = { duration: 200, easing: "cubic-bezier(0.2, 0, 0, 1)" };
+
+function slideIn(box, from = "0, -6px") {
+  if (!box?.animate || prefersReducedMotion()) return;
+  box.animate([{ opacity: 0, transform: `translate(${from})` }, { opacity: 1, transform: "none" }], MOTION);
+}
+
+// Runs `change`, which makes the box taller or shorter, and lets it grow or
+// shrink to that, so what is below it slides. `change` returns the box that
+// took its place when it drew the part anew. No more than the window's height
+// moves: a longer part would fold out of sight first and jump at the end.
+function slideHeight(box, change) {
+  if (!box?.animate || prefersReducedMotion()) {
+    change();
+    return;
+  }
+  const height = (part) => Math.min(part.getBoundingClientRect().height, window.innerHeight);
+  const from = height(box);
+  const answer = change();
+  const now = answer?.animate ? answer : box;
+  const to = height(now);
+  if (from === to) return;
+  now.animate([{ height: `${from}px`, overflow: "clip" }, { height: `${to}px`, overflow: "clip" }], MOTION);
+}
+
+// Rows that change places in one frame read as a jump. Call this before the
+// change and what it returns after it: a row that is still there slides from
+// where it was, and a new one comes in. The rows may be other elements by then,
+// so `keyOf` tells which is which.
+function trackMoves(list, selector, keyOf) {
+  if (!list?.animate || prefersReducedMotion()) return () => {};
+  const boxes = () => [...list.querySelectorAll(selector)].filter((box) => keyOf(box) !== undefined);
+  const before = new Map(boxes().map((box) => [keyOf(box), box.getBoundingClientRect()]));
+  return () => {
+    // The Replay strip leaves its place to its rows and has none of its own.
+    const view = list.getClientRects()[0] || { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+    const inView = (at) => at.bottom > view.top && at.top < view.bottom && at.right > view.left && at.left < view.right;
+    const now = boxes();
+    // Another list altogether: nothing in it has moved.
+    if (!now.some((box) => before.has(keyOf(box)))) return;
+    const moves = new Map(now.map((box) => {
+      const was = before.get(keyOf(box)), at = box.getBoundingClientRect();
+      return [box, { seen: inView(at) || Boolean(was && inView(was)), by: was && [was.left - at.left, was.top - at.top] }];
+    }));
+    for (const [box, { seen, by }] of moves) {
+      if (!seen) continue;
+      const outer = moves.get(box.parentElement);
+      if (!by) {
+        // What it is in comes in with it.
+        if (!outer || outer.by) slideIn(box);
+        continue;
+      }
+      // A box carries what is in it, so that is played back within it alone.
+      const [dx, dy] = [by[0] - (outer?.by?.[0] || 0), by[1] - (outer?.by?.[1] || 0)];
+      if (dx || dy) box.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], MOTION);
+    }
+  };
+}
+
+// A part that folds slides open and shut. "⋯" is a menu and drops by itself.
+function slideDetails(event) {
+  const summary = event.target.closest?.("summary");
+  const details = summary?.parentElement;
+  if (event.defaultPrevented || !details || details.matches(".more-menu")
+    || summary.contains(event.target.closest("a, button, input, select, label"))) return;
+  event.preventDefault();
+  slideHeight(details, () => { details.open = !details.open; });
+}
+
 function wireReplayHistorySwipe() {
   const workbench = document.getElementById("httpReplayWorkbench");
   if (!workbench || workbench._replaySwipeWired) return;
@@ -25856,7 +27296,7 @@ function wireTabIndicator(strip) {
   indicator.setAttribute("aria-hidden", "true");
   strip.appendChild(indicator);
 
-  let placed = false;
+  let placed = false, shown = null;
   const place = () => {
     // A strip may name its own active class; Tools' decoder library uses "on".
     const active = strip.querySelector(strip.dataset.tabActive || ".active");
@@ -25878,6 +27318,13 @@ function wireTabIndicator(strip) {
       indicator.style.transition = "";
       placed = true;
     }
+    // A strip too narrow for its tabs scrolls. Once for each tab, so it stays
+    // where the person scrolls it.
+    if (active === shown) return;
+    shown = active;
+    const left = active.offsetLeft, right = left + active.offsetWidth;
+    if (left < strip.scrollLeft) strip.scrollLeft = left;
+    else if (right > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right - strip.clientWidth;
   };
 
   // Only class changes; the writes above touch style, so this cannot loop.
@@ -25886,10 +27333,38 @@ function wireTabIndicator(strip) {
     attributes: true,
     attributeFilter: ["class"],
   });
-  // Covers the strip being shown, the window resizing, and the operator
-  // changing the base text size.
-  new ResizeObserver(place).observe(strip);
+  // Covers the strip being shown, the window resizing, the operator changing
+  // the base text size, and tabs that narrow to fit. No tab was chosen then, so
+  // the highlight is put there and does not slide.
+  const resizes = new ResizeObserver(() => {
+    shown = null;
+    placed = false;
+    place();
+  });
+  for (const element of [strip, ...strip.children]) if (element !== indicator) resizes.observe(element);
   place();
+}
+
+// The main tabs were cut off, with nothing to say so, when the window was not
+// wide enough for them and the utilities beside them. Each step gives up what is
+// needed least, and the strip takes as few as the tabs need. Measured, since the
+// text size, the sidebar and an update button all change what fits.
+const TOP_STRIP_STEPS = 5;
+function fitTopStrip(strip) {
+  const tabs = strip.querySelector(".main-tabs");
+  for (let step = 0; step <= TOP_STRIP_STEPS; step += 1) {
+    strip.dataset.fit = String(step);
+    if (tabs.scrollWidth <= tabs.clientWidth) return;
+  }
+  tabs.querySelector(".main-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function wireTopStripFit(strip) {
+  const resizes = new ResizeObserver(() => fitTopStrip(strip));
+  // Its border box: the fit changes the strip's own padding, and a content box
+  // that changes in the callback makes the browser report a loop.
+  resizes.observe(strip, { box: "border-box" });
+  for (const element of strip.querySelectorAll(".main-tab, .top-utilities > *")) resizes.observe(element);
 }
 
 function selectSettingsTab(name) {
@@ -25992,7 +27467,7 @@ function renderVulndataStatus(status) {
       const imported = source.origin === "import";
       // TLS carried only what Sniper downloaded; an imported file came by hand.
       const facts = [
-        source.fetched_at ? `${imported ? "imported" : "fetched"} ${formatTimestamp(source.fetched_at)}` : "not fetched yet",
+        source.fetched_at ? `${imported ? "Imported" : "Fetched"} ${formatTimestamp(source.fetched_at)}` : "Not fetched yet",
         source.license,
         imported ? "not verified" : "not verified (TLS only)",
       ].filter(Boolean).join(" · ");
@@ -26068,15 +27543,15 @@ function cliPathCanInstall() {
 
 function cliPathDescription() {
   if (cliPathState.status?.platform === "macos") {
-    return "Optionally add this app's bundled sniper-cli to your shell PATH. This updates your zsh profile (ZDOTDIR/.zshrc or ~/.zshrc) and existing ~/.bash_profile and ~/.bashrc. Open a new terminal afterwards.";
+    return "Adds this app's sniper-cli to PATH in your shell's startup files (.zshrc, .bash_profile, .bashrc).";
   }
   if (cliPathState.status?.platform === "windows") {
-    return "Optionally add this app's bundled sniper-cli to your user PATH. This changes only your account's PATH. Open a new terminal afterwards; you may need to restart your terminal app.";
+    return "Adds this app's sniper-cli to your user PATH. A terminal app that is open may need a restart.";
   }
   if (cliPathState.status?.platform === "linux") {
-    return "CLI availability is checked against the running app's PATH, which may differ from your terminal's. Use the Debian package or the portable archive's bin/sniper-cli. Sniper does not edit shell profiles on Linux.";
+    return "Checked against the running app's PATH, which may differ from your terminal's. The Debian package adds sniper-cli; the portable archive has it in bin.";
   }
-  return "Make this app's bundled sniper-cli available in a terminal. PATH setup is optional; availability depends on the platform and app package.";
+  return "Makes this app's sniper-cli available in a terminal.";
 }
 
 function renderCliPathUi() {
@@ -26093,7 +27568,7 @@ function renderCliPathUi() {
   }
   const directory = document.getElementById("cliPathDirectory");
   if (directory) {
-    directory.textContent = cliPathState.status?.directory ? `Bundled command directory: ${cliPathState.status.directory}` : "";
+    directory.textContent = cliPathState.status?.directory ? cliPathState.status.directory : "";
     directory.classList.toggle("hidden", !directory.textContent);
   }
   const button = document.getElementById("installCliPathButton");
@@ -26322,6 +27797,17 @@ function closeFilterModal() {
     restoreModalFocus(filterSettingsReturnFocus, els.openFilterSettingsButton);
     filterSettingsReturnFocus = null;
   }
+}
+
+// Each dialog closes on a click on its backdrop. Text selected by dragging out
+// of the card is one too, since a press and a release on two elements click
+// what holds both, and it would close the dialog with what was typed in it.
+function ignoreDragsOntoBackdrops() {
+  let pressed = null;
+  document.addEventListener("mousedown", (event) => { pressed = event.target; }, true);
+  document.addEventListener("click", (event) => {
+    if (event.target !== pressed && event.target.classList?.contains("modal-backdrop")) event.stopPropagation();
+  }, true);
 }
 
 function isModalVisible(modal) {
@@ -26906,6 +28392,28 @@ function saveDisplaySettingsFromForm() {
   closeDisplaySettingsModal();
 }
 
+function textSizeStep(event) {
+  if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.altKey) return 0;
+  const is = (keys, codes) => keys.includes(event.key) || codes.includes(event.code);
+  return is(["+", "="], ["Equal", "NumpadAdd"]) ? 1 : is(["-", "_"], ["Minus", "NumpadSubtract"]) ? -1 : 0;
+}
+
+function changeTextSize(step) {
+  const sizePx = clamp(state.displaySettings.sizePx + step, 8, 20);
+  if (!displaySettingsReady || sizePx === state.displaySettings.sizePx) return;
+  state.displaySettings = { ...state.displaySettings, sizePx };
+  applyDisplaySettingsState();
+  hydrateDisplaySettingsForm({ preserveDraft: true });
+  scheduleUiSettingsSave();
+}
+
+document.addEventListener("keydown", (event) => {
+  const step = event.defaultPrevented ? 0 : textSizeStep(event);
+  if (!step) return;
+  event.preventDefault();
+  changeTextSize(step);
+});
+
 function applyDisplaySettingsState(settings = state.displaySettings) {
   document.documentElement.style.setProperty("--ui-root-size", `${settings.sizePx}px`);
   document.body.dataset.theme = settings.theme;
@@ -26925,6 +28433,18 @@ function isUiSettingsLoadSnapshot(snapshot) {
     && (snapshot.client_id === undefined || typeof snapshot.client_id === "string")
     && (snapshot.client_version === undefined
       || (Number.isSafeInteger(snapshot.client_version) && snapshot.client_version >= 0));
+}
+
+// Up to v0.4.10 a browser kept this switch for itself.
+function takeOverAutoContentLength() {
+  const kept = localStorage.getItem("sniper_auto_content_length");
+  // Nothing can be saved over settings that did not load.
+  if (kept === null || uiSettingsLoadState !== "loaded") return;
+  localStorage.removeItem("sniper_auto_content_length");
+  if (kept !== "false") return;
+  state.autoContentLength = false;
+  els.proxySettingAutoContentLength.checked = false;
+  scheduleUiSettingsSave();
 }
 
 async function loadUiSettings() {
@@ -27066,13 +28586,16 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   state.sessionRowDetails = Array.isArray(snapshot?.session_row_details) ? strings(snapshot.session_row_details) : ["domains"];
   els.replayTabStrip?.classList?.toggle("wrap", state.replayTabsWrap);
   if (els.replayTabsWrapInput) els.replayTabsWrapInput.checked = state.replayTabsWrap;
+  state.autoContentLength = snapshot?.auto_content_length !== false;
+  if (els.proxySettingAutoContentLength) els.proxySettingAutoContentLength.checked = state.autoContentLength;
   state.websocketStackHeight = sanitizeWebsocketStackHeight(snapshot?.websocket_stack_height);
   state.wsReplayLeftWidth = sanitizeWsReplayLeftWidth(snapshot?.ws_replay_left_width);
   state.wsReplayFrameDetailHeight = sanitizeWsReplayFrameDetailHeight(snapshot?.ws_replay_frame_detail_height);
-  if (els.websocketSearchInput) {
+  // The state holds a search without the space just typed after a word.
+  if (els.websocketSearchInput && els.websocketSearchInput.value?.trim() !== state.websocketQuery) {
     els.websocketSearchInput.value = state.websocketQuery;
   }
-  if (els.searchInput) {
+  if (els.searchInput && els.searchInput.value?.trim() !== state.query) {
     els.searchInput.value = state.query;
   }
   if (els.methodFilter) {
@@ -27152,6 +28675,7 @@ function snapshotUiSettings() {
     websocket_in_scope_only: Boolean(state.websocketInScopeOnly),
     websocket_live_only: Boolean(state.websocketLiveOnly),
     replay_tabs_wrap: state.replayTabsWrap === true,
+    auto_content_length: state.autoContentLength !== false,
     session_sidebar_hidden: state.sessionSidebarHidden === true,
     session_sidebar_width: state.sessionSidebarWidth > 0 ? state.sessionSidebarWidth : null,
     session_groups_collapsed: state.sessionGroupsCollapsed,
@@ -27201,9 +28725,11 @@ function mergeWindowPreferences(saved) {
   const base = uiSettingsBaseline;
   if (!displaySettingsReady || !base || saved.server_revision <= (base.saved.server_revision ?? 0)) return null;
 
+  // The last key of a search reaches the state a moment after it is typed.
+  if (els.searchInput) state.query = els.searchInput.value.trim();
   const local = snapshotUiSettings();
   const preferences = Object.keys(local).filter((key) => key.startsWith("session_"));
-  preferences.push("active_tool", "active_proxy_tab");
+  preferences.push("active_tool", "active_proxy_tab", "auto_content_length");
   // Leave network access to the saved setting.
   const display = ["theme", "size_px", "ui_font", "mono_font", "findings_color"];
   // A partial acknowledgement cannot distinguish an edit from a missing default.
@@ -27233,7 +28759,15 @@ function mergeWindowPreferences(saved) {
       edits.display_settings[key] = value;
     }
   }
-  return edits;
+  // Searches, filters, sorting and sizes are what this window shows. Another
+  // window's never replace them, not even in a search being typed.
+  const view = {};
+  for (const key of Object.keys(local)) {
+    if (preferences.includes(key) || ["client_id", "client_version", "server_revision", "display_settings"].includes(key)) continue;
+    view[key] = local[key];
+    if (key in before && JSON.stringify(local[key]) !== JSON.stringify(before[key])) edits[key] = local[key];
+  }
+  return { view, edits };
 }
 
 async function persistUiSettings() {
@@ -27301,8 +28835,9 @@ async function persistUiSettings() {
           continue;
         }
 
-        const edits = mergeWindowPreferences(savedSnapshot);
-        const merged = edits ? { ...savedSnapshot, ...edits } : savedSnapshot;
+        const own = mergeWindowPreferences(savedSnapshot);
+        const edits = own?.edits;
+        const merged = own ? { ...savedSnapshot, ...own.view, ...edits } : savedSnapshot;
         uiSettingsBaseline = { saved: savedSnapshot };
         applyUiSettingsSnapshot(merged, { restoreView: false });
         pendingDisplaySettingsApply = edits?.display_settings && pendingDisplaySettingsApply
@@ -27756,7 +29291,7 @@ function describeHttpFilters(filters) {
   const statusOff = Object.entries(SERVICE_MAP_FILTER_STATUS_LABELS).filter(([key]) => filters.status?.[key] === false).map(([, label]) => label);
   if (statusOff.length) parts.push(`no ${statusOff.join(", ")}`);
   if (filters.hideWithoutResponses) parts.push("responses only");
-  if (filters.onlyParameterized) parts.push("query parameters only");
+  if (filters.onlyParameterized) parts.push("query string only");
   if (filters.onlyNotes) parts.push("notes only");
   if (filters.port) parts.push(`port ${filters.port}`);
   if (filters.searchTerm) parts.push(`${filters.negativeSearch ? "without" : "with"} "${filters.searchTerm}"`);
@@ -27999,7 +29534,7 @@ function buildPacketMessagePresentation(message, side) {
     text += packetDisplayText(header.value);
   }
   const head = text;
-  const body = message.body;
+  const body = readableMessage(message.body);
   let notice = knownLine ? "" : "Start line not retained";
   if (!body.available) notice = [notice, "Body unavailable"].filter(Boolean).join(" · ");
   else if (body.body_encoding === "base64") notice = [notice, "Binary preview"].filter(Boolean).join(" · ");
@@ -28071,7 +29606,7 @@ function packetRequestForAction(message) {
   if (hosts.length !== 1) return fail("Retained Host header is unavailable or ambiguous");
   try {
     const host = new URL(`${message.scheme}://${hosts[0].value}`);
-    if (host.host !== target.host || host.username || host.password || host.pathname !== "/" || host.search || host.hash) return fail("Retained Host does not match the target");
+    if (host.username || host.password || host.pathname !== "/" || host.search || host.hash) return fail("Retained Host names no server");
     validateRawHttpBodyFraming(headers, length, [length]);
   } catch (_) { return fail("Retained request framing is inconsistent"); }
   return { reason: "", request: { scheme: message.scheme, host: message.authority, method: message.method, path: message.path,
@@ -28081,7 +29616,7 @@ function packetRequestForAction(message) {
 
 function packetRequestText(request) {
   const head = `${request.method} ${request.path} ${request.http_version}\n${request.headers.map(header => `${header.name}: ${header.value}`).join("\n")}`;
-  return `${head}\n\n${request.body}`;
+  return request.body ? `${head}\n\n${request.body}` : head;
 }
 
 function packetActionReason(target, action) {
@@ -28094,7 +29629,7 @@ function packetActionReason(target, action) {
     if (!message) return "Response not retained";
     if (action !== "copy-response-body" && (!message.http_version || !Number.isInteger(message.status_code))) return "Response start line not retained";
     if (action !== "copy-response-headers" && !message.body.available) return "Response body unavailable";
-    if (action !== "copy-response-headers" && message.body.body_encoding !== "utf8") return "Binary preview cannot be copied as text";
+    if (action !== "copy-response-headers" && readableMessage(message.body).body_encoding !== "utf8") return "Binary preview cannot be copied as text";
     return "";
   }
   return packetRequestForAction(packet.request?.message).reason;
@@ -28118,7 +29653,7 @@ async function runPacketMenuAction(target, action) {
     if (blocked) { showToast(blocked, "error"); return Promise.resolve(false); }
     text = ({ curl: requestToCurl, python: requestToPython, fetch: requestToFetch, powershell: requestToPowerShell })[format]?.(parsed);
   } else if (action.startsWith("copy-response-")) {
-    const message = target.packet.response.message, body = message.body;
+    const message = target.packet.response.message, body = readableMessage(message.body);
     if (action === "copy-response-body") { text = body.body_preview; label = body.preview_truncated ? "Copied response preview" : "Copied body"; }
     else {
       text = `${message.http_version} ${message.status_code}\r\n${message.headers.map(header => `${header.name}: ${header.value}`).join("\r\n")}\r\n`;
@@ -28130,13 +29665,14 @@ async function runPacketMenuAction(target, action) {
     .catch(error => { if (isCurrent()) handleClipboardActionError(error); return false; });
 }
 
-function openFuzzerFromPacket(target, request) {
-  return openFuzzerFromRecordLoader(() => request, target.isCurrent, () => {
+function openFuzzerFromPacket(source, captured) {
+  return openFuzzerFromRecordLoader(() => captured, source.isCurrent, () => {
+  const { request, target } = draftOfCapturedRequest(captured);
   invalidateFuzzerRun();
   state.fuzzerBaseRequest = request;
   state.fuzzerSourceTransactionId = null;
-  state.fuzzerTarget = null;
-  state.fuzzerTargetRequestText = null;
+  state.fuzzerTarget = target;
+  state.fuzzerTargetRequestText = target && fuzzerTargetAuthorityFromEditableRequest(request);
   state.fuzzerNotice = "";
   state.fuzzerRequestText = packetRequestText(request);
   state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
@@ -28206,11 +29742,36 @@ function buildRawWebsocketResponse(session) {
   return headers ? `${statusLine}\n${headers}` : statusLine;
 }
 
+// A text that is not clean UTF-8 is kept as bytes. It is read here in the
+// charset that its type names, or its own <meta>, or else as UTF-8 with the
+// bad bytes marked. What is no text comes back as it was.
+function readableMessage(message) {
+  const type = String(message?.content_type || "");
+  if (!message?.body_preview || message.body_encoding !== "base64"
+    || !/^\s*(?:text\/|application\/(?!grpc)(?:[\w.-]+\+)?(?:json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded)\b)/i.test(type)) {
+    return message;
+  }
+  const bytes = base64ToBytes(message.body_preview);
+  if (!bytes) return message;
+  let head = "";
+  if (/html|xml/i.test(type)) for (const byte of bytes.subarray(0, 1024)) head += String.fromCharCode(byte);
+  const named = /charset\s*=\s*["']?([\w.:-]+)/i;
+  let decoder;
+  try {
+    decoder = new TextDecoder((named.exec(type) || named.exec(head) || /^<\?xml[^>]*\sencoding\s*=\s*["']([\w.:-]+)/i.exec(head))?.[1]);
+  } catch (_error) {
+    decoder = new TextDecoder();
+  }
+  const text = decoder.decode(bytes, { stream: Boolean(message.preview_truncated) });
+  return text.includes("\0") ? message : { ...message, body_preview: text, body_encoding: "utf8" };
+}
+
 function renderBody(message) {
   if (!message) {
     return "";
   }
 
+  message = readableMessage(message);
   let body = message.body_preview || "";
   // A binary body shows its bytes, one character each, as Burp's Raw tab
   // does; a stand-in said nothing about a PDF or a protobuf. Only the first
@@ -28341,19 +29902,54 @@ function markupTagEnd(source, open) {
 
 // One tag or text run per line, two spaces a level. Only the whitespace
 // between tags changes: comments, doctypes and attributes stay whole, script
-// and style keep their code, and pre and textarea their spaces.
-// ponytail: no implied end tags; an unclosed <p> or <li> leaves what follows
-// one level deeper.
+// and style keep their code, and pre and textarea their spaces. A tag closes
+// what HTML says it closes where an end tag is left out, as minifiers do.
 function prettyMarkup(source, { xml = false } = {}) {
+  const words = (text) => text.split(" ");
   const voidElements = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
   const rawElements = new Set(["script", "style", "pre", "textarea"]);
+  const headElements = new Set(words("base link meta noscript script style template title"));
+  // Pages end these inside a block opened after them, and the block stays open.
+  const inlineElements = new Set(words("a b big code em font form i label nobr s small span strike strong tt u"));
+  const tableParts = words("caption colgroup thead tbody tfoot tr td th");
+  const closedByStart = new Map([
+    ...words("address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup main menu nav ol p pre search section summary table ul")
+      .map((name) => [name, ["p"]]),
+    ["hr", ["p", "option", "optgroup"]],
+    ["li", ["li", "p"]],
+    ["dt", ["dt", "dd", "p"]], ["dd", ["dt", "dd", "p"]],
+    ["rt", ["rt", "rp"]], ["rp", ["rt", "rp"]],
+    ["option", ["option"]], ["optgroup", ["option", "optgroup"]],
+    ["td", ["td", "th"]], ["th", ["td", "th"]],
+    ["tr", ["tr", "td", "th", "caption", "colgroup"]],
+    ...words("colgroup thead tbody tfoot").map((name) => [name, tableParts]),
+  ]);
+  // A tag closes nothing outside the table, cell or list it is in.
+  const tables = new Set(["table"]);
+  const cells = new Set(words("table caption td th button object template marquee foreignobject"));
+  const lists = new Set([...cells, ...words("ul ol menu dir dl select datalist ruby")]);
   const lines = [];
   const lower = source.toLowerCase();
-  let depth = 0;
+  const nesting = [];
+  // Many unclosed tags must not expand a small page into megabytes of indent,
+  // nor make each search for what a tag closes a long one.
+  const deepest = 40;
+  let indentLeft = 1e5 + 8 * source.length;
   let at = 0;
   const push = (text) => {
     const trimmed = text.trim();
-    if (trimmed) lines.push(`${"  ".repeat(depth)}${trimmed}`);
+    if (!trimmed) return;
+    const indent = Math.min(2 * nesting.length, 2 * deepest, indentLeft);
+    indentLeft -= indent;
+    lines.push(" ".repeat(indent) + trimmed);
+  };
+  // The level of the innermost open element of these names, or -1.
+  const innermost = (names, outside) => {
+    for (let level = nesting.length - 1; level >= Math.max(0, nesting.length - deepest); level -= 1) {
+      if (names.includes(nesting[level])) return level;
+      if (outside.has(nesting[level])) return -1;
+    }
+    return -1;
   };
   while (at < source.length) {
     let open = source.indexOf("<", at);
@@ -28369,15 +29965,23 @@ function prettyMarkup(source, { xml = false } = {}) {
     const end = marker ? (found === -1 ? source.length : found + marker.length) : markupTagEnd(source, open);
     const tag = source.slice(open, end);
     at = end;
+    const name = /^<\/?([A-Za-z][\w:.-]*)/.exec(tag)?.[1].toLowerCase();
     if (tag.startsWith("</")) {
-      depth = Math.max(0, depth - 1);
+      const level = innermost([name], tableParts.includes(name) || cells.has(name) ? tables : cells);
+      if (level !== -1 && name === "form" && nesting.at(-1) === "p") nesting.pop();
+      if (level !== -1) nesting.splice(level, inlineElements.has(name) ? 1 : nesting.length);
       push(tag);
       continue;
     }
+    if (name && !xml) {
+      if (nesting.at(-1) === "head" && !headElements.has(name)) nesting.pop();
+      const closed = closedByStart.get(name);
+      const outside = tableParts.includes(name) ? tables : lists;
+      for (let level; closed && (level = innermost(closed, outside)) !== -1;) nesting.length = level;
+    }
     push(tag);
-    const name = /^<([A-Za-z][\w:.-]*)/.exec(tag)?.[1].toLowerCase();
     if (!name || tag.endsWith("/>") || (!xml && voidElements.has(name))) continue;
-    depth += 1;
+    nesting.push(name);
     if (xml || !rawElements.has(name)) continue;
     const close = lower.indexOf(`</${name}`, end);
     const stop = close === -1 ? source.length : close;
@@ -28393,7 +29997,7 @@ function prettyMarkup(source, { xml = false } = {}) {
 }
 
 function prettyFormat(text, message, { jsonLines = true } = {}) {
-  if (!message || message.body_encoding === "base64") {
+  if (!message || readableMessage(message).body_encoding === "base64") {
     return text;
   }
 
@@ -29018,9 +30622,6 @@ function renderDiffHtml(text) {
   return lines
     .map((line) => {
       const escaped = escapeHtml(line);
-      if (line.startsWith("--- ") || line.startsWith("+++ ")) {
-        return wrapCodeLine(escaped, "code-line diff-line-header");
-      }
       if (line.startsWith("+ ")) {
         return wrapCodeLine(escaped, "code-line diff-line-added");
       }
@@ -30659,7 +32260,7 @@ function normalizeHostForMatching(host) {
     value = value.slice(2);
   }
   const hostOnly = value.split(/[/?#]/, 1)[0].trim();
-  const normalized = hostWithoutPort(hostOnly)
+  const normalized = asciiHost(hostWithoutPort(hostOnly))
     .replace(/[A-Z]/g, (ch) => ch.toLowerCase())
     .replace(/\.$/, "");
   // Match src/scope.rs, which writes an IP literal as
@@ -30680,7 +32281,28 @@ function normalizeHostForMatching(host) {
       }
     } catch (_) {}
   }
+  // `127.1` and `2130706433` are 127.0.0.1 to the client that connects.
+  if (/(?:^|\.)\d[0-9a-fx]*$/.test(normalized) && /^[\w.-]+$/.test(normalized) && typeof URL === "function") {
+    try {
+      const { hostname } = new URL(`http://${normalized}/`);
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return hostname;
+    } catch (_) {}
+  }
   return normalized;
+}
+
+// src/scope.rs `ascii_host`: a name that is not ASCII in its xn-- form, which is
+// what a browser sends. A label with a `*` beside such letters has none. URL
+// would read some characters as more than a part of the name.
+function asciiHost(host) {
+  const isAscii = (text) => /^[\x00-\x7f]*$/.test(text);
+  if (isAscii(host) || /[@:\\\t\r\n]/.test(host) || typeof URL !== "function"
+    || host.split(".").some((label) => label.includes("*") && !isAscii(label))) return host;
+  try {
+    return new URL(`http://${host}/`).hostname;
+  } catch (_) {
+    return host;
+  }
 }
 
 function hostWithoutPort(host) {
@@ -31225,6 +32847,7 @@ function createWsReplayTab(seed = {}) {
     type: "websocket",
     sequence: state.replayTabSequence,
     customLabel: normalizeReplayTabCustomLabel(seed.customLabel || ""),
+    group: seed.group || "",
     label: `WS ${seed.host || "draft"}`,
     wsScheme: seed.scheme || "wss",
     wsHost: seed.host || "",
@@ -31619,9 +33242,18 @@ async function cleanupWsReplayTab(tab, {
   clearWsFrameListRender(tab);
   await refreshWsReplayFramesOnce(tab, { lifecycleToken, sessionId: targetSessionId });
   stopWsPoll(tab);
-  const expectedWorkspaceRevision = guardWorkspaceRevision
-    ? await flushWorkspaceStateForReplayAction()
-    : null;
+  // Whatever refuses the disconnect leaves the connection open, and what it
+  // sends must still show.
+  const keepReceiving = () => {
+    if (isWsReplayTabAlive(tab, lifecycleToken) && ["connected", "connecting"].includes(previousStatus)) startWsPoll(tab);
+  };
+  let expectedWorkspaceRevision = null;
+  try {
+    if (guardWorkspaceRevision) expectedWorkspaceRevision = await flushWorkspaceStateForReplayAction();
+  } catch (error) {
+    keepReceiving();
+    throw error;
+  }
   const disconnectResult = await disconnectWsReplayBackend(tab.id, {
     remove: removeBackend,
     sessionId: targetSessionId,
@@ -31629,6 +33261,7 @@ async function cleanupWsReplayTab(tab, {
     expectedWorkspaceRevision,
   });
   if (!disconnectResult.ok) {
+    keepReceiving();
     if (disconnectResult.workspaceConflict) {
       handleReplayWorkspaceRevisionConflict(disconnectResult.workspaceConflict);
       throw new WorkspaceStateConflictError(disconnectResult.workspaceConflict);
@@ -31636,9 +33269,6 @@ async function cleanupWsReplayTab(tab, {
     if (isWsReplayTabAlive(tab, lifecycleToken)) {
       tab.wsStatus = previousStatus === "connecting" ? "error" : previousStatus;
       tab.wsError = disconnectResult.message || "WebSocket replay disconnect failed.";
-      if (previousStatus === "connected" || previousStatus === "connecting") {
-        startWsPoll(tab);
-      }
       scheduleWorkspaceStateSave();
       if (state.activeReplayTabId === tab.id) {
         renderWsStatus();
@@ -32375,9 +34005,9 @@ function renderWsFrameDetail() {
 
   // Try to pretty-print JSON
   try {
-    const parsed = JSON.parse(text);
-    text = JSON.stringify(parsed, null, 2);
+    text = prettyJsonText(text);
   } catch (_e) { /* not JSON */ }
+  if (frame.preview_truncated) text += "\n\n[preview truncated]";
 
   els.wsFrameDetailView.innerHTML = renderCodeHtml(text, "pretty", "response");
 }
@@ -32678,8 +34308,8 @@ let compareTargetRecord = null;
 let compareLoadGeneration = 0;
 let compareReturnFocus = null;
 
-function computeUnifiedDiff(linesA, linesB, labelA, labelB) {
-  const result = [`--- ${labelA}`, `+++ ${labelB}`];
+function computeUnifiedDiff(linesA, linesB) {
+  const result = [];
   const lenA = linesA.length;
   const lenB = linesB.length;
   let prefix = 0;
@@ -32853,7 +34483,7 @@ function renderCompareModal() {
   }
   const linesA = textA.split("\n");
   const linesB = textB.split("\n");
-  const diff = computeUnifiedDiff(linesA, linesB, "base", "target");
+  const diff = computeUnifiedDiff(linesA, linesB);
   document.getElementById("compareDiffView").innerHTML = renderDiffHtml(diff);
 }
 
@@ -32958,6 +34588,8 @@ const SHORTCUT_KEY_NAMES = {
   esc: "Esc",
   up: "\u2191",
   down: "\u2193",
+  plus: "+",
+  minus: "\u2212",
 };
 
 // The reference shown in Settings. It is written out by hand rather than derived
@@ -32968,38 +34600,45 @@ const SHORTCUT_REFERENCE = [
   ["HTTP history", [
     ["mod+r", "Send to Replay"],
     ["mod+i", "Send to Fuzzer"],
-    ["mod+1", "Colour-tag the selected row (1-6)"],
-    [IS_APPLE_PLATFORM ? "ctrl+mod+1" : "ctrl+shift+1", "Filter by colour tag (1-6)"],
+    ["mod+1", "Color-tag the selected row (1-6)"],
+    [IS_APPLE_PLATFORM ? "ctrl+mod+1" : "ctrl+shift+1", "Filter by color tag (1-6)"],
     ["up", "Previous row"],
     ["down", "Next row"],
     ["mod+a", "Select the whole message pane"],
   ]],
-  ["WebSockets history", [
-    ["mod+r", "Send the selected frame to WS Replay"],
+  ["WebSocket history", [
+    ["mod+r", "Send the selected frame to Replay"],
     ["up", "Previous session or frame"],
     ["down", "Next session or frame"],
     ["esc", "Back from frames to sessions"],
   ]],
   ["Intercept", [
     ["mod+enter", "Forward"],
-    ["mod+shift+enter", "Drop"],
+    ["shift+mod+enter", "Drop"],
     ["mod+r", "Send the held request to Replay"],
   ]],
   ["Replay", [
+    ["mod+enter", "Send"],
     ["mod+r", "Duplicate the active tab"],
     ["mod+i", "Send to Fuzzer"],
     ["ctrl+tab", "Next tab"],
     ["ctrl+shift+tab", "Previous tab"],
     ["up", "Previous WebSocket frame"],
     ["down", "Next WebSocket frame"],
-    ["mod+enter", "Send (WebSocket editor)"],
   ]],
   ["Fuzzer", [
     ["mod+r", "Send the selected result to Replay"],
+    ["mod+i", "Use the selected result as the request"],
+  ]],
+  ["Findings and Map details", [
+    ["mod+r", "Send to Replay"],
+    ["mod+i", "Send to Fuzzer"],
   ]],
   ["Anywhere", [
     ["mod+k", "Find a session"],
-    ["mod+shift+f", "Open the Fuzzer, with the selection if there is one"],
+    ["shift+mod+plus", "Larger text"],
+    ["shift+mod+minus", "Smaller text"],
+    ["shift+mod+f", "Open the Fuzzer, with the selection if there is one"],
     ["mod+c", "Copy the selected text in a message pane"],
     ["esc", "Close the open dialog or menu"],
   ]],
@@ -33106,9 +34745,21 @@ async function loadInterceptForMenu(interceptId) {
 function runInterceptMenuAction(action, interceptId, clipboardOwner = createRecordClipboardOwner()) {
   // The captured session owner also owns the destination of a Replay draft.
   if (!clipboardOwner?.()) return;
+  // The server learns of an edit when the request is forwarded. Until then the
+  // editor alone has it, once it shows this request.
+  const draft = state.selectedInterceptRecord?.id === interceptId && state.interceptEditorSeedId === interceptId
+    ? interceptRequestDraft(state.selectedInterceptRecord) : null;
   loadInterceptForMenu(interceptId)
     .then((intercept) => {
       if (!clipboardOwner()) return;
+      let editedText = null;
+      if (draft?.edited) {
+        const request = parseEditableRawRequest(draft.text, intercept.request, true, { bytes: draft.bytes });
+        editedText = request._normalizedRawText || draft.text;
+        // Replay keeps the draft of a binary body as Base64.
+        if (draft.bytes && request.body_encoding === "base64") editedText = rawRequestWithBase64Body(editedText);
+        intercept = { ...intercept, request };
+      }
       if (action === "send-to-replay") {
         // Deliberately no sourceTransactionId: the id belongs to the intercept
         // queue, and replay would reject a send that cites it as a capture.
@@ -33116,7 +34767,7 @@ function runInterceptMenuAction(action, interceptId, clipboardOwner = createReco
         const tab = createReplayTab({
           baseRequest: request,
           sourceTransactionId: null,
-          requestText: buildEditableRawRequest(request),
+          requestText: editedText ?? buildEditableRawRequest(request),
         });
         if (!tab) return;
         state.replayTabs.push(tab);
@@ -33740,6 +35391,23 @@ document.querySelectorAll("kbd[data-shortcut]").forEach((kbd) => {
   kbd.textContent = formatShortcut(kbd.dataset.shortcut);
 });
 
+// ↑/↓ walk the menu that is open; the list behind it took them before. The
+// menus a button opens have keys of their own.
+function onOpenMenuKeydown(event) {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+  if (!step || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || isSelectableTextTarget(event.target)) return;
+  const drawn = (element) => element.getClientRects().length > 0;
+  const menu = Array.from(document.querySelectorAll(".context-menu:not(.choice-menu, .browser-menu)")).find(drawn);
+  if (!menu) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const items = Array.from(menu.querySelectorAll(".context-menu-item:not(:disabled)")).filter(drawn);
+  const at = items.indexOf(document.activeElement);
+  const next = at < 0 ? (step > 0 ? 0 : items.length - 1) : (at + step + items.length) % items.length;
+  items[next]?.focus();
+}
+document.addEventListener("keydown", onOpenMenuKeydown, true);
+
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !els.contextMenu.classList.contains("hidden")) {
     closeContextMenu();
@@ -33825,6 +35493,8 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
         .catch((error) => {
           if (isSequenceOwnerCurrent()) handleSendActionError(error);
         });
+    } else if (action === "ask-agent") {
+      agentController?.ask();
     } else if (action === "copy-url") {
       copyMenuTargetUrl(target);
     } else if (action?.startsWith("copy-as-")) {
@@ -34230,10 +35900,19 @@ function isHttpPseudoHeaderName(name) {
   return String(name || "").trim().startsWith(":");
 }
 
+// The library percent-encodes some characters that a URL may hold as they are.
+// A server mostly reads both alike, so the copy says so and is not refused.
+function encodedUrlNote(parsed, library, inPath, inQuery = inPath) {
+  const [path, ...query] = (rawPathFromUrlString(parsed.url) || "").split("?");
+  const found = new Set([...(path.match(inPath) || []), ...(query.join("?").match(inQuery) || [])]);
+  return found.size ? `${library} percent-encodes ${[...found].join(" ")} in this URL. cURL sends it as it is.` : "";
+}
+
 function requestToPython(parsed) {
   if (!parsed || requestFormatExportBlockedReason(parsed, "python")) return "";
   const py = (s) => JSON.stringify(String(s));
-  const lines = [`import requests`, ""];
+  const note = encodedUrlNote(parsed, "requests", /[[\]{}|"<>^`]/g);
+  const lines = [...(note ? [`# ${note}`] : []), `import requests`, ""];
   const hasBody = parsed.bodyProvided || parsed.body.length > 0;
   const headerObj = exportableHeaders(parsed.headers, parsed.url);
   if (headerObj.length) {
@@ -34295,6 +35974,8 @@ function requestToFetch(parsed) {
   if (requestFormatExportBlockedReason(parsed, "fetch")) {
     return "";
   }
+  const note = encodedUrlNote(parsed, "fetch", /[{}"<>`]/g, /["<>']/g);
+  const call = `${note && `// ${note}\n`}fetch(${js(parsed.url)}`;
   const headerObj = exportableHeadersForUrl(parsed.headers, parsed.url);
   const opts = [];
   if (parsed.method !== "GET") opts.push(`  method: ${js(parsed.method)}`);
@@ -34303,10 +35984,12 @@ function requestToFetch(parsed) {
     opts.push(`  headers: {\n${hLines}\n  }`);
   }
   if (parsed.bodyProvided || parsed.body.length > 0) {
-    opts.push(`  body: ${JSON.stringify(parsed.body)}`);
+    // A browser gives a string a Content-Type of its own, and bytes none.
+    const typed = headerObj.some((h) => headerNameEquals(h, "content-type"));
+    opts.push(`  body: ${typed ? js(parsed.body) : `new TextEncoder().encode(${js(parsed.body)})`}`);
   }
-  if (!opts.length) return `fetch(${js(parsed.url)})\n  .then(res => res.text())\n  .then(console.log);`;
-  return `fetch(${js(parsed.url)}, {\n${opts.join(",\n")}\n})\n  .then(res => res.text())\n  .then(console.log);`;
+  if (!opts.length) return `${call})\n  .then(res => res.text())\n  .then(console.log);`;
+  return `${call}, {\n${opts.join(",\n")}\n})\n  .then(res => res.text())\n  .then(console.log);`;
 }
 
 function fetchExportBlockedReason(parsed) {
@@ -34334,6 +36017,16 @@ function requestFormatExportBlockedReason(parsed, format) {
   if (parsed.requestTarget) {
     return `${label} cannot send the request target ${parsed.requestTarget}. Use cURL export instead.`;
   }
+  // They take dot segments out of the path, and a browser and .NET read \ as /.
+  const path = (rawPathFromUrlString(parsed.url) || "").split("?", 1)[0];
+  // Python's requests escapes \ and a % that stands alone, and with it every
+  // other %. It takes the escape off a letter, a digit and -._~.
+  const changed = format === "python"
+    ? /\\|%(?![0-9a-f]{2})|%(?:2[de]|3\d|4[1-9a-f]|5[0-9af]|6[1-9a-f]|7[0-9ae])/i.test(rawPathFromUrlString(parsed.url) || "")
+    : path.includes("\\");
+  if (changed || /\/(?:\.|%2e){1,2}(?=\/|$)/i.test(path)) {
+    return `${label} cannot send this path as it is. Use cURL export instead.`;
+  }
   // These APIs use header maps or combine field values. Neither can preserve
   // arbitrary repeated fields, and comma-joining changes some header semantics.
   const names = new Set();
@@ -34352,7 +36045,8 @@ function requestToPowerShell(parsed) {
   // PowerShell also reads four typographic quotes as the quote of a '...'
   // string, so each of them ends the string unless it is doubled.
   const esc = (s) => s.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&");
-  const parts = [`Invoke-WebRequest -Uri '${esc(parsed.url)}'`];
+  const note = encodedUrlNote(parsed, "PowerShell", /[{}|"<>^`]/g);
+  const parts = [`${note && `# ${note}\n`}Invoke-WebRequest -Uri '${esc(parsed.url)}'`];
   // -Method takes one of a fixed list and stops the command at any other;
   // -CustomMethod (PowerShell 6 and later) takes any method.
   const listed = /^(?:GET|HEAD|POST|PUT|DELETE|TRACE|OPTIONS|MERGE|PATCH)$/i.test(parsed.method);
@@ -34363,7 +36057,9 @@ function requestToPowerShell(parsed) {
     parts.push(`-Headers @{${hLines}}`);
   }
   if (parsed.bodyProvided || parsed.body.length > 0) {
-    parts.push(`-Body '${esc(parsed.body)}'`);
+    // Windows PowerShell sends a string as Latin-1.
+    const text = `'${esc(parsed.body)}'`;
+    parts.push(`-Body ${/[^\x00-\x7f]/.test(parsed.body) ? `([Text.Encoding]::UTF8.GetBytes(${text}))` : text}`);
   }
   return parts.join(" `\n  ");
 }
@@ -34387,6 +36083,10 @@ function requestToCurl(parsed) {
     parts.push(`-H ${shellQuote(h.value ? `${h.name}: ${h.value}` : `${h.name};`)}`);
   }
   if (parsed.bodyProvided || parsed.body.length > 0) {
+    // cURL adds a form's Content-Type to a body that has none.
+    if (!normalizedHeaders(parsed.headers).some((h) => headerNameEquals(h, "content-type"))) {
+      parts.push("-H 'Content-Type:'");
+    }
     parts.push(`--data-raw ${shellQuote(parsed.body)}`);
   }
   parts.push(shellQuote(parsed.url));
@@ -34438,12 +36138,14 @@ function replayRequestToFormat(format, tab = getActiveReplayTab()) {
 function copyResponseContentForRecord(record, format, { isCurrent = () => true } = {}) {
   if (!record?.response || !isCurrent()) return;
   let text = "";
+  const response = readableMessage(record.response);
   if (format === "response-headers") {
     text = `${buildRawResponseHead(record).replace(/\n/g, "\r\n")}\r\n`;
+  } else if (response.body_encoding === "base64" && response.body_preview) {
+    showToast("Binary body cannot be copied as text", "error");
+    return;
   } else if (format === "response-body") {
-    text = record.response.body_encoding === "base64"
-      ? safeDecodeBase64(record.response.body_preview || "")
-      : (record.response.body_preview || "");
+    text = response.body_preview || "";
     if (record.response.preview_truncated) {
       text = `${text}\n\n[preview truncated]`;
     }
@@ -34541,59 +36243,52 @@ function parseCurlCommand(text) {
   let requestTarget = "";
   let httpVersion = "";
   let url = "";
+  let credentials = "";
+  let bearer = "";
   const headers = [];
+  const withoutDefault = new Set();
+  const unread = [];
   const bodyParts = [];
   const formFields = [];
   let notice = "";
   let bodyProvided = false;
   let needsDefaultFormContentType = false;
   let needsDefaultJsonHeaders = false;
-  const curlOptionsWithValue = new Set([
-    "--abstract-unix-socket",
-    "--cacert",
-    "--capath",
-    "--cert",
-    "--cert-type",
-    "--ciphers",
-    "--connect-timeout",
-    "--connect-to",
-    "--cookie-jar",
-    "--dns-interface",
-    "--dns-ipv4-addr",
-    "--dns-ipv6-addr",
-    "--dns-servers",
-    "--interface",
-    "--key",
-    "--key-type",
-    "--limit-rate",
-    "--local-port",
-    "--max-filesize",
-    "--max-redirs",
-    "--max-time",
-    "--output",
-    "--proxy",
-    "--proxy-header",
-    "--proxy-user",
-    "--resolve",
-    "--socks5",
-    "--socks5-hostname",
-    "--tls-max",
-    "--unix-socket",
-  ]);
-  const curlShortOptionsWithValue = new Set(["-E", "-m", "-o", "-x", "-y", "-Y"]);
-  const requireOptionValue = (flag, allowEmpty = false) => {
-    if (t + 1 >= tokens.length) {
-      return { error: `cURL ${flag} requires a value.` };
-    }
-    const value = tokens[t + 1];
-    if (value === undefined || (!allowEmpty && value === "")) {
-      return { error: `cURL ${flag} requires a value.` };
-    }
-    t += 1;
-    return { value };
+  const shortOptions = {
+    0: "http1.0", 4: "ipv4", 6: "ipv6", "#": "progress-bar", ":": "next",
+    A: "user-agent", b: "cookie", c: "cookie-jar", C: "continue-at", d: "data", D: "dump-header", e: "referer",
+    E: "cert", f: "fail", F: "form", g: "globoff", G: "get", H: "header", i: "include", I: "head", J: "remote-header-name",
+    k: "insecure", K: "config", L: "location", m: "max-time", N: "no-buffer", o: "output", O: "remote-name",
+    P: "ftp-port", q: "disable", Q: "quote", r: "range", R: "remote-time", s: "silent", S: "show-error",
+    t: "telnet-option", T: "upload-file", u: "user", U: "proxy-user", v: "verbose", w: "write-out", x: "proxy",
+    X: "request", y: "speed-time", Y: "speed-limit", z: "time-cond", Z: "parallel",
   };
-  const addHeader = (rawHeader, flag = "-H") => {
-    const hVal = String(rawHeader || "");
+  // Options that say how curl connects, what it prints and what it writes: a
+  // Replay tab has its own way for each, and the request is the same.
+  const quietOptions = new Set(`basic compressed create-dirs disable fail fail-early fail-with-body globoff include
+    insecure ipv4 ipv6 location location-trusted no-buffer no-keepalive no-progress-meter no-sessionid parallel
+    progress-bar remote-header-name remote-name remote-name-all remote-time retry-all-errors retry-connrefused
+    show-error silent ssl-no-revoke styled-output tcp-fastopen tcp-nodelay tlsv1 tlsv1.0 tlsv1.1 tlsv1.2 tlsv1.3
+    trace-time verbose`.split(/\s+/));
+  const quietOptionsWithValue = new Set(`abstract-unix-socket cacert capath cert cert-type ciphers connect-timeout
+    connect-to cookie-jar curves dns-interface dns-ipv4-addr dns-ipv6-addr dns-servers doh-url dump-header interface
+    keepalive-time key key-type limit-rate local-port max-filesize max-redirs max-time noproxy output output-dir
+    parallel-max pass preproxy proxy proxy-header proxy-user proxy1.0 resolve retry retry-delay retry-max-time socks4
+    socks4a socks5 socks5-hostname speed-limit speed-time stderr tls-max tls13-ciphers trace trace-ascii unix-socket
+    write-out`.split(/\s+/));
+  const optionsWithValue = new Set([...quietOptionsWithValue, ...`alt-svc aws-sigv4 config continue-at cookie
+    create-file-mode crlfile data data-ascii data-binary data-raw data-urlencode delegation egd-file engine
+    etag-compare etag-save expect100-timeout form form-string ftp-account ftp-alternative-to-user ftp-method ftp-port
+    ftp-ssl-ccc-mode happy-eyeballs-timeout-ms haproxy-clientip header hostpubmd5 hostpubsha256 hsts ipfs-gateway json
+    krb libcurl login-options mail-auth mail-from mail-rcpt netrc-file oauth2-bearer pinnedpubkey proto proto-default
+    proto-redir proxy-cacert proxy-capath proxy-cert proxy-cert-type proxy-ciphers proxy-crlfile proxy-key
+    proxy-key-type proxy-pass proxy-pinnedpubkey proxy-service-name proxy-tls13-ciphers proxy-tlsauthtype
+    proxy-tlspassword proxy-tlsuser pubkey quote random-file range rate referer request request-target sasl-authzid
+    service-name socks5-gssapi-service telnet-option tftp-blksize time-cond tlsauthtype tlspassword tlsuser
+    trace-config upload-file url url-query user user-agent variable`.split(/\s+/)]);
+  const mayBeEmpty = new Set(["data", "data-ascii", "data-raw", "data-binary", "data-urlencode", "json", "cookie", "user-agent", "referer"]);
+  const optionName = (flag) => flag.startsWith("--") ? flag.slice(2) : flag.startsWith("-") ? shortOptions[flag[1]] || flag : "";
+  const addHeader = (hVal, flag) => {
     const ci = hVal.indexOf(":");
     const emptyField = ci < 0 && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+;$/.test(hVal);
     if (!emptyField && ci <= 0) return `cURL ${flag} requires a header in Name: Value or Name; form.`;
@@ -34601,7 +36296,10 @@ function parseCurlCommand(text) {
     if (!name) return `cURL ${flag} requires a header name.`;
     const value = emptyField ? "" : hVal.slice(ci + 1).trim();
     if (!emptyField && !value) {
-      return "cURL header suppression is not supported. Use Name; to import an empty header value.";
+      // "Name:" leaves out the header that curl would add by itself.
+      if (headerNameEquals({ name }, "host")) return "A request without a Host header cannot be imported.";
+      withoutDefault.add(name.toLowerCase());
+      return "";
     }
     headers.push({ name, value });
     return "";
@@ -34629,183 +36327,88 @@ function parseCurlCommand(text) {
     return "";
   };
   const ensureHeader = (name, value) => {
-    if (!normalizedHeaders(headers).some((header) => headerNameEquals(header, name))) {
+    if (!withoutDefault.has(name.toLowerCase())
+      && !normalizedHeaders(headers).some((header) => headerNameEquals(header, name))) {
       headers.push({ name, value });
     }
   };
-  const addJsonBody = (value) => {
-    const raw = String(value ?? "");
-    if (raw.startsWith("@")) {
-      return "cURL --json @file imports are not supported.";
+  for (let t = 0; t < tokens.length; t++) {
+    // As curl reads joined short options, -sXDELETE is -s and -X DELETE. A long
+    // option with its value after "=" is not curl's, but people write it.
+    const [, joined, rest] = /^(-[^-])([^]+)$/.exec(tokens[t]) || /^(--[^=]+)=([^]*)$/.exec(tokens[t]) || [];
+    if (joined && optionsWithValue.has(optionName(joined))) tokens.splice(t, 1, joined, rest);
+    else if (joined?.length === 2) tokens.splice(t, 1, joined, `-${rest}`);
+    const flag = tokens[t];
+    const name = optionName(flag);
+    let value = "";
+    if (optionsWithValue.has(name)) {
+      value = tokens[t + 1];
+      if (value === undefined || (!value && !mayBeEmpty.has(name) && !quietOptionsWithValue.has(name))) {
+        return { error: `cURL ${flag} requires a value.` };
+      }
+      t += 1;
     }
-    const error = addBodyPart("--json", raw, { defaultContentType: false });
-    if (error) return error;
-    needsDefaultJsonHeaders = true;
-    return "";
-  };
-  for (var t = 0; t < tokens.length; t++) {
-    const tok = tokens[t];
-    if (tok === "-X" || tok === "--request") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      method = value.value;
-      methodExplicit = true;
+    let error = "";
+    switch (name) {
+      case "":
+      case "url":
+        if (url) unread.push(name ? value : flag);
+        else url = name ? value : flag;
+        break;
+      case "request": method = value; methodExplicit = true; break;
+      case "head":
+        if (!methodExplicit) method = "HEAD";
+        methodExplicit = true;
+        headMode = true;
+        break;
+      case "get":
+        getMode = true;
+        if (!methodExplicit) method = "GET";
+        break;
+      case "http1.0": httpVersion = "HTTP/1.0"; break;
+      case "http1.1": httpVersion = "HTTP/1.1"; break;
+      case "http2":
+      case "http2-prior-knowledge": httpVersion = "HTTP/2"; break;
+      case "http3":
+      case "http3-only": return { error: "cURL HTTP/3 imports are not supported by Replay." };
+      case "header": error = addHeader(value, flag); break;
+      case "data":
+      case "data-ascii":
+      case "data-raw":
+      case "data-binary":
+      case "data-urlencode": error = addBodyPart(`--${name}`, value); break;
+      case "json":
+        if (value.startsWith("@")) return { error: "cURL --json @file imports are not supported." };
+        error = addBodyPart("--json", value, { defaultContentType: false });
+        needsDefaultJsonHeaders = true;
+        break;
+      case "form":
+      case "form-string": {
+        const field = parseCurlFormField(value, name === "form-string");
+        if (field.error) return field;
+        formFields.push(field);
+        break;
+      }
+      case "user": credentials = value; break;
+      case "oauth2-bearer": bearer = value; break;
+      case "user-agent": if (value) headers.push({ name: "User-Agent", value }); break;
+      case "referer": if (value) headers.push({ name: "Referer", value }); break;
+      case "cookie":
+        // Without "=" it names a file of cookies, which Sniper does not read.
+        if (value.includes("=")) headers.push({ name: "Cookie", value });
+        else if (value) unread.push(`${flag} ${value}`);
+        break;
+      case "range": headers.push({ name: "Range", value: `bytes=${value}` }); break;
+      case "path-as-is": pathAsIs = true; break;
+      case "request-target": requestTarget = value; break;
+      case "next": // What follows is another request.
+        unread.push(flag);
+        t = tokens.length;
+        break;
+      default:
+        if (!quietOptions.has(name) && !quietOptionsWithValue.has(name)) unread.push(flag);
     }
-    else if (tok.startsWith("-X") && tok.length > 2) {
-      method = tok.slice(2);
-      methodExplicit = true;
-    }
-    else if (tok.startsWith("--request=")) {
-      method = tok.slice("--request=".length);
-      if (!method) return { error: "cURL --request requires a value." };
-      methodExplicit = true;
-    }
-    else if (tok === "-I" || tok === "--head") {
-      if (!methodExplicit) method = "HEAD";
-      methodExplicit = true;
-      headMode = true;
-    }
-    else if (tok === "-G" || tok === "--get") {
-      getMode = true;
-      if (!methodExplicit) method = "GET";
-    }
-    else if (tok === "--http1.0") {
-      httpVersion = "HTTP/1.0";
-    }
-    else if (tok === "--http1.1") {
-      httpVersion = "HTTP/1.1";
-    }
-    else if (tok === "--http2" || tok === "--http2-prior-knowledge") {
-      httpVersion = "HTTP/2";
-    }
-    else if (tok === "--http3" || tok === "--http3-only") {
-      return { error: "cURL HTTP/3 imports are not supported by Replay." };
-    }
-    else if (tok === "-H" || tok === "--header") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      const error = addHeader(value.value, tok);
-      if (error) return { error };
-    }
-    else if (tok.startsWith("-H") && tok.length > 2) {
-      const error = addHeader(tok.slice(2), "-H");
-      if (error) return { error };
-    }
-    else if (tok.startsWith("--header=")) {
-      const error = addHeader(tok.slice("--header=".length), "--header");
-      if (error) return { error };
-    }
-    else if (tok === "-d" || tok === "--data" || tok === "--data-raw" || tok === "--data-binary" || tok === "--data-urlencode") {
-      const value = requireOptionValue(tok, true);
-      if (value.error) return value;
-      const error = addBodyPart(tok, value.value);
-      if (error) return { error };
-    }
-    else if (tok === "--json") {
-      const value = requireOptionValue(tok, true);
-      if (value.error) return value;
-      const error = addJsonBody(value.value);
-      if (error) return { error };
-    }
-    else if (tok.startsWith("-d") && tok.length > 2) {
-      const error = addBodyPart("-d", tok.slice(2));
-      if (error) return { error };
-    }
-    else if (tok.startsWith("--data=") || tok.startsWith("--data-raw=") || tok.startsWith("--data-binary=") || tok.startsWith("--data-urlencode=")) {
-      const flag = tok.slice(0, tok.indexOf("="));
-      const error = addBodyPart(flag, tok.slice(tok.indexOf("=") + 1));
-      if (error) return { error };
-    }
-    else if (tok.startsWith("--json=")) {
-      const error = addJsonBody(tok.slice("--json=".length));
-      if (error) return { error };
-    }
-    else if (tok === "-F" || tok === "--form" || tok === "--form-string") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      const field = parseCurlFormField(value.value, tok === "--form-string");
-      if (field.error) return field;
-      formFields.push(field);
-    }
-    else if ((tok.startsWith("-F") && tok.length > 2) || tok.startsWith("--form=") || tok.startsWith("--form-string=")) {
-      const field = parseCurlFormField(tok.startsWith("-F") ? tok.slice(2) : tok.slice(tok.indexOf("=") + 1),
-        tok.startsWith("--form-string="));
-      if (field.error) return field;
-      formFields.push(field);
-    }
-    else if (tok === "-u" || tok === "--user") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      headers.push({ name: "Authorization", value: `Basic ${safeEncodeBase64(value.value)}` });
-    }
-    else if (tok.startsWith("-u") && tok.length > 2) {
-      const cred = tok.slice(2);
-      headers.push({ name: "Authorization", value: `Basic ${safeEncodeBase64(cred)}` });
-    }
-    else if (tok.startsWith("--user=")) {
-      const cred = tok.slice("--user=".length);
-      headers.push({ name: "Authorization", value: `Basic ${safeEncodeBase64(cred)}` });
-    }
-    else if (tok === "-A" || tok === "--user-agent") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      headers.push({ name: "User-Agent", value: value.value });
-    }
-    else if (tok.startsWith("-A") && tok.length > 2) {
-      headers.push({ name: "User-Agent", value: tok.slice(2) });
-    }
-    else if (tok.startsWith("--user-agent=")) {
-      headers.push({ name: "User-Agent", value: tok.slice("--user-agent=".length) });
-    }
-    else if (tok === "-e" || tok === "--referer") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      headers.push({ name: "Referer", value: value.value });
-    }
-    else if (tok.startsWith("-e") && tok.length > 2) {
-      headers.push({ name: "Referer", value: tok.slice(2) });
-    }
-    else if (tok.startsWith("--referer=")) {
-      headers.push({ name: "Referer", value: tok.slice("--referer=".length) });
-    }
-    else if (tok === "-b" || tok === "--cookie") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      headers.push({ name: "Cookie", value: value.value });
-    }
-    else if (tok.startsWith("-b") && tok.length > 2) {
-      headers.push({ name: "Cookie", value: tok.slice(2) });
-    }
-    else if (tok.startsWith("--cookie=")) {
-      headers.push({ name: "Cookie", value: tok.slice("--cookie=".length) });
-    }
-    else if (tok === "--url") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      url = value.value;
-    }
-    else if (tok.startsWith("--url=")) {
-      url = tok.slice("--url=".length);
-    }
-    else if (tok === "--path-as-is") {
-      pathAsIs = true;
-    }
-    else if (tok === "--request-target") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      requestTarget = value.value;
-    }
-    else if (tok.startsWith("--request-target=")) {
-      requestTarget = tok.slice("--request-target=".length);
-      if (!requestTarget) return { error: "cURL --request-target requires a value." };
-    }
-    else if (tok === "--compressed" || tok === "-k" || tok === "--insecure" || tok === "-s" || tok === "--silent" || tok === "-v" || tok === "--verbose" || tok === "-L" || tok === "--location") { /* skip flags */ }
-    else if (curlShortOptionsWithValue.has(tok) || curlOptionsWithValue.has(tok)) {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-    }
-    else if (/^--[^=]+=.*/.test(tok) && curlOptionsWithValue.has(tok.slice(0, tok.indexOf("=")))) { /* skip option=value */ }
-    else if (!tok.startsWith("-") && !url) { url = tok; }
+    if (error) return { error };
   }
   if (!url) return null;
   if (getMode && !methodExplicit) {
@@ -34845,11 +36448,13 @@ function parseCurlCommand(text) {
     const files = formFields.filter(field => field.file).map(field => field.file);
     if (files.length) notice = `File contents are not imported; these parts are empty: ${files.join(", ")}`;
   }
+  if (unread.length) notice = [notice, `Not imported: ${unread.join(", ")}`].filter(Boolean).join(". ");
   let scheme = "https";
   let host = "";
   let port = "";
   let path = "/";
   try {
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) url = `http://${url}`;
     const parsed = new URL(url);
     scheme = parsed.protocol.replace(":", "");
     if (scheme !== "http" && scheme !== "https") {
@@ -34857,8 +36462,18 @@ function parseCurlCommand(text) {
     }
     host = parsed.host;
     port = parsed.port || defaultHttpPortForScheme(scheme);
-    path = requestTarget || (pathAsIs ? rawPathFromUrlString(url) : `${parsed.pathname || "/"}${parsed.search || ""}`);
+    // `new URL` writes ' as %27 and \ as /, which curl sends as they are.
+    const [, rawPath, query] = /^([^?]*)([^]*)$/.exec(rawPathFromUrlString(url));
+    path = requestTarget || `${pathAsIs ? rawPath : pathWithoutDotSegments(rawPath)}${query}`
+      .replace(/[^\x21-\x7e]+/g, encodeURIComponent);
+    if (!credentials && (parsed.username || parsed.password)) {
+      credentials = `${parsed.username}:${parsed.password}`.replace(/(?:%[0-9a-f]{2})+/gi, (escaped) => {
+        try { return decodeURIComponent(escaped); } catch (_) { return escaped; }
+      });
+    }
   } catch (_) { return null; }
+  if (bearer) ensureHeader("Authorization", `Bearer ${bearer}`);
+  else if (credentials) ensureHeader("Authorization", `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(credentials)))}`);
   // JSON defaults must wait until all explicit headers have been read, so
   // a later -H overrides them just as it does when it precedes --json.
   if (needsDefaultJsonHeaders) {
@@ -34874,6 +36489,22 @@ function parseCurlCommand(text) {
   const requestHttpVersion = httpVersion || "HTTP/1.1";
   const requestText = bodyProvided ? `${method} ${path} ${requestHttpVersion}\n${headerText}\n\n${body}` : `${method} ${path} ${requestHttpVersion}\n${headerText}`;
   return { scheme, host, port, method, path, headers, body, httpVersion, requestText, notice };
+}
+
+// "/a/../b" as "/b", with the encoded dots that curl reads as dots too.
+function pathWithoutDotSegments(path) {
+  const kept = [];
+  const segments = path.split("/").slice(1);
+  segments.forEach((segment, index) => {
+    const dots = /^(?:\.|%2e){1,2}$/i.test(segment) ? segment.replace(/%2e/gi, ".") : "";
+    if (!dots) {
+      kept.push(segment);
+      return;
+    }
+    if (dots === "..") kept.pop();
+    if (index === segments.length - 1) kept.push("");
+  });
+  return `/${kept.join("/")}`;
 }
 
 // One -F field, read as curl's tool_formparse.c reads it: name=content, where
@@ -35619,9 +37250,9 @@ const sniperCMTheme = CM.EditorView.theme({
   ".tok-meta":         { color: "var(--token-info-color, #b89f7c)" },
   ".tok-kw":           { color: "var(--token-info-color, #c9a96e)" },
   /* ── Hex view tokens ── */
-  ".tok-hex-offset":   { color: "var(--token-info-color, #c9a96e)", display: "inline-block", width: "70px", paddingRight: "12px", overflow: "hidden", verticalAlign: "top", whiteSpace: "pre", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px" },
-  ".tok-hex-bytes":    { color: "var(--token-string-color, #e8e8e8)", display: "inline-block", width: "355px", paddingRight: "8px", overflow: "hidden", verticalAlign: "top", whiteSpace: "pre", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px" },
-  ".tok-hex-ascii":    { color: "var(--token-plain-color, #cdd2da)", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px" },
+  ".tok-hex-offset":   { color: "var(--token-info-color, #c9a96e)", display: "inline-block", width: "6.37em", paddingRight: "12px", overflow: "hidden", verticalAlign: "top", whiteSpace: "pre", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "var(--font-sm)" },
+  ".tok-hex-bytes":    { color: "var(--token-string-color, #e8e8e8)", display: "inline-block", width: "32.3em", paddingRight: "8px", overflow: "hidden", verticalAlign: "top", whiteSpace: "pre", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "var(--font-sm)" },
+  ".tok-hex-ascii":    { color: "var(--token-plain-color, #cdd2da)", fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "var(--font-sm)" },
   /* ── Diff view tokens ── */
   ".tok-diff-added":   { color: "var(--success, #50c878)", background: "rgba(80, 200, 120, 0.12)" },
   ".tok-diff-removed": { color: "var(--danger, #e05252)", background: "rgba(200, 80, 80, 0.12)", textDecoration: "line-through" },
@@ -36337,6 +37968,10 @@ function createBaseExtensions(options = {}) {
     exts.push(CM.EditorState.readOnly.of(true));
     // Keep editable:true so text selection and native copy work.
     // readOnly prevents actual edits while allowing cursor placement.
+    // Select all and the jumps to either end: the browser's own know only the
+    // lines that are drawn.
+    const wholeText = ["Mod-a", "Mod-Home", "Mod-End", "Cmd-ArrowUp", "Cmd-ArrowDown"];
+    exts.push(CM.keymap.of(CM.defaultKeymap.filter(({ key, mac }) => wholeText.includes(key || mac))));
     // Cmd+C with no selection → copy current line
     exts.push(CM.keymap.of([{
       key: "Mod-c",
@@ -36352,7 +37987,11 @@ function createBaseExtensions(options = {}) {
     // Text the app sets right after an edit, such as a new Content-Length, is
     // undone with that edit in one step.
     exts.push(CM.history({ joinToEvent: (transaction, adjacent) => adjacent || lineEndings.recorded(transaction) }));
-    exts.push(CM.keymap.of([...CM.defaultKeymap, ...CM.historyKeymap]));
+    // Cmd+Enter and Cmd+I are the app's. The editor's own Cmd+Enter puts a
+    // blank line below the cursor, which ends the headers of the request that
+    // is then forwarded or sent.
+    const editing = CM.defaultKeymap.filter(({ key }) => key !== "Mod-Enter" && key !== "Mod-i");
+    exts.push(CM.keymap.of([...editing, ...CM.historyKeymap]));
   }
   if (options.placeholder) {
     exts.push(CM.placeholder(options.placeholder));
@@ -36362,8 +38001,8 @@ function createBaseExtensions(options = {}) {
     exts.push(hexDecoPlugin);
     // Match non-CM hex font exactly
     exts.push(CM.EditorView.theme({
-      ".cm-content": { fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px", lineHeight: "1.48" },
-      ".cm-line": { fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "11px" },
+      ".cm-content": { fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "var(--font-sm)", lineHeight: "1.48" },
+      ".cm-line": { fontFamily: "'Menlo', 'Monaco', 'Cascadia Mono', 'Courier New', monospace", fontSize: "var(--font-sm)" },
     }));
   }
   if (options.diffHighlight) exts.push(diffDecoPlugin);

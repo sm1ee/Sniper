@@ -212,6 +212,40 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
     assert.equal(f.state[f.config.seed], "held-b");
   });
 
+  test(`${label}: a forward the server refuses keeps the message and the edit on screen`, async () => {
+    const f = fixture(mode, cm);
+    await f.load();
+    f.state[f.config.selected] = "held-b"; f.state[f.config.record] = null; f.state[f.config.seed] = null;
+    await f.load(); f.edit(f.draft); f.blur();
+    const fetch = f.context.fetch;
+    f.context.fetch = async (url, options = {}) => {
+      if (options.method !== "POST") return fetch(url, options);
+      f.requests.push({ url, options });
+      // A poll that comes in while the server decides must not take the edit away either.
+      await f.load();
+      return { ok: false, status: 400 };
+    };
+    await f.context[f.config.forward]();
+    assert.equal(f.state[f.config.selected], "held-b");
+    assert.equal(f.content(), f.draft);
+    assert.equal(f.toasts.length, 1);
+    f.context.fetch = fetch;
+    await f.context[f.config.forward]();
+    const sent = f.requests.filter(item => item.options.method === "POST");
+    assert.equal(sent.length, 2);
+    assert.equal(JSON.parse(sent[1].options.body).edited, true);
+    assert.equal(f.state[f.config.selected], "held-a");
+  });
+
+  test(`${label}: a second press while an edit is on its way sends nothing`, async () => {
+    const f = fixture(mode, cm);
+    await f.load(); f.edit(f.draft); f.blur();
+    const first = f.context[f.config.forward]();
+    await f.context[f.config.forward]();
+    await first;
+    assert.equal(f.requests.filter(item => item.options.method === "POST").length, 1);
+  });
+
   test(`${label}: dropping a held record clears its draft without submitting it`, async () => {
     const f = fixture(mode, cm);
     await f.load(); f.edit(f.draft); f.blur();

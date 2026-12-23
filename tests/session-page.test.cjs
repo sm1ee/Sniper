@@ -153,7 +153,7 @@ test("the Overview is the session on screen: its name, folder, numbers and what 
   const tiles = [...f.els.sessionOverviewTiles.innerHTML.matchAll(/<div class="dashboard-tile-value">([^<]*)<\/div><div class="dashboard-tile-label">([^<]*)<\/div>(?:<div class="dashboard-tile-note">([^<]*)<\/div>)?/g)]
     .map(match => match.slice(1, 4));
   assert.deepEqual(tiles, [
-    ["11", "Requests", "and 2 WebSocket sessions · 3 TCP connections"],
+    ["11", "Requests", "2 WebSocket · 3 TCP"],
     ["4", "Findings", "1 medium · 3 info"],
     ["at 16:02", "Last HTTP capture", undefined],
     ["2.0 KB", "On disk", undefined],
@@ -162,8 +162,7 @@ test("the Overview is the session on screen: its name, folder, numbers and what 
   assert.doesNotMatch(detail, /<h3>/, "the title above already names the session");
   assert.match(detail, /<span class="dashboard-chip">shop\.example\.com<\/span>/);
   assert.doesNotMatch(detail, /other\.example\.com/);
-  // It is open: its TCP history is one tab away.
-  assert.match(detail, /3 retained connections · Capture → TCP\./);
+  assert.match(detail, /<p>3 connections<\/p>/);
   // The table and its summary are built only when that view opens.
   assert.equal(f.els.dashboardDetail.innerHTML, "");
   assert.equal(f.els.dashboardSessionsBody.innerHTML, "");
@@ -186,11 +185,11 @@ test("a session that recorded nothing says so, and no session shows nothing", ()
   assert.equal(none.els.sessionOverviewDetail.innerHTML, "");
 });
 
-test("a session not on screen is told to be opened for its TCP history", () => {
+test("a session not on screen says how many TCP connections it has", () => {
   const f = dashboardFixture([session("shown"), session("other", { tcp_connection_count: 1 })], { selected: "other" });
   f.state.sessionPageView = "all";
   f.context.renderDashboard();
-  assert.match(f.els.dashboardDetail.innerHTML, /1 retained connection · Open this session, then Capture → TCP\./);
+  assert.match(f.els.dashboardDetail.innerHTML, /<p>1 connection<\/p>/);
 });
 
 test("the table names each session's group", () => {
@@ -331,6 +330,9 @@ test("the page keeps its tabs in place while a long list scrolls under them", ()
   assert.match(rule(".session-page"), /display: flex;[^}]*flex-direction: column;/);
   assert.match(rule(".session-page > .sub-tabs"), /flex: 0 0 auto;/);
   assert.match(rule(".session-page > .dashboard-shell"), /flex: 1 1 auto;[^}]*height: auto;/);
+  // Its card clips, so a view with less room than it needs has to grow: the
+  // list and the selected session were out of reach in a small window.
+  assert.match(rule(".dashboard-shell"), /grid-template-rows: minmax\(min-content, 1fr\);/);
   assert.match(css, /#sessionPageButton\[aria-pressed="true"\]\s*\{[^}]*color: var\(--point\);/);
 });
 

@@ -2,7 +2,7 @@
 
 Observed socket peer capture is a per-session option, **Off by default**. While
 it is On, Sniper stores the upstream socket address of each eligible ordinary
-HTTP(S) response it captures. Opening Service Map or settings never turns it on.
+HTTP(S) response the session captures, from the proxy or on its own proxy port. Opening Service Map or settings never turns it on.
 It sends no probes, resolves no DNS, inspects no TLS, infers no origin IP and
 builds no IP map.
 
@@ -29,21 +29,22 @@ block. After an uncertain save, read the settings for the same session before
 saving again.
 
 ```bash
-sniper-cli capture http upstream-peer get --session-id <active-session-uuid>
-sniper-cli capture http upstream-peer set --session-id <active-session-uuid> --enabled true --dry-run
-sniper-cli capture http upstream-peer set --session-id <active-session-uuid> --enabled true --yes
+sniper-cli capture http upstream-peer get --session-id <session-uuid>
+sniper-cli capture http upstream-peer set --session-id <session-uuid> --enabled true --dry-run
+sniper-cli capture http upstream-peer set --session-id <session-uuid> --enabled true --yes
 sniper-cli call capture.http.upstream_peer.set --input '{"session_id":"00000000-0000-0000-0000-000000000000","enabled":false}' --dry-run
 ```
 
 The canonical operations are `capture.http.upstream_peer.get` and
-`capture.http.upstream_peer.set`. Both need the current active session UUID.
-`set` takes only that and a JSON boolean `enabled`, and needs `--yes`. A run
-reads the settings once and sends at most one POST. It never switches sessions,
-follows redirects, retries or reads back.
+`capture.http.upstream_peer.set`. Both need the UUID of a session that receives
+traffic now: the active one, or one with its own proxy port open. `set` takes
+only that and a JSON boolean `enabled`, and needs `--yes`. A run reads the
+settings once and sends at most one POST. It never switches sessions, follows
+redirects, retries or reads back.
 
 The API is:
 
-- `GET /api/transactions/upstream-peer-settings?session_id=UUID&expected_active_session_id=UUID`
+- `GET /api/transactions/upstream-peer-settings?session_id=UUID`
 - `POST` to the same path with `{"enabled":true,"expected_config_token":"<unchanged GET token>"}`
 
 The response contains:
@@ -56,9 +57,11 @@ The response contains:
 - `status.blocked_reason`: null, `persistence_uncertain`, `invalid_configuration` or `http_capture_paused`
 - `changed`: POST only; whether the saved switch changed
 
-A change increments the revision; a no-op keeps it. A missing or stale token, an
-inactive session or an active-session conflict blocks the write. An inactive
-session is never loaded or activated.
+A change increments the revision; a no-op keeps it. A missing or stale token
+blocks the write. A session that does not receive is refused with 409, for a
+read too, and is never loaded or activated. `expected_active_session_id=UUID`
+in the query refuses the call unless that UUID is both the named and the active
+session.
 
 ## Reading one observation
 

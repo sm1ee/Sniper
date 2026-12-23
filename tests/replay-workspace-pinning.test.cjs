@@ -63,11 +63,13 @@ for (const [name, mutate] of Object.entries(drafts)) {
     tab.custom_label = "remote label"; tab.request_text = "GET /remote HTTP/1.1";
     tab.response_record = { id: "remote-response" };
     await f.adopt(incoming);
-    assert.deepEqual(plain(f.a), { ...before, pinned: true });
+    // The result of a send made elsewhere comes in too, unless this tab is sending.
+    const result = name === "sending tab" ? {} : { responseRecord: { id: "remote-response" } };
+    assert.deepEqual(plain(f.a), { ...before, ...result, pinned: true });
     assert.equal(baseline(f).pinned, true);
     assert.deepEqual(plain(f.els), dom); assert.equal(f.document.activeElement, focus);
-    assert.equal(f.renders.some(render => render.kind === "full"), false);
-    assert.equal(f.renders.length, name === "pending rename" ? 0 : 1);
+    assert.deepEqual(f.renders.map(render => render.kind),
+      [...(name === "sending tab" ? [] : ["response"]), ...(name === "pending rename" ? [] : ["strip"])]);
     assert.equal(f.context.workspaceSaveConflictPending, false);
   });
 }

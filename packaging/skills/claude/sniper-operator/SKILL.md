@@ -16,7 +16,7 @@ Drive Sniper with `sniper-cli`, not the desktop UI. Prefer `--output compact` JS
 5. Do not retry a write automatically. After a failure or lost response, read the current state before another write.
 6. Send large raw requests with `--stdin` or `--request-file`. Replay target override fields set only the connection target; the raw `Host:` header stays in the request text.
 7. Captures keep cookies, authorization headers and other secrets. Summarize large or sensitive JSON responses instead of pasting them.
-8. To find where a value appears (a token, an ID, a field name), use `capture http search --value <text>`, not record-by-record reads; `capture http list --query` matches metadata only. An empty search means absence only when `complete` is `true`; otherwise `stopped_by` names the limit to raise.
+8. To find where a value appears (a token, an ID, a field name), use `capture http search --value <text>`, not record-by-record reads; `capture http list --query` matches metadata only. An empty search means absence only when `complete` is `true`; otherwise `stopped_by` names the limit to raise, or `unsearchable` and `partly_searched` count the records whose bodies could not be read or are kept only in part.
 
 ## Opening a browser
 
@@ -25,8 +25,8 @@ For a browser that sends its traffic through Sniper, run `sniper-cli capture bro
 - Add `--agent` only if you will drive the browser yourself. It opens a DevTools port (Chromium family) or BrowserOS neo's MCP server that any local process can use, and it is refused while the proxy listens beyond loopback.
 - `capture browser list` shows installed browsers, what each driver offers, the browser that opens now (`default`) and the person's saved choice (`preferred`). For a missing browser, give the person its `install_url`; do not install it yourself.
 - Change the saved choice (`capture browser prefer --browser <name|auto>`) only when the person asks. It outlives this session.
-- Tell the person which window is yours by the colour in the result (`color_name`, such as `green`). `session port list` gives the colour of each session's browser (`browser_color_name`).
-- A browser for a session other than the active one starts signed out unless sign-ins are shared (`sign_ins_copied` in the result). Change that (`capture browser share-sign-ins --enabled <true|false>`) only when the person asks. It outlives this session.
+- Tell the person which window is yours by the colour in the result (`color_name`, such as `green`). `session port list` gives the colour of each session's browser (`browser_color_name`). ego lite 0.6.5 and later do not show the colour on the window: when you drive ego, start your task space name with the Sniper session's name (`taskSpace("<session name> · <task>")`). ego shows that name on the window, so refer to the window by it.
+- A browser for a session other than the active one has its own profile, so it starts signed out unless sign-ins are shared. Then it starts with the sign-ins of all of Sniper's browsers of the same kind (`sign_ins_copied` in the result). Change that (`capture browser share-sign-ins --enabled <true|false>`) only when the person asks. It outlives this session.
 - Without `--browser`, the saved choice opens; with none saved, ego, Aside or BrowserOS neo if installed, else Chrome or another Chromium-family browser. Do not assume a DevTools endpoint; read `control` in the result:
   - `{"driver":"cdp","endpoint":…}`: attach a CDP client (Playwright `connectOverCDP`, chrome-devtools-mcp `--browserUrl`) to the endpoint.
   - `{"driver":"ego-cli","server_name":…}`: use the ego-browser skill and put `--ego-server-name=<server_name>` on **every** `ego-browser` command. Without it you drive the user's own logged-in ego and nothing is captured. `ego-browser` prints script output on stderr; read it with `2>&1`.
@@ -134,7 +134,7 @@ Run these only when the user asks. Each takes `--session-id <active-session-uuid
 
 ### Socket peer capture
 
-`capture http upstream-peer get --session-id <active-uuid>` reads the setting, and `capture http upstream-peer set --session-id <active-uuid> --enabled true|false --yes` saves it (`capture.http.upstream_peer.get` / `capture.http.upstream_peer.set`). It is Off by default and applies to the active session only.
+`capture http upstream-peer get --session-id <uuid>` reads the setting, and `capture http upstream-peer set --session-id <uuid> --enabled true|false --yes` saves it (`capture.http.upstream_peer.get` / `capture.http.upstream_peer.set`). It is Off by default. Name a session that receives traffic now: the active one, or one with its own port open.
 
 - It records ordinary HTTP(S) responses from then on: not Replay, WebSocket, CONNECT, rendered resources or TLS and DNS details, and nothing earlier. A request keeps the eligibility it had when first sent, so in-flight responses can still be recorded after Off.
 - After an uncertain save, read the same session before you save again.
@@ -222,7 +222,8 @@ sniper-cli call capture.http.clear --input '{"session_id":"<session-uuid>"}' --y
 
 - `capture.intercept_rule.update` patches a rule by UUID, and `capture.intercept_rule.set_enabled` sets its `enabled` boolean. Both accept `session_id`. Omitted fields keep their values. An empty `host_pattern` or `path_pattern` clears that matcher; `method_filter: []` or `--clear-methods` clears the methods, and repeated `--method` replaces them. A missing rule ID fails without creating a rule. Neither changes the runtime intercept switch or forwards queued traffic.
 - A label-only `replay.update` sets `custom_label` on a saved HTTP or WebSocket tab and changes no other input. `label: ""` clears it; whitespace collapses and the limit is 80 characters. Request and target inputs stay HTTP-only. It sends no traffic.
-- The person sees what you do in Replay. Tabs you open or duplicate sit on a blue row of their own under your name (`opened_by`); a change you make to a tab they opened sets `changed_by`, a blue dot until they select the tab. The name is `SNIPER_ACTOR` when set, else `Codex` or `Claude` when either runs the command, else `CLI`; any other agent runs `SNIPER_ACTOR=<its name> sniper-cli ...`.
+- Give the Replay tabs of one task the same `group`, named after the task: the person sees them as one group they can fold. `replay.open` and `replay.update` take it, for HTTP tabs. `group: ""` takes a tab out.
+- The person sees what you do in Replay. Tabs you open or duplicate sit on a blue row of their own under your name (`opened_by`), a group of them too, but not in a group that holds a tab of theirs; a change you make to a tab they opened sets `changed_by`, a blue dot until they select the tab. The name is `SNIPER_ACTOR` when set, else `Codex` or `Claude` when either runs the command, else `CLI`; any other agent runs `SNIPER_ACTOR=<its name> sniper-cli ...`.
 - Prefer an explicit session UUID, and reread the saved state after a conflict or uncertain response. They do not use `saved.v1` receipts.
 
 ## Common commands
@@ -245,8 +246,9 @@ sniper-cli capture http annotate --id <uuid> --color red --note "suspicious" --d
 sniper-cli scope get-scope
 sniper-cli scope set-scope --pattern '*.example.com' --dry-run
 sniper-cli scope set-scope --exclude 'cdn.example.com' --dry-run
+sniper-cli scope set-scope --block-out-of-scope true --dry-run
 sniper-cli replay list
-sniper-cli replay open --transaction-id <uuid> --dry-run
+sniper-cli replay open --transaction-id <uuid> --label "login: no password" --group "login" --dry-run
 sniper-cli replay update --tab-id <tab-id> --label "IDOR: other user's profile" --yes
 sniper-cli replay send --tab-id <tab-id> --dry-run
 sniper-cli fuzzer set-template --transaction-id <uuid> --dry-run
@@ -294,6 +296,7 @@ On every launch the desktop app overwrites this skill in the default skill folde
 - If `sniper-cli` is missing from `PATH`, say so briefly. Do not fall back to scraping the GUI.
 - Do not switch sessions silently before changing scope, Replay state or queued-request decisions.
 - Read `capture http get`, `replay list` or `capture web-socket get` before you assume anything about stored request state.
+- `capture web-socket get` gives the newest 1,000 frames. When `older_before_index` is in the answer there are older ones: pass it as `--before-index` before you say that a message is not there.
 - `templates library download` contacts GitHub; ask the user before you run it with `--yes`. `--main` takes main's newest commit: templates not released yet, with no checksum. A downloaded library then updates itself once a day; run `templates library auto-update --enabled false` only when the user asks. Turned-on templates check only captured traffic of in-scope hosts and never send requests; their findings appear under category `nuclei`.
 - Known-vulnerability findings (category `known_cve`) come from a library's version string alone. Report them as leads to confirm, never as confirmed vulnerabilities. Sniper fetches their data once a day; `vulndata update` contacts raw.githubusercontent.com, www.cisa.gov and epss.empiricalsecurity.com, so run it only when the user asks.
 - `templates scan start` sends requests to the targets. Run `templates scan preview` first, show the user what it will send, and start it with `--yes` only when they agree. Never add `--allow-risk` on your own. Its findings are `nuclei:<template-id>`. Every exchange joins HTTP history unless `--history matched`; `--on` sends the templates turned on.

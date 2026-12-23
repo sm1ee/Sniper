@@ -5,7 +5,7 @@ use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 use crate::{
-    fuzzer::FuzzerAttackRecord,
+    fuzzer::{FuzzerAttackRecord, FuzzerAttackType},
     model::{EditableRequest, RequestTargetOverride, TransactionRecord},
     ws_replay::WsReplayFrame,
 };
@@ -67,6 +67,9 @@ pub struct ReplayWorkspaceState {
     pub tabs: Vec<ReplayTabState>,
     pub active_tab_id: Option<String>,
     pub tab_sequence: usize,
+    /// The groups of tabs that are folded to their name on the strip.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folded_groups: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -121,6 +124,11 @@ pub struct ReplayTabState {
     /// until viewed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_by: Option<String>,
+    /// The name of the group it is in: a group is the tabs that carry one
+    /// name. Empty is none. Absent is a writer that knows of no groups, and
+    /// such a CLI must not end them all with its next save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     // WebSocket tab fields
     #[serde(default)]
     pub ws_scheme: String,
@@ -160,6 +168,18 @@ pub struct ReplayTabState {
     pub ws_frame_window_start: Option<usize>,
 }
 
+/// How the draft's next attack sends, as its controls hold it: `delay` is the
+/// text of the field. The record of each attack keeps what that attack used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FuzzerDraftOptions {
+    pub attack_type: FuzzerAttackType,
+    pub url_encode: bool,
+    pub concurrency: usize,
+    pub delay: String,
+    pub stop_match: String,
+    pub stop_regex: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FuzzerWorkspaceState {
@@ -170,6 +190,8 @@ pub struct FuzzerWorkspaceState {
     pub notice: String,
     pub request_text: String,
     pub payloads_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<FuzzerDraftOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attack_record_id: Option<Uuid>,
     #[serde(default, skip_serializing)]
@@ -238,11 +260,19 @@ pub(crate) enum WorkspaceTransformError<E> {
 /// What sniper-cli sends as its workspace `client_id`.
 pub const CLI_WORKSPACE_CLIENT_ID: &str = "sniper-cli";
 
-/// Replay's rows, top to bottom: pinned, the CLI's, then the rest.
-fn replay_row(tab: &ReplayTabState) -> u8 {
+/// Replay's rows, top to bottom: pinned, the CLI's, then the rest. A group is
+/// the CLI's until a person's tab is in it.
+fn replay_row(tab: &ReplayTabState, tabs: &[ReplayTabState]) -> u8 {
+    let group = tab.group.as_deref().unwrap_or_default();
+    let persons_group = || {
+        !group.is_empty()
+            && tabs.iter().any(|other| {
+                other.group.as_deref() == Some(group) && !other.pinned && other.opened_by.is_none()
+            })
+    };
     if tab.pinned {
         0
-    } else if tab.opened_by.is_some() {
+    } else if tab.opened_by.is_some() && !persons_group() {
         1
     } else {
         2
@@ -253,7 +283,8 @@ fn replay_row(tab: &ReplayTabState) -> u8 {
 /// and a person's tab it changes is changed by `actor`. A CLI that predates
 /// the marks saves the tabs without them, so a CLI save keeps every mark
 /// already stored; only the app clears one, when a person takes or views the
-/// tab.
+/// tab. The same goes for a tab's group, which a CLI that knows of groups
+/// clears by an empty name, and for what is folded, which is the app's alone.
 pub(crate) fn mark_cli_replay_tabs(
     next: &mut WorkspaceStateSnapshot,
     current: &WorkspaceStateSnapshot,
@@ -265,6 +296,9 @@ pub(crate) fn mark_cli_replay_tabs(
         .iter()
         .map(|tab| (tab.id.as_str(), tab))
         .collect();
+    next.replay
+        .folded_groups
+        .clone_from(&current.replay.folded_groups);
     for tab in &mut next.replay.tabs {
         let Some(before) = stored.get(tab.id.as_str()) else {
             tab.opened_by = Some(actor.to_string());
@@ -276,6 +310,9 @@ pub(crate) fn mark_cli_replay_tabs(
         }
         if tab.changed_by.is_none() {
             tab.changed_by.clone_from(&before.changed_by);
+        }
+        if tab.group.is_none() {
+            tab.group.clone_from(&before.group);
         }
         // ponytail: serializes each stored tab once per CLI save; CLI saves
         // are one per command, so a field-wise comparison is not worth it.
@@ -343,7 +380,7 @@ pub(crate) fn transform_saved_replay_tab(
                 .fold(current.replay.tab_sequence, usize::max);
             if current.replay.active_tab_id.as_deref() == Some(tab_id) {
                 let mut visual: Vec<_> = current.replay.tabs.iter().collect();
-                visual.sort_by_key(|tab| replay_row(tab));
+                visual.sort_by_cached_key(|tab| replay_row(tab, &current.replay.tabs));
                 let position = visual.iter().position(|tab| tab.id == tab_id).unwrap();
                 next.replay.active_tab_id = position
                     .checked_sub(1)
@@ -612,6 +649,21 @@ mod tests {
     };
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn a_fuzzer_draft_keeps_how_it_sends() {
+        let sent = json!({"attack_type": "battering_ram", "url_encode": false, "concurrency": 1,
+            "delay": "500-900", "stop_match": "locked", "stop_regex": true});
+        let fuzzer: FuzzerWorkspaceState =
+            serde_json::from_value(json!({"request_text": "x", "options": sent})).unwrap();
+        assert_eq!(serde_json::to_value(&fuzzer).unwrap()["options"], sent);
+        // A draft saved before there were any says nothing.
+        let older: FuzzerWorkspaceState = serde_json::from_value(json!({})).unwrap();
+        assert!(serde_json::to_value(&older)
+            .unwrap()
+            .get("options")
+            .is_none());
+    }
 
     #[test]
     fn fuzzer_workspace_migrates_legacy_attack_record_and_serializes_id_only() {
@@ -1160,6 +1212,51 @@ mod saved_http_tab_tests {
             transform_saved_replay_tab(&current, "first", SavedReplayTabOperation::Close, "CLI")
                 .unwrap();
         assert_eq!(closed.replay.active_tab_id.as_deref(), Some("last"));
+    }
+
+    #[test]
+    fn a_group_is_on_the_agents_row_until_a_persons_tab_is_in_it() {
+        let mut current = fixture();
+        // Rows: pinned | first, middle, last (an agent's, in middle's group).
+        current.replay.tabs[2].opened_by = Some("Claude".into());
+        current.replay.tabs[2].group = Some("login".into());
+        current.replay.tabs[1].group = Some("login".into());
+        current.replay.tabs[1].pinned = false;
+        current.replay.active_tab_id = Some("first".into());
+        let close = |current: &WorkspaceStateSnapshot| {
+            transform_saved_replay_tab(current, "first", SavedReplayTabOperation::Close, "CLI")
+                .unwrap()
+                .replay
+                .active_tab_id
+        };
+        assert_eq!(close(&current).as_deref(), Some("pinned"));
+        // A pinned tab of the group is on its own row, and does not count.
+        current.replay.tabs[1].pinned = true;
+        assert_eq!(close(&current).as_deref(), Some("last"));
+        // Taken out of it, an agent's tab is on the agent's row as well.
+        current.replay.tabs[1].pinned = false;
+        current.replay.tabs[2].group = Some(String::new());
+        assert_eq!(close(&current).as_deref(), Some("last"));
+    }
+
+    #[test]
+    fn a_cli_save_that_leaves_groups_out_keeps_them() {
+        let mut current = fixture();
+        current.replay.folded_groups = vec!["login".into()];
+        current.replay.tabs[0].group = Some("login".into());
+        current.replay.tabs[2].group = Some("login".into());
+        // An older CLI knows of no groups. This one takes a tab out of its
+        // group by an empty name.
+        let mut next = current.clone();
+        next.replay.folded_groups.clear();
+        next.replay.tabs[0].group = None;
+        next.replay.tabs[2].group = Some(String::new());
+        mark_cli_replay_tabs(&mut next, &current, "CLI");
+        assert_eq!(next.replay.tabs[0].group.as_deref(), Some("login"));
+        assert_eq!(next.replay.tabs[0].changed_by, None);
+        assert_eq!(next.replay.tabs[2].group.as_deref(), Some(""));
+        assert_eq!(next.replay.tabs[2].changed_by.as_deref(), Some("CLI"));
+        assert_eq!(next.replay.folded_groups, ["login"]);
     }
 
     #[test]

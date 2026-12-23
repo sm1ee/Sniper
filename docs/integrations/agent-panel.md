@@ -1,0 +1,134 @@
+# Agent panel
+
+The panel runs a coding agent that is on your computer beside a session. You ask
+about the traffic or say what to do, and it reads History, sends the requests you
+allow and uses the rest of Sniper for you.
+
+Install one of these and sign in to it first:
+
+- [Claude Code](https://claude.com/claude-code)
+- [Codex](https://developers.openai.com/codex/cli)
+- [OMP](https://omp.sh)
+- [OpenCode](https://opencode.ai)
+
+The speech bubble in the top bar opens the panel. With none of them installed
+there is no button.
+
+## Asking
+
+The request on screen goes with your message; **×** leaves it out. **Ask agent** in
+the menu of a request or a Replay tab opens the panel beside it. Enter sends,
+Shift+Enter starts a new line. A line such as *Sent GET /orders/1002 200* opens
+that request in History, as does its number in an answer, such as **#12**, and
+*Changed Scope* opens Scope.
+
+What you write while the agent works goes when it is done. Esc in the field, or
+the square button, stops it. Under a finished answer is a button that copies it
+and the time it took.
+
+Agents work in several sessions at the same time. The list of sessions shows where
+one works, where one is done, and with a number where one waits for you.
+
+The model and the effort are under the field. The model's button lists the
+programs with their models, and typing searches them all. The lists come from the
+programs themselves: a model that is missing there comes with an update of the
+program (`claude update`). The arrow beside the search reads the lists again, for
+when you have signed in or changed a setting in a program. Until you choose, it
+uses what you have set in the program. A session keeps one conversation, until
+you start a new one from **⋯**.
+
+**Fast**, in the effort menu, is the program's own fast mode: quicker answers
+that cost more or use up your limits sooner. It is there only for a model that
+has it, and **Medium · Fast** on the button says that it is on. It is on when you
+choose it for a session, or when you have it on in the program, and other
+sessions do not take it over. When Claude Code cannot answer fast, because of
+your plan for one, the panel says so and the answer comes at standard speed.
+
+**Subagents**, in the menu above the conversation, lets Claude Code give parts of
+the work to helpers that work at the same time. They have the same tools and the
+same limits, and use up your plan sooner. It is off until you turn it on for a
+session. The other programs have no such switch.
+
+## What it can do
+
+| You say | It does |
+| --- | --- |
+| Put shop.example.com in Scope | Shows a card with the new line, and changes Scope when you press **Apply** |
+| Show me the login request | Goes to it in History. It can go to every screen |
+| Open a browser at shop.example.com | Opens the browser Sniper picks, after a card |
+| Make a sequence of the login and the order | Saves both requests, with the token taken from the first response |
+| Try order numbers 1000 to 1050 | Runs them in the Fuzzer, after a card, and reads the results |
+| Hold requests to /pay | Adds an Intercept rule and turns Intercept on, after a card for each |
+
+Replace, WebSocket messages, TCP, OAST, scans, Recon, sessions and the upstream
+proxy work the same way.
+
+A change waits on a card that says what will be different. Some cards have **Don't
+ask again**, which covers that kind of change until you start a new conversation.
+What sends nothing and can be put back needs no card: a new sequence, a color or a
+note on a request, a Replay tab. **Look only** changes nothing.
+
+The agent cannot read or write files, delete Findings, install templates, or work in
+another session. For those it tells you that you can, in the app.
+
+## What it may send
+
+| Setting | In Scope | No Scope set | Outside Scope |
+| --- | --- | --- | --- |
+| **Look only** | Never | Never | Never |
+| **Ask before sending** (default) | Asks | Asks | Never |
+| **Send in Scope** | Sends | Asks | Never |
+| **Ask before risky changes** | Sends | Sends | Never |
+
+A request that waits is a card with the address and the request. **Edit** opens
+its Replay tab, and **Send** sends what the tab holds then. **Don't ask again**
+covers GET and HEAD to the host it names until you start a new conversation. If
+the request in Replay is not the one the card showed, nothing is sent and the
+card stays.
+
+Sniper checks this, not the agent, and checks again just before a request goes
+out. A request to Sniper itself is never sent, and neither is one that a Match &
+Replace rule would send to another host. The same goes for the requests of the
+Fuzzer, a sequence, a scan and Recon, and for TCP data that the agent sends or
+changes: all of them have to go where the agent may send. A scan, Recon and the browser show a card in **Send in Scope** too.
+
+**Stop** ends the program's run, and with it the attack, the scan, the Recon job,
+the sequence or the TCP replay that it started. **Look only** ends those too. What
+you started yourself goes on.
+
+**Ask before risky changes** shows no card for a send, a scan or most changes.
+With no Scope set, the agent can send to any host. A card still comes for what
+moves traffic to another place, and for what deletes: a page the agent reads could
+try to talk it into either.
+
+- Scope, the upstream proxy, Replace rules, TCP listeners and the OAST server
+- Deleting requests, sessions, rules or sequences, and how many requests History
+  keeps
+- Changing a saved sequence or a note, and closing a Replay tab
+- Which session the proxy records into
+- Auto scan, and a scan on urlscan.io, which others can see
+
+## What leaves your computer
+
+What the agent reads goes to the company behind its model, under your account
+there. Sniper hides the values of cookies, `Authorization` and API key headers, in
+OAST callbacks and relayed TCP data too, also where a URL or a body has them, and numbers them so that the agent can tell
+whether two requests had the same one.
+
+What a sequence or a scanner rule of its own takes out of a header is not shown to
+it either, because a part of a cookie does not look like one.
+
+**The rest of a URL or a body is sent as it is**, personal data included. So is a
+token that no header in the session has carried, that is shorter than 16
+characters, or that is written another way, such as percent-encoded.
+
+Sniper keeps the conversation in the session's folder, beside the traffic, and
+deletes it with the session. What the agent may do is not kept: after a restart it
+asks before sending. OMP and OpenCode also save each conversation, so Sniper has
+OpenCode delete it and removes OMP's file when the program ends. If Sniper is
+killed, OpenCode's copy stays in its list of sessions.
+
+The provider's rules apply too: a model can refuse security work. If your OpenAI
+account has Daybreak and it is on in Codex, the models that it covers show it
+beside their name, and Sniper asks for it when you use one. Claude Code does not
+tell Sniper whether your account is in the Cyber Verification Program.

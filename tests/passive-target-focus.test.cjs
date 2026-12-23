@@ -66,7 +66,7 @@ function targetFixture(hosts = ["one.example.com", "two.example.com"]) {
   };
   const els = {
     targetShell: node(), targetScopeEditor: node(), targetScopeExcludeEditor: node(),
-    saveTargetScopeButton: node(),
+    targetScopeBlock: node(), saveTargetScopeButton: node(),
   };
   const tree = node({ parentElement: els.targetShell, buttons: [] });
   tree.querySelectorAll = selector => {
@@ -109,7 +109,7 @@ function targetFixture(hosts = ["one.example.com", "two.example.com"]) {
     targetScopeEditorSessionId: null, targetSiteMap: [], targetExpandedHosts: new Set(),
   };
   const context = loadFunctions([
-    "renderTarget", "syncTargetScopeDraft", "formatScopePatternsText", "escapeHtml",
+    "renderTarget", "renderTargetScopeBlock", "syncTargetScopeDraft", "formatScopePatternsText", "escapeHtml",
   ], {
     document, els, state,
     window: { getComputedStyle: value => ({ visibility: value.visibility }) },
@@ -196,7 +196,7 @@ test("a refresh that brings a changed site map draws the tree again", () => {
   assert.deepEqual(f.counts(), { writes: before.writes + 1, listeners: before.listeners + 2 });
   assert.notEqual(f.button("two.example.com"), old);
   assert.equal(old.isConnected, false);
-  assert.match(f.tree.innerHTML, /2 captured requests/);
+  assert.match(f.tree.innerHTML, /2 requests/);
   f.button("two.example.com").click();
   assert.equal(f.state.targetExpandedHosts.has("two.example.com"), true);
 });
@@ -223,7 +223,7 @@ test("only an unfolded host has its paths in the tree", () => {
   assert.match(cards()[1], /<div class="target-path-item">\s*<div class="target-path-title">\/display-only</);
   f.button("two.example.com").click();
   assert.doesNotMatch(f.tree.innerHTML, /target-path-item/);
-  assert.match(cards()[1], /1 captured request · 1 path · https/);
+  assert.match(cards()[1], /1 request · 1 path · https/);
 });
 
 test("unfolding a host draws the paths that the last read brought", () => {
@@ -464,7 +464,7 @@ test("Recon discoveries show provenance without implying captured traffic or a l
     recon_sources: ["wayback", "<script>"], recon_kinds: ["history", "candidate"],
   }];
   f.button("example.com").click();
-  assert.match(f.tree.innerHTML, /0 captured requests/);
+  assert.match(f.tree.innerHTML, /0 requests/);
   assert.match(f.tree.innerHTML, /Recon discovery · not captured/);
   assert.match(f.tree.innerHTML, /Last discovered: discovery-time/);
   assert.match(f.tree.innerHTML, /Recon: wayback, &lt;script&gt; · history, candidate/);
@@ -507,7 +507,7 @@ test("Save shows only while the scope has unsaved edits", () => {
 test("hiding Scope's Save moves nothing on the Scope screen", () => {
   const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8");
   assert.match(css, /#saveTargetScopeButton\.hidden \{[^}]*display: inline-block !important;[^}]*visibility: hidden;/);
-  assert.match(css, /\.target-shell \.panel-toolbar \{[^}]*min-height: 50px;/);
+  assert.match(css, /\.target-shell \.panel-toolbar \{[^}]*min-height: calc\(var\(--control-h\) \+ 24px\);/);
 });
 
 // Explicit user policy: show both scope classifications without changing matching.

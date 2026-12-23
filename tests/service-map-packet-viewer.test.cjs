@@ -57,3 +57,14 @@ for(const [name,change] of [
  ['header-value CRLF',m=>m.headers[2].value='a=1\r\nX: bad'],['header-value vertical tab',m=>m.headers[2].value='a=1\v'],['header-value DEL',m=>m.headers[2].value='a=1\x7f'],
 ])test(`literal request admission refuses ${name} without normalizing`,()=>{const m=message();change(m);const before=JSON.stringify(m);assert.equal(app().packetRequestForAction(m).request,null);assert.equal(JSON.stringify(m),before);});
 test('ordinary HTAB field value and encoded duplicate query fields are retained unchanged',()=>{const m=message();m.headers.push({name:'X-Example',value:'one\ttwo'});m.path='/one?a=%2F&a=%0A';const out=app().packetRequestForAction(m);assert.equal(out.reason,'');assert.equal(out.request.path,m.path);assert.deepEqual(plain(out.request.headers),m.headers);});
+test("a page that is not clean UTF-8 is text in the Map as it is in History", () => {
+  const a = app(), page = (type, bytes) => message("response", { body: { ...message("response").body, content_type: type, body_encoding: "base64", body_preview: Buffer.from(bytes).toString("base64") } });
+  const korean = page("text/html; charset=euc-kr", [0xc7, 0xd1, 0xb1, 0xdb]);
+  assert.match(a.buildPacketMessagePresentation(korean, "response").text, /\n\n한글$/);
+  assert.doesNotMatch(a.buildPacketMessagePresentation(korean, "response").notice, /Binary/);
+  assert.match(a.buildPacketMessagePresentation(page("application/pdf", [0x25, 0xff]), "response").notice, /Binary preview/);
+  const reason = loadFunctions(["packetActionReason", "readableMessage"], { base64ToBytes: (text) => Uint8Array.from(Buffer.from(text, "base64")), TextDecoder });
+  const target = (value) => ({ isCurrent: () => true, packet: { response: { message: value } } });
+  assert.equal(reason.packetActionReason(target(korean), "copy-response-body"), "");
+  assert.match(reason.packetActionReason(target(page("application/pdf", [0x25, 0xff])), "copy-response-body"), /cannot be copied as text/);
+});
