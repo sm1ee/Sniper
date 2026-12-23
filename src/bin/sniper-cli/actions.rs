@@ -83,7 +83,7 @@ const SCREENS: &[(&str, &str)] = &[
     ("scope", "Scope"),
     ("intercept", "Intercept"),
     ("history", "HTTP"),
-    ("websockets", "Web Socket"),
+    ("websockets", "WebSocket"),
     ("tcp", "TCP"),
     ("replace", "Replace"),
     ("findings", "Findings"),
@@ -117,7 +117,7 @@ const AREAS: &[(&str, &str, Option<&str>)] = &[
     ("fuzzer.", "the Fuzzer", Some("fuzzer")),
     ("capture.intercept", "Intercept", Some("intercept")),
     ("capture.response_intercept", "Intercept", Some("intercept")),
-    ("capture.websocket.", "Web Socket", Some("websockets")),
+    ("capture.websocket.", "WebSocket", Some("websockets")),
     ("capture.auto_replace.", "Replace", Some("replace")),
     ("sequence.", "Sequence", Some("sequence")),
     (

@@ -12313,17 +12313,17 @@ let findingsSortDir = "desc";
 const FINDINGS_LIST_LIMIT = 5000;
 
 const BUILTIN_RULE_LABELS = {
-  jwt: "JWT Analysis",
-  header: "Security Headers",
-  cookie: "Cookie Flags",
-  disclosure: "Sensitive Data Exposure",
-  cors: "CORS Misconfiguration",
-  server: "Server Disclosure",
-  error: "Error Messages",
-  misconfig: "Security Misconfiguration",
-  info: "Information Disclosure",
-  auth: "Authentication Issues",
-  known_cve: "Known Vulnerabilities",
+  jwt: "JWT analysis",
+  header: "Security headers",
+  cookie: "Cookie flags",
+  disclosure: "Sensitive data exposure",
+  cors: "CORS misconfiguration",
+  server: "Server disclosure",
+  error: "Error messages",
+  misconfig: "Security misconfiguration",
+  info: "Information disclosure",
+  auth: "Authentication issues",
+  known_cve: "Known vulnerabilities",
 };
 
 const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));
@@ -13773,9 +13773,9 @@ function renderCustomRulesEditor(customRules) {
         </div>
         <div class="scanner-custom-rule-fields">
           <select class="custom-rule-target">
-            <option value="response_body" ${rule.target === "response_body" ? "selected" : ""}>Response Body</option>
-            <option value="response_header" ${rule.target === "response_header" ? "selected" : ""}>Response Header</option>
-            <option value="request_header" ${rule.target === "request_header" ? "selected" : ""}>Request Header</option>
+            <option value="response_body" ${rule.target === "response_body" ? "selected" : ""}>Response body</option>
+            <option value="response_header" ${rule.target === "response_header" ? "selected" : ""}>Response header</option>
+            <option value="request_header" ${rule.target === "request_header" ? "selected" : ""}>Request header</option>
           </select>
           <input type="text" class="custom-rule-header-name" value="${escapeHtml(rule.header_name || "")}" placeholder="Header name (optional)" />
           <input type="text" class="custom-rule-pattern scanner-custom-rule-fullrow" value="${escapeHtml(rule.pattern)}" placeholder="Regex pattern" />

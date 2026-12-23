@@ -148,13 +148,13 @@ test("severity filtering has a stable purpose label without changing its options
 for (const [tag, id, name] of [
   ["select", "findingsFilterCategory", "Filter findings by category"],
   ["input", "findingsFilterSearch", "Search findings"],
-  ["button", "findingsSettingsButton", "Detection Rules"],
+  ["button", "findingsSettingsButton", "Detection rules"],
 ]) test(`${id} has a stable purpose label independent of its value or icon`, () => {
   const control = html.match(new RegExp(`<${tag}\\b([^>]*\\bid="${id}"[^>]*)>`));
   assert.ok(control);
   assert.match(control[1], new RegExp(`\\baria-label="${name}"`));
   assert.doesNotMatch(control[1], /\baria-labelledby=/);
-  if (id === "findingsSettingsButton") assert.match(control[1], /\btitle="Detection Rules"/);
+  if (id === "findingsSettingsButton") assert.match(control[1], /\btitle="Detection rules"/);
 });
 
 test("existing filter controls keep their selection and debounce through repeated edits", () => {

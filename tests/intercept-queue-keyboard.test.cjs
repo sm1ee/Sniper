@@ -110,7 +110,7 @@ function fixture(mode, cm = true) {
 test("one labelled, described Tab entry stays outside replaceable queue rows", () => {
   const html = fs.readFileSync(require.resolve("../web/index.html"), "utf8");
   const shell = html.match(/<div[^>]+id="interceptQueueShell"[^>]*>/)?.[0]; assert.ok(shell);
-  assert.match(shell, /tabindex="0"/); assert.match(shell, /role="group"/); assert.match(shell, /aria-label="Request Queue"/);
+  assert.match(shell, /tabindex="0"/); assert.match(shell, /role="group"/); assert.match(shell, /aria-label="Request queue"/);
   assert.match(shell, /aria-describedby="interceptQueueInstructions interceptQueueSelectionStatus"/);
   assert.match(html, /id="interceptQueueSelectionStatus"[^>]*role="status"[^>]*aria-live="polite"/);
   const css = fs.readFileSync(require.resolve("../web/styles.css"), "utf8");

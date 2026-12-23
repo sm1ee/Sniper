@@ -180,7 +180,7 @@
           <nav class="sub-tabs" aria-label="Capture tools">
             <button class="sub-tab" data-proxy-tab="intercept">Intercept</button>
             <button class="sub-tab active" data-proxy-tab="http-history">HTTP</button>
-            <button class="sub-tab" data-proxy-tab="websockets-history">Web Socket</button>
+            <button class="sub-tab" data-proxy-tab="websockets-history">WebSocket</button>
             <button class="sub-tab" data-proxy-tab="tcp-history">TCP</button>
             <button class="sub-tab" data-proxy-tab="replace">Replace</button>
             <button class="sub-tab" data-proxy-tab="findings">Findings <span class="findings-badge hidden" id="findingsBadge"></span></button>
@@ -368,7 +368,7 @@
                 </nav>
                 <p class="intercept-queue-accessibility" id="interceptQueueInstructions">Use Up and Down arrow keys to select a held item.</p>
                 <p class="intercept-queue-accessibility" id="interceptQueueSelectionStatus" role="status" aria-live="polite" aria-atomic="true">Request queue is empty.</p>
-                <div class="history-table-shell" id="interceptQueueShell" tabindex="0" role="group" aria-label="Request Queue" aria-describedby="interceptQueueInstructions interceptQueueSelectionStatus" style="flex:1 1 auto;min-height:80px">
+                <div class="history-table-shell" id="interceptQueueShell" tabindex="0" role="group" aria-label="Request queue" aria-describedby="interceptQueueInstructions interceptQueueSelectionStatus" style="flex:1 1 auto;min-height:80px">
                   <table class="mini-table intercept-queue-table" id="interceptRequestTable">
                     <thead>
                       <tr>
@@ -755,7 +755,7 @@
                   <option value="disclosure">Disclosure</option>
                   <option value="cors">CORS</option>
                   <option value="error">Error</option>
-                  <option value="server">Server Disclosure</option>
+                  <option value="server">Server disclosure</option>
                   <option value="misconfig">Misconfiguration</option>
                   <option value="info">Information</option>
                   <option value="auth">Authentication</option>
@@ -767,7 +767,7 @@
                 <button class="scope-pill" id="findingsInScopeOnly" type="button" aria-pressed="false" title="Show only in-scope findings">In scope</button>
                 <button class="scope-pill active" id="findingsHistoryToggle" type="button" aria-pressed="true" title="Mark these requests in HTTP history: severity in Notes, a row tint, and the evidence">Mark in HTTP</button>
                 <button class="scope-pill scope-pill-run active" id="scannerQuickToggle" type="button" aria-pressed="true" title="Scanning new traffic. Click to stop; existing findings stay.">Passive Scan</button>
-                <button class="secondary-action" id="findingsSettingsButton" type="button" title="Detection Rules" aria-label="Detection Rules">
+                <button class="secondary-action" id="findingsSettingsButton" type="button" title="Detection rules" aria-label="Detection rules">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true" focusable="false">
                     <path d="M10.29 6.04 L10.61 4.12 L13.39 4.12 L13.71 6.04 L15.01 6.58 L16.59 5.45 L18.55 7.41 L17.42 8.99 L17.96 10.29 L19.88 10.61 L19.88 13.39 L17.96 13.71 L17.42 15.01 L18.55 16.59 L16.59 18.55 L15.01 17.42 L13.71 17.96 L13.39 19.88 L10.61 19.88 L10.29 17.96 L8.99 17.42 L7.41 18.55 L5.45 16.59 L6.58 15.01 L6.04 13.71 L4.12 13.39 L4.12 10.61 L6.04 10.29 L6.58 8.99 L5.45 7.41 L7.41 5.45 L8.99 6.58 Z M14.6 12 a2.6 2.6 0 1 0-5.2 0 a2.6 2.6 0 1 0 5.2 0 Z" />
                   </svg>
@@ -845,21 +845,21 @@
           <div class="modal-backdrop hidden" id="scannerSettingsBackdrop">
             <div class="modal-card scanner-settings-modal" role="dialog" aria-modal="true" aria-labelledby="scannerSettingsTitle">
               <header class="modal-header">
-                <h3 id="scannerSettingsTitle">Detection Rules</h3>
+                <h3 id="scannerSettingsTitle">Detection rules</h3>
                 <button class="utility-button" id="scannerSettingsClose" type="button" aria-label="Close detection rules">&times;</button>
               </header>
               <div class="scanner-settings-body">
                 <!-- Built-in rules -->
                 <div class="scanner-rules-section">
-                  <h4>Detection Rules</h4>
+                  <h4>Detection rules</h4>
                   <div id="scannerBuiltinRules" class="scanner-rules-list"></div>
                 </div>
 
                 <!-- Custom rules -->
                 <div class="scanner-rules-section">
-                  <h4>Custom Rules</h4>
+                  <h4>Custom rules</h4>
                   <div id="scannerCustomRules" class="scanner-custom-rules-list"></div>
-                  <button class="secondary-action" id="scannerAddCustomRule" type="button">+ Add Custom Rule</button>
+                  <button class="secondary-action" id="scannerAddCustomRule" type="button">+ Add custom rule</button>
                 </div>
               </div>
               <footer class="modal-footer">
@@ -2564,9 +2564,9 @@
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
-        <button class="context-menu-item" data-pane-action="copy-response-headers">Copy Response Headers</button>
-        <button class="context-menu-item" data-pane-action="copy-response-body">Copy Response Body</button>
-        <button class="context-menu-item" data-pane-action="copy-response-raw">Copy Response Raw</button>
+        <button class="context-menu-item" data-pane-action="copy-response-headers">Copy response headers</button>
+        <button class="context-menu-item" data-pane-action="copy-response-body">Copy response body</button>
+        <button class="context-menu-item" data-pane-action="copy-response-raw">Copy response raw</button>
       </div>
     </div>
 

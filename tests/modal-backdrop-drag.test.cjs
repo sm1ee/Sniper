@@ -1,5 +1,5 @@
 // A drag that selects text in a dialog can end on its backdrop. The browser then
-// clicks the backdrop, and Detection Rules threw the unsaved rules away.
+// clicks the backdrop, and Detection rules threw the unsaved rules away.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");

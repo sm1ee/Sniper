@@ -54,7 +54,7 @@ function fixture(data) {
     findingsSortKey: "title", findingsSortDir: "asc",
     SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 },
     BUILTIN_FINDING_CATEGORIES: new Set(["header", "cookie"]),
-    BUILTIN_RULE_LABELS: { header: "Security Headers", cookie: "Cookie Flags" },
+    BUILTIN_RULE_LABELS: { header: "Security headers", cookie: "Cookie flags" },
     document: { createElement(tag) {
       assert.equal(tag, "option");
       return { value: "", dataset: {}, textContent: "" };

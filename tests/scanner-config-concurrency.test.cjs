@@ -64,7 +64,7 @@ function fixture() {
     els, URLSearchParams, sessionId: "session-a", scannerConfigCache: null,
     scannerConfigStateGeneration: 0, scannerConfigLoadGeneration: 0, scannerConfigSavePending: null,
     compareLoadGeneration: 0, scannerSettingsSessionId: null, scannerSettingsBaseline: null, scannerSettingsGeneration: 0, scannerSettingsSavePending: null, scannerQuickTogglePending: null,
-    BUILTIN_RULE_LABELS: { jwt: "JWT Analysis", header: "Security Headers" },
+    BUILTIN_RULE_LABELS: { jwt: "JWT analysis", header: "Security headers" },
     generateUuid: () => `fixture-${++uuid}`,
     escapeHtml: value => String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
     showToast: (message, type = "success") => toasts.push({ message, type }),

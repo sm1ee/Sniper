@@ -42,21 +42,21 @@ test("Settings keeps its existing compact button geometry", () => {
 });
 
 const findingsButton = html.match(/<button\b[^>]*\bid="findingsSettingsButton"[^>]*>([^]*?)<\/button>/);
-assert.ok(findingsButton, "Missing Detection Rules button");
+assert.ok(findingsButton, "Missing Detection rules button");
 
-test("Detection Rules retains its accessible native action independently of its gear", () => {
+test("Detection rules retains its accessible native action independently of its gear", () => {
   const tag = findingsButton[0].slice(0, findingsButton[0].indexOf(">") + 1);
   const attrs = Object.fromEntries([...tag.matchAll(/([\w:-]+)="([^"]*)"/g)].map(([, key, value]) => [key, value]));
   assert.deepEqual(attrs, {
     class: "secondary-action", id: "findingsSettingsButton", type: "button",
-    title: "Detection Rules", "aria-label": "Detection Rules",
+    title: "Detection rules", "aria-label": "Detection rules",
   });
   assert.equal((html.match(/\bid="findingsSettingsButton"/g) || []).length, 1);
 });
 
-test("Detection Rules uses the same monochrome gear geometry without an OS emoji glyph", () => {
+test("Detection rules uses the same monochrome gear geometry without an OS emoji glyph", () => {
   const svg = findingsButton[1].match(/^\s*<svg\b([^>]*)>([^]*?)<\/svg>\s*$/);
-  assert.ok(svg, "Detection Rules must contain only an inline SVG");
+  assert.ok(svg, "Detection rules must contain only an inline SVG");
   for (const attribute of [
     'width="16"', 'height="16"', 'viewBox="0 0 24 24"', 'fill="none"',
     'stroke="currentColor"', 'stroke-width="1.5"', 'aria-hidden="true"', 'focusable="false"',
@@ -67,7 +67,7 @@ test("Detection Rules uses the same monochrome gear geometry without an OS emoji
   assert.doesNotMatch(svg[2], /\b(?:fill|stroke)="(?!currentColor")/);
 });
 
-test("Detection Rules SVG avoids an inline baseline without overriding toolbar dimensions or theme color", () => {
+test("Detection rules SVG avoids an inline baseline without overriding toolbar dimensions or theme color", () => {
   const rule = css.match(/#findingsSettingsButton svg\s*\{([^}]+)\}/);
   assert.ok(rule, "Missing compact SVG alignment rule");
   assert.equal(rule[1].trim(), "display: block;");

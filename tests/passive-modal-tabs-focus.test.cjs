@@ -139,7 +139,7 @@ test("Settings arrow keys, Home and End move selection and the single tab stop t
 });
 
 for (const name of ["runtime", "display", "shortcuts"]) {
-  test(`Settings ${name} selection preserves the underlying Web Socket view and does not schedule a save`, () => {
+  test(`Settings ${name} selection preserves the underlying WebSocket view and does not schedule a save`, () => {
     const f = tabFixture();
     f.context.renderProxyPanels();
     f.context.openDisplaySettingsModal();
