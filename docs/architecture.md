@@ -71,6 +71,8 @@ works.
   [the session ports design](superpowers/specs/2026-11-19-session-proxy-ports-design.md).
 - `src/model.rs`: the transaction schema shared by the proxy, the API and other
   tooling.
+- `src/unread.rs`: which hosts a session was to read over HTTPS and could not,
+  and why. The store keeps it up to date as rows come.
 - `src/scanner.rs`: the passive vulnerability scanner.
 - `src/intercept.rs`, `src/match_replace.rs`: the request intercept queue and
   the match & replace rules.

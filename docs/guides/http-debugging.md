@@ -535,6 +535,9 @@ started. Pass `--api` when more than one instance is running.
   through unread. This holds for a client that connects to an address too, by
   the name it asks for in TLS. An address in the list passes every name on it,
   one in **Out of scope** too, because Sniper does not read that tunnel.
+  **hosts not read**, beside the number of requests in HTTP history, lists the
+  hosts whose app refused the certificate or hung up, with a button that passes
+  each through. `sniper-cli capture http unread` prints the same list.
 - The MITM path speaks HTTP/1.1 to the client, so it is not the tool for an
   HTTP/2-specific problem.
 - `sniper-cli manifest` lists what the CLI covers. The in-scope history toggle and

@@ -560,7 +560,10 @@ ser la que iniciaste. Pasa `--api` cuando haya más de una instancia en marcha.
 - Sniper solo captura clientes que usen el proxy.
 - Las aplicaciones con fijación de certificados (certificate pinning) rechazan
   la raíz de Sniper. Añade sus hosts a **TLS passthrough** en
-  **Capture ▸ Settings** para tunelizar su tráfico sin leerlo.
+  **Capture ▸ Settings** para tunelizar su tráfico sin leerlo. **hosts not
+  read**, junto al número de peticiones del historial HTTP, lista los hosts cuya
+  aplicación rechazó el certificado o cortó la conexión, con un botón para
+  dejar pasar cada uno. `sniper-cli capture http unread` da la misma lista.
 - La ruta MITM habla HTTP/1.1 con el cliente, así que no es la herramienta
   adecuada para problemas específicos de HTTP/2.
 - `sniper-cli manifest` lista todo lo que cubre la CLI. El filtro de historial
