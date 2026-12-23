@@ -10,7 +10,7 @@ use rustls::{
 };
 use sniper::{
     config::AppConfig, model::TransactionRecord, proxy::serve_proxy,
-    runtime::RuntimeSettingsUpdate, state::AppState,
+    runtime::RuntimeSettingsUpdate, state::AppState, upstream_proxy::UpstreamProxy,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -324,4 +324,45 @@ async fn a_server_that_wants_a_client_certificate_is_said_to() {
         let told = row.notes.iter().any(|note| note.contains(says));
         assert!(told, "{says}: {:?}", row.notes);
     }
+}
+
+/// An address that nothing listens on.
+async fn closed() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+// With the chain down, the row blamed the site in the words it has for a site
+// that refuses.
+#[tokio::test]
+async fn an_upstream_proxy_that_is_down_is_named() {
+    let proxy = Proxy::start("chain-down").await;
+    let (chain, site) = (closed().await, closed().await);
+    let chained = |bypass: Vec<String>| RuntimeSettingsUpdate {
+        upstream_proxy: Some(UpstreamProxy {
+            enabled: true,
+            url: format!("http://{chain}"),
+            username: "carol".into(),
+            password: "q1w2e3".into(),
+            ..Default::default()
+        }),
+        upstream_bypass_hosts: Some(bypass),
+        ..Default::default()
+    };
+    proxy.update(chained(Vec::new())).await;
+    let named = format!("Upstream request failed: through the upstream proxy {chain}: ");
+    for scheme in ["http", "https"] {
+        let row = proxy.replay(scheme, site).await;
+        let told = row.notes.iter().any(|note| note.starts_with(&named));
+        assert!(told, "{scheme}: {:?}", row.notes);
+        assert!(!format!("{:?}", row.notes).contains("q1w2e3"));
+    }
+    // This one is not reached through it.
+    proxy.update(chained(vec!["127.0.0.1".into()])).await;
+    let row = proxy.replay("http", site).await;
+    assert!(
+        !format!("{:?}", row.notes).contains("through"),
+        "{:?}",
+        row.notes
+    );
 }

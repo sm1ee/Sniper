@@ -1705,10 +1705,19 @@ async fn log_unanswered(
     url: &Uri,
     record_id: Uuid,
 ) -> String {
+    let host = url.host().unwrap_or_default().to_string();
     let url = url.to_string();
     let hint = client_certificate_hint(&error);
+    // Without its name, a chain that is down reads as a site that refuses.
+    let chain = session.runtime.upstream_proxy().await;
+    let through = match chain.url.rsplit("://").next() {
+        Some(address) if error.is_connect() && chain.enabled && !chain.bypasses(&host) => {
+            format!("through the upstream proxy {address}: ")
+        }
+        _ => String::new(),
+    };
     let message = format!(
-        "Upstream request failed: {}{hint}",
+        "Upstream request failed: {through}{}{hint}",
         describe_upstream_error(error, &url)
     );
     let logged = match url.split_once('?') {
