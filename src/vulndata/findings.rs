@@ -101,6 +101,7 @@ pub fn for_record(index: &VulnIndex, record: &TransactionRecord) -> Vec<ScannerF
                 host: host.clone(),
                 path: path.clone(),
                 location: None,
+                check: None,
             })
         })
         .collect()

@@ -343,6 +343,7 @@ async fn saved_http_tab_duplicate_clones_every_saved_field_without_focus_or_capt
         host: "example.com".into(),
         path: "/unrelated-capture".into(),
         location: None,
+        check: None,
     };
     let finding_id = finding.id;
     session.scanner.push(finding).await;

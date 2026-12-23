@@ -1,0 +1,640 @@
+//! Sniper sends the request of a finding again, with a control beside it, and
+//! says what came of it: over the API, against a shop whose orders anybody can
+//! read until somebody repairs it.
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde_json::{json, Value};
+use sniper::{
+    agent::{Answer, AskState, Kind, Mode, What, RUN_HEADER},
+    config::AppConfig,
+    state::AppState,
+};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+const ALICE: &str = "session=a11ce0a7d2b8e6053112233445566778";
+const ALICE_AGAIN: &str = "session=a11ce1b8c3d4e5f60718293a4b5c6d7e";
+
+/// How the shop answers for an order of somebody else.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shop {
+    /// Anybody who is signed in reads it.
+    Open,
+    Repaired,
+    /// It is read every other time.
+    Sometimes,
+    /// Everybody reads it, signed in or not: it is public.
+    Public,
+    Busy,
+}
+
+struct Toy {
+    now: Mutex<Shop>,
+    /// The cookie that Alice is signed in with.
+    alice: Mutex<&'static str>,
+    /// The method, the path and the cookie of each request.
+    seen: Mutex<Vec<(String, String, String)>>,
+}
+
+async fn order(
+    State(toy): State<Arc<Toy>>,
+    method: Method,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
+    let cookie = cookie.unwrap_or_default().to_string();
+    let so_far = {
+        let mut seen = toy.seen.lock().unwrap();
+        seen.push((method.to_string(), format!("/orders/{id}"), cookie.clone()));
+        seen.len()
+    };
+    let now = *toy.now.lock().unwrap();
+    if now == Shop::Busy {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let alice = *toy.alice.lock().unwrap();
+    if now != Shop::Public && !cookie.contains(alice) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let owner = if id == 1001 { "alice" } else { "bob" };
+    let reads = match now {
+        Shop::Open | Shop::Public => true,
+        Shop::Sometimes => so_far % 2 == 0,
+        _ => false,
+    };
+    match owner == "alice" || reads {
+        true => (
+            [("x-owner", owner)],
+            // A page that shows the visitor their own cookie.
+            format!(r#"{{"id":{id},"owner":"{owner}","you":"{cookie}"}}"#),
+        )
+            .into_response(),
+        false => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+struct Fixture {
+    dir: PathBuf,
+    api: String,
+    shop: String,
+    toy: Arc<Toy>,
+    state: Arc<AppState>,
+    session: Uuid,
+    servers: [JoinHandle<()>; 2],
+}
+
+async fn serve(app: axum::Router) -> (String, JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, server)
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.servers.iter().for_each(JoinHandle::abort);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn config(dir: &std::path::Path) -> AppConfig {
+    AppConfig {
+        data_dir: dir.to_path_buf(),
+        proxy_addr: "127.0.0.1:0".parse().unwrap(),
+        ui_addr: "127.0.0.1:0".parse().unwrap(),
+        max_entries: 1_000,
+        max_transaction_entries: 1_000,
+        body_preview_bytes: 256 * 1024,
+    }
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let toy = Arc::new(Toy {
+            now: Mutex::new(Shop::Open),
+            alice: Mutex::new(ALICE),
+            seen: Mutex::default(),
+        });
+        let routes = axum::Router::new()
+            .route("/orders/:id", axum::routing::any(order))
+            .with_state(toy.clone());
+        let (shop, shop_server) = serve(routes).await;
+        let dir = std::env::temp_dir().join(format!("sniper-recheck-{}", Uuid::new_v4()));
+        let state = Arc::new(AppState::new(config(&dir)).unwrap());
+        let (api, api_server) = serve(sniper::api::router(state.clone())).await;
+        state.set_active_ui_addr(api.parse().unwrap()).await;
+        Self {
+            session: state.session().await.id(),
+            dir,
+            api: format!("http://{api}"),
+            shop,
+            toy,
+            state,
+            servers: [api_server, shop_server],
+        }
+    }
+
+    async fn call(&self, token: Option<&str>, path: &str, body: Value) -> (u16, String) {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut request = client.post(format!("{}{path}", self.api)).json(&body);
+        if let Some(token) = token {
+            request = request.header(RUN_HEADER, token);
+        }
+        let answer = request.send().await.unwrap();
+        (answer.status().as_u16(), answer.text().await.unwrap())
+    }
+
+    /// Sends a request as the person does, so that History has it.
+    async fn capture(&self, method: &str, id: u64, cookie: &str) -> Uuid {
+        let mut headers = vec![json!({ "name": "Host", "value": self.shop })];
+        if !cookie.is_empty() {
+            headers.push(json!({ "name": "Cookie", "value": cookie }));
+        }
+        let request = json!({
+            "session_id": self.session,
+            "request": {
+                "scheme": "http", "host": self.shop, "method": method,
+                "path": format!("/orders/{id}"), "headers": headers,
+            },
+        });
+        let (status, text) = self.call(None, "/api/replay/send", request).await;
+        assert_eq!(status, 200, "{text}");
+        let record: Value = serde_json::from_str(&text).unwrap();
+        record["id"].as_str().unwrap().parse().unwrap()
+    }
+
+    fn agent(&self) -> String {
+        self.state.agents.begin(self.session, Kind::Claude).0
+    }
+
+    fn finding(&self, attack: Uuid, control: Uuid, shows: Value) -> Value {
+        json!({
+            "session_id": self.session, "record_id": attack, "severity": "high",
+            "title": format!("Any order can be read {}", Uuid::new_v4()), "detail": "No owner check.",
+            "control_id": control, "shows": shows,
+        })
+    }
+
+    async fn add(&self, token: &str, finding: Value) -> Result<Uuid, String> {
+        let (status, text) = self.call(Some(token), "/api/findings", finding).await;
+        if status != 201 {
+            return Err(text);
+        }
+        let added: Value = serde_json::from_str(&text).unwrap();
+        Ok(added["id"].as_str().unwrap().parse().unwrap())
+    }
+
+    /// The finding of the bug that the shop has: Alice reads an order of Bob.
+    async fn add_the_bug(&self, token: &str) -> Uuid {
+        let attack = self.capture("GET", 1002, ALICE).await;
+        let control = self.capture("GET", 1001, ALICE).await;
+        let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+        let id = self.add(token, self.finding(attack, control, shows)).await;
+        self.toy.seen.lock().unwrap().clear();
+        id.unwrap()
+    }
+
+    async fn retest(&self, token: Option<&str>, id: Uuid, more: &str) -> Result<Value, String> {
+        let path = format!(
+            "/api/findings/{id}/retest?session_id={}{more}",
+            self.session
+        );
+        match self.call(token, &path, json!({})).await {
+            (200, text) => Ok(serde_json::from_str(&text).unwrap()),
+            (_, text) => Err(text),
+        }
+    }
+
+    async fn says(&self, id: Uuid) -> String {
+        let finding = self.state.session().await.scanner.get(id).await.unwrap();
+        let finding = serde_json::to_value(finding).unwrap();
+        let says = finding["check"]["last"]["says"].as_str();
+        says.unwrap_or("Not checked").to_string()
+    }
+
+    fn shop_is(&self, shop: Shop) {
+        *self.toy.now.lock().unwrap() = shop;
+        self.toy.seen.lock().unwrap().clear();
+    }
+
+    fn seen(&self) -> Vec<(String, String, String)> {
+        self.toy.seen.lock().unwrap().clone()
+    }
+
+    fn seen_paths(&self) -> Vec<String> {
+        let seen = self.seen().into_iter();
+        seen.map(|(method, path, _)| format!("{method} {path}"))
+            .collect()
+    }
+
+    /// The card that waits for the person: its title and its detail.
+    async fn card(&self) -> (u64, String, String) {
+        let mut changed = self.state.agents.subscribe();
+        loop {
+            let changes = self.state.agents.changes_since(self.session, 0);
+            let items = changes.map(|(_, it)| it.items).unwrap_or_default();
+            for item in items {
+                if let What::Allow {
+                    title,
+                    detail,
+                    state: AskState::Waiting,
+                    ..
+                } = item.what
+                {
+                    return (item.id, title, detail);
+                }
+            }
+            let change = tokio::time::timeout(Duration::from_secs(30), changed.changed());
+            change.await.expect("a card comes up").unwrap();
+        }
+    }
+
+    async fn answer(&self, answer: Answer) -> (String, String) {
+        let (card, title, detail) = self.card().await;
+        assert!(self.state.agents.answer(self.session, card, answer));
+        (title, detail)
+    }
+}
+
+// The control says that the condition tells the bug from what is normal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_that_does_not_tell_the_two_apart_is_refused() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let attack = fixture.capture("GET", 1002, ALICE).await;
+    let control = fixture.capture("GET", 1001, ALICE).await;
+    let bob = json!({ "text": "\"owner\":\"bob\"" });
+    for (shows, control, why) in [
+        (
+            json!([{ "status": 200 }]),
+            control,
+            "The control request gives the same.",
+        ),
+        (
+            json!([bob.clone()]),
+            attack,
+            "The control request gives the same.",
+        ),
+        (
+            json!([{ "text": "\"owner\":\"eve\"" }]),
+            control,
+            "The response of the request does not show this.",
+        ),
+        (
+            json!([bob.clone(), { "status": 500 }]),
+            control,
+            "The response of the request does not show this.",
+        ),
+        (
+            json!([]),
+            control,
+            "Say in one to three ways what shows the bug.",
+        ),
+        (
+            json!([bob, bob, bob, bob]),
+            control,
+            "Say in one to three ways what shows the bug.",
+        ),
+        (
+            json!([{ "text": "" }]),
+            control,
+            "Say in one to three ways what shows the bug.",
+        ),
+        (
+            json!([bob]),
+            Uuid::new_v4(),
+            "History does not have the control request.",
+        ),
+    ] {
+        let told = fixture
+            .add(&token, fixture.finding(attack, control, shows))
+            .await;
+        assert_eq!(told, Err(why.to_string()));
+    }
+    let mut half = fixture.finding(attack, control, json!([bob]));
+    half.as_object_mut().unwrap().remove("control_id");
+    let told = fixture.add(&token, half).await.unwrap_err();
+    assert_eq!(
+        told,
+        "Give a control request and what shows the bug, or neither."
+    );
+    let listed = fixture.state.session().await.scanner.list(None).await;
+    assert!(listed.iter().all(|finding| finding.category != "agent"));
+
+    for shows in [
+        json!([{ "text": "\"owner\":\"bob\"" }]),
+        json!([{ "header": { "name": "X-Owner", "value": "bob" } }, { "status": 200 }]),
+    ] {
+        let added = fixture
+            .add(&token, fixture.finding(attack, control, shows))
+            .await;
+        assert_eq!(fixture.says(added.unwrap()).await, "Not checked");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_card_lets_the_agent_send_the_attack_three_times_and_the_control_once() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let id = fixture.add_the_bug(&token).await;
+    let (told, _) = tokio::join!(
+        fixture.retest(Some(&token), id, ""),
+        fixture.answer(Answer::Skip)
+    );
+    assert!(told.unwrap_err().contains("skipped"));
+    assert_eq!(
+        (fixture.seen().len(), fixture.says(id).await),
+        (0, "Not checked".into())
+    );
+
+    let (told, card) = tokio::join!(
+        fixture.retest(Some(&token), id, ""),
+        fixture.answer(Answer::Send)
+    );
+    let shop = &fixture.shop;
+    assert!(
+        card.0.starts_with("Send 4 requests to check “Any order"),
+        "{}",
+        card.0
+    );
+    let lines = format!(
+        "3 × GET http://{shop}/orders/1002\n1 × GET http://{shop}/orders/1001, the control"
+    );
+    assert_eq!(card.1, lines);
+    assert_eq!(told.unwrap()["says"], "Reproduced 3 of 3");
+    let orders = ["GET /orders/1002"; 3]
+        .into_iter()
+        .chain(["GET /orders/1001"]);
+    assert_eq!(fixture.seen_paths(), orders.collect::<Vec<_>>());
+    assert_eq!(fixture.says(id).await, "Reproduced 3 of 3");
+
+    fixture.state.agents.set_mode(fixture.session, Mode::Look);
+    fixture.shop_is(Shop::Open);
+    assert!(fixture.retest(Some(&token), id, "").await.is_err());
+    assert_eq!(fixture.seen().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_check_says_what_came_of_it() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    for (shop, first, again) in [
+        (Shop::Open, "Reproduced 3 of 3", "Still there"),
+        // The control comes fourth, and is an order of Alice's own.
+        (Shop::Sometimes, "Reproduced 1 of 3", "Still there, 1 of 3"),
+        (Shop::Repaired, "Reproduced 0 of 3", "Gone"),
+    ] {
+        fixture.shop_is(Shop::Open);
+        let id = fixture.add_the_bug(&token).await;
+        for (token, says) in [
+            (Some(&*token), first),
+            (None, again),
+            (Some(&*token), again),
+        ] {
+            fixture.shop_is(shop);
+            assert_eq!(
+                fixture.retest(token, id, "").await.unwrap()["says"],
+                says,
+                "{shop:?}"
+            );
+            assert_eq!(fixture.seen().len(), 4);
+            assert_eq!(fixture.says(id).await, says);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_control_that_gives_the_same_now_is_told() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let attack = fixture.capture("GET", 1002, ALICE).await;
+    let control = fixture.capture("GET", 1002, "").await;
+    let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+    let id = fixture
+        .add(&token, fixture.finding(attack, control, shows))
+        .await;
+    fixture.shop_is(Shop::Public);
+    let told = fixture.retest(None, id.unwrap(), "").await.unwrap();
+    assert_eq!(told["says"], "The control gives the same");
+}
+
+// An answer that is about the server says nothing of the bug.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_server_leaves_what_was_known() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let id = fixture.add_the_bug(&token).await;
+    fixture.retest(None, id, "").await.unwrap();
+    fixture.shop_is(Shop::Busy);
+    let told = fixture.retest(None, id, "").await.unwrap_err();
+    assert_eq!(
+        told,
+        "The server answered 429, which says nothing of the finding."
+    );
+    assert_eq!(fixture.seen().len(), 1);
+    assert_eq!(fixture.says(id).await, "Still there");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_sign_in_goes_out_with_its_newest_value() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    // The attack is a cookie that says more than it should. It stays.
+    let attack = fixture
+        .capture("GET", 1002, &format!("{ALICE}; role=admin"))
+        .await;
+    let control = fixture.capture("GET", 1001, ALICE).await;
+    let save = |request| {
+        let body = json!({ "session_id": fixture.session, "request": request, "name": "alice" });
+        fixture.call(None, "/api/sign-ins", body)
+    };
+    assert_eq!(save(control).await.0, 200);
+    let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+    let id = fixture
+        .add(&token, fixture.finding(attack, control, shows))
+        .await
+        .unwrap();
+
+    *fixture.toy.alice.lock().unwrap() = ALICE_AGAIN;
+    fixture.shop_is(Shop::Open);
+    let told = fixture.retest(None, id, "").await.unwrap();
+    assert_eq!(
+        (&told["says"], &told["sign_in"]),
+        (&json!("Signed out"), &json!("alice"))
+    );
+
+    let newer = fixture.capture("GET", 1001, ALICE_AGAIN).await;
+    assert_eq!(save(newer).await.0, 200);
+    fixture.shop_is(Shop::Open);
+    let told = fixture.retest(None, id, "").await.unwrap();
+    assert_eq!(
+        (&told["says"], &told["sign_in"]),
+        (&json!("Still there"), &json!("alice"))
+    );
+    let cookies: Vec<_> = fixture
+        .seen()
+        .into_iter()
+        .map(|(.., cookie)| cookie)
+        .collect();
+    let attack = format!("{ALICE_AGAIN}; role=admin");
+    assert_eq!(cookies, [&*attack, &*attack, &*attack, ALICE_AGAIN]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_can_change_something_goes_once_and_only_for_the_person() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let attack = fixture.capture("DELETE", 1002, ALICE).await;
+    let control = fixture.capture("DELETE", 1001, ALICE).await;
+    let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+    let id = fixture
+        .add(&token, fixture.finding(attack, control, shows))
+        .await
+        .unwrap();
+    fixture.shop_is(Shop::Open);
+    for once in ["", "&once=true"] {
+        let told = fixture.retest(Some(&token), id, once).await.unwrap_err();
+        assert_eq!(
+            told,
+            "DELETE can change something each time it is sent, so only the person sends it again."
+        );
+    }
+    let told = fixture.retest(None, id, "").await.unwrap_err();
+    assert_eq!(
+        told,
+        "DELETE can change something each time it is sent. Confirm that it goes out once more."
+    );
+    assert_eq!(fixture.seen().len(), 0);
+
+    let told = fixture.retest(None, id, "&once=true").await.unwrap();
+    assert_eq!(told["says"], "Still there");
+    assert_eq!(fixture.seen_paths(), ["DELETE /orders/1002"]);
+}
+
+// A right guess must not be told from a wrong one: neither when the finding is
+// written, nor by the check, nor through the control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_tells_nothing_of_a_hidden_value() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let mine = fixture.capture("GET", 1001, ALICE).await;
+    let bobs = fixture.capture("GET", 1002, ALICE).await;
+    let bob = json!({ "text": "\"owner\":\"bob\"" });
+    // Both answers have the cookie of the visitor.
+    for (right, wrong) in [
+        ("session=a11ce0a7", "session=a11ce0a8"),
+        ("a11ce0a7d2b8e605", "a11ce0a7d2b8e606"),
+        ("\u{0}", "\u{1}"),
+    ] {
+        let mut told = Vec::new();
+        for guess in [right, wrong] {
+            let shows = json!([bob, { "text": guess }]);
+            let finding = fixture.finding(bobs, mine, shows);
+            told.push(fixture.add(&token, finding).await.unwrap_err());
+        }
+        assert_eq!(told[0], told[1]);
+        assert!(told[0].contains("does not show this"), "{told:?}");
+    }
+
+    // The value comes into the answer of the attack once it is sent again.
+    let id = fixture.add_the_bug(&token).await;
+    let session = fixture.state.session().await;
+    for guess in ["session=a11ce0a7", "session=a11ce0a8"] {
+        let mut finding = session.scanner.get(id).await.unwrap();
+        let mut check = serde_json::to_value(&finding.check).unwrap();
+        check["shows"] = json!([{ "text": guess }]);
+        check["last"] = Value::Null;
+        finding.check = serde_json::from_value(check).unwrap();
+        session.scanner.replace_all(vec![finding]).await;
+        let told = fixture.retest(Some(&token), id, "").await.unwrap();
+        assert_eq!(told["says"], "Reproduced 0 of 3");
+    }
+}
+
+// The limit of History takes the oldest rows, which are these.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_requests_of_a_finding_outlive_the_limit_of_history() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let id = fixture.add_the_bug(&token).await;
+    fixture.retest(None, id, "").await.unwrap();
+    for _ in 0..8 {
+        fixture.capture("GET", 1001, ALICE).await;
+    }
+    let path = format!("/api/transactions/retention?session_id={}", fixture.session);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let now = client.get(format!("{}{path}", fixture.api)).send().await;
+    let now: Value = now.unwrap().json().await.unwrap();
+    let keep = json!({
+        "expected_config_token": now["config_token"],
+        "policy": { "mode": "keep_newest", "max_entries": 5 },
+    });
+    let (status, text) = fixture.call(None, &path, keep).await;
+    assert_eq!(status, 200, "{text}");
+    let session = fixture.state.session().await;
+    let trimmed = async {
+        while session.store.len().await > 5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let trimmed = tokio::time::timeout(Duration::from_secs(30), trimmed).await;
+    trimmed.expect("History is trimmed to its limit");
+    let finding = serde_json::to_value(session.scanner.get(id).await.unwrap()).unwrap();
+    for kept in [
+        &finding["record_id"],
+        &finding["check"]["control_id"],
+        &finding["check"]["last"]["attack_id"],
+        &finding["check"]["last"]["control_id"],
+    ] {
+        let kept = kept.as_str().unwrap().parse().unwrap();
+        assert!(session.store.contains(kept).await, "{finding}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_check_is_there_after_a_restart() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let id = fixture.add_the_bug(&token).await;
+    fixture.retest(None, id, "").await.unwrap();
+    let session = fixture.state.session().await;
+    session.persist().await.unwrap();
+    let loaded = fixture.state.sessions.load_context(session.id()).unwrap();
+    let [before, after] = [&session, &loaded].map(|it| it.scanner.get(id));
+    let (before, after) = (before.await.unwrap(), after.await.unwrap());
+    assert_eq!(json!(before), json!(after));
+    assert_eq!(json!(after)["check"]["last"]["says"], "Still there");
+}
+
+// What holds for a Replay send holds here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_goes_outside_scope_when_that_is_blocked() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let id = fixture.add_the_bug(&token).await;
+    let session = fixture.session;
+    let block = json!({
+        "session_id": session, "scope_patterns": ["shop.example.com"], "block_out_of_scope": true,
+    });
+    let (status, text) = fixture.call(None, "/api/runtime", block).await;
+    assert_eq!(status, 200, "{text}");
+    let told = fixture.retest(None, id, "").await.unwrap_err();
+    assert!(told.contains("out of scope"), "{told}");
+    assert_eq!(
+        (fixture.seen().len(), fixture.says(id).await),
+        (0, "Not checked".into())
+    );
+}

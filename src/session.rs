@@ -11724,6 +11724,7 @@ mod tests {
             host: "old.example".to_string(),
             path: "/".to_string(),
             location: None,
+            check: None,
         };
 
         let recovered_record_ids = HashSet::from([restored_record.id]);
@@ -15504,6 +15505,7 @@ mod tests {
             host: "example.com".into(),
             path: "/".into(),
             location: None,
+            check: None,
         }
     }
 

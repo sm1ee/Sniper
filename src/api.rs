@@ -554,6 +554,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/sessions/:id/group", post(set_session_group))
         .route("/api/session-groups/rename", post(rename_session_group))
         .merge(crate::sign_ins::routes::routes())
+        .merge(crate::recheck::routes())
         .route(
             "/api/runtime",
             get(get_runtime_settings).post(update_runtime_settings),
@@ -928,7 +929,7 @@ async fn local_api_write_guard(request: Request, next: Next) -> Response {
 }
 
 /// The run a call comes from, as `sniper-cli mcp` names it.
-fn agent_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn agent_token(headers: &HeaderMap) -> Option<&str> {
     headers.get(RUN_HEADER)?.to_str().ok()
 }
 
@@ -4812,7 +4813,7 @@ pub(crate) async fn guard_session_write_operation(
     Ok(guard)
 }
 
-async fn begin_session_proxy_operation(
+pub(crate) async fn begin_session_proxy_operation(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
     expected_active_session_id: Option<Uuid>,
@@ -5463,6 +5464,11 @@ struct AddFindingPayload {
     detail: String,
     #[serde(default)]
     evidence: String,
+    /// The request where the bug must not show, and what shows it.
+    #[serde(default)]
+    control_id: Option<Uuid>,
+    #[serde(default)]
+    shows: Option<Vec<crate::recheck::Shows>>,
 }
 
 /// A finding the agent of the Agent panel wrote. The scanner makes the others.
@@ -5498,6 +5504,12 @@ async fn add_finding(
     let Some(record) = session.store.get(payload.record_id).await else {
         return (StatusCode::NOT_FOUND, "History does not have that request.").into_response();
     };
+    let (control_id, shows) = (payload.control_id, payload.shows);
+    let check = crate::recheck::FindingCheck::new(&state, &session, &record, control_id, shows);
+    let check = match check.await {
+        Ok(check) => check,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+    };
     let finding = crate::scanner::ScannerFinding {
         id: Uuid::new_v4(),
         record_id: record.id,
@@ -5512,6 +5524,7 @@ async fn add_finding(
         host: record.host,
         path: record.path,
         location: None,
+        check,
     };
     let generation = session.scanner.clear_generation();
     let Some(id) = session.list_finding(finding, generation).await else {
@@ -11631,6 +11644,7 @@ mod tests {
             host: "example.com".into(),
             path: "/".into(),
             location: None,
+            check: None,
         };
         let tagged = record(1, Some("green"));
         let low = record(2, None);
@@ -17826,6 +17840,7 @@ mod tests {
             host: "example.com".into(),
             path: "/".into(),
             location: None,
+            check: None,
         };
         session.scanner.push(finding.clone()).await;
         let baseline: crate::scanner::ScannerConfigSnapshot = response_json(
@@ -25180,6 +25195,7 @@ mod tests {
             host: "active.test".to_string(),
             path: "/".to_string(),
             location: None,
+            check: None,
         };
         let inactive_finding = ScannerFinding {
             id: Uuid::new_v4(),
@@ -25195,6 +25211,7 @@ mod tests {
             host: "inactive.test".to_string(),
             path: "/finding".to_string(),
             location: None,
+            check: None,
         };
         active.scanner.replace_all(vec![active_finding]).await;
         inactive
@@ -25566,6 +25583,7 @@ mod tests {
             host: "example.com".into(),
             path: "/".into(),
             location: None,
+            check: None,
         };
         session
             .scanner
@@ -25788,6 +25806,7 @@ mod tests {
             host: "example.com".to_string(),
             path: "/".to_string(),
             location: None,
+            check: None,
         };
         let mut legacy_cache = stale.clone();
         legacy_cache.id = Uuid::new_v4();
@@ -25944,6 +25963,7 @@ mod tests {
                     host: "app.example.com".into(),
                     path: "/echo?q=1".into(),
                     location: None,
+                    check: None,
                 })
                 .await;
         }

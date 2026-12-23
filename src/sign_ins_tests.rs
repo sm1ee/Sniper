@@ -234,6 +234,29 @@ fn a_sign_in_changes_only_its_lines_of_a_text() {
 }
 
 #[test]
+fn newer_values_leave_the_rest_of_a_request_as_it_was_tried() {
+    let tried = format!("{A}; role=admin; theme=dark; XSRF-TOKEN=1");
+    let mut request = headers(&[
+        ("Host", "shop.example.com"),
+        ("Cookie", &tried),
+        ("X-Csrf-Token", "1"),
+        ("X-Forwarded-For", "127.0.0.1"),
+    ]);
+    let now = format!("{B}; role=user; theme=light; XSRF-TOKEN=2; lang=en");
+    renew(&mut request, &headers(&[("cookie", &now)]));
+    // The header against forgery is in no sign-in, and has to say what the
+    // cookie says.
+    let renewed = format!("{B}; role=admin; theme=dark; XSRF-TOKEN=1");
+    let expected = [
+        ("Host", "shop.example.com"),
+        ("Cookie", &*renewed),
+        ("X-Csrf-Token", "1"),
+        ("X-Forwarded-For", "127.0.0.1"),
+    ];
+    assert_eq!(request, headers(&expected));
+}
+
+#[test]
 fn split_cookies_are_one_header() {
     // HTTP/2 lets a client send a header for each cookie, and an HTTP/1.1
     // client can send two as well.

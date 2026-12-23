@@ -538,6 +538,30 @@ pub fn put(headers: &mut Vec<HeaderRecord>, sign_in: &[HeaderRecord]) {
     put_where(headers, old, sign_in.iter().cloned());
 }
 
+/// Gives a request the values that its sign-in has now, each in the place of
+/// the old one. What else it says stays, as `put` does not let it: a cookie that
+/// was changed to try it is what the request is about. So does a cookie against
+/// forgery: a sign-in does not have the header that must say the same.
+pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
+    let new = pairs(sign_in).into_iter().filter(|(_, is_who)| *is_who);
+    let new: BTreeMap<String, String> = new.map(|(pair, _)| pair).collect();
+    for header in headers {
+        let name = header.name.to_ascii_lowercase();
+        if name != "cookie" {
+            header.value = new.get(&name).unwrap_or(&header.value).clone();
+            continue;
+        }
+        let cookies = header.value.split(';').map(|pair| {
+            let name = pair.split('=').next().unwrap_or_default();
+            match new.get(&format!("{COOKIE}{}", name.trim())) {
+                Some(value) => format!("{name}={value}"),
+                None => pair.to_string(),
+            }
+        });
+        header.value = cookies.collect::<Vec<_>>().join(";");
+    }
+}
+
 /// Whether a header goes when a request is signed in with others: it signs in,
 /// or it has the name of one that does. `X-Session-Id: null` is what an app
 /// sends there for nobody.

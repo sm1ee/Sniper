@@ -245,6 +245,14 @@ impl RetentionEnvironment {
     }
 }
 
+/// The requests that something else is about: the open Replay tabs, and the
+/// findings that send them again.
+async fn protected(session: &SessionContext) -> HashSet<Uuid> {
+    let mut ids = session.workspace.http_replay_source_ids().await;
+    ids.extend(session.scanner.checked_requests().await);
+    ids
+}
+
 pub(crate) fn start_worker(session: &Arc<SessionContext>, environment: RetentionEnvironment) {
     if !session.retention_writable() {
         return;
@@ -289,7 +297,7 @@ pub(crate) fn start_worker(session: &Arc<SessionContext>, environment: Retention
                 let Some(target) = policy.target() else { break; };
                 // Read only IDs, and release the workspace lock before entering
                 // the store's insertion/lease critical section.
-                let protected = session.workspace.http_replay_source_ids().await;
+                let protected = protected(&session).await;
                 match session.store.trim_retention(target, &protected, DELETE_CHUNK_SIZE).await {
                     Ok(result) if !result.deleted_ids.is_empty() => {
                         trimmed_bytes = trimmed_bytes.saturating_add(result.reclaimable_bytes);
@@ -381,7 +389,7 @@ pub(crate) async fn snapshot(
     changed: Option<bool>,
 ) -> HistoryRetentionSnapshot {
     let (policy, revision) = session.runtime.history_retention_config().await;
-    let protected = session.workspace.http_replay_source_ids().await;
+    let protected = protected(session).await;
     let details = session
         .store
         .retention_status_details(&protected, policy.target())

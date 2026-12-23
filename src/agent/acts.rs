@@ -28,6 +28,7 @@ use crate::{
         RequestTargetOverride,
     },
     proxy::{check_agent_ask, goes_to, leads_to_this_machine},
+    recheck::Plan,
     recon::StartRecon,
     runtime::RuntimeSettingsSnapshot,
     sequence::{SequenceDefinition, SequenceStep},
@@ -728,6 +729,38 @@ fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
     .detail(detail)
     .on("sequence")
     .sending(sends))
+}
+
+/// The requests of a finding, sent again to look whether it is still there.
+fn recheck(plan: &Plan) -> Result<Act, String> {
+    if let Some(why) = plan.refuses(true) {
+        return Err(why);
+    }
+    let attack = (&plan.attack.request, plan.times, "");
+    let control = plan
+        .control
+        .iter()
+        .map(|it| (&it.request, 1, ", the control"));
+    let (mut detail, mut sends) = (String::new(), Vec::new());
+    for (request, times, what) in std::iter::once(attack).chain(control) {
+        let line = cut(&line(request, None), LINE);
+        detail += &format!("{times} × {line}{what}\n");
+        if !request.body.is_empty() {
+            detail += &format!("{}\n", cut(&request.body, VALUE));
+        }
+        sends.extend(Destination::all(request, None));
+    }
+    let (title, count) = (cut(&plan.finding.title, 80), plan.times + 1);
+    let mut act = Act::asks(
+        format!("Send {count} requests to check “{title}”?"),
+        "Send",
+        format!("Checked the finding “{title}”"),
+    )
+    .detail(detail.trim_end())
+    .on("findings")
+    .sending(sends);
+    act.record_id = Some(plan.finding.record_id);
+    Ok(act)
 }
 
 fn scan(body: &Value) -> Result<Act, String> {
@@ -1694,6 +1727,10 @@ pub async fn read_act(
                 format!("Deleted the sequence “{name}”"),
             )
             .on("sequence")
+        }
+        ("POST", ["findings", id, "retest"]) => {
+            let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a finding.")?;
+            recheck(&Plan::of(state, session, id).await?)?
         }
         ("POST", ["templates", "scans"]) => scan(body)?,
         ("POST", ["templates", "scans", _, "stop"]) => Act::free("Stopped the scan").on("scan"),

@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
-use crate::model::{BodyEncoding, MessageRecord, TransactionRecord};
+use crate::{
+    model::{BodyEncoding, MessageRecord, TransactionRecord},
+    recheck::{Checked, FindingCheck},
+};
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// Rule ids and category of the findings the agent of the Agent panel wrote.
@@ -276,6 +279,9 @@ pub struct ScannerFinding {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<FindingLocation>,
+    /// How it is looked at again. The agent gives it, and a rule has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<FindingCheck>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -479,6 +485,31 @@ impl ScannerStore {
     pub async fn get(&self, id: Uuid) -> Option<ScannerFinding> {
         let entries = self.entries.read().await;
         entries.iter().find(|f| f.id == id).cloned()
+    }
+
+    /// Keeps what a check of `finding` has shown. False when the finding is gone
+    /// or is about another request now.
+    pub async fn set_checked(&self, finding: &ScannerFinding, checked: Checked) -> bool {
+        let mut entries = self.entries.write().await;
+        let mut listed = entries.iter_mut();
+        let listed = listed.find(|it| it.id == finding.id && it.record_id == finding.record_id);
+        let Some(check) = listed.and_then(|it| it.check.as_mut()) else {
+            return false;
+        };
+        check.last = Some(checked);
+        self.revision.store(next_revision(), Ordering::Relaxed);
+        true
+    }
+
+    /// The requests that the findings with a check are sent and compared by.
+    pub async fn checked_requests(&self) -> HashSet<Uuid> {
+        let entries = self.entries.read().await;
+        let with_check = entries
+            .iter()
+            .filter_map(|it| Some((it, it.check.as_ref()?)));
+        with_check
+            .flat_map(|(it, check)| std::iter::once(it.record_id).chain(check.requests()))
+            .collect()
     }
 
     /// Each record's most severe finding, which is what HTTP history tints it by.
@@ -1151,6 +1182,7 @@ fn make_finding(
         host: record.host.clone(),
         path: record.path.clone(),
         location: None,
+        check: None,
     }
 }
 
@@ -6838,6 +6870,7 @@ mod tests {
             host: "example.com".to_string(),
             path: "/".to_string(),
             location: None,
+            check: None,
         }
     }
 

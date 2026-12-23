@@ -17,6 +17,7 @@ pub mod model;
 pub mod oast;
 pub mod platform;
 pub mod proxy;
+pub mod recheck;
 pub mod recon;
 pub mod recon_sources;
 pub mod response_changes;
