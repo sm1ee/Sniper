@@ -766,7 +766,18 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             remote_ui_auth_guard,
         ))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)) // 64 MB
+        .layer(middleware::map_response(framed_by_itself_alone))
         .with_state(state)
+}
+
+/// In a frame of another site, a click that is meant for that site would be one
+/// in Sniper.
+async fn framed_by_itself_alone(mut response: Response) -> Response {
+    let itself = HeaderValue::from_static("SAMEORIGIN");
+    response
+        .headers_mut()
+        .insert(header::X_FRAME_OPTIONS, itself);
+    response
 }
 
 async fn remote_ui_auth_guard(
@@ -11752,6 +11763,25 @@ mod tests {
         body: serde_json::Value,
     ) -> (reqwest::StatusCode, String) {
         api_route_response(state, method, path, Some(body)).await
+    }
+
+    #[tokio::test]
+    async fn no_other_site_shows_sniper_in_a_frame() {
+        let (state, data_dir) = test_state("framed-by-nobody");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, super::router(state)).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in ["/", "/index.html", "/decoder/", "/api/sessions"] {
+            let response = client.get(format!("http://{addr}{path}")).send().await;
+            let response = response.unwrap();
+            assert_eq!(
+                response.headers()["x-frame-options"],
+                "SAMEORIGIN",
+                "{path}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
