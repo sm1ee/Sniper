@@ -771,7 +771,7 @@ for (const id of `
   findingsFilterCategory findingsFilterSearch scannerSettingsBackdrop scannerSettingsClose
   scannerSettingsCancel scannerSettingsSave scannerEnabledToggle scannerBuiltinRules
   scannerCustomRules scannerAddCustomRule scannerQuickToggle findingsInScopeOnly oastPanel
-  oastTableBody oastBadge oastGenerateButton oastClearButton oastPayloadDisplay oastPayloadText
+  oastTableBody oastBadge oastGenerateButton oastClearButton oastPayloadText
   oastCopyPayloadButton oastDetailTitle oastDetailView proxySettingsPanel upstreamPeerSection
   upstreamPeerEnabled upstreamPeerError upstreamPeerStatus upstreamPeerSave upstreamPeerCancel
   upstreamPeerRefresh historyRetentionSection historyRecoveredNotes historyRecoveredNotesSummary
@@ -1147,11 +1147,7 @@ function bindEvents() {
     readPath: sessionQueryPath,
     writePath: sessionWritePath,
     request: fetch,
-    openSettings() {
-      setActiveProxyTab("proxy-settings");
-      renderProxyPanels();
-      document.getElementById("tcpSettingsSection")?.scrollIntoView({ block: "start" });
-    },
+    openSettings: () => openCaptureSettings("tcpSettingsSection"),
     confirm: showConfirmDialog,
     copy: text => copyTextToClipboard(text),
     arrowStep: tableArrowStep,
@@ -1188,7 +1184,7 @@ function bindEvents() {
       rawExchange: (record) => ({ request: buildRawRequest(record), response: buildRawResponse(record) }),
     });
   }
-  document.querySelectorAll(".recon-table, .fuzzer-results-table, .tcp-table, .tcp-listener-table").forEach(bindTableColumnResizers);
+  document.querySelectorAll(".recon-table, .fuzzer-results-table, .tcp-table, .tcp-listener-table, .oast-table").forEach(bindTableColumnResizers);
   document.querySelectorAll(".list-detail-resizer").forEach(bindListDetailResizer);
   window.addEventListener("resize", resetLayoutTextareas);
   document.addEventListener("visibilitychange", flushWorkspaceStateBeforeHidden);
@@ -14381,19 +14377,14 @@ async function loadOastCallbacks() {
       || (workspaceGeneration !== null && workspaceGeneration !== workspaceStateGeneration)) {
       return;
     }
-    const el = document.getElementById("oastStatusText");
-    if (el) {
-      const line = oastStatusLine(status, state.runtime);
-      el.textContent = line.text;
-      el.className = `oast-status-text ${line.registered ? "registered" : "not-registered"}`;
-    }
+    showOastStatus(oastStatusLine(status, state.runtime));
   } catch (_) { /* ignore status fetch errors */ }
 }
 
-// The line under Callbacks: off, missing its server, why the last poll failed,
+// The status before the payload: off, missing its server, why the last poll failed,
 // registered, or the custom server it polls. Provider names are the Settings select's.
 function oastStatusLine(status, runtime) {
-  if (!runtime?.oast_enabled) return { text: "Off", registered: false };
+  if (!runtime?.oast_enabled) return { text: "OAST off", registered: false };
   // Callbacks are polled for one session only.
   if (sessionFeed(currentSessionId()).kind !== "main") {
     return { text: "Polled only in the session the proxy records into", registered: false };
@@ -14415,8 +14406,24 @@ function oastStatusLine(status, runtime) {
   return { text: `${provider} · ${host}`, registered: false };
 }
 
+function openCaptureSettings(sectionId) {
+  setActiveProxyTab("proxy-settings");
+  renderProxyPanels();
+  document.getElementById(sectionId)?.scrollIntoView({ block: "start" });
+}
+
+function showOastStatus({ text, registered }) {
+  const status = document.getElementById("oastStatusText");
+  if (!status) return;
+  status.textContent = text;
+  status.title = `${text}\nOpen its settings`;
+  status.classList.toggle("registered", registered);
+}
+
 function bindOastTable() {
   if (!els.oastTableBody) return;
+  document.getElementById("oastStatusText").addEventListener("click", () => openCaptureSettings("captureSettingsOast"));
+  bindStackListResizer(document.getElementById("oastStackResizer"));
   els.oastTableBody.addEventListener("click", (event) => {
     const row = event.target.closest("tr[data-oast-id]");
     if (!row) return;
@@ -14497,14 +14504,20 @@ function updateOastBadge(count = state.oastCallbacks.length) {
   els.oastBadge.classList.toggle("hidden", count === 0);
 }
 
+// With no callback selected there is one line, and no header over it.
+function showOastDetail(title, text) {
+  if (!els.oastDetailView) return;
+  els.oastDetailTitle.textContent = title;
+  els.oastDetailTitle.parentElement.classList.toggle("hidden", !title);
+  els.oastDetailView.textContent = text;
+}
+
 function clearOastDetail() {
-  if (els.oastDetailView) els.oastDetailView.textContent = "";
-  if (els.oastDetailTitle) els.oastDetailTitle.textContent = "No callback selected";
+  showOastDetail("", "Select a callback.");
 }
 
 function renderOastDetailLoading() {
-  if (els.oastDetailView) els.oastDetailView.textContent = "Loading selected OAST callback…";
-  if (els.oastDetailTitle) els.oastDetailTitle.textContent = "Loading callback";
+  showOastDetail("Loading callback", "Loading…");
 }
 
 function resetOastUiState() {
@@ -14517,11 +14530,7 @@ function resetOastUiState() {
   renderOastCallbacks();
   updateOastBadge();
   clearOastDetail();
-  const status = document.getElementById("oastStatusText");
-  if (status) {
-    status.textContent = "Not configured";
-    status.className = "oast-status-text not-registered";
-  }
+  showOastStatus({ text: "OAST off", registered: false });
 }
 
 function handleOastActionError(error) {
@@ -14551,18 +14560,15 @@ async function loadOastDetail(id) {
     || state._oastDetailGeneration !== generation) {
     return;
   }
-  if (els.oastDetailTitle) els.oastDetailTitle.textContent = `${cb.protocol.toUpperCase()} from ${cb.remote_addr}`;
-  if (els.oastDetailView) {
-    els.oastDetailView.textContent = [
-      `Protocol: ${cb.protocol}`,
-      `Remote: ${cb.remote_addr}`,
-      `Correlation ID: ${cb.correlation_id}`,
-      `Received: ${cb.received_at}`,
-      '',
-      '--- Raw Data ---',
-      cb.raw_data || '(empty)',
-    ].join('\n');
-  }
+  showOastDetail(`${cb.protocol.toUpperCase()} from ${cb.remote_addr}`, [
+    `Protocol: ${cb.protocol}`,
+    `Remote: ${cb.remote_addr}`,
+    `Correlation ID: ${cb.correlation_id}`,
+    `Received: ${cb.received_at}`,
+    '',
+    '--- Raw Data ---',
+    cb.raw_data || '(empty)',
+  ].join('\n'));
 }
 
 async function generateOastPayload() {
@@ -29251,6 +29257,21 @@ function bindListDetailResizer(handle) {
       results.style.setProperty("--list-detail-width", `${clamp(Math.round(width), 230, Math.max(230, room))}px`);
     },
     reset: () => results.style.removeProperty("--list-detail-width"),
+  });
+}
+
+// The divider under a list: drag it; a double-click puts it back.
+function bindStackListResizer(handle) {
+  const stack = handle?.parentElement, list = handle?.previousElementSibling;
+  if (!list) return;
+  handle.addEventListener("dblclick", () => stack.style.removeProperty("--stack-list-height"));
+  handle.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+    const start = list.getBoundingClientRect().height, room = stack.getBoundingClientRect().height - 120;
+    startDragResize(handle, {
+      axisClass: "pane-resizing-y",
+      onMove: (move) => stack.style.setProperty("--stack-list-height", `${clamp(Math.round(start + move.clientY - event.clientY), 120, Math.max(120, room))}px`),
+    });
   });
 }
 

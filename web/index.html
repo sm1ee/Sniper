@@ -872,29 +872,25 @@
 
           <section class="proxy-panel hidden" id="oastPanel">
             <div class="stack-panel">
-              <section class="panel-card panel-card-top">
-                <header class="panel-toolbar">
-                  <div>
-                    <h2>Callbacks</h2>
-                    <p id="oastStatusText" class="oast-status-text">Not configured</p>
+              <section class="panel-card panel-card-top oast-list">
+                <div class="filter-bar">
+                  <button class="filter-summary" id="oastStatusText" type="button">OAST off</button>
+                  <label class="search-box">
+                    <input id="oastPayloadText" type="text" placeholder="Generate or paste a payload domain" autocomplete="off" spellcheck="false" aria-label="OAST payload" />
+                  </label>
+                  <div class="filter-actions">
+                    <button class="secondary-action" id="oastCopyPayloadButton" type="button" aria-label="Copy OAST payload">Copy</button>
+                    <button class="secondary-action" id="oastGenerateButton" type="button">Generate payload</button>
+                    <button class="secondary-action" id="oastClearButton" type="button" title="Remove every callback in this session">Clear</button>
                   </div>
-                  <div class="toolbar-actions">
-                    <button class="primary-action" id="oastGenerateButton" type="button">Generate payload</button>
-                    <button class="secondary-action" id="oastClearButton" type="button">Clear</button>
-                  </div>
-                </header>
-                <div id="oastPayloadDisplay" class="oast-payload-display">
-                  <span class="oast-payload-label">Payload</span>
-                  <input id="oastPayloadText" class="oast-payload-input" type="text" placeholder="Generate or paste a domain" spellcheck="false" aria-label="OAST payload" />
-                  <button class="utility-button" id="oastCopyPayloadButton" type="button" title="Copy" aria-label="Copy OAST payload">Copy</button>
                 </div>
                 <div class="history-table-shell">
-                  <table class="mini-table" id="oastTable">
+                  <table class="mini-table oast-table" id="oastTable">
                     <thead>
                       <tr>
-                        <th><button class="sort-header" data-oast-sort="received_at" type="button">Time<span class="sort-indicator">↕</span></button></th>
-                        <th><button class="sort-header" data-oast-sort="protocol" type="button">Protocol<span class="sort-indicator">↕</span></button></th>
-                        <th><button class="sort-header" data-oast-sort="remote_addr" type="button">Remote<span class="sort-indicator">↕</span></button></th>
+                        <th><button class="sort-header" data-oast-sort="received_at" type="button">Time<span class="sort-indicator">↕</span></button><span class="table-col-resize" aria-hidden="true"></span></th>
+                        <th><button class="sort-header" data-oast-sort="protocol" type="button">Protocol<span class="sort-indicator">↕</span></button><span class="table-col-resize" aria-hidden="true"></span></th>
+                        <th><button class="sort-header" data-oast-sort="remote_addr" type="button">Remote<span class="sort-indicator">↕</span></button><span class="table-col-resize" aria-hidden="true"></span></th>
                         <th><button class="sort-header" data-oast-sort="correlation_id" type="button">Correlation ID<span class="sort-indicator">↕</span></button></th>
                       </tr>
                     </thead>
@@ -902,12 +898,13 @@
                   </table>
                 </div>
               </section>
-              <section class="panel-card">
-                <header class="panel-toolbar">
-                  <h2 id="oastDetailTitle">No callback selected</h2>
+              <div class="stack-resizer" id="oastStackResizer" role="separator" aria-orientation="horizontal" aria-label="Resize callbacks and detail panes"></div>
+              <section class="panel-card oast-detail">
+                <header class="pane-header hidden">
+                  <strong id="oastDetailTitle"></strong>
                 </header>
                 <div class="editor-panel">
-                  <pre class="simple-code-view" id="oastDetailView" tabindex="0"></pre>
+                  <pre class="simple-code-view" id="oastDetailView" tabindex="0">Select a callback.</pre>
                 </div>
               </section>
             </div>

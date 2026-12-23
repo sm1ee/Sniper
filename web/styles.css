@@ -6024,12 +6024,19 @@ body.pane-resizing-y {
   flex: 0 0 6px;
 }
 
-#oastPanel .stack-panel {
-  gap: 12px;
+.stack-panel > .oast-list {
+  flex: 0 0 var(--stack-list-height, 50%);
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
-#oastPanel .panel-card {
-  flex: 1 1 50%;
+.stack-panel > .oast-detail {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+}
+
+.oast-detail > .editor-panel {
+  flex: 1;
 }
 
 .stack-panel > .websocket-workbench {
@@ -6077,10 +6084,12 @@ body.pane-resizing-y {
   grid-template-rows: auto auto minmax(0, 1fr);
 }
 
-#websocketPanel {
+/* A list and what is selected in it fill the screen, as HTTP does. */
+:is(#websocketPanel, #tcpPanel, #oastPanel) {
   padding: 0;
 }
 
+:is(#tcpPanel, #oastPanel) .panel-card,
 .ws-sessions-card,
 .websocket-handshake-column,
 .websocket-frames-column {
@@ -9299,55 +9308,24 @@ button.utility-button.replay-tab-add {
 
 
 /* ─── OAST panel ─── */
-.oast-payload-display {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 16px;
-  background: var(--panel-code);
-  border-bottom: 1px solid var(--line);
+#oastPanel .filter-summary {
+  flex: 0 1 auto;
 }
 
-.oast-payload-label {
+#oastPanel .search-box {
+  max-width: none;
+}
+
+#oastStatusText.registered {
+  color: var(--toggle-run);
+}
+
+.oast-table {
+  table-layout: fixed;
+}
+
+.oast-detail > .pane-header.hidden + .editor-panel > pre {
   color: var(--text-dim);
-  font-size: var(--font-xs);
-  flex-shrink: 0;
-}
-
-.oast-payload-display .utility-button {
-  /* .utility-button's own padding is sized for the top strip, which is a taller
-     band; here it has to sit level with the payload field. */
-  min-height: var(--control-h);
-  padding: 0 10px;
-  width: auto;
-  flex: 0 0 auto;
-}
-
-.oast-payload-input {
-  font-family: var(--mono);
-  font-size: var(--font-sm);
-  color: var(--accent);
-  background: var(--panel-elevated);
-  min-height: var(--control-h);
-  padding: 4px 10px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  flex: 1;
-  min-width: 0;
-  outline: none;
-}
-.oast-payload-input:focus {
-  border-color: var(--accent);
-}
-
-.oast-status-text {
-  font-weight: 400;
-}
-.oast-status-text.registered {
-  color: #22863a;
-}
-.oast-status-text.not-registered {
-  color: var(--text-soft);
 }
 
 /* ─── CodeMirror 6 Integration ─── */
