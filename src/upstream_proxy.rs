@@ -139,6 +139,18 @@ impl UpstreamProxy {
         }
     }
 
+    /// Refuses a name in Out of scope that a client asks for in a tunnel it
+    /// opened to an address: that leads to the host the entry is about. In
+    /// scope is about where the connection goes, which `check_destination` asks.
+    pub fn check_asked_name(&self, name: &str) -> std::result::Result<(), OutsideScope> {
+        match &self.blocks_outside {
+            Some((_, exclude)) if crate::scope::host_matches_any(name, exclude) => Err(
+                OutsideScope(crate::scope::normalize_host_for_matching(name)),
+            ),
+            _ => Ok(()),
+        }
+    }
+
     fn parsed_url(&self) -> Result<url::Url> {
         url::Url::parse(&self.url).map_err(|_| anyhow::anyhow!("Invalid upstream proxy address"))
     }

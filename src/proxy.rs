@@ -977,11 +977,38 @@ impl reqwest::dns::Resolve for LeadsTo {
     }
 }
 
-/// The name a tunnel's client asks for in TLS, where that is not the host the
-/// tunnel goes to: one that looks names up itself opens it to an address. Each
-/// request in the tunnel carries it as an extension.
+/// The name a tunnel's client asks for, in TLS or in the `Host` of plain HTTP,
+/// where that is not the host the tunnel goes to: one that looks names up
+/// itself opens it to an address. Each request in the tunnel carries it as an
+/// extension.
 #[derive(Clone)]
 struct AskedName(Arc<str>);
+
+impl AskedName {
+    /// `0x7f000001` is a name to TLS and 127.0.0.1 in a URL, which would lead
+    /// the request there: such a one is not used.
+    fn in_tunnel_to(host: &str, name: &str) -> Option<Self> {
+        (!authority_hosts_equivalent(host, name)
+            && matches!(url::Host::parse(name), Ok(url::Host::Domain(_))))
+        .then(|| Self(name.into()))
+    }
+
+    fn is(&self, host: &str) -> bool {
+        self.0.eq_ignore_ascii_case(host)
+    }
+
+    /// The name that plain HTTP asks for in a tunnel to an address. In one to a
+    /// name, another `Host` is a request for another server.
+    fn of_plain_request(tunnel: &Authority, request: &Request<Incoming>) -> Option<Self> {
+        let address = tunnel.host().trim_matches(['[', ']']);
+        address.parse::<IpAddr>().ok()?;
+        let asked = match request.uri().authority() {
+            Some(authority) => authority.clone(),
+            None => request.headers().get(HOST)?.to_str().ok()?.parse().ok()?,
+        };
+        Self::in_tunnel_to(address, asked.host())
+    }
+}
 
 /// How a request of the proxy goes out.
 struct ForwardRoute {
@@ -1002,7 +1029,8 @@ fn forward_route(
     request: &EditableRequest,
     asked: Option<&AskedName>,
 ) -> Result<ForwardRoute> {
-    if let Some(AskedName(name)) = asked {
+    // Plain HTTP says the name in `Host`, which is sent as it is.
+    if let Some(AskedName(name)) = asked.filter(|_| request.scheme == "https") {
         let target = parse_request_authority(&request.host, &request.scheme)?;
         if !proxy.enabled || proxy.bypasses(&target.host) {
             let port = target
@@ -2632,11 +2660,17 @@ fn resolve_absolute_uri(
             "absolute-form request authority",
         )?;
         if let Some(authority_override) = authority_override {
-            validate_absolute_uri_matches_authority_override(
+            let target = validate_absolute_uri_matches_authority_override(
                 uri,
                 default_scheme,
                 authority_override,
+                asked,
             )?;
+            if let Some(target) = target {
+                let mut parts = uri.clone().into_parts();
+                parts.authority = Some(target);
+                return Ok(Uri::from_parts(parts)?);
+            }
         }
         return Ok(uri.clone());
     }
@@ -2732,7 +2766,7 @@ fn validate_origin_form_host_matches_authority_override(
         .port_u16()
         .ok_or_else(|| anyhow!("CONNECT tunnel authority must include a port"))?;
     let named = authority_hosts_equivalent(override_authority.host(), header_authority.host())
-        || asked.is_some_and(|AskedName(name)| name.eq_ignore_ascii_case(header_authority.host()));
+        || asked.is_some_and(|name| name.is(header_authority.host()));
     if !named || override_port != header_port {
         bail!("origin-form Host header does not match CONNECT tunnel authority: {host_header}");
     }
@@ -2740,11 +2774,14 @@ fn validate_origin_form_host_matches_authority_override(
     Ok(())
 }
 
+/// Gives the tunnel's own authority where the URI names what the client asks
+/// for in it: the request goes where the tunnel does.
 fn validate_absolute_uri_matches_authority_override(
     uri: &Uri,
     default_scheme: &str,
     authority_override: &str,
-) -> Result<()> {
+    asked: Option<&AskedName>,
+) -> Result<Option<Authority>> {
     let uri_authority = uri
         .authority()
         .context("absolute-form request URI is missing authority")?;
@@ -2761,15 +2798,15 @@ fn validate_absolute_uri_matches_authority_override(
     let override_port = override_authority
         .port_u16()
         .ok_or_else(|| anyhow!("CONNECT tunnel authority must include a port"))?;
-    if !authority_hosts_equivalent(uri_authority.host(), override_authority.host())
-        || uri_port != override_port
-    {
+    let named = asked.is_some_and(|name| name.is(uri_authority.host()));
+    let same = authority_hosts_equivalent(uri_authority.host(), override_authority.host());
+    if !(same || named) || uri_port != override_port {
         bail!(
             "absolute-form request authority does not match CONNECT tunnel authority: {}",
             uri_authority
         );
     }
-    Ok(())
+    Ok((!same).then_some(override_authority))
 }
 
 fn parse_client_authority(authority: &str, label: &str) -> Result<Authority> {
@@ -3270,15 +3307,15 @@ async fn refuse_outside_scope(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
     request: &EditableRequest,
+    asked: Option<&AskedName>,
     request_http_version: Version,
     started_at: chrono::DateTime<Utc>,
     started: Instant,
 ) -> Option<Response<Body>> {
-    let message = session
-        .runtime
-        .upstream_proxy()
-        .await
+    let proxy = session.runtime.upstream_proxy().await;
+    let message = proxy
         .check_destination(&request.host)
+        .and_then(|()| asked.map_or(Ok(()), |AskedName(name)| proxy.check_asked_name(name)))
         .err()?
         .to_string();
     let status = StatusCode::FORBIDDEN;
@@ -3783,27 +3820,78 @@ async fn serve_connect_tunnel(
     peer_addr: SocketAddr,
     request_http_version: Version,
 ) -> Result<()> {
+    use tokio::io::AsyncReadExt as _;
     let authority: Authority = target
         .parse()
         .with_context(|| format!("invalid CONNECT target authority: {target}"))?;
     let upgraded = upgrade
         .await
         .map_err(|error| anyhow!("CONNECT upgrade failed: {error}"))?;
-    let (client, start, upstream) = sniff_tunnel(upgraded, &session, &authority).await;
+    let (mut client, start, upstream) = sniff_tunnel(upgraded, &session, &authority).await;
     match start {
-        TunnelStart::Tls => serve_https_mitm(
-            client,
-            state,
-            session,
-            authority,
-            connect_capture,
-            started_at,
-            started,
-            peer_addr,
-            request_http_version,
-        )
-        .await
-        .map_err(|error| anyhow!("HTTPS MITM failed: {error}")),
+        TunnelStart::Tls => {
+            let deadline = tokio::time::Instant::now() + TLS_ACCEPT_TIMEOUT;
+            let (hello, heard) = tokio::time::timeout_at(deadline, read_client_hello(&mut client))
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "HTTPS MITM failed: TLS handshake timed out for {}",
+                        authority.host()
+                    )
+                })?
+                .map_err(|error| {
+                    let host = authority.host();
+                    anyhow!("HTTPS MITM failed: TLS handshake failed for {host}: {error}")
+                })?;
+            let asked = hello
+                .client_hello()
+                .server_name()
+                .and_then(|name| AskedName::in_tunnel_to(authority.host(), name));
+            // The CONNECT was asked for by its host; the name comes only now.
+            if let Some(AskedName(name)) = &asked {
+                if session.runtime.is_passthrough(name).await {
+                    let proxy = session.runtime.upstream_proxy().await;
+                    if let Err(refusal) = proxy.check_asked_name(name) {
+                        log_blocked_tunnel(&session, &refusal).await;
+                        return Err(refusal.into());
+                    }
+                    let upstream = dial_tunnel_target(&session, &authority).await?;
+                    let (read, write) = tokio::io::split(client);
+                    return relay_passthrough_tunnel(
+                        Box::new(tokio::io::join(
+                            std::io::Cursor::new(heard).chain(read),
+                            write,
+                        )),
+                        upstream,
+                        state,
+                        session,
+                        target,
+                        connect_capture,
+                        started_at,
+                        started,
+                        request_http_version,
+                        peer_addr,
+                    )
+                    .await;
+                }
+            }
+            serve_https_mitm(
+                client,
+                hello,
+                asked,
+                deadline,
+                state,
+                session,
+                authority,
+                connect_capture,
+                started_at,
+                started,
+                peer_addr,
+                request_http_version,
+            )
+            .await
+            .map_err(|error| anyhow!("HTTPS MITM failed: {error}"))
+        }
         TunnelStart::Http => {
             record_connect_tunnel(
                 &state,
@@ -4047,7 +4135,7 @@ fn special_host_record_authority(connect_target: &str) -> String {
 
 async fn serve_passthrough_tunnel(
     upgrade: hyper::upgrade::OnUpgrade,
-    (upstream_stream, via_proxy): (tokio::net::TcpStream, bool),
+    upstream: (tokio::net::TcpStream, bool),
     state: Arc<AppState>,
     session: Arc<SessionContext>,
     target: String,
@@ -4075,8 +4163,35 @@ async fn serve_passthrough_tunnel(
             return Err(anyhow!(message));
         }
     };
-    let client_stream = TokioIo::new(upgraded);
+    relay_passthrough_tunnel(
+        Box::new(TokioIo::new(upgraded)),
+        upstream,
+        state,
+        session,
+        target,
+        request_capture,
+        started_at,
+        started,
+        request_http_version,
+        peer_addr,
+    )
+    .await
+}
 
+/// Relays a tunnel that Sniper does not decrypt.
+#[allow(clippy::too_many_arguments)]
+async fn relay_passthrough_tunnel(
+    client_stream: Box<dyn Io>,
+    (upstream_stream, via_proxy): (tokio::net::TcpStream, bool),
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    target: String,
+    request_capture: MessageRecord,
+    started_at: chrono::DateTime<chrono::Utc>,
+    started: Instant,
+    request_http_version: Version,
+    peer_addr: SocketAddr,
+) -> Result<()> {
     let record = with_record_http_versions(
         TransactionRecord::tunnel(
             started_at,
@@ -4148,8 +4263,44 @@ async fn serve_passthrough_tunnel(
     Ok(())
 }
 
+/// Reads a client's TLS hello, and gives with it the bytes that were read: a
+/// tunnel that is not decrypted after all is relayed from its start.
+async fn read_client_hello(
+    client: &mut Box<dyn Io>,
+) -> Result<(rustls::server::Accepted, Vec<u8>)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut acceptor = rustls::server::Acceptor::default();
+    let mut heard = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        let read = client.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        heard.extend_from_slice(&chunk[..read]);
+        let mut unread = &chunk[..read];
+        while !unread.is_empty() {
+            acceptor.read_tls(&mut unread)?;
+        }
+        match acceptor.accept() {
+            Ok(Some(accepted)) => return Ok((accepted, heard)),
+            Ok(None) => {}
+            Err((error, mut alert)) => {
+                let mut answer = Vec::new();
+                alert.write_all(&mut answer)?;
+                let _ = client.write_all(&answer).await;
+                return Err(error.into());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_https_mitm(
     client: Box<dyn Io>,
+    hello: rustls::server::Accepted,
+    asked: Option<AskedName>,
+    deadline: tokio::time::Instant,
     state: Arc<AppState>,
     session: Arc<SessionContext>,
     authority: Authority,
@@ -4159,33 +4310,22 @@ async fn serve_https_mitm(
     peer_addr: SocketAddr,
     request_http_version: Version,
 ) -> Result<()> {
-    let mut asked = None;
-    let handshake = async {
-        let start =
-            tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), client)
-                .await
-                .with_context(|| format!("TLS handshake failed for {}", authority.host()))?;
-        // The name the client asks for: one that looked it up itself opened the
-        // tunnel to an address, and it checks the certificate for the name.
-        let name = start
-            .client_hello()
-            .server_name()
-            .unwrap_or(authority.host())
-            .to_owned();
-        let config = state
-            .certificates
-            .server_config_for_host(&name)
-            .with_context(|| format!("failed to build MITM certificate for {name}"))?;
-        asked =
-            (!name.eq_ignore_ascii_case(authority.host())).then(|| AskedName(name.as_str().into()));
-        start
-            .into_stream(config)
-            .await
-            .with_context(|| format!("TLS handshake failed for {}", authority.host()))
-    };
-    let tls_stream = tokio::time::timeout(TLS_ACCEPT_TIMEOUT, handshake)
+    // The name the client asks for: one that looked it up itself opened the
+    // tunnel to an address, and it checks the certificate for the name.
+    let name = hello
+        .client_hello()
+        .server_name()
+        .unwrap_or(authority.host())
+        .to_owned();
+    let config = state
+        .certificates
+        .server_config_for_host(&name)
+        .with_context(|| format!("failed to build MITM certificate for {name}"))?;
+    let handshake = tokio_rustls::StartHandshake::from_parts(hello, client).into_stream(config);
+    let tls_stream = tokio::time::timeout_at(deadline, handshake)
         .await
-        .map_err(|_| anyhow!("TLS handshake timed out for {}", authority.host()))??;
+        .map_err(|_| anyhow!("TLS handshake timed out for {}", authority.host()))?
+        .with_context(|| format!("TLS handshake failed for {}", authority.host()))?;
     record_connect_tunnel(
         &state,
         &session,
@@ -4220,10 +4360,16 @@ async fn serve_tunnel_requests<I>(
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let connect_authority = authority.to_string();
+    let authority_in_tunnel = authority.clone();
     let log_session = session.clone();
     let service = service_fn(move |mut request: Request<Incoming>| {
-        if let Some(asked) = &asked {
-            request.extensions_mut().insert(asked.clone());
+        let asked = asked.clone().or_else(|| {
+            (scheme == "http")
+                .then(|| AskedName::of_plain_request(&authority_in_tunnel, &request))
+                .flatten()
+        });
+        if let Some(asked) = asked {
+            request.extensions_mut().insert(asked);
         }
         handle_tunnel_request(
             request,
@@ -4459,10 +4605,13 @@ async fn forward_http_request(
             return refusal;
         }
     }
+    // Intercept or a rule may have sent the request elsewhere.
+    let asked = asked.filter(|_| same_target(&client_request, &forwarded_request));
     if let Some(refusal) = refuse_outside_scope(
         &state,
         &session,
         &forwarded_request,
+        asked.as_ref(),
         request_http_version,
         started_at,
         started,
@@ -4474,8 +4623,6 @@ async fn forward_http_request(
 
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
-    // Intercept or a rule may have sent the request elsewhere.
-    let asked = asked.filter(|_| same_target(&client_request, &forwarded_request));
     let route = forward_route(
         session.id(),
         upstream_insecure,
@@ -4708,10 +4855,13 @@ async fn forward_websocket_request(
             return refusal;
         }
     }
+    // Intercept or a rule may have sent the request elsewhere.
+    let asked = asked.filter(|_| same_target(&client_request, &forwarded_request));
     if let Some(refusal) = refuse_outside_scope(
         &state,
         &session,
         &forwarded_request,
+        asked.as_ref(),
         request_http_version,
         started_at,
         started,
@@ -4721,7 +4871,6 @@ async fn forward_websocket_request(
         return refusal;
     }
 
-    let asked = asked.filter(|_| same_target(&client_request, &forwarded_request));
     if !is_websocket_upgrade_editable(&forwarded_request) {
         let response_method = forwarded_request.method.clone();
         let route = forward_route(
@@ -15081,17 +15230,26 @@ mod tests {
             ("example.com:443", "example.com"),
         ] {
             let (client, server) = tokio::io::duplex(16 * 1024);
-            let served = tokio::spawn(serve_https_mitm(
-                Box::new(server),
-                state.clone(),
-                session.clone(),
-                target.parse().unwrap(),
-                MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0),
-                Utc::now(),
-                Instant::now(),
-                "127.0.0.1:50000".parse().unwrap(),
-                Version::HTTP_11,
-            ));
+            let (state, session) = (state.clone(), session.clone());
+            let served = tokio::spawn(async move {
+                let mut server: Box<dyn Io> = Box::new(server);
+                let (hello, _) = read_client_hello(&mut server).await?;
+                serve_https_mitm(
+                    server,
+                    hello,
+                    None,
+                    tokio::time::Instant::now() + TLS_ACCEPT_TIMEOUT,
+                    state,
+                    session,
+                    target.parse().unwrap(),
+                    MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0),
+                    Utc::now(),
+                    Instant::now(),
+                    "127.0.0.1:50000".parse().unwrap(),
+                    Version::HTTP_11,
+                )
+                .await
+            });
             let stream = connector
                 .connect(
                     rustls::pki_types::ServerName::try_from(asked).unwrap(),
@@ -15104,6 +15262,20 @@ mod tests {
             let _ = served.await.unwrap();
         }
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A URL reads `0x7f000001` as 127.0.0.1, which led the request there.
+    #[test]
+    fn a_name_that_a_url_reads_as_an_address_is_not_asked_for() {
+        let asked = |name| AskedName::in_tunnel_to("192.0.2.10", name).map(|asked| asked.0);
+        assert_eq!(
+            asked("shop.example.com").as_deref(),
+            Some("shop.example.com")
+        );
+        for name in ["0x7f000001", "127.1", "192.0.2.10", "192.0.2.11", "a b"] {
+            assert_eq!(asked(name), None, "{name}");
+        }
+        assert!(AskedName::in_tunnel_to("example.com", "EXAMPLE.com").is_none());
     }
 
     // A chain looks a name up itself, and could lead it to another server than

@@ -14,6 +14,7 @@ use sniper::{
     config::AppConfig,
     model::{MessageRecord, TransactionRecord, TransactionSummary},
     proxy::serve_proxy,
+    runtime::RuntimeSettingsUpdate,
     state::AppState,
     store::{ListFilters, TransactionStore},
 };
@@ -195,13 +196,20 @@ async fn a_tunnel_to_another_host_carries_the_name_its_client_asks_for() {
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ));
-    let ask = async |target: &str, host: &str, more: &str| {
+    let connect = async |target: &str, port: u16| {
         let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
         let connect = format!("CONNECT {target}:{port} HTTP/1.1\r\nHost: {target}:{port}\r\n\r\n");
         stream.write_all(connect.as_bytes()).await.unwrap();
         assert!(read_headers(&mut stream).await.starts_with("HTTP/1.1 200"));
-        let name = ServerName::try_from("shop.example.com").unwrap();
-        let mut stream = connector.connect(name, stream).await.unwrap();
+        stream
+    };
+    let shop = || ServerName::try_from("shop.example.com").unwrap();
+    let open = async |target: &str, port: u16| {
+        let stream = connect(target, port).await;
+        connector.connect(shop(), stream).await.unwrap()
+    };
+    let ask = async |target: &str, host: &str, more: &str| {
+        let mut stream = open(target, port).await;
         let request = format!("GET /secure HTTP/1.1\r\nHost: {host}:{port}\r\n{more}\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
         // A refused upgrade leaves the connection open, so only the head is read.
@@ -225,12 +233,89 @@ async fn a_tunnel_to_another_host_carries_the_name_its_client_asks_for() {
             "a request in the tunnel",
         )
         .await;
+        // A request may also write its URL in full.
+        let mut stream = open(target, port).await;
+        let request = format!(
+            "GET https://shop.example.com:{port}/secure HTTP/1.1\r\nHost: shop.example.com:{port}\r\n{close}\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let answer = read_headers(&mut stream).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{target}: {answer}");
         // A name that nothing in the tunnel asked for is still refused.
         let answer = ask(target, "other.example.com", close).await;
         assert!(answer.starts_with("http/1.1 400"), "{target}: {answer}");
     }
 
+    // Plain HTTP says the name in `Host` alone.
+    let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_port = plain.local_addr().unwrap().port();
+    let plain_handle = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = plain.accept().await.unwrap();
+            let head = read_headers(&mut stream).await.to_ascii_lowercase();
+            let host = head.lines().find(|line| line.starts_with("host:")).unwrap();
+            let answer = format!("HTTP/1.1 200 OK\r\nX-Was-{host}\r\nContent-Length: 0\r\n\r\n");
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let ask_plain = async |target: &str, line: &str| {
+        let mut stream = connect(target, plain_port).await;
+        let request = format!("{line}\r\nHost: shop.example.com:{plain_port}\r\n{close}\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        read_headers(&mut stream).await.to_ascii_lowercase()
+    };
+    let in_full = format!("GET http://shop.example.com:{plain_port}/ HTTP/1.1");
+    for line in ["GET / HTTP/1.1", &in_full] {
+        let answer = ask_plain("127.0.0.1", line).await;
+        assert!(answer.starts_with("http/1.1 200"), "{line}: {answer}");
+        let host = format!("x-was-host: shop.example.com:{plain_port}\r\n");
+        assert!(answer.contains(&host), "{line}: {answer}");
+    }
+    let answer = ask_plain("localhost", "GET / HTTP/1.1").await;
+    assert!(answer.starts_with("http/1.1 400"), "{answer}");
+
+    // Out of scope holds for the name as well as for the address.
+    let runtime = &state.session().await.runtime;
+    let update = |passthrough: &[&str], exclude: &[&str]| RuntimeSettingsUpdate {
+        passthrough_hosts: Some(passthrough.iter().map(|host| host.to_string()).collect()),
+        excluded_scope_patterns: Some(exclude.iter().map(|host| host.to_string()).collect()),
+        block_out_of_scope: Some(true),
+        ..Default::default()
+    };
+    runtime
+        .update(update(&[], &["shop.example.com"]))
+        .await
+        .unwrap();
+    for more in [close, upgrade] {
+        let answer = ask("127.0.0.1", "shop.example.com", more).await;
+        assert!(answer.starts_with("http/1.1 403"), "{answer}");
+    }
+    let answer = ask_plain("127.0.0.1", "GET / HTTP/1.1").await;
+    assert!(answer.starts_with("http/1.1 403"), "{answer}");
+
+    // And so does TLS passthrough: the client gets the server's certificate.
+    runtime
+        .update(update(&["shop.example.com"], &[]))
+        .await
+        .unwrap();
+    let stream = connect("127.0.0.1", port).await;
+    let error = connector.connect(shop(), stream).await.unwrap_err();
+    assert!(error.to_string().contains("UnknownIssuer"), "{error}");
+    let row = wait_for_record(
+        &state.session().await.store,
+        |record| record.note_count > 0 && record.method == "CONNECT",
+        "the tunnel that is passed through",
+    )
+    .await;
+    let row = state.session().await.store.get(row.id).await.unwrap();
+    assert!(
+        row.notes.iter().any(|note| note.contains("passthrough")),
+        "{:?}",
+        row.notes
+    );
+
     proxy_handle.abort();
+    plain_handle.abort();
     upstream.handle.abort();
     let _ = std::fs::remove_dir_all(data_dir);
 }
