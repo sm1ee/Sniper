@@ -23,3 +23,16 @@ test("an answer without trailers is shown as before", () => {
   assert.equal(buildRawResponse(answer("hi")), `${head}\n\nhi`);
   assert.equal(buildRawResponse(answer("")), head);
 });
+
+test("Pretty lays out the body and leaves the trailers behind it", () => {
+  const { buildRawResponse } = loadFunctions([
+    "buildRawResponse", "buildRawResponseHead", "normalizedHeaders", "renderBody", "readableMessage", "prettyFormat", "prettyJsonText", "prettyMarkup", "markupTagEnd",
+  ], { TextEncoder, TextDecoder, atob });
+  const typed = (type, body) => {
+    const record = answer(body, status);
+    record.response.content_type = type;
+    return buildRawResponse(record, { pretty: true });
+  };
+  assert.equal(typed("application/json", '{"a":1}'), `${head}\n\n{\n  "a": 1\n}\n\ngrpc-status: 5\ngrpc-message: no such user`);
+  assert.match(typed("text/html", "<p>a</p>"), /<\/p>\n\ngrpc-status: 5\n/);
+});

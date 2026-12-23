@@ -19405,7 +19405,7 @@ function renderReplay(options = {}) {
   if (respMode === "hex") {
     responseText = replayHexPageText("response", tab);
   } else if (respMode === "pretty") {
-    responseText = prettyFormat(rawResponseText, tab.responseRecord.response);
+    responseText = buildRawResponse(tab.responseRecord, { pretty: true });
   } else {
     responseText = rawResponseText;
   }
@@ -19808,7 +19808,7 @@ function renderReplayResponseOnly(tab) {
   if (respMode === "hex") {
     responseText = replayHexPageText("response", tab);
   } else if (respMode === "pretty") {
-    responseText = prettyFormat(rawResponseText, tab.responseRecord.response);
+    responseText = buildRawResponse(tab.responseRecord, { pretty: true });
   } else {
     responseText = rawResponseText;
   }
@@ -20087,7 +20087,7 @@ function renderReplayViewContent(target) {
     if (mode === "hex") {
       displayText = replayHexPageText("response", tab);
     } else if (mode === "pretty") {
-      displayText = prettyFormat(rawText, tab.responseRecord.response);
+      displayText = buildRawResponse(tab.responseRecord, { pretty: true });
     } else {
       displayText = rawText;
     }
@@ -22039,7 +22039,7 @@ function renderFuzzerDetailPanes(record) {
     const rawRes = buildRawResponse(record);
     let resText = rawRes;
     if (resMode === "pretty") {
-      resText = prettyFormat(rawRes, record.response);
+      resText = buildRawResponse(record, { pretty: true });
     } else if (resMode === "hex") {
       resText = buildMessageHexPresentation("response", record, rawRes);
     }
@@ -31352,7 +31352,7 @@ function buildMessagePresentation(target, record) {
   }
 
   if (mode === "pretty") {
-    return prettyFormat(text, target === "request" ? record.request : record.response);
+    return target === "request" ? prettyFormat(text, record.request) : buildRawResponse(record, { pretty: true });
   }
 
   return text;
@@ -31519,7 +31519,7 @@ function headerValueContainsToken(value, token) {
     .includes(expected);
 }
 
-function buildRawResponse(record) {
+function buildRawResponse(record, { pretty = false } = {}) {
   if (!record.response) {
     return "No response was captured for this exchange.";
   }
@@ -31528,9 +31528,9 @@ function buildRawResponse(record) {
   const trailers = normalizedHeaders(record.response_trailers)
     .map((header) => `${header.name}: ${header.value}`)
     .join("\n");
-  return [buildRawResponseHead(record), renderBody(record.response || {}), trailers]
-    .filter((part) => part.length > 0)
-    .join("\n\n");
+  const parts = (...all) => all.filter((part) => part.length > 0).join("\n\n");
+  const message = parts(buildRawResponseHead(record), renderBody(record.response));
+  return parts(pretty ? prettyFormat(message, record.response) : message, trailers);
 }
 
 function buildRawResponseHead(record) {
