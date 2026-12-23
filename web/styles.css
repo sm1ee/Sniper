@@ -4083,12 +4083,6 @@ input.switch-input:focus-visible {
 .diff-line-removed {
   background: rgba(200, 80, 80, 0.12);
   color: var(--danger, #e05252);
-  text-decoration: line-through;
-}
-
-.diff-line-header {
-  color: var(--point, #7d91ab);
-  font-weight: 600;
 }
 
 .pane-title-group {
@@ -9312,6 +9306,7 @@ button.utility-button.replay-tab-add {
   position: fixed;
   z-index: 9999;
   min-width: 200px;
+  max-width: 340px;
   padding: 6px 0;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-md);
@@ -9386,12 +9381,17 @@ button.utility-button.replay-tab-add {
   white-space: nowrap;
 }
 
+.context-menu-item:disabled {
+  color: var(--text-dim);
+  cursor: default;
+}
+
 .context-menu-item:hover .context-menu-shortcut {
   color: inherit;
   opacity: 0.7;
 }
 
-.context-menu-item:hover {
+.context-menu-item:hover:not(:disabled) {
   background: var(--point-soft);
   color: var(--point);
 }
@@ -9992,6 +9992,11 @@ button.utility-button.replay-tab-add {
   margin-left: 6px;
   color: var(--point);
   font-size: var(--font-xs);
+}
+
+/* In line with the items above them. */
+#contextMenu :is(.context-menu-label, .context-menu-colors, .context-menu-notes) {
+  margin-inline: 10px;
 }
 
 /* Read-only recorded notes inside the row context menu. Capped so a long note

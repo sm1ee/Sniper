@@ -30185,9 +30185,6 @@ function renderDiffHtml(text) {
   return lines
     .map((line) => {
       const escaped = escapeHtml(line);
-      if (line.startsWith("--- ") || line.startsWith("+++ ")) {
-        return wrapCodeLine(escaped, "code-line diff-line-header");
-      }
       if (line.startsWith("+ ")) {
         return wrapCodeLine(escaped, "code-line diff-line-added");
       }
@@ -33845,8 +33842,8 @@ let compareTargetRecord = null;
 let compareLoadGeneration = 0;
 let compareReturnFocus = null;
 
-function computeUnifiedDiff(linesA, linesB, labelA, labelB) {
-  const result = [`--- ${labelA}`, `+++ ${labelB}`];
+function computeUnifiedDiff(linesA, linesB) {
+  const result = [];
   const lenA = linesA.length;
   const lenB = linesB.length;
   let prefix = 0;
@@ -34020,7 +34017,7 @@ function renderCompareModal() {
   }
   const linesA = textA.split("\n");
   const linesB = textB.split("\n");
-  const diff = computeUnifiedDiff(linesA, linesB, "base", "target");
+  const diff = computeUnifiedDiff(linesA, linesB);
   document.getElementById("compareDiffView").innerHTML = renderDiffHtml(diff);
 }
 

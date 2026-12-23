@@ -270,13 +270,10 @@ test("prop: requestToCurl -> parseCurlCommand round-trips method, headers, dot-s
 // ---------------------------------------------------------------------------
 
 function reconstructFromUnifiedDiff(diffText) {
-  const lines = diffText.split("\n");
-  assert.ok(lines[0].startsWith("--- "));
-  assert.ok(lines[1].startsWith("+++ "));
+  const lines = diffText ? diffText.split("\n") : [];
   const outA = [];
   const outB = [];
-  for (let i = 2; i < lines.length; i++) {
-    const line = lines[i];
+  for (const line of lines) {
     if (line.startsWith("  ")) {
       const content = line.slice(2);
       outA.push(content);
@@ -302,13 +299,13 @@ test("prop: computeUnifiedDiff accurately reconstructs both A and B for arbitrar
     const lenB = rng.int(25);
     const linesA = Array.from({ length: lenA }, () => rng.choose(vocab));
     const linesB = Array.from({ length: lenB }, () => rng.choose(vocab));
-    const diff = c.computeUnifiedDiff(linesA, linesB, "a", "b");
+    const diff = c.computeUnifiedDiff(linesA, linesB);
     const { outA, outB } = reconstructFromUnifiedDiff(diff);
     assert.deepEqual(outA, linesA, `diff failed to reconstruct A on case ${i}`);
     assert.deepEqual(outB, linesB, `diff failed to reconstruct B on case ${i}`);
     if (linesA.length === linesB.length && linesA.every((v, idx) => v === linesB[idx])) {
       assert.ok(
-        !diff.split("\n").slice(2).some((l) => l.startsWith("+ ") || l.startsWith("- ")),
+        !diff.split("\n").some((l) => l.startsWith("+ ") || l.startsWith("- ")),
         "identical inputs must emit zero +/- edit lines"
       );
     }
