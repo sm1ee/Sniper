@@ -36607,14 +36607,12 @@ const SHORTCUT_REFERENCE = [
     ["mod+1", "Color-tag the selected row (1-6)"],
     [IS_APPLE_PLATFORM ? "ctrl+mod+1" : "ctrl+shift+1", "Filter by color tag (1-6)"],
     ["mod+e", "New from now"],
-    ["up", "Previous row"],
-    ["down", "Next row"],
+    ["up / down", "Previous or next request"],
     ["mod+a", "Select the whole message pane"],
   ]],
   ["WebSocket history", [
     ["mod+r", "Send the selected frame to Replay"],
-    ["up", "Previous session or frame"],
-    ["down", "Next session or frame"],
+    ["up / down", "Previous or next session or frame"],
     ["esc", "Back from frames to sessions"],
   ]],
   ["Intercept", [
@@ -36629,8 +36627,7 @@ const SHORTCUT_REFERENCE = [
     ["mod+i", "Send to Fuzzer"],
     ["ctrl+tab", "Next tab"],
     ["ctrl+shift+tab", "Previous tab"],
-    ["up", "Previous WebSocket frame"],
-    ["down", "Next WebSocket frame"],
+    ["up / down", "Previous or next WebSocket frame"],
   ]],
   ["Fuzzer", [
     ["mod+r", "Send the selected result to Replay"],
@@ -36653,12 +36650,16 @@ const SHORTCUT_REFERENCE = [
 function renderShortcutReference() {
   const host = document.getElementById("shortcutReference");
   if (!host || host.childElementCount) return;
+  const keys = (chord) => chord.split(" / ").map(formatShortcut);
+  // What the keys do starts at one edge in every group, past the longest keys.
+  const longest = Math.max(...SHORTCUT_REFERENCE.flatMap(([, rows]) => rows.map(([chord]) => keys(chord).join(" / ").length)));
+  host.style.setProperty("--shortcut-keys", `${longest}ch`);
   host.innerHTML = SHORTCUT_REFERENCE.map(([group, rows]) => `
       <div class="shortcut-group">
         <h4>${escapeHtml(group)}</h4>
         <dl>
           ${rows.map(([chord, description]) => `
-            <dt><kbd>${escapeHtml(formatShortcut(chord))}</kbd></dt>
+            <dt>${keys(chord).map((key) => `<kbd>${escapeHtml(key)}</kbd>`).join(" / ")}</dt>
             <dd>${escapeHtml(description)}</dd>
           `).join("")}
         </dl>

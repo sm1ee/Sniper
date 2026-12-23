@@ -10583,9 +10583,10 @@ button.utility-button.replay-tab-add {
 
 .shortcut-group dl {
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
+  grid-template-columns: calc(var(--shortcut-keys) + 16px) minmax(0, 1fr);
   gap: 4px 10px;
   margin: 0;
+  font-size: var(--font-xs);
 }
 
 .shortcut-group dt,
