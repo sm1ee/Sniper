@@ -68,6 +68,11 @@ names as they came there, in a private type, and writes them so when it finds
 that type on an outgoing request. reqwest makes a new request and would drop it.
 Only the relay sets it. Over HTTP/2 it changes nothing.
 
+### Trailers
+
+`Response::frame()` gives the next frame of a body, where `chunk()` passes over
+the trailers. In them a gRPC server says how a call went.
+
 ## Updating
 
 1. Check upstream security advisories and whether an equivalent supported API

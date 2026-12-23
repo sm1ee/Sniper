@@ -469,12 +469,9 @@ fn valid_restored_match_replace_rule(rule: &MatchReplaceRule) -> bool {
     !rule.regex || RegexBuilder::new(&rule.search).build().is_ok()
 }
 
-fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -> AppliedRequest {
-    let mut request = request;
-    let mut notes = Vec::new();
-    let mut body_changed = false;
-    let mut length_changed = false;
-    let needs_request_body = rules.iter().any(|rule| {
+/// Whether a rule needs the body of a request.
+pub(crate) fn reads_request_body(rules: &[MatchReplaceRule]) -> bool {
+    rules.iter().any(|rule| {
         rule.is_enabled()
             && (rule.replacement_enabled() || (rule.has_annotation() && !rule.search.is_empty()))
             && matches!(rule.scope, MatchReplaceScope::Request)
@@ -482,8 +479,15 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
                 rule.target,
                 MatchReplaceTarget::Any | MatchReplaceTarget::Body
             )
-    });
-    let body_for_rules = needs_request_body
+    })
+}
+
+fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -> AppliedRequest {
+    let mut request = request;
+    let mut notes = Vec::new();
+    let mut body_changed = false;
+    let mut length_changed = false;
+    let body_for_rules = reads_request_body(&rules)
         .then(|| request.try_body_bytes().ok())
         .flatten();
     let decoded_body_for_rules = body_for_rules

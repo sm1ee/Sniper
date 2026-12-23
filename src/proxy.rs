@@ -24,14 +24,14 @@ use http::{
     header::{
         HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST,
         PROXY_AUTHENTICATE, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_KEY,
-        SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, TRANSFER_ENCODING, UPGRADE,
+        SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
         WWW_AUTHENTICATE,
     },
     request::Parts,
     uri::Authority,
     Method, Request, Response, StatusCode, Uri, Version,
 };
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, BodyStream, StreamBody};
 use hyper::{
     body::{Frame, Incoming, SizeHint},
     ext::ReasonPhrase,
@@ -134,6 +134,7 @@ struct UpstreamResponse {
     body: Bytes,
     /// `body` is only what came of it.
     cut_off: bool,
+    trailers: HeaderMap,
 }
 
 impl UpstreamResponse {
@@ -262,6 +263,7 @@ struct StreamedRecordContext {
     /// The headers of a request whose body still comes, and what came of it.
     live_request: Option<(HeaderMap, Heard)>,
     response_headers: HeaderMap,
+    response_trailers: HeaderMap,
     /// As the server sent them, when a rule changed them.
     original_response_headers: Option<HeaderMap>,
     notes: Vec<String>,
@@ -1018,6 +1020,7 @@ struct ProxyClientCacheKey {
     session: Uuid,
     /// The host every connection goes to, whatever the URL names.
     dialed: Option<String>,
+    over: RelayedOver,
     upstream_insecure: bool,
     proxy_enabled: bool,
     proxy_url: String,
@@ -1036,6 +1039,7 @@ impl ProxyClientCacheKey {
             return Self {
                 session,
                 dialed: None,
+                over: RelayedOver::Http1,
                 upstream_insecure,
                 proxy_enabled: false,
                 proxy_url: String::new(),
@@ -1047,6 +1051,7 @@ impl ProxyClientCacheKey {
         Self {
             session,
             dialed: None,
+            over: RelayedOver::Http1,
             upstream_insecure,
             proxy_enabled: true,
             proxy_url: proxy.url.clone(),
@@ -1065,16 +1070,25 @@ fn build_client(
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
 ) -> Result<ProxyClient> {
-    build_client_to(session, upstream_insecure, proxy, None, false)
+    build_client_to(
+        session,
+        upstream_insecure,
+        proxy,
+        None,
+        RelayedOver::Http1,
+        false,
+    )
 }
 
 /// `build_client`, with every connection made to `dialed` where one is given,
-/// and shared with no other client connection where it is to be its `own`.
+/// in another version of HTTP, and shared with no other client connection where
+/// it is to be its `own`.
 fn build_client_to(
     session: Uuid,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     dialed: Option<&str>,
+    over: RelayedOver,
     own: bool,
 ) -> Result<ProxyClient> {
     let connection = CLIENT_CONNECTION.try_with(Arc::clone).ok();
@@ -1087,6 +1101,7 @@ fn build_client_to(
     proxy.check_ready()?;
     let mut key = ProxyClientCacheKey::from_config(session, upstream_insecure, proxy);
     key.dialed = dialed.map(str::to_string);
+    key.over = over;
     if let Some(client) = clients
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1096,6 +1111,11 @@ fn build_client_to(
         return Ok(client);
     }
     let mut builder = client_builder(upstream_insecure, proxy)?;
+    builder = match over {
+        RelayedOver::Http1 => builder.http1_only(),
+        RelayedOver::ServersChoice => builder,
+        RelayedOver::Http2 => builder.http2_prior_knowledge(),
+    };
     if let Some(dialed) = &key.dialed {
         // The chain would look the name up itself: this one goes around it.
         builder = builder
@@ -1217,7 +1237,9 @@ fn forward_route(
     proxy: &crate::upstream_proxy::UpstreamProxy,
     request: &EditableRequest,
     asked: Option<&AskedName>,
+    client_version: Version,
 ) -> Result<ForwardRoute> {
+    let over = RelayedOver::for_client(client_version, request, proxy);
     let own = needs_its_own_connection(session, request);
     // Plain HTTP says the name in `Host`, which is sent as it is.
     if let Some(AskedName(name)) = asked.filter(|_| request.scheme == "https") {
@@ -1232,6 +1254,7 @@ fn forward_route(
                     upstream_insecure,
                     proxy,
                     Some(&target.host),
+                    over,
                     own,
                 )?,
                 named: Some(format!("{name}:{port}")),
@@ -1240,7 +1263,7 @@ fn forward_route(
         }
     }
     Ok(ForwardRoute {
-        client: build_client_to(session, upstream_insecure, proxy, None, own)?,
+        client: build_client_to(session, upstream_insecure, proxy, None, over, own)?,
         named: None,
         peer: proxy.route_snapshot(),
     })
@@ -1265,8 +1288,34 @@ fn client_builder(
         .use_rustls_tls()
         .redirect(Policy::none())
         .danger_accept_invalid_certs(upstream_insecure)
-        .connect_timeout(REPLAY_CONNECT_TIMEOUT)
-        .http1_only())
+        .connect_timeout(REPLAY_CONNECT_TIMEOUT))
+}
+
+/// The version of HTTP a relayed request goes out in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RelayedOver {
+    Http1,
+    /// What the server picks. Its client speaks HTTP/2 alone, and a gRPC server
+    /// takes nothing else.
+    ServersChoice,
+    /// Without TLS there is no picking: the server is taken to speak what its
+    /// client does.
+    Http2,
+}
+
+impl RelayedOver {
+    fn for_client(
+        version: Version,
+        request: &EditableRequest,
+        proxy: &crate::upstream_proxy::UpstreamProxy,
+    ) -> Self {
+        match (version, &*request.scheme) {
+            (Version::HTTP_2, "https") => Self::ServersChoice,
+            // An HTTP proxy is asked for the request itself, in HTTP/1.1.
+            (Version::HTTP_2, _) if !asks_http_proxy_for(proxy, &request.host) => Self::Http2,
+            _ => Self::Http1,
+        }
+    }
 }
 
 /// How long one Template Scan request may take before it counts as failed,
@@ -1281,6 +1330,7 @@ pub(crate) fn build_template_scan_client(
     proxy: &crate::upstream_proxy::UpstreamProxy,
 ) -> Result<Client> {
     client_builder(upstream_insecure, proxy)?
+        .http1_only()
         .build()
         .context("failed to build the Template Scan client")
 }
@@ -1641,11 +1691,8 @@ pub(crate) async fn fetch_render_resource(
     }
     let content_type = render_resource_content_type(response.headers())
         .context("not an image, stylesheet or font")?;
-    let (body, cut) = read_response_body_limited(response, RENDER_RESOURCE_MAX_BYTES).await;
-    match cut {
-        Some(error) => Err(error),
-        None => Ok(RenderResource { content_type, body }),
-    }
+    let (body, ended) = read_response_body_limited(response, RENDER_RESOURCE_MAX_BYTES).await;
+    ended.map(|_| RenderResource { content_type, body })
 }
 
 /// The media type of something Render may draw with, or None for anything that
@@ -2640,34 +2687,38 @@ async fn handle_forwardable_request(
         )
         .await;
     }
+    let max_preview = state.config.body_preview_bytes;
     let mut body = body;
-    let (request_bytes, live) = match collect_body(&mut body).await {
-        Ok(bytes) => (bytes, None),
-        // What asks Sniper itself is not passed on, whatever its size.
-        Err(BodyCollectionError::TooLarge { read, .. })
-            if on_upgrade.is_none()
-                && !special_host::is_special_host(absolute_uri.host().unwrap_or_default()) =>
-        {
-            let live = LiveBody::new(read, body, state.config.body_preview_bytes);
-            (Bytes::new(), Some(live))
-        }
-        Err(error) => {
-            warn!(%peer_addr, ?error, "failed to read request body");
-            let status = error.status();
-            return record_http_rejection(
-                &state,
-                &session,
-                RejectedRequestIdentity::from_absolute_uri(&parts.method, &absolute_uri),
-                &parts.headers,
-                &[],
-                Some(parts.version),
-                started_at,
-                started,
-                status,
-                error.to_string(),
-                "proxy request body rejected",
-            )
-            .await;
+    // What asks Sniper itself is not passed on, whatever its size.
+    let passes = on_upgrade.is_none()
+        && !special_host::is_special_host(absolute_uri.host().unwrap_or_default());
+    let (request_bytes, live) = if passes && LiveBody::fits(&session, &parts, &absolute_uri).await {
+        let live = LiveBody::new(Bytes::new(), body, max_preview);
+        (Bytes::new(), Some(live))
+    } else {
+        match collect_body(&mut body).await {
+            Ok(bytes) => (bytes, None),
+            Err(BodyCollectionError::TooLarge { read, .. }) if passes => {
+                (Bytes::new(), Some(LiveBody::new(read, body, max_preview)))
+            }
+            Err(error) => {
+                warn!(%peer_addr, ?error, "failed to read request body");
+                let status = error.status();
+                return record_http_rejection(
+                    &state,
+                    &session,
+                    RejectedRequestIdentity::from_absolute_uri(&parts.method, &absolute_uri),
+                    &parts.headers,
+                    &[],
+                    Some(parts.version),
+                    started_at,
+                    started,
+                    status,
+                    error.to_string(),
+                    "proxy request body rejected",
+                )
+                .await;
+            }
         }
     };
 
@@ -2749,10 +2800,14 @@ async fn collect_body(body: &mut Incoming) -> std::result::Result<Bytes, BodyCol
     Ok(bytes.freeze())
 }
 
-/// The body of a request that is passed on as it comes, and what is kept of it.
+/// The body of a request that is passed on as it comes, and what is kept of it:
+/// one that is over the limit, and that of a gRPC call. The client may wait for
+/// an answer there before it says more, so to read such a body to its end first
+/// is to wait for ever.
 struct LiveBody {
     body: reqwest::Body,
     heard: Heard,
+    over_limit: bool,
 }
 
 type Heard = Arc<Mutex<HeardBody>>;
@@ -2779,6 +2834,7 @@ impl LiveBody {
             promised: rest_size.map(|rest| read.len() + rest as usize),
             broke_off: false,
         }));
+        let over_limit = !read.is_empty();
         let body = ReadOn {
             read,
             rest,
@@ -2788,7 +2844,22 @@ impl LiveBody {
         Self {
             body: reqwest::Body::wrap(body),
             heard,
+            over_limit,
         }
+    }
+
+    /// Whether this is a gRPC call that nothing here has to read first:
+    /// Intercept shows a whole request, and a rule replaces in a whole body.
+    async fn fits(session: &SessionContext, parts: &Parts, absolute_uri: &Uri) -> bool {
+        if parts.version != Version::HTTP_2 || !is_grpc(&parts.headers) {
+            return false;
+        }
+        let request = editable_request_from_parts(parts, &Bytes::new(), absolute_uri);
+        let rules = session.match_replace.snapshot().await;
+        !holds_request(session, &request).await
+            && !special_host::is_special_host(&request.host)
+            && !should_buffer_for_response_intercept(session, &request).await
+            && !match_replace::reads_request_body(&rules)
     }
 }
 
@@ -2827,6 +2898,10 @@ impl hyper::body::Body for ReadOn {
         }
         drop(heard);
         std::task::Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.read.is_empty() && self.rest.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -3400,6 +3475,16 @@ fn with_reason(mut response: Response<Body>, reason: Option<ReasonPhrase>) -> Re
     response
 }
 
+/// Sends `trailers` after the body. An HTTP/1.1 client gets none after a body
+/// that has a length.
+fn with_trailers(response: Response<Body>, trailers: HeaderMap) -> Response<Body> {
+    if trailers.is_empty() {
+        return response;
+    }
+    let trailers = std::future::ready(Some(Ok(trailers)));
+    response.map(|body| Body::new(body.with_trailers(trailers)))
+}
+
 /// `length` is the body's, where the upstream's framing gave it. Without it the
 /// client gets chunks, and a download cannot show how far it is.
 fn rebuild_streaming_response(
@@ -3411,7 +3496,16 @@ fn rebuild_streaming_response(
 ) -> Response<Body> {
     let mut sanitized = headers;
     let upstream_content_length = sanitized.get(CONTENT_LENGTH).cloned();
+    let names_trailers = sanitized.get(TRAILER).cloned();
     strip_hop_by_hop_headers(&mut sanitized);
+    // hyper sends an HTTP/1.1 client the trailers that are named here, and
+    // compares the names in lower case.
+    let named = names_trailers.filter(|_| length.is_none());
+    if let Some(Ok(names)) =
+        named.map(|names| HeaderValue::from_bytes(&names.as_bytes().to_ascii_lowercase()))
+    {
+        sanitized.insert(TRAILER, names);
+    }
     if response_must_not_include_content_length(status) {
         take_out_header(&mut sanitized, &CONTENT_LENGTH);
     } else if request_method.eq_ignore_ascii_case("HEAD") || status == StatusCode::NOT_MODIFIED {
@@ -3475,9 +3569,19 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
             value
                 .split(',')
                 .map(|token| token.trim().to_ascii_lowercase())
-                .filter(|token| !token.is_empty())
+                .filter(|token| !token.is_empty() && token != "te")
         })
         .collect::<Vec<_>>();
+    // Trailers are passed on, and gRPC servers refuse a call that does not ask.
+    let takes_trailers = headers.get_all(TE).iter().any(|value| {
+        let mut codings = value.as_bytes().split(|byte| *byte == b',');
+        codings.any(|coding| coding.trim_ascii().eq_ignore_ascii_case(b"trailers"))
+    });
+    if takes_trailers {
+        headers.insert(TE, HeaderValue::from_static("trailers"));
+    } else {
+        take_out_header(headers, &TE);
+    }
 
     for header in [
         "connection",
@@ -3485,7 +3589,6 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
         "proxy-authenticate",
         "proxy-authorization",
         "proxy-connection",
-        "te",
         "trailer",
         "transfer-encoding",
         "upgrade",
@@ -4992,11 +5095,14 @@ async fn serve_https_mitm(
     // A client that names its protocol, and none that is HTTP, gets the one its
     // server chooses: MQTT and mail clients take no other.
     let mut upstream = None;
-    if !offered.is_empty()
-        && !offered
-            .iter()
-            .any(|name| name == b"h2" || name.starts_with(b"http/"))
-    {
+    let speaks_http1 = offered.iter().any(|name| name.starts_with(b"http/"));
+    let speaks_http2 = offered.iter().any(|name| name == b"h2");
+    if speaks_http2 && !speaks_http1 {
+        // A gRPC client. A browser names both and gets HTTP/1.1.
+        let mut http2 = (*config).clone();
+        http2.alpn_protocols = vec![b"h2".to_vec()];
+        config = Arc::new(http2);
+    } else if !offered.is_empty() && !speaks_http1 {
         let (server, via_proxy) =
             dial_tunnel_target_over_tls(&session, &authority, &name, offered).await?;
         let mut chosen = (*config).clone();
@@ -5292,7 +5398,7 @@ async fn forward_http_request(
     let editable_request = editable_request_from_parts(&parts, &request_bytes, &absolute_uri);
     let client_request = editable_request.clone();
     let resolution = match &live {
-        // Intercept shows a whole request.
+        // Intercept shows a whole request, and was asked about a gRPC call.
         Some(_) => Ok(InterceptResolution::Forward {
             request: editable_request,
             edited: false,
@@ -5330,14 +5436,14 @@ async fn forward_http_request(
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
     let (forwarded_request, notes, match_replace_original, request_color) = match &live {
         // A rule replaces in a whole one.
-        Some(_) => {
+        Some(live) if live.over_limit => {
             let note = format!(
                 "The request body is over {} MiB: it is passed on as it comes. Intercept and Match & Replace left the request alone, and only the first part of the body is kept.",
                 MAX_PROXY_REQUEST_BODY_BYTES >> 20
             );
             (intercepted_request, vec![note], None, None)
         }
-        None => {
+        _ => {
             apply_request_match_replace(
                 session.as_ref(),
                 intercepted_request,
@@ -5405,6 +5511,7 @@ async fn forward_http_request(
         &upstream_proxy,
         &forwarded_request,
         asked.as_ref(),
+        request_http_version,
     );
     let ForwardRoute {
         client,
@@ -5481,8 +5588,10 @@ async fn pass_on_whole_answer(
     response_method: &str,
 ) -> Response<Body> {
     let mut record = exchange.record;
+    let mut trailers = HeaderMap::new();
     let client_response = match exchange.response {
         Ok(response) => {
+            trailers.clone_from(&response.trailers);
             let intercepted = maybe_intercept_response(
                 state,
                 session.clone(),
@@ -5548,7 +5657,7 @@ async fn pass_on_whole_answer(
     };
 
     store_record_and_scan(state, &session, record).await;
-    client_response
+    with_trailers(client_response, trailers)
 }
 
 /// Keeps what the server actually sent before an edit or a drop of the held
@@ -5664,6 +5773,7 @@ async fn forward_websocket_request(
             &session.runtime.upstream_proxy().await,
             &forwarded_request,
             asked.as_ref(),
+            request_http_version,
         );
         let ForwardRoute { client, named, .. } = match route {
             Ok(route) => route,
@@ -6064,6 +6174,15 @@ async fn forward_websocket_request(
     )
 }
 
+/// Whether Intercept stops this request.
+async fn holds_request(session: &SessionContext, request: &EditableRequest) -> bool {
+    session.runtime.intercept_enabled().await
+        && !special_host::is_special_host(&request.host)
+        && (!session.runtime.intercept_scope_only().await
+            || session.runtime.is_in_scope(&request.host).await)
+        && session.intercept_rules.matches_any(request).await
+}
+
 async fn maybe_intercept_request(
     state: &Arc<AppState>,
     session: Arc<SessionContext>,
@@ -6073,29 +6192,7 @@ async fn maybe_intercept_request(
     (started_at, started): (chrono::DateTime<Utc>, Instant),
     request_version: Option<Version>,
 ) -> std::result::Result<InterceptResolution, futures_util::future::Aborted> {
-    if !session.runtime.intercept_enabled().await {
-        return Ok(InterceptResolution::Forward {
-            request,
-            edited: false,
-        });
-    }
-
-    if special_host::is_special_host(&request.host) {
-        return Ok(InterceptResolution::Forward {
-            request,
-            edited: false,
-        });
-    }
-    if session.runtime.intercept_scope_only().await
-        && !session.runtime.is_in_scope(&request.host).await
-    {
-        return Ok(InterceptResolution::Forward {
-            request,
-            edited: false,
-        });
-    }
-
-    if !session.intercept_rules.matches_any(&request).await {
+    if !holds_request(&session, &request).await {
         return Ok(InterceptResolution::Forward {
             request,
             edited: false,
@@ -6846,14 +6943,16 @@ const HOLD_READ_WAIT: Duration = Duration::from_secs(10);
 /// (`holds`) or for a rule that replaces in it. An event stream has no end to
 /// wait for, and a body over the limit cannot be kept: those pass as they
 /// arrive, and the row says that they were left alone. So does a body that
-/// only its bytes show to be one of these (`read_ahead`).
+/// only its bytes show to be one of these (`read_ahead`). A gRPC answer may
+/// have no end either: a rule leaves it alone, and Intercept waits a while.
 fn waits_for_the_whole_body(
     response: &reqwest::Response,
     holds: bool,
     rules: &[MatchReplaceRule],
 ) -> bool {
-    (holds || match_replace::replaces_in_response_body(rules))
-        && !is_event_stream(response.headers())
+    let headers = response.headers();
+    (holds || match_replace::replaces_in_response_body(rules) && !is_grpc(headers))
+        && !is_event_stream(headers)
         && response
             .content_length()
             .is_none_or(|length| length <= MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES as u64)
@@ -6865,6 +6964,13 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// gRPC itself, over HTTP/2. gRPC-Web is a request and an answer like any other.
+fn is_grpc(headers: &HeaderMap) -> bool {
+    let kind = headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes);
+    kind.and_then(|kind| kind.strip_prefix(b"application/grpc"))
+        .is_some_and(|rest| matches!(rest.first(), None | Some(b'+' | b';' | b' ')))
 }
 
 async fn should_buffer_for_response_intercept(
@@ -6990,15 +7096,16 @@ async fn execute_streaming_http_exchange(
     if live.is_none() {
         note_transfer_encoding_as_sent(&mut notes, &request_headers, true, false, true);
     }
+    let over_h2 = request_http_version == Some(Version::HTTP_2);
     let host_override =
-        replay_host_override(&request_headers, outbound_uri_authority, &request.host);
+        replay_host_override(&request_headers, outbound_uri_authority, &request.host)
+            .filter(|host| !(over_h2 && host_is_authority_of(host, &absolute_uri)));
     let mut outbound_headers =
         outbound_request_headers(&request_headers, &request_body, host_override, false);
     // hyper sends a GET without a body whose size it does not know, unless told.
-    if live
-        .as_ref()
-        .is_some_and(|live| hyper::body::Body::size_hint(&live.body).exact().is_none())
-    {
+    // It needs no word for a POST, as each gRPC call is, and HTTP/2 has none.
+    let sizeless = |live: &LiveBody| hyper::body::Body::size_hint(&live.body).exact().is_none();
+    if live.as_ref().is_some_and(sizeless) && !(over_h2 && method == Method::POST) {
         outbound_headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     }
 
@@ -7104,8 +7211,11 @@ async fn execute_streaming_http_exchange(
         _ => None,
     };
     let (whole, ahead) = match read {
-        Some((body, Ok(false))) => (None, body),
-        Some((body, ended)) => (Some((body, ended.err())), Bytes::new()),
+        Some((body, Ok(None))) => (None, body),
+        Some((body, ended)) => {
+            let ended = ended.map(|trailers| trailers.unwrap_or_default());
+            (Some((body, ended)), Bytes::new())
+        }
         None => (None, Bytes::new()),
     };
     let UnansweredRequest {
@@ -7264,6 +7374,7 @@ async fn execute_streaming_http_exchange(
                 request_capture,
                 live_request,
                 response_headers: response_headers.clone(),
+                response_trailers: HeaderMap::new(),
                 notes,
                 original_request_capture,
                 request_version: request_http_version,
@@ -7350,7 +7461,8 @@ async fn stream_upstream_response_body(
     ahead: Bytes,
     context: StreamedRecordContext,
 ) -> Body {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(8);
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(8);
     let pump_id = Uuid::new_v4();
     let session_id = context.session.id();
     let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
@@ -7359,8 +7471,9 @@ async fn stream_upstream_response_body(
     let (listed, has_row) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let length = response.content_length();
-        let ahead = (!ahead.is_empty()).then_some(Ok(ahead));
-        let mut upstream = futures_util::stream::iter(ahead).chain(response.bytes_stream());
+        let ahead = (!ahead.is_empty()).then(|| Ok(Frame::data(ahead)));
+        let rest = BodyStream::new(reqwest::Body::from(response));
+        let mut upstream = futures_util::stream::iter(ahead).chain(rest);
         let mut preview = Vec::new();
         let mut body_size = 0usize;
         let mut complete = false;
@@ -7398,12 +7511,16 @@ async fn stream_upstream_response_body(
                         .await;
                     break;
                 }
-                chunk = upstream.next() => {
-                    match chunk {
-                        Some(Ok(bytes)) => {
-                            body_size = body_size.saturating_add(bytes.len());
-                            append_body_preview(&mut preview, bytes.as_ref(), context.max_preview);
-                            if tx.send(Ok(bytes)).await.is_err() {
+                frame = upstream.next() => {
+                    match frame {
+                        Some(Ok(frame)) => {
+                            if let Some(bytes) = frame.data_ref() {
+                                body_size = body_size.saturating_add(bytes.len());
+                                append_body_preview(&mut preview, bytes, context.max_preview);
+                            } else if let Some(trailers) = frame.trailers_ref() {
+                                context.response_trailers.extend(trailers.clone());
+                            }
+                            if tx.send(Ok(frame)).await.is_err() {
                                 notes.push(
                                     "Client disconnected before streamed response completed.".to_string(),
                                 );
@@ -7436,14 +7553,14 @@ async fn stream_upstream_response_body(
     });
     let _ = has_row.await;
 
-    Body::from_stream(async_stream::stream! {
-        while let Some(chunk) = rx.recv().await {
-            if chunk.is_err() {
+    Body::new(StreamBody::new(async_stream::stream! {
+        while let Some(frame) = rx.recv().await {
+            if frame.is_err() {
                 tokio::time::sleep(CUT_OFF_GRACE).await;
             }
-            yield chunk;
+            yield frame;
         }
-    })
+    }))
 }
 
 /// How long a client has to take what came of a body before its connection
@@ -7502,12 +7619,13 @@ fn append_body_preview(preview: &mut Vec<u8>, chunk: &[u8], max_preview: usize) 
     preview.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
 }
 
-/// What came of a body, up to `limit`, and why the rest did not. A server that
-/// breaks off in the middle of an answer is often what a tester looks for.
+/// What came of a body, up to `limit`, and the headers after it, or why the
+/// rest did not come. A server that breaks off in the middle of an answer is
+/// often what a tester looks for.
 async fn read_response_body_limited(
     mut response: reqwest::Response,
     limit: usize,
-) -> (Bytes, Option<anyhow::Error>) {
+) -> (Bytes, Result<HeaderMap>) {
     let wait = SCAN_WAIT.try_with(Arc::clone).ok();
     let left = wait.as_ref().map(|wait| {
         wait.head_came.store(true, Ordering::Relaxed);
@@ -7515,47 +7633,52 @@ async fn read_response_body_limited(
             .saturating_duration_since(tokio::time::Instant::now())
     });
     let (mut body, ended) = read_ahead(&mut response, limit, left).await;
-    let cut = match (ended, wait) {
-        (Ok(true), _) => None,
-        (Err(error), _) => Some(error),
-        (Ok(false), Some(wait)) if body.len() <= limit => {
-            Some(anyhow!("timed out after {:?}", wait.limit))
+    let ended = match (ended, wait) {
+        (Ok(Some(trailers)), _) => Ok(trailers),
+        (Err(error), _) => Err(error),
+        (Ok(None), Some(wait)) if body.len() <= limit => {
+            Err(anyhow!("timed out after {:?}", wait.limit))
         }
-        (Ok(false), _) => {
+        (Ok(None), _) => {
             body.truncate(limit);
-            Some(anyhow!("upstream response body exceeds {limit} bytes"))
+            Err(anyhow!("upstream response body exceeds {limit} bytes"))
         }
     };
-    (body, cut)
+    (body, ended)
 }
 
-/// What a body holds, and whether that is all of it. It is not when the body
-/// goes over the limit or has not ended after `wait`; `response` then has the
-/// rest. A body that broke off has an error there, and what came of it.
+/// What a body holds, and the headers after it if that is all of it. It is not
+/// when the body goes over the limit or has not ended after `wait`; `response`
+/// then has the rest. A body that broke off has an error there, and what came
+/// of it.
 async fn read_ahead(
     response: &mut reqwest::Response,
     limit: usize,
     wait: Option<Duration>,
-) -> (Bytes, Result<bool>) {
+) -> (Bytes, Result<Option<HeaderMap>>) {
     let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
     let started = tokio::time::Instant::now();
     let mut body = BytesMut::new();
+    let mut trailers = HeaderMap::new();
     let ended = loop {
-        let chunk = match wait {
-            Some(wait) => match tokio::time::timeout_at(started + wait, response.chunk()).await {
-                Ok(chunk) => chunk,
-                Err(_) => break Ok(false),
+        let frame = match wait {
+            Some(wait) => match tokio::time::timeout_at(started + wait, response.frame()).await {
+                Ok(frame) => frame,
+                Err(_) => break Ok(None),
             },
-            None => response.chunk().await,
+            None => response.frame().await,
         };
-        match chunk {
-            Ok(Some(chunk)) => body.extend_from_slice(chunk.as_ref()),
-            Ok(None) => break Ok(true),
-            Err(error) if close_delimited && is_unexpected_eof(&error) => break Ok(true),
+        match frame.transpose() {
+            Ok(Some(frame)) => match frame.into_data() {
+                Ok(chunk) => body.extend_from_slice(chunk.as_ref()),
+                Err(frame) => trailers.extend(frame.into_trailers().unwrap_or_default()),
+            },
+            Ok(None) => break Ok(Some(trailers)),
+            Err(error) if close_delimited && is_unexpected_eof(&error) => break Ok(Some(trailers)),
             Err(error) => break Err(anyhow!(error_chain(&error))),
         }
         if body.len() > limit {
-            break Ok(false);
+            break Ok(None);
         }
     };
     (body.freeze(), ended)
@@ -7578,6 +7701,7 @@ fn apply_streamed_record_update(stored: &mut TransactionRecord, record: &Transac
     stored.original_status = record.original_status;
     stored.http_version = record.http_version.clone();
     stored.response_http_version = record.response_http_version.clone();
+    stored.response_trailers = record.response_trailers.clone();
     if stored.annotation_revision == 0 {
         stored.color_tag = record.color_tag.clone();
     }
@@ -7734,6 +7858,7 @@ impl StreamedRecordContext {
                 self.request_version,
                 Some(self.response_version),
             )
+            .with_response_trailers(&self.response_trailers)
             .with_observed_socket_peer(self.observed_socket_peer.clone())
             .with_client_address(self.client_address),
             self.request_color.clone(),
@@ -7914,6 +8039,7 @@ async fn execute_http_exchange_with_rules(
                 headers: response.headers,
                 body: Bytes::from(response_body),
                 cut_off: false,
+                trailers: HeaderMap::new(),
             }),
         };
     }
@@ -7975,49 +8101,25 @@ async fn execute_http_exchange_with_rules(
             !request_body.is_empty(),
         );
     }
-    let host_matches_uri_authority = |host: &HeaderValue| -> bool {
-        let Ok(raw_host) = host.to_str() else {
-            return false;
-        };
-        let Some(authority) = absolute_uri.authority() else {
-            return false;
-        };
-        let default_port = match absolute_uri.scheme_str() {
-            Some("https") => Some(443),
-            Some("http") => Some(80),
-            _ => None,
-        };
-        let normalize = |value: &str| -> String {
-            let trimmed = value.trim();
-            if let Ok(parsed) = trimmed.parse::<Authority>() {
-                let host_part = parsed.host().to_ascii_lowercase();
-                match parsed.port_u16() {
-                    Some(port) if Some(port) != default_port => format!("{host_part}:{port}"),
-                    _ => host_part,
-                }
-            } else {
-                trimmed.to_ascii_lowercase()
-            }
-        };
-        normalize(raw_host) == normalize(authority.as_str())
-    };
     // For HTTP/2 (explicit or ALPN-negotiated over HTTPS), `:authority`
     // already carries the normalized authority; sending a redundant
     // `Host: example.com:443` disagrees with `:authority: example.com`
     // and triggers 400/PROTOCOL_ERROR on strict HTTP/2 servers. When
     // HTTP/1.1 is negotiated instead, hyper synthesizes `Host` from the
     // URI. Preserve `Host` whenever it is deliberately distinct.
-    // A proxied request always goes out over HTTP/1.1, where the
-    // client's own `Host` is what the server must receive: left out
+    // A proxied request that came over HTTP/1.1 goes out over it, where
+    // the client's own `Host` is what the server must receive: left out
     // here, it was written again from the URL, in lower case and
     // without a default port, whenever Intercept held the request.
-    let may_use_h2 = requested_http_version == Some(Version::HTTP_2)
+    let came_over_h2 = is_proxied && request_http_version == Some(Version::HTTP_2);
+    let may_use_h2 = came_over_h2
+        || requested_http_version == Some(Version::HTTP_2)
         || (!is_proxied
             && requested_http_version.is_none()
             && absolute_uri.scheme_str() == Some("https"));
     let host_override =
         replay_host_override(&request_headers, outbound_uri_authority, &request.host)
-            .filter(|host| !(may_use_h2 && host_matches_uri_authority(host)));
+            .filter(|host| !(may_use_h2 && host_is_authority_of(host, &absolute_uri)));
     // Strip hop-by-hop headers when forwarding proxied client traffic or when
     // HTTP/2 is explicitly requested (RFC 9113 §8.2.2 forbids connection-specific
     // headers). Originated HTTP/1.x requests (Replay/Fuzzer/Sequence/Templates)
@@ -8180,8 +8282,8 @@ async fn finish_buffered_http_exchange(
     first_hint: &'static str,
     // Where it went, if not to the request's host.
     sent_to: Option<&str>,
-    // The body, if it was read already.
-    read: Option<(Bytes, Option<anyhow::Error>)>,
+    // The body and what came after it, if it was read already.
+    read: Option<(Bytes, Result<HeaderMap>)>,
     peer_capture: FrozenSocketPeerCapture,
     response_rules: Vec<MatchReplaceRule>,
 ) -> ExecutedExchange {
@@ -8226,12 +8328,16 @@ async fn finish_buffered_http_exchange(
                     observed_socket_peer,
                 );
             }
-            let (response_bytes, cut) = match read {
+            let (response_bytes, ended) = match read {
                 Some(read) => read,
                 None => {
                     read_response_body_limited(response, MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES)
                         .await
                 }
+            };
+            let (trailers, cut) = match ended {
+                Ok(trailers) => (trailers, None),
+                Err(error) => (HeaderMap::new(), Some(error)),
             };
             if let Some(error) = &cut {
                 let message = format!("{CUT_OFF_NOTE} {error}");
@@ -8292,7 +8398,8 @@ async fn finish_buffered_http_exchange(
                         original_response_capture,
                         resp_version,
                         observed_socket_peer,
-                    ),
+                    )
+                    .with_response_trailers(&trailers),
                     applied_response.annotations.color,
                 ),
                 response: Ok(UpstreamResponse {
@@ -8301,6 +8408,7 @@ async fn finish_buffered_http_exchange(
                     headers: applied_response.headers,
                     body: applied_response.body,
                     cut_off: cut.is_some(),
+                    trailers,
                 }),
             }
         }
@@ -8831,6 +8939,31 @@ fn replay_host_override(
             .then(|| HeaderValue::from_str(request_host).ok())
             .flatten()
     })
+}
+
+/// Whether `host` names the server that the URL does, its default port aside.
+fn host_is_authority_of(host: &HeaderValue, uri: &Uri) -> bool {
+    let (Ok(host), Some(authority)) = (host.to_str(), uri.authority()) else {
+        return false;
+    };
+    let default_port = match uri.scheme_str() {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => None,
+    };
+    let normalize = |value: &str| -> String {
+        let trimmed = value.trim();
+        if let Ok(parsed) = trimmed.parse::<Authority>() {
+            let host_part = parsed.host().to_ascii_lowercase();
+            match parsed.port_u16() {
+                Some(port) if Some(port) != default_port => format!("{host_part}:{port}"),
+                _ => host_part,
+            }
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    };
+    normalize(host) == normalize(authority.as_str())
 }
 
 fn normalize_request_path(path: &str) -> String {
@@ -11321,6 +11454,7 @@ mod tests {
             request_capture: MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 1024),
             live_request: None,
             response_headers: response.headers().clone(),
+            response_trailers: HeaderMap::new(),
             original_response_headers: None,
             notes: Vec::new(),
             original_request_capture: None,
@@ -12013,7 +12147,7 @@ mod tests {
             .await
             .unwrap();
         let (body, cut) = super::read_response_body_limited(response, 1 << 20).await;
-        let error = cut.expect("the body has no end");
+        let error = cut.expect_err("the body has no end");
         assert!(body.starts_with(b"aa"), "what came is kept");
         let elapsed = started.elapsed();
         assert!(
@@ -12178,7 +12312,7 @@ mod tests {
             let (body, cut) = read_response_body_limited(response, 3).await;
 
             assert_eq!(body.as_ref(), b"abc", "{framing}");
-            assert!(cut.unwrap().to_string().contains("exceeds 3 bytes"));
+            assert!(cut.unwrap_err().to_string().contains("exceeds 3 bytes"));
         }
     }
 
@@ -12194,11 +12328,12 @@ mod tests {
 
         let read = read_ahead(&mut response, 1 << 20, wait).await;
 
-        assert_eq!((read.0, read.1.unwrap()), (Bytes::from("tick 1\n"), false));
+        assert_eq!((read.0, read.1.unwrap()), (Bytes::from("tick 1\n"), None));
         sender.send(Ok(Bytes::from("tick 2\n"))).unwrap();
         drop(sender);
         let read = read_ahead(&mut response, 1 << 20, wait).await;
-        assert_eq!((read.0, read.1.unwrap()), (Bytes::from("tick 2\n"), true));
+        let whole = Some(HeaderMap::new());
+        assert_eq!((read.0, read.1.unwrap()), (Bytes::from("tick 2\n"), whole));
     }
 
     #[test]
@@ -12863,6 +12998,7 @@ mod tests {
             request_capture,
             live_request: None,
             response_headers: HeaderMap::new(),
+            response_trailers: HeaderMap::new(),
             original_response_headers: None,
             notes: Vec::new(),
             original_request_capture: None,
@@ -13212,6 +13348,7 @@ mod tests {
             request_capture,
             live_request: None,
             response_headers: HeaderMap::new(),
+            response_trailers: HeaderMap::new(),
             original_response_headers: None,
             notes: Vec::new(),
             original_request_capture: None,
@@ -16824,7 +16961,8 @@ mod tests {
             ..Default::default()
         };
         let named = |proxy: &crate::upstream_proxy::UpstreamProxy| {
-            forward_route(Uuid::new_v4(), true, proxy, &request, Some(&asked))
+            let version = Version::HTTP_11;
+            forward_route(Uuid::new_v4(), true, proxy, &request, Some(&asked), version)
                 .unwrap()
                 .named
         };

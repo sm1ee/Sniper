@@ -31512,9 +31512,13 @@ function buildRawResponse(record) {
     return "No response was captured for this exchange.";
   }
 
-  const head = buildRawResponseHead(record);
-  const body = renderBody(record.response || {});
-  return body.length > 0 ? `${head}\n\n${body}` : head;
+  // A gRPC call says how it went in the headers that come after the body.
+  const trailers = normalizedHeaders(record.response_trailers)
+    .map((header) => `${header.name}: ${header.value}`)
+    .join("\n");
+  return [buildRawResponseHead(record), renderBody(record.response || {}), trailers]
+    .filter((part) => part.length > 0)
+    .join("\n\n");
 }
 
 function buildRawResponseHead(record) {

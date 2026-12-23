@@ -988,6 +988,13 @@ impl Tools {
         if response.preview_truncated {
             text += "\n[Sniper has no more of this body.]";
         }
+        // A gRPC call says how it went after the body.
+        if !record.response_trailers.is_empty() {
+            text += "\n\n";
+        }
+        for trailer in &record.response_trailers {
+            text += &self.header_text(trailer);
+        }
         Ok(text)
     }
 

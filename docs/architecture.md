@@ -197,5 +197,7 @@ host.
 
 ## Known tradeoffs
 
-- Request bodies are fully collected before they are forwarded.
-- HTTPS MITM speaks HTTP/1.1 to the client side.
+- Request bodies are fully collected before they are forwarded. A gRPC call's
+  is not, unless Intercept or a Match & Replace rule needs it.
+- HTTPS MITM speaks HTTP/1.1 to the client side, except to a client that offers
+  HTTP/2 alone, as gRPC clients do.

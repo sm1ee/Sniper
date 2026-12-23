@@ -545,6 +545,48 @@ async fn relayed_headers_keep_the_case_and_the_order_the_client_wrote() {
     );
 }
 
+// What came after a chunked body was dropped: the client did not get it, and
+// the row did not say so.
+#[tokio::test]
+async fn trailers_after_a_chunked_answer_reach_the_client_and_the_row() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let asked = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut stream).await;
+        let answer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n\
+                      2\r\nok\r\n0\r\nX-Sum: abc\r\n\r\n";
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    let (state, proxy) = start_proxy("wire-trailers").await;
+    let request = format!(
+        "GET http://{target}/sum HTTP/1.1\r\nHost: {target}\r\nTE: trailers\r\nConnection: TE, close\r\n\r\n"
+    );
+    let answer = through_proxy(proxy, request).await;
+    assert!(asked.await.unwrap().contains("\r\nTE: trailers\r\n"));
+    let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        body.to_ascii_lowercase(),
+        "2\r\nok\r\n0\r\nx-sum: abc\r\n\r\n",
+        "{answer}"
+    );
+    // The row is there from the start of the answer.
+    let mut record = record_for(&state, "/sum").await;
+    for _ in 0..500 {
+        if !record.response_trailers.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        record = record_for(&state, "/sum").await;
+    }
+    let sum = HeaderRecord {
+        name: "x-sum".into(),
+        value: "abc".into(),
+    };
+    assert_eq!(record.response_trailers, [sum]);
+}
+
 // The HTTP client made `xchunked` into `xchunked, chunked` over a chunked body,
 // without the Content-Length. How two servers read such a request is what the
 // test is about, so it goes out as it is written, and the row has no note.

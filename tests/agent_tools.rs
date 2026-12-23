@@ -11,7 +11,11 @@ use std::{
     time::Duration,
 };
 
-use axum::{extract::Path, http::HeaderMap, routing::get};
+use axum::{
+    extract::Path,
+    http::{HeaderMap, HeaderName},
+    routing::get,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use sniper::{
@@ -2028,9 +2032,11 @@ async fn the_map_says_what_its_limits_left_out() {
 async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {
     let fixture = Fixture::start().await;
     let secret = |digit: char| format!("{digit}f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c");
-    let [url, json, form, asked, answered] = ['1', '2', '3', '4', '5'].map(secret);
+    let [url, json, form, asked, answered, after] = ['1', '2', '3', '4', '5', '6'].map(secret);
     let aws = concat!("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYzzzzzz1234");
-    let secrets = [&url, &json, &form, &asked, &answered, "hunter2", aws];
+    let secrets = [
+        &url, &json, &form, &asked, &answered, &after, "hunter2", aws,
+    ];
     let message = |headers: &[(&'static str, &str)], body: &str| {
         let mut map = HeaderMap::new();
         for (name, value) in headers {
@@ -2065,6 +2071,9 @@ async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {
         None,
         None,
     );
+    let trailers = [("grpc-status", "5"), ("x-example-session", &after)]
+        .map(|(name, value)| (HeaderName::from_static(name), value.parse().unwrap()));
+    let record = record.with_response_trailers(&HeaderMap::from_iter(trailers));
     let session = fixture.state.session().await;
     session.store.insert(record).await;
 
@@ -2089,6 +2098,7 @@ async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {
         "x-example-auth: [hidden",
         "x-auth-type: basic",
         "x-example-session: [hidden",
+        "\ngrpc-status: 5\nx-example-session: [hidden",
         r#"{"refresh_token":"[hidden by Sniper: value "#,
         r#"]","password":"Password","token_type":"Bearer","key":""#,
         &format!("{id}:[hidden"),

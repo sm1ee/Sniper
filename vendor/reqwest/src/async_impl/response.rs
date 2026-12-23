@@ -329,6 +329,14 @@ impl Response {
         }
     }
 
+    /// The next frame of the body. `chunk` passes over the trailers.
+    pub async fn frame(&mut self) -> Option<crate::Result<http_body::Frame<Bytes>>> {
+        use http_body_util::BodyExt;
+
+        let frame = self.res.body_mut().frame().await?;
+        Some(frame.map_err(crate::error::decode))
+    }
+
     /// Convert the response into a `Stream` of `Bytes` from the body.
     ///
     /// # Example

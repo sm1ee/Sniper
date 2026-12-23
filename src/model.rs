@@ -599,6 +599,10 @@ pub struct TransactionRecord {
     pub http_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_http_version: Option<String>,
+    /// The headers that came after the response's body: the status of a gRPC
+    /// call, for one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_trailers: Vec<HeaderRecord>,
     /// Fixed when the record is first inserted; never refreshed from settings or
     /// a later network request when the record is read or its body completes.
     #[serde(
@@ -717,6 +721,7 @@ impl TransactionRecord {
             original_status: None,
             http_version: None,
             response_http_version: None,
+            response_trailers: Vec::new(),
             observed_socket_peer: None,
             client_address: None,
             unread: None,
@@ -740,6 +745,11 @@ impl TransactionRecord {
 
     pub fn with_response_http_version(mut self, version: http::Version) -> Self {
         self.response_http_version = Some(format_http_version(version));
+        self
+    }
+
+    pub fn with_response_trailers(mut self, trailers: &HeaderMap) -> Self {
+        self.response_trailers = header_records(trailers);
         self
     }
 
@@ -787,6 +797,7 @@ impl TransactionRecord {
             original_status: None,
             http_version: None,
             response_http_version: None,
+            response_trailers: Vec::new(),
             observed_socket_peer: None,
             client_address: None,
             unread: None,
