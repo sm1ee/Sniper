@@ -176,7 +176,9 @@ impl Devtools {
                 held = Some(answer);
                 continue;
             }
-            let _ = socket.send(Message::text(answer.to_string())).await;
+            // As Chrome tells half of an emoji that a page cut in two.
+            let answer = answer.to_string().replace("HALF", "\\ud83d");
+            let _ = socket.send(Message::text(answer)).await;
             if method == "Page.handleJavaScriptDialog" {
                 if let Some(held) = held.take() {
                     let _ = socket.send(Message::text(held.to_string())).await;

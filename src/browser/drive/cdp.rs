@@ -245,9 +245,9 @@ impl Wire {
                 Some(Ok(message)) if !message.is_close() => continue,
                 _ => return Err(GONE.to_string()),
             };
-            let Ok(message) = serde_json::from_str::<Value>(&message) else {
-                continue;
-            };
+            let message = serde_json::from_str(&message)
+                .or_else(|_| serde_json::from_str::<Value>(&mended(&message)))
+                .map_err(|_| "The page gave an answer that cannot be read.")?;
             let params = &message["params"];
             let request = || params["requestId"].as_str().unwrap_or_default().to_string();
             match message["method"].as_str() {
@@ -523,6 +523,31 @@ fn middle(quad: &Value) -> Option<(f64, f64)> {
         .iter()
         .fold((0.0, 0.0), |sum, at| (sum.0 + at.0, sum.1 + at.1));
     (area.abs() >= 1.0).then(|| (sum.0 / count, sum.1 / count))
+}
+
+/// JSON in which the half of a letter that stands alone is told as such. A page
+/// can cut an emoji in two, and all that is told with it would be lost.
+fn mended(json: &str) -> String {
+    let unit = |text: &str| u16::from_str_radix(text.strip_prefix("\\u")?.get(..4)?, 16).ok();
+    let mut mended = String::with_capacity(json.len());
+    let mut rest = json;
+    while let Some(at) = rest.find('\\') {
+        mended += &rest[..at];
+        rest = &rest[at..];
+        let next = rest.get(6..).and_then(unit);
+        let (told, length) = match (unit(rest), next) {
+            (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => (rest.get(..12), 12),
+            (Some(0xD800..=0xDFFF), _) => (Some("\\ufffd"), 6),
+            _ => (rest.get(..2), 2),
+        };
+        // One that ends in the middle is no JSON in any case.
+        let (Some(told), Some(after)) = (told, rest.get(length..)) else {
+            break;
+        };
+        mended += told;
+        rest = after;
+    }
+    mended + rest
 }
 
 struct Driver<'a> {
@@ -1179,6 +1204,20 @@ mod tests {
             (&json!(60.0), &json!(40.0))
         );
         assert_eq!(mouse[1]["button"], "left");
+    }
+
+    #[tokio::test]
+    async fn half_an_emoji_does_not_hide_the_page() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        shop.with(|browser| browser.nodes[1]["name"]["value"] = json!("a \\ud83d 😀 HALF"));
+        round(&shop, &mut drive, &[]).await.unwrap();
+        let text = drive.page.unwrap().text;
+        assert!(text.contains("\"a \\\\ud83d 😀 \u{fffd}\" @21"), "{text}");
+        assert_eq!(
+            mended(r#"{"a":"\ud83d\ude00\ude00\ud83d\\ud83d\n"}"#),
+            r#"{"a":"\ud83d\ude00\ufffd\ufffd\\ud83d\n"}"#
+        );
+        assert_eq!(mended(r"\ud83d\"), r"\ufffd\");
     }
 
     #[tokio::test]

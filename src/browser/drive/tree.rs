@@ -13,6 +13,9 @@ pub const CHARACTERS: &str = "characters)";
 const TEXT: usize = 500;
 /// Levels of indent, so that a deep page keeps its text.
 const LEVELS: usize = 6;
+/// Nodes that are followed one inside the other. A page can have more than the
+/// stack of a thread does.
+const DEEPEST: usize = 400;
 /// How far up a script may have put the click handler of a text.
 const AROUND: usize = 4;
 
@@ -42,7 +45,7 @@ pub fn text(frames: &[Frame], snapshot: &Value) -> String {
     };
     let mut lines = Vec::new();
     if let Some(page) = frames.first() {
-        writer.frame(page, 0, &mut lines);
+        writer.frame(page, 0, 0, &mut lines);
     }
     lines.join("\n")
 }
@@ -59,6 +62,8 @@ type Nodes<'a> = HashMap<&'a str, &'a Value>;
 #[derive(Clone, Copy)]
 struct At<'a> {
     level: usize,
+    /// How many nodes it is in, printed or not.
+    depth: usize,
     /// What the line above says already, so that a text need not repeat it.
     said: &'a str,
     /// Whether that line can be used itself, so a text in it needs no mark.
@@ -66,7 +71,7 @@ struct At<'a> {
 }
 
 impl Writer<'_> {
-    fn frame(&self, frame: &Frame, level: usize, lines: &mut Vec<String>) {
+    fn frame(&self, frame: &Frame, level: usize, depth: usize, lines: &mut Vec<String>) {
         let nodes: Nodes = frame
             .nodes
             .iter()
@@ -76,6 +81,7 @@ impl Writer<'_> {
         if let Some(root) = frame.nodes.first() {
             let at = At {
                 level,
+                depth,
                 said: "",
                 used: false,
             };
@@ -83,7 +89,15 @@ impl Writer<'_> {
         }
     }
 
-    fn children(&self, node: &Value, nodes: &Nodes, at: At, lines: &mut Vec<String>) {
+    fn children(&self, node: &Value, nodes: &Nodes, mut at: At, lines: &mut Vec<String>) {
+        at.depth += 1;
+        if at.depth > DEEPEST {
+            let cut = "  ".repeat(at.level.min(LEVELS)) + "[deeper parts are not shown]";
+            if lines.last() != Some(&cut) {
+                lines.push(cut);
+            }
+            return;
+        }
         for child in node["childIds"].as_array().into_iter().flatten() {
             if let Some(child) = child.as_str().and_then(|id| nodes.get(id)) {
                 self.node(child, nodes, at, lines);
@@ -118,6 +132,10 @@ impl Writer<'_> {
             && !at.used
             && id.is_some_and(|id| self.clicked(id));
         let mark = id.filter(|_| interactive || focusable || clicked);
+        // One without a role of its own. Its paragraphs say nothing of it.
+        let editor =
+            matches!(role, "generic" | "none") && focusable && property(node, "editable").is_some();
+        let role = if editor { "textbox" } else { role };
         if matches!(role, "generic" | "none" | "LabelText" | "MenuListPopup") && name.is_empty() {
             let before = lines.len();
             self.children(node, nodes, at, lines);
@@ -131,9 +149,14 @@ impl Writer<'_> {
         let printed = if role == "Iframe" { "iframe" } else { role };
         let mut text = line(at.level, printed, &name, mark);
         let password = element.is_some_and(|element| element.password);
-        let value = node["value"]["value"].as_str().unwrap_or_default();
-        let holds = folded(value);
-        let field = FIELDS.contains(&role);
+        let value = match &node["value"]["value"] {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            _ => String::new(),
+        };
+        let holds = folded(&value);
+        // What an editor holds are the lines inside it.
+        let field = FIELDS.contains(&role) && !editor;
         if password {
             text += &format!(" = ({} {CHARACTERS}", value.chars().count());
         } else if field {
@@ -167,11 +190,12 @@ impl Writer<'_> {
                 return;
             };
             lines.push(text);
-            return self.frame(frame, at.level + 1, lines);
+            return self.frame(frame, at.level + 1, at.depth, lines);
         }
         lines.push(text);
         let inside = At {
             level: at.level + 1,
+            depth: at.depth,
             said: if field { &holds } else { &name },
             used: at.used || interactive,
         };
@@ -553,6 +577,55 @@ text "Only the page listens""#
             text(&[page, inner], &json!({})),
             "iframe \"Address\"\n  button \"Next\" @7\niframe \"Card\" (another site, not shown)"
         );
+    }
+
+    #[test]
+    fn what_a_field_holds_can_be_a_number_and_an_editor_is_a_field() {
+        let number = |value: f64| json!({ "value": { "type": "number", "value": value } });
+        let editor = states(&[("focusable", json!(true)), ("editable", json!("richtext"))]);
+        let nodes = vec![
+            node(1, "RootWebArea", "", &[2, 4, 5], json!({})),
+            node(
+                2,
+                "spinbutton",
+                "Quantity",
+                &[3],
+                json!({ "value": { "value": 5 } }),
+            ),
+            node(3, "StaticText", "5", &[], json!({})),
+            node(4, "slider", "Volume", &[], number(0.5)),
+            // Without a role, as Quill makes it.
+            node(5, "generic", "", &[6], editor),
+            node(6, "paragraph", "", &[7], json!({})),
+            node(7, "LineBreak", "\n", &[], json!({})),
+        ];
+        assert_eq!(
+            text(&[Frame { owner: None, nodes }], &json!({})),
+            "spinbutton \"Quantity\" @2 = \"5\"\nslider \"Volume\" @4 = \"0.5\"\n\
+             textbox @5\n  paragraph"
+        );
+    }
+
+    /// A page can be made so deep that following it all ends the process.
+    #[test]
+    fn a_page_is_followed_only_so_deep() {
+        let nodes = |from: u64, last: Value| {
+            let mut nodes: Vec<_> = (from..from + 300)
+                .map(|id| node(id, "list", "", &[id + 1], json!({})))
+                .collect();
+            nodes.push(last);
+            nodes
+        };
+        let page = Frame {
+            owner: None,
+            nodes: nodes(1, node(301, "Iframe", "", &[], json!({}))),
+        };
+        let inner = Frame {
+            owner: Some(301),
+            nodes: nodes(401, node(701, "StaticText", "Deep", &[], json!({}))),
+        };
+        let text = text(&[page, inner], &json!({}));
+        assert!(text.ends_with("[deeper parts are not shown]"), "{text}");
     }
 
     #[test]
