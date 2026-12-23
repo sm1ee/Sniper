@@ -1044,7 +1044,7 @@ for (const id of `
   replaySchemeSelect replayHostInput replayPortInput replayHostError
   replayPortError replayRequestHighlight replayRequestEditor replayRequestSearchInput
   replayRequestSearchMeta replayResponseMeta replayResponseCM replayResponseSearchInput
-  curlImportModal compareModal replayResponseSearchMeta sendReplayButton cancelReplayButton
+  curlImportModal compareModal replayResponseSearchMeta sendReplayButton
   replayBackButton replayForwardButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
   clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
   matchReplaceForm matchReplaceEmpty matchReplaceDescription matchReplaceScope matchReplaceTarget
@@ -1063,9 +1063,9 @@ for (const id of `
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
   contextMenuNotes contextMenuNotesSection contextMenuNotesDivider wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
-  wsPathInput wsConnectButton wsDisconnectButton wsStatusIndicator wsStatusText wsMessageEditor
+  wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
   wsSendButton wsMessageType wsHandshakeHeaders wsFrameList wsFrameCount wsFrameDetailPath
-  wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
+  wsFrameDetail wsFrameDetailClose wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
   wsHandshakeSearchInput wsHandshakeSearchMeta wsMessageHighlight findingsReqCM findingsResCM
   websocketHandshakeCM interceptRequestCM interceptResponseCM replayRequestCM fuzzerRequestCM
 `.trim().split(/\s+/)) {
@@ -2482,9 +2482,7 @@ function bindEvents() {
     });
   }
 
-  els.sendReplayButton.addEventListener("click", () => {
-    sendReplay().catch(handleReplayActionError);
-  });
+  els.sendReplayButton.addEventListener("click", replaySendClicked);
   els.newReplayTabButton.addEventListener("click", () => {
     openBlankReplayTab();
   });
@@ -2520,7 +2518,6 @@ function bindEvents() {
   els.replayEmptyNewTabButton.addEventListener("click", () => openBlankReplayTab());
   els.replayEmptyImportCurlButton.addEventListener("click", () => openCurlImportModal());
   els.replayEmptyReopenButton.addEventListener("click", reopenClosedReplayTabs);
-  els.cancelReplayButton.addEventListener("click", cancelReplaySend);
   els.replayBackButton.addEventListener("click", () => {
     navigateReplayHistory(-1);
   });
@@ -4450,8 +4447,7 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
       renderReplayResponseOnly(tab);
       renderReplayViewTabs();
       // Not syncReplayToolbar: it would put back a target still being typed.
-      els.replayBackButton.disabled = !canNavigateReplayHistory(tab, -1);
-      els.replayForwardButton.disabled = !canNavigateReplayHistory(tab, 1);
+      syncReplayHistoryButtons(tab);
     }
     // A surviving rename refreshes the strip when it is committed/cancelled.
     if (!state.replayRenamingTabId) renderReplayTabs();
@@ -6432,8 +6428,7 @@ function renderReplayClearedState() {
   renderReplayResponseView("Loading session…");
   updateReplaySearchPane("request", "");
   updateReplaySearchPane("response", "Loading session…");
-  if (els.replayBackButton) els.replayBackButton.disabled = true;
-  if (els.replayForwardButton) els.replayForwardButton.disabled = true;
+  syncReplayHistoryButtons(null);
   if (els.replayFollowRedirectButton) els.replayFollowRedirectButton.classList.add("hidden");
 }
 
@@ -19367,9 +19362,7 @@ function renderReplay(options = {}) {
     updateReplaySearchPane("request", "");
     updateReplaySearchPane("response", "No response yet.");
     els.sendReplayButton.disabled = true;
-    els.cancelReplayButton.disabled = true;
-    els.replayBackButton.disabled = true;
-    els.replayForwardButton.disabled = true;
+    syncReplayHistoryButtons(null);
     els.replayFollowRedirectButton.classList.add("hidden");
     return;
   }
@@ -20212,10 +20205,11 @@ function updateReplaySearchPane(target, text, options = {}) {
     }
   }
   const record = isRequest ? null : getActiveReplayTab()?.responseRecord;
+  const waiting = isRequest ? "" : replayWaitText(getActiveReplayTab());
   const took = isRequest ? NaN : Number(record?.duration_ms);
   // The site did not send all of what is shown.
   const cutOff = record?.notes?.find((note) => note.startsWith("Failed to read upstream response body:"));
-  const withTime = (html) => (Number.isFinite(took) ? `${html} · ${took} ms` : html)
+  const withTime = (html) => waiting || (Number.isFinite(took) ? `${html} · ${took} ms` : html)
     + (cutOff ? ` · <span title="${escapeHtml(cutOff)}">cut off</span>` : "");
   // CM path for response (via existing _replayResponseCMView)
   if (!isRequest && _replayResponseCMView) {
@@ -20253,14 +20247,54 @@ function syncReplayToolbar(tab, { force = false } = {}) {
     versionSelect.value = normalizeReplayHttpVersion(tab.httpVersionMode || "");
   }
   const sending = isReplayTabSending(tab.id);
-  els.sendReplayButton.disabled = sending;
-  els.cancelReplayButton.disabled = !sending;
+  els.sendReplayButton.disabled = false;
+  syncReplaySendButton(tab);
   if (els.replayFollowRedirectButton) {
     els.replayFollowRedirectButton.disabled = sending;
   }
-  els.replayBackButton.disabled = sending || !canNavigateReplayHistory(tab, -1);
-  els.replayForwardButton.disabled = sending || !canNavigateReplayHistory(tab, 1);
+  syncReplayHistoryButtons(tab, sending);
   return target;
+}
+
+// One button sends and cancels. It reads Cancel once the answer is late: with a
+// quick one it would only blink.
+function syncReplaySendButton(tab) {
+  clearTimeout(state.replayWaitTimer);
+  const waited = Date.now() - _replaySendControllers.get(tab.id)?.sentAt;
+  const cancels = waited >= 300;
+  els.sendReplayButton.textContent = cancels ? "Cancel" : "Send";
+  els.sendReplayButton.classList.toggle("primary-action", !cancels);
+  els.sendReplayButton.classList.toggle("secondary-action", cancels);
+  if (Number.isNaN(waited)) {
+    if (state.replayWaitTimer) updateReplaySearchPane("response", "", { scrollToFirst: false });
+    state.replayWaitTimer = 0;
+    return;
+  }
+  const waiting = cancels && replayWaitText(tab);
+  if (waiting) els.replayResponseSearchMeta.textContent = waiting;
+  state.replayWaitTimer = setTimeout(() => {
+    if (getActiveReplayTab() === tab) syncReplaySendButton(tab);
+  }, cancels ? 1000 - waited % 1000 : 300 - waited);
+}
+
+function replayWaitText(tab) {
+  const seconds = Math.floor((Date.now() - _replaySendControllers.get(tab?.id)?.sentAt) / 1000);
+  if (Number.isNaN(seconds) || tab.responseRecord) return "";
+  return seconds ? `Waiting… ${seconds} s` : "Waiting…";
+}
+
+function replaySendClicked(event) {
+  if (!isReplayTabSending(state.activeReplayTabId)) sendReplay().catch(handleReplayActionError);
+  // The second click of a double click belongs to the send.
+  else if (els.sendReplayButton.textContent === "Cancel" && event.detail < 2) cancelReplaySend();
+}
+
+function syncReplayHistoryButtons(tab, sending = false) {
+  for (const [button, direction] of [[els.replayBackButton, -1], [els.replayForwardButton, 1]]) {
+    if (!button) continue;
+    button.hidden = !(tab?.historyEntries?.length > 1);
+    button.disabled = sending || !tab || !canNavigateReplayHistory(tab, direction);
+  }
 }
 
 function normalizeReplayHttpVersion(value) {
@@ -26138,12 +26172,10 @@ function setReplaySending(sending) {
     return;
   }
   els.sendReplayButton.disabled = true;
-  els.cancelReplayButton.disabled = true;
   if (els.replayFollowRedirectButton) {
     els.replayFollowRedirectButton.disabled = true;
   }
-  els.replayBackButton.disabled = true;
-  els.replayForwardButton.disabled = true;
+  syncReplayHistoryButtons(null);
 }
 
 function cancelReplaySend() {
@@ -26273,6 +26305,7 @@ async function sendReplay() {
   const sendingSessionId = state.activeSession?.id || null;
   const httpVersion = replayEffectiveHttpVersion(request, requestText, tab.httpVersionMode);
   const replayController = new AbortController();
+  replayController.sentAt = Date.now();
   const send = { tab, tabId: sendingTabId, sessionId: sendingSessionId, controller: replayController };
   _replaySendControllers.set(sendingTabId, replayController);
   setReplaySending(true);
@@ -26412,7 +26445,7 @@ async function sendReplay() {
       renderReplayViewTabs();
     } else if (!draftUnchanged && state.activeReplayTabId === sendingTabId) {
       syncReplayToolbar(tab);
-      showToast("Replay response was saved to history; current request changed while sending.", "info", 4000);
+      showToast("Saved to History. The request changed while it was sent.", "info", 4000);
     }
     scheduleRefresh();
   } finally {
@@ -26753,6 +26786,7 @@ async function followRedirect() {
   const followingSessionId = state.activeSession?.id || null;
   const replayController = new AbortController();
   const send = { tab, tabId: followingTabId, sessionId: followingSessionId, controller: replayController };
+  replayController.sentAt = Date.now();
   _replaySendControllers.set(followingTabId, replayController);
   setReplaySending(true);
 
@@ -26862,7 +26896,7 @@ async function followRedirect() {
       renderReplayViewTabs();
     } else if (!draftUnchanged && state.activeReplayTabId === followingTabId) {
       syncReplayToolbar(tab);
-      showToast("Redirect response was saved to history; current request changed while sending.", "info", 4000);
+      showToast("Saved to History. The request changed while the redirect was followed.", "info", 4000);
     }
     scheduleRefresh();
   } finally {
@@ -27202,13 +27236,19 @@ function renameReplayTabGroup(from, to) {
 
 function closeReplayTabGroup(name) {
   const tabs = replayGroupTabs(name);
-  showConfirmDialog(`Close ${tabs.length} tab${tabs.length === 1 ? "" : "s"} in "${name}"?`, () => {
+  closeReplayTabs(tabs, "Close group", `Close ${tabs.length} tab${tabs.length === 1 ? "" : "s"} in "${name}"?`);
+}
+
+// Several tabs, or a group, are asked about, and one Reopen brings them back.
+function closeReplayTabs(tabs, title = "Close tabs", question = tabs.length > 1 && `Close ${tabs.length} tabs?`) {
+  const closeAll = () => {
     // The open one last, or each tab beside it would be opened in its turn.
     const isOpen = (tab) => tab.id === state.activeReplayTabId;
     tabs.sort((a, b) => isOpen(a) - isOpen(b));
     const close = { tabs: [] };
     return Promise.all(tabs.map((tab) => closeRepeaterTab(tab.id, null, close))).catch(handleWorkspaceActionError);
-  }, { title: "Close group", confirmLabel: "Close tabs" });
+  };
+  return question ? showConfirmDialog(question, closeAll, { title, confirmLabel: "Close tabs" }) : closeAll();
 }
 
 // Cmd- or Ctrl-click selects one more tab beside the open one, Shift-click
@@ -27244,13 +27284,22 @@ function showReplayTabMenu(event, id) {
   const groupOf = (tab) => (tab.pinned ? "" : tab.group || "");
   const own = new Set(state.replayTabs.filter((tab) => ids.includes(tab.id)).map(groupOf));
   const groups = [...new Set(state.replayTabs.map(groupOf))].filter(Boolean).sort((a, b) => a.localeCompare(b));
+  const mine = state.replayTabs.filter((tab) => ids.includes(tab.id));
+  const others = state.replayTabs.filter((tab) => !tab.pinned && !ids.includes(tab.id));
   openReplayStripMenu(event, [
+    ...(mine.length === 1 ? [
+      ["Rename", () => beginReplayTabRename(id)],
+      // A copy is made of the open tab, and one whose draft cannot be left stays open.
+      ["Duplicate", () => { openReplayTab(id); if (state.activeReplayTabId === id) duplicateActiveReplayTab(); }],
+    ] : []),
     ...groups.filter((name) => own.size > 1 || !own.has(name))
       .map((name) => [`Move to ${name}`, () => moveReplayTabsToGroup(ids, name)]),
     ["New group…", (click) => askReplayGroupName(click, "", (name) => moveReplayTabsToGroup(ids, name))],
     ...(groups.some((name) => own.has(name)) ? [["Remove from group", () => moveReplayTabsToGroup(ids, "")]] : []),
     ...(agentController?.isThere() && replayTabById(id)?.type !== "websocket"
       ? [["Ask agent", () => { openReplayTab(id); agentController.ask(); }]] : []),
+    [mine.length > 1 ? `Close ${mine.length} tabs` : "Close", () => closeReplayTabs(mine)],
+    ...(others.length ? [["Close others", () => closeReplayTabs(others, "Close others")]] : []),
     ...reopenReplayTabItem(),
   ]);
 }
@@ -27576,6 +27625,7 @@ function renderReplayTabs(options = {}) {
   const focusedGroup = focused?.matches?.(".replay-tab-group-name")
     ? focused.parentElement.dataset.replayTabGroup : null;
   gatherReplayTabGroups();
+  replayTabHosts();
   const sortedTabs = getReplayTabVisualOrder();
   // What the CLI changed on the tab in front of the person is seen.
   const shownTab = state.activeTool === "replay"
@@ -27616,12 +27666,9 @@ function renderReplayTabs(options = {}) {
     const pinHiddenAttrs = pinBtnState === "idle" ? 'tabindex="-1"' : "";
     const pinLabel = tab.pinned ? "Unpin tab" : "Pin tab";
     const pinBtn = `<button class="replay-tab-pin-btn ${pinBtnState}" type="button" aria-label="${pinLabel}" title="${pinLabel}" aria-pressed="${tab.pinned ? "true" : "false"}" ${pinHiddenAttrs}></button>`;
-    const autoLabel = replayTabAutoLabel(tab);
-    const label = replayTabLabel(tab);
-    const title = replayTabTooltipLabel(tab, label, autoLabel);
     const labelControl = state.replayRenamingTabId === tab.id
-      ? `<input class="replay-tab-name-input" type="text" value="${escapeHtml(tab.customLabel || "")}" placeholder="${escapeHtml(autoLabel)}" maxlength="80" aria-label="Replay tab name">`
-      : `<button class="replay-tab-button" type="button" title="${escapeHtml(title)}"${actor}>${escapeHtml(label)}</button>`;
+      ? `<input class="replay-tab-name-input" type="text" value="${escapeHtml(tab.customLabel || "")}" placeholder="${escapeHtml(replayTabAutoLabel(tab))}" maxlength="80" aria-label="Replay tab name">`
+      : `<button class="replay-tab-button" type="button" title="${escapeHtml(replayTabTooltipLabel(tab))}"${actor}>${escapeHtml(replayTabStripLabel(tab))}</button>`;
     // Not draggable while the name is being edited: a draggable ancestor stops
     // the browser letting you select text inside the input.
     const dragAttr = state.replayRenamingTabId === tab.id ? "" : ' draggable="true"';
@@ -27842,17 +27889,14 @@ function refreshReplayTabLabel(id) {
     .find((element) => element.dataset.replayTabId === id);
   if (!tabElement) return;
 
-  const autoLabel = replayTabAutoLabel(tab);
-  const label = replayTabLabel(tab);
-  const title = replayTabTooltipLabel(tab, label, autoLabel);
   const button = tabElement.querySelector(".replay-tab-button");
   if (button) {
-    button.textContent = label;
-    button.title = title;
+    button.textContent = replayTabStripLabel(tab);
+    button.title = replayTabTooltipLabel(tab);
   }
   const input = tabElement.querySelector(".replay-tab-name-input");
   if (input) {
-    input.placeholder = autoLabel;
+    input.placeholder = replayTabAutoLabel(tab);
   }
 }
 
@@ -28017,7 +28061,7 @@ function preserveActiveHttpReplayDraftBeforeNavigation(tab, action) {
     ? els.replayRequestHighlight?.querySelector?.(".hex-byte-input") : null;
 
   if (targetChanged && !validateManualRepeaterTargetInput(host, port).valid) {
-    showToast(`Finish or correct the target fields before ${action}; your draft is still here.`, "error", 6000);
+    showToast(`Fix the Replay target before ${action}.`, "error", 6000);
     return false;
   }
   if (hexInput) {
@@ -28028,12 +28072,12 @@ function preserveActiveHttpReplayDraftBeforeNavigation(tab, action) {
       || parseInt(value, 16) !== tab.requestBytes[index]) {
       // Its delayed blur commit belongs to the current DOM. Navigating first would
       // destroy that input before the byte reaches the retained tab object.
-      showToast(`Finish the byte edit before ${action}; your draft is still here.`, "error", 6000);
+      showToast(`Finish the byte edit in Replay before ${action}.`, "error", 6000);
       return false;
     }
   }
   if (versionChanged && (tab.requestBytes || version !== normalizeReplayHttpVersionMode(version))) {
-    showToast(`Apply the HTTP version change before ${action}; your draft is still here.`, "error", 6000);
+    showToast(`Apply the HTTP version in Replay before ${action}.`, "error", 6000);
     return false;
   }
 
@@ -28252,21 +28296,42 @@ function replayTabLabel(tab) {
   return replayTabAutoLabel(tab);
 }
 
-function replayTabTooltipLabel(tab, label = replayTabLabel(tab), autoLabel = replayTabAutoLabel(tab)) {
-  const name = tab.customLabel ? label : autoLabel;
-  // The agent's row may show who opened a tab as a glyph alone.
-  return tab.openedBy && !tab.pinned ? `${name}\nOpened by ${tab.openedBy}` : name;
+// The button cuts a name at its end, and the end of a path is what tells two
+// tabs apart: a long one is cut in the middle instead.
+function replayTabStripLabel(tab) {
+  const label = replayTabLabel(tab);
+  return tab.customLabel || label.length <= 28 ? label : `${label.slice(0, 14)}…${label.slice(-13)}`;
 }
 
-function replayTabAutoLabel(tab) {
+function replayTabTooltipLabel(tab) {
+  const { method, scheme, host, path } = replayTabAddress(tab);
+  // The agent's row may show who opened a tab as a glyph alone.
+  return [tab.customLabel, `${tab.sequence}. ${method} ${host ? `${scheme}://${host}${path}` : "draft"}`,
+    tab.openedBy && !tab.pinned && `Opened by ${tab.openedBy}`].filter(Boolean).join("\n");
+}
+
+function replayTabAddress(tab) {
   if (tab.type === "websocket") {
-    const host = tab.wsHost || "draft";
-    return `${tab.sequence}. WS ${host}`;
+    const scheme = tab.wsScheme || "wss";
+    return { method: "WS", scheme, host: displayHost(joinAuthority(tab.wsHost, tab.wsPort), scheme), path: tab.wsPath || "/" };
   }
   const request = deriveRepeaterRequest(tab);
-  const target = getRepeaterTargetConfig(tab, request);
-  const authority = joinAuthority(target.host, target.port) || "draft";
-  return `${tab.sequence}. ${request.method} ${authority}`;
+  const { scheme, host, port } = getRepeaterTargetConfig(tab, request);
+  return { method: request.method, scheme, host: displayHost(joinAuthority(host, port), scheme), path: request.path || "/" };
+}
+
+// Tabs of one host are named by their paths alone. Asked when the strip is
+// drawn, not for each name, as it reads the request of every tab.
+function replayTabHosts() {
+  const hosts = new Set(state.replayTabs.map((tab) => replayTabAddress(tab).host).filter(Boolean));
+  state.replayTabHostsDiffer = hosts.size > 1;
+}
+
+// sniper-cli gives a tab the same name: keep `replay_tab_label` in step.
+function replayTabAutoLabel(tab) {
+  const { method, host, path } = replayTabAddress(tab);
+  const place = host ? `${state.replayTabHostsDiffer ? host : ""}${path.split(/[?#]/)[0]}` : "draft";
+  return `${tab.sequence}. ${method} ${place}`;
 }
 
 function deriveRepeaterRequest(tab) {
@@ -35078,6 +35143,7 @@ async function wsConnect() {
   els.wsPortInput.value = tab.wsPort;
 
   tab.wsStatus = "connecting";
+  tab.wsConnectedAt = Date.now();
   tab.wsError = null;
   tab.wsSetupPending = Array.isArray(tab.wsSetupQueue)
     && tab.wsSetupQueue.some((item) => item.autoSend && !item.sent);
@@ -35887,20 +35953,22 @@ function renderWsStatus() {
   if (!tab || tab.type !== "websocket") return;
 
   const status = tab.wsStatus;
+  els.wsStatusBar.hidden = status === "disconnected";
   els.wsStatusIndicator.className = `ws-status-dot ${status}`;
   let statusText = status === "connected" ? "Connected"
     : status === "connecting" ? "Connecting…"
     : status === "error" ? `Error: ${tab.wsError || "unknown"}`
-    : "Disconnected";
+    : "";
   if (status === "connected" && tab.wsFramesTruncated) {
     statusText = tab.wsError || "Connected (frames trimmed)";
   }
   els.wsStatusText.textContent = statusText;
 
-  els.wsConnectButton.disabled = status === "connected" || status === "connecting";
-  els.wsDisconnectButton.disabled = status !== "connected" && status !== "connecting";
   els.wsSendButton.disabled = status !== "connected";
   const targetLocked = status === "connected" || status === "connecting";
+  els.wsConnectButton.textContent = targetLocked ? "Disconnect" : "Connect";
+  els.wsConnectButton.classList.toggle("accent-action", !targetLocked);
+  els.wsConnectButton.classList.toggle("secondary-action", targetLocked);
   els.wsSchemeSelect.disabled = targetLocked;
   els.wsHostInput.disabled = targetLocked;
   els.wsPortInput.disabled = targetLocked;
@@ -36022,7 +36090,7 @@ function renderWsFrameList() {
 
   const frames = getWsReplayFrames(tab);
   tab.wsFrames = frames;
-  els.wsFrameCount.textContent = `${frames.length} frame${frames.length === 1 ? "" : "s"}`;
+  els.wsFrameCount.textContent = frames.length ? `${frames.length} frame${frames.length === 1 ? "" : "s"}` : "";
   const previousFrameListScrollTop = els.wsFrameList.scrollTop;
   const wasNearBottom = els.wsFrameList.scrollHeight - els.wsFrameList.scrollTop - els.wsFrameList.clientHeight < 24;
   const hasSelectedFrame = tab.wsSelectedFrameIndex != null && tab.wsSelectedFrameIndex >= 0;
@@ -36133,12 +36201,8 @@ function renderWsFrameDetail() {
 
   const frames = getWsReplayFrames(tab);
   const frame = frames.find(f => f.index === tab.wsSelectedFrameIndex);
-  if (!frame) {
-    els.wsFrameDetailPath.textContent = "DETAIL";
-    els.wsFrameDetailTitle.textContent = "Select a frame";
-    els.wsFrameDetailView.innerHTML = "";
-    return;
-  }
+  els.wsFrameDetail.hidden = els.wsReplayFrameResizer.hidden = !frame;
+  if (!frame) return;
 
   const isClient = frame.direction === "client_to_server";
   const sizeStr = formatWsFrameSize(frame.body_size);
@@ -36243,14 +36307,26 @@ function syncWsReplayPortInput(options = {}) {
   return changed;
 }
 
+function wsConnectClicked(event) {
+  const tab = getActiveReplayTab();
+  if (tab?.wsStatus !== "connected" && tab?.wsStatus !== "connecting") {
+    wsConnect().catch(handleWsReplayActionError);
+  // A double click or a held Enter must not close what it has just opened.
+  } else if (event.detail < 2 && !(Date.now() - tab.wsConnectedAt < 500)) {
+    withButtonProgress(els.wsConnectButton, () => wsDisconnect().catch(handleWsReplayActionError));
+  }
+}
+
 function bindWsReplayEvents() {
   if (!els.wsConnectButton) return;
 
-  els.wsConnectButton.addEventListener("click", () => {
-    wsConnect().catch(handleWsReplayActionError);
+  els.wsConnectButton.addEventListener("click", wsConnectClicked);
+  els.wsFrameDetailClose.addEventListener("click", () => {
+    const tab = getActiveReplayTab();
+    tab.wsSelectedFrameIndex = -1;
+    scheduleWorkspaceStateSave();
+    renderWsFrameList();
   });
-  onClickWithProgress(els.wsDisconnectButton, () =>
-    wsDisconnect().catch(handleWsReplayActionError));
   onClickWithProgress(els.wsSendButton, () =>
     wsSend().catch(handleWsReplayActionError));
 

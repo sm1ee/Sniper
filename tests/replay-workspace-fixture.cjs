@@ -19,7 +19,7 @@ const functions = [
   "cloneEditableRequest", "normalizedHeaders", "cloneTransactionRecord", "createDefaultEditableRequest",
   "buildEditableRawRequest", "mergeHeaders", "headerNameEquals", "replayRequestTextsEquivalent",
   "replayRequestEditorText", "replayEditorShowsDraft", "prettyFormat", "prettyJsonText",
-  "getRepeaterTargetConfig", "getActiveReplayTab", "getReplayTabVisualOrder", "isReplayTabSending", "canNavigateReplayHistory", "sessionQueryPath",
+  "getRepeaterTargetConfig", "getActiveReplayTab", "getReplayTabVisualOrder", "isReplayTabSending", "canNavigateReplayHistory", "syncReplayHistoryButtons", "sessionQueryPath",
   "createReplayTab", "ensureRepeaterTab", "currentSessionId", "workspaceSnapshotMatchesActiveSession",
   "closeRepeaterTab", "keepClosedReplayTab", "lastClosedReplayTabs", "reopenClosedReplayTabs", "openReplayTab", "replayTabById", "preserveActiveHttpReplayDraftBeforeNavigation", "preserveActiveHttpReplayDraftBeforeSessionChange",
   "getRenderedHttpReplayDraftOwner", "isPreservedHttpReplayVersionSource",
@@ -48,7 +48,7 @@ function fixture() {
   let uuid = 0, timer = 0, editor = null;
   const els = { replayRequestHighlight: { innerText: "" }, replayRequestEditor: { value: "" },
     replayHostInput: { value: "" }, replayPortInput: { value: "" }, replaySchemeSelect: { value: "https" },
-    replayBackButton: { disabled: true }, replayForwardButton: { disabled: true } };
+    replayBackButton: { disabled: true, hidden: true }, replayForwardButton: { disabled: true, hidden: true } };
   for (const input of [els.replayHostInput, els.replayPortInput]) {
     input.attributes = {};
     input.setAttribute = (name, value) => { input.attributes[name] = String(value); };
@@ -65,6 +65,7 @@ function fixture() {
     workspaceSaveLastSnapshot: null, workspaceSaveInFlight: false, workspaceSaveLoopPromise: null,
     workspaceTabCapNoticeShown: false, workspaceResponseTrimNoticeShown: false,
     wsTranscriptSaveTimer: null, wsTranscriptFirstDirtyAt: 0, _replaySendControllers: new Map(), _replaySendsOut: new Set(), takeBackReplaySends() {},
+    syncReplaySendButton() {}, replayWaitText: () => "",
     WORKSPACE_UNLOAD_UNSAVED_MESSAGE: "Unsaved edits", WORKSPACE_UNLOAD_KEEPALIVE_MAX_BYTES: 60000,
     generateUuid: () => `00000000-0000-4000-8000-${String(++uuid).padStart(12, "0")}`,
     clamp: (n, low, high) => Math.min(high, Math.max(low, n)),

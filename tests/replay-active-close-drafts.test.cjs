@@ -206,7 +206,7 @@ test('version drift alongside binary bytes refuses without capturing a staged va
   f.context._replaySendControllers.set(f.a.id, f.controller);
   const before = refusalSnapshot(f), bytes = f.a.requestBytes;
   await failClose(f);
-  assertRefused(f, before, /HTTP version change.*before closing/i);
+  assertRefused(f, before, /HTTP version.*before closing/i);
   assert.equal(f.a.requestBytes, bytes);
 });
 
@@ -234,7 +234,7 @@ function renameClosePointerdown(f) {
     querySelector(selector) { return selector === '.replay-tab-name-input' ? nameInput : button; } };
   f.els.replayTabStrip = { querySelectorAll: () => [tabElement], querySelector: () => nameInput, classList: { toggle() {} } };
   Object.assign(f.context, {
-    replayTabAutoLabel: tab => tab.customLabel, replayTabLabel: tab => tab.customLabel,
+    replayTabHosts() {}, replayTabAutoLabel: tab => tab.customLabel, replayTabStripLabel: tab => tab.customLabel,
     replayTabTooltipLabel: (_, label) => label, escapeHtml: value => value,
     wireReplayTabDragReorder() {}, scrollActiveReplayTabIntoView() {}, requestAnimationFrame() {},
     CSS: { escape: value => value },

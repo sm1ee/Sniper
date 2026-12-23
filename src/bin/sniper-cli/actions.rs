@@ -607,14 +607,12 @@ impl Tools {
                 json!({ "record_id": record.id }),
             )
         } else if let Some(number) = show.tab {
-            let (_, tab) = self
+            let (workspace, tab) = self
                 .tab(|tab| tab.sequence == number)
                 .await?
                 .with_context(|| format!("there is no Replay tab {number}"))?;
-            (
-                format!("Replay tab {}", replay_tab_label(&tab)),
-                json!({ "tab_id": tab.id }),
-            )
+            let label = replay_tab_label(&tab, &workspace.replay.tabs);
+            (format!("Replay tab {label}"), json!({ "tab_id": tab.id }))
         } else if let Some(id) = show.sequence {
             let sequence = self.sequence(id).await?;
             (
@@ -1335,11 +1333,7 @@ fn tab_text(tab: &ReplayTabState) -> String {
 
 /// An origin as History writes it, with no default port.
 fn origin_text(scheme: &str, authority: &str) -> String {
-    let default = match scheme {
-        "http" | "ws" => ":80",
-        _ => ":443",
-    };
-    let authority = authority.strip_suffix(default).unwrap_or(authority);
+    let authority = without_usual_port(scheme, authority);
     match scheme {
         "" => authority.to_string(),
         scheme => format!("{scheme}://{authority}"),

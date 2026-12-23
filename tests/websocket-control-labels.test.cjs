@@ -75,13 +75,13 @@ test("the named selectors retain their existing option order and implicit defaul
   }
 });
 
-test("the editable message is named by its existing visible MESSAGE caption", () => {
+test("the editable message is named by its existing visible Message caption", () => {
   const editor = elementById("wsMessageHighlight");
   assert.equal(editor.attrs["aria-labelledby"], "wsMessageLabel");
   const label = elementById(editor.attrs["aria-labelledby"]);
   assert.equal(label.tag, "label");
   assert.deepEqual(label.attrs, { id: "wsMessageLabel", class: "ws-editor-label" });
-  assert.equal(label.content.trim(), "MESSAGE");
+  assert.equal(label.content.trim(), "Message");
   assert.equal(editor.attrs["aria-label"], undefined);
   const rule = css.match(/\.ws-editor-label\s*\{([^}]+)\}/);
   assert.ok(rule, "The existing caption styles remain present");

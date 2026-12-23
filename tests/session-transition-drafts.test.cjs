@@ -145,7 +145,7 @@ for (const operation of ['create','view']) {
   f.dashboard(); const before=take(f); const {pending}=await f.start(operation);
   assert.equal(f.requests.length,0,'unsafe draft must prevent session and workspace writes');
   assert.equal(await pending,undefined); assert.deepEqual(take(f),before); assert.deepEqual(f.log,[]);
-  assert.match(f.toasts.at(-1)[0],/draft is still here/);
+  assert.match(f.toasts.at(-1)[0],/Replay (target )?before/);
   if(hex) {assert.equal(hex.current(),hex.input);assert.equal(hex.input.value,'f');}
  });
  for (const kind of ['partial','empty','target','version']) test(`${operation}: captures and flushes supported DOM-only ${kind} before session mutation`,async()=>{
@@ -908,7 +908,7 @@ for (const operation of ['create', 'view']) {
         assert.match(f.toasts.at(-1)[0], /unsaved.*(draft|edits)/i);
       } else {
         assert.equal(f.old.targetPort, '443'); assert.equal(f.els.replayPortInput.value, '8x');
-        assert.match(f.toasts.at(-1)[0], /draft is still here/);
+        assert.match(f.toasts.at(-1)[0], /Replay (target )?before/);
       }
     });
   }
@@ -1003,7 +1003,7 @@ for (const visibility of ['visible', 'dashboard-hidden']) for (const kind of ['i
     if (visibility === 'dashboard-hidden') f.dashboard(); useExternalDraftTransition(f);
     const before = f.retained(), action = await startDraftTransition(f, 'external');
     assert.equal(await action.pending, undefined); assert.equal(f.requests.length, 0); assert.equal(f.reloads.length, 0);
-    assert.deepEqual(f.log, []); f.assertRetained(before); assert.match(f.toasts.at(-1)?.[0] || '', /draft is still here/);
+    assert.deepEqual(f.log, []); f.assertRetained(before); assert.match(f.toasts.at(-1)?.[0] || '', /Replay (target )?before/);
     assert.match(f.toasts.at(-1)[0], /active session changed/i);
     if (hex) { assert.equal(hex.current(), hex.input); assert.equal(hex.input.value, 'f'); }
   });
@@ -1081,7 +1081,7 @@ test('real session-changed event retains an invalid draft and explains the exter
   const marker = '  eventSource.addEventListener("session_changed", () => {', binding = appSource.slice(appSource.indexOf(marker));
   vm.runInContext(binding.slice(0, binding.indexOf('\n  });') + 6), f.context); callback(); await pending;
   f.assertRetained(before); assert.equal(f.requests.length, 0); assert.equal(f.reloads.length, 0);
-  assert.match(f.toasts.at(-1)[0], /active session changed.*draft is still here/i);
+  assert.match(f.toasts.at(-1)[0], /before.*active session changed/i);
 });
 
 for (const mismatch of ['source line endings', 'model text', 'model version', 'chosen version', 'request view', 'editor identity', 'version control']) {

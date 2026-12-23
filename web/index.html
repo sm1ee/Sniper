@@ -1102,7 +1102,7 @@
               </summary>
               <div class="context-menu more-menu-list">
                 <label class="context-menu-item replay-tab-wrap-option">
-                  <span>Wrap tabs onto multiple rows</span>
+                  <span>Wrap tabs</span>
                   <input type="checkbox" id="replayTabsWrapInput">
                 </label>
                 <label class="context-menu-item replay-tab-wrap-option">
@@ -1116,9 +1116,8 @@
           <header class="replay-toolbar" id="httpReplayToolbar">
             <div class="replay-toolbar-actions">
               <button class="primary-action replay-send-button" id="sendReplayButton" type="button">Send</button>
-              <button class="secondary-action" id="cancelReplayButton" type="button" disabled>Cancel</button>
-              <button class="secondary-action replay-history-button" id="replayBackButton" type="button" aria-label="Previous replay history">&lt;</button>
-              <button class="secondary-action replay-history-button" id="replayForwardButton" type="button" aria-label="Next replay history">&gt;</button>
+              <button class="secondary-action replay-history-button keeps-place" id="replayBackButton" type="button" aria-label="Previous replay history" hidden>&lt;</button>
+              <button class="secondary-action replay-history-button keeps-place" id="replayForwardButton" type="button" aria-label="Next replay history" hidden>&gt;</button>
               <button class="accent-action hidden" id="replayFollowRedirectButton" type="button">Follow</button>
             </div>
             <div class="replay-target-cluster">
@@ -1159,8 +1158,8 @@
                 <h2>Request <small id="replaySignInName" title="The saved sign-in it carries"></small></h2>
                 <div class="view-tabs">
                   <button class="replay-view-tab active" data-replay-target="request" data-replay-view="pretty">Pretty</button>
-                  <button class="replay-view-tab" data-replay-target="request" data-replay-view="raw" title="Edit request text; binary bodies are Base64-encoded">Raw</button>
-                  <button class="replay-view-tab" data-replay-target="request" data-replay-view="hex" title="Request headers and decoded body bytes; reconstructed headers, not a wire transcript. Binary Hex is read-only.">Hex</button>
+                  <button class="replay-view-tab" data-replay-target="request" data-replay-view="raw" title="Binary bodies are Base64">Raw</button>
+                  <button class="replay-view-tab" data-replay-target="request" data-replay-view="hex" title="Decoded bytes, not the exact bytes on the wire">Hex</button>
                   <button class="replay-fields-tab" hidden data-fields-target="request" title="Inspect Protobuf, MessagePack, CBOR or gRPC fields">Fields</button>
                 </div>
               </header>
@@ -1189,9 +1188,9 @@
                 <div class="view-tabs">
                   <button class="replay-view-tab active" data-replay-target="response" data-replay-view="pretty">Pretty</button>
                   <button class="replay-view-tab" data-replay-target="response" data-replay-view="raw">Raw</button>
-                  <button class="replay-view-tab" data-replay-target="response" data-replay-view="hex" title="Response headers and decoded body bytes; reconstructed headers, not a wire transcript">Hex</button>
+                  <button class="replay-view-tab" data-replay-target="response" data-replay-view="hex" title="Decoded bytes, not the exact bytes on the wire">Hex</button>
                   <button class="replay-fields-tab" hidden data-fields-target="response" title="Inspect Protobuf, MessagePack, CBOR or gRPC fields">Fields</button>
-                  <button class="replay-view-tab" data-replay-target="response" data-replay-view="render" title="The page as a browser draws it, sandboxed: no scripts, forms, navigation or network">Render</button>
+                  <button class="replay-view-tab" data-replay-target="response" data-replay-view="render" title="Drawn without scripts or network">Render</button>
                   <span class="replay-changes" id="replayChanges" hidden>
                     <button class="view-tab" id="replayChangesButton" type="button" aria-pressed="false">Changes</button>
                     <button class="view-tab replay-changes-caret" id="replayChangesMenu" type="button" aria-haspopup="menu" aria-label="Compare with" title="Compare with" hidden>▾</button>
@@ -1232,23 +1231,18 @@
                   </select>
                   <input id="wsHostInput" class="compact-field-inline ws-host-field" type="text" placeholder="host" aria-label="WebSocket host" />
                   <input id="wsPortInput" class="compact-field-inline ws-port-field" type="number" placeholder="443" aria-label="WebSocket port" />
-                </div>
-                <div class="ws-path-bar">
                   <input id="wsPathInput" class="compact-field-inline ws-path-field" type="text" placeholder="/path" aria-label="WebSocket path" />
                 </div>
                 <div class="ws-action-bar">
-                  <div class="ws-action-buttons">
-                    <button class="accent-action" id="wsConnectButton" type="button">Connect</button>
-                    <button class="danger-action" id="wsDisconnectButton" type="button" disabled>Disconnect</button>
-                  </div>
-                  <div class="ws-status-bar">
-                    <span id="wsStatusIndicator" class="ws-status-dot disconnected"></span>
-                    <span id="wsStatusText">Disconnected</span>
+                  <button class="accent-action ws-connect-button" id="wsConnectButton" type="button">Connect</button>
+                  <div class="ws-status-bar" id="wsStatusBar" role="status">
+                    <span id="wsStatusIndicator" class="ws-status-dot"></span>
+                    <span id="wsStatusText"></span>
                   </div>
                 </div>
               </div>
               <div class="ws-editor-section">
-                <label id="wsMessageLabel" class="ws-editor-label">MESSAGE</label>
+                <label id="wsMessageLabel" class="ws-editor-label">Message</label>
                 <div class="ws-message-highlight-shell">
                   <textarea id="wsMessageEditor" class="ws-message-editor-hidden" rows="6" spellcheck="false"></textarea>
                   <pre id="wsMessageHighlight" class="ws-message-highlight" contenteditable="plaintext-only" role="textbox" aria-multiline="true" aria-labelledby="wsMessageLabel" spellcheck="false" data-placeholder="Type a message…"></pre>
@@ -1265,7 +1259,7 @@
               </div>
               <div id="wsSetupQueue" class="ws-setup-queue hidden">
                 <div class="ws-setup-header">
-                  <span class="field-label">SETUP QUEUE</span>
+                  <span class="field-label">Setup queue</span>
                 </div>
                 <div id="wsSetupQueueList" class="ws-setup-list"></div>
               </div>
@@ -1279,17 +1273,18 @@
               <div class="ws-conversation">
                 <div class="ws-conversation-header">
                   <span class="ws-conversation-title">Frames</span>
-                  <span id="wsFrameCount" class="search-hit-count">0 frames</span>
+                  <span id="wsFrameCount" class="search-hit-count"></span>
                 </div>
                 <div class="ws-frame-list" id="wsFrameList">
                   <div class="empty-copy">Not connected.</div>
                 </div>
               </div>
               <div class="ws-replay-frame-resizer" id="wsReplayFrameResizer"></div>
-              <div class="ws-frame-detail">
+              <div class="ws-frame-detail" id="wsFrameDetail" hidden>
                 <div class="ws-frame-detail-header">
-                  <span id="wsFrameDetailPath" class="ws-frame-detail-meta">DETAIL</span>
-                  <span id="wsFrameDetailTitle" class="ws-frame-detail-title">Select a frame</span>
+                  <span id="wsFrameDetailTitle" class="ws-frame-detail-title"></span>
+                  <span id="wsFrameDetailPath" class="ws-frame-detail-meta"></span>
+                  <button class="frame-detail-close" id="wsFrameDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close frame detail">&times;</button>
                 </div>
                 <pre class="code-view" id="wsFrameDetailView" tabindex="0"></pre>
               </div>
@@ -1639,7 +1634,7 @@
                         <button class="view-tab active fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="pretty">Pretty</button>
                         <button class="view-tab fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="raw">Raw</button>
                         <button class="view-tab fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="hex">Hex</button>
-                        <button class="view-tab fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="render" title="The page as a browser draws it, sandboxed: no scripts, forms, navigation or network">Render</button>
+                        <button class="view-tab fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="render" title="Drawn without scripts or network">Render</button>
                       </div>
                     </header>
                     <div class="editor-shell" style="flex:1;min-height:0">

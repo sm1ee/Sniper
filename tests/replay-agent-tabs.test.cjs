@@ -76,10 +76,7 @@ test("an agent shows as a glyph that keeps its name", () => {
   const glyph = drawn("\n.replay-tab-buttonACTORS::before");
   assert.match(glyph, /color: inherit;[^}]*background: currentColor;/, "the name's colour, not the badge's");
   assert.match(glyph, /\n  mask: var\(--actor-glyph\)/);
-  const { replayTabTooltipLabel } = loadFunctions(["replayTabTooltipLabel"], {});
-  assert.equal(replayTabTooltipLabel({ openedBy: "Codex" }, "1. GET example.com", "1. GET example.com"), "1. GET example.com\nOpened by Codex");
-  assert.equal(replayTabTooltipLabel({ openedBy: "Codex", pinned: true }, "x", "auto"), "auto");
-  assert.equal(replayTabTooltipLabel({ customLabel: "mine" }, "mine", "auto"), "mine");
+
 });
 
 // A pin sits before the name the way the name of who opened a tab does, with

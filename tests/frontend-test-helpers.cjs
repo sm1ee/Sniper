@@ -147,6 +147,14 @@ function loadFunctions(names, globals = {}) {
   if (names.includes("renderTarget")) {
     names = [...new Set([...names, ...("slideHeight" in globals ? [] : ["slideHeight"])])];
   }
+  // A fixture's tabs are named by what it says a label is: they go nowhere.
+  if (names.includes("renderReplayTabs")) {
+    context.replayTabHosts ??= () => {};
+    context.replayTabStripLabel ??= (tab) => context.replayTabLabel(tab);
+  }
+  // tests/replay-send-button.test.cjs has what Send and the arrows show.
+  for (const name of ["syncReplaySendButton", "syncReplayHistoryButtons"]) context[name] ??= () => {};
+  context.replayWaitText ??= () => "";
   // A confirmation is taken away once it has gone out of view: at once here.
   if (names.includes("showConfirmDialog")) {
     names = [...new Set([...names, "openOneUseDialog"])];

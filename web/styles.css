@@ -746,6 +746,13 @@ code {
   display: none !important;
 }
 
+/* A control with nothing to act on, where one that comes and goes would move
+   what stands beside it. */
+.keeps-place[hidden] {
+  display: inline-flex;
+  visibility: hidden;
+}
+
 .app-shell {
   display: grid;
   /* The session sidebar's column closes as the sidebar slides out past the window's edge. */
@@ -7040,7 +7047,7 @@ button.utility-button.replay-tab-add {
 }
 
 .replay-send-button {
-  min-width: 52px;
+  min-width: 66px;
 }
 
 .replay-history-button {
@@ -10101,6 +10108,7 @@ button.utility-button.replay-tab-add {
 
 .ws-connection-bar {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   align-items: center;
 }
@@ -10121,13 +10129,9 @@ button.utility-button.replay-tab-add {
   border-color: var(--point-border);
 }
 
-.ws-host-field { flex: 1; min-width: 0; }
+.ws-host-field { flex: 1 1 110px; min-width: 0; }
 .ws-port-field { width: 70px; }
-.ws-path-field { width: 100%; }
-
-.ws-path-bar {
-  display: flex;
-}
+.ws-path-field { flex: 1 1 110px; min-width: 0; }
 
 .ws-action-bar {
   display: flex;
@@ -10136,9 +10140,13 @@ button.utility-button.replay-tab-add {
   padding-bottom: 6px;
 }
 
-.ws-action-buttons {
-  display: flex;
-  gap: 6px;
+/* The same size as Connect and as Disconnect. */
+.ws-connect-button {
+  min-width: 92px;
+  min-height: var(--control-h);
+  padding: 4px 14px;
+  border-radius: 6px;
+  font-size: var(--font-xs);
 }
 
 .ws-status-bar {
@@ -10158,7 +10166,7 @@ button.utility-button.replay-tab-add {
 }
 .ws-status-dot.connected { background: var(--token-method-color); }
 .ws-status-dot.connecting { background: var(--point); }
-.ws-status-dot.disconnected { background: var(--text-dim); }
+.ws-status-bar[hidden], .ws-frame-detail[hidden], .ws-replay-frame-resizer[hidden] { display: none; }
 .ws-status-dot.error { background: var(--danger); }
 
 .ws-editor-section {
@@ -10461,6 +10469,8 @@ button.utility-button.replay-tab-add {
   font-weight: 600;
   color: var(--text);
 }
+
+.ws-frame-detail-header .frame-detail-close { margin-left: auto; }
 
 .ws-frame-detail .code-view {
   flex: 1;

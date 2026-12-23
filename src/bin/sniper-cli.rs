@@ -14334,9 +14334,10 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             let workspace = load_workspace_state(&api, args.session_id).await?;
             let mut replay = serde_json::to_value(&workspace.replay)?;
             if let Some(object) = replay.as_object_mut() {
+                let tabs = &workspace.replay.tabs;
                 object.insert(
                     "tabs".to_string(),
-                    with_labels(&workspace.replay.tabs, replay_tab_label),
+                    with_labels(tabs, |tab| replay_tab_label(tab, tabs)),
                 );
             }
             print_json(&replay)
@@ -15232,27 +15233,62 @@ async fn wait_for_first_intercept<T: DeserializeOwned>(
 /// would go stale the moment either part changed. An agent reporting on a tab
 /// has only the UUID otherwise, which nobody can match against their screen, so
 /// the CLI composes the same string on the way out. Keep in step with
-/// `replayTabAutoLabel` in web/app.js.
-fn replay_tab_label(tab: &ReplayTabState) -> String {
+/// `replayTabAutoLabel` in web/app.js: the host is named where the strip, all
+/// the `tabs`, goes to more than one.
+fn replay_tab_label(tab: &ReplayTabState, tabs: &[ReplayTabState]) -> String {
     if !tab.custom_label.trim().is_empty() {
         return tab.custom_label.clone();
     }
+    let host = replay_tab_host(tab);
+    let mut hosts = tabs.iter().map(replay_tab_host);
+    let differ = hosts.any(|other| other != "draft" && other != host);
+    let (method, path) = if tab.tab_type == "websocket" {
+        ("WS".to_string(), tab.ws_path.clone())
+    } else {
+        let read =
+            parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref());
+        let request = read.ok().map(|read| read.request);
+        request
+            .or_else(|| tab.base_request.clone())
+            .map(|request| (request.method, request.path))
+            .unwrap_or_else(|| ("GET".to_string(), String::new()))
+    };
+    let path = match path.split(['?', '#']).next().unwrap_or_default() {
+        "" => "/",
+        path => path,
+    };
+    let place = match host.as_str() {
+        "draft" => host,
+        _ if differ => format!("{host}{path}"),
+        _ => path.to_string(),
+    };
+    format!("{}. {method} {place}", tab.sequence)
+}
+
+fn replay_tab_host(tab: &ReplayTabState) -> String {
     if tab.tab_type == "websocket" {
-        let host = if tab.ws_host.trim().is_empty() {
-            "draft"
-        } else {
-            tab.ws_host.trim()
+        let port = tab.ws_port.to_string();
+        let authority = match (tab.ws_host.trim(), port.trim_matches('"')) {
+            ("", _) => return "draft".to_string(),
+            (host, "" | "null") => host.to_string(),
+            (host, port) => format!("{host}:{port}"),
         };
-        return format!("{}. WS {host}", tab.sequence);
+        return without_usual_port(&tab.ws_scheme, &authority).to_string();
     }
-    let method = tab
-        .base_request
-        .as_ref()
-        .map(|request| request.method.as_str())
-        .filter(|method| !method.trim().is_empty())
-        .unwrap_or("GET");
-    let authority = replay_tab_authority(tab);
-    format!("{}. {method} {authority}", tab.sequence)
+    let scheme = match (tab.target_scheme.trim(), &tab.base_request) {
+        ("", Some(request)) => &request.scheme,
+        (scheme, _) => scheme,
+    };
+    without_usual_port(scheme, &replay_tab_authority(tab)).to_string()
+}
+
+/// An authority as History writes it.
+fn without_usual_port<'a>(scheme: &str, authority: &'a str) -> &'a str {
+    let usual = match scheme {
+        "http" | "ws" => ":80",
+        _ => ":443",
+    };
+    authority.strip_suffix(usual).unwrap_or(authority)
 }
 
 fn replay_tab_authority(tab: &ReplayTabState) -> String {
@@ -20961,6 +20997,56 @@ fn parse_response_status_line(status_line: &str) -> Result<u16> {
 
 #[cfg(test)]
 mod label_rule_tests {
+    // The window composes this name too: tests/replay-tab-label.test.cjs has the
+    // same cases.
+    #[test]
+    fn a_tab_is_named_by_its_path_and_by_its_host_where_the_strip_has_two() {
+        let tab = |sequence, line: &str, host: &str| super::ReplayTabState {
+            sequence,
+            request_text: format!("{line} HTTP/1.1\nHost: {host}\n\n"),
+            target_scheme: "https".into(),
+            target_host: host.into(),
+            target_port: "443".into(),
+            ..Default::default()
+        };
+        let labels = |tabs: &[super::ReplayTabState]| -> Vec<String> {
+            let named = tabs.iter().map(|tab| super::replay_tab_label(tab, tabs));
+            named.collect()
+        };
+        let mut tabs = vec![
+            tab(1, "GET /api/orders/3?x=1", "shop.example.com"),
+            tab(4, "POST /login", "shop.example.com"),
+            super::ReplayTabState {
+                sequence: 5,
+                tab_type: "websocket".into(),
+                ws_scheme: "wss".into(),
+                ws_host: "shop.example.com".into(),
+                ws_port: serde_json::json!("443"),
+                ws_path: "/socket".into(),
+                ..Default::default()
+            },
+            tab(6, "GET /", ""),
+        ];
+        let alone = [
+            "1. GET /api/orders/3",
+            "4. POST /login",
+            "5. WS /socket",
+            "6. GET draft",
+        ];
+        assert_eq!(labels(&tabs), alone);
+        tabs.push(super::ReplayTabState {
+            target_port: "8443".into(),
+            ..tab(7, "GET /v1/me", "api.example.com")
+        });
+        let differ = [
+            "1. GET shop.example.com/api/orders/3",
+            "4. POST shop.example.com/login",
+            "5. WS shop.example.com/socket",
+            "6. GET draft",
+            "7. GET api.example.com:8443/v1/me",
+        ];
+        assert_eq!(labels(&tabs), differ);
+    }
     // The server applies the rule again to what the CLI sends, and the CLI then
     // compares the saved label with its own result.
     #[test]

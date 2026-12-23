@@ -829,18 +829,15 @@ impl Tools {
             (Some(number), None, None) => self.record(number).await?,
             (None, Some(id), None) => self.by_id(id).await?,
             (None, None, Some(number)) => {
-                let (_, tab) = self
+                let (workspace, tab) = self
                     .tab(|tab| tab.sequence == number)
                     .await?
                     .with_context(|| format!("there is no Replay tab {number}"))?;
+                let label = replay_tab_label(&tab, &workspace.replay.tabs);
                 let going = outgoing(&tab)?;
                 let request = going.request;
-                self.step(
-                    &format!("Read Replay tab “{}”", replay_tab_label(&tab)),
-                    None,
-                    Some(&tab.id),
-                )
-                .await;
+                let read = format!("Read Replay tab “{label}”");
+                self.step(&read, None, Some(&tab.id)).await;
                 let mut text = String::new();
                 if let Some(to) = going.target {
                     text += &format!("Target: {}://{}:{}", to.scheme, to.host, to.port);
@@ -1467,10 +1464,12 @@ impl Tools {
                     if !tab.custom_label.is_empty() {
                         current.custom_label = tab.custom_label;
                     }
-                    return Ok((current.sequence, replay_tab_label(current)));
+                    let named = current.clone();
+                    let label = replay_tab_label(&named, &replay.tabs);
+                    return Ok((named.sequence, label));
                 }
                 tab.sequence = next_replay_tab_sequence(replay)?;
-                let named = (tab.sequence, replay_tab_label(&tab));
+                let named = (tab.sequence, replay_tab_label(&tab, &replay.tabs));
                 // The person stays on the tab they are on.
                 replay.active_tab_id.get_or_insert_with(|| tab.id.clone());
                 push_replay_tab(replay, tab)?;

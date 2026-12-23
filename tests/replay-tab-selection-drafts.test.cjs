@@ -68,7 +68,7 @@ function setup() {
   f.animationFrames = [];
   Object.assign(f.context, {
     Element, CSS: { escape: value => value }, escapeHtml: value => String(value),
-    replayTabAutoLabel: tab => tab.customLabel, replayTabLabel: tab => tab.customLabel,
+    replayTabHosts() {}, replayTabAutoLabel: tab => tab.customLabel, replayTabStripLabel: tab => tab.customLabel,
     replayTabTooltipLabel: (tab, label) => label,
     wireReplayTabDragReorder() {}, scrollActiveReplayTabIntoView() {},
     requestAnimationFrame(callback) { f.animationFrames.push(callback); },
