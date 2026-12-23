@@ -69,3 +69,28 @@ test("a packet of the Map without a body is copied without one", () => {
   assert.equal(parse(c.packetRequestText({ ...request, body: "" })).bodyProvided, false);
   assert.equal(parse(c.packetRequestText({ ...request, body: "a=1" })).body, "a=1");
 });
+
+test("a target that is no path is sent to the server that the request goes to", () => {
+  for (const target of ["http://internal.example.com/admin", "@other.example.com/x", "a", "*"]) {
+    const parsed = get(target);
+    assert.match(c.requestToCurl(parsed), new RegExp(`--request-target '${target.replace("*", "\\*")}' [^]*'https://example\\.com/'$`), target);
+    for (const format of ["python", "fetch", "powershell"]) {
+      assert.match(c.requestFormatExportBlockedReason(parsed, format), /cannot send the request target/, `${format} ${target}`);
+    }
+  }
+});
+
+test("chunks that are written by hand are left out of a copy, with the reason", () => {
+  const post = (coding, body) => parse(`POST /x HTTP/1.1\nHost: example.com\n${coding}\nContent-Type: text/plain\n\n${body}`);
+  for (const [coding, body] of [
+    ["Transfer-Encoding: chunked", "5\r\nhello\r\n0\r\n\r\n"], ["transfer-encoding: gzip, Chunked", "5;a=b\nhello\n0\n\n"],
+    ["Transfer-Encoding: chunked", "0\r\n\r\nG"],
+  ]) {
+    for (const format of ["curl", "python", "fetch", "powershell"]) {
+      assert.match(c.requestFormatExportBlockedReason(post(coding, body), format), /chunks/, `${format} ${coding}`);
+    }
+  }
+  // A body that was read out of its chunks is copied, and so is one of numbers.
+  assert.equal(c.requestFormatExportBlockedReason(post("Transfer-Encoding: chunked", "hello"), "curl"), "");
+  assert.equal(c.requestFormatExportBlockedReason(post("X-A: chunked", "5\r\nhello"), "curl"), "");
+});

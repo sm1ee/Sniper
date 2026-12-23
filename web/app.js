@@ -37983,10 +37983,10 @@ function parseRequestForExport(rawText, scheme, host, port) {
   const headers = headerLines.map((h) => parseHeaderLineForExport(h)).filter(Boolean);
   const authority = exportHeaderValue(headers, ":authority");
   const exportHost = host || exportHeaderValue(headers, "host") || authority || "localhost";
-  // The `*` of OPTIONS is a request target that no URL holds: written into
-  // one it becomes the path `/*`. The URL names the server alone, and the
-  // exporters get the target apart from it.
-  const requestTarget = path === "*" ? path : "";
+  // A target that is no path does not fit into a URL: `*` would become the path
+  // `/*`, and a whole URL names another server than the one that is asked. The
+  // URL names the server alone, and the exporters get the target apart from it.
+  const requestTarget = path.startsWith("/") ? "" : path;
   return { method, url: buildUrlFromTarget(scheme, exportHost, port, requestTarget ? "/" : path), headers, body, bodyProvided, httpVersion, requestTarget };
 }
 
@@ -38127,6 +38127,10 @@ function requestFormatExportBlockedReason(parsed, format) {
   if (format === "fetch") {
     const blocked = fetchExportBlockedReason(parsed);
     if (blocked) return blocked;
+  }
+  // cURL and the others put chunks of their own around a body.
+  if (beginsWithAChunk(parsed.body) && parsed.headers.some((h) => /^transfer-encoding$/i.test(h.name) && /chunked/i.test(h.value))) {
+    return "The chunks of this body are written by hand, and no copied command can send them.";
   }
   const label = { python: "Python", fetch: "Fetch", powershell: "PowerShell" }[format];
   if (!label) return "";

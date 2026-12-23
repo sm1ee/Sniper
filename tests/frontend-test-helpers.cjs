@@ -110,8 +110,8 @@ function loadFunctions(names, globals = {}) {
       .filter(name => !(name in globals))])];
   }
   // A copied command says what its library changes in the URL.
-  if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell"].includes(name))) {
-    names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString"].filter(name => !(name in globals))])];
+  if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell", "requestFormatExportBlockedReason"].includes(name))) {
+    names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString", "beginsWithAChunk"].filter(name => !(name in globals))])];
   }
   if (names.includes("init")) context.takeOverAutoContentLength ??= () => {};
   // What reads HTTP history reads the hosts that were not read too.
