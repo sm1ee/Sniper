@@ -2,7 +2,22 @@
 (function (root) {
   "use strict";
   const MAX_BYTES = 1024 * 1024, PAGE = 200;
-  function inspectMessage(message, decoder = root.SniperProtobufWire, format = "protobuf", messageIndex = 0) {
+  // Null for a message that is not gzip after all, or grows past the limit.
+  async function gunzip(bytes) {
+    try {
+      const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip")).getReader();
+      const read = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return Uint8Array.from(read);
+        if (read.length + value.length > MAX_BYTES) { reader.cancel(); return null; }
+        for (const byte of value) read.push(byte);
+      }
+    } catch (_) { return null; }
+  }
+  // `inflated` is the message at `messageIndex` without its gzip: undefined
+  // when nobody has tried, null when that failed.
+  function inspectMessage(message, decoder = root.SniperProtobufWire, format = "protobuf", messageIndex = 0, inflated = undefined) {
     if (!message) return { note: "No body available." };
     if (message.preview_truncated) return { note: "This body is truncated, and its fields need all of it." };
     const body = String(message.body ?? message.body_preview ?? "");
@@ -20,26 +35,38 @@
     if (bytes.length > MAX_BYTES) return { note: "Fields inspection is limited to 1 MiB." };
     if (!decoder) return { note: "Selected inspector unavailable." };
     if (format === "grpc") {
-      const contentTypes = (message.headers || []).filter(h => String(h.name).toLowerCase() === "content-type").map(h => String(h.value).split(";")[0].trim().toLowerCase());
-      if (contentTypes.some(type => type.startsWith("application/grpc-web"))) return {note: "gRPC-Web is not supported by the native gRPC inspector. Use Raw or Hex."};
-      const result = decoder.parse(bytes);
+      const values = name => (message.headers || []).filter(h => String(h.name).toLowerCase() === name).map(h => String(h.value));
+      const types = values("content-type");
+      const web = types.length === 1 ? decoder.webType(types[0]) : null;
+      if (web?.text) bytes = decoder.fromBase64(bytes);
+      if (!bytes) return {note: "Cannot read the body as Base64, as gRPC-Web text is. Raw and Hex are unchanged."};
+      const result = decoder.parse(bytes, Boolean(web));
       if (!result.ok) return {note: `Cannot read gRPC envelope: ${result.error.code} at byte ${result.error.offset}. Raw and Hex are unchanged.`};
       const count = result.messages.length;
       const index = Number.isInteger(messageIndex) && messageIndex >= 0 && messageIndex < count ? messageIndex : 0;
       const envelope = result.messages[index];
       const model = {rows: [], bytes, size: bytes.length, messageCount: count, messageIndex: index};
       if (!envelope) return model;
-      const payload = result.messageBytes(index);
-      const types = (message.headers || []).filter(h => String(h.name).toLowerCase() === "content-type");
-      const encoding = types.length === 1 ? decoder.classifyContentType(types[0].value) : null;
-      if (!envelope.compressed && encoding === "proto") {
+      const payload = inflated || result.messageBytes(index);
+      const start = inflated ? 0 : envelope.payloadOffset;
+      const compressed = envelope.compressed && !inflated;
+      if (inflated) model.payloadNote = "Decompressed from gzip. Offsets count from the start of this message.";
+      if (compressed && inflated === undefined && values("grpc-encoding").join() === "gzip") model.gzip = payload;
+      const encoding = types.length === 1 ? web?.payload || decoder.classifyContentType(types[0]) : null;
+      if (!compressed && envelope.trailers) {
+        const lines = new TextDecoder().decode(payload).split(/\r?\n/).filter(Boolean);
+        model.rows = lines.map((line, i) => {
+          const [, name, value] = /^([^:]*):?\s*(.*)$/.exec(line);
+          return {field: name, depth: 0, wire: "Trailer", value, offset: String(start), path: [index, i]};
+        });
+      } else if (!compressed && encoding === "proto") {
         let binary = ""; for (const byte of payload) binary += String.fromCharCode(byte);
         const inner = inspectMessage({body: btoa(binary), body_encoding: "base64"}, root.SniperProtobufWire);
         if (inner.note) model.payloadNote = inner.note;
-        else model.rows = inner.rows.map(row => ({...row, offset: String(Number(row.offset) + envelope.payloadOffset)}));
+        else model.rows = inner.rows.map(row => ({...row, offset: String(Number(row.offset) + start)}));
       } else {
         const preview = Array.from(payload.subarray(0,24), b => b.toString(16).padStart(2,"0")).join(" ");
-        model.rows = [{field: `Message ${index + 1}`, depth:0, wire: envelope.compressed ? "Compressed" : encoding === "json" ? "JSON" : "Bytes", value: `${preview}${payload.length>24?" …":""} (${payload.length} bytes) · opaque`, offset:String(envelope.payloadOffset), path:[index]}];
+        model.rows = [{field: `Message ${index + 1}`, depth:0, wire: compressed ? "Compressed" : encoding === "json" ? "JSON" : "Bytes", value: `${preview}${payload.length>24?" …":""} (${payload.length} bytes) · opaque`, offset:String(start), path:[index]}];
       }
       return model;
     }
@@ -97,7 +124,7 @@
     const headers = message?.headers || [];
     const types = headers.filter(h => String(h.name).toLowerCase() === "content-type").map(h => String(h.value).split(";")[0].trim().toLowerCase());
     if (types.length !== 1) return "";
-    if (["application/grpc", "application/grpc+proto", "application/grpc+json"].includes(types[0])) return "grpc";
+    if (/^application\/grpc(-web(-text)?)?(\+(proto|json))?$/.test(types[0])) return "grpc";
     if (types[0] === "application/cbor") return "cbor";
     if (["application/msgpack", "application/x-msgpack"].includes(types[0])) return "msgpack";
     if (["application/protobuf", "application/x-protobuf"].includes(types[0])) return "protobuf";
@@ -212,11 +239,16 @@
       let model;
       if (sourceError) model = { note: "Cannot inspect this request draft. Check Raw; no fields were read from an older request." };
       else if (!p.format) { summary.append(select); continue; }
-      else model = inspectMessage(message, p.format === "grpc" ? root.SniperGrpcEnvelope : p.format === "cbor" ? root.SniperCbor : p.format === "msgpack" ? root.SniperMessagePack : root.SniperProtobufWire, p.format, p.messageIndex);
+      else model = inspectMessage(message, p.format === "grpc" ? root.SniperGrpcEnvelope : p.format === "cbor" ? root.SniperCbor : p.format === "msgpack" ? root.SniperMessagePack : root.SniperProtobufWire, p.format, p.messageIndex,
+        p.inflated?.key.every((value, index) => value === key[index]) ? p.inflated.bytes : undefined);
+      if (model.gzip) gunzip(model.gzip).then(bytes => {
+        if (p.sourceKey !== key) return;
+        p.inflated = { key, bytes }; p.sourceKey = null; sync();
+      });
       if (model.note) { summary.append(select); p.view.append(el("p", model.note)); continue; }
       if (p.format === "grpc") {
         label.textContent = "Read only · Envelope only";
-        label.title = "No transport, streaming or trailer support is implied. Compressed payloads are opaque.";
+        label.title = "Messages as they lie in the body. One that is compressed other than with gzip is shown as bytes.";
         if (model.messageCount) {
           const pickerLabel = el("label", `Message / ${model.messageCount} `);
           const picker = el("input", ""); picker.type = "number"; picker.className = "grpc-message-picker"; picker.min = "1"; picker.max = String(model.messageCount); picker.step = "1"; picker.value = String(model.messageIndex + 1);

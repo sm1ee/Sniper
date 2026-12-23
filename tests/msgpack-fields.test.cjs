@@ -51,7 +51,7 @@ test('exact unique MIME is used without byte sniffing',()=>{
  const mime=value=>fields.formatFromMime({headers:[{name:'CONTENT-TYPE',value}]});
  for(const t of ['application/msgpack','Application/X-Msgpack; charset=binary'])assert.equal(mime(t),'msgpack');
  for(const t of ['application/protobuf','application/x-protobuf'])assert.equal(mime(t),'protobuf');
- for(const t of ['application/grpc-web+proto','text/plain','application/json','application/msgpack-evil','application/msgpack, application/protobuf'])assert.equal(mime(t),'');
+ for(const t of ['text/plain','application/json','application/msgpack-evil','application/msgpack, application/protobuf'])assert.equal(mime(t),'');
  assert.equal(fields.formatFromMime({body:'CAE=',body_encoding:'base64'}),'');
  assert.equal(fields.formatFromMime({headers:[{name:'Content-Type',value:'application/msgpack'},{name:'Content-Type',value:'application/msgpack'}]}),'');
 });
