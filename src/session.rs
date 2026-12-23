@@ -28,7 +28,7 @@ use crate::{
         WebSocketSessionRecord,
     },
     runtime::{RuntimeSettings, RuntimeSettingsSnapshot},
-    scanner::{scan_transaction, ScannerConfig, ScannerFinding, ScannerStore, Severity},
+    scanner::{ScannerConfig, ScannerFinding, ScannerStore, Severity},
     sequence::{SequenceDefinition, SequenceRunRecord, SequenceStore},
     store::{
         normalize_storage_sequences, transaction_journal_checkpoint_path, NullableStringPatch,
@@ -1990,37 +1990,40 @@ fn close_restored_open_websockets(records: &mut [WebSocketSessionRecord]) -> boo
     changed
 }
 
+/// Scans the journal's rows that no saved finding names, for the findings a
+/// crash took. A saved finding stays the one of its issue. Where they are too
+/// many, the oldest go, but not those that no scan makes again: an agent's and
+/// an Active Scan's.
 fn recover_missing_scanner_findings(
-    mut findings: Vec<ScannerFinding>,
+    findings: Vec<ScannerFinding>,
     transactions: &[TransactionRecord],
     recovered_record_ids: &HashSet<Uuid>,
     config: &ScannerConfig,
     max_entries: usize,
 ) -> Vec<ScannerFinding> {
-    if max_entries == 0 {
-        findings.clear();
-        return findings;
-    }
-
     let covered_records: HashSet<Uuid> = findings.iter().map(|finding| finding.record_id).collect();
-    let mut recovered = Vec::new();
+    let findings = crate::scanner::distinct_findings(findings);
+    let mut recovery = crate::scanner::Rescan::new(config.clone()).beside(&findings);
     for record in transactions {
-        if !recovered_record_ids.contains(&record.id) {
-            continue;
+        if recovered_record_ids.contains(&record.id) && !covered_records.contains(&record.id) {
+            recovery.scan(record);
         }
-        if covered_records.contains(&record.id) {
-            continue;
-        }
-        // A rule that panics on one recovered row must not keep the session
-        // from loading at every start; that row just gets no findings.
-        let Ok(found) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scan_transaction(record, config)
-        })) else {
-            continue;
-        };
-        recovered.extend(found);
     }
+    let kept = findings
+        .iter()
+        .filter(|finding| finding.outlives_rescan())
+        .count();
+    let mut room = max_entries.saturating_sub(kept);
+    let (mut recovered, _) = recovery.finish();
     recovered.extend(findings);
+    recovered.retain(|finding| {
+        if finding.outlives_rescan() {
+            return true;
+        }
+        let fits = room > 0;
+        room = room.saturating_sub(1);
+        fits
+    });
     recovered.truncate(max_entries);
 
     recovered
@@ -10593,6 +10596,94 @@ mod tests {
             .any(|finding| finding.record_id == cleared_record_id));
 
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    fn html_page(host: &str) -> TransactionRecord {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("content-type", "text/html".parse().unwrap());
+        TransactionRecord::http(
+            Utc::now(),
+            "GET".to_string(),
+            "https".to_string(),
+            host.to_string(),
+            "/".to_string(),
+            Some(200),
+            1,
+            MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 1024),
+            Some(MessageRecord::from_headers_and_body(
+                &headers,
+                b"<html><body>page</body></html>",
+                1024,
+            )),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn copies_of_one_recovered_issue_do_not_push_out_saved_findings() {
+        let config = ScannerConfig::default();
+        let pages: Vec<_> = (0..50).map(|_| html_page("example.com")).collect();
+        let ids: HashSet<_> = pages.iter().map(|page| page.id).collect();
+        let issues = crate::scanner::scan_transaction(&pages[0], &config);
+        assert!(issues.len() > 1);
+        // The first page's findings are saved, with one of each kind that no
+        // scan of the journal makes again.
+        let saved = |rule_id: String, title: &str| ScannerFinding {
+            id: Uuid::new_v4(),
+            record_id: Uuid::new_v4(),
+            rule_id,
+            title: title.to_string(),
+            ..issues[0].clone()
+        };
+        let agent = saved(
+            format!("{}codex", crate::scanner::AGENT_RULE_PREFIX),
+            "agent",
+        );
+        let active = saved(
+            format!("{}cve", crate::templates::ACTIVE_RULE_PREFIX),
+            "active",
+        );
+        let old = saved(String::new(), "old");
+        let mut findings = issues.clone();
+        findings.extend([agent.clone(), old.clone(), active.clone()]);
+        let recover = |max_entries| -> Vec<Uuid> {
+            super::recover_missing_scanner_findings(
+                findings.clone(),
+                &pages,
+                &ids,
+                &config,
+                max_entries,
+            )
+            .iter()
+            .map(|finding| finding.id)
+            .collect()
+        };
+        // Every other page has the issues that are listed, so nothing changes.
+        let all: Vec<_> = findings.iter().map(|finding| finding.id).collect();
+        assert_eq!(recover(all.len()), all);
+
+        // Issues of another host come first, and the cap takes from the end what
+        // the scanner can find again.
+        let mut pages = pages;
+        pages.push(html_page("api.example.com"));
+        let ids: HashSet<_> = pages.iter().map(|page| page.id).collect();
+        let cut = super::recover_missing_scanner_findings(
+            findings.clone(),
+            &pages,
+            &ids,
+            &config,
+            issues.len() + 2,
+        );
+        assert_eq!(cut.len(), issues.len() + 2);
+        assert!(cut[..issues.len()]
+            .iter()
+            .all(|finding| finding.host == "api.example.com"));
+        assert_eq!(
+            [cut[issues.len()].id, cut[issues.len() + 1].id],
+            [agent.id, active.id]
+        );
     }
 
     #[test]

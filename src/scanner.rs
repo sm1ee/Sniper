@@ -714,6 +714,12 @@ impl Rescan {
         }
     }
 
+    /// Leaves out the issues that `listed` has.
+    pub fn beside(mut self, listed: &[ScannerFinding]) -> Self {
+        self.seen.extend(listed.iter().map(finding_dedup_key));
+        self
+    }
+
     pub fn with_templates(mut self, templates: Option<RescanTemplates>) -> Self {
         self.templates = templates;
         self
@@ -774,7 +780,7 @@ impl Rescan {
 
 /// Keeps the first of each issue, newest first, as a store built before
 /// findings were grouped by issue may hold one per request.
-fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFinding> {
+pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFinding> {
     let mut seen = HashSet::new();
     findings
         .into_iter()
