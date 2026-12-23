@@ -253,6 +253,10 @@ sniper-cli replay list
 sniper-cli replay open --transaction-id <uuid> --label "login: no password" --group "login" --dry-run
 sniper-cli replay update --tab-id <tab-id> --label "IDOR: other user's profile" --yes
 sniper-cli replay send --tab-id <tab-id> --dry-run
+sniper-cli --output compact sign-in list
+sniper-cli sign-in save --request <uuid> --name "user B" --session-id <session-uuid> --dry-run
+sniper-cli replay update --tab-id <tab-id> --sign-in "user B" --dry-run
+sniper-cli sign-in update "user B" --dry-run
 sniper-cli fuzzer set-template --transaction-id <uuid> --dry-run
 sniper-cli fuzzer set-template --transaction-id <uuid> --body-position 120:128 --dry-run
 sniper-cli fuzzer set-payloads --file payloads.txt --dry-run

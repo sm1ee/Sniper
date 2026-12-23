@@ -524,6 +524,29 @@ tab to move it to a group, or drag it in, and click the group's name to fold it.
 Cmd-click (Ctrl-click on Windows and Linux) or Shift-click selects several tabs
 to move together.
 
+### Sending as another user
+
+Sign in as user B in a browser of its own session, right-click one of those
+requests in HTTP history and choose **Save sign-in…**. The cookie and the sign-in
+headers of that request get a name, for the host it went to. Save the name again
+from a request to another host to add that host. A name belongs to the session it
+was saved from, and every session can use it.
+
+In Replay, right-click the request: **Sign in as** lists the names saved for its
+host, and **Signed out** takes the cookie and the sign-in headers off. When
+`user B looks signed out` stands above a response, sign in again in that session's
+browser and press **Update**. Sniper puts a sign-in only on a request to a host it
+was saved for. The values are in the session's folder and go with the session.
+
+```bash
+sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
+sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --yes
+```
+
+`capture http replay`, `replay open`, `replay update` and `fuzzer set-template`
+take `--sign-in <name>` or `--signed-out`. `sign-in list` shows names, hosts and
+the names of the headers, never the values.
+
 ## Where sessions live on disk
 
 A session holds its own captured traffic, scope, replay tabs and settings.

@@ -203,6 +203,8 @@ whether two requests had the same one. It also hides a value whose name says tha
 it signs in, such as `access_token`, `password`, `client_secret` or `api_key`, in a
 URL, JSON, a form or a header of its own name, and an AWS secret key beside its id.
 The name stays, and so do labels and places to fill in, such as `{{token}}`.
+A sign-in you saved in Sniper the agent can put on a request by its name, for the
+hosts it was saved for. It cannot save, update, rename or remove one.
 
 What a sequence or a scanner rule of its own takes out of a header is not shown to
 it either, because a part of a cookie does not look like one.
