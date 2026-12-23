@@ -569,6 +569,8 @@ fn apply_variables_to_request(
     variables: &HashMap<String, String>,
     url_encoded: &HashSet<String>,
 ) -> Result<EditableRequest> {
+    let in_charset = request.text_in_charset();
+    let request = in_charset.as_ref().map_or(request, |(text, _)| text);
     // Bound expansion while building strings so repeated large placeholders
     // cannot OOM before `validate_sequence_expanded_request_budget` runs.
     // Base64 bodies expand ~4/3 on the wire text before decoding, so scale the
@@ -629,6 +631,9 @@ fn apply_variables_to_request(
         .map(|header| header.value.clone())
     {
         applied.host = host;
+    }
+    if let Some((_, charset)) = in_charset {
+        applied.put_in_charset(charset);
     }
     applied.normalize_content_length();
     Ok(applied)
@@ -820,14 +825,17 @@ fn extract_from_response<'a>(
 }
 
 /// The names in `{{…}}` in every part of `request` that variables go into.
-fn variables_used(request: &EditableRequest) -> impl Iterator<Item = &str> {
+fn variables_used(request: &EditableRequest) -> Vec<String> {
+    let in_charset = request.text_in_charset();
+    let request = in_charset.as_ref().map_or(request, |(text, _)| text);
     let texts = [&request.host, &request.path, &request.body];
     let headers = request.headers.iter().map(|header| &header.value);
     texts
         .into_iter()
         .chain(headers)
         .flat_map(|text| SEQUENCE_VARIABLE_REGEX.captures_iter(text))
-        .filter_map(|captures| Some(captures.get(1)?.as_str().trim()))
+        .filter_map(|captures| Some(captures.get(1)?.as_str().trim().to_string()))
+        .collect()
 }
 
 /// What a save says of steps that use a variable no earlier step sets, as the
@@ -839,8 +847,9 @@ pub fn unset_variable_warnings(definition: &SequenceDefinition) -> Vec<String> {
     for (index, step) in definition.steps.iter().enumerate() {
         let mut told = HashSet::new();
         let unset: Vec<_> = variables_used(&step.request)
+            .into_iter()
             .filter(|name| SEQUENCE_VARIABLE_NAME_REGEX.is_match(name))
-            .filter(|name| !known.contains(name) && told.insert(*name))
+            .filter(|name| !known.contains(name.as_str()) && told.insert(name.clone()))
             .map(|name| format!("{{{{{name}}}}}"))
             .collect();
         if !unset.is_empty() {
@@ -858,18 +867,18 @@ pub fn unset_variable_warnings(definition: &SequenceDefinition) -> Vec<String> {
 
 /// A variable of this sequence that `request` uses and no step has set yet. A
 /// name that no step takes stays as written: `{{7*7}}` can be what is tested.
-fn unset_variable<'a>(
-    request: &'a EditableRequest,
+fn unset_variable(
+    request: &EditableRequest,
     definition: &SequenceDefinition,
     variables: &HashMap<String, String>,
-) -> Option<&'a str> {
-    variables_used(request).find(|name| {
-        !variables.contains_key(*name)
+) -> Option<String> {
+    variables_used(request).into_iter().find(|name| {
+        !variables.contains_key(name)
             && definition
                 .steps
                 .iter()
                 .flat_map(|step| &step.extractions)
-                .any(|rule| rule.variable_name.trim() == *name)
+                .any(|rule| rule.variable_name.trim() == name)
     })
 }
 
@@ -1233,6 +1242,7 @@ mod tests {
         config::AppConfig,
         model::{BodyEncoding, HeaderRecord},
     };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -1516,6 +1526,34 @@ mod tests {
         let sent = apply_variables_to_request(&request, &variables, &url_encoded).unwrap();
         crate::api::validate_runnable_editable_request(&sent).unwrap();
         sent
+    }
+
+    /// The window shows such a step as text, so its variables have to work.
+    #[test]
+    fn a_variable_goes_into_a_body_in_the_charset_of_the_body() {
+        let korean = |text| encoding_rs::EUC_KR.encode(text).0.into_owned();
+        let mut step = sent_with("x(.*)", &[], "x-", "/", "text/plain; charset=euc-kr", "");
+        step.headers.push(HeaderRecord {
+            name: "Content-Length".to_string(),
+            value: "1".to_string(),
+        });
+        step.body_encoding = BodyEncoding::Base64;
+        step.body = STANDARD.encode(korean("이름={{name}}&{{7*7}}"));
+        assert_eq!(super::variables_used(&step), ["name", "7*7"]);
+        let filled = |value: &str, step: &EditableRequest| {
+            let variables = HashMap::from([("name".to_string(), value.to_string())]);
+            apply_variables_to_request(step, &variables, &HashSet::new()).unwrap()
+        };
+        let sent = filled("한글", &step);
+        assert_eq!(sent.body_bytes(), korean("이름=한글&{{7*7}}"));
+        assert_eq!(sent.headers.last().unwrap().value, "17");
+        // What the charset has not goes as UTF-8.
+        let odd = [korean("이름="), "😀".into(), korean("&{{7*7}}")].concat();
+        assert_eq!(filled("😀", &step).body_bytes(), odd);
+        // A file stays as it is, whatever its bytes spell.
+        step.headers[0].value = "image/png".to_string();
+        assert_eq!(filled("x", &step).body, step.body);
+        assert!(super::variables_used(&step).is_empty());
     }
 
     const FORM: &str = "application/x-www-form-urlencoded; charset=UTF-8";

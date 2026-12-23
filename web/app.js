@@ -422,20 +422,24 @@ function decodedBase64Length(value) {
   }
 }
 
-/** A body that is not text, one character per byte, as Burp's Raw view shows it.
- * Null when `base64` is not Base64. */
-function binaryBodyText(base64) {
+/** A body that is not UTF-8: in its `charset` (see `bodyCharset`), or one
+ * character per byte, as Burp's Raw view shows it. Null when `base64` is not
+ * Base64. */
+function binaryBodyText(base64, charset = null) {
   try {
-    return atob(String(base64 ?? "").replace(/\s+/g, ""));
+    const bytes = atob(String(base64 ?? "").replace(/\s+/g, ""));
+    return charset ? charsetText(bytes, charset) : bytes;
   } catch (_error) {
     return null;
   }
 }
 
-/** Text from `binaryBodyText`, edited, back to Base64. A character up to U+00FF
- * is that byte; one above it can only have been typed, and goes as UTF-8. */
-function binaryBodyBase64(text) {
+/** Text from `binaryBodyText`, edited, back to Base64. Without a charset a
+ * character up to U+00FF is that byte; one above it can only have been typed,
+ * and goes as UTF-8. */
+function binaryBodyBase64(text, charset = null) {
   const source = String(text ?? "");
+  if (charset) return btoa(charsetBytes(source, charset));
   if (!/[^\x00-\xff]/.test(source)) return btoa(source);
   const encoder = new TextEncoder();
   let bytes = "";
@@ -446,23 +450,146 @@ function binaryBodyBase64(text) {
   return btoa(bytes);
 }
 
-/** A raw request whose body is Base64, with the body shown as bytes. */
-function rawRequestWithBinaryBody(text) {
+// A browser reads every charset and writes UTF-8 alone. What each sequence of
+// one or two bytes reads as, turned round, is the writer. A body with longer
+// ones (gb18030 has some of four) stays in bytes, as does one with characters
+// of private use: the Fuzzer has its stand-ins there.
+const charsetTables = new Map();
+function charsetTable(label) {
+  let decoder;
+  try {
+    decoder = new TextDecoder(label, { ignoreBOM: true });
+  } catch (_error) {
+    return null;
+  }
+  const name = decoder.encoding.toUpperCase();
+  if (name === "UTF-8") return null;
+  if (!charsetTables.has(name)) {
+    const characters = new Map(), sequences = new Map();
+    const take = (...bytes) => {
+      const character = decoder.decode(Uint8Array.from(bytes)), sequence = String.fromCharCode(...bytes);
+      if ([...character].length !== 1 || /[\ufffd\ue000-\uf8ff]/.test(character)) return false;
+      characters.set(sequence, character);
+      if (!sequences.has(character)) sequences.set(character, sequence);
+      return true;
+    };
+    for (let first = 0; first < 256; first += 1) {
+      if (!take(first)) for (let second = 0; second < 256; second += 1) take(first, second);
+    }
+    charsetTables.set(name, { name, characters, sequences });
+  }
+  return charsetTables.get(name);
+}
+
+// The charset of each body that is open, by what owns the draft.
+const openedCharsets = new WeakMap();
+
+/** The charset that the body of `message` is a text in, or null where it is
+ * none, or would not come back byte for byte. Settled once for `owner`: an edit
+ * is read back as the body was shown, whatever its Content-Type says by then. */
+function bodyCharset(message, owner = message) {
+  if (message?.body_encoding !== "base64") return null;
+  if (!openedCharsets.has(owner)) openedCharsets.set(owner, charsetOfBody(message));
+  return openedCharsets.get(owner);
+}
+
+function charsetOfBody({ headers, body }) {
+  const type = headerValue(headers, "content-type"), bytes = binaryBodyText(body);
+  const packed = !/^(?:identity)?$/i.test(headerValue(headers, "content-encoding") || "");
+  const table = bytes !== null && !packed && isTextType(type) && charsetTable(declaredCharset(type, base64ToBytes(body)));
+  if (!table) return null;
+  // Some characters have two sequences. A body keeps the one it has, and one
+  // that has both stays in bytes.
+  const charset = { ...table, own: new Map(), told: new Set() };
+  for (let at = 0; at < bytes.length;) {
+    const sequence = charsetSequenceAt(bytes, at, charset), character = charset.characters.get(sequence);
+    if (character === undefined || character === "\0" || (charset.own.get(character) ?? sequence) !== sequence) return null;
+    charset.own.set(character, sequence);
+    at += sequence.length;
+  }
+  return charset;
+}
+
+function charsetSequenceAt(bytes, at, { characters }) {
+  return characters.has(bytes[at]) ? bytes[at] : bytes.slice(at, at + 2);
+}
+
+/** Every byte of a draft in its charset. A character that the charset has not is
+ * there in UTF-8 (see `charsetBytes`) and shows as it was typed; a byte that is
+ * neither shows as half a surrogate pair, which no text has. */
+function charsetText(bytes, charset) {
+  const utf8 = /[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}/y;
+  const written = (character) => charset.own.get(character) ?? charset.sequences.get(character);
+  let text = "";
+  for (let at = 0; at < bytes.length;) {
+    let sequence = charsetSequenceAt(bytes, at, charset), character = charset.characters.get(sequence);
+    if (character === undefined || written(character) !== sequence) {
+      utf8.lastIndex = at;
+      sequence = utf8.exec(bytes)?.[0] || bytes[at];
+      character = new TextDecoder().decode(Uint8Array.from(sequence, (byte) => byte.charCodeAt(0)));
+      if (character.includes("\ufffd") || written(character) !== undefined) {
+        sequence = bytes[at];
+        character = String.fromCharCode(0xdc00 + sequence.charCodeAt(0));
+      }
+    }
+    text += character;
+    at += sequence.length;
+  }
+  return text;
+}
+
+/** The inverse of `charsetText`. What the charset has not goes as UTF-8, and is
+ * named once. */
+function charsetBytes(text, charset) {
+  const missing = [];
+  let bytes = "";
+  for (const character of text) {
+    const sequence = charset.own.get(character) ?? charset.sequences.get(character);
+    if (sequence !== undefined) bytes += sequence;
+    else if (character >= "\udc00" && character <= "\udcff") bytes += String.fromCharCode(character.charCodeAt(0) - 0xdc00);
+    else {
+      for (const byte of new TextEncoder().encode(character)) bytes += String.fromCharCode(byte);
+      if (!charset.told.has(character)) missing.push(character);
+      charset.told.add(character);
+    }
+  }
+  if (missing.length) showToast(`${charset.name} has no ${missing.join(" ")}. It goes out as UTF-8.`, "warning", 6000);
+  return bytes;
+}
+
+/** `message` as an edit of it is read. Plain ASCII is kept as text, and a text
+ * goes out as UTF-8: with the first character beyond ASCII in `shown`, where
+ * the body was `before`, it goes into the charset that `shown` declares. */
+function messageForEdit(message, before, shown) {
+  const beyond = /[^\x00-\x7f]/, { head, body } = splitRawHttpMessage(shown);
+  if (!message || message.body_encoding === "base64" || !beyond.test(body) || beyond.test(before || "")) return message;
+  const type = /^content-type:[ \t]*(.*)$/im.exec(head)?.[1], utf8 = new TextEncoder();
+  const table = isTextType(type) && charsetTable(declaredCharset(type, utf8.encode(before || "")));
+  if (!table || table.sequences.get("a") !== "a") return message;
+  let bytes = "";
+  for (const byte of utf8.encode(message.body || "")) bytes += String.fromCharCode(byte);
+  const edited = { ...message, body: btoa(bytes), body_encoding: "base64" };
+  openedCharsets.set(edited, { ...table, own: new Map(), told: new Set() });
+  return edited;
+}
+
+/** A raw request whose body is Base64, with the body as `binaryBodyText` shows it. */
+function rawRequestWithBinaryBody(text, charset = null) {
   const raw = String(text ?? "");
   const boundary = /\r?\n\r?\n/.exec(raw);
   if (!boundary) return raw;
   const start = boundary.index + boundary[0].length;
-  const bytes = binaryBodyText(raw.slice(start));
+  const bytes = binaryBodyText(raw.slice(start), charset);
   return bytes === null ? raw : raw.slice(0, start) + bytes;
 }
 
-/** The inverse of `rawRequestWithBinaryBody`: the shown bytes back to Base64. */
-function rawRequestWithBase64Body(text) {
+/** The inverse of `rawRequestWithBinaryBody`: the shown body back to Base64. */
+function rawRequestWithBase64Body(text, charset = null) {
   const raw = String(text ?? "");
   const boundary = /\r?\n\r?\n/.exec(raw);
   if (!boundary) return raw;
   const start = boundary.index + boundary[0].length;
-  return raw.slice(0, start) + binaryBodyBase64(raw.slice(start));
+  return raw.slice(0, start) + binaryBodyBase64(raw.slice(start), charset);
 }
 
 function editableRequestBodyLength(body, bodyEncoding) {
@@ -19341,9 +19468,9 @@ function replayRequestTextsEquivalent(left, right) {
 // ponytail: edit-then-undo keeps the formatted text, not the captured bytes.
 function replayRequestEditorText(draft, tab = getActiveReplayTab()) {
   const text = draft || "";
-  // A body that is not text shows its bytes, as Burp's Raw view does, in every
-  // view; the draft keeps it as Base64.
-  if (replayTabBodyIsBinary(tab)) return rawRequestWithBinaryBody(text);
+  // A body that is not UTF-8 shows in its charset, or its bytes as Burp's Raw
+  // view does, in every view; the draft keeps it as Base64.
+  if (replayTabBodyIsBinary(tab)) return rawRequestWithBinaryBody(text, bodyCharset(tab.baseRequest, tab));
   if (state.replayMessageViews.request !== "pretty") return text;
   const normalized = text.replace(/\r\n/g, "\n");
   const pretty = prettyFormat(normalized, {}, { jsonLines: false });
@@ -19356,20 +19483,26 @@ function replayTabBodyIsBinary(tab) {
 
 /** What the Replay editor shows, as the draft it stands for. */
 function replayDraftFromEditor(shown, tab = getActiveReplayTab()) {
-  return replayTabBodyIsBinary(tab) ? rawRequestWithBase64Body(shown) : shown;
+  const base = tab && messageForEdit(tab.baseRequest, splitRawHttpMessage(tab.requestText).body, shown);
+  if (base && base !== tab.baseRequest) {
+    tab.baseRequest = base;
+    tab.requestText = rawRequestWithBase64Body(tab.requestText);
+    openedCharsets.set(tab, bodyCharset(base));
+  }
+  return replayTabBodyIsBinary(tab) ? rawRequestWithBase64Body(shown, bodyCharset(tab.baseRequest, tab)) : shown;
 }
 
 /**
  * An edited draft as the editor shows it, without Pretty's reformatting. Given
- * the text the editor shows now, a binary body stays as typed: a character above
- * U+00FF becomes its UTF-8 bytes in the draft only, so neither the caret nor an
+ * the text the editor shows now, a binary body stays as typed: a character that
+ * goes as UTF-8 becomes its bytes in the draft only, so neither the caret nor an
  * input method's composition moves.
  */
 function replayDraftShown(draft, tab = getActiveReplayTab(), shown = null) {
   if (!replayTabBodyIsBinary(tab)) return draft;
   const head = /\r?\n\r?\n/.exec(draft), body = shown === null ? null : /\r?\n\r?\n/.exec(shown);
   return head && body ? draft.slice(0, head.index + head[0].length) + shown.slice(body.index + body[0].length)
-    : rawRequestWithBinaryBody(draft);
+    : rawRequestWithBinaryBody(draft, bodyCharset(tab.baseRequest, tab));
 }
 
 function replayEditorShowsDraft(shown, draft, tab = getActiveReplayTab()) {
@@ -20866,6 +20999,7 @@ function renderFuzzer() {
         addCMUpdateListener(newCv.view, (newText) => {
           if (!workspaceLoaded || binaryMarkersBlocked || getCMView("fuzzerReq") !== newCv || sessionId !== currentSessionId()
             || generation !== workspaceStateGeneration) return;
+          fuzzerDraftForEdit(newText);
           updateFuzzerRequestText(fuzzerStoredText(newText), { userEdit: true });
           scheduleWorkspaceStateSave();
         });
@@ -22354,14 +22488,35 @@ function fuzzerBodyIsBinary() {
   return state.fuzzerBaseRequest?.body_encoding === "base64";
 }
 
-/** The Fuzzer draft as its editor shows it: a binary body in bytes, as Replay
- * shows one, its positions marked between them (see fuzzer-workflow.js). */
+/** The draft's base request made anew. Its body is still read as it was opened. */
+function keepFuzzerBase(request) {
+  const charset = bodyCharset(state.fuzzerBaseRequest);
+  if (state.fuzzerBaseRequest && request.body_encoding === "base64") openedCharsets.set(request, charset);
+  state.fuzzerBaseRequest = request;
+}
+
+/** Puts a draft of plain ASCII into its charset once `shown` goes beyond it. */
+function fuzzerDraftForEdit(shown) {
+  if (!state.fuzzerBaseRequest || fuzzerBodyIsBinary()) return;
+  const raw = String(state.fuzzerRequestText || ""), boundary = /\r?\n\r?\n/.exec(raw);
+  const originals = (text) => String(text || "").replace(/§([^§]*)§|\$payload\$/g, "$1").replaceAll("§", "");
+  const base = { ...state.fuzzerBaseRequest, body: originals(state.fuzzerBaseRequest.body) };
+  const edited = messageForEdit(base, originals(splitRawHttpMessage(raw).body), originals(shown));
+  if (edited === base) return;
+  state.fuzzerBaseRequest = edited;
+  // The edit that comes with it brings the body.
+  if (boundary) state.fuzzerRequestText = raw.slice(0, boundary.index + boundary[0].length);
+}
+
+/** The Fuzzer draft as its editor shows it: a binary body as Replay shows one,
+ * its positions marked in it (see fuzzer-workflow.js). */
 function fuzzerShownText(text) {
   const raw = String(text ?? "");
   const boundary = fuzzerBodyIsBinary() ? /\r?\n\r?\n/.exec(raw) : null;
   if (!boundary) return raw;
   const start = boundary.index + boundary[0].length;
-  const shown = SniperFuzzerWorkflow.showBinaryBody(raw.slice(start));
+  const charset = bodyCharset(state.fuzzerBaseRequest);
+  const shown = SniperFuzzerWorkflow.showBinaryBody(raw.slice(start), charset ? (bytes) => charsetText(bytes, charset) : undefined);
   return shown === null ? raw : raw.slice(0, start) + shown;
 }
 
@@ -22381,7 +22536,8 @@ function fuzzerStoredText(text) {
   const boundary = fuzzerBodyIsBinary() ? /\r?\n\r?\n/.exec(raw) : null;
   if (!boundary || !fuzzerDraftShowsBytes()) return raw;
   const start = boundary.index + boundary[0].length;
-  return raw.slice(0, start) + SniperFuzzerWorkflow.storeBinaryBody(raw.slice(start));
+  const charset = bodyCharset(state.fuzzerBaseRequest);
+  return raw.slice(0, start) + SniperFuzzerWorkflow.storeBinaryBody(raw.slice(start), charset ? (text) => charsetBytes(text, charset) : undefined);
 }
 
 /** A template as the base request the workspace keeps, which must stay a
@@ -22601,7 +22757,7 @@ function setFuzzerTransport(scheme) {
     const current = fuzzerRequestAuthorityFromText(raw);
     const letGo = !state.fuzzerTarget && state.fuzzerTargetRequestText;
     const same = state.fuzzerTarget && fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(state.fuzzerTargetRequestText), current);
-    state.fuzzerBaseRequest = { ...(state.fuzzerBaseRequest || createDefaultEditableRequest()), scheme };
+    keepFuzzerBase({ ...(state.fuzzerBaseRequest || createDefaultEditableRequest()), scheme });
     // A previously inactive override must not revive when the scheme matches again.
     state.fuzzerTarget = same ? normalizeFuzzerTargetOverride(authorityToTargetState(current.host, scheme)) : null;
     state.fuzzerTargetRequestText = null;
@@ -22736,8 +22892,8 @@ function renderFuzzerSetup() {
   if (previewNotes) previewNotes.textContent = (model.warnings || []).join(" ");
   if (samples) {
     samples.innerHTML = (model.samples || []).map((sample) => {
-      // A binary body shows in bytes, as in the editor.
-      const text = buildEditableRawRequest(sample.request, false, { bytes: true });
+      // A binary body shows as in the editor.
+      const text = buildEditableRawRequest(sample.request, false, { bytes: true, opened: state.fuzzerBaseRequest });
       const preview = text.slice(0, 16384);
       return `<details class="fuzzer-request-sample"><summary>Template-expanded sample ${sample.index + 1} · ${escapeHtml(sample.effectiveTarget || destination || "")}${text.length > preview.length ? " (display truncated)" : ""}</summary><pre>${escapeHtml(preview)}</pre></details>`;
     }).join("") || (model.samplesOmitted ? "Samples omitted because the expanded requests exceed the local preview budget." : "Samples appear after adding at least one payload and one marker.");
@@ -23432,7 +23588,7 @@ function bindFuzzerTarget(text) {
   if (!beside) return;
   state.fuzzerTargetRequestText = `${beside.scheme}://${beside.host}`;
   if (state.fuzzerBaseRequest) {
-    state.fuzzerBaseRequest = { ...state.fuzzerBaseRequest, scheme: beside.scheme, host: beside.host };
+    keepFuzzerBase({ ...state.fuzzerBaseRequest, scheme: beside.scheme, host: beside.host });
   }
 }
 
@@ -23716,7 +23872,7 @@ async function runFuzzerAttack() {
       scheduleRefresh();
       return;
     }
-    state.fuzzerBaseRequest = fuzzerBaseRequestFor(template);
+    keepFuzzerBase(fuzzerBaseRequestFor(template));
     if (state.fuzzerTargetRequestText) bindFuzzerTarget(fuzzerReqText);
     state.fuzzerRequestText = fuzzerReqText;
     state.fuzzerPayloadsText = payloadsText;
@@ -24221,6 +24377,20 @@ function followSequenceStepEdit(step, host, text, previousText) {
   }
 }
 
+/** A step's request as its field shows it: a text in a charset of its own as
+ * that text. Any other body that is Base64 stays so. */
+function sequenceShownText(step, text) {
+  const charset = bodyCharset(step.request);
+  return charset ? rawRequestWithBinaryBody(text, charset) : text;
+}
+
+/** The inverse of `sequenceShownText`, where the step had the text `before`. */
+function sequenceStoredText(step, before, shown) {
+  step.request = messageForEdit(step.request, splitRawHttpMessage(before).body, shown);
+  const charset = bodyCharset(step.request);
+  return charset ? rawRequestWithBase64Body(shown, charset) : shown;
+}
+
 function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
   if (!state.editingSequence) return;
   const container = document.getElementById("sequenceStepsContainer");
@@ -24235,7 +24405,8 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
     const reqTextarea = card.querySelector(".step-request-text");
     if (reqTextarea) {
       const previousText = step.request_text ?? buildEditableRawRequest(step.request);
-      const text = step.binary_body_blocked ? reqTextarea.value : withLineEndingsOf(previousText, reqTextarea.value);
+      const text = step.binary_body_blocked ? reqTextarea.value
+        : sequenceStoredText(step, previousText, withLineEndingsOf(sequenceShownText(step, previousText), reqTextarea.value));
       if (!step.binary_body_blocked) step.request_text = text;
       const httpVersion = replayHttpVersionFromText(text);
       step.http_version = httpVersion || null;
@@ -24695,7 +24866,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         http_version: normalizeReplayHttpVersion(step.http_version || step.request?.http_version || "")
           || step.request?.http_version,
       };
-      const reqText = step.request_text ?? buildEditableRawRequest(requestForRender);
+      const reqText = sequenceShownText(step, step.request_text ?? buildEditableRawRequest(requestForRender));
       const requestError = (step.binary_body_blocked || requestErrorSteps.has(step.id)) && step.request_parse_error
         ? sequenceRequestErrorMessage(step, idx, step.request_parse_error)
         : "";
@@ -25495,10 +25666,12 @@ function interceptDraft(queue, record) {
 }
 
 function interceptForwardPayload(queue, record, { text, bytes, edited }) {
+  // A native textarea shows the body as it is kept.
+  const held = bytes ? messageForEdit(record[queue], record[queue].body, text) : record[queue];
   if (queue === "response") {
-    return { response: parseEditableRawResponse(text, record.response, record.method, { bytes }), edited };
+    return { response: parseEditableRawResponse(text, held, record.method, { bytes }), edited };
   }
-  const request = parseEditableRawRequest(text, record.request, true, { bytes });
+  const request = parseEditableRawRequest(text, held, true, { bytes });
   if (record.is_websocket && request.body) throw new Error("WebSocket upgrade requests must not include a request body.");
   return { request, edited };
 }
@@ -25539,7 +25712,7 @@ function buildEditableRawResponse(resp, { bytes = false } = {}) {
     for (const byte of new TextEncoder().encode(body)) binary += String.fromCharCode(byte);
     body = btoa(binary);
   }
-  if (bytes && (source.body_encoding === "base64" || binaryMime)) body = binaryBodyText(body) ?? body;
+  if (bytes && (source.body_encoding === "base64" || binaryMime)) body = binaryBodyText(body, bodyCharset(source)) ?? body;
   return text + body;
 }
 
@@ -25572,7 +25745,7 @@ function parseEditableRawResponse(text, original, requestMethod = "", { bytes = 
     headerNameEquals(h, "content-type") && /^application\/(?:(?:x-)?(?:protobuf|msgpack)|cbor|octet-stream|grpc(?:\+proto|\+json|-web(?:\+proto|\+json)?)?)(?:\s*;|\s*$)/i.test(String(h.value || "").trim()));
   const isText = (!original || original.body_encoding === "utf8") && !originalBinaryMime;
   const bodyEncoding = isText ? "utf8" : "base64";
-  const bodyText = bytes && bodyEncoding === "base64" ? binaryBodyBase64(body) : body;
+  const bodyText = bytes && bodyEncoding === "base64" ? binaryBodyBase64(body, bodyCharset(original)) : body;
   const bodyLength = editableResponseBodyLength(bodyText, bodyEncoding);
   if (responseMustNotIncludeBody(status, requestMethod) && bodyLength > 0) {
     throw new Error(`Response status ${status} must not include a body`);
@@ -31505,23 +31678,29 @@ function buildRawWebsocketResponse(session) {
   return headers ? `${statusLine}\n${headers}` : statusLine;
 }
 
+function isTextType(type) {
+  return /^\s*(?:text\/|application\/(?!grpc)(?:[\w.-]+\+)?(?:json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded)\b)/i.test(type || "");
+}
+
+/** The charset that the type of a text names, or an HTML or XML text itself. */
+function declaredCharset(type, bytes) {
+  let head = "";
+  if (/html|xml/i.test(type)) for (const byte of bytes.subarray(0, 1024)) head += String.fromCharCode(byte);
+  const named = /charset\s*=\s*["']?([\w.:-]+)/i;
+  return (named.exec(type) || named.exec(head) || /^<\?xml[^>]*\sencoding\s*=\s*["']([\w.:-]+)/i.exec(head))?.[1];
+}
+
 // A text that is not clean UTF-8 is kept as bytes. It is read here in the
 // charset that its type names, or its own <meta>, or else as UTF-8 with the
 // bad bytes marked. What is no text comes back as it was.
 function readableMessage(message) {
   const type = String(message?.content_type || "");
-  if (!message?.body_preview || message.body_encoding !== "base64"
-    || !/^\s*(?:text\/|application\/(?!grpc)(?:[\w.-]+\+)?(?:json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded)\b)/i.test(type)) {
-    return message;
-  }
+  if (!message?.body_preview || message.body_encoding !== "base64" || !isTextType(type)) return message;
   const bytes = base64ToBytes(message.body_preview);
   if (!bytes) return message;
-  let head = "";
-  if (/html|xml/i.test(type)) for (const byte of bytes.subarray(0, 1024)) head += String.fromCharCode(byte);
-  const named = /charset\s*=\s*["']?([\w.:-]+)/i;
   let decoder;
   try {
-    decoder = new TextDecoder((named.exec(type) || named.exec(head) || /^<\?xml[^>]*\sencoding\s*=\s*["']([\w.:-]+)/i.exec(head))?.[1]);
+    decoder = new TextDecoder(declaredCharset(type, bytes));
   } catch (_error) {
     decoder = new TextDecoder();
   }
@@ -31848,9 +32027,10 @@ function editableRequestFromRecord(record) {
   };
 }
 
-// `bytes` shows a Base64 body one character per byte, as Burp's Raw view does;
-// parse with the same option to turn the shown bytes back into Base64.
-function buildEditableRawRequest(request, binarySafe = false, { bytes = false } = {}) {
+// `bytes` shows a Base64 body in its charset, or one character per byte as Burp's
+// Raw view does; parse with the same option to turn it back into Base64. The
+// body is read as that of `opened`.
+function buildEditableRawRequest(request, binarySafe = false, { bytes = false, opened = request } = {}) {
   const source = request || {};
   const headers = normalizedHeaders(source.headers);
   if (!headers.some((header) => headerNameEquals(header, "host")) && source.host) {
@@ -31870,7 +32050,7 @@ function buildEditableRawRequest(request, binarySafe = false, { bytes = false } 
     body = btoa(binary);
     base64 = true;
   }
-  if (bytes && base64) body = binaryBodyText(body) ?? body;
+  if (bytes && base64) body = binaryBodyText(body, bodyCharset(opened)) ?? body;
   const rawHead = headerBlock ? `${head}\n${headerBlock}` : head;
   return body.length > 0 ? `${rawHead}\n\n${body}` : rawHead;
 }
@@ -31956,7 +32136,7 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
   const legacyBinary = binarySafe && normalizedHeaders(fallback?.headers).some(h =>
     headerNameEquals(h, "content-type") && /^application\/(?:(?:x-)?(?:protobuf|msgpack)|cbor|octet-stream|grpc(?:\+proto|\+json|-web(?:\+proto|\+json)?)?)(?:\s*;|\s*$)/i.test(String(h.value || "").trim()));
   const bodyEncoding = fallback?.body_encoding === "base64" || legacyBinary ? "base64" : "utf8";
-  if (bytes && bodyEncoding === "base64") body = binaryBodyBase64(body);
+  if (bytes && bodyEncoding === "base64") body = binaryBodyBase64(body, bodyCharset(fallback));
   const bodyLength = editableRequestBodyLength(body, bodyEncoding);
   const acceptedBodyLengths = [bodyLength];
   let contentLengthChanged = false;
@@ -36532,12 +36712,13 @@ async function loadInterceptForMenu(interceptId) {
 
 // An edit of a held request as Replay takes it.
 function interceptDraftForReplay({ text, bytes }, original) {
+  if (bytes) original = messageForEdit(original, original.body, text);
   const request = parseEditableRawRequest(text, original, true, { bytes });
   // Forward leaves it at the server it was going to, unless Host was edited.
   if (headerValue(request.headers, "host") === headerValue(original.headers, "host")) request.host = original.host;
   const requestText = request._normalizedRawText || text;
   // Replay keeps the draft of a binary body as Base64.
-  return { request, requestText: bytes && request.body_encoding === "base64" ? rawRequestWithBase64Body(requestText) : requestText };
+  return { request, requestText: bytes && request.body_encoding === "base64" ? rawRequestWithBase64Body(requestText, bodyCharset(original)) : requestText };
 }
 
 // Deliberately no sourceTransactionId: the id belongs to the intercept queue,

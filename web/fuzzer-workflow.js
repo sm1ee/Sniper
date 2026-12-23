@@ -357,25 +357,26 @@
   };
 
   /** A stored binary body as the editor shows it, or null when it is not
-   * Base64 around its positions. */
-  function showBinaryBody(body) {
+   * Base64 around its positions. `read` gives the text of bytes that are one. */
+  function showBinaryBody(body, read = bytes => bytes) {
     let parts;
     try {
       parts = binaryBodyParts(String(body ?? ""));
     } catch (_) {
       return null;
     }
-    const shown = value => value.replaceAll("\xa7", BYTE_A7).replace(/\$(?=payload)/g, BYTE_24);
+    const shown = value => read(value).replaceAll("\xa7", BYTE_A7).replace(/\$(?=payload)/g, BYTE_24);
     return parts.map(part => typeof part === "string" ? shown(part)
       : part.payload ? MARKER : `§${shown(part.original)}§`).join("");
   }
 
   /** The editor's text of a binary body, stored again. A character up to U+00FF
    * is that byte, BYTE_A7 is byte A7 and BYTE_24 is `$`; any other character can only have been
-   * typed, and goes as UTF-8. */
-  function storeBinaryBody(text) {
+   * typed, and goes as UTF-8. `write` is the inverse of `read`. */
+  function storeBinaryBody(text, write = null) {
     text = String(text ?? "");
     const piece = value => {
+      if (write) return btoa(write(value.replaceAll(BYTE_A7, "\xa7").replaceAll(BYTE_24, "$")));
       // Bytes alone, the usual case, go to btoa as they are: this runs on edits.
       if (!/[^\x00-\xff]/.test(value)) return btoa(value);
       let raw = "";

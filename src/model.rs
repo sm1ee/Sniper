@@ -214,6 +214,32 @@ impl EditableRequest {
             .map(|header| header.value.clone())
     }
 
+    /// The request with its body as the text that it is in the charset its type
+    /// names, which the editors of web/app.js show it in (`bodyCharset`). None
+    /// for UTF-8, and for what would not come back byte for byte.
+    pub(crate) fn text_in_charset(&self) -> Option<(Self, &'static encoding_rs::Encoding)> {
+        let kind = self.content_type().unwrap_or_default();
+        if self.body_encoding == BodyEncoding::Utf8 || !is_text_content_type(&kind) {
+            return None;
+        }
+        let bytes = self.try_body_bytes().ok()?;
+        let charset = charset_of(&kind, &bytes);
+        let text = charset.decode_without_bom_handling_and_without_replacement(&bytes)?;
+        if charset == encoding_rs::UTF_8 || bytes_in_charset(&text, charset) != bytes {
+            return None;
+        }
+        let mut request = self.clone();
+        request.body = text.into_owned();
+        request.body_encoding = BodyEncoding::Utf8;
+        Some((request, charset))
+    }
+
+    /// The inverse of `text_in_charset`.
+    pub(crate) fn put_in_charset(&mut self, charset: &'static encoding_rs::Encoding) {
+        self.body = STANDARD.encode(bytes_in_charset(&self.body, charset));
+        self.body_encoding = BodyEncoding::Base64;
+    }
+
     /// Whether the body is a form's `name=value` pairs. `curl -d` gives any body
     /// a form's type, and JSON is what it is given then as often.
     pub(crate) fn has_form_body(&self) -> bool {
@@ -386,15 +412,10 @@ impl MessageRecord {
         if self.body_encoding == BodyEncoding::Utf8 {
             return Some(Cow::Borrowed(&self.body_preview));
         }
-        static TEXT: LazyLock<Regex> = LazyLock::new(|| {
-            let kinds = r"json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded";
-            let text = format!(r"(?i)^\s*(?:text/|application/(?:[\w.-]+\+)?(?:{kinds})\b)");
-            Regex::new(&text).expect("a valid pattern")
-        });
         let kind = self.content_type.as_deref().unwrap_or_default();
         if self.is_still_compressed()
             || is_binary_body_content_type(Some(kind))
-            || !TEXT.is_match(kind)
+            || !is_text_content_type(kind)
         {
             return None;
         }
@@ -1180,6 +1201,30 @@ impl std::io::Write for LimitedVecWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+fn is_text_content_type(kind: &str) -> bool {
+    static TEXT: LazyLock<Regex> = LazyLock::new(|| {
+        let kinds = r"json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded";
+        let text = format!(r"(?i)^\s*(?:text/|application/(?:[\w.-]+\+)?(?:{kinds})\b)");
+        Regex::new(&text).expect("a valid pattern")
+    });
+    TEXT.is_match(kind)
+}
+
+/// `text` in `charset`. A character that it has not goes as UTF-8, as in the
+/// editors of web/app.js.
+fn bytes_in_charset(text: &str, charset: &'static encoding_rs::Encoding) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut buffer = [0; 4];
+    for character in text.chars() {
+        let character = &*character.encode_utf8(&mut buffer);
+        match charset.encode(character) {
+            (encoded, _, false) => bytes.extend_from_slice(&encoded),
+            _ => bytes.extend_from_slice(character.as_bytes()),
+        }
+    }
+    bytes
 }
 
 /// The charset that a type names, or that an HTML or XML text names of itself

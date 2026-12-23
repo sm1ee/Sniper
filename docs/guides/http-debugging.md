@@ -495,6 +495,11 @@ character per byte in Replay and Intercept, as Burp's Raw view shows it. Change
 **Import cURL**, in the empty Replay tab and the tab menu, reads `-F` forms. It
 does not read local files, so a part given as `@file` or `<file` stays empty.
 
+Text in a charset that `Content-Type` names, such as `text/plain; charset=euc-kr`,
+shows as text in Replay, Intercept, the Fuzzer and Sequence, and is sent in that
+charset. A character that the charset does not have is sent as UTF-8, and a
+message names it. A Fuzzer payload goes into such a body as UTF-8.
+
 `--host`, `--port` and `--scheme` on `replay open` and `replay update` change
 where the request goes without touching its `Host:` header. A request whose
 `Host:` is an IP address reaches another target over HTTP/1.1 only.

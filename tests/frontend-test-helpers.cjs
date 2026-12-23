@@ -40,7 +40,7 @@ function loadFunctions(names, globals = {}) {
   if (names.includes("visibleFuzzerResults")) names = [...new Set([...names, "fuzzerResultStatus"])];
   if (names.includes("readFuzzerWorkspace") || names.includes("resetSessionScopedUiState")) names = [...new Set([...names, "fuzzerDraftOptions"])];
   if (names.includes("renderSequencePanel") || names.includes("syncSequenceStepFromDom")) {
-    names = [...new Set([...names, "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
+    names = [...new Set([...names, "sequenceShownText", "sequenceStoredText", "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
       "followSequenceStepEdit", "urlTargetOfEdit", "requestUrlTarget"])];
   }
   if (names.includes("updateFuzzerRequestText")) {
@@ -92,7 +92,7 @@ function loadFunctions(names, globals = {}) {
   // A page in another charset is read as text by whatever shows a body.
   if (names.some(name => ["renderBody", "prettyFormat", "responseRenderModel", "copyMessageContentForRecord",
     "buildPacketMessagePresentation", "packetActionReason", "runPacketMenuAction"].includes(name))) {
-    names = [...new Set([...names, "readableMessage", "base64ToBytes"])];
+    names = [...new Set([...names, "readableMessage"])];
     context.TextDecoder ??= TextDecoder;
     context.Uint8Array ??= Uint8Array;
     context.atob ??= atob;
@@ -189,6 +189,23 @@ function loadFunctions(names, globals = {}) {
   const rawBodyCallers = ["buildEditableRawRequest", "parseEditableRawRequest", "buildEditableRawResponse", "parseEditableRawResponse"];
   if (names.some(name => rawBodyCallers.includes(name))) {
     names = [...new Set([...names, "binaryBodyText", "binaryBodyBase64"])];
+  }
+  // A Fuzzer draft's base made anew keeps the way its body is read.
+  if (names.some(name => ["bindFuzzerTarget", "setFuzzerTransport", "runFuzzerAttack", "renderFuzzer"].includes(name))) {
+    names = [...new Set([...names, ...["keepFuzzerBase", "fuzzerDraftForEdit", "fuzzerBodyIsBinary"].filter(name => !(name in globals))])];
+  }
+  // Whatever shows or takes a body asks which charset it is a text in.
+  if (names.some(name => ["readableMessage", "binaryBodyText", "binaryBodyBase64", "rawRequestWithBinaryBody", "sequenceShownText",
+    "fuzzerShownText", "fuzzerStoredText", "keepFuzzerBase", "forwardSelectedIntercept", "forwardSelectedResponseIntercept"].includes(name))) {
+    names = [...new Set([...names, "binaryBodyText", "binaryBodyBase64", ...["charsetTable", "bodyCharset", "charsetOfBody", "charsetSequenceAt",
+      "charsetText", "charsetBytes", "messageForEdit", "isTextType", "declaredCharset", "base64ToBytes", "splitRawHttpMessage", "headerValue",
+      "normalizedHeaders", "headerNameEquals"].filter(name => !(name in globals))])];
+    context.charsetTables = new Map();
+    context.openedCharsets = new WeakMap();
+    context.TextDecoder ??= TextDecoder;
+    context.TextEncoder ??= TextEncoder;
+    context.atob ??= atob;
+    context.btoa ??= btoa;
   }
   // Rows that come in above the list, and a reload of it, keep the place in it.
   if (names.includes("mergeHistoryItems")) {
