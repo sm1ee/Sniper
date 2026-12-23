@@ -34,6 +34,11 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "replayTabBodyIsBinary", "replayDraftFromEditor", "replayDraftShown",
       "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "binaryBodyText", "binaryBodyBase64"])];
   }
+  // A refused save of the Replace rules reads them again.
+  if (names.some(name => ["saveMatchReplaceRules", "saveMatchReplaceSwitch"].includes(name))) {
+    names = [...new Set([...names, "adoptNewerMatchReplaceRules"])];
+  }
+  if (names.includes("connectEvents")) names = [...new Set([...names, "followMatchReplaceChange"])];
   if (names.includes("parseCurlCommand")) names = [...new Set([...names, "parseCurlFormField"])];
   // The Fuzzer editor shows a binary body as bytes and keeps the draft in Base64.
   const fuzzerBodyCallers = ["renderFuzzer", "fuzzerRequestTextForAction", "markFuzzerPosition", "markFuzzerEditorSelection",

@@ -30,6 +30,7 @@ function fixture(rules = [rule()], pending = false) {
   const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor',
     'createNewMatchReplaceRule', 'updateMatchReplaceSaveState', 'matchReplaceRuleUnsaved', 'untouchedNewMatchReplaceRule',
     'saveMatchReplaceSwitch', 'saveMatchReplaceRules', 'loadMatchReplaceRules', 'jsonArray',
+    'followMatchReplaceChange',
     ...helpers.filter(name => appSource.includes(`function ${name}(`))], {
     state, els, TextEncoder, workspaceStateGeneration: 0,
     HTTP_COLOR_TAG_OPTIONS: new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']),
@@ -424,4 +425,68 @@ test('an explicit foreign session save response never adopts into the current ed
   const before = plain(f.state.matchReplaceRules), saving = f.c.saveMatchReplaceRules({ sessionId: 'session-other' });
   f.respond(0, [rule({ id: 'foreign' })]); assert.equal(await saving, false);
   assert.deepEqual(plain(f.state.matchReplaceRules), before); assert.equal(f.state.matchReplaceSavedRules[0].id, 'rule-a');
+});
+
+// The rules as the server has them, once sniper-cli has added one.
+const refuse = (f, i) => f.requests[i].resolve({ ok: false, status: 409 });
+test('a save names the rules it started from, and those of its own saves under way', async () => {
+  const f = fixture(['a', 'b'].map(id => rule({ id })), true); f.edit('AnnotationNote', 'draft');
+  const read = plain(f.state.matchReplaceSavedRules);
+  f.on('a', false); f.on('b', false);
+  assert.deepEqual(f.requests[0].body.expected_rules, [read]);
+  assert.deepEqual(f.requests[1].body.expected_rules, [read, f.requests[0].body.rules]);
+  f.respond(0); await tick(); f.respond(1); await tick();
+  f.on('a', true);
+  assert.deepEqual(f.requests[2].body.expected_rules, [f.requests[1].body.rules], 'a settled save is not named any more');
+});
+test('a refused Save reads the rules again and keeps the edit', async () => {
+  const f = fixture(['a', 'b'].map(id => rule({ id })), true); f.edit('Replace', 'mine');
+  const saving = f.c.saveMatchReplaceRules(); refuse(f, 0); await tick();
+  assert.equal(f.requests.length, 2); assert.equal(f.requests[1].options, undefined, 'a read, no second save');
+  const newer = [rule({ id: 'a', search: 'cli.example.com' }), rule({ id: 'c' })];
+  f.respond(1, newer); assert.equal(await saving, false);
+  assert.deepEqual(plain(f.state.matchReplaceSavedRules), newer);
+  assert.deepEqual(plain(f.c.matchReplaceRulesPayload(f.state.matchReplaceRules)),
+    [{ ...newer[0], replace: 'mine' }, newer[1]], 'the edited field is mine, the rest is theirs');
+  assert.equal(f.state.matchReplaceDirty, true); assert.equal(f.toasts.length, 1);
+  const again = f.c.saveMatchReplaceRules(); assert.deepEqual(f.requests[2].body.expected_rules, [newer]);
+  f.respond(2); assert.equal(await again, true); assert.equal(f.state.matchReplaceDirty, false);
+});
+test('a rule that is new here, or edited here and deleted there, stays as unsaved', async () => {
+  const f = fixture([rule({ id: 'a' })], true); f.edit('Replace', 'mine');
+  f.c.createNewMatchReplaceRule(); f.edit('Search', 'new.example.com');
+  const saving = f.c.saveMatchReplaceRules(); refuse(f, 0); await tick(); f.respond(1, [rule({ id: 'c' })]);
+  assert.equal(await saving, false);
+  assert.deepEqual(plain(f.state.matchReplaceRules.map(r => r.id)), ['new-rule', 'a', 'c']);
+  assert.equal(f.state.selectedMatchReplaceRuleId, 'new-rule'); assert.equal(f.state.matchReplaceDirty, true);
+});
+test('two switches refused over newer rules read them once and stay as set', async () => {
+  const f = fixture(['a', 'b'].map(id => rule({ id })), true); f.edit('AnnotationNote', 'draft');
+  f.on('a', false); f.on('b', false); refuse(f, 0); await tick(); refuse(f, 1); await tick();
+  const newer = ['a', 'b', 'c'].map(id => rule({ id }));
+  for (let i = 2; i < f.requests.length; i++) f.respond(i, newer);
+  await tick(); await tick();
+  assert.deepEqual(f.state.matchReplaceSavedRules.map(r => r.id), ['a', 'b', 'c']);
+  assert.deepEqual(plain(f.state.matchReplaceRules.map(r => [r.id, r.enabled])), [['a', false], ['b', false], ['c', true]]);
+  assert.equal(f.toasts.length, 1); assert.equal(f.state.matchReplaceDirty, true);
+  f.on('c', false); const last = f.requests.at(-1).body;
+  assert.deepEqual(last.rules.map(r => r.id), ['a', 'b', 'c'], 'a later switch goes by the newer rules');
+});
+test('a refusal that is not about the rules says its own reason', async () => {
+  const f = fixture(undefined, true); f.edit('Replace', 'mine');
+  const saving = f.c.saveMatchReplaceRules(); refuse(f, 0); await tick(); f.respond(1);
+  await assert.rejects(saving, /synthetic save failure/); assert.equal(f.state.matchReplaceRules[0].replace, 'mine');
+});
+test('Replace on screen follows rules saved elsewhere, but not over a new rule', async () => {
+  const f = fixture([rule()], true); const event = title => ({ data: JSON.stringify({ id: 'e', source: 'match_replace', title }) });
+  f.state.activeTool = 'proxy'; f.state.activeProxyTab = 'http-history';
+  f.c.followMatchReplaceChange(event('Rules updated')); assert.equal(f.requests.length, 0, 'not on screen');
+  f.state.activeProxyTab = 'replace';
+  f.c.followMatchReplaceChange(event('Rules applied')); assert.equal(f.requests.length, 0, 'logged for each request a rule changes');
+  f.c.followMatchReplaceChange(event('Rules updated')); f.respond(0, [rule(), rule({ id: 'c' })]); await tick();
+  assert.deepEqual(f.state.matchReplaceRules.map(r => r.id), ['rule-a', 'c']);
+  // New rule is clicked while the rules are being read.
+  f.c.followMatchReplaceChange(event('Rules updated')); f.c.createNewMatchReplaceRule(); f.respond(1, [rule()]); await tick();
+  assert.equal(f.state.matchReplaceRules[0].id, 'new-rule');
+  f.c.followMatchReplaceChange(event('Rules updated')); assert.equal(f.requests.length, 2);
 });

@@ -8782,6 +8782,7 @@ async function loadMatchReplaceRules() {
   const owner = getMatchReplaceSaveOwner();
   const saveToken = state.matchReplaceSaveToken || 0;
   const acknowledgedToken = owner.acknowledgedToken;
+  const draftVersion = state.matchReplaceDraftVersion || 0;
   if (owner.pendingWriteCount) return;
   if (state.matchReplaceDirty && state.matchReplaceEditorSessionId === sessionId) {
     return;
@@ -8790,7 +8791,8 @@ async function loadMatchReplaceRules() {
   await requireOkResponse(response, "Failed to load match-replace rules.");
   const rules = jsonArray(await response.json());
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration
-    || saveToken !== (state.matchReplaceSaveToken || 0) || acknowledgedToken !== owner.acknowledgedToken) {
+    || saveToken !== (state.matchReplaceSaveToken || 0) || acknowledgedToken !== owner.acknowledgedToken
+    || draftVersion !== (state.matchReplaceDraftVersion || 0)) {
     return;
   }
   if (state.matchReplaceDirty && state.matchReplaceEditorSessionId === sessionId) {
@@ -8804,6 +8806,46 @@ async function loadMatchReplaceRules() {
   state.matchReplaceDirty = false;
   state.matchReplaceEditorSessionId = sessionId;
   renderMatchReplaceRules();
+}
+
+// sniper-cli, an agent or another window saved rules while Replace shows them.
+// An edit or a new rule here stays: its save is refused, and reads them then.
+function followMatchReplaceChange(event) {
+  if (state.activeTool !== "proxy" || state.activeProxyTab !== "replace") return;
+  // "Rules applied" has the same source, for each request a rule changes.
+  if (!String(event.data).includes('"Rules updated"') || untouchedNewMatchReplaceRule()) return;
+  loadMatchReplaceRules().catch((error) => console.error(error));
+}
+
+// After a refused save: reads the rules again, puts what is not saved yet on top
+// and says so. False where the refusal had another reason than newer rules.
+async function adoptNewerMatchReplaceRules(response, write) {
+  if (response.status !== 409 || !matchReplaceWriteIsCurrent(write)) return false;
+  const read = await fetch(sessionQueryPath("/api/match-replace", write.owner.sessionId));
+  if (!read.ok) return false;
+  const rules = jsonArray(await read.json());
+  // Another refused save of this window has read them already.
+  if (!matchReplaceWriteIsCurrent(write)) return true;
+  const before = state.matchReplaceSavedRules;
+  if (JSON.stringify(rules) === JSON.stringify(before)) return false;
+  const edits = state.matchReplaceRules.filter((rule) => matchReplaceRuleUnsaved(rule, before));
+  const merged = rules.map((rule) => {
+    const edit = edits.find((item) => item.id === rule.id) || {};
+    const saved = before.find((item) => item.id === rule.id) || {};
+    return { ...rule, ...Object.fromEntries(Object.entries(edit)
+      .filter(([field, value]) => (value ?? null) !== (saved[field] ?? null))) };
+  });
+  state.matchReplaceRules = [...edits.filter((edit) => !rules.some((rule) => rule.id === edit.id)), ...merged];
+  state.matchReplaceSavedRules = rules;
+  // A later switch must not go by the list that the refused saves were made of.
+  state.matchReplaceSaveOwner = null;
+  state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
+  state.matchReplaceDirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
+  state.matchReplaceEditorSessionId = write.owner.sessionId;
+  if (!getSelectedMatchReplaceRule()) state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
+  renderMatchReplaceRules();
+  showToast("The rules changed elsewhere, so nothing was saved. Review them and try again.", "error", 7000);
+  return true;
 }
 
 async function saveMatchReplaceRules(options = {}) {
@@ -8824,8 +8866,9 @@ async function saveMatchReplaceRules(options = {}) {
     const response = await fetch(sessionWritePath("/api/match-replace", sessionId, options), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId, rules: payload }),
+      body: JSON.stringify({ session_id: sessionId, rules: payload, expected_rules: write.expected }),
     });
+    if (sessionId === currentSessionId() && await adoptNewerMatchReplaceRules(response, write)) return false;
     await requireOkResponse(response, "Failed to save match-replace rules.");
     const rules = jsonArray(await response.json());
     if (sessionId !== currentSessionId() || !matchReplaceWriteIsCurrent(write)) return false;
@@ -9322,6 +9365,7 @@ function connectEvents() {
     if (eventSessionId !== currentSessionId()) {
       return;
     }
+    followMatchReplaceChange(event);
     if (state.activeTool === "logger") {
       if (!applyEventLogEvent(event)) {
         loadEventLog().catch((error) => console.error(error));
@@ -20302,7 +20346,7 @@ function getMatchReplaceSaveOwner() {
   if (current?.sessionId === currentSessionId() && current.generation === workspaceStateGeneration) return current;
   return state.matchReplaceSaveOwner = {
     sessionId: currentSessionId(), generation: workspaceStateGeneration,
-    pendingWriteCount: 0, acknowledgedToken: 0, rules: null, activity: [],
+    pendingWriteCount: 0, acknowledgedToken: 0, rules: null, activity: [], sent: [],
   };
 }
 
@@ -20323,7 +20367,11 @@ function beginMatchReplaceWrite(rules) {
     }
   });
   owner.pendingWriteCount += 1;
-  return { owner, token };
+  // The server refuses a save over any other list than these: the one read last,
+  // and those that this window's own saves under way may have put there.
+  const expected = [state.matchReplaceSavedRules, ...owner.sent];
+  owner.sent.push(rules);
+  return { owner, token, expected };
 }
 
 function matchReplaceWriteIsCurrent(write) {
@@ -20345,6 +20393,7 @@ function finishMatchReplaceWrite(write, rules) {
     else if (write.token > activity.lastOffToken) activity.on -= 1;
   });
   write.owner.pendingWriteCount -= 1;
+  write.owner.sent = write.owner.sent.filter((sent) => sent !== rules);
   if (!write.owner.pendingWriteCount) {
     write.owner.rules = null;
     write.owner.activity = [];
@@ -20502,8 +20551,9 @@ async function saveMatchReplaceSwitch(ruleId, enabled) {
     const response = await fetch(sessionWritePath("/api/match-replace", owner.sessionId), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ session_id: owner.sessionId, rules: payload }),
+      body: JSON.stringify({ session_id: owner.sessionId, rules: payload, expected_rules: write.expected }),
     });
+    if (await adoptNewerMatchReplaceRules(response, write)) return false;
     await requireOkResponse(response, "Failed to save match-replace rules.");
     const rules = jsonArray(await response.json());
     if (!matchReplaceWriteIsCurrent(write)) return false;

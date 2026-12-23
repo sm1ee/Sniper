@@ -6059,10 +6059,24 @@ async fn list_match_replace_rules(
     Json(session.match_replace.snapshot().await).into_response()
 }
 
+/// The rules to save, and the lists they may take the place of: the one a window
+/// read, and those of its own saves that are under way. A writer that names none,
+/// as sniper-cli, replaces whatever is there.
+#[derive(Deserialize)]
+struct MatchReplaceRulesUpdate {
+    #[serde(flatten)]
+    payload: MatchReplaceRulesPayload,
+    #[serde(default)]
+    expected_rules: Option<Vec<Vec<MatchReplaceRule>>>,
+}
+
 async fn update_match_replace_rules(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SessionWriteQuery>,
-    Json(payload): Json<MatchReplaceRulesPayload>,
+    Json(MatchReplaceRulesUpdate {
+        payload,
+        expected_rules,
+    }): Json<MatchReplaceRulesUpdate>,
 ) -> Response {
     let (target_session_id, session_id_is_explicit) = ok_or_return!(reconcile_write_session_id(
         query.session_id,
@@ -6088,6 +6102,19 @@ async fn update_match_replace_rules(
     );
     let _mutation_guard = session.mutation_guard().await;
     let previous_rules = session.match_replace.snapshot().await;
+    if let Some(expected) = expected_rules {
+        let current = serde_json::to_value(&previous_rules).ok();
+        if !expected
+            .iter()
+            .any(|rules| serde_json::to_value(rules).ok() == current)
+        {
+            return (
+                StatusCode::CONFLICT,
+                "The rules changed. Read them again before saving.",
+            )
+                .into_response();
+        }
+    }
     let previous_events = session
         .event_log
         .snapshot(Some(state.config.max_entries))
@@ -15028,22 +15055,25 @@ mod tests {
                 session_id: Some(Uuid::new_v4()),
                 expected_active_session_id: None,
             }),
-            Json(MatchReplaceRulesPayload {
-                session_id: None,
-                rules: vec![MatchReplaceRule {
-                    annotation_only_enabled: None,
-                    annotation_note: None,
-                    annotation_color: None,
-                    id: Uuid::new_v4(),
-                    enabled: true,
-                    description: "invalid regex".to_string(),
-                    scope: MatchReplaceScope::Request,
-                    target: MatchReplaceTarget::Path,
-                    search: "(".to_string(),
-                    replace: "x".to_string(),
-                    regex: true,
-                    case_sensitive: true,
-                }],
+            Json(super::MatchReplaceRulesUpdate {
+                expected_rules: None,
+                payload: MatchReplaceRulesPayload {
+                    session_id: None,
+                    rules: vec![MatchReplaceRule {
+                        annotation_only_enabled: None,
+                        annotation_note: None,
+                        annotation_color: None,
+                        id: Uuid::new_v4(),
+                        enabled: true,
+                        description: "invalid regex".to_string(),
+                        scope: MatchReplaceScope::Request,
+                        target: MatchReplaceTarget::Path,
+                        search: "(".to_string(),
+                        replace: "x".to_string(),
+                        regex: true,
+                        case_sensitive: true,
+                    }],
+                },
             }),
         )
         .await;
@@ -19026,9 +19056,12 @@ mod tests {
         let match_response = super::update_match_replace_rules(
             State(state.clone()),
             Query(stale_query.clone()),
-            Json(MatchReplaceRulesPayload {
-                session_id: None,
-                rules: vec![match_rule],
+            Json(super::MatchReplaceRulesUpdate {
+                expected_rules: None,
+                payload: MatchReplaceRulesPayload {
+                    session_id: None,
+                    rules: vec![match_rule],
+                },
             }),
         )
         .await;
@@ -23380,9 +23413,12 @@ mod tests {
                 session_id: Some(inactive_id),
                 expected_active_session_id: None,
             }),
-            Json(MatchReplaceRulesPayload {
-                session_id: None,
-                rules: vec![match_rule.clone()],
+            Json(super::MatchReplaceRulesUpdate {
+                expected_rules: None,
+                payload: MatchReplaceRulesPayload {
+                    session_id: None,
+                    rules: vec![match_rule.clone()],
+                },
             }),
         )
         .await;
@@ -23524,6 +23560,65 @@ mod tests {
         assert_eq!(active.scanner.list(Some(10)).await.len(), 1);
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn rules_saved_over_newer_ones_are_refused() {
+        let (state, path) = test_state("match-replace-stale");
+        let session = state.session().await;
+        let rule = |search: &str| {
+            serde_json::json!({
+                "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+                "target": "body", "search": search, "replace": "x", "regex": false,
+                "case_sensitive": false,
+            })
+        };
+        let save = |body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let response = super::update_match_replace_rules(
+                    State(state),
+                    Query(super::SessionWriteQuery {
+                        session_id: None,
+                        expected_active_session_id: None,
+                    }),
+                    Json(serde_json::from_value(body).unwrap()),
+                )
+                .await;
+                response.status()
+            }
+        };
+        let searches = || async {
+            let rules = session.match_replace.snapshot().await;
+            rules
+                .into_iter()
+                .map(|rule| rule.search)
+                .collect::<Vec<_>>()
+        };
+        let (a, b, c) = (rule("a"), rule("b"), rule("c"));
+
+        // A window read A, then sniper-cli, which names no list, added B.
+        assert_eq!(
+            save(serde_json::json!({ "rules": [a] })).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            save(serde_json::json!({ "rules": [a, b] })).await,
+            StatusCode::OK
+        );
+        let events = session.event_log.snapshot(None).await.len();
+        let stale = serde_json::json!({ "rules": [a, c], "expected_rules": [[a]] });
+        assert_eq!(save(stale).await, StatusCode::CONFLICT);
+        assert_eq!(searches().await, ["a", "b"]);
+        assert_eq!(session.event_log.snapshot(None).await.len(), events);
+
+        // One of the lists it names is enough: a window's own save under way may
+        // have come first or not.
+        let fresh = serde_json::json!({ "rules": [a, b, c], "expected_rules": [[a], [a, b]] });
+        assert_eq!(save(fresh).await, StatusCode::OK);
+        assert_eq!(searches().await, ["a", "b", "c"]);
+
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[tokio::test]
@@ -23896,9 +23991,12 @@ mod tests {
                 session_id: None,
                 expected_active_session_id: None,
             }),
-            Json(MatchReplaceRulesPayload {
-                session_id: Some(inactive_id),
-                rules: vec![match_rule.clone()],
+            Json(super::MatchReplaceRulesUpdate {
+                expected_rules: None,
+                payload: MatchReplaceRulesPayload {
+                    session_id: Some(inactive_id),
+                    rules: vec![match_rule.clone()],
+                },
             }),
         )
         .await;
@@ -23922,9 +24020,12 @@ mod tests {
                 session_id: Some(active_id),
                 expected_active_session_id: None,
             }),
-            Json(MatchReplaceRulesPayload {
-                session_id: Some(inactive_id),
-                rules: Vec::new(),
+            Json(super::MatchReplaceRulesUpdate {
+                expected_rules: None,
+                payload: MatchReplaceRulesPayload {
+                    session_id: Some(inactive_id),
+                    rules: Vec::new(),
+                },
             }),
         )
         .await;
