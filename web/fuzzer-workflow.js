@@ -113,6 +113,9 @@
     }
   }
 
+  // The target may hold spaces, as the request is sent as it is written.
+  const REQUEST_LINE = /^(\S+[ \t]+)(\S.*?)(?:[ \t]+HTTP\/[\d.]+)?$/i;
+
   function candidates(raw, { bodyEncoding = "utf8", previewTruncated = false } = {}) {
     raw = String(raw ?? "");
     const output = [];
@@ -120,13 +123,13 @@
     // locates spans in the original string; it does not construct an HTTP model.
     const firstLineEnd = raw.search(/[\r\n]/);
     const firstLine = raw.slice(0, firstLineEnd === -1 ? raw.length : firstLineEnd);
-    const target = /^\S+[\t ]+(\S+)/.exec(firstLine);
+    const [, before, target] = REQUEST_LINE.exec(firstLine) || [];
     if (target) {
-      const targetStart = target[0].length - target[1].length;
-      const question = target[1].indexOf("?");
-      const fragment = target[1].indexOf("#");
+      const targetStart = before.length;
+      const question = target.indexOf("?");
+      const fragment = target.indexOf("#");
       if (question !== -1 && (fragment === -1 || question < fragment)) {
-        addValueCandidates(raw, targetStart + question + 1, targetStart + (fragment === -1 ? target[1].length : fragment), "query", output);
+        addValueCandidates(raw, targetStart + question + 1, targetStart + (fragment === -1 ? target.length : fragment), "query", output);
       }
     }
     const boundary = /\r?\n\r?\n/.exec(raw);
@@ -187,11 +190,11 @@
       const offset = line.index, text = line[0];
       if (first) {
         first = false;
-        const request = /^(\S+)([ \t]+)(\S+)/.exec(text);
+        const request = REQUEST_LINE.exec(text);
         if (!request) continue;
-        spans.push([offset, offset + request[1].length]);
-        const start = offset + request[1].length + request[2].length;
-        const target = request[3], absolute = /^https?:\/\//i.exec(target);
+        spans.push([offset, offset + request[1].trimEnd().length]);
+        const start = offset + request[1].length;
+        const target = request[2], absolute = /^https?:\/\//i.exec(target);
         if (absolute) {
           const authorityStart = start + absolute[0].length;
           const pathIndex = target.slice(absolute[0].length).search(/[/?]/);

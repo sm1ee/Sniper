@@ -5,7 +5,7 @@ const { loadFunctions } = require('./frontend-test-helpers.cjs');
 const context = loadFunctions([
   'parseEditableRawRequest', 'buildEditableRawRequest', 'splitRawHttpMessage', 'parseReplayHttpVersionToken',
   'normalizeReplayHttpVersion', 'headerValue', 'headerNameEquals', 'normalizedHeaders',
-  'editableRequestBodyLength', 'validateRawHttpBodyFraming',
+  'editableRequestBodyLength', 'validateRawHttpBodyFraming', 'replayHttpVersionFromText', 'rawRequestWithContentLength',
   'httpRequestAuthoritiesEquivalent', 'normalizeHttpRequestAuthority',
   'authorityToTargetState', 'stripIpv6Brackets', 'normalizePortValue', 'defaultHttpPortForScheme',
 ], { URL, TextEncoder, document: { getElementById: () => null } });
@@ -91,4 +91,12 @@ test('chunks typed in the editor end in CRLF, and those that came in keep their 
 test('* is a target, and CONNECT is none for Replay', () => {
   assert.equal(parse('*', 'example.com', 'OPTIONS').path, '*');
   assert.throws(() => parse('example.com:443', 'example.com', 'CONNECT'), /not supported by Replay/);
+});
+
+// The Fuzzer and Sequence ask the text for it.
+test('the version is read after any target', () => {
+  for (const target of ['/a b', '/a?t={{ token }}', '/?q=§hello world§', '/a', '/a HTTP/1.1 b']) {
+    assert.equal(context.replayHttpVersionFromText(`GET ${target} HTTP/1.0\nHost: example.com`), 'HTTP/1.0', target);
+  }
+  for (const line of ['GET /a b', 'GET /a', 'GET HTTP/1.1']) assert.equal(context.replayHttpVersionFromText(line), '', line);
 });

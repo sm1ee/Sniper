@@ -20190,7 +20190,7 @@ function normalizeReplayHttpVersionMode(value) {
 
 function replayHttpVersionFromText(text) {
   const firstLine = (text || "").split(/\r?\n/)[0] || "";
-  const match = firstLine.match(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+\s+\S+\s+(HTTP\/[0-9.]+)$/i);
+  const match = firstLine.match(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+\s.*\s(HTTP\/[0-9.]+)$/i);
   return normalizeReplayHttpVersion(match ? match[1] : "");
 }
 
@@ -37858,7 +37858,7 @@ function requestTextWithMethod(text, method) {
   const renamed = () => String(text ?? "").replace(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+(\s)/, `${method}$1`);
   const { head, body } = splitRawHttpMessage(text);
   const [requestLine, ...headers] = head.split("\n");
-  const line = requestLine.match(/^(\S+)(\s+)(\S+)(.*)$/);
+  const line = requestLine.match(/^(\S+)(\s+)(\S.*?)((?:\s+HTTP\/[0-9.]+)?)$/i);
   if (!line) return renamed();
   const [, current, gap, target, version] = line;
   const content = body.replace(/[\r\n]+$/, "");

@@ -487,3 +487,16 @@ test('targeted legacy removal cannot join payload-token fragments into a new pos
   const at = raw.indexOf('$payload$');
   assert.throws(() => workflow.removeRequestSelection(raw, at, at + 9), /expose another position/);
 });
+
+test("a target with a space can be marked, and its marks taken away", () => {
+  const raw = "GET /?q=a b HTTP/1.1\nHost: example.com";
+  const at = raw.indexOf("a b");
+  const marked = workflow.markRequestSelection(raw, at, at + 3);
+  const text = typeof marked === "string" ? marked : marked.text;
+  assert.equal(text, "GET /?q=§a b§ HTTP/1.1\nHost: example.com");
+  assert.equal(workflow.clearRequestPositions(text), raw);
+  assert.equal(workflow.removeRequestSelection(text, at + 2, at + 2).text, raw);
+  assert.equal(workflow.clearRequestPositions("GET /?q=§a§ b&z=§c§ d HTTP/1.1\n"), "GET /?q=a b&z=c d HTTP/1.1\n");
+  assert.throws(() => workflow.markRequestSelection(raw, at, raw.indexOf("HTTP") + 2), /one request field/);
+  assert.deepEqual(workflow.candidates(raw).map(({ start, end }) => raw.slice(start, end)), ["a b"]);
+});
