@@ -37,6 +37,8 @@ enum Reply {
         hold_open: bool,
     },
     Redirect(u16),
+    /// How a route of Sniper refuses: one line of plain text.
+    Refusal(u16, &'static str),
     Disconnect,
 }
 
@@ -127,6 +129,10 @@ impl Fixture {
                 } else {
                     reply.clone()
                 };
+                let kind = match response {
+                    Reply::Refusal(..) => "text/plain; charset=utf-8",
+                    _ => "application/json",
+                };
                 let (status, body, location, incomplete, hold_open) = match response {
                     Reply::Http { status, body } => (status, body, String::new(), false, false),
                     Reply::IncompleteHttp {
@@ -141,11 +147,14 @@ impl Fixture {
                         false,
                         false,
                     ),
+                    Reply::Refusal(status, reason) => {
+                        (status, reason.to_owned(), String::new(), false, false)
+                    }
                     // The mutation was recorded, but no acknowledgement arrived.
                     Reply::Disconnect => continue,
                 };
                 let response = format!(
-                    "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{location}Connection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Fixture\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{location}Connection: close\r\n\r\n{body}",
                     body.len() + usize::from(incomplete) * 100
                 );
                 // Response loss is allowed to close the client socket early.
@@ -513,6 +522,27 @@ async fn actual_write_status_wins_over_server_diagnostic_words() {
                 }
                 assert_eq!(results[0], results[1]);
             }
+        }
+    }
+}
+
+// "cannot delete the active session" reached nobody but a person with curl.
+#[tokio::test]
+async fn a_refused_write_says_why_and_stays_unknown() {
+    const WHY: &str = "cannot delete the active session, says the CONFIRMATION_REQUIRED route";
+    for operation in OPERATIONS {
+        for call in [false, true] {
+            let fixture = Fixture::new(Reply::Refusal(409, WHY)).await;
+            let result = fixture.run(operation, SESSION, call).await;
+            assert_failure(&result, operation);
+            assert_eq!(result.0, 5);
+            assert_eq!(result.1["error"]["code"], "HTTP_STATUS_ERROR");
+            assert_eq!(result.1["error"]["details"]["outcome"], "unknown");
+            assert_eq!(
+                result.1["error"]["message"],
+                format!("Session metadata write failed (409 Conflict): {WHY}; mutation outcome is unknown")
+            );
+            fixture.assert_single_write(operation);
         }
     }
 }

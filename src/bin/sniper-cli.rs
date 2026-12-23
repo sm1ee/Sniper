@@ -3958,7 +3958,8 @@ impl ApiClient {
         let status = response.status();
         if !status.is_success() {
             if self.session_metadata_write_errors {
-                return Err(SessionMetadataHttpStatusError { status }.into());
+                let refusal = read_refusal(response).await;
+                return Err(SessionMetadataHttpStatusError { status, refusal }.into());
             }
             let message = response.text().await.unwrap_or_else(|_| String::new());
             let detail = api_failure_detail(status, message);
@@ -4011,7 +4012,8 @@ impl ApiClient {
             if self.session_metadata_write_errors {
                 // A sent mutation's status cannot be reclassified by untrusted
                 // diagnostics, nor depend on a complete or timely error body.
-                return Err(SessionMetadataHttpStatusError { status }.into());
+                let refusal = read_refusal(response).await;
+                return Err(SessionMetadataHttpStatusError { status, refusal }.into());
             }
             let message = response.text().await.unwrap_or_else(|_| String::new());
             let detail = api_failure_detail(status, message);
@@ -19450,15 +19452,17 @@ impl std::error::Error for ReadRequestError {}
 #[derive(Debug)]
 struct SessionMetadataHttpStatusError {
     status: StatusCode,
+    /// As in `ReadHttpStatusError`: for the person alone.
+    refusal: Option<String>,
 }
 
 impl fmt::Display for SessionMetadataHttpStatusError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "Session metadata write failed ({}); mutation outcome is unknown",
-            self.status
-        )
+        write!(formatter, "Session metadata write failed ({})", self.status)?;
+        if let Some(refusal) = &self.refusal {
+            write!(formatter, ": {refusal}")?;
+        }
+        formatter.write_str("; mutation outcome is unknown")
     }
 }
 
@@ -25782,8 +25786,11 @@ mod tests {
     fn session_metadata_status_errors_ignore_misleading_outer_context() {
         for status in [303, 400, 409, 503] {
             let status = reqwest::StatusCode::from_u16(status).unwrap();
-            let typed = anyhow::Error::new(super::SessionMetadataHttpStatusError { status })
-                .context(
+            let typed = anyhow::Error::new(super::SessionMetadataHttpStatusError {
+                status,
+                refusal: None,
+            })
+            .context(
                 "synthetic-private-diagnostic requires --dry-run or --yes failed (599 Synthetic)",
             );
             for operation in [
@@ -28085,7 +28092,10 @@ mod tests {
             );
         }
         let status = reqwest::StatusCode::CONFLICT;
-        let error = anyhow::Error::new(super::SessionMetadataHttpStatusError { status });
+        let error = anyhow::Error::new(super::SessionMetadataHttpStatusError {
+            status,
+            refusal: None,
+        });
         let hint = cli_error_payload("session.switch", &error).hint.unwrap();
         assert!(hint.contains("--force"), "{hint}");
     }

@@ -45,9 +45,9 @@ hits most is `CONFIRMATION_REQUIRED`, a write run with neither `--dry-run` nor
 When a subcommand such as `session list` gets an HTTP error, it reports
 `HTTP_STATUS_ERROR` with the status in `error.details.status`. When Sniper
 refuses a read, `error.message` ends with its reason. A read is `retryable` only
-on a 5xx. `session create`, `rename`, `switch` and `delete` are
-never `retryable` and report `outcome: "unknown"`. The status does not show
-whether the change applied, so check `session list` before you write again.
+on a 5xx. `session create`, `rename`, `switch` and `delete` give the reason too,
+but are never `retryable` and report `outcome: "unknown"`. The status does not
+show whether the change applied, so check `session list` before you write again.
 
 ## What to ask for
 
