@@ -1071,7 +1071,8 @@ async fn allow_act(
     };
     let (act, scope, context) = look().await?;
     for to in act.sends.iter().chain(&act.through) {
-        proxy::check_agent_target(state, &context, false, &to.request, to.target.as_ref())
+        let going = (&to.request, to.target.as_ref());
+        proxy::check_agent_target(state, &context, false, going, &to.says)
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -1085,7 +1086,8 @@ async fn allow_act(
     state.agents.take_allowance(token, grant, &act, &scope)?;
     // Looking a name up tells it to others, so not before this.
     for to in act.sends.iter().chain(&act.through) {
-        proxy::check_agent_target(state, &context, true, &to.request, to.target.as_ref())
+        let going = (&to.request, to.target.as_ref());
+        proxy::check_agent_target(state, &context, true, going, &to.says)
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -9708,7 +9710,9 @@ async fn agent_ask(
     // The person would be asked in vain. A name is looked up once they let it:
     // looking it up tells the name to others.
     let (request, target) = (&payload.request, payload.target.as_ref());
-    if let Err(why) = proxy::check_agent_target(&state, &session, false, request, target).await {
+    let checked =
+        proxy::check_agent_target(&state, &session, false, (request, target), request).await;
+    if let Err(why) = checked {
         return (StatusCode::FORBIDDEN, why.to_string()).into_response();
     }
     let scope = session.runtime.scope_lists().await;

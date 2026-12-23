@@ -359,6 +359,18 @@ impl Fixture {
         theirs
     }
 
+    /// The person has every Replay tab go to the shop by another name.
+    async fn move_tabs_to_localhost(&self) {
+        let change = |workspace: &mut Value| {
+            for tab in workspace["replay"]["tabs"].as_array_mut().unwrap() {
+                let text = tab["request_text"].as_str().unwrap();
+                tab["request_text"] = json!(text.replace("127.0.0.1", "localhost"));
+                tab["target_host"] = json!("localhost");
+            }
+        };
+        self.save_as_the_window(change).await;
+    }
+
     fn last_step(&self) -> Step {
         match self.lines().pop() {
             Some((_, What::Step(step))) => step,
@@ -1253,6 +1265,78 @@ async fn a_saved_name_signs_a_request_in_only_where_it_was_saved_for() {
     let refused = hidden(tools.call("action", run).await).unwrap_err();
     assert!(refused.contains(why), "{refused}");
     assert!(!format!("{:?}", fixture.lines()).contains(theirs));
+}
+
+/// The agent has only a stand-in for the value, and can still have Sniper put it
+/// in another header, in the body and in the path. Nobody looks at a card here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_value_goes_to_no_other_host_in_any_part_of_a_request() {
+    let fixture = Fixture::start().await;
+    let theirs = fixture.save_another_sessions_sign_in().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let url = format!("http://{}/orders/1", fixture.shop);
+    let elsewhere = fixture.shop.replace("127.0.0.1", "localhost");
+    let why = format!("user B was not saved for http://{elsewhere}");
+
+    let signed_in = json!({ "label": "One", "url": url, "sign_in_from": "user B" });
+    let opened = tools.call("replay_open", signed_in.clone()).await.unwrap();
+    // A line end after a header makes the ones below it the body.
+    let mut cut = signed_in;
+    cut["headers"] = json!({ "Host": format!("{}\n", fixture.shop) });
+    tools.call("replay_open", cut).await.unwrap();
+    let text = fixture.tab(2).await["request_text"].clone();
+    let (head, body) = text.as_str().unwrap().split_once("\n\n").unwrap();
+    assert!(!head.contains(theirs) && body.contains(theirs), "{text}");
+    fixture.move_tabs_to_localhost().await;
+
+    let seen = fixture.seen.lock().unwrap().len();
+    let mut went = Vec::new();
+    let mut refused = |what: &'static str, told: Result<String, String>| {
+        let Err(told) = told else {
+            return went.push(what);
+        };
+        assert!(
+            told.contains(&why) && !told.contains(theirs),
+            "{what}: {told}"
+        );
+    };
+    for position in ["§cookie§", "§session§="] {
+        let run = json!({ "tab": 1, "positions": [position], "payloads": ["X-Note"] });
+        refused(position, tools.call("fuzzer_run", run).await);
+    }
+    let send = json!({ "tab": 2 });
+    refused("the body", tools.call("replay_send", send).await);
+
+    let held: sniper::intercept::InterceptRecord = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "peer_addr": "",
+        "is_websocket": false,
+        "request": {
+            "scheme": "http", "host": fixture.shop, "method": "GET", "path": "/orders/1",
+            "headers": [{ "name": "Host", "value": fixture.shop },
+                { "name": "Cookie", "value": format!("session={theirs}") }],
+            "body": "", "body_encoding": "utf8", "preview_truncated": false,
+        },
+    }))
+    .unwrap();
+    let (id, session) = (held.id, fixture.state.session().await);
+    let queue = session.clone();
+    let _held = tokio::spawn(async move { queue.intercepts.enqueue(held).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let stand_in = opened.split(HIDDEN).nth(1).unwrap().split(']').next();
+    let stand_in = format!("{HIDDEN}{}]", stand_in.unwrap());
+    let forward = |host: &str| {
+        let content = format!("GET /orders/{stand_in} HTTP/1.1\nHost: {host}\n\n");
+        json!({ "operation": "capture.intercept.forward", "input": { "id": id },
+            "content": content })
+    };
+    refused("the path", tools.call("action", forward(&elsewhere)).await);
+    assert!(went.is_empty(), "sent to {elsewhere}: {went:?}");
+    assert_eq!(fixture.seen.lock().unwrap().len(), seen);
+    // At its own place it can stand anywhere.
+    tools.call("action", forward(&fixture.shop)).await.unwrap();
 }
 
 // This session has the value nowhere in a header that says what it is, so only

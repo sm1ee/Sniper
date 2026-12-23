@@ -17,13 +17,14 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::{
-    agent::hidden::{looks_random, Text},
+    agent::hidden::{looks_random, Text, SHORTEST},
     model::{
         BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, RequestTargetOverride,
         TransactionRecord,
     },
     service_map::request_kind,
-    service_map_auth::{mask, names_a_session, signs_in},
+    service_map_auth::{credentials, mask, names_a_session, signs_in},
+    session::SessionContext,
     store::TransactionStore,
 };
 
@@ -137,34 +138,46 @@ impl SignIns {
     /// sends there too is no secret at that place.
     pub async fn check(
         &self,
-        headers: &[HeaderRecord],
+        request: &EditableRequest,
         place: &str,
-        history: &TransactionStore,
+        session: &SessionContext,
     ) -> Answer<()> {
-        let strays: Vec<_> = {
+        let sent = Said::by(request);
+        let strays: Vec<(Pair, String)> = {
             let saved = self.saved();
-            let of = |(pair, _)| {
-                let has = |it: &&Host| identity(&it.headers).contains(&pair);
-                let mut whose = each(&saved).filter(|(_, it)| it.hosts.iter().any(|it| has(&it)));
-                let is_for = |(_, it): &(_, &SignIn)| {
-                    let mut hosts = it.hosts.iter().filter(has);
-                    hosts.any(|it| it.host == place)
-                };
-                let first = whose.next()?;
-                let fits = is_for(&first) || whose.any(|it| is_for(&it));
-                (!fits).then(|| (pair, first.1.not_for(place)))
+            let of = |(_, it)| {
+                let it: &SignIn = it;
+                it.hosts.iter().map(move |host| (it, host))
             };
-            pairs(headers).into_iter().filter_map(of).collect()
+            let here = each(&saved).flat_map(of).filter(|(_, it)| it.host == place);
+            let here: Vec<_> = here.flat_map(|(_, it)| identity(&it.headers)).collect();
+            let is_here = |pair: &Pair| {
+                let same =
+                    |it: &Pair| it == pair || alone(it).is_some_and(|it| Some(it) == alone(pair));
+                here.iter().any(same)
+            };
+            let strays = |(it, host): (&SignIn, &Host)| {
+                let mut strays = identity(&host.headers);
+                strays.retain(|pair| sent.has(pair) && !is_here(pair));
+                let why = it.not_for(place);
+                strays.into_iter().map(move |pair| (pair, why.clone()))
+            };
+            each(&saved).flat_map(of).flat_map(strays).collect()
         };
         for (pair, why) in strays {
             let sends = |record: &TransactionRecord| {
                 !record.is_sent_by_sniper()
                     && place_of(record).is_ok_and(|it| it == place)
-                    && pairs(&record.request.headers)
-                        .iter()
-                        .any(|(it, _)| *it == pair)
+                    && Said::in_history(record).has(&pair)
             };
-            if history.newest(sends).await.is_none() {
+            // A request gets its row once Intercept has let it go.
+            let is_held = |held: &EditableRequest| {
+                place_at(&held.scheme, &held.host, None).is_ok_and(|it| it == place)
+                    && Said::by(held).has(&pair)
+            };
+            if session.store.newest(sends).await.is_none()
+                && !session.intercepts.any_held(is_held).await
+            {
                 return Err(why);
             }
         }
@@ -724,6 +737,60 @@ fn is_secret(name: &str, value: &str) -> bool {
 fn names_a_user(name: &str) -> bool {
     let mut parts = name.split(|letter: char| !letter.is_ascii_alphanumeric());
     parts.any(|part| matches!(part, "user" | "userid" | "username" | "uid" | "account"))
+}
+
+/// The value that is looked for by itself, wherever it stands and whatever is
+/// its name there. A short one can stand in a request for another reason, and
+/// so can the address of the person.
+fn alone((name, value): &Pair) -> Option<&str> {
+    let cookie = name.strip_prefix(COOKIE);
+    if cookie.is_some_and(|name| !is_secret(name, value)) {
+        return None;
+    }
+    let value = credentials(value).1.trim_matches('"');
+    (value.len() >= SHORTEST).then_some(value)
+}
+
+/// What a request says: its credentials by their names, and all of it as text.
+struct Said {
+    pairs: Vec<(Pair, bool)>,
+    text: String,
+}
+
+impl Said {
+    fn by(request: &EditableRequest) -> Self {
+        let body = request.try_body_bytes();
+        let body = body.unwrap_or_else(|_| request.body.clone().into_bytes());
+        let line = [&*request.method, &*request.host, &*request.path];
+        Self::new(&line, &request.headers, &String::from_utf8_lossy(&body))
+    }
+
+    /// The bodies of History are on the disk, and are not read for this.
+    fn in_history(record: &TransactionRecord) -> Self {
+        Self::new(&[&record.path], &record.request.headers, "")
+    }
+
+    fn new(line: &[&str], headers: &[HeaderRecord], body: &str) -> Self {
+        let headers_too = headers.iter().flat_map(|it| [&*it.name, &*it.value]);
+        let text: Vec<_> = line
+            .iter()
+            .copied()
+            .chain(headers_too)
+            .chain([body])
+            .collect();
+        Self {
+            pairs: pairs(headers),
+            text: text.join("\n"),
+        }
+    }
+
+    /// Whether it has a credential, by its name or in any other place.
+    // shortcut: as it is written. In another form (percent-encoded, in Base64,
+    // cut in two) it is not found; see docs/integrations/agent-panel.md.
+    fn has(&self, pair: &Pair) -> bool {
+        self.pairs.iter().any(|(it, _)| it == pair)
+            || alone(pair).is_some_and(|value| self.text.contains(value))
+    }
 }
 
 /// What tells a sign-in from another one: the credentials that say who it is,

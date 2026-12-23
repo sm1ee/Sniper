@@ -176,7 +176,7 @@ fn credential_header(name: &str, value: &str) -> bool {
 }
 
 /// The scheme in front of a credential, if there is one, and the credential.
-fn credentials(value: &str) -> (Option<&str>, &str) {
+pub(crate) fn credentials(value: &str) -> (Option<&str>, &str) {
     match value.trim().split_once(' ') {
         Some((scheme, credentials)) if is_scheme(scheme) => (Some(scheme), credentials.trim()),
         _ => (None, value.trim()),

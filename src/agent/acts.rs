@@ -78,27 +78,32 @@ pub struct Act {
     pub risky: bool,
 }
 
-/// Where a request goes, and what signs it in there. The rest of what it says
-/// is left out.
+/// Where a request goes.
 #[derive(Clone, Debug)]
 pub struct Destination {
+    /// Its address alone.
     pub request: EditableRequest,
     pub target: Option<RequestTargetOverride>,
+    /// All that goes there, as far as it is known now. It can have a position
+    /// of an attack in it, and be no request yet.
+    pub says: EditableRequest,
 }
 
 impl Destination {
     fn new(scheme: &str, host: &str, target: Option<RequestTargetOverride>) -> Self {
+        let request = EditableRequest {
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        };
         Self {
-            request: EditableRequest {
-                scheme: scheme.to_string(),
-                host: host.to_string(),
-                method: "GET".to_string(),
-                path: "/".to_string(),
-                headers: Vec::new(),
-                body: String::new(),
-                body_encoding: BodyEncoding::Utf8,
-                preview_truncated: false,
-            },
+            says: request.clone(),
+            request,
             target,
         }
     }
@@ -124,7 +129,7 @@ impl Destination {
         hosts.extend(named.filter(|host| !host.eq_ignore_ascii_case(request.host.trim())));
         let to = |host| {
             let mut to = Self::new(&request.scheme, host, target.cloned());
-            to.request.headers = sign_ins::of(&request.headers);
+            to.says = request.clone();
             to
         };
         hosts.into_iter().map(to).collect()
@@ -194,7 +199,7 @@ impl Act {
     pub fn sent_as(&mut self, sign_ins: &SignIns) {
         let whom = |to: &Destination| {
             let place = sign_ins::place(&to.request, to.target.as_ref()).ok()?;
-            sign_ins.carried(&to.request.headers, &place)
+            sign_ins.carried(&to.says.headers, &place)
         };
         let names: BTreeSet<_> = self.sends.iter().filter_map(whom).collect();
         if !names.is_empty() {

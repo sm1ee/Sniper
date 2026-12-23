@@ -824,7 +824,8 @@ pub async fn try_send_replay_request_for_session(
                 "A Match & Replace rule would send this somewhere else, so nothing is sent."
             )));
         }
-        check_agent_target(&state, &session, true, &request, target.as_ref())
+        let going = (&request, target.as_ref());
+        check_agent_target(&state, &session, true, going, &request)
             .await
             .map_err(ReplaySendError::without_record)?;
     }
@@ -1413,14 +1414,19 @@ pub(crate) fn kept_from_agent(state: &AppState) -> Vec<SocketAddr> {
 /// which nobody was shown. Scope looks at no port, so a person who tests an
 /// app on this machine lets the agent reach every port of it. A name is
 /// looked up when `look_up` says so. It also keeps the sign-ins the person
-/// saved at the hosts they were saved for.
+/// saved at the hosts they were saved for: `says` is all that goes out, which
+/// may be no whole request yet.
 pub(crate) async fn check_agent_target(
     state: &AppState,
     session: &SessionContext,
     look_up: bool,
-    request: &EditableRequest,
-    target: Option<&RequestTargetOverride>,
+    (request, target): (&EditableRequest, Option<&RequestTargetOverride>),
+    says: &EditableRequest,
 ) -> Result<()> {
+    // Before a name is looked up, for it can have a value in it.
+    let place = goes_to(request, target)?;
+    let checked = state.sign_ins.check(says, &place, session);
+    checked.await.map_err(|why| anyhow!(why))?;
     let (scheme, host, port) = connects_to(request, target)?;
     let uri = Uri::builder()
         .scheme(scheme.as_str())
@@ -1437,10 +1443,7 @@ pub(crate) async fn check_agent_target(
             bail!("This is Sniper itself, so nothing is sent.");
         }
     }
-    let place = goes_to(request, target)?;
-    let sign_ins = &state.sign_ins;
-    let checked = sign_ins.check(&request.headers, &place, &session.store);
-    checked.await.map_err(|why| anyhow!(why))
+    Ok(())
 }
 
 /// What a request that a page or a template chose never goes to: Sniper's own

@@ -290,6 +290,13 @@ impl InterceptQueue {
         queue.len()
     }
 
+    /// Whether a request that is held `is` it.
+    pub(crate) async fn any_held(&self, is: impl Fn(&EditableRequest) -> bool) -> bool {
+        let mut queue = self.queue.lock().await;
+        queue.retain(|entry| !entry.responder.is_closed());
+        queue.iter().any(|entry| is(&entry.record.request))
+    }
+
     pub async fn get(&self, id: Uuid) -> Option<InterceptRecord> {
         let mut queue = self.queue.lock().await;
         queue.retain(|entry| !entry.responder.is_closed());

@@ -1222,6 +1222,7 @@ mod tests {
             let destination = |host: &&str| Destination {
                 request: request("GET", host),
                 target: None,
+                says: request("GET", host),
             };
             hosts.iter().map(destination).collect()
         };

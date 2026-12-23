@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
 use super::*;
@@ -946,8 +947,8 @@ async fn a_saved_value_strays_only_where_no_client_sends_it() {
     let check = |cookie: &'static str, place: &'static str| {
         let session = session.clone();
         async move {
-            let sent = headers(&[("Cookie", cookie)]);
-            sign_ins.check(&sent, place, &session.store).await
+            let sent = draft("https", "x", &[("Cookie", cookie)]);
+            sign_ins.check(&sent, place, &session).await
         }
     };
 
@@ -969,4 +970,142 @@ async fn a_saved_value_strays_only_where_no_client_sends_it() {
     let client = row("https://api.example.com/me", &[("cookie", A)], 200, &[]);
     session.store.insert(client).await;
     check(A, api).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_value_is_found_wherever_a_request_has_it() {
+    let app = App::new();
+    let session = app.session("One").await;
+    let shop = "https://shop.example.com";
+    let place = "https://other.example.com";
+    let (sid, token) = (value_of(A), value_of(NEWER_B));
+    let bearer = format!("Bearer {token}");
+    let lines = [
+        ("Cookie", "short=s1; user=kim.example@mail.example.com; _ga=GA1.1.1234567890.1760000000; sid=3f9a8b7c6d5e4f3a2b1c"),
+        ("Authorization", bearer.as_str()),
+    ];
+    let saved = row(&format!("{shop}/me"), &lines, 200, &[]);
+    app.save(&session, "user A", saved).await.unwrap();
+    let sign_ins = &app.state.sign_ins;
+    let with = |change: &dyn Fn(&mut EditableRequest)| {
+        let mut request = draft("https", "other.example.com", &[]);
+        change(&mut request);
+        request
+    };
+    let header = |name: &str, value: &str| {
+        with(&|it: &mut EditableRequest| it.headers = headers(&[(name, value)]))
+    };
+    let body = |body: String| with(&|it: &mut EditableRequest| it.body.clone_from(&body));
+    let encoded = |bytes: &[u8]| STANDARD.encode(bytes);
+
+    for (what, request) in [
+        (
+            "a header of another name",
+            header("X-Note", &format!("a={sid}.")),
+        ),
+        ("the name of a header", header(&format!("X-{sid}"), "1")),
+        ("a position on the name", header("§Cookie§", A)),
+        (
+            "a cookie of another name",
+            header("Cookie", &format!("a={sid}")),
+        ),
+        ("a token without its scheme", header("X-Note", token)),
+        ("the path", with(&|it| it.path = format!("/c?x={sid}"))),
+        ("the method", with(&|it| it.method = sid.to_string())),
+        (
+            "the host",
+            with(&|it| it.host = format!("{sid}.example.com")),
+        ),
+        ("the body", body(format!("Cookie: {A}\n\n"))),
+        (
+            "a body of bytes",
+            with(&|it| {
+                it.body = encoded(&[b"\xff\x00", sid.as_bytes(), b"\xfe"].concat());
+                it.body_encoding = BodyEncoding::Base64;
+            }),
+        ),
+        (
+            "a short one by its name",
+            header("Cookie", "user=kim.example@mail.example.com"),
+        ),
+    ] {
+        let why = sign_ins.check(&request, place, &session).await.err();
+        let why = why.unwrap_or_else(|| panic!("{what} passes"));
+        assert_eq!(
+            why,
+            format!("user A was not saved for {place}, only for {shop}.")
+        );
+        sign_ins.check(&request, shop, &session).await.expect(what);
+    }
+    for (what, request) in [
+        (
+            "what counts visits",
+            header("Cookie", "_ga=GA1.1.1234567890.1760000000"),
+        ),
+        (
+            "the address of the person",
+            body("to=kim.example@mail.example.com".to_string()),
+        ),
+        // As far as this looks, and no farther.
+        (
+            "percent-encoded",
+            body(sid.bytes().map(|it| format!("%{it:02x}")).collect()),
+        ),
+        ("in Base64", body(encoded(sid.as_bytes()))),
+        ("cut in two", body(format!("{}-{}", &sid[..9], &sid[9..]))),
+    ] {
+        sign_ins.check(&request, place, &session).await.expect(what);
+    }
+
+    // The same value signs in at a third host, under another name.
+    let api = row(
+        "https://api.example.com/",
+        &[("X-Auth-Token", sid)],
+        200,
+        &[],
+    );
+    app.save(&session, "user A", api).await.unwrap();
+    session.store.delete_all().await.unwrap();
+    let there = header("X-Note", sid);
+    let api = "https://api.example.com";
+    sign_ins.check(&there, api, &session).await.unwrap();
+    assert!(sign_ins.check(&there, place, &session).await.is_err());
+
+    // A client of the session has it in its address there.
+    let client = row(&format!("{place}/c?x={sid}"), &[], 200, &[]);
+    session.store.insert(client).await;
+    sign_ins.check(&there, place, &session).await.unwrap();
+    let other = header("X-Note", token);
+    assert!(sign_ins.check(&other, place, &session).await.is_err());
+}
+
+// It has no row in History yet, and a client sends it there.
+#[tokio::test]
+async fn a_held_request_tells_where_a_client_sends_a_value() {
+    let app = App::new();
+    let session = app.session("One").await;
+    let saved = row("https://shop.example.com/me", &[("Cookie", A)], 200, &[]);
+    app.save(&session, "user A", saved).await.unwrap();
+    let api = |lines: &[(&str, &str)]| draft("https", "api.example.com", lines);
+    let held = crate::intercept::InterceptRecord {
+        id: Uuid::new_v4(),
+        started_at: Utc::now(),
+        peer_addr: String::new(),
+        request: api(&[("Cookie", A)]),
+        is_websocket: false,
+    };
+    let queue = session.clone();
+    let waits = tokio::spawn(async move { queue.intercepts.enqueue(held).await });
+    while session.intercepts.held().await == 0 {
+        tokio::task::yield_now().await;
+    }
+    let changed = api(&[("Cookie", &format!("{A}; role=admin"))]);
+    let check = |place| app.state.sign_ins.check(&changed, place, &session);
+    check("https://api.example.com").await.unwrap();
+    for place in ["https://other.example.com", "http://api.example.com"] {
+        assert!(check(place).await.is_err(), "{place}");
+    }
+    session.intercepts.drop_all().await;
+    waits.await.unwrap();
+    assert!(check("https://api.example.com").await.is_err());
 }

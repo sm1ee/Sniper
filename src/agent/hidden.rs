@@ -13,7 +13,7 @@ use crate::{
 /// Where a text was cut.
 pub const CUT: char = '…';
 /// A shorter value is a word that a text can have for another reason.
-const SHORTEST: usize = 16;
+pub(crate) const SHORTEST: usize = 16;
 /// As much of a value beside a cut tells that it is a part of it.
 const SHORTEST_PART: usize = 8;
 
