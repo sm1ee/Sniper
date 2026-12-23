@@ -310,7 +310,8 @@
         search ? matches + (matches === 1 ? " match" : " matches") : "",
         search?.truncated ? "search stopped early" : ""
       ].filter(Boolean).join(" · "));
-      el("tcpClearHistory").disabled = unavailable || records.length === live;
+      // An empty list can still have records that were set aside unread.
+      el("tcpClearHistory").disabled = unavailable || live > 0 && records.length === live;
     }
     const LISTENER_SORT = {
       local_port: listener => Number(listener.settings?.local_port) || 0,

@@ -535,8 +535,14 @@ test("Clear asks first, then removes ended connections; unrecorded ones are coun
   asked[0].run();
   assert.match(f.requests[2].path, /^\/api\/tcp\/connections\?session_id=a&expected_active_session_id=a$/);
   assert.equal(f.requests[2].options.method, "DELETE");
+});
+test("Clear is off while every connection is live, and on when none is listed", async () => {
+  const f = fixture();
   await pollStatus(f, runningStatus, [{id:"b", status:"open"}]);
   assert.equal(f.get("tcpClearHistory").disabled, true, "live connections are not cleared");
+  // A record that could not be read is not listed, and a clear removes it.
+  await pollStatus(f, runningStatus, []);
+  assert.equal(f.get("tcpClearHistory").disabled, false, "a record that was set aside can be cleared");
 });
 test("detail says when a connection went through the proxy, and what a self-target means", async () => {
   const f = fixture(); f.get("tcpDirection").value = "both";
