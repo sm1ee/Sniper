@@ -164,6 +164,8 @@ changes: all of them have to go where the agent may send. In the browser that is
 address it goes to, the site of the page it uses, and where a link leads that it
 clicks or presses Enter on. A scan, Recon and opening a browser show a card in
 **Send in Scope** too. So does a link in ego lite that does not say where it leads.
+Where a form of the page sends to is not looked at, nor what the page sends by itself:
+**Block requests outside Scope** stops both.
 
 **Look only** still lets it read the page that is open, scroll in it and give you
 the browser.
