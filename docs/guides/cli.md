@@ -53,7 +53,7 @@ path covers the whole host.
 
 - A blocked request is answered with 403 and the reason. The first one to a
   host is listed in History.
-- A blocked tunnel, which has no request to list, is in the Event log.
+- A blocked tunnel, which has no request to list, is in the Logger.
 - Intercept and match and replace come first, so a rule that sends a request
   to a host in Scope still works.
 - Connections that were open when the switch turned on stay open.

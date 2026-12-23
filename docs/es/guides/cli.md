@@ -50,7 +50,7 @@ sesión y no bloquea nada mientras no haya un Scope. Encendido, ni el navegador,
 ni Replay, ni el Fuzzer, ni un escaneo, ni Recon, ni un relay TCP o UDP conectan
 con un host fuera del Scope; los hosts excluidos cuentan como fuera. Una petición
 bloqueada recibe un 403 con el motivo, y la primera de cada host queda en
-History. Un túnel bloqueado queda en el Event log. Las conexiones ya abiertas al
+History. Un túnel bloqueado queda en Logger. Las conexiones ya abiertas al
 encenderlo siguen abiertas.
 
 ## Un puerto de proxy para cada sesión

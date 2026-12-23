@@ -3439,7 +3439,7 @@ async fn refuse_outside_scope(
     Some(refused)
 }
 
-/// Says once for a host, in the Event log, that a tunnel to it was blocked.
+/// Says once for a host, in the Logger, that a tunnel to it was blocked.
 /// Such a tunnel has no request to list, and the History screen hides CONNECT.
 async fn log_blocked_tunnel(
     session: &SessionContext,
