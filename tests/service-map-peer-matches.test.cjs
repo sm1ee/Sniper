@@ -157,7 +157,7 @@ test('peer group renders a distinct endpoint and undirected spokes within shared
 });
 test('outside-default-map origin is captured in this inspection, with only matched totals and separately allowlisted evidence', async () => {
   const f = fixture(); await f.show(); f.controller.selectOrigin(MATCH);
-  assert.match(f.els.detail.innerHTML, /Captured in this peer inspection/); assert.match(f.els.detail.innerHTML, /1 other matching rows/); assert.doesNotMatch(f.els.detail.innerHTML, /Referenced only|no captured rows|0 sampled HTTP/);
+  assert.match(f.els.detail.innerHTML, /Captured in this peer inspection/); assert.match(f.els.detail.innerHTML, /1 other matching rows/); assert.doesNotMatch(f.els.detail.innerHTML, /Referenced only|no captured rows|\b0 requests/);
   assert.match(f.els.detail.innerHTML, new RegExp(SAMPLE.replaceAll('.', '\\.')));
   let count = f.requests.length; assert.equal(await f.controller.loadEvidence(SAMPLE), false); assert.equal(f.requests.length, count);
   assert.equal(await f.controller.loadPeerEvidence(SAMPLE.replace(REVISION, ROW), MATCH), false); assert.equal(await f.controller.loadPeerEvidence(SAMPLE, OTHER), false); assert.equal(f.requests.length, count);

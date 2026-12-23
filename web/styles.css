@@ -3287,10 +3287,6 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   position: relative;
 }
 
-.browser-menu-name {
-  text-transform: capitalize;
-}
-
 /* Beside a browser built for an agent to drive. */
 .browser-menu-agent {
   margin-left: 4px;

@@ -23587,6 +23587,8 @@ async function fetchBrowserCatalog() {
 
 // One row of the browser menu, as markup. Pure so it can be tested without a DOM.
 function browserMenuRowHtml(entry) {
+  const id = String(entry.browser);
+  const name = id === "browseros-neo" ? "BrowserOS neo" : id.charAt(0).toUpperCase() + id.slice(1);
   const missing = entry.requirements?.filter((item) => !item.found) || [];
   // The address comes from the server's catalog, and only an https one becomes a
   // link: the page it points to is the vendor's, opened outside Sniper.
@@ -23610,13 +23612,13 @@ function browserMenuRowHtml(entry) {
     ? ` <span class="browser-menu-agent" title="Built for AI agents">AI</span>`
     : "";
   const install = installUrl
-    ? `<a class="browser-menu-install" href="${escapeHtml(installUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Install ${escapeHtml(entry.browser)}">Install &#8599;</a>`
+    ? `<a class="browser-menu-install" href="${escapeHtml(installUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Install ${escapeHtml(name)}">Install &#8599;</a>`
     : "";
   return `
     <div class="browser-menu-row${pin ? " has-pin" : ""}${install ? " has-install" : ""}">
       <button class="context-menu-item browser-menu-open" type="button" role="menuitem"
         data-open="${escapeHtml(entry.browser)}" title="${escapeHtml(title)}" ${entry.installed ? "" : "disabled"}>
-        <span class="browser-menu-name">${escapeHtml(entry.browser)}${agentMark}</span>
+        <span>${escapeHtml(name)}${agentMark}</span>
         <span class="browser-menu-note">${escapeHtml(note)}</span>
       </button>
       ${pin}

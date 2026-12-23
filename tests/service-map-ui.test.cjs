@@ -1485,7 +1485,7 @@ test('100 body origins retain the source and prioritize 23 reference cards with 
   assert.deepEqual(cardIds(f), [originA, refs[99].target_origin]);
   f.controller.selectOrigin(refs[99].target_origin);
   assert.match(f.els.detail.innerHTML, /Literal body URL reference/);
-  assert.doesNotMatch(f.els.detail.innerHTML, /sampled HTTP rows|sampled rows|API paths/);
+  assert.doesNotMatch(f.els.detail.innerHTML, /\d requests? ·|\d API paths?/);
   assert.doesNotMatch(f.els.catalog.innerHTML, /body099/);
   clickOverlay(f, 'clear'); assert.equal(f.state.selectedOrigin, null);
   assert.equal(f.requests.length, 3);
@@ -1509,7 +1509,7 @@ test('body arrows keep their type and metadata arrows merge per direction, with 
   assert.equal(new Set(pair.map(item => item[3])).size, 2, 'same directed pair has distinct bounded curves');
   assert.equal(new Set(pair.map(item => item[2])).size, 2);
   f.controller.selectOrigin(peers[0].origin);
-  assert.match(f.els.detail.innerHTML, /2 sampled HTTP rows/);
+  assert.match(f.els.detail.innerHTML, /2 requests · \d redirects?/);
   const reads = f.requests.length; clickOverlay(f, 'clear');
   assert.equal(f.state.selectedOrigin, peers[0].origin, 'captured target persists after Clear');
   assert.equal(f.requests.length, reads);
