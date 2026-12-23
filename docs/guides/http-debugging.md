@@ -469,8 +469,9 @@ where the request goes without touching its `Host:` header. A request whose
 
 A request read with `--request-file` or `--stdin` has no scheme of its own.
 `--scheme`, or the scheme of a URL given to `--host`, sets it and is not an
-override. Such a request can go to `127.0.0.1` over plain HTTP if `--host` and
-`--port` match its `Host:` header.
+override. Without either it goes over HTTPS, whatever the port. Such a request
+can go to `127.0.0.1` over plain HTTP if `--host` and `--port` match its `Host:`
+header.
 
 `--label` on `replay open` and `replay update` names the tab, so an agent sending
 several requests can mark what each one tests:

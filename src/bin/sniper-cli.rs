@@ -3018,6 +3018,7 @@ struct ReplayOpenArgs {
     request_file: Option<PathBuf>,
     #[arg(long)]
     stdin: bool,
+    /// http or https; https unless given, or taken from the captured request
     #[arg(long)]
     scheme: Option<String>,
     #[arg(long)]
@@ -3060,6 +3061,7 @@ struct ReplayUpdateArgs {
     request_file: Option<PathBuf>,
     #[arg(long)]
     stdin: bool,
+    /// http or https; the tab's own unless given
     #[arg(long)]
     scheme: Option<String>,
     #[arg(long)]
@@ -3203,6 +3205,7 @@ struct FuzzerSetTemplateArgs {
     request_file: Option<PathBuf>,
     #[arg(long)]
     stdin: bool,
+    /// http or https; https unless given, or taken from the captured request
     #[arg(long)]
     scheme: Option<String>,
     #[arg(long)]
@@ -3236,6 +3239,8 @@ struct FuzzerSetPayloadsArgs {
 
 #[derive(Subcommand, Debug)]
 enum InterceptCommand {
+    /// Hold requests, and responses too while no rule is on; those wait in
+    /// `capture response-intercept`
     On(SessionIdArgs),
     Off(SessionIdArgs),
     List(SessionIdArgs),
@@ -4699,12 +4704,12 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("fuzzer.stop", "fuzzer stop --id <uuid>", "Stop the session's running Fuzzer attack. Requests in flight are dropped; results already received stay.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("fuzzer.results", "fuzzer results --id <uuid>", "Read Fuzzer attack results.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("fuzzer.list", "fuzzer list", "List Fuzzer attacks.", Read, false, &[], vec![json!({"limit":20})]);
-        ("capture.intercept.on", "capture intercept on", "Enable request interception.", Write, false, &[], vec![json!({})]);
+        ("capture.intercept.on", "capture intercept on", "Hold requests, and responses too while no rule is on. Held responses are in capture.response_intercept.", Write, false, &[], vec![json!({})]);
         ("capture.intercept.off", "capture intercept off", "Disable request interception.", Write, false, &[], vec![json!({})]);
         ("capture.intercept.list", "capture intercept list", "List held requests.", Read, false, &[], vec![json!({})]);
         ("capture.intercept.get", "capture intercept get --id <uuid>", "Get one held request, including its potentially sensitive headers and body.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.intercept.wait", "capture intercept wait", "Poll for a held request, then return its full detail without forwarding it. Timeout zero performs one queue check; the polling budget excludes API discovery and detail retrieval.", Read, false, &[], vec![json!({"timeout":30,"poll_interval":200})]);
-        ("capture.intercept.forward", "capture intercept forward --id <uuid>", "Forward one held request.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.intercept.forward", "capture intercept forward --id <uuid>", "Forward one held request. Its response can be held next, in capture.response_intercept.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.intercept.drop", "capture intercept drop --id <uuid>", "Drop one held request.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.intercept.forward_all", "capture intercept forward-all", "Forward all held requests.", Write, true, &[], vec![json!({})]);
         ("capture.websocket.list", "capture web-socket list", "List captured WebSocket sessions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
@@ -25501,6 +25506,42 @@ mod tests {
             json!(false)
         );
         assert!(schema_spec.input_schema["properties"].get("kind").is_some());
+    }
+
+    fn command_named(words: &str) -> clap::Command {
+        words
+            .split(' ')
+            .fold(<Cli as clap::CommandFactory>::command(), |command, word| {
+                command.find_subcommand(word).unwrap().clone()
+            })
+    }
+
+    // A forwarded request hung, and nothing named the queue its response was in.
+    #[test]
+    fn turning_intercept_on_says_that_responses_wait_too() {
+        let on = command_named("capture intercept on").get_about().cloned();
+        let on = on.map(|about| about.to_string()).unwrap_or_default();
+        assert!(on.contains("response-intercept"), "{on}");
+        for operation in ["capture.intercept.on", "capture.intercept.forward"] {
+            let about = operation_spec(operation).unwrap().description;
+            assert!(about.contains("capture.response_intercept"), "{about}");
+        }
+    }
+
+    // A raw request for a port that speaks HTTP waited for a TLS handshake.
+    #[test]
+    fn a_scheme_option_says_what_it_is_without_it() {
+        for (words, default) in [
+            ("replay open", "https unless"),
+            ("replay update", "the tab's own unless"),
+            ("fuzzer set-template", "https unless"),
+        ] {
+            let command = command_named(words);
+            let scheme = command.get_arguments().find(|it| it.get_id() == "scheme");
+            let help = scheme.unwrap().get_help().map(|help| help.to_string());
+            let help = help.unwrap_or_default();
+            assert!(help.contains(default), "{words}: {help}");
+        }
     }
 
     #[test]
