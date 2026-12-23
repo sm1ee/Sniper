@@ -40,7 +40,8 @@ function loadFunctions(names, globals = {}) {
   if (names.includes("visibleFuzzerResults")) names = [...new Set([...names, "fuzzerResultStatus"])];
   if (names.includes("readFuzzerWorkspace") || names.includes("resetSessionScopedUiState")) names = [...new Set([...names, "fuzzerDraftOptions"])];
   if (names.includes("renderSequencePanel") || names.includes("syncSequenceStepFromDom")) {
-    names = [...new Set([...names, "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin"])];
+    names = [...new Set([...names, "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
+      "followSequenceStepEdit", "urlTargetOfEdit", "requestUrlTarget"])];
   }
   if (names.includes("renderToolPanels") && !("openFirstSequence" in globals)) context.openFirstSequence = () => {};
   const hexCallers = ["replayRequestHexText", "renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "updateReplaySearchPane"];
@@ -52,7 +53,7 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "replayRequestSizeError", "canStoreReplayRequest", "replayRequestEditCandidate", "acceptReplayRequestEdit"])];
   }
   if (names.includes("syncReplayRequestTextFromEditor")) {
-    names = [...new Set([...names, "followReplayRequestUrl", "replayRequestUrlTarget"])];
+    names = [...new Set([...names, "followReplayRequestUrl", "urlTargetOfEdit", "requestUrlTarget"])];
   }
   // The parse and the Replay editor write a body's length into the request text.
   if (names.some(name => ["parseEditableRawRequest", "replayRequestEditCandidate"].includes(name))) {

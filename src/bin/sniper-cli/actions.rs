@@ -716,6 +716,10 @@ impl Tools {
         if made.request.host != host || whole.is_some_and(is_absolute_http_url) {
             made.target = None;
         }
+        // One that is given another `Host` still goes where it went.
+        if made.target.is_none() {
+            made.target = keep_captured_target(&mut made.request)?;
+        }
         // It would win over the request that was just changed.
         made.request_text = None;
         made.request_parse_error = None;

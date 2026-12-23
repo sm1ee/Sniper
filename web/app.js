@@ -18704,10 +18704,10 @@ function syncReplayRequestTextFromEditor(shownText, validatedCandidate = null) {
 }
 
 // The place that a whole URL in the request line names, once it can be sent.
-function replayRequestUrlTarget(tab, text) {
+function requestUrlTarget(baseRequest, text) {
   if (!/^\s*\S+\s+https?:\/\//i.test(text || "")) return null;
   try {
-    const request = parseEditableRawRequest(text, tab.baseRequest || createDefaultEditableRequest());
+    const request = parseEditableRawRequest(text, baseRequest || createDefaultEditableRequest());
     return normalizeRepeaterTargetInput(request.host, "", request.scheme);
   } catch (_error) {
     return null;
@@ -18716,10 +18716,15 @@ function replayRequestUrlTarget(tab, text) {
 
 // A whole URL that is typed is the target. One that was there before the edit
 // leaves the target that was set since.
+function urlTargetOfEdit(baseRequest, text, previousText) {
+  const named = requestUrlTarget(baseRequest, text);
+  const before = named && requestUrlTarget(baseRequest, previousText);
+  return before && targetStatesEquivalent(named, before) ? null : named;
+}
+
 function followReplayRequestUrl(tab, previousText) {
-  const named = replayRequestUrlTarget(tab, tab.requestText);
-  const before = named && replayRequestUrlTarget(tab, previousText);
-  if (!named || (before && targetStatesEquivalent(named, before))) return;
+  const named = urlTargetOfEdit(tab.baseRequest, tab.requestText, previousText);
+  if (!named) return;
   tab.targetScheme = named.scheme;
   tab.targetHost = named.host;
   tab.targetPort = named.port;
@@ -22976,6 +22981,18 @@ function renderSequenceStepNotes() {
   });
 }
 
+// Another Host is asked of the server the captured request went to. A step
+// that is written by hand has its Host alone to say where it goes.
+function followSequenceStepEdit(step, host, text, previousText) {
+  const { host: went, scheme } = step.request;
+  const named = urlTargetOfEdit(step.request, text, previousText);
+  if (named) {
+    step.target = normalizeFuzzerTargetOverride(named);
+  } else if (!step.target && step.source_transaction_id && !httpRequestAuthoritiesEquivalent(host, went, scheme)) {
+    step.target = normalizeFuzzerTargetOverride(authorityToTargetState(went, scheme));
+  }
+}
+
 function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
   if (!state.editingSequence) return;
   const container = document.getElementById("sequenceStepsContainer");
@@ -22989,8 +23006,8 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
     if (labelInput) step.label = labelInput.value;
     const reqTextarea = card.querySelector(".step-request-text");
     if (reqTextarea) {
-      const text = step.binary_body_blocked ? reqTextarea.value
-        : withLineEndingsOf(step.request_text ?? buildEditableRawRequest(step.request), reqTextarea.value);
+      const previousText = step.request_text ?? buildEditableRawRequest(step.request);
+      const text = step.binary_body_blocked ? reqTextarea.value : withLineEndingsOf(previousText, reqTextarea.value);
       if (!step.binary_body_blocked) step.request_text = text;
       const httpVersion = replayHttpVersionFromText(text);
       step.http_version = httpVersion || null;
@@ -22998,6 +23015,7 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
         if (step.binary_body_blocked) throw new Error(step.binary_body_blocked);
         const parsed = parseEditableRawRequest(text, step.request);
         parsed.http_version = httpVersion || undefined;
+        followSequenceStepEdit(step, parsed.host, text, previousText);
         Object.assign(step.request, parsed);
         delete step.request_parse_error;
       } catch (error) {

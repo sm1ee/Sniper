@@ -6,7 +6,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const functions = [
   "splitRawHttpMessage", "parseEditableRawRequest", "parseReplayHttpVersionToken", "headerValue", "editableRequestBodyLength", "decodedBase64Length", "validateRawHttpBodyFraming",
   "replayRequestSizeError", "canStoreReplayRequest", "replayRequestEditCandidate", "acceptReplayRequestEdit",
-  "followReplayRequestUrl", "replayRequestUrlTarget",
+  "followReplayRequestUrl", "urlTargetOfEdit", "requestUrlTarget",
   "adoptExternalWorkspace", "replayTabHasUncommittedEditorState", "adoptExternalReplayResult",
   "readFuzzerWorkspace", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "fuzzerWorkspaceChanged",
   "fuzzerWorkspaceAttackRecordId",

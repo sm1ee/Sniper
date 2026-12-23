@@ -1463,10 +1463,13 @@ async fn a_sequence_step_with_a_whole_url_goes_to_it() {
     let fixture = Fixture::start().await;
     let named = json!([{ "name": "Host", "value": "shop.example.com" }]);
     fixture.capture_with("/orders", named).await;
+    fixture.capture("/orders").await;
     let (tools, _messages) = fixture.agent();
     let save = json!({ "name": "Orders", "steps": [
         { "request": 1, "url": "/orders/2" },
         { "request": 1, "url": "http://shop.example.com/orders/3" },
+        { "request": 1, "headers": { "Host": "other.example.com" } },
+        { "request": 2, "headers": { "Host": "other.example.com" } },
     ] });
     let saved = tools.call("sequence_save", save).await.unwrap();
     let id = saved.split("id is ").nth(1).unwrap()[..36].to_string();
@@ -1477,6 +1480,11 @@ async fn a_sequence_step_with_a_whole_url_goes_to_it() {
     assert_eq!(steps[0]["target"]["port"], port, "{steps}");
     assert_eq!(steps[1]["target"], Value::Null, "{steps}");
     assert_eq!(steps[1]["request"]["host"], "shop.example.com");
+    // Another `Host` is asked of the server the request went to.
+    for step in [&steps[2], &steps[3]] {
+        assert_eq!(step["target"]["host"], "127.0.0.1", "{steps}");
+        assert_eq!(step["target"]["port"], port, "{steps}");
+    }
 }
 
 // The window and `sniper-cli` said it, and the agent read only "Saved".
