@@ -99,6 +99,12 @@ const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     ("--clear-color", "`clear_color`"),
     ("`scope service-map --all-rows`", "the service_map tool"),
     ("`capture http annotate`", "capture.http.annotate"),
+    // The agent's answer has it beside the list.
+    (
+        "List the browsers Sniper knows on this platform:",
+        "Read whether browsers share their sign-ins (`share_sign_ins`) and which \
+         browsers Sniper knows on this platform:",
+    ),
 ];
 
 /// Every screen: its name here and in the panel, and what the person calls it.
@@ -942,6 +948,10 @@ impl Tools {
                     .await?
             }
         };
+        if operation == "capture.browser.list" {
+            let shared: Value = self.get("/api/browser/share-sign-ins").await?;
+            data = json!({ "share_sign_ins": shared["enabled"], "browsers": data });
+        }
         self.mask_all(&mut data);
         // The server says what a write did.
         if !writes {

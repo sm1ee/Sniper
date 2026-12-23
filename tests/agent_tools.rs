@@ -1767,6 +1767,25 @@ async fn nothing_in_the_help_of_an_operation_is_hidden() {
     assert!(read > 100, "{read}");
 }
 
+// The agent could turn the sharing of sign-ins on, and not see that it is on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_of_browsers_says_whether_they_share_sign_ins() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let operation = json!({ "operation": "capture.browser.list" });
+    let help = tools.call("action_help", operation.clone()).await.unwrap();
+    assert!(help.contains("`share_sign_ins`"), "{help}");
+    for shared in [false, true] {
+        let switch = json!({ "enabled": shared });
+        let set = fixture.post("/api/browser/share-sign-ins", &switch).await;
+        assert!(set.status().is_success());
+        let list = tools.call("action", operation.clone()).await.unwrap();
+        let list: Value = serde_json::from_str(&list).unwrap();
+        assert_eq!(list["share_sign_ins"], shared, "{list}");
+        assert!(list["browsers"][0]["browser"].is_string(), "{list}");
+    }
+}
+
 // `sniper-cli` says no more than the status of some answers, and what it told
 // the agent was that the outcome is unknown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
