@@ -6447,12 +6447,22 @@ body.pane-resizing-y {
   background: var(--point-soft);
 }
 
-.replay-tab-group > .replay-tab:is(.active, .selected) {
+.replay-tab-group > .replay-tab.active {
   box-shadow: inset 0 0 0 1px var(--point-border);
+}
+
+/* Hover draws with the box shadow, and the slot of a dragged tab has no fill. */
+.replay-tab-group > .replay-tab:is(.dragging, .selected) {
+  outline: 1px solid var(--point-border);
+  outline-offset: -1px;
 }
 
 .replay-tab-group > .replay-tab > :is(.replay-tab-button, .replay-tab-name-input) {
   padding-block: 2px;
+}
+
+.replay-tab-group > .replay-tab > .replay-tab-close {
+  height: 20px;
 }
 
 .replay-tab-group > .replay-tab > .replay-tab-close:hover {
@@ -6470,8 +6480,8 @@ body.pane-resizing-y {
   align-items: center;
   gap: 6px;
   max-width: 180px;
-  min-height: 25px;
-  padding: 0 8px;
+  min-height: 20px;
+  padding: 2px 8px;
   border: none;
   border-radius: 6px;
   background: color-mix(in srgb, var(--group) 16%, transparent);
