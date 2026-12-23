@@ -13,6 +13,10 @@ const state = JSON.parse(fs.readFileSync(file, "utf8"));
 const calls = (state.calls ??= []);
 const keep = () => fs.writeFileSync(file, JSON.stringify(state));
 
+// Time goes by faster here.
+const wait = globalThis.setTimeout;
+globalThis.setTimeout = (run, time, ...given) => wait(run, time / 10, ...given);
+
 const SNAPSHOT = `- heading "Shop"
 - button "Sign in" [ref=21]
 - textbox "Name" [ref=22]
@@ -23,6 +27,17 @@ function pageOf(tab) {
   const lead = (url) => {
     tab.url = url;
     tab.document = String(Number(tab.document) + 1);
+  };
+  // ego gives no page an answer while a dialog is open in it.
+  const free = () => {
+    if (state.open && state.hangs) return new Promise(() => {});
+    const { type, message } = state.open ?? {};
+    if (type) throw new Error(`cannot run while a JavaScript ${type} dialog ("${message}") is open`);
+  };
+  const answer = (name) => async () => {
+    if (!state.open) throw new Error("no dialog is open");
+    called(name);
+    [state.open, state.next] = [state.next, null];
   };
   return {
     targetId: tab.targetId,
@@ -39,7 +54,8 @@ function pageOf(tab) {
     reload: async () => called("reload"),
     async click(target) {
       called("click", target);
-      const { dialog, leads, popup } = state.click ?? {};
+      const { dialog, late, leads, popup } = state.click ?? {};
+      [state.open, state.next] = [dialog ?? late, dialog && late];
       if (leads) lead(leads);
       if (!popup) return { popups: [], dialog };
       const label = add(tab.space, popup, "p1").label;
@@ -49,11 +65,18 @@ function pageOf(tab) {
     selectOption: async (target, value) => called("selectOption", target, value),
     hover: async (target) => called("hover", target),
     focus: async (target) => called("focus", target),
-    acceptDialog: async () => called("acceptDialog"),
-    dismissDialog: async () => called("dismissDialog"),
+    acceptDialog: answer("acceptDialog"),
+    dismissDialog: answer("dismissDialog"),
+    async cdp(method) {
+      if (method === "Page.getNavigationHistory")
+        return { currentIndex: 1, entries: [{ id: 3, url: tab.url }, { id: 4, url: tab.url }] };
+      called(method);
+      if (state.holds_on) state.open = { type: "beforeunload", message: "" };
+    },
     waitForLoadState: async () => {},
     keyboard: { press: async (key) => void calls.push(["keyboard.press", key]) },
     async evaluate(run, given) {
+      await free();
       // The scripts of the page would see it.
       if (given !== undefined) calls.push(["evaluate", given]);
       const text = String(run);
@@ -65,7 +88,7 @@ function pageOf(tab) {
       if (text.includes("activeElement")) return state.focused ?? false;
       throw new Error("not played");
     },
-    snapshot: async ({ scope }) => (scope === "full_page" ? (state.snapshot ?? SNAPSHOT) : ""),
+    snapshot: async ({ scope }) => (await free()) ?? (scope === "full_page" ? (state.snapshot ?? SNAPSHOT) : ""),
     async close() {
       const { tabs } = tab.space;
       tabs.splice(tabs.indexOf(tab), 1);

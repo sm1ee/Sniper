@@ -14,6 +14,8 @@ let taken = false;
 let tab;
 // Whether a step has led away from the page that was read, or could have.
 let left = false;
+// Whether a step has done something, so that a dialog can be of its making.
+let acted = false;
 
 const idOf = (entry) => entry.label ?? entry.targetId;
 // "unknown" is how ego marks the tabs of the person.
@@ -44,8 +46,47 @@ async function pick(id) {
     tabs[0];
 }
 
+async function within(answer) {
+  let timer;
+  const late = new Promise((_, fail) => {
+    timer = setTimeout(() => fail(new Error(given.slow)), 10000);
+  });
+  try {
+    return await Promise.race([answer, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Asks a page, which says nothing while a dialog is open in it. ego gives no
+// receipt for one that comes up later than its step. One that no step can have
+// brought up is a question to the person.
+async function ask(page, question) {
+  for (let left = 3; ; left--) {
+    try {
+      return await within(question(page));
+    } catch (error) {
+      const kind = /JavaScript (\w+) dialog/.exec(error?.message)?.[1];
+      if (!kind && error?.message !== given.slow) throw error;
+      if (!left || !(acted || (kind === "alert" && isOwn(tab)))) throw new Error(given.slow);
+      const leaves = kind === "beforeunload";
+      try {
+        await (leaves ? page.acceptDialog() : page.dismissDialog());
+      } catch {
+        // It was slow for another reason.
+        throw new Error(given.slow);
+      }
+      if (leaves) dialogs.push({ kind, said: "", ok: true });
+      else notes.push("A dialog that came up later was closed.");
+    }
+  }
+}
+
+// What a fixed function in the page answers.
+const evaluate = (page, run) => ask(page, () => page.evaluate(run));
+
 // Unique to a document: the marks of a snapshot count for that one.
-const documentOf = (page) => page.evaluate(() => String(performance.timeOrigin));
+const documentOf = (page) => evaluate(page, () => String(performance.timeOrigin));
 
 // Waits until nothing in the page has changed for a while, 3 s at most.
 async function quiet() {
@@ -74,9 +115,10 @@ async function quiet() {
     });
   for (let left = 2; left > 0; left--) {
     try {
-      await tab.page.evaluate(still);
+      await evaluate(tab.page, still);
       return;
-    } catch {
+    } catch (error) {
+      if (error?.message === given.slow) throw error;
       // The page was left for another one. That one is waited for.
     }
   }
@@ -125,7 +167,9 @@ async function shows(text) {
   const says = () => ({ text: document.body?.innerText ?? "", url: location.href });
   for (const until = Date.now() + 15000; Date.now() < until; ) {
     // A page that was left for another one gives nothing.
-    const shown = await tab.page.evaluate(says).catch(() => null);
+    const shown = await evaluate(tab.page, says).catch((error) => {
+      if (error?.message === given.slow) throw error;
+    });
     if (shown && shown.url !== "about:blank") {
       if (!mayRead(shown.url)) return given.not_read;
       if (words(shown.text).includes(words(text))) return;
@@ -145,7 +189,7 @@ async function back(page) {
 }
 
 async function scroll(page, up) {
-  const [width, height] = await page.evaluate(() => [innerWidth, innerHeight]);
+  const [width, height] = await evaluate(page, () => [innerWidth, innerHeight]);
   await page.mouse.move(width / 2, height / 2);
   await page.mouse.wheel(0, height * (up ? -0.8 : 0.8));
 }
@@ -184,7 +228,8 @@ function said(text, target) {
 // Does one step. Answers why not, or nothing.
 async function run(step) {
   const stillThere = !left;
-  left ||= acts.includes(step.do) || ["goto", "tab", "close"].includes(step.do);
+  acted ||= acts.includes(step.do) || ["goto", "close"].includes(step.do);
+  left ||= acted || step.do === "tab";
   if (step.do === "goto") {
     if (!given.origins.includes(originOf(step.url))) return { went_on: step.url };
     // The person's tabs stay where they are.
@@ -225,20 +270,20 @@ async function run(step) {
       // ego takes a frame in the element for the element. The mouse goes there
       // first, so that the page can be asked what it is over.
       await page.hover(at);
-      if (await page.evaluate(over)) return given.in_a_frame;
+      if (await evaluate(page, over)) return given.in_a_frame;
       // A script can give an element another name, and it keeps its mark.
       if (said(await snapshot(page), step.target) !== said(given.lines[step.target], step.target))
         return given.changed;
       return follow(step, await page.click(at));
     case "type":
       await page.focus(at);
-      if (await page.evaluate(focused)) return given.in_a_frame;
+      if (await evaluate(page, focused)) return given.in_a_frame;
       return follow(step, await page.fill(at, step.text));
     case "select":
       return follow(step, await page.selectOption(at, step.text));
     case "press":
       if (step.target) await page.focus(at);
-      if (await page.evaluate(focused)) return given.in_a_frame;
+      if (await evaluate(page, focused)) return given.in_a_frame;
       return follow(step, await page.keyboard.press(step.key));
     case "hover":
       return follow(step, await page.hover(at));
@@ -254,7 +299,7 @@ async function run(step) {
 }
 
 async function snapshot(page) {
-  const text = await page.snapshot({ scope: "full_page" });
+  const text = await ask(page, () => page.snapshot({ scope: "full_page" }));
   return typeof text === "string" ? text : JSON.stringify(text);
 }
 

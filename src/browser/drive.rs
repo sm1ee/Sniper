@@ -670,6 +670,8 @@ const NO_TAB: &str = "No tab is open. Open a page with goto.";
 const CHANGED: &str = "The page has changed since you read it.";
 const IN_A_FRAME: &str =
     "This would reach a frame of another site, which cannot be used from here. The person can do it.";
+const SLOW: &str = "The page did not answer in time. If a dialog is open in it, ask the person to \
+                    close it.";
 const NOT_READ: &str = "This page is not read, so no text in it is waited for.";
 const NOT_THEIRS: &str = "This tab is the person's, so it stays open.";
 

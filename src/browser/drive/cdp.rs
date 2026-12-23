@@ -18,7 +18,7 @@ use tokio_tungstenite::{
 
 use super::{
     dialog_note, may_read, origin, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED,
-    IN_A_FRAME, NOT_READ, NOT_THEIRS, NO_TAB,
+    IN_A_FRAME, NOT_READ, NOT_THEIRS, NO_TAB, SLOW,
 };
 
 /// How long the page has for one call.
@@ -31,8 +31,6 @@ const SHOWN: Duration = Duration::from_secs(15);
 const MESSAGE: usize = 64 << 20;
 
 const NO_ANSWER: &str = "The browser does not answer.";
-const SLOW: &str = "The page did not answer in time. If a dialog is open in it, ask the person to \
-                    close it.";
 
 pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<Outcome, String> {
     let browser = Browser::at(endpoint)?;
@@ -61,6 +59,7 @@ pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<O
         drive,
         wire: None,
         left: false,
+        acted: false,
         notes: Vec::new(),
     };
     let mut outcome = Outcome::default();
@@ -71,6 +70,10 @@ pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<O
         }
         outcome.done += 1;
         outcome.with_person = *step == Step::HandOver;
+    }
+    if let Some(wire) = &mut driver.wire {
+        // What it was given for is done.
+        wire.accept.clear();
     }
     driver.drive.page = match outcome.with_person {
         true => None,
@@ -165,7 +168,10 @@ impl Browser {
             socket,
             calls: 0,
             main: String::new(),
-            accept: false,
+            accept: Vec::new(),
+            acted: false,
+            own: false,
+            asks: false,
             notes: Vec::new(),
             loading: HashSet::new(),
             opened_tab: false,
@@ -179,8 +185,14 @@ struct Wire {
     calls: u64,
     /// The frame of the page itself.
     main: String,
-    /// Whether a dialog is answered with OK.
-    accept: bool,
+    /// The sites whose dialogs are answered with OK.
+    accept: Vec<String>,
+    /// Whether the round has done something.
+    acted: bool,
+    /// Whether the agent opened the tab.
+    own: bool,
+    /// Whether a dialog is open that is left to the person.
+    asks: bool,
     /// What its dialogs said.
     notes: Vec<String>,
     /// Requests that began since the step and are not answered yet.
@@ -214,6 +226,9 @@ impl Wire {
     }
 
     async fn send(&mut self, method: &str, params: Value) -> Result<u64, String> {
+        if self.asks {
+            return Err(SLOW.to_string());
+        }
         self.calls += 1;
         let call = json!({ "id": self.calls, "method": method, "params": params });
         let sent = self.socket.send(Message::text(call.to_string())).await;
@@ -252,13 +267,23 @@ impl Wire {
         }
     }
 
-    /// Answers a dialog at once: the page does nothing else until then.
+    /// Answers a dialog at once: the page does nothing else until then. One that
+    /// no step can have brought up is a question to the person.
     async fn dialog(&mut self, dialog: &Value) -> Result<(), String> {
         let said = tree::folded(dialog["message"].as_str().unwrap_or_default());
         let kind = dialog["type"].as_str().unwrap_or_default();
-        let accept = self.accept || matches!(kind, "alert" | "beforeunload");
+        if !(self.acted || (self.own && kind == "alert")) {
+            self.asks = true;
+            return Err(SLOW.to_string());
+        }
+        let site = origin(dialog["url"].as_str().unwrap_or_default());
+        let allowed = site.is_some_and(|site| self.accept.contains(&site));
+        let accept = allowed || matches!(kind, "alert" | "beforeunload");
         self.notes.push(dialog_note(kind, &said, accept));
-        let answer = json!({ "accept": accept, "promptText": dialog["defaultPrompt"] });
+        let mut answer = json!({ "accept": accept });
+        if dialog["defaultPrompt"].is_string() {
+            answer["promptText"] = dialog["defaultPrompt"].clone();
+        }
         self.send("Page.handleJavaScriptDialog", answer).await?;
         Ok(())
     }
@@ -456,6 +481,8 @@ struct Driver<'a> {
     wire: Option<Wire>,
     /// Whether a step has led away from the page that was read, or could have.
     left: bool,
+    /// Whether a step has done something, so that a dialog can be of its making.
+    acted: bool,
     /// The tabs that were there, so that a new one is known.
     seen: HashSet<String>,
     /// Whether a step uses the mouse or the keys.
@@ -468,8 +495,12 @@ impl Driver<'_> {
         let origins = round.origins;
         let read = self.drive.page.clone().unwrap_or_default();
         let still_there = !self.left;
-        self.left |=
-            step.acts() || matches!(step, Step::Goto { .. } | Step::Tab { .. } | Step::Close);
+        self.acted |= step.acts() || matches!(step, Step::Goto { .. } | Step::Close);
+        self.left |= self.acted || matches!(step, Step::Tab { .. });
+        if let Some(wire) = &mut self.wire {
+            wire.acted = self.acted;
+            wire.accept.clear();
+        }
         match step {
             Step::Goto { url } => return self.goto(url, origins).await,
             Step::Tab { number } => {
@@ -498,7 +529,9 @@ impl Driver<'_> {
             }
         }
         let wire = self.wire().await?;
-        wire.accept = step.accepts();
+        if step.accepts() {
+            wire.accept = origins.to_vec();
+        }
         wire.loading.clear();
         match step {
             Step::Back => return self.back(origins).await,
@@ -584,7 +617,6 @@ impl Driver<'_> {
             self.switch(id).await?;
         }
         let wire = self.wire().await?;
-        wire.accept = false;
         wire.loading.clear();
         let opened = wire.call("Page.navigate", json!({ "url": url })).await?;
         if let Some(why) = opened["errorText"].as_str().filter(|why| !why.is_empty()) {
@@ -643,6 +675,7 @@ impl Driver<'_> {
                 return Err(NO_TAB.to_string());
             };
             let mut wire = self.browser.attach(id).await?;
+            (wire.acted, wire.own) = (self.acted, self.drive.own.contains(id));
             // A dialog that is open already is answered here, or holds this up.
             wire.call_within(CALL / 3, "Page.enable", json!({})).await?;
             let tree = wire.call("Page.getFrameTree", json!({})).await?;
@@ -1200,6 +1233,58 @@ mod tests {
         assert_eq!(outcome.notes, ["The page said “Saved”."]);
         let answer = shop.asked("Page.handleJavaScriptDialog").pop().unwrap();
         assert_eq!(answer["accept"], true);
+    }
+
+    #[tokio::test]
+    async fn ok_is_for_the_sites_of_the_round() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        let elsewhere = Some(Brings::Asks("https://pay.example.com/"));
+        shop.with(|browser| browser.click = elsewhere);
+        let outcome = round(&shop, &mut drive, &[click(true)]).await.unwrap();
+        assert_eq!(outcome.done, 1);
+        let answer = shop.asked("Page.handleJavaScriptDialog").pop().unwrap();
+        assert_eq!(answer["accept"], false);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_asks_before_it_is_left_is_left() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[goto(SHOP)]).await.unwrap();
+        shop.with(|browser| browser.holds_on = true);
+        let outcome = round(&shop, &mut drive, &[goto(SHOP)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(outcome.notes, ["The page asked before it was left."]);
+        let answer = shop.asked("Page.handleJavaScriptDialog").pop().unwrap();
+        assert_eq!(answer, json!({ "accept": true }));
+    }
+
+    #[tokio::test]
+    async fn a_dialog_that_no_step_brought_up_is_the_persons() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        for open in ["confirm", "alert"] {
+            shop.with(|browser| browser.open = Some(open));
+            let error = round(&shop, &mut drive, &[]).await.unwrap_err();
+            assert_eq!(error, SLOW);
+            let wait = Step::Wait { text: None };
+            let outcome = round(&shop, &mut drive, &[wait]).await.unwrap();
+            assert_eq!(outcome.failed.as_deref(), Some(SLOW));
+        }
+        assert!(shop.asked("Page.handleJavaScriptDialog").is_empty());
+        // What a step does goes on past it.
+        shop.with(|browser| browser.open = None);
+        round(&shop, &mut drive, &[]).await.unwrap();
+        shop.with(|browser| browser.open = Some("confirm"));
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        // Nobody may be looking at an alert in a tab of the agent's own.
+        round(&shop, &mut drive, &[goto(SHOP)]).await.unwrap();
+        shop.with(|browser| browser.open = Some("alert"));
+        let outcome = round(&shop, &mut drive, &[]).await.unwrap();
+        assert_eq!(outcome.notes, ["The page said “Sure?”."]);
+        shop.with(|browser| browser.open = Some("confirm"));
+        assert!(round(&shop, &mut drive, &[]).await.is_err());
     }
 
     #[tokio::test]

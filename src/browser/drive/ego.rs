@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{
     dialog_note, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED, IN_A_FRAME,
-    NOT_READ, NOT_THEIRS, WITH_PERSON,
+    NOT_READ, NOT_THEIRS, SLOW, WITH_PERSON,
 };
 
 const SCRIPT: &str = include_str!("ego.js");
@@ -122,6 +122,7 @@ async fn run(
         "not_theirs": NOT_THEIRS,
         "in_a_frame": IN_A_FRAME,
         "not_read": NOT_READ,
+        "slow": SLOW,
     });
     let script = script(&given);
     let until = Instant::now() + if round.opened { STARTS } else { Duration::ZERO };
@@ -561,6 +562,21 @@ mod tests {
             assert_eq!(ego.calls().last(), Some(&json!([call])));
         }
 
+        // ego gives no receipt for one that comes after it.
+        let later = "A dialog that came up later was closed.";
+        let ok = "The page asked “Delete it?”: OK.";
+        let alert = json!({ "type": "alert", "message": "Deleted" });
+        for hangs in [false, true] {
+            ego.change(|state| {
+                state["hangs"] = json!(hangs);
+                state["click"]["late"] = alert.clone();
+            });
+            let outcome = ego.does(&mut drive, &[click(true)]).await;
+            assert_eq!((outcome.done, outcome.failed), (1, None));
+            assert_eq!(outcome.notes, [ok, later]);
+            assert_eq!(drive.page.as_ref().unwrap().url, SHOP);
+        }
+
         ego.change(|state| state["click"] = json!({ "popup": "https://shop.example.com/help" }));
         let outcome = ego.does(&mut drive, &[click(false)]).await;
         assert_eq!(outcome.notes, ["It opened in a new tab."]);
@@ -582,6 +598,39 @@ mod tests {
         ego.does(&mut drive, &[goto(SHOP)]).await;
         let urls = ego.state()["spaces"][0]["tabs"].clone();
         assert_eq!(urls.as_array().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dialog_in_ego_that_no_step_brought_up_is_the_persons() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        ego.does(&mut drive, &[goto(SHOP)]).await;
+        for hangs in [false, true] {
+            ego.change(|state| {
+                state["hangs"] = json!(hangs);
+                state["open"] = json!({ "type": "confirm", "message": "Delete it?" });
+            });
+            let outcome = ego.does(&mut drive, &[]).await;
+            assert_eq!(outcome.done, 0);
+            assert_eq!(drive.page.as_ref().unwrap().text, SLOW);
+            assert_eq!(ego.calls().len(), 1);
+        }
+        // An alert in a tab of the agent's own asks nothing.
+        ego.change(|state| {
+            state["hangs"] = json!(false);
+            state["open"] = json!({ "type": "alert", "message": "Saved" });
+        });
+        ego.does(&mut drive, &[]).await;
+        assert_eq!(drive.page.as_ref().unwrap().url, SHOP);
+        assert_eq!(ego.calls().last(), Some(&json!(["p1.dismissDialog"])));
+        // A page that asks before it is left is left.
+        ego.change(|state| state["holds_on"] = json!(true));
+        let outcome = ego.does(&mut drive, &[Step::Back]).await;
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(ego.calls().last(), Some(&json!(["p1.acceptDialog"])));
     }
 
     #[cfg(unix)]

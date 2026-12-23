@@ -24,6 +24,8 @@ pub enum Brings {
     Tab(&'static str),
     /// Another name for the button itself.
     Name(&'static str),
+    /// Another page, which asks for an OK while it loads.
+    Asks(&'static str),
 }
 
 #[derive(Default)]
@@ -40,6 +42,10 @@ pub struct Browser {
     /// once the mouse does.
     pub frame_at: Option<&'static str>,
     pub comes_up: Option<&'static str>,
+    /// The kind of a dialog that is open before anybody connects.
+    pub open: Option<&'static str>,
+    /// Whether the page asks before it is left.
+    pub holds_on: bool,
     /// What `DOM.describeNode` says of the element that has the keys.
     pub focused: Option<Value>,
     /// Counts up when a tab shows another document.
@@ -135,6 +141,12 @@ impl Devtools {
         while let Some(Ok(Message::Text(call))) = socket.next().await {
             let call: Value = serde_json::from_str(&call).unwrap();
             let method = call["method"].as_str().unwrap();
+            if call["params"].get("promptText") == Some(&Value::Null) {
+                let error = json!({ "code": -32602, "message": "Invalid parameters" });
+                let answer = json!({ "id": call["id"], "error": error });
+                let _ = socket.send(Message::text(answer.to_string())).await;
+                continue;
+            }
             let (result, event) =
                 self.with(|browser| browser.answer(&tab, method, &call["params"]));
             let answer = json!({ "id": call["id"], "result": result });
@@ -246,9 +258,28 @@ impl Browser {
                 { "id": 3, "url": "https://other.example.com/" },
                 { "id": 4, "url": "https://shop.example.com/" },
             ] }),
+            "Page.enable" | "Page.navigate" if self.open.is_some() || self.holds_on => {
+                let leaves = method == "Page.navigate";
+                if leaves {
+                    self.lead(tab, params["url"].as_str().unwrap());
+                }
+                let kind = if leaves {
+                    Some("beforeunload")
+                } else {
+                    self.open
+                };
+                // Chrome leaves out what a dialog has none of.
+                let dialog = |kind| json!({ "type": kind, "message": "Sure?" });
+                let event = |kind| event("Page.javascriptDialogOpening", dialog(kind));
+                return (json!({}), kind.and_then(event));
+            }
             "Page.navigate" => {
                 self.lead(tab, params["url"].as_str().unwrap());
                 json!({ "frameId": "main" })
+            }
+            "Page.handleJavaScriptDialog" => {
+                self.open = None;
+                json!({})
             }
             "Page.close" => {
                 self.tabs.retain(|(id, _)| id != tab);
@@ -260,10 +291,18 @@ impl Browser {
             }
             "Input.dispatchMouseEvent" if params["type"] == "mouseReleased" => {
                 let event = match self.click {
-                    Some(Brings::Dialog(kind, message)) => event(
-                        "Page.javascriptDialogOpening",
-                        json!({ "type": kind, "message": message }),
-                    ),
+                    Some(Brings::Dialog(kind, message)) => {
+                        let url = &self.tabs.iter().find(|(id, _)| id == tab).unwrap().1;
+                        let dialog = json!({
+                            "type": kind, "message": message, "url": url, "defaultPrompt": "",
+                        });
+                        event("Page.javascriptDialogOpening", dialog)
+                    }
+                    Some(Brings::Asks(url)) => {
+                        self.lead(tab, url);
+                        let dialog = json!({ "type": "confirm", "message": "OK?", "url": url });
+                        event("Page.javascriptDialogOpening", dialog)
+                    }
                     Some(Brings::Page(url)) => {
                         self.lead(tab, url);
                         None
