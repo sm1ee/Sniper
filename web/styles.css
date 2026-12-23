@@ -6847,14 +6847,147 @@ button.utility-button.replay-tab-add {
   border-bottom-color: var(--point-soft);
 }
 
-/* Keep Message readable in narrow windows; the existing table shell scrolls. */
-.mini-table.event-log-table {
-  min-width: 680px;
+/* The Logger. A row is one line: when, where in the app, and what. */
+.event-log {
+  position: relative;
+  min-height: 0;
+  overflow: auto;
+  /* drawEventLog holds the place that is read, in WebKit too. */
+  overflow-anchor: none;
+  font-size: var(--font-xs);
+  line-height: calc(var(--font-xs) + 5px);
 }
 
-/* Runtime sources and messages can contain tokens with no word boundaries. */
-.event-log-table tbody td:nth-child(n + 3) {
+.event-log:focus-visible {
+  outline: 2px solid var(--point);
+  outline-offset: -2px;
+}
+
+.event-log-day {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--table-head-top);
+  color: var(--text-soft);
+  font-weight: 500;
+}
+
+.event-log-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: calc(var(--font-xs) * 4.8) calc(var(--font-xs) * 5.6) minmax(0, 1fr) auto;
+  gap: 0 12px;
+  padding: 6px 12px 6px 24px;
+  border-bottom: 1px solid color-mix(in srgb, var(--text) 5%, transparent);
+  cursor: pointer;
+  /* Not under the day that stays at the top. */
+  scroll-margin-top: calc(var(--font-xs) + 18px);
+}
+
+.event-log-row:hover {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.event-log-row.selected {
+  outline: 1px solid var(--point-border);
+  outline-offset: -1px;
+  background: var(--point-soft);
+}
+
+.event-log-time,
+.event-log-place,
+.event-log-message,
+.event-log-empty {
+  color: var(--text-soft);
+}
+
+.event-log-time {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.event-log-place {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.event-log-place:hover {
+  color: var(--text);
+}
+
+.event-log-text {
+  grid-column: 3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.event-log-row.is-inside .event-log-text {
+  padding-left: 12px;
+}
+
+.event-log-row.selected .event-log-text {
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.event-log-count {
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.event-log-title ~ .event-log-message {
+  margin-left: 4px;
+}
+
+.event-log-row.is-warning {
+  --tone: var(--warning);
+}
+
+.event-log-row.is-error {
+  --tone: var(--danger);
+}
+
+.event-log-row:is(.is-warning, .is-error) .event-log-title {
+  color: var(--tone);
+}
+
+/* The dot of a toast, in the row's first pixels. */
+.event-log-mark {
+  position: absolute;
+  top: calc(6px + (var(--font-xs) + 5px) / 2 - 3px);
+  left: 11px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tone);
+}
+
+.event-log-lead {
+  display: none;
+  align-self: start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-soft);
+  font: inherit;
+  cursor: pointer;
+}
+
+.event-log-row:is(:hover, .selected) > .event-log-lead {
+  display: block;
+}
+
+.event-log-lead:hover {
+  color: var(--text);
+}
+
+.event-log-empty {
+  margin: 0;
+  padding: 12px;
 }
 
 /* Keep names flexible while counts and actions retain a usable budget.

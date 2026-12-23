@@ -15,12 +15,14 @@ function fixture() {
   const state = { eventLog: [entry("fixture-saved")] };
   const requests = [], rendered = [], timers = new Map();
   let nextTimer = 0;
-  const els = { eventLogTableBody: {} };
+  const els = { eventLogSearch: { value: "" } };
   const context = loadFunctions([
     "loadEventLog", "resetEventLogUiState", "applyEventLogEntry", "clearEventLog", "mergeEventLogEntries",
-    "jsonArray", "requireOkResponse", "renderEventLog", "escapeHtml", "withButtonProgress",
+    "jsonArray", "requireOkResponse", "renderEventLog", "withButtonProgress",
   ], {
-    state, els, session: "fixture-session-a", workspaceStateGeneration: 0, EVENT_LOG_LIMIT: 500,
+    state, els, session: "fixture-session-a", workspaceStateGeneration: 0, EVENT_LOG_LIMIT: 500, EVENT_LOG_PAGE: 500, _eventLogIsWhole: false, _eventLogFrame: 0,
+    eventLogView: {}, newEventLogView: () => ({}), setToggleButton() {}, drawEventLog() {},
+    requestAnimationFrame: draw => draw(),
     renderEventLogNews() {}, _eventLogSeen: new Map(), _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 0, _eventLogClearGeneration: 0,
     BUTTON_PROGRESS_DELAY_MS: 180,
     fetch(path, options) { const request = { path, options, ...deferred() }; requests.push(request); return request.promise; },
@@ -210,6 +212,25 @@ test("an empty current snapshot and the retained-entry limit still apply", async
   f.resolve(1, []);
   await empty;
   assert.deepEqual(ids(f), []);
+});
+
+test("the whole log is read once, for the screen that shows it", async () => {
+  const f = fixture(), limits = () => f.requests.map(request => Number(/limit=(\d+)/.exec(request.path)[1]));
+  Object.assign(f.context, { EVENT_LOG_LIMIT: 100, EVENT_LOG_PAGE: 2 });
+  const read = async (...names) => {
+    const loading = f.context.loadEventLog();
+    f.resolve(f.requests.length - 1, names.map(entry));
+    await loading;
+    return ids(f).join();
+  };
+  assert.equal(await read("d", "c"), "d,c", "on another screen the newest are enough");
+  f.state.activeTool = "logger";
+  assert.equal(await read("d", "c", "b", "a"), "d,c,b,a");
+  assert.equal(await read("e", "d"), "e,d,c,b,a", "what is held stays below the newest");
+  assert.equal(await read("h", "g"), "h,g", "events were missed between");
+  assert.equal(await read("h", "g", "f", "e"), "h,g,f,e", "so the whole is read again");
+  assert.equal(await read("i"), "i", "cleared elsewhere");
+  assert.deepEqual(limits(), [2, 100, 2, 2, 100, 2]);
 });
 
 function button() {

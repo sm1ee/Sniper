@@ -2079,33 +2079,16 @@
 
         <section class="logger-shell hidden" id="loggerShell">
           <section class="panel-card">
-            <header class="panel-toolbar">
-              <h2>Event log</h2>
-              <div class="toolbar-actions">
-                <button class="secondary-action" id="clearEventLogButton" type="button">Clear</button>
+            <section class="filter-bar">
+              <label class="search-box" aria-label="Search the log">
+                <input id="eventLogSearch" type="search" placeholder="Search" spellcheck="false" autocomplete="off" />
+              </label>
+              <div class="filter-actions">
+                <button class="scope-pill" id="eventLogProblems" type="button" aria-pressed="false" title="Show only warnings and errors">Problems</button>
+                <button class="secondary-action" id="clearEventLogButton" type="button" title="Remove every event of this session">Clear</button>
               </div>
-            </header>
-            <div class="history-table-shell">
-              <table class="mini-table event-log-table">
-                <colgroup>
-                  <col style="width: max(148px, calc(var(--font-xs) * 9.4 + 24px))" />
-                  <col style="width: 60px" />
-                  <col style="width: max(112px, calc(var(--font-xs) * 7.4 + 24px))" />
-                  <col style="width: max(160px, calc(var(--font-xs) * 12.5 + 24px))" />
-                  <col />
-                </colgroup>
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Level</th>
-                    <th>Source</th>
-                    <th>Title</th>
-                    <th>Message</th>
-                  </tr>
-                </thead>
-                <tbody id="eventLogTableBody"></tbody>
-              </table>
-            </div>
+            </section>
+            <div class="event-log" id="eventLogList" role="tree" aria-label="Event log" tabindex="0"></div>
           </section>
         </section>
 

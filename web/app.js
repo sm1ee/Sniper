@@ -141,7 +141,21 @@ const WEBSOCKET_DETAIL_FRAME_LIMIT = 1000;
 const WEBSOCKET_MAX_LOADED_FRAMES = 5000;
 const WEBSOCKET_FRAME_ROW_PREVIEW_CHARS = 160;
 const FINDINGS_BADGE_POLL_INTERVAL_MS = 30000;
-const EVENT_LOG_LIMIT = 200;
+// As many as a session keeps, and a part of them: the newest ones that are
+// read again and again, and what the Logger draws at a time.
+const EVENT_LOG_LIMIT = 20_000;
+const EVENT_LOG_PAGE = 200;
+// A source by the name its place has in the app.
+const EVENT_LOG_PLACES = {
+  agent: "Agent", capture: "Capture", config: "Settings", fuzzer: "Fuzzer", intercept: "Intercept", match_replace: "Replace",
+  oast: "OAST", proxy: "Proxy", replay: "Replay", runtime: "Sniper", scope: "Scope", sequence: "Sequence", settings: "Settings",
+  templates: "Scan", websocket: "WebSocket",
+};
+// The screens an event can lead to, by their names in AGENT_SCREENS.
+const EVENT_LOG_LEADS = {
+  "capture-settings": "Settings", fuzzer: "Fuzzer", history: "History", intercept: "Intercept", oast: "OAST", replace: "Replace",
+  scan: "Scan", scope: "Scope", sequence: "Sequence", websockets: "WebSocket",
+};
 const WS_REPLAY_MAX_LOADED_FRAMES = 10000;
 const WS_REPLAY_MAX_RENDERED_FRAMES = 1000;
 const WS_REPLAY_MAX_PERSISTED_FRAMES = 1000;
@@ -718,6 +732,8 @@ let _websocketDetailGeneration = 0;
 let _eventLogLoadGeneration = 0;
 let _eventLogMutationGeneration = 0;
 let _eventLogClearGeneration = 0;
+let _eventLogIsWhole = false;
+let _eventLogFrame = 0;
 // The time of the newest event each session's log had on screen. A window
 // starts it at what it finds: that is no news.
 const _eventLogSeen = new Map();
@@ -824,7 +840,7 @@ for (const id of `
   replayPortError replayRequestHighlight replayRequestEditor replayRequestSearchInput
   replayRequestSearchMeta replayResponseMeta replayResponseCM replayResponseSearchInput
   curlImportModal compareModal replayResponseSearchMeta sendReplayButton cancelReplayButton
-  replayBackButton replayForwardButton replayFollowRedirectButton eventLogTableBody
+  replayBackButton replayForwardButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
   clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
   matchReplaceForm matchReplaceEmpty matchReplaceDescription matchReplaceScope matchReplaceTarget
   matchReplaceSearch matchReplaceReplace matchReplaceReplaceEnabled matchReplaceAnnotationNote
@@ -2669,6 +2685,7 @@ function bindEvents() {
     });
   }
   bindOastTable();
+  bindEventLog();
   els.replaySchemeSelect.addEventListener("change", () => {
     applyReplayTargetFields().catch((error) => console.error(error));
   });
@@ -8826,7 +8843,11 @@ function scheduleVisibleWebsocketSelectionSync(options = {}) {
 
 function resetEventLogUiState() {
   _eventLogLoadGeneration += 1;
+  _eventLogIsWhole = false;
   state.eventLog = [];
+  eventLogView = newEventLogView();
+  els.eventLogSearch.value = "";
+  setToggleButton(els.eventLogProblems, false);
 }
 
 async function loadEventLog() {
@@ -8834,18 +8855,28 @@ async function loadEventLog() {
   const loadGeneration = ++_eventLogLoadGeneration;
   const mutationGeneration = _eventLogMutationGeneration;
   const clearGeneration = _eventLogClearGeneration;
+  // The whole log is megabytes. It is read once, for the screen that shows it.
+  const limit = state.activeTool === "logger" && !_eventLogIsWhole ? EVENT_LOG_LIMIT : EVENT_LOG_PAGE;
   const isCurrent = () => sessionId === currentSessionId()
     && loadGeneration === _eventLogLoadGeneration
     && clearGeneration === _eventLogClearGeneration;
   try {
-    const response = await fetch(sessionQueryPath(`/api/event-log?limit=${EVENT_LOG_LIMIT}`, sessionId));
+    const response = await fetch(sessionQueryPath(`/api/event-log?limit=${limit}`, sessionId));
     if (!isCurrent()) return;
     await requireOkResponse(response, "Failed to load event log.");
     const entries = jsonArray(await response.json());
     if (!isCurrent()) return;
-    state.eventLog = mutationGeneration === _eventLogMutationGeneration
-      ? entries.slice(0, EVENT_LOG_LIMIT)
-      : mergeEventLogEntries(state.eventLog, entries);
+    // What came while this was read is at the top of what is held.
+    const came = _eventLogMutationGeneration - mutationGeneration;
+    const ids = new Set(entries.map((entry) => entry.id));
+    // A part goes on in what is held, unless events were missed between them.
+    const isPart = limit === EVENT_LOG_PAGE && entries.length >= limit;
+    const goesOn = isPart && state.eventLog.slice(came).some((entry) => ids.has(entry.id));
+    if (!isPart || !goesOn) _eventLogIsWhole = !isPart;
+    state.eventLog = mergeEventLogEntries(
+      [...state.eventLog.slice(0, came), ...entries],
+      goesOn ? state.eventLog.slice(came) : [],
+    );
     if (!_eventLogSeen.has(sessionId)) _eventLogSeen.set(sessionId, Date.parse(state.eventLog[0]?.captured_at) || 0);
     renderEventLog();
   } catch (error) {
@@ -8869,7 +8900,11 @@ function applyEventLogEntry(entry) {
   }
   _eventLogMutationGeneration += 1;
   state.eventLog = mergeEventLogEntries([entry], state.eventLog);
-  renderEventLog();
+  // Many can come at once: they are drawn once a frame.
+  _eventLogFrame ||= requestAnimationFrame(() => {
+    _eventLogFrame = 0;
+    renderEventLog();
+  });
   return true;
 }
 
@@ -9236,7 +9271,8 @@ async function pollAuxiliaryData() {
   }
 
   if (state.activeTool === "logger") {
-    tasks.push(loadEventLog());
+    // The queues too: a row leads to a held message as long as it is held.
+    tasks.push(loadEventLog(), loadIntercepts(true, { autoSwitch: false }), loadResponseIntercepts(true, { autoSwitch: false }));
   }
 
   if (state.activeTool === "target") tasks.push(loadTargetSiteMap());
@@ -19299,29 +19335,352 @@ function parseReplayHttpVersionToken(token) {
   return normalized;
 }
 
+// How the log is looked at. Each session starts with its own.
+function newEventLogView() {
+  return { search: "", problems: false, place: "", selected: null, open: new Set(), drawn: EVENT_LOG_PAGE, newest: null };
+}
+
+let eventLogView = newEventLogView();
+
+// What is made of an entry once: the log is read again and again.
+const _eventLogFacts = new WeakMap();
+function eventLogFacts(entry) {
+  let facts = _eventLogFacts.get(entry);
+  if (!facts) {
+    const source = String(entry.source || "").replaceAll("_", " ");
+    const place = EVENT_LOG_PLACES[entry.source] || source.charAt(0).toUpperCase() + source.slice(1);
+    facts = {
+      place,
+      day: new Date(entry.captured_at).toDateString(),
+      kind: [entry.level, entry.source, entry.title].join("\n"),
+      text: `${place} ${entry.title} ${entry.message}`.toLowerCase(),
+    };
+    _eventLogFacts.set(entry, facts);
+  }
+  return facts;
+}
+
+// The rows to draw: a heading for each day, and one row for entries that
+// follow each other and say the same. An open one has its entries below it.
+function eventLogRows() {
+  const { search, problems, place, open, selected, drawn } = eventLogView;
+  const wanted = search.trim().toLowerCase();
+  const groups = [];
+  let day = null, last = null;
+  for (const entry of state.eventLog) {
+    const facts = eventLogFacts(entry);
+    if (problems && entry.level === "info" || place && facts.place !== place || wanted && !facts.text.includes(wanted)) continue;
+    if (facts.day !== day) {
+      day = facts.day;
+      last = null;
+      groups.push({ key: day, day: eventLogDay(day) });
+    }
+    if (last?.kind === facts.kind) {
+      last.entries.push(entry);
+    } else {
+      last = { kind: facts.kind, entries: [entry] };
+      groups.push(last);
+    }
+  }
+  const rows = [];
+  for (const group of groups) {
+    if (rows.length >= drawn) break;
+    const entry = group.entries?.[0];
+    if (!entry || group.entries.length === 1) {
+      rows.push(entry ? { key: entry.id, entry } : group);
+      continue;
+    }
+    // Its oldest entry names it: newer ones join while it is open.
+    const key = `group-${group.entries.at(-1).id}`;
+    // What is chosen stays in sight when others join it.
+    if (group.entries.some(({ id }) => id === selected)) open.add(key);
+    const isOpen = open.has(key);
+    rows.push({ key, entry, entries: group.entries, count: group.entries.length, isOpen });
+    if (isOpen) for (const inside of group.entries.slice(0, drawn)) rows.push({ key: inside.id, entry: inside, isInside: true });
+  }
+  return rows;
+}
+
+function eventLogDay(day) {
+  const now = new Date();
+  if (day === now.toDateString()) return "Today";
+  if (day === new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString()) return "Yesterday";
+  const date = new Date(day);
+  const year = date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" };
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", ...year });
+}
+
+// The screen a row goes to, or "".
+function eventLogLead(entry) {
+  const { screen, id } = entry.about || {};
+  if (id && [state.intercepts, state.responseIntercepts].some((held) => held.some((item) => item.id === id))) return "intercept";
+  // Let go: the row it has in History has another id.
+  if (screen === "intercept" && id) return "";
+  return EVENT_LOG_LEADS[screen] ? screen : "";
+}
+
+async function openEventLogEntry(entry) {
+  const screen = eventLogLead(entry), id = entry.about?.id;
+  if (!screen) return;
+  if (screen === "history" && id) {
+    const sessionId = currentSessionId();
+    const isListed = state.items.some((item) => item.id === id)
+      || (await fetch(transactionPath(id, sessionId), { method: "HEAD" })).status !== 404;
+    if (sessionId !== currentSessionId()) return;
+    if (isListed) jumpToTransaction(id);
+    else showToast("This request is no longer in History.", "info");
+    return;
+  }
+  openAgentScreen(screen, screen === "fuzzer" || screen === "sequence" ? id : undefined);
+  if (screen === "intercept" && id) {
+    const queue = state.responseIntercepts.some((item) => item.id === id) ? "response" : "request";
+    switchInterceptQueueTab(queue);
+    await selectInterceptQueueItem(queue, id);
+  } else if (screen === "websockets" && id) {
+    await selectWebsocketSession(id, { scroll: true });
+  }
+}
+
+// A request in a message has its method in the colour History gives it.
+function eventLogMessage(message) {
+  const [, before, method] = /^((?:.*?: )?)([A-Z]{3,10}) [^\s/]+\//.exec(message) || [];
+  if (!method) return message ? [message] : [];
+  const pill = document.createElement("span");
+  pill.className = `method-pill ${methodTone(method)}`;
+  pill.textContent = method;
+  return [before, pill, message.slice(before.length + method.length)].filter(Boolean);
+}
+
+function eventLogNode(row, lead) {
+  const make = (tag, name, ...inside) => {
+    const node = document.createElement(tag);
+    node.className = name;
+    node.append(...inside);
+    return node;
+  };
+  if (row.day) {
+    const heading = make("div", "event-log-day", row.day);
+    heading.setAttribute("role", "presentation");
+    return heading;
+  }
+  const { entry, count, isOpen, isInside } = row;
+  const { title, level } = entry;
+  const place = eventLogFacts(entry).place;
+  const node = make("div", "event-log-row");
+  node.id = `event-log-${row.key}`;
+  node.setAttribute("role", "treeitem");
+  node.setAttribute("aria-level", isInside ? "2" : "1");
+  if (count) node.setAttribute("aria-expanded", String(isOpen));
+  if (level !== "info") {
+    const mark = make("span", "event-log-mark");
+    mark.setAttribute("role", "img");
+    mark.setAttribute("aria-label", level === "error" ? "Error" : "Warning");
+    node.append(mark);
+  }
+  node.classList.toggle("is-warning", level === "warn");
+  node.classList.toggle("is-error", level === "error");
+  node.classList.toggle("is-inside", Boolean(isInside));
+  const time = make("span", "event-log-time", formatHeldTime(entry.captured_at));
+  time.title = formatTimestamp(entry.captured_at);
+  // A failure's message can start with its title.
+  const message = entry.message.startsWith(`${title}: `) ? entry.message.slice(title.length + 2) : entry.message;
+  const text = make("span", "event-log-text");
+  node.append(time);
+  // The group's row says the place and the title for its entries.
+  if (!isInside) {
+    const from = make("span", "event-log-place", place);
+    from.title = eventLogView.place ? "Show every source" : `Show only ${place}`;
+    node.append(from);
+  }
+  if (!isInside || !message) text.append(make("span", "event-log-title", title));
+  if (count) text.append(" ", make("span", "event-log-count", `×${count}`));
+  if (message && !isOpen) text.append(isInside ? "" : " ", make("span", "event-log-message", ...eventLogMessage(message)));
+  node.append(text);
+  if (lead) {
+    const go = make("button", "event-log-lead", `Open in ${EVENT_LOG_LEADS[lead]}`);
+    go.setAttribute("type", "button");
+    // Enter on the row does the same.
+    go.setAttribute("tabindex", "-1");
+    node.append(go);
+  }
+  return node;
+}
+
+// The rows that stay keep their elements, and with them a selection of text,
+// the pointer's row and the place that is read.
+function drawEventLog() {
+  const list = els.eventLogList, view = eventLogView, top = list.scrollTop;
+  const isSeen = (node) => node.offsetTop + node.offsetHeight > top && node.offsetTop < top + list.clientHeight;
+  // At the top with nothing chosen the log is followed. Else a row in sight
+  // stays where it is: the chosen one, or the first.
+  const inSight = top || view.selected ? [...list.children].filter((node) => node._row && !node._row.day && isSeen(node)) : [];
+  const kept = inSight.find((node) => node._row.key === view.selected) || (top ? inSight[0] : null);
+  const keptAt = kept?.offsetTop;
+  if (kept) view.drawn += Math.max(0, state.eventLog.findIndex(({ id }) => id === view.newest));
+  view.newest = state.eventLog[0]?.id;
+  const have = new Map([...list.children].map((node) => [node._row?.key, node]));
+  let at = list.firstChild;
+  for (const row of eventLogRows()) {
+    const lead = row.day || row.count ? "" : eventLogLead(row.entry);
+    const is = [row.day, row.count, row.isOpen, row.isInside, lead, view.place, row.entry?.id].join();
+    let node = have.get(row.key);
+    if (!node || node._is !== is) {
+      const made = eventLogNode(row, lead);
+      if (node) {
+        list.insertBefore(made, node);
+        if (at === node) at = made;
+        node.remove();
+      }
+      node = made;
+      node._is = is;
+    }
+    node._row = row;
+    if (node === at) at = at.nextSibling;
+    else list.insertBefore(node, at);
+  }
+  while (at) {
+    const next = at.nextSibling;
+    at.remove();
+    at = next;
+  }
+  if (!list.firstChild) {
+    const empty = document.createElement("p");
+    empty.className = "event-log-empty";
+    empty.textContent = state.eventLog.length ? "No matches" : "No events yet.";
+    list.append(empty);
+  }
+  // By its key: a row that others join is drawn again.
+  const now = kept && [...list.children].find((node) => node._row?.key === kept._row.key);
+  if (now) list.scrollTop = top + now.offsetTop - keptAt;
+  markEventLogSelection();
+}
+
+function markEventLogSelection() {
+  const list = els.eventLogList;
+  list.removeAttribute("aria-activedescendant");
+  for (const node of list.children) {
+    if (!node._row || node._row.day) continue;
+    const isSelected = node._row.key === eventLogView.selected;
+    node.classList.toggle("selected", isSelected);
+    node.setAttribute("aria-selected", String(isSelected));
+    if (isSelected) list.setAttribute("aria-activedescendant", node.id);
+  }
+}
+
+function selectEventLogRow(key) {
+  eventLogView.selected = key;
+  markEventLogSelection();
+}
+
+function moveEventLogSelection(step) {
+  const rows = () => [...els.eventLogList.children].filter((node) => node._row && !node._row.day);
+  let nodes = rows();
+  const from = nodes.findIndex((node) => node._row.key === eventLogView.selected);
+  const to = from < 0 ? (step > 0 ? 0 : nodes.length - 1) : Math.max(0, from + step);
+  if (to >= nodes.length) {
+    eventLogView.drawn += EVENT_LOG_PAGE;
+    drawEventLog();
+    nodes = rows();
+  }
+  const node = nodes[Math.min(to, nodes.length - 1)];
+  if (!node) return;
+  selectEventLogRow(node._row.key);
+  node.scrollIntoView({ block: "nearest" });
+}
+
+function toggleEventLogGroup(row) {
+  const { open } = eventLogView;
+  // The group is chosen first: a chosen entry holds its group open.
+  eventLogView.selected = row.key;
+  if (!open.delete(row.key)) open.add(row.key);
+  const play = trackMoves(els.eventLogList, ".event-log-row", (node) => node._row?.key);
+  drawEventLog();
+  play();
+}
+
+function eventLogCopyText(row) {
+  return (row.entries || [row.entry]).map((entry) => {
+    const { title, message } = entry;
+    const said = message.startsWith(`${title}: `) ? message : [title, message].filter(Boolean).join("  ");
+    return [formatTimestamp(entry.captured_at), eventLogFacts(entry).place, said].join("  ");
+  }).join("\n");
+}
+
+function bindEventLog() {
+  const list = els.eventLogList;
+  const goTo = (entry) => openEventLogEntry(entry).catch((error) => showToast(error?.message || "Failed to open it.", "error"));
+  const narrow = (change) => {
+    Object.assign(eventLogView, change, { drawn: EVENT_LOG_PAGE });
+    drawEventLog();
+  };
+  els.eventLogSearch.addEventListener("input", () => {
+    list.scrollTop = 0;
+    narrow({ search: els.eventLogSearch.value });
+  });
+  els.eventLogProblems.addEventListener("click", () => {
+    narrow({ problems: !eventLogView.problems });
+    setToggleButton(els.eventLogProblems, eventLogView.problems);
+  });
+  list.addEventListener("click", (event) => {
+    const row = event.target.closest(".event-log-row")?._row;
+    // A drag over the text is there to copy it.
+    if (!row || String(window.getSelection() || "")) return;
+    if (event.target.closest(".event-log-lead")) {
+      goTo(row.entry);
+      return;
+    }
+    if (event.target.closest(".event-log-place")) {
+      eventLogView.selected = row.key;
+      narrow({ place: eventLogView.place ? "" : eventLogFacts(row.entry).place });
+      return;
+    }
+    if (row.count) toggleEventLogGroup(row);
+    else selectEventLogRow(row.key);
+  });
+  list.addEventListener("dblclick", (event) => {
+    const row = event.target.closest(".event-log-row")?._row;
+    if (row && !row.count && !event.target.closest(".event-log-lead, .event-log-place")) goTo(row.entry);
+  });
+  list.addEventListener("contextmenu", (event) => {
+    const row = event.target.closest(".event-log-row")?._row;
+    if (!row) return;
+    event.preventDefault();
+    event.stopPropagation();
+    selectEventLogRow(row.key);
+    const at = new DOMRect(event.clientX, event.clientY);
+    const lead = row.count ? "" : eventLogLead(row.entry);
+    showChoiceMenu({ getBoundingClientRect: () => at, focus: () => list.focus({ preventScroll: true }) }, [{ rows: [
+      ...(lead ? [{ label: `Open in ${EVENT_LOG_LEADS[lead]}`, pick: () => goTo(row.entry) }] : []),
+      { label: "Copy", pick: () => copyTextToClipboard(eventLogCopyText(row)).catch((error) => console.error(error)) },
+    ] }]);
+  });
+  list.addEventListener("scroll", () => {
+    if (list.children.length < eventLogView.drawn || list.scrollTop + list.clientHeight < list.scrollHeight - 600) return;
+    eventLogView.drawn += EVENT_LOG_PAGE;
+    drawEventLog();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (state.activeTool !== "logger" || event.isComposing) return;
+    const step = tableArrowStep(event);
+    if (step) {
+      event.preventDefault();
+      moveEventLogSelection(step);
+      return;
+    }
+    if (event.target !== list || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    const row = [...list.children].find((node) => node.classList.contains("selected"))?._row;
+    if (!row) return;
+    if (event.key === "Enter" && !row.count) goTo(row.entry);
+    else if (row.count && (event.key === "Enter" || event.key === (row.isOpen ? "ArrowLeft" : "ArrowRight"))) toggleEventLogGroup(row);
+    else return;
+    event.preventDefault();
+  });
+}
+
 function renderEventLog() {
   renderEventLogNews();
-  const markup = state.eventLog.length
-    ? state.eventLog
-        .map((entry) => `
-          <tr>
-            <td>${escapeHtml(formatTimestamp(entry.captured_at))}</td>
-            <td>${escapeHtml(entry.level)}</td>
-            <td>${escapeHtml(entry.source)}</td>
-            <td>${escapeHtml(entry.title)}</td>
-            <td>${escapeHtml(entry.message)}</td>
-          </tr>
-        `)
-        .join("")
-    : `
-        <tr class="empty-row">
-          <td colspan="5">No events yet.</td>
-        </tr>
-      `;
-  if (els.eventLogTableBody._rows !== markup) {
-    els.eventLogTableBody.innerHTML = markup;
-    els.eventLogTableBody._rows = markup;
-  }
+  // Off screen nothing is drawn: a failing server makes many events a second.
+  if (state.activeTool === "logger") drawEventLog();
 }
 
 function renderMatchReplaceRules() {

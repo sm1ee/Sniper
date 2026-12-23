@@ -25,16 +25,17 @@ function fixture() {
     classList: { add: (...names) => names.forEach(name => classes.add(name)), remove: (...names) => names.forEach(name => classes.delete(name)) },
     addEventListener: (name, callback) => listeners.set(name, callback),
   };
-  const els = { clearEventLogButton: button, eventLogTableBody: {} };
+  const els = { clearEventLogButton: button, eventLogSearch: { value: "" } };
   const c = loadFunctions([
     "clearEventLog", "resetEventLogUiState", "loadEventLog", "mergeEventLogEntries", "jsonArray",
     "currentSessionId", "expectedActiveSessionIdForWrite", "sessionWritePath", "sessionQueryPath",
     "requireOkResponse", "readApiErrorMessage", "formatStructuredApiErrorMessage",
     "handleExternalSessionChanged", "reloadSessionWorkspace", "resetSessionScopedUiState", "loadSessions",
     "hasPendingWorkspaceStateSave", "canLeaveSessionAfterDraftPreflight", "onClickWithProgress", "withButtonProgress",
-    "renderEventLog", "escapeHtml",
+    "renderEventLog",
   ], {
-    state, els, URLSearchParams, EVENT_LOG_LIMIT: 500, BUTTON_PROGRESS_DELAY_MS: 180,
+    state, els, URLSearchParams, EVENT_LOG_LIMIT: 500, EVENT_LOG_PAGE: 500, _eventLogIsWhole: false, _eventLogFrame: 0,
+    eventLogView: {}, newEventLogView: () => ({}), setToggleButton() {}, drawEventLog() {}, BUTTON_PROGRESS_DELAY_MS: 180,
     renderEventLogNews() {}, _eventLogSeen: new Map(), _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 3, _eventLogClearGeneration: 2,
     workspaceLoaded: true, workspaceStateGeneration: 7, workspaceSaveDirty: false, workspaceSaveTimer: null,
     workspaceSaveInFlight: false, workspaceSaveLoopPromise: null, workspaceSaveConflictPending: false,
@@ -112,7 +113,7 @@ function fixture() {
 function take(f) {
   return { events: f.state.eventLog, rendered: f.renders.length,
     mutation: f.c._eventLogMutationGeneration, clear: f.c._eventLogClearGeneration,
-    load: f.c._eventLogLoadGeneration, html: f.els.eventLogTableBody.innerHTML };
+    load: f.c._eventLogLoadGeneration };
 }
 function assertIdle(f) {
   assert.equal(f.button.disabled, false); assert.equal(f.button._buttonProgress, undefined);

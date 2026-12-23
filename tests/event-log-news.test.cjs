@@ -16,7 +16,8 @@ function fixture() {
     "loadEventLog", "resetEventLogUiState", "applyEventLogEvent", "applyEventLogEntry", "mergeEventLogEntries",
     "renderEventLogNews", "jsonArray", "requireOkResponse",
   ], {
-    state, els: { loggerTab: tab }, session: "a", EVENT_LOG_LIMIT: 200, _eventLogSeen: new Map(),
+    state, els: { loggerTab: tab, eventLogSearch: {} }, session: "a", EVENT_LOG_LIMIT: 200, EVENT_LOG_PAGE: 200, _eventLogIsWhole: false, _eventLogFrame: 0,
+    eventLogView: {}, newEventLogView: () => ({}), setToggleButton() {}, requestAnimationFrame: draw => draw(), _eventLogSeen: new Map(),
     _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 0, _eventLogClearGeneration: 0,
     sessionQueryPath: (path, session) => session,
     fetch: async session => ({ ok: true, json: async () => saved[session] }),

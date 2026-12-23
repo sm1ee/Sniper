@@ -13,13 +13,14 @@ function fixture() {
   const state = { activeTool: "dashboard", eventLog: [entry("saved-old")] };
   const requests = [], actions = [], toasts = [], panels = [];
   let listener;
-  const els = { eventLogTableBody: {} };
+  const els = {};
   const c = loadFunctions([
     "retireFindingActionProgress", "invalidateFindingNavigation", "setActiveTool", "loadEventLog", "jsonArray",
-    "renderEventLog", "escapeHtml", "mergeEventLogEntries",
+    "renderEventLog", "mergeEventLogEntries",
   ], {
     closeScannerSettings() {},
-    state, els, renderEventLogNews() {}, _eventLogSeen: new Map(), session: "saved-session", EVENT_LOG_LIMIT: 500,
+    state, els, renderEventLogNews() {}, _eventLogSeen: new Map(), session: "saved-session", EVENT_LOG_LIMIT: 500, EVENT_LOG_PAGE: 500, _eventLogIsWhole: false, _eventLogFrame: 0,
+    eventLogView: {}, newEventLogView: () => ({}), setToggleButton() {}, drawEventLog() {},
     _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 0, _eventLogClearGeneration: 0,
     sanitizeActiveTool: value => value, scheduleUiSettingsSave() {},
     renderToolPanels() { panels.push(state.activeTool); },
