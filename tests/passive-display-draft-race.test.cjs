@@ -112,6 +112,7 @@ test("a background settings snapshot preserves the open appearance preview", () 
 for (const preview of [false, true]) {
   test(`late startup hydration preserves an open ${preview ? "preview" : "unpreviewed"} appearance draft`, async () => {
     const f = fixture(); f.context.displaySettingsReady = false; f.draft(preview);
+    f.context.takeOverAutoContentLength = () => {};
     f.context.loadUiSettings = async () => f.context.applyUiSettingsSnapshot(f.remote);
     const start = appSource.indexOf("  await loadUiSettings();");
     const end = appSource.indexOf("  await loadSessions();", start);
@@ -125,6 +126,7 @@ for (const preview of [false, true]) {
 
 test("late startup hydration still refreshes a closed appearance form", async () => {
   const f = fixture();
+  f.context.takeOverAutoContentLength = () => {};
   f.context.loadUiSettings = async () => f.context.applyUiSettingsSnapshot(f.remote);
   const start = appSource.indexOf("  await loadUiSettings();");
   const end = appSource.indexOf("  await loadSessions();", start);

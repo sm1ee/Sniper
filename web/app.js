@@ -978,6 +978,7 @@ async function init() {
   syncHttpInScopePill();
   syncHttpCapturePill();
   await loadUiSettings();
+  takeOverAutoContentLength();
   // The list was drawn as shown before the saved settings arrived. Revealed
   // only now, it starts in their state instead of sliding there.
   renderSessionSidebar();
@@ -27062,7 +27063,8 @@ function slideHeight(box, change) {
   }
   const height = (part) => Math.min(part.getBoundingClientRect().height, window.innerHeight);
   const from = height(box);
-  const now = change() || box;
+  const answer = change();
+  const now = answer?.animate ? answer : box;
   const to = height(now);
   if (from === to) return;
   now.animate([{ height: `${from}px`, overflow: "clip" }, { height: `${to}px`, overflow: "clip" }], MOTION);

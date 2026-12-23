@@ -118,3 +118,14 @@ test("a part that folds moves within the window, also when it is drawn anew", ()
   context.slideHeight(still, () => {});
   assert.deepEqual(still.played, [], "nothing moved");
 });
+
+// Folding a section of the History inspector threw: classList.toggle says
+// true, which was taken for the section drawn anew.
+test("a change that answers something else than a part still slides", () => {
+  const context = loadFunctions(["slideHeight", "prefersReducedMotion"],
+    { MOTION: {}, window: { innerHeight: 800, matchMedia: () => ({ matches: false }) } });
+  let height = 300;
+  const part = { played: [], getBoundingClientRect: () => ({ height }), animate(frames) { this.played = frames.map((at) => at.height); } };
+  context.slideHeight(part, () => { height = 40; return true; });
+  assert.deepEqual([...part.played], ["300px", "40px"]);
+});
