@@ -13,7 +13,11 @@ use std::{
 };
 
 use sniper::{
-    agent::hidden::{named, Text, CUT},
+    agent::{
+        hidden::{named, Text, CUT},
+        pictures,
+    },
+    model::MessageRecord,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
     service_map_auth::{mask, signs_in},
 };
@@ -102,9 +106,9 @@ pub(super) async fn serve(api: Option<String>, session: Option<Uuid>) -> Result<
                 let (tools, answers) = (tools.clone(), answers.clone());
                 let name = id.to_string();
                 let call = tokio::spawn(async move {
-                    let (text, failed) = match tools.call(&message["params"]).await {
-                        Ok(text) => (text, false),
-                        Err(error) => (format!("{error:#}"), true),
+                    let (text, picture, failed) = match tools.call(&message["params"]).await {
+                        Ok((text, picture)) => (text, picture, false),
+                        Err(error) => (format!("{error:#}"), None, true),
                     };
                     let (text, failed) = match tools.hide(&text).await {
                         Ok(text) => (text, failed),
@@ -114,13 +118,14 @@ pub(super) async fn serve(api: Option<String>, session: Option<Uuid>) -> Result<
                     if text.ends_with(CUT) {
                         text += "\n[The answer is cut here. Ask for less at a time.]";
                     }
+                    let mut content = vec![json!({ "type": "text", "text": text })];
+                    // Beside the text: a cut would break it. Some programs
+                    // leave it out of a failure, or with `structuredContent`.
+                    content.extend(picture.filter(|_| !failed));
                     let _ = answers.send(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": failed,
-                        },
+                        "result": { "content": content, "isError": failed },
                     }));
                 });
                 running.insert(name, call.abort_handle());
@@ -175,7 +180,7 @@ fn tool_list() -> Vec<Value> {
             "request_read",
             true,
             "One captured request with its response and what Sniper changed in them, or the request in a Replay tab. \
-             A long body comes in parts. \
+             A long body comes in parts. A response that is a picture comes with the picture. \
              The values of cookies and sign-in headers are hidden and numbered: the same number is the same value.",
             json!({
                 "request": number("Its number in History."),
@@ -492,10 +497,11 @@ fn input<T: DeserializeOwned>(params: &Value) -> Result<T> {
 }
 
 impl Tools {
-    async fn call(&self, params: &Value) -> Result<String> {
-        match params["name"].as_str().unwrap_or_default() {
+    /// What a tool answers, and the picture that goes with it.
+    async fn call(&self, params: &Value) -> Result<(String, Option<Value>)> {
+        let text = match params["name"].as_str().unwrap_or_default() {
             "history_search" => self.history_search(input(params)?).await,
-            "request_read" => self.request_read(input(params)?).await,
+            "request_read" => return self.request_read(input(params)?).await,
             "service_map" => self.service_map(input(params)?).await,
             "findings_read" => self.findings_read(input(params)?).await,
             "replay_open" => self.replay_open(input(params)?).await,
@@ -507,7 +513,8 @@ impl Tools {
             "action" => self.action(input(params)?).await,
             "action_help" => self.action_help(input(params)?),
             name => bail!("there is no tool {name}"),
-        }
+        };
+        Ok((text?, None))
     }
 
     /// Says in the panel what was done. The work does not depend on it.
@@ -669,7 +676,7 @@ impl Tools {
         self.by_id(row.id).await
     }
 
-    async fn request_read(&self, read: RequestRead) -> Result<String> {
+    async fn request_read(&self, read: RequestRead) -> Result<(String, Option<Value>)> {
         let (from_request, from_response) = (read.request_body_from, read.response_body_from);
         let part = read.tab.is_some() || from_request.is_some() || from_response.is_some();
         if read.compared_to.is_some() && part {
@@ -702,12 +709,13 @@ impl Tools {
                 if let Some(record) = &tab.response_record {
                     text += &format!("\n\nLast sent as {}.", self.number(record).await);
                 }
-                return Ok(text);
+                return Ok((text, None));
             }
             _ => bail!("give `request` or `tab`"),
         };
         if let Some(number) = read.compared_to {
-            return self.compared(&self.record(number).await?, &record).await;
+            let before = self.record(number).await?;
+            return Ok((self.compared(&before, &record).await?, None));
         }
         let record = as_text(record);
         let number = record.sequence;
@@ -720,7 +728,10 @@ impl Tools {
         let request = record.editable_request();
         let whole = self.request_text(&request, 0).await?;
         let response = self.response_text(&record, 0).await?;
-        Ok(match (from_request, from_response) {
+        let whole_response = from_request.is_none() && from_response.unwrap_or(0) == 0;
+        let picture = record.response.as_ref().filter(|_| whole_response);
+        let picture = picture.and_then(picture_block);
+        let text = match (from_request, from_response) {
             (None, None) => format!(
                 "#{number} {}://{}, {}, {} ms\n{}\nRequest\n{whole}\n\n{response}",
                 record.scheme,
@@ -752,7 +763,8 @@ impl Tools {
                     .await?
                 )
             }
-        })
+        };
+        Ok((text, picture))
     }
 
     /// A header as the agent sees it. What is left out is kept out of the rest
@@ -884,6 +896,10 @@ impl Tools {
         if matches!(encoding, BodyEncoding::Base64) {
             let data = STANDARD.decode(body.trim_end_matches(CUT));
             let data = data.unwrap_or_default();
+            // Who reads on in one wants its bytes.
+            if let Some(text) = picture_text(&data).filter(|_| from == 0) {
+                return Ok(text);
+            }
             let (total, end) = (data.len(), from.saturating_add(BYTES_PART));
             let mut shown = self.bytes_text(&[data], from).await?.remove(0);
             if end < total && !field.is_empty() {
@@ -1351,6 +1367,27 @@ fn outgoing(tab: &ReplayTabState) -> Result<Outgoing> {
         target: replay_send_target_for_tab(tab, &parsed.request)?,
         request: parsed.request,
     })
+}
+
+/// A response that is a picture as a part of a tool's answer. What is in it is
+/// not hidden: only a text can be searched for what signs in.
+fn picture_block(response: &MessageRecord) -> Option<Value> {
+    let bytes = response.body_bytes();
+    let kind = pictures::check(&bytes).ok()?;
+    (!response.preview_truncated)
+        .then(|| json!({ "type": "image", "mimeType": kind, "data": STANDARD.encode(&bytes) }))
+}
+
+/// A picture in words, with why it cannot be given as one.
+fn picture_text(bytes: &[u8]) -> Option<String> {
+    let kind = pictures::kind(bytes)?;
+    let (width, height) = pictures::size(bytes)?;
+    let refused = pictures::check(bytes).err();
+    let why = refused.map(|why| format!(". {why}")).unwrap_or_default();
+    let length = bytes.len();
+    Some(format!(
+        "({kind}, {width} × {height} pixels, {length} bytes{why})"
+    ))
 }
 
 fn cut(text: &str, longest: usize) -> String {

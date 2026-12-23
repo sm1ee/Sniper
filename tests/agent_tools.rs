@@ -83,6 +83,10 @@ fn shop(seen: Seen) -> axum::Router {
             axum::routing::post(|body: String| async move { format!("found {body}") }),
         )
         .route(
+            "/picture/:width",
+            get(|Path(width): Path<u32>| async move { picture(width) }),
+        )
+        .route(
             "/long",
             get(|| async {
                 (0..3000)
@@ -90,6 +94,14 @@ fn shop(seen: Seen) -> axum::Router {
                     .collect::<String>()
             }),
         )
+}
+
+/// As much of a PNG of 40 pixels in height as tells what it is.
+fn picture(width: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    bytes.extend(width.to_be_bytes());
+    bytes.extend([0, 0, 0, 40, 8, 2, 0, 0, 0]);
+    bytes
 }
 
 struct Fixture {
@@ -475,6 +487,55 @@ async fn the_agent_gets_its_tools_only_from_the_panel() {
             "{token:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_that_is_a_picture_is_given_as_one() {
+    let fixture = Fixture::start().await;
+    for path in ["/picture/900", "/picture/2001", "/orders/1"] {
+        fixture.capture(path).await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let read = async |request: Value| {
+        let params = json!({ "name": "request_read", "arguments": request });
+        let answer = tools.request("tools/call", params).await;
+        let result = answer["result"].as_object().unwrap().clone();
+        // With either of these a program leaves out the picture.
+        assert_eq!(result["isError"], false, "{answer}");
+        assert!(!result.contains_key("structuredContent"), "{answer}");
+        let content = result["content"].as_array().unwrap().clone();
+        let text = content[0]["text"].as_str().unwrap().to_string();
+        (text, content[1..].to_vec())
+    };
+    let shown = json!({
+        "type": "image", "mimeType": "image/png", "data": STANDARD.encode(picture(900)),
+    });
+    let (text, more) = read(json!({ "request": 1 })).await;
+    assert!(text.contains("GET /picture/900"), "{text}");
+    assert!(
+        text.contains("(image/png, 900 × 40 pixels, 29 bytes)"),
+        "{text}"
+    );
+    assert_eq!(more, [shown]);
+
+    // Its size and its type in words where it is too large, and nothing with
+    // what is asked for beside it or with a response that is none.
+    let (text, more) = read(json!({ "request": 2 })).await;
+    let says =
+        "(image/png, 2001 × 40 pixels, 29 bytes. An image can have 2000 pixels on a side at most.)";
+    assert!(text.contains(says), "{text}");
+    assert!(more.is_empty());
+    for other in [
+        json!({ "request": 1, "request_body_from": 0 }),
+        json!({ "request": 3 }),
+    ] {
+        assert!(read(other).await.1.is_empty());
+    }
+    // Who reads on in it wants its bytes.
+    let (text, more) = read(json!({ "request": 1, "response_body_from": 8 })).await;
+    assert!(text.contains("(binary, 29 bytes; 8 to 29 here)"), "{text}");
+    assert!(text.contains(" 49 48 44 52 "), "{text}");
+    assert!(more.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

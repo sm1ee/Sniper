@@ -27,6 +27,16 @@ before. A line such as *Sent GET /orders/1002 200* opens
 that request in History, as does its number in an answer, such as **#12**, and
 *Changed Scope* opens Scope.
 
+Paste an image or drop one on the panel to send it, with words or without. **Add
+image** in **⋯** opens a file instead, for a Linux window where a paste gives
+nothing. A message takes five, as PNG, JPEG, GIF or WebP, and Sniper makes a large
+one smaller first; of a moving one that leaves the first picture. A click shows an
+image large, and a right click there copies it. If the model takes no images, as
+Codex and OMP tell Sniper, the panel says so and the message stays in the field.
+
+The agent can show images too: a drawing it makes, such as the steps of a sign-in,
+and the picture that a response in History is.
+
 You can write while the agent works. It reads that at its next step, and the
 message is dim until then. OMP and OpenCode cannot take a message in between, so
 they stop what they are at and go on with yours. A card that waits is skipped.
@@ -162,11 +172,15 @@ Binary data is shown as hex with its text beside it, 256 bytes at a time, and wh
 something in it is hidden, as text or by its size alone. Nothing in such data may
 name a password, as in a protobuf message. One that Sniper cannot tell is sent.
 
+**Nothing in an image is hidden**: not in one you send, and not in a response that
+is one, which the agent sees when it reads that request.
+
 Sniper keeps the conversation and the one before it in the session's folder,
-beside the traffic, and deletes them with the session. What the agent may do is not kept: after a restart it
+beside the traffic, with their images, and deletes them with the session. What the agent may do is not kept: after a restart it
 asks before sending. OMP and OpenCode also save each conversation, so Sniper has
 OpenCode delete it and removes OMP's file when the program ends. If Sniper is
-killed, OpenCode's copy stays in its list of sessions.
+killed, OpenCode's copy stays in its list of sessions. OMP puts a copy of each
+image in `~/.omp/agent/blobs`, where it stays until you run `omp gc --blobs --apply`.
 
 The provider's rules apply too: a model can refuse security work. If your OpenAI
 account has Daybreak and it is on in Codex, the models that it covers show it
