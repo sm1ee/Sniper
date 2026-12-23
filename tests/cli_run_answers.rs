@@ -166,6 +166,39 @@ async fn a_failed_attack_tells_what_was_sent_from_what_was_not() {
     }
 }
 
+// Marking a value in the body of a captured request made its right
+// Content-Length a wrong one, and the template before it stayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_template_with_a_marked_body_keeps_its_content_length() {
+    let fixture = Fixture::start().await;
+    let file = fixture.dir.join("template.txt");
+    let set = async |length: usize, body: &str| {
+        let template = format!(
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {length}\r\n\r\n{body}"
+        );
+        std::fs::write(&file, &template).unwrap();
+        let file = file.to_str().unwrap();
+        let set = ["fuzzer", "set-template", "--request-file", file, "--yes"];
+        let (exit, answer) = fixture.command(&set).await;
+        (exit, answer, template)
+    };
+    for (length, body) in [
+        (24, "user=alice&password=wron"),
+        (24, "user=alice&password=§wron§"),
+        // Counted with its marks, as it had to be.
+        (28, "user=alice&password=§wron§"),
+        (20, "user=alice&password=$payload$"),
+    ] {
+        let (exit, answer, template) = set(length, body).await;
+        assert_eq!(exit, 0, "{answer}");
+        assert_eq!(answer["request_text"], json!(template));
+        assert_eq!(answer["base_request"]["body"], body);
+    }
+    // Without a mark a wrong length is still told.
+    let (exit, answer, _) = set(23, "user=alice&password=wron").await;
+    assert_ne!(exit, 0, "{answer}");
+}
+
 // Only `status` said that an attack ran or was stopped. The others said that it
 // was completed, so a script went on with 1 of 3 results.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

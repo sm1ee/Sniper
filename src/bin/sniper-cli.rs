@@ -14502,14 +14502,15 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
     match command {
         FuzzerCommand::SetTemplate(args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            let (mut base_request, source_transaction_id, request_text) = resolve_request_source(
-                &api,
-                workspace.session_id,
-                args.transaction_id,
-                args.request_file,
-                args.stdin,
-            )
-            .await?;
+            let (mut base_request, source_transaction_id, request_text) =
+                if args.transaction_id.is_none() {
+                    let (parsed, request_text) =
+                        read_fuzzer_template_input(args.request_file, args.stdin)?;
+                    (Some(parsed.request), None, request_text)
+                } else {
+                    let id = args.transaction_id;
+                    resolve_request_source(&api, workspace.session_id, id, None, false).await?
+                };
             // As replay open does: a raw request takes --scheme as its own.
             let normalized =
                 normalize_target_inputs(args.scheme.clone(), None, None, base_request.as_ref())?;
@@ -18000,7 +18001,30 @@ fn read_raw_request_input(
     stdin: bool,
     fallback: Option<&EditableRequest>,
 ) -> Result<(ParsedEditableRequest, String)> {
+    raw_request_input(read_bytes_input(file, stdin)?, fallback)
+}
+
+/// A request as the Fuzzer's template. With a position in its body, its
+/// Content-Length need not count the marks: the captured one does not, and the
+/// Fuzzer works it out for each request.
+fn read_fuzzer_template_input(
+    file: Option<PathBuf>,
+    stdin: bool,
+) -> Result<(ParsedEditableRequest, String)> {
     let bytes = read_bytes_input(file, stdin)?;
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let (_, body) = split_raw_http_message(text);
+        if body.contains('\u{a7}') || body.contains("$payload$") {
+            return Ok((parse_fuzzer_template(text, None)?, text.to_string()));
+        }
+    }
+    raw_request_input(bytes, None)
+}
+
+fn raw_request_input(
+    bytes: Vec<u8>,
+    fallback: Option<&EditableRequest>,
+) -> Result<(ParsedEditableRequest, String)> {
     ensure_raw_http_input_not_empty(&bytes, "request")?;
     let parsed = parse_editable_raw_request_bytes_with_version(&bytes, fallback)?;
     let request_text = if parsed.request.body_encoding == BodyEncoding::Utf8 {
