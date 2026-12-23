@@ -31501,6 +31501,119 @@ mod tests {
         }
     }
 
+    // With the disk full Sniper listed what it captured as ever and said nothing,
+    // and a crash then lost it, with a note whose write was answered with 200.
+    #[tokio::test]
+    async fn a_full_disk_is_said_once_and_until_a_save_works() {
+        for what in ["request", "response", "frame"] {
+            let (state, data_dir) = test_state("sniper-full-disk-notice");
+            let session = state.session().await;
+            let saved = test_replay_response_record("/saved", 200);
+            let late = test_replay_response_record("/late", 200);
+            session.store.insert(saved.clone()).await;
+            let dir = session.storage_dir().to_path_buf();
+            let full = [
+                dir.join("transactions.journal"),
+                dir.join("websockets.journal"),
+                dir.join("transactions.ndjson"),
+            ];
+            crate::store::FULL_DISKS
+                .lock()
+                .unwrap()
+                .extend(full.clone());
+            let row = if what == "request" { late.id } else { saved.id };
+            match what {
+                "request" => {
+                    session.store.insert(late).await;
+                }
+                "response" => {
+                    session
+                        .store
+                        .update_record(row, |record| record.status = Some(201))
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    let opened = WebSocketSessionRecord {
+                        id: Uuid::new_v4(),
+                        sequence: 0,
+                        started_at: chrono::Utc::now(),
+                        closed_at: None,
+                        duration_ms: None,
+                        scheme: "wss".into(),
+                        host: "example.com".into(),
+                        path: "/socket".into(),
+                        status: Some(101),
+                        request: saved.request.clone(),
+                        response: None,
+                        frames: Vec::new(),
+                        notes: Vec::new(),
+                    };
+                    assert!(session.open_websocket_capture(opened).await.is_err());
+                }
+            }
+            for _ in 0..2 {
+                state.persist_session_context(&session).await.unwrap_err();
+            }
+            let unsaved = || async {
+                let (_, body) = api_route_response(
+                    state.clone(),
+                    reqwest::Method::GET,
+                    "/api/sessions/activity",
+                    None,
+                )
+                .await;
+                let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+                rows[0]["unsaved"].clone()
+            };
+            let note = || async {
+                let (status, body) = api_route_response(
+                    state.clone(),
+                    reqwest::Method::PATCH,
+                    &format!("/api/transactions/{row}/annotations"),
+                    Some(serde_json::json!({ "user_note": "keep" })),
+                )
+                .await;
+                (status, body)
+            };
+            let said = || async {
+                let mut events = session.event_log.list(None).await;
+                events.retain(|event| event.title.starts_with("Capture is not being saved"));
+                events
+            };
+            assert_eq!(unsaved().await, "the disk is full", "{what}");
+            let events = said().await;
+            assert_eq!(events.len(), 1, "{what}: {events:?}");
+            assert_eq!(
+                events[0].title,
+                "Capture is not being saved: the disk is full"
+            );
+
+            // The short line of a note fits where the row it belongs to did not.
+            crate::store::FULL_DISKS
+                .lock()
+                .unwrap()
+                .retain(|path| *path != full[0]);
+            let (status, body) = note().await;
+            if what == "frame" {
+                assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+            } else {
+                assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+                assert!(body.contains("not saved"), "{body}");
+            }
+
+            crate::store::FULL_DISKS
+                .lock()
+                .unwrap()
+                .retain(|path| !full.contains(path));
+            state.persist_session_context(&session).await.unwrap();
+            assert_eq!(unsaved().await, serde_json::Value::Null, "{what}");
+            assert_eq!(note().await.0, reqwest::StatusCode::OK, "{what}");
+            assert_eq!(said().await.len(), 1, "{what}");
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
     // A purge that failed leaves the rows gone from memory and the traffic on disk.
     // Clearing again finds nothing to delete, and still has to rewrite the files:
     // it is the only way left to take that traffic off disk.

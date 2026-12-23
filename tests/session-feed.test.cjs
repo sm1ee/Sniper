@@ -201,6 +201,30 @@ test("the activity read says where the listener records and which ports are open
   assert.deepEqual(drawn, [], "a quiet poll leaves the sidebar alone too");
 });
 
+test("the window says that capture is not saved for as long as it is not", () => {
+  const f = fixture(["applySessionActivity", "updateProxyStatusIndicator"], {
+    extra: { sessionListRefresh: null, loadSessions: () => new Promise(() => {}), renderSessionSidebar() {}, renderSessionFeed() {} },
+  });
+  const notice = f.els.captureUnsaved = element();
+  const poll = unsaved => f.context.applySessionActivity([
+    { id: "main", name: "Session main", running: [], held: 0, active: true, ...unsaved.main && { unsaved: unsaved.main } },
+    { id: "agent", name: "Session agent", running: [], held: 0, active: false, proxy_port: 18081, proxy_port_open: true, ...unsaved.agent && { unsaved: unsaved.agent } },
+    { id: "idle", name: "Session idle", running: [], held: 0, active: false, proxy_port: 18082, proxy_port_open: false },
+  ]);
+  poll({ main: "the disk is full" });
+  assert.equal(notice.textContent, "Capture is not being saved: the disk is full");
+  assert.equal(notice.classes.has("hidden"), false);
+  poll({});
+  assert.equal(notice.classes.has("hidden"), true, "a write works again");
+  // Another session's trouble is said where that session is shown.
+  poll({ agent: "the disk is full" });
+  assert.equal(notice.classes.has("hidden"), true);
+  f.state.activeSession = f.sessions[1];
+  f.state.viewedSessionId = "agent";
+  f.context.updateProxyStatusIndicator();
+  assert.equal(notice.classes.has("hidden"), false);
+});
+
 test("the table of all sessions marks the session on screen and offers only what can be done", () => {
   const f = fixture(["renderDashboard", "sessionFindingCount", "formatSize"], {
     shown: "idle",

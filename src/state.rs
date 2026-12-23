@@ -1200,6 +1200,7 @@ impl AppState {
                     row.tcp = session_tcp_listeners(session).await;
                 }
                 row.capture_paused = !session.runtime.http_capture_enabled().await;
+                row.unsaved = session.unsaved_capture();
             }
             let working;
             (working, row.agent_waits) = self.agents.activity(row.id);

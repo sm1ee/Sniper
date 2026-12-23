@@ -173,6 +173,9 @@ pub struct SessionActivity {
     /// Whether HTTP capture is currently paused for this session.
     #[serde(default)]
     pub capture_paused: bool,
+    /// Why what the session captures does not reach the disk, while it does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsaved: Option<String>,
     /// The group the session is in, as in the list. A window reads the list
     /// again when a row differs from it, which is how it learns of a move
     /// that sniper-cli or an agent made.
@@ -797,6 +800,11 @@ pub struct SessionContext {
     state_persist_scheduled: AtomicBool,
     /// A change since the current worker started taking its snapshot.
     state_persist_dirty: AtomicBool,
+    /// The journal did not take a frame, an open or a close. As `unsaved` of
+    /// the store, for the WebSocket sessions.
+    websockets_unsaved: AtomicBool,
+    /// Why a full save could not make up for that either, while it cannot.
+    unsaved_reason: std::sync::Mutex<Option<String>>,
     /// Used since the last look at it; see `drop_if_unread` and
     /// `drop_unused_session` in `state.rs`.
     pub(crate) was_read: AtomicBool,
@@ -1020,6 +1028,8 @@ impl SessionContext {
             confirmed_transaction_compaction_sequence: Arc::new(AtomicU64::new(0)),
             state_persist_scheduled: AtomicBool::new(false),
             state_persist_dirty: AtomicBool::new(false),
+            websockets_unsaved: AtomicBool::new(false),
+            unsaved_reason: Default::default(),
             was_read: AtomicBool::new(false),
             #[cfg(test)]
             workspace_write_fault: std::sync::Mutex::new(None),
@@ -1358,6 +1368,48 @@ impl SessionContext {
     }
 
     pub async fn persist_mutation_locked(&self) -> Result<SessionMetadata> {
+        let saved = self.write_full_save().await;
+        self.tell_unsaved_capture(saved.as_ref().err()).await;
+        saved
+    }
+
+    /// Whoever finds that a journal cannot be written asks for a full save, again
+    /// and again until one works. So what it leaves unsaved is lost in a crash:
+    /// the event log says so once, and the window for as long as it lasts.
+    async fn tell_unsaved_capture(&self, error: Option<&anyhow::Error>) {
+        let unsaved =
+            self.websockets_unsaved.load(Ordering::Acquire) || self.store.has_unsaved().await;
+        let first = {
+            let mut reason = self.unsaved_reason.lock().unwrap();
+            match error {
+                _ if !unsaved => {
+                    *reason = None;
+                    None
+                }
+                Some(error) => {
+                    let now = unsaved_reason(error);
+                    reason.replace(now.clone()).is_none().then_some(now)
+                }
+                None => None,
+            }
+        };
+        if let Some(reason) = first {
+            self.event_log
+                .push(
+                    EventLevel::Error,
+                    "capture",
+                    format!("Capture is not being saved: {reason}"),
+                    "If Sniper ends now, the newest requests are lost. It tries again every few seconds.",
+                )
+                .await;
+        }
+    }
+
+    pub fn unsaved_capture(&self) -> Option<String> {
+        self.unsaved_reason.lock().unwrap().clone()
+    }
+
+    async fn write_full_save(&self) -> Result<SessionMetadata> {
         // Taken before the lock, which a WebSocket frame may hold: once that
         // frame is written, it looks for a save under way.
         let full_save = Arc::clone(&self.full_save);
@@ -1454,7 +1506,11 @@ impl SessionContext {
             .websocket_journal_tx
             .as_ref()
             .ok_or_else(|| anyhow!("websocket journal writer is not available"))?;
-        append_websocket_journal(tx, lines).await.with_context(|| {
+        let appended = append_websocket_journal(tx, lines).await;
+        if appended.is_err() && !entries.is_empty() {
+            self.websockets_unsaved.store(true, Ordering::Release);
+        }
+        appended.with_context(|| {
             format!(
                 "failed to append websocket journal for {}",
                 self.storage_dir.display()
@@ -2022,7 +2078,25 @@ impl SessionContext {
         })
         .await
         .context("session snapshot writer panicked")??;
+        // Still under the persist guard, which a frame waits for.
+        self.websockets_unsaved.store(false, Ordering::Release);
         Ok(metadata)
+    }
+}
+
+fn is_disk_full(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::StorageFull
+}
+
+fn io_cause(error: &anyhow::Error) -> Option<&io::Error> {
+    error.chain().find_map(|cause| cause.downcast_ref())
+}
+
+fn unsaved_reason(error: &anyhow::Error) -> String {
+    match io_cause(error) {
+        Some(cause) if is_disk_full(cause) => "the disk is full".to_string(),
+        Some(cause) => cause.to_string(),
+        None => "the session's files cannot be written".to_string(),
     }
 }
 
@@ -2030,11 +2104,12 @@ impl SessionContext {
 pub(crate) const STREAMING_NOTE: &str = "Streaming response capture is still in progress.";
 
 /// Nothing goes on reading a response that Sniper stopped in, and its row said
-/// for good that something did.
+/// for good that something did. It may have been read to its end: a full disk
+/// can take the row and not the response.
 fn close_restored_open_responses(records: &mut [TransactionRecord]) {
     for note in records.iter_mut().flat_map(|record| &mut record.notes) {
         if note == STREAMING_NOTE {
-            *note = "Sniper restarted before this response was read.".to_string();
+            *note = "The response was not saved before Sniper ended.".to_string();
         }
     }
 }
@@ -3040,7 +3115,22 @@ impl SessionRegistry {
             // existing body lines and adopt the new offsets before truncating
             // the journal, rather than serializing empty bodies over the file.
             snapshot.transaction_locators =
-                write_transactions_file_streaming(&path, &path, &entries)?;
+                write_transactions_file_streaming(&path, &path, &entries).map_err(|error| {
+                    if !io_cause(&error).is_some_and(is_disk_full) {
+                        return error;
+                    }
+                    let journal = transaction_journal_path(&storage_dir);
+                    let checkpoint = transaction_journal_checkpoint_path(&journal);
+                    let bytes: u64 = [&path, &journal, &checkpoint]
+                        .iter()
+                        .filter_map(|path| fs::metadata(path).ok())
+                        .map(|metadata| metadata.len())
+                        .sum();
+                    error.context(format!(
+                        "opening the session needs about {} MB of free disk space",
+                        bytes / 1_000_000 + 1
+                    ))
+                })?;
             write_json(&snapshot_path(&storage_dir), &snapshot)?;
             // Keep state.json at least as fresh as snapshot.json so recovered
             // scanner findings and closed websockets are not overwritten by a
@@ -4353,6 +4443,15 @@ fn prepare_transactions_file_streaming(
         None
     };
     let mut reader_pos: Option<u64> = Some(0);
+    #[cfg(test)]
+    if crate::store::FULL_DISKS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|full| full == path)
+    {
+        return Err(io::Error::from(io::ErrorKind::StorageFull).into());
+    }
     let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
     let temp = TempJsonFile::new(tmp_path.clone());
     let mut locators = HashMap::with_capacity(entries.len());
@@ -4454,8 +4553,10 @@ fn prepare_transactions_file_streaming(
                 offset = offset
                     .checked_add(line.len() as u64 + 1)
                     .context("transaction snapshot size overflow")?;
-                writer.write_all(&line)?;
-                writer.write_all(b"\n")?;
+                writer
+                    .write_all(&line)
+                    .and_then(|()| writer.write_all(b"\n"))
+                    .with_context(|| format!("failed to write {}", tmp_path.display()))?;
             }
             writer
                 .flush()
@@ -11801,7 +11902,7 @@ mod tests {
         for _ in 0..2 {
             let loaded = registry.load_context(active.id()).unwrap();
             for record in loaded.store.snapshot(None).await {
-                let stopped = "Sniper restarted before this response was read.";
+                let stopped = "The response was not saved before Sniper ended.";
                 let note = if record.path == "/open" {
                     stopped
                 } else {

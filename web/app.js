@@ -977,7 +977,7 @@ for (const id of `
   sessionSidebar sessionSidebarToggle sessionSidebarSearch sessionSidebarList sessionSidebarResizer
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
-  proxyStatusLabel remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
+  proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
   historyMeta historyUnread historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
@@ -12251,6 +12251,8 @@ function applySessionActivity(entries) {
       // the form the server writes is taken.
       browserColor: /^#[0-9a-f]{6}$/.test(entry.browser_color) ? entry.browser_color : "",
       capturePaused: entry.capture_paused === true,
+      // Why its capture does not reach the disk, while it does not.
+      unsaved: typeof entry.unsaved === "string" ? entry.unsaved : "",
       // No field for a session in no group.
       group: typeof entry.group === "string" ? entry.group : "",
       // The relay listeners the session has on: where each listens, where it
@@ -12286,6 +12288,7 @@ function applySessionActivity(entries) {
     if (!next.has(id)) state.sessionsFinished.delete(id);
   }
   state.sessionActivity = next;
+  renderUnsavedCapture();
   // Another client can move the proxy listener. The rows follow without a
   // list read, and the window keeps the session it shows.
   for (const session of state.sessions) {
@@ -15723,7 +15726,19 @@ function sessionProxyAddress(sessionId) {
   return feed.kind === "port" ? `127.0.0.1:${feed.port}` : null;
 }
 
+// A full disk leaves the requests in the list as they were, and a crash then
+// loses them. So the window says it for as long as it lasts.
+function renderUnsavedCapture() {
+  if (!els.captureUnsaved) return;
+  const reason = state.sessionActivity?.get(currentSessionId())?.unsaved;
+  els.captureUnsaved.classList.toggle("hidden", !reason);
+  // Written only when it changes: a screen reader reads each write.
+  const text = reason ? `Capture is not being saved: ${reason}` : "";
+  if (els.captureUnsaved.textContent !== text) els.captureUnsaved.textContent = text;
+}
+
 function updateProxyStatusIndicator(online = state.settings?.proxy_online) {
+  renderUnsavedCapture();
   const indicator = els.proxyStatusIndicator;
   if (!indicator) return;
   const feed = sessionFeed(currentSessionId());

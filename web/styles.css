@@ -939,6 +939,17 @@ code {
   background: #e0a53f;
 }
 
+/* A line of its own: the strip has no room for a sentence at any width. */
+.capture-unsaved {
+  grid-column: 1 / -1;
+  margin: 0 0 0 -8px;
+  padding: 6px 16px;
+  border-top: 1px solid var(--line);
+  color: var(--danger);
+  font-size: var(--font-sm);
+  overflow-wrap: anywhere;
+}
+
 .metric-pill,
 .utility-button,
 .status-pill {

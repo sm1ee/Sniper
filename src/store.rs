@@ -552,6 +552,9 @@ struct StoreInner {
     /// them (`ListFilters` has no body search and `summary()` reads only sizes).
     locators: HashMap<Uuid, crate::session::BodyLocator>,
     unread: UnreadIndex,
+    /// Records the journal did not take, or not as they are now. Only the next
+    /// full save has them, so until then a crash loses them.
+    unsaved: HashSet<Uuid>,
 }
 
 /// Drops the body text a record carries, leaving sizes, headers and metadata.
@@ -1241,6 +1244,7 @@ impl StoreInner {
             service_map_structure_epoch: Uuid::new_v4(),
             by_id,
             locators: HashMap::new(),
+            unsaved: HashSet::new(),
         }
     }
 
@@ -1527,6 +1531,9 @@ impl TransactionStore {
                     }
                 }
             }
+        }
+        if journal_fallback_required && self.storage_dir.is_some() {
+            inner.unsaved.insert(record.id);
         }
         inner.push(record, summary.clone());
         let mut retention_trimmed = false;
@@ -4092,6 +4099,7 @@ impl TransactionStore {
         };
         update(&mut updated_record);
         updated_record.id = id;
+        let mut journaled = false;
         if let Some(tx) = &self.journal_tx {
             if let Some(line) = encode_transaction_journal_line(&TransactionJournalEntry::Update {
                 record: updated_record.clone(),
@@ -4104,6 +4112,8 @@ impl TransactionStore {
                         ?error,
                         "failed to append transaction update journal entry before storing"
                     );
+                } else {
+                    journaled = true;
                 }
             } else if require_journal_append {
                 return Err(io::Error::new(
@@ -4138,6 +4148,9 @@ impl TransactionStore {
         // Symmetric with from_located_records_with_journal, which drops locators
         // for records it replayed from the journal for the same reason.
         inner.locators.remove(&id);
+        if !journaled && self.storage_dir.is_some() {
+            inner.unsaved.insert(id);
+        }
         drop(inner);
         self.publish_transaction_event(summary.clone());
         Ok(Some(summary))
@@ -4210,6 +4223,13 @@ impl TransactionStore {
                     applied_color_tag: record.color_tag.clone(),
                     applied_user_note: record.user_note.clone(),
                 }));
+            }
+            // Its short line may fit on a disk that had no room for the record,
+            // and a replay has nothing to put it on.
+            if require_journal_append && has_annotation_patch && inner.unsaved.contains(&id) {
+                return Err(io::Error::other(
+                    "The request itself is not saved yet, so this would be lost. Try again once it is.",
+                ));
             }
             (
                 record.color_tag.clone(),
@@ -4476,7 +4496,17 @@ impl TransactionStore {
         }
         inner.locators = locators;
         inner.file_generation = next_file_generation;
+        let StoreInner {
+            unsaved, locators, ..
+        } = &mut *inner;
+        unsaved.retain(|id| !locators.contains_key(id));
         Ok(())
+    }
+
+    /// Whether a crash now would lose a record, or what became of one.
+    pub(crate) async fn has_unsaved(&self) -> bool {
+        let inner = self.inner.read().await;
+        inner.unsaved.iter().any(|id| inner.by_id.contains_key(id))
     }
 
     /// Single-worker notification with a retained permit. Register a waiter
@@ -4889,8 +4919,8 @@ fn start_transaction_journal_writer(
     }
 }
 
-/// The journals whose disk is full, for a test: an append writes half of what
-/// it was given and fails.
+/// The files whose disk is full, for a test: an append to a journal writes half
+/// of what it was given and fails, and so does a full save.
 #[cfg(test)]
 pub(crate) static FULL_DISKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 

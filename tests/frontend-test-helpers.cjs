@@ -156,6 +156,10 @@ function loadFunctions(names, globals = {}) {
       "sessionFeedMenuItems", "sessionMakerMark", "sessionGroupMenuItems"];
     names = [...new Set([...names, ...feed.filter(name => !(name in globals))])];
   }
+  // Both know the session on screen, and so whether its capture is saved.
+  if (names.some(name => ["applySessionActivity", "updateProxyStatusIndicator"].includes(name)) && !("renderUnsavedCapture" in globals)) {
+    names = [...new Set([...names, "renderUnsavedCapture"])];
+  }
   // A row says under its name what the list's menu chose from what it offers.
   if (names.includes("sessionSidebarRow")) names = [...new Set([...names, "sessionRowDetail", "sessionDay", "sessionIdentity"])];
   if (names.some(name => ["showSessionViewMenu", "toggleSessionRowDetail"].includes(name))) {
