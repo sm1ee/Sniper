@@ -173,6 +173,7 @@ several files under the session's storage directory:
 | `transactions.journal`, `websockets.journal` | Append-only, compacted on size |
 | `agent.json` | What was said in the Agent panel (`src/agent/kept.rs`) |
 | `agent-pictures/` | The pictures the person put beside a message, a file for each (`src/agent/pictures.rs`). `agent.json` names them, and one it no longer names is deleted with its next save |
+| `sign-ins.json` | The sign-ins saved from the session, values included (`src/sign_ins.rs`) |
 
 A change to the small components (settings, rules, the event log) is saved
 with `AppState::persist_session_state_mutation_locked`, which writes

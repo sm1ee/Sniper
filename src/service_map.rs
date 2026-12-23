@@ -910,13 +910,7 @@ pub(crate) fn project_record_for_catalog(
         libraries: Vec::new(),
         client: None,
         unnamed: Vec::new(),
-        sent_from_replay: record.notes.iter().any(|note| {
-            note == crate::model::REPLAY_NOTE
-                || note == crate::model::TEMPLATE_SCAN_NOTE
-                || note == crate::model::LEGACY_TEMPLATE_SCAN_NOTE
-                || note == crate::model::FUZZER_NOTE
-                || note == crate::model::AGENT_NOTE
-        }),
+        sent_from_replay: record.is_sent_by_sniper(),
         is_a_guess: record.is_a_guess(),
         client_address: record.client_address,
         initiated: false,

@@ -304,6 +304,11 @@ fn cookie(name: &str, value: &str) -> Option<AuthSignal> {
     })
 }
 
+/// Whether a cookie holds a session, by its name or its shape.
+pub(crate) fn names_a_session(name: &str, value: &str) -> bool {
+    cookie(name, value).is_some()
+}
+
 fn session_cookie(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower.contains("csrf") || lower.contains("xsrf") {

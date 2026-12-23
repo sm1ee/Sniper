@@ -3642,6 +3642,15 @@ impl TransactionStore {
         (record.sequence == sequence).then(|| self.rehydrate(record, &inner))
     }
 
+    /// The newest record that `is` it, without its bodies.
+    pub async fn newest(
+        &self,
+        is: impl Fn(&TransactionRecord) -> bool,
+    ) -> Option<TransactionRecord> {
+        let inner = self.inner.read().await;
+        inner.entries.iter().rev().find(|it| is(it)).cloned()
+    }
+
     /// Calls `visit` with every retained record and its bodies, oldest first.
     /// Reading every body back is file I/O far too long to hold a runtime worker
     /// that proxy tasks share, so it runs on a blocking thread. Also returns how

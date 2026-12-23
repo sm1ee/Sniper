@@ -1,0 +1,702 @@
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+use serde_json::{json, Value};
+
+use super::*;
+use crate::{
+    config::AppConfig,
+    model::{MessageRecord, REPLAY_NOTE},
+    session::SessionContext,
+    state::AppState,
+};
+
+// No key that a scanner of this repository could take for a real one.
+const A: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
+const B: &str = "sid=9c8b7a6d5e4f3a2b1c0d";
+const NEWER_B: &str = "sid=7d1e2f3a4b5c6d7e8f90";
+
+fn value_of(cookie: &str) -> &str {
+    cookie.split_once('=').unwrap().1
+}
+
+fn headers(lines: &[(&str, &str)]) -> Vec<HeaderRecord> {
+    let header = |(name, value): &(&str, &str)| HeaderRecord {
+        name: name.to_string(),
+        value: value.to_string(),
+    };
+    lines.iter().map(header).collect()
+}
+
+fn message(lines: &[(&str, &str)]) -> MessageRecord {
+    let mut message = MessageRecord::from_headers_and_body(&Default::default(), &[], 0);
+    message.headers = headers(lines);
+    message
+}
+
+/// A request to a URL and its answer.
+fn row(url: &str, sent: &[(&str, &str)], status: u16, got: &[(&str, &str)]) -> TransactionRecord {
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let (host, path) = rest.split_at(rest.find('/').unwrap());
+    TransactionRecord::http(
+        Utc::now(),
+        "GET".to_string(),
+        scheme.to_string(),
+        host.to_string(),
+        path.to_string(),
+        Some(status),
+        1,
+        message(sent),
+        Some(message(got)),
+        Vec::new(),
+        None,
+        None,
+    )
+}
+
+fn draft(scheme: &str, host: &str, lines: &[(&str, &str)]) -> EditableRequest {
+    EditableRequest {
+        scheme: scheme.to_string(),
+        host: host.to_string(),
+        method: "GET".to_string(),
+        path: "/".to_string(),
+        headers: headers(lines),
+        body: String::new(),
+        body_encoding: BodyEncoding::Utf8,
+        preview_truncated: false,
+    }
+}
+
+fn to(host: &str, port: &str) -> RequestTargetOverride {
+    RequestTargetOverride {
+        scheme: String::new(),
+        host: host.to_string(),
+        port: port.to_string(),
+    }
+}
+
+fn request_of(answer: &str) -> EditableRequest {
+    let answer: Value = serde_json::from_str(answer).unwrap();
+    serde_json::from_value(answer["request"].clone()).unwrap()
+}
+
+struct App {
+    config: AppConfig,
+    state: Arc<AppState>,
+}
+
+impl App {
+    fn new() -> Self {
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let config = AppConfig {
+            proxy_addr: any,
+            ui_addr: any,
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4())),
+        };
+        let state = Arc::new(AppState::new(config.clone()).unwrap());
+        Self { config, state }
+    }
+
+    fn start_again(&mut self) {
+        self.state = Arc::new(AppState::new(self.config.clone()).unwrap());
+    }
+
+    async fn session(&self, name: &str) -> Arc<SessionContext> {
+        let made = self.state.create_inactive_session(Some(name.into())).await;
+        let id = made.unwrap().id;
+        let session = self.state.writable_session_context(Some(id)).await;
+        session.unwrap()
+    }
+
+    fn file(&self, session: Uuid) -> PathBuf {
+        let sessions = self.config.data_dir.join("sessions");
+        sessions.join(session.to_string()).join(FILE)
+    }
+
+    async fn save(
+        &self,
+        session: &SessionContext,
+        name: &str,
+        row: TransactionRecord,
+    ) -> Answer<u64> {
+        let id = row.id;
+        session.store.insert(row).await;
+        let row = session.store.get(id).await.unwrap();
+        let saved = self.state.sign_ins.save(session.id(), name, &row).await;
+        saved.map(|_| row.sequence)
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Value) -> (u16, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = crate::api::router(self.state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut request = client.request(method.parse().unwrap(), format!("http://{addr}{path}"));
+        if !body.is_null() {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        let answer = (response.status().as_u16(), response.text().await.unwrap());
+        server.abort();
+        answer
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.config.data_dir);
+    }
+}
+
+#[test]
+fn a_sign_in_stands_where_the_old_one_stood() {
+    let old = [
+        ("Host", "shop.example.com"),
+        ("Cookie", "sid=1"),
+        ("Accept", "*/*"),
+        ("Authorization", "Bearer abc"),
+        ("X-Trace", "7"),
+        ("Cookie", "theme=dark"),
+    ];
+    let mut request = headers(&old);
+    let sign_in = headers(&[("authorization", "Bearer new"), ("cookie", B)]);
+    put(&mut request, &sign_in);
+    let expected = [
+        ("Host", "shop.example.com"),
+        ("authorization", "Bearer new"),
+        ("cookie", B),
+        ("Accept", "*/*"),
+        ("X-Trace", "7"),
+    ];
+    assert_eq!(request, headers(&expected));
+
+    put(&mut request, &[]);
+    let signed_out = [
+        ("Host", "shop.example.com"),
+        ("Accept", "*/*"),
+        ("X-Trace", "7"),
+    ];
+    assert_eq!(request, headers(&signed_out));
+
+    // One that was signed out has no place for it but the end.
+    put(&mut request, &headers(&[("Cookie", A)]));
+    assert_eq!(request.last(), headers(&[("Cookie", A)]).first());
+}
+
+#[test]
+fn a_sign_in_changes_only_its_lines_of_a_text() {
+    let new = headers(&[("Cookie", B)]);
+    for (text, expected) in [
+        (
+            "POST /§1§ HTTP/1.1\r\nHost: x\r\ncookie: sid=1\r\nX-Half\r\nAuthorization: Bearer 1\r\n\r\nCookie: body\r\n\r\n",
+            "POST /§1§ HTTP/1.1\r\nHost: x\r\nCookie: NEW\r\nX-Half\r\n\r\nCookie: body\r\n\r\n",
+        ),
+        ("GET / HTTP/1.1\nHost:x", "GET / HTTP/1.1\nHost:x\nCookie: NEW"),
+        ("GET / HTTP/1.1\nHost: x\n", "GET / HTTP/1.1\nHost: x\nCookie: NEW\n"),
+        ("GET / HTTP/1.1\nCookie: a=1\n\n", "GET / HTTP/1.1\nCookie: NEW\n\n"),
+    ] {
+        assert_eq!(put_in_text(text, &new), expected.replace("NEW", B), "{text}");
+    }
+    // A line that only looks like a header.
+    let line = "GET /api-key/a:3f9a8b7c6d5e4f3a2b1c";
+    assert_eq!(put_in_text(line, &[]), line);
+    assert_eq!(hidden_in_text(line), line);
+    let signed_out = put_in_text("GET / HTTP/1.1\nCookie: a=1\nHost: x\n\nb", &[]);
+    assert_eq!(signed_out, "GET / HTTP/1.1\nHost: x\n\nb");
+    assert_eq!(
+        put_in_text("GET / HTTP/1.1\nCookie: a=1", &[]),
+        "GET / HTTP/1.1"
+    );
+
+    let text = format!("GET / HTTP/1.1\nCookie: {A}; a=1\nAuthorization: Bearer abc\nHost: x\n\nb");
+    let shown = "GET / HTTP/1.1\nCookie: sid=<hidden>; a=<hidden>\nAuthorization: Bearer <hidden>\nHost: x\n\nb";
+    assert_eq!(hidden_in_text(&text), shown);
+}
+
+#[test]
+fn split_cookies_are_one_header() {
+    // HTTP/2 lets a client send a header for each cookie, and an HTTP/1.1
+    // client can send two as well.
+    let split = [
+        (":authority", "shop.example.com"),
+        ("cookie", A),
+        ("x-api-key", "k-1"),
+        ("cookie", "theme=dark"),
+        ("cookie", " "),
+    ];
+    let joined = format!("{A}; theme=dark");
+    let expected = [("cookie", joined.as_str()), ("x-api-key", "k-1")];
+    assert_eq!(of(&headers(&split)), headers(&expected));
+}
+
+#[test]
+fn only_an_answer_for_nobody_looks_signed_out() {
+    for (url, status, location, signed_out) in [
+        ("https://shop.example.com/me", 401, None, true),
+        ("https://shop.example.com/me", 403, None, false),
+        ("https://shop.example.com/me", 200, Some("/login"), false),
+        ("https://shop.example.com/me", 302, None, false),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/login?next=/me"),
+            true,
+        ),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/login?next=https://shop.example.com/me"),
+            true,
+        ),
+        (
+            "https://shop.example.com/me",
+            303,
+            Some("/users/sign_in"),
+            true,
+        ),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/Account/LogIn.aspx"),
+            true,
+        ),
+        ("https://shop.example.com/me", 302, Some("login"), true),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("https://login.example.com/"),
+            true,
+        ),
+        (
+            "https://shop.example.com/",
+            302,
+            Some("//login.example.com/"),
+            true,
+        ),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("https://id.example.com/oauth2/v1/authorize?client_id=1"),
+            true,
+        ),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/orders?from=login"),
+            false,
+        ),
+        ("https://shop.example.com/me", 302, Some("/plugins"), false),
+        // A sign-in that worked, and a sign-in page at its other address.
+        (
+            "https://shop.example.com/login",
+            302,
+            Some("/orders"),
+            false,
+        ),
+        (
+            "http://shop.example.com/login",
+            301,
+            Some("https://shop.example.com/login/"),
+            false,
+        ),
+        (
+            "https://id.example.com/start",
+            302,
+            Some("https://shop.example.com/auth/callback?code=1"),
+            false,
+        ),
+    ] {
+        let got: Vec<_> = location.map(|it| ("Location", it)).into_iter().collect();
+        let row = row(url, &[], status, &got);
+        assert_eq!(
+            looks_signed_out(&row),
+            signed_out,
+            "{url} {status} {location:?}"
+        );
+    }
+    let mut no_answer = row("https://shop.example.com/me", &[], 200, &[]);
+    (no_answer.status, no_answer.response) = (None, None);
+    assert!(!looks_signed_out(&no_answer));
+}
+
+#[tokio::test]
+async fn a_sign_in_goes_only_to_the_host_it_was_saved_for() {
+    let app = App::new();
+    let session = app.session("a").await;
+    let sent = [("Host", "other.example.com"), ("Cookie", B)];
+    let saved = row("https://shop.example.com:8443/me", &sent, 200, &[]);
+    app.save(&session, "user B", saved).await.unwrap();
+
+    // Where it is sent to counts, and not what its Host header says.
+    let there = draft(
+        "https",
+        "shop.example.com:8443",
+        &[("Host", "other.example.com")],
+    );
+    let by_target = draft("https", "other.example.com", &[]);
+    for (request, target) in [
+        (&there, None),
+        (&by_target, Some(to("shop.example.com", "8443"))),
+        (&by_target, Some(to("SHOP.example.com:8443", ""))),
+    ] {
+        let place = place(request, target.as_ref()).unwrap();
+        let headers = app.state.sign_ins.headers("user B", &place);
+        assert_eq!(headers.unwrap()[0].value, B, "{place}");
+        assert_eq!(app.state.sign_ins.names_for(&place), ["user B"]);
+    }
+
+    let host = [("Host", "shop.example.com:8443")];
+    for (request, target) in [
+        // The port alone differs.
+        (draft("https", "shop.example.com", &host), None),
+        (draft("https", "shop.example.com:9443", &host), None),
+        (draft("http", "shop.example.com:8443", &host), None),
+        (draft("https", "other.example.com", &host), None),
+        (draft("https", "a.shop.example.com:8443", &host), None),
+        // The request names the host, and goes elsewhere.
+        (there.clone(), Some(to("other.example.com", ""))),
+        (there.clone(), Some(to("", "443"))),
+    ] {
+        let place = place(&request, target.as_ref()).unwrap();
+        let why = app.state.sign_ins.headers("user B", &place).err().unwrap();
+        assert_eq!(
+            why,
+            format!("user B was not saved for {place}, only for https://shop.example.com:8443.")
+        );
+        assert!(app.state.sign_ins.names_for(&place).is_empty());
+        let carried = app
+            .state
+            .sign_ins
+            .carried(&headers(&[("Cookie", B)]), &place);
+        assert_eq!(carried, None, "{place}");
+    }
+}
+
+#[tokio::test]
+async fn sign_ins_are_there_after_a_restart() {
+    let mut app = App::new();
+    let (first, second) = (app.session("first").await, app.session("second").await);
+    let (a, b) = (first.id(), second.id());
+    let shop = "https://shop.example.com/";
+    let sent = [("Cookie", A)];
+    let number = app
+        .save(&first, "user A", row(shop, &sent, 200, &[]))
+        .await
+        .unwrap();
+    app.save(&second, "user B", row(shop, &[("Cookie", B)], 200, &[]))
+        .await
+        .unwrap();
+    app.save(
+        &first,
+        "user A",
+        row("https://api.example.com/", &sent, 200, &[]),
+    )
+    .await
+    .unwrap();
+    let before = app.state.sign_ins.list();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(app.file(a)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // Traffic that is cleared does not take what was saved from it.
+    first.store.delete_all().await.unwrap();
+    drop((first, second));
+    app.start_again();
+    let list = app.state.sign_ins.list();
+    assert_eq!(list, before);
+    assert_eq!((list[0].session_id, list[1].session_id), (a, b));
+    let hosts: Vec<_> = list[0]
+        .hosts
+        .iter()
+        .map(|it| (it.host.as_str(), &it.headers))
+        .collect();
+    let cookie = vec!["Cookie".to_string()];
+    let expected = [
+        ("https://shop.example.com", &cookie),
+        ("https://api.example.com", &cookie),
+    ];
+    assert_eq!(hosts, expected);
+    assert_eq!(list[0].hosts[0].request, number);
+    assert!(app
+        .state
+        .sign_ins
+        .headers("user A", "https://shop.example.com")
+        .is_ok());
+}
+
+#[tokio::test]
+async fn a_deleted_session_takes_its_sign_ins() {
+    let app = App::new();
+    let session = app.session("a").await;
+    let id = session.id();
+    let row = row("https://shop.example.com/", &[("Cookie", A)], 200, &[]);
+    app.save(&session, "user A", row.clone()).await.unwrap();
+    drop(session);
+    app.state.delete_session(id).await.unwrap();
+    assert!(app.state.sign_ins.list().is_empty());
+    assert!(!app.file(id).exists());
+
+    // Nor does a save that comes late bring its folder back.
+    let late = app.state.sign_ins.save(id, "user A", &row).await;
+    assert_eq!(late.err().unwrap(), "This session is gone.");
+    assert!(!app.file(id).parent().unwrap().exists());
+    assert!(app.state.sign_ins.list().is_empty());
+}
+
+#[tokio::test]
+async fn a_name_is_one_sign_in_in_every_session() {
+    let app = App::new();
+    let (first, second) = (app.session("first").await, app.session("second").await);
+    let shop = "https://shop.example.com/";
+    let api = "https://api.example.com/";
+    let with = |url: &str, cookie: &str| row(url, &[("Cookie", cookie)], 200, &[]);
+    let sign_ins = &app.state.sign_ins;
+    let refused = |answer: Answer<u64>| answer.err().unwrap();
+
+    app.save(&first, "user A", with(shop, A)).await.unwrap();
+    assert_eq!(
+        refused(app.save(&second, "user A", with(shop, B)).await),
+        "Another session has a sign-in with the name user A."
+    );
+    // The same values, by any other name and with other cookies beside them.
+    for (session, name) in [(&first, "user A"), (&first, "user B"), (&second, "user B")] {
+        let beside = format!("_ga=GA1.1.1234567890.1760000000; {A}; theme=dark");
+        assert_eq!(
+            refused(app.save(session, name, with(shop, &beside)).await),
+            "This is the same sign-in as user A."
+        );
+    }
+    assert_eq!(
+        refused(app.save(&first, "user B", with(api, A)).await),
+        "This is the same sign-in as user A."
+    );
+    assert_eq!(
+        refused(
+            app.save(
+                &first,
+                "user C",
+                row(shop, &[("X-Csrf-Token", "1")], 200, &[])
+            )
+            .await
+        ),
+        "This request has no cookie or sign-in header."
+    );
+    for name in [" ", "a\nb", &"a".repeat(81)] {
+        assert!(app.save(&first, name, with(shop, B)).await.is_err());
+    }
+    assert_eq!(sign_ins.list().len(), 1);
+
+    // Another host is added to the name, and newer values replace the old.
+    app.save(&first, " user A ", with(api, A)).await.unwrap();
+    app.save(&first, "user A", with(shop, B)).await.unwrap();
+    let list = sign_ins.list();
+    assert_eq!((list.len(), list[0].hosts.len()), (1, 2));
+    let now = |place: &str| sign_ins.headers("user A", place).unwrap()[0].value.clone();
+    assert_eq!(now("https://shop.example.com"), B);
+    assert_eq!(now("https://api.example.com"), A);
+
+    app.save(&second, "user B", with(shop, NEWER_B))
+        .await
+        .unwrap();
+    assert_eq!(
+        sign_ins.rename("user B", "user A").await.err().unwrap(),
+        "There is a sign-in with the name user A."
+    );
+    sign_ins.rename("user B", "admin").await.unwrap();
+    sign_ins.remove("user A").await.unwrap();
+    let left: Vec<_> = sign_ins.list().into_iter().map(|it| it.name).collect();
+    assert_eq!(left, ["admin"]);
+    assert_eq!(
+        sign_ins.remove("user A").await.err().unwrap(),
+        "There is no sign-in with the name user A."
+    );
+    // The values are gone from the disk too.
+    let file = std::fs::read_to_string(app.file(first.id())).unwrap();
+    assert!(!file.contains(value_of(B)), "removed");
+}
+
+#[tokio::test]
+async fn a_request_carries_the_sign_in_whose_values_it_has() {
+    let app = App::new();
+    let session = app.session("a").await;
+    let shop = "https://shop.example.com/";
+    let key = ("X-Api-Key", "of-the-app");
+    let bearer = |token: &str| format!("Bearer {token}");
+    let (a, b) = (bearer(value_of(A)), bearer(value_of(B)));
+    let sent = [key, ("Authorization", a.as_str())];
+    app.save(&session, "user A", row(shop, &sent, 200, &[]))
+        .await
+        .unwrap();
+    let sent = [key, ("Authorization", b.as_str())];
+    app.save(&session, "user B", row(shop, &sent, 200, &[]))
+        .await
+        .unwrap();
+    // Nothing in it is random, so all of it counts.
+    let toy = [("Cookie", "role=admin; user=1")];
+    app.save(&session, "toy", row(shop, &toy, 200, &[]))
+        .await
+        .unwrap();
+
+    let place = "https://shop.example.com";
+    let carried = |lines: &[(&str, &str)]| app.state.sign_ins.carried(&headers(lines), place);
+    let who = |name: &str| Some(name.to_string());
+    assert_eq!(
+        carried(&[
+            ("authorization", &b),
+            ("x-api-key", key.1),
+            ("Accept", "*/*")
+        ]),
+        who("user B")
+    );
+    assert_eq!(
+        carried(&[key, ("Authorization", &a), ("Cookie", NEWER_B)]),
+        who("user A")
+    );
+    assert_eq!(
+        carried(&[("Cookie", "user=1"), ("Cookie", "role=admin; lang=ko")]),
+        who("toy")
+    );
+    // The key of the app is in both.
+    assert_eq!(carried(&[key]), None);
+    assert_eq!(carried(&[key, ("Authorization", "Bearer other")]), None);
+    assert_eq!(carried(&[("Cookie", "role=admin; user=2")]), None);
+    assert_eq!(carried(&[]), None);
+}
+
+#[tokio::test]
+async fn an_update_takes_the_newest_request_that_is_signed_in() {
+    let app = App::new();
+    let session = app.session("a").await;
+    let (me, place) = ("https://shop.example.com/me", "https://shop.example.com");
+    let with = |cookie: &str, status: u16, got: &[(&str, &str)]| {
+        row(me, &[("Cookie", cookie)], status, got)
+    };
+    app.save(&session, "user A", with(A, 200, &[]))
+        .await
+        .unwrap();
+    app.save(&session, "user B", with(B, 200, &[]))
+        .await
+        .unwrap();
+    let sign_ins = &app.state.sign_ins;
+    let update = || sign_ins.update("user B", Some(place), &session.store);
+
+    // None of these is a sign-in of user B that is newer.
+    let mut from_replay = with(NEWER_B, 200, &[]);
+    from_replay.notes = vec![REPLAY_NOTE.to_string()];
+    let elsewhere = "https://shop.example.com:8443/me";
+    let mut held = with(NEWER_B, 200, &[]);
+    (held.status, held.response) = (None, None);
+    for not_it in [
+        with(NEWER_B, 401, &[]),
+        with(NEWER_B, 302, &[("Location", "/login")]),
+        row(
+            "https://shop.example.com/login",
+            &[("Cookie", NEWER_B)],
+            200,
+            &[],
+        ),
+        row(elsewhere, &[("Cookie", NEWER_B)], 200, &[]),
+        row(me, &[("Cookie", "lang=3f9a8b7c6d5e4f3a2b1d")], 200, &[]),
+        row(me, &[("Accept", "*/*")], 200, &[]),
+        from_replay,
+        held,
+        // The same person still, and then another one.
+        with(B, 200, &[]),
+        with(A, 200, &[]),
+    ] {
+        session.store.insert(not_it).await;
+        assert_eq!(update().await.err().unwrap(), NOTHING_NEWER);
+    }
+
+    let newer = format!("lang=ko; {NEWER_B}");
+    let record = with(&newer, 200, &[]);
+    let id = record.id;
+    session.store.insert(record).await;
+    session.store.insert(with(NEWER_B, 401, &[])).await;
+    let updated = update().await.unwrap();
+    let record = session.store.get(id).await.unwrap();
+    let from = &updated.hosts[0];
+    assert_eq!(
+        (from.request, from.captured_at),
+        (record.sequence, record.started_at)
+    );
+    assert_eq!(sign_ins.headers("user B", place).unwrap()[0].value, newer);
+    assert_eq!(update().await.err().unwrap(), NOTHING_NEWER);
+}
+
+#[tokio::test]
+async fn an_answer_an_error_and_the_event_log_have_no_value() {
+    let app = App::new();
+    let session = app.session("a").await;
+    let id = session.id();
+    let shop = "https://shop.example.com/";
+    let mut texts = Vec::new();
+    let mut rows = Vec::new();
+    for (url, cookie) in [
+        (shop, A),
+        (shop, B),
+        ("https://api.example.com/", B),
+        (shop, NEWER_B),
+    ] {
+        let row = row(url, &[("Cookie", cookie)], 200, &[]);
+        rows.push(json!(row.id));
+        session.store.insert(row).await;
+    }
+    let save = |row: &Value, name: &str| json!({ "session_id": id, "request": row, "name": name });
+    let draft =
+        |host: &str, name: Value| json!({ "request": draft("https", host, &[]), "name": name });
+    for (path, body, status) in [
+        ("", save(&rows[0], "user A"), 200),
+        ("", save(&rows[0], "user B"), 409),
+        ("", save(&json!("2"), "user B"), 200),
+        ("", save(&rows[2], "user B"), 200),
+        ("", save(&json!(Uuid::new_v4()), "user C"), 404),
+        ("/for", draft("shop.example.com", Value::Null), 200),
+        ("/put", draft("other.example.com", json!("user B")), 409),
+        ("/put", draft("shop.example.com", json!("nobody")), 409),
+        ("/update", json!({ "name": "user B" }), 200),
+        ("/update", json!({ "name": "user B" }), 409),
+        ("/rename", json!({ "from": "user B", "to": "user A" }), 409),
+        ("/rename", json!({ "from": "user B", "to": "admin" }), 200),
+        ("/remove", json!({ "name": "user A" }), 200),
+    ] {
+        let path = format!("/api/sign-ins{path}");
+        let (got, text) = app.call("POST", &path, body.clone()).await;
+        assert_eq!(got, status, "{path} {body}: {text}");
+        texts.push(text);
+    }
+    texts.push(app.call("GET", "/api/sign-ins", Value::Null).await.1);
+    let row = rows[3].as_str().unwrap();
+    let path = format!("/api/transactions/{row}/sign-in?session_id={id}");
+    let (_, carried) = app.call("GET", &path, Value::Null).await;
+    assert_eq!(carried, r#"{"name":"admin","signed_out":false}"#);
+    texts.push(carried);
+    let log = session.event_log.list(None).await;
+    texts.push(serde_json::to_string(&log).unwrap());
+    for text in &texts {
+        for cookie in [A, B, NEWER_B] {
+            assert!(!text.contains(value_of(cookie)), "{text}");
+        }
+    }
+
+    // The one that has it is the request it was asked for.
+    let (_, text) = app
+        .call(
+            "POST",
+            "/api/sign-ins/put",
+            draft("shop.example.com", json!("admin")),
+        )
+        .await;
+    let request = request_of(&text);
+    assert_eq!(request.headers, headers(&[("Cookie", NEWER_B)]));
+    let (_, text) = app
+        .call("POST", "/api/sign-ins/put", json!({ "request": request }))
+        .await;
+    assert!(request_of(&text).headers.is_empty());
+}

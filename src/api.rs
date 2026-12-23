@@ -549,6 +549,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/sessions/:id/reveal", post(reveal_session_folder))
         .route("/api/sessions/:id/group", post(set_session_group))
         .route("/api/session-groups/rename", post(rename_session_group))
+        .merge(crate::sign_ins::routes::routes())
         .route(
             "/api/runtime",
             get(get_runtime_settings).post(update_runtime_settings),

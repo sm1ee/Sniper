@@ -205,6 +205,8 @@ pub struct AppState {
     pub agents: Arc<crate::agent::Agents>,
     /// The browser that each session's agent uses.
     pub drives: Arc<crate::browser::drive::Drives>,
+    /// The sign-ins that have a name, of every session.
+    pub sign_ins: Arc<crate::sign_ins::SignIns>,
     /// Stable owner token for runtime-state writes from this app process.
     pub runtime_instance_id: uuid::Uuid,
     /// Session-keyed so an uncertain read-only workspace commit remains gated
@@ -324,6 +326,11 @@ impl AppState {
             config.data_dir.join(crate::session::SESSIONS_DIR),
         ));
 
+        let sign_ins = Arc::new(crate::sign_ins::SignIns::load(
+            config.data_dir.join(crate::session::SESSIONS_DIR),
+            sessions.summaries().into_iter().map(|session| session.id),
+        ));
+
         let update_failure = take_update_failure(&config.data_dir);
         let saved_operations = Arc::new(SavedOperationLedger::new(&config.data_dir));
         let own_listeners = crate::session_ports::OwnListeners::default();
@@ -369,6 +376,7 @@ impl AppState {
             ws_replay: Arc::new(WsReplayStore::new()),
             agents,
             drives: Arc::default(),
+            sign_ins,
             runtime_instance_id,
             workspace_retention_uncertain: Arc::new(Default::default()),
             retention_persistence_uncertain: Arc::new(Default::default()),
@@ -2263,6 +2271,7 @@ impl AppState {
             state.ws_replay.remove_session(id).await;
             state.agents.forget(id);
             state.drives.forget(id);
+            state.sign_ins.forget(id).await;
             // The number goes with the session and is given to no other. A
             // failed save leaves it held, which only keeps it unused.
             if let Err(error) = state.session_ports.forget(id).await {

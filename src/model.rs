@@ -649,6 +649,20 @@ impl TransactionRecord {
         notes.find(|note| note.starts_with(CUT_OFF_NOTE))
     }
 
+    /// Whether Sniper made this request, and no client of the proxy.
+    pub(crate) fn is_sent_by_sniper(&self) -> bool {
+        self.notes.iter().any(|note| {
+            [
+                REPLAY_NOTE,
+                TEMPLATE_SCAN_NOTE,
+                LEGACY_TEMPLATE_SCAN_NOTE,
+                FUZZER_NOTE,
+                AGENT_NOTE,
+            ]
+            .contains(&note.as_str())
+        })
+    }
+
     pub fn http(
         started_at: DateTime<Utc>,
         method: String,
