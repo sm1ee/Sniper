@@ -502,6 +502,18 @@ async fn sign_ins_are_there_after_a_restart() {
         .sign_ins
         .headers("user A", "https://shop.example.com")
         .is_ok());
+
+    // The numbers begin again, and a newer request can have a lower one.
+    let first = app.state.writable_session_context(Some(a)).await.unwrap();
+    first
+        .store
+        .insert(row(shop, &[("Cookie", NEWER_B)], 200, &[]))
+        .await;
+    let sign_ins = &app.state.sign_ins;
+    let place = "https://shop.example.com";
+    let updated = sign_ins.update("user A", Some(place), &first.store).await;
+    assert!(updated.unwrap().hosts[0].request <= number);
+    assert_eq!(sign_ins.headers("user A", place).unwrap()[0].value, NEWER_B);
 }
 
 // It is the only copy of what other names of the session have.
@@ -759,7 +771,31 @@ async fn an_update_takes_the_newest_request_that_is_signed_in() {
     let elsewhere = "https://shop.example.com:8443/me";
     let mut held = with(NEWER_B, 200, &[]);
     (held.status, held.response) = (None, None);
+    // The person, the agent or a Replace rule changed it on its way, and the
+    // answer is to that.
+    let mut edited = with(NEWER_B, 200, &[]);
+    let sent = [("Cookie", "sid=5e6f7a8b9c0d1e2f3a4b")];
+    edited.original_request = Some(message(&sent));
+    // What a page to sign in on loads has the cookie of a visitor.
+    let mut script = with(NEWER_B, 200, &[]);
+    script.response.as_mut().unwrap().content_type = Some("text/javascript".to_string());
+    let image = [("Cookie", NEWER_B), ("Sec-Fetch-Dest", "image")];
     for not_it in [
+        edited,
+        script,
+        row(me, &image, 200, &[]),
+        row(
+            "https://shop.example.com/oauth2/authorize",
+            &[("Cookie", NEWER_B)],
+            200,
+            &[],
+        ),
+        row(
+            "https://shop.example.com/realms/x/openid-connect/auth",
+            &[("Cookie", NEWER_B)],
+            200,
+            &[],
+        ),
         with(NEWER_B, 401, &[]),
         with(NEWER_B, 302, &[("Location", "/login")]),
         row(
@@ -781,8 +817,11 @@ async fn an_update_takes_the_newest_request_that_is_signed_in() {
         assert_eq!(update().await.err().unwrap(), NOTHING_NEWER);
     }
 
+    // A rule that changes something else in every request is no edit of it. What
+    // it put in is not taken.
     let newer = format!("lang=ko; {NEWER_B}");
-    let record = with(&newer, 200, &[]);
+    let mut record = with(&format!("{newer}; debug=1"), 200, &[]);
+    record.original_request = Some(message(&[("Cookie", &newer)]));
     let id = record.id;
     session.store.insert(record).await;
     session.store.insert(with(NEWER_B, 401, &[])).await;

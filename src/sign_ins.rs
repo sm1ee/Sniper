@@ -19,8 +19,10 @@ use uuid::Uuid;
 use crate::{
     agent::hidden::{looks_random, Text},
     model::{
-        BodyEncoding, EditableRequest, HeaderRecord, RequestTargetOverride, TransactionRecord,
+        BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, RequestTargetOverride,
+        TransactionRecord,
     },
+    service_map::request_kind,
     service_map_auth::{mask, names_a_session, signs_in},
     store::TransactionStore,
 };
@@ -198,7 +200,7 @@ impl SignIns {
         record: &TransactionRecord,
     ) -> Answer<SignInInfo> {
         let name = checked(name)?;
-        let host = Host::of(record)?;
+        let host = Host::of(record, &record.request)?;
         let to_save = name.clone();
         self.change(session, move |saved| {
             let taken = |(id, it): (&Uuid, &SignIn)| *id != session && it.name == to_save;
@@ -257,7 +259,7 @@ impl SignIns {
             let record = history.newest(|record| old.is_renewed_by(record)).await;
             // The newest one counts. An older one would sign in as somebody
             // who has left meanwhile.
-            newer.extend(record.and_then(|record| Host::of(&record).ok()));
+            newer.extend(record.and_then(|it| Host::of(&it, by_client(&it)).ok()));
         }
         let to_update = name.to_string();
         self.change(session, move |saved| {
@@ -412,8 +414,8 @@ impl SignIn {
 }
 
 impl Host {
-    fn of(record: &TransactionRecord) -> Answer<Self> {
-        let headers = of(&record.request.headers);
+    fn of(record: &TransactionRecord, sent: &MessageRecord) -> Answer<Self> {
+        let headers = of(&sent.headers);
         if headers.is_empty() {
             return Err("This request has no cookie or sign-in header.".to_string());
         }
@@ -425,16 +427,23 @@ impl Host {
         })
     }
 
-    /// Whether a later request of a client signs in here in the same way. One
-    /// for a page to sign in on is sent before there is a sign-in.
+    /// Whether a later request of a client signs in here in the same way. The
+    /// numbers of History begin again when it was cleared, so the time tells
+    /// what is later. A page to sign in on and what it loads are sent before
+    /// there is a sign-in, with the cookie of any visitor. One whose sign-in was
+    /// edited, or changed by a Replace rule, says nothing of the client's.
+    // shortcut: a page or an API that answers visitors with 200 too is taken,
+    // until a second Update after the person has signed in.
     fn is_renewed_by(&self, record: &TransactionRecord) -> bool {
-        record.sequence > self.request
+        record.started_at > self.captured_at
             && record.response.is_some()
             && !record.is_sent_by_sniper()
             && !looks_signed_out(record)
             && !signs_in_on(path_of(&record.path))
+            && !matches!(request_kind(record), "script" | "static")
             && place_of(record).is_ok_and(|place| place == self.host)
-            && self.is_like(&record.request.headers)
+            && self.is_like(&by_client(record).headers)
+            && identity(&by_client(record).headers) == identity(&record.request.headers)
     }
 
     /// Whether other headers sign in with the same credentials, by name. A
@@ -480,6 +489,11 @@ fn place_at(scheme: &str, host: &str, target: Option<&RequestTargetOverride>) ->
         preview_truncated: false,
     };
     crate::proxy::goes_to(&request, target).map_err(|error| error.to_string())
+}
+
+/// What the client sent, whatever was made of it on its way.
+fn by_client(record: &TransactionRecord) -> &MessageRecord {
+    record.original_request.as_ref().unwrap_or(&record.request)
 }
 
 /// The headers that sign a request in. HTTP/2 lets a client split its cookies
