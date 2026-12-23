@@ -3230,12 +3230,28 @@ function bindEvents() {
       !event.altKey &&
       event.key.toLowerCase() === "i"
     ) {
+      // To the Fuzzer, wherever a menu names the chord.
+      const findingRecordId = els.findingsDetailJump?.dataset.recordId;
       if (state.activeTool === "proxy" && state.activeProxyTab === "http-history" && state.selectedId) {
         event.preventDefault();
         openFuzzerFromSelection().catch(handleSendActionError);
       } else if (state.activeTool === "replay" && state.activeReplayTabId) {
         event.preventDefault();
         openFuzzerFromReplay().catch(handleSendActionError);
+      } else if (state.activeTool === "proxy" && state.activeProxyTab === "findings" && findingRecordId) {
+        event.preventDefault();
+        sendFindingToFuzzer(findingRecordId).catch(handleFindingActionError);
+      } else if (state.activeTool === "map" && serviceMapPacketMenuTarget?.isCurrent()) {
+        event.preventDefault();
+        runPacketMenuAction(serviceMapPacketMenuTarget, "send-to-fuzzer").catch(handleSendActionError);
+      } else if (
+        state.activeTool === "fuzzer" &&
+        fuzzerSelectedTransactionId() &&
+        !event.target?.closest?.("input, textarea, select, #fuzzerRequestCM")
+      ) {
+        event.preventDefault();
+        const record = state._fuzzerDetailRecord;
+        openFuzzerFromRecordLoader(() => record).catch(handleSendActionError);
       }
     }
 
@@ -34380,6 +34396,11 @@ const SHORTCUT_REFERENCE = [
   ]],
   ["Fuzzer", [
     ["mod+r", "Send the selected result to Replay"],
+    ["mod+i", "Use the selected result as the request"],
+  ]],
+  ["Findings and Map details", [
+    ["mod+r", "Send to Replay"],
+    ["mod+i", "Send to Fuzzer"],
   ]],
   ["Anywhere", [
     ["mod+k", "Find a session"],
