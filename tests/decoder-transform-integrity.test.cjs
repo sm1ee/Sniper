@@ -55,6 +55,21 @@ for (const base of ["base32", "base45", "base58"]) {
   });
 }
 
+test("Base58 leaves a long text out, which it would take seconds for", () => {
+  const { elements } = fixture();
+  const long = "a".repeat(10000);
+  const encoded = elements.e_base58_encode.calculate(long.slice(0, 7000));
+  assert.equal(elements.e_base58_decode.calculate(encoded), long.slice(0, 7000));
+  assert.match(elements.e_base58_encode.calculate(long + "a"), /^Error/);
+  assert.match(elements.e_base58_decode.calculate(long + "a"), /^Invalid/);
+});
+
+test("ASCII to Hex shows nothing for a character that has no such byte", () => {
+  const { elements } = fixture();
+  assert.equal(elements.s1.calculate("Aé"), "41e9");
+  assert.equal(elements.s1.calculate("A한"), "Invalid ASCII input");
+});
+
 // UTF-8 known answers independently generated with OpenSSL's legacy provider:
 // printf <text> | openssl dgst -provider legacy -md4 / -whirlpool / -md4 -hmac <key>.
 // The ASCII MD4 vector is also the RFC 1320 "abc" vector.
