@@ -532,7 +532,8 @@ started. Pass `--api` when more than one instance is running.
 - Sniper captures only clients that use the proxy.
 - Certificate-pinned apps reject the Sniper root. Add their hosts to
   **SSL passthrough hosts** under **Capture ▸ Settings** to tunnel their traffic
-  through unread.
+  through unread. This holds for a client that connects to an address too, by
+  the name it asks for in TLS.
 - The MITM path speaks HTTP/1.1 to the client, so it is not the tool for an
   HTTP/2-specific problem.
 - `sniper-cli manifest` lists what the CLI covers. The in-scope history toggle and
