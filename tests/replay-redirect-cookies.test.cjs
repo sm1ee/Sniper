@@ -74,3 +74,16 @@ test("cookies stay with the host on another port and from http to https", async 
   // Which of the request's own were Secure is not known.
   assert.equal(await cookieTo("https://shop.example.com/", "http://shop.example.com/", ["n=1", "s=1; Secure"]), "n=1");
 });
+
+// A sign-in often clears an older cookie of the same name on another path or for the whole domain.
+test("cookies of one name are apart when their domain or path is", async () => {
+  const from = "https://shop.example.com/login";
+  const cleared = "sid=; Path=/; Domain=.example.com; Max-Age=0";
+  for (const set of [["sid=new; Path=/; Secure", cleared], [cleared, "sid=new; Path=/; Secure"]]) {
+    assert.equal(await cookieTo(from, "/home", set, ["sid=old"]), "sid=new", set.join(" | "));
+  }
+  assert.equal(await cookieTo(from, "/app/home", ["sid=new; Path=/", "sid=; Path=/app; Max-Age=0"]), "base=1; sid=new");
+  assert.equal(await cookieTo(from, "/home", ["sid=1; Path=/", "sid=2; Path=/"]), "base=1; sid=2");
+  // Many servers read only the first, and a browser puts the longest path there.
+  assert.equal(await cookieTo(from, "/admin", ["sid=1; Path=/", "sid=2; Path=/admin"]), "base=1; sid=2; sid=1");
+});

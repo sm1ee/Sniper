@@ -26478,6 +26478,8 @@ async function followRedirect() {
       .flatMap((h) => h.value.split(";").map((c) => c.trim()).filter(Boolean))
       .forEach((c) => cookieMap.set(cookieName(c), c));
   }
+  // Those of the answer: two of one name are two cookies if their domain or path differs.
+  const setCookies = new Map();
   for (const header of responseHeaders) {
     if (!headerNameEquals(header, "set-cookie")) continue;
     const [cookie, ...parts] = header.value.split(";").map((part) => part.trim());
@@ -26497,10 +26499,13 @@ async function followRedirect() {
     const gone = /^-?\d+$/.test(attributes.get("max-age"))
       ? Number(attributes.get("max-age")) <= 0
       : Date.parse(attributes.get("expires")) <= Date.now();
+    // Which domain and path the request's own one has is not known.
+    cookieMap.delete(cookieName(cookie));
+    const key = [cookieName(cookie), domain, path].join(";");
     if (gone || (attributes.has("secure") && newScheme !== "https")) {
-      cookieMap.delete(cookieName(cookie));
+      setCookies.delete(key);
     } else {
-      cookieMap.set(cookieName(cookie), cookie);
+      setCookies.set(key, { cookie, path });
     }
   }
 
@@ -26551,9 +26556,12 @@ async function followRedirect() {
     if (getActiveReplayTab() !== tab || isReplayTabSending(tab.id)
       || tab.responseRecord !== followed || (tab.requestText || "") !== replayReqText) return;
   }
-  // Not among those: a browser has a rule of its own for a cookie.
-  if (cookieMap.size > 0) {
-    newRequest.headers.push({ name: "cookie", value: Array.from(cookieMap.values()).join("; ") });
+  // Not among those: a browser has a rule of its own for a cookie. The one of the
+  // longest path goes first: a server may read only that.
+  const answered = [...setCookies.values()].sort((a, b) => b.path.length - a.path.length);
+  const cookies = [...cookieMap.values(), ...answered.map(({ cookie }) => cookie)];
+  if (cookies.length > 0) {
+    newRequest.headers.push({ name: "cookie", value: cookies.join("; ") });
   }
 
   const requestText = buildEditableRawRequest(newRequest);
