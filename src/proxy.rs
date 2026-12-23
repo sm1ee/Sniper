@@ -213,7 +213,8 @@ impl FrozenSocketPeerCapture {
 struct ClientConnection {
     /// For the records its requests make.
     address: IpAddr,
-    /// Its own connections to hosts that sign one in. They end with it.
+    /// Its own connections, over HTTP/2 or to hosts that sign one in. They end
+    /// with it.
     clients: Mutex<HashMap<ProxyClientCacheKey, ProxyClient>>,
 }
 
@@ -1266,7 +1267,9 @@ fn forward_route(
     client_version: Version,
 ) -> Result<ForwardRoute> {
     let over = RelayedOver::for_client(client_version, request, proxy);
-    let own = needs_its_own_connection(session, request);
+    // A server takes so many calls at once on an HTTP/2 connection, and the next
+    // one waits. A client is to wait for its own calls alone.
+    let own = over != RelayedOver::Http1 || needs_its_own_connection(session, request);
     // Plain HTTP/1.1 says the name in `Host`, which is sent as it is.
     let in_url = request.scheme == "https" || over == RelayedOver::Http2;
     if let Some(AskedName(name)) = asked.filter(|_| in_url) {

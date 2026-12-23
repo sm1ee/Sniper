@@ -856,3 +856,19 @@ async fn an_answer_that_a_server_gave_up_is_no_whole_one() {
     assert_eq!(replayed.status, Some(200));
     assert!(replayed.cut_off().is_some(), "{:?}", replayed.notes);
 }
+
+// A client waits for its own calls when the server takes no more, not for
+// those of another client.
+#[tokio::test]
+async fn each_client_has_the_servers_limit_of_calls_to_itself() {
+    let origin = origin_that_takes(5, true, Arc::default()).await;
+    let (state, proxy) = start_proxy("grpc-limit").await;
+    let mut open = Vec::new();
+    for client in ["the first client", "the second client"] {
+        let mut channel = channel(&state, proxy, origin).await;
+        for _ in 0..4 {
+            let answer = channel.send_request(unary(origin, "ServerStream"));
+            open.push(soon(client, answer).await.unwrap());
+        }
+    }
+}

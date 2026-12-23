@@ -201,3 +201,6 @@ host.
   is not, unless Intercept or a Match & Replace rule needs it.
 - HTTPS MITM speaks HTTP/1.1 to the client side, except to a client that offers
   HTTP/2 alone, as gRPC clients do.
+- The calls of one HTTP/2 client share a connection to the server. A call over
+  the server's limit waits there, and has no row until it is answered or its
+  client gives up.
