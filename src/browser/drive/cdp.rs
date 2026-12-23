@@ -18,7 +18,7 @@ use tokio_tungstenite::{
 
 use super::{
     dialog_note, leads_away, may_read, origin, tree, went_on, Drive, Outcome, Page, Round, Step,
-    Tab, A_FILE, CHANGED, IN_A_FRAME, NOT_KEPT, NOT_READ, NOT_THEIRS, NO_TAB, SLOW,
+    Tab, A_FILE, CHANGED, FROM_A_FORM, IN_A_FRAME, NOT_KEPT, NOT_READ, NOT_THEIRS, NO_TAB, SLOW,
 };
 
 /// How long the page has for one call.
@@ -664,6 +664,11 @@ impl Driver<'_> {
         match step {
             Step::Back => return self.back(origins).await,
             Step::Reload => {
+                let history = wire.call("Page.getNavigationHistory", json!({})).await?;
+                let current = history["currentIndex"].as_u64().unwrap_or_default() as usize;
+                if history["entries"][current]["transitionType"] == "form_submit" {
+                    return Err(FROM_A_FORM.to_string());
+                }
                 wire.call("Page.reload", json!({})).await?;
             }
             Step::Click { target, .. } => {
@@ -2211,6 +2216,18 @@ mod tests {
         let outcome = round(&shop, &mut drive, &twice).await.unwrap();
         assert_eq!((outcome.done, outcome.failed.as_deref()), (0, Some(A_FILE)));
         assert_eq!(shop.asked(on), [json!({ "enabled": true })]);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_came_from_a_form_is_not_loaded_again() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        for (came_by, done) in [("form_submit", 0), ("link", 1)] {
+            shop.with(|browser| browser.came_by = came_by);
+            round(&shop, &mut drive, &[]).await.unwrap();
+            let outcome = round(&shop, &mut drive, &[Step::Reload]).await.unwrap();
+            assert_eq!(outcome.done, done, "{outcome:?}");
+            assert_eq!(shop.asked("Page.reload").len(), done);
+        }
     }
 
     #[tokio::test]

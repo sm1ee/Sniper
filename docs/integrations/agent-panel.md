@@ -130,6 +130,7 @@ do. It leaves the browser alone until you write to it again.
   see into frames at all.
 - A download that it starts goes where your browser puts one. In ego lite the agent
   is not told of it.
+- It does not reload a page that came from a form, which could send the form again.
 - A request that Intercept holds keeps its page waiting. The agent is told that no
   answer has come, and not to do the step again.
 - A dialog that is open before a step does something is yours to answer. One that a

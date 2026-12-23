@@ -81,6 +81,8 @@ pub struct Browser {
     pub focused: Option<Value>,
     /// Where the link leads that has the keys, or would have the click.
     pub leads_to: &'static str,
+    /// How the browser came to the page, as its history has it.
+    pub came_by: &'static str,
     /// Counts up when a tab shows another document.
     pub documents: HashMap<String, usize>,
     pub calls: Vec<(String, Value)>,
@@ -359,7 +361,7 @@ impl Browser {
             }
             "Page.getNavigationHistory" => json!({ "currentIndex": 1, "entries": [
                 { "id": 3, "url": "https://other.example.com/" },
-                { "id": 4, "url": "https://shop.example.com/" },
+                { "id": 4, "url": "https://shop.example.com/", "transitionType": self.came_by },
             ] }),
             "Page.enable" | "Page.navigate" if self.open.is_some() || self.holds_on => {
                 let leaves = method == "Page.navigate";

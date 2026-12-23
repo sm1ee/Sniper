@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::{
     dialog_note, leads_away, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED,
-    IN_A_FRAME, NOT_READ, NOT_THEIRS, SLOW, WITH_PERSON,
+    FROM_A_FORM, IN_A_FRAME, NOT_READ, NOT_THEIRS, SLOW, WITH_PERSON,
 };
 
 const SCRIPT: &str = include_str!("ego.js");
@@ -153,6 +153,7 @@ async fn run(
         "closed": round.closed,
         "steps": round.steps,
         "changed": CHANGED,
+        "from_a_form": FROM_A_FORM,
         "not_theirs": NOT_THEIRS,
         "in_a_frame": IN_A_FRAME,
         "not_read": NOT_READ,
@@ -603,6 +604,24 @@ mod tests {
             let steps = [press("Enter", None), press("Space", None), click(false)];
             let outcome = ego.does(&mut drive, &steps).await;
             assert_eq!((outcome.done, outcome.failed), (3, None));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_in_ego_that_came_from_a_form_is_not_loaded_again() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        ego.does(&mut drive, &[goto(SHOP)]).await;
+        for (came_by, done) in [("form_submit", 0), ("link", 1)] {
+            ego.change(|state| state["came_by"] = json!(came_by));
+            let outcome = ego.does(&mut drive, &[Step::Reload]).await;
+            assert_eq!(outcome.done, done, "{outcome:?}");
+            let calls = ego.calls();
+            let reloads = calls.iter().filter(|call| call[0] == "p1.reload");
+            assert_eq!(reloads.count(), done);
         }
     }
 

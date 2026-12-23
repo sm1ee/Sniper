@@ -309,8 +309,11 @@ async function run(step) {
       const why = await back(page);
       return why ?? follow(step);
     }
-    case "reload":
+    case "reload": {
+      const { currentIndex, entries } = await page.cdp("Page.getNavigationHistory", {});
+      if (entries[currentIndex]?.transitionType === "form_submit") return given.from_a_form;
       return follow(step, await page.reload());
+    }
     case "click":
       // ego takes a frame in the element for the element. The mouse goes there
       // first, so that the page can be asked what it is over.

@@ -75,7 +75,13 @@ function pageOf(tab) {
     dismissDialog: answer("dismissDialog"),
     async cdp(method) {
       if (method === "Page.getNavigationHistory")
-        return { currentIndex: 1, entries: [{ id: 3, url: tab.url }, { id: 4, url: tab.url }] };
+        return {
+          currentIndex: 1,
+          entries: [
+            { id: 3, url: tab.url },
+            { id: 4, url: tab.url, transitionType: state.came_by },
+          ],
+        };
       called(method);
       if (state.holds_on) state.open = { type: "beforeunload", message: "" };
     },

@@ -705,6 +705,9 @@ const NOT_READ: &str = "This page is not read, so no text in it is waited for.";
 const NOT_KEPT: &str =
     "A new tab did not stay open: it was for a download, closed itself, or the browser blocked it.";
 const NOT_THEIRS: &str = "This tab is the person's, so it stays open.";
+/// The browser asks a person before it does that, and not a program.
+const FROM_A_FORM: &str = "This page came from a form, and a reload can send it again. Open its \
+                           address with goto.";
 const A_FILE: &str = "The page asks for a file, which only the person can choose.";
 
 /// What is told of a dialog that a step brought up.
