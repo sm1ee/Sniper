@@ -246,6 +246,14 @@ test('status, byte and time filters are local, inclusive and leave the run untou
   assert.deepEqual(indexes(f), [3]); assert.equal(f.els.fuzzerResultFilterCount.textContent, '1 of 5 results');
   assert.equal(saved.results.length, 5); assert.equal(f.requests.length, 0); assert.equal(f.saves, 0);
 });
+test('a request that got no answer is an error, not a 5xx of the target, and its row says why', () => {
+  const f = fixture(), note = 'Upstream request failed: connection refused';
+  f.c.setFuzzerAttackRecord(run('run-a', [result(0, 502, 10, 5), { ...result(1, 502, 40, 9), note }]));
+  f.setFilter('fuzzerResultStatus', '5xx'); assert.deepEqual(indexes(f), [0]);
+  f.setFilter('fuzzerResultStatus', 'error'); assert.deepEqual(indexes(f), [1]);
+  const row = f.els.fuzzerResultsBody.innerHTML;
+  assert.match(row, /<td>Error<\/td>/); assert.match(row, />Upstream request failed: connection refused</);
+});
 for (const [sort, values] of [['status', [200, 404]], ['bytes', [10, 20]], ['duration', [1, 2]]]) {
   test(`${sort} sorting has stable ties and puts unknown metrics last both ways`, () => {
     const f = fixture(), rows = [result(8), result(8), result(8), result(8)];

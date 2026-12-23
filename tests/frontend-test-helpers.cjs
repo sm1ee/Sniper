@@ -18,6 +18,7 @@ function loadFunctions(names, globals = {}) {
   if (names.includes("renderSequencePanel")) {
     names = [...new Set([...names, "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
   }
+  if (names.includes("visibleFuzzerResults")) names = [...new Set([...names, "fuzzerResultStatus"])];
   if (names.includes("readFuzzerWorkspace") || names.includes("resetSessionScopedUiState")) names = [...new Set([...names, "fuzzerDraftOptions"])];
   if (names.includes("renderSequencePanel") || names.includes("syncSequenceStepFromDom")) {
     names = [...new Set([...names, "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin"])];

@@ -19544,6 +19544,12 @@ function fuzzerResultFilterValidation(view = fuzzerResultsWorkflowState()) {
   return { valid: !Object.keys(errors).length, errors, message: [...new Set(Object.values(errors))].join(" ") };
 }
 
+// A result with a note got no answer. The status its record holds is that of
+// Sniper's own error page, not of the target.
+function fuzzerResultStatus(result) {
+  return result.note ? null : fuzzerResultMetric(result.status);
+}
+
 function visibleFuzzerResults() {
   const view = fuzzerResultsWorkflowState();
   const rawResults = state.fuzzerAttackRecord?.results;
@@ -19583,7 +19589,7 @@ function visibleFuzzerResults() {
     || (value != null && (min == null || value >= min) && (max == null || value <= max));
   const entries = jsonArray(rawResults).map((result, sourceIndex) => ({ result, sourceIndex }));
   const filtered = entries.filter(({ result }) => {
-    const status = fuzzerResultMetric(result.status);
+    const status = fuzzerResultStatus(result);
     if (view.status === "error" && status != null && status > 0) return false;
     if (/^[2-5]xx$/.test(view.status) && Math.floor((status || 0) / 100) !== Number(view.status[0])) return false;
     return inRange(fuzzerResultMetric(result.response_bytes), minBytes, maxBytes)
@@ -19591,7 +19597,7 @@ function visibleFuzzerResults() {
   });
   const valueFor = ({ result, sourceIndex }) => {
     if (view.sort === "payload") return String(result.payload ?? "");
-    if (view.sort === "status") return fuzzerResultMetric(result.status);
+    if (view.sort === "status") return fuzzerResultStatus(result);
     if (view.sort === "bytes") return fuzzerResultMetric(result.response_bytes);
     if (view.sort === "duration") return fuzzerResultMetric(result.duration_ms);
     return fuzzerResultMetric(result.index) ?? sourceIndex;
@@ -20050,10 +20056,10 @@ function renderFuzzerResultsVirtual() {
       <tr class="fuzzer-result-row${selectedClass}${matchedClass}" data-transaction-id="${escapeHtml(result.transaction_id || "")}" data-result-index="${resultIndex}" data-row-index="${rowIndex}" data-source-index="${sourceIndex}">
         <td>${resultIndex + 1}</td>
         <td class="cell-url">${result.position != null && (state.fuzzerAttackRecord?.marker_count || 0) > 1 ? `<span class="fuzzer-position">§${Number(result.position) + 1}</span> ` : ""}${escapeHtml(result.payload)}</td>
-        <td>${escapeHtml(formatStatus(result.status))}</td>
+        <td>${result.note ? "Error" : escapeHtml(formatStatus(result.status))}</td>
         <td>${result.duration_ms == null ? "-" : `${result.duration_ms} ms`}</td>
         <td>${escapeHtml(formatSize(result.response_bytes))}</td>
-        <td>${result.transaction_id ? escapeHtml(String(result.transaction_id).slice(0, 8)) : escapeHtml(result.note || "-")}</td>
+        <td title="${escapeHtml(result.note || "")}">${escapeHtml(result.note || String(result.transaction_id || "-").slice(0, 8))}</td>
       </tr>
     `);
   }
@@ -21160,7 +21166,7 @@ function renderFuzzerSetup() {
   const destination = typeof model.effectiveTarget === "string" ? model.effectiveTarget : JSON.stringify(model.effectiveTarget);
   const authorityMayChange = (model.warnings || []).some((message) => /^(Host markers|Header-name markers)/.test(message));
   summary.textContent = `${model.requestCount.toLocaleString()} request${model.requestCount === 1 ? "" : "s"}`;
-  if (targetSummary) targetSummary.textContent = `${authorityMayChange ? "Template target: " : ""}${destination || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
+  if (targetSummary) targetSummary.textContent = `${authorityMayChange && model.samples?.some((sample) => sample.effectiveTarget !== model.effectiveTarget) ? "Template target: " : ""}${destination || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
   const errors = (model.errors || []).filter((message) => !message.startsWith("Mark at least one position") && message !== "Fuzzer needs at least one payload.");
   const running = state.fuzzerAttackRecord?.running ? state.fuzzerAttackRecord : null;
   // A start that failed says so here, beside Start, until the draft changes.
@@ -21838,7 +21844,9 @@ function fuzzerRequestAuthorityFromText(requestText, fallbackRequest = state.fuz
       requestText,
       fallbackRequest || createDefaultEditableRequest(),
     );
-    return { scheme: request.scheme || "https", host: request.host || "" };
+    // A marked value is still the value: marking the Host to try others on one
+    // server must not let go of the server.
+    return { scheme: request.scheme || "https", host: String(request.host || "").replaceAll("§", "") };
   } catch (_error) {
     return null;
   }

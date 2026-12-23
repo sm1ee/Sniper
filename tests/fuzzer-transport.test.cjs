@@ -126,6 +126,18 @@ test('an override for an old host is also retired rather than carried into a new
   assert.equal(f.model().effectiveTarget, 'http://other.example.com:8080');
 });
 
+test('marking the Host value keeps the connection target chosen in Replay', () => {
+  const f = fixture(); f.override();
+  const chosen = plain(f.c.activeFuzzerTargetForRequest(f.state.fuzzerRequestText));
+  assert.ok(chosen);
+  const marked = f.state.fuzzerRequestText.replace(/Host: ([^\r\n]+)/, 'Host: §$1§');
+  assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(marked)), chosen);
+  // What a run saves beside the target is the host itself, marks or not.
+  assert.equal(f.c.fuzzerTargetAuthorityFromRequestText(marked), f.c.fuzzerTargetAuthorityFromRequestText(f.state.fuzzerRequestText));
+  // Another host is still another host.
+  assert.equal(f.c.activeFuzzerTargetForRequest(marked.replace('example.com', 'other.example.com')), null);
+});
+
 for (const condition of ['loading', 'empty', 'invalid', 'oversized', 'invalid-choice']) test(`${condition} guards both displayed transport and direct handler`, () => {
   const f = fixture();
   if (condition === 'loading') f.c.workspaceLoaded = false;
