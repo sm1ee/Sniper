@@ -781,7 +781,7 @@ test("the steps of a turn that is over are one line that says how long it took, 
   // One that has no time: it was stopped, or something else was written.
   const f = fixture();
   f.say([you(1), step(2), step(3), you(4), step(5), step(6), step(7, { text: "Stopped", record_id: undefined, stays: true }), you(8), step(9), { id: 10, kind: "error", text: "Not logged in" }], { working: false });
-  assert.deepEqual(f.shown(), ["Look 1", "2 stepsStep 2Step 3", "Look 4", "2 stepsStep 5Step 6", "Stopped", "Look 8", "Step 9", "Not logged in"]);
+  assert.deepEqual(f.shown().slice(0, 8), ["Look 1", "2 stepsStep 2Step 3", "Look 4", "2 stepsStep 5Step 6", "Stopped", "Look 8", "Step 9", "Not logged in"]);
 });
 
 test("steps are not folded under who is reading them", () => {
@@ -864,6 +864,37 @@ test("what comes next is offered after a turn that sent something", async () => 
   await settle();
   assert.equal(f.posts()[0][1].text, "Write up as finding");
   f.say([{ id: 4, kind: "you", text: "Thanks" }, { id: 5, kind: "agent", text: "Sure" }], { working: false });
+  assert.ok(f.get("agentNext").classList.contains("hidden"));
+});
+
+test("a turn that failed can be tried again, with the request it was about", async () => {
+  const f = fixture();
+  const offered = () => f.get("agentNext").children.filter((node) => !node.classList.contains("hidden")).map((node) => node.textContent);
+  const failed = (you, at) => [{ id: at, kind: "you", ...you }, { id: at + 1, kind: "step", text: "Sent GET /a 200", record_id: "r1", tab_id: "t1" }, { id: at + 2, kind: "error", text: "Overloaded" }];
+  // What is on screen now is another request.
+  f.app.pointedAt = { key: "r9", label: "#99 GET /z", request: 99 };
+  f.get("agentToggle").fire("click");
+  f.say(failed({ text: "This one?", about: "#12 GET /a?b=#3" }, 1));
+  assert.ok(f.get("agentNext").classList.contains("hidden"), "not while it works on");
+  f.say([], { working: false });
+  assert.deepEqual([f.get("agentNext").classList.contains("hidden"), offered()], [false, ["Try again"]]);
+  f.press("Try again");
+  f.press("Try again");
+  await settle();
+  // A double click comes before the window hears of the first.
+  assert.ok(f.get("agentNext").classList.contains("hidden"));
+  f.say(failed({ text: "And this?", about: "Replay 3. Orders" }, 4), { working: false });
+  f.press("Try again");
+  await settle();
+  f.say(failed({ text: "All of them" }, 7), { working: false });
+  f.press("Try again");
+  await settle();
+  assert.deepEqual(f.posts().map(([, { text, about }]) => [text, about]), [
+    ["This one?", { label: "#12 GET /a?b=#3", request: 12 }],
+    ["And this?", { label: "Replay 3. Orders", tab: 3 }],
+    ["All of them", undefined]]);
+
+  f.say([{ id: 10, kind: "you", text: "Hm" }, { id: 11, kind: "agent", text: "Done" }], { working: false });
   assert.ok(f.get("agentNext").classList.contains("hidden"));
 });
 

@@ -32,6 +32,9 @@ is a button that copies it.
 When the agent is done, the lines of what it did are one line, **Worked for 2m 10s**.
 Click it to see them.
 
+Under an error, **Try again** sends your last message once more, about the same
+request. What the agent sent before the error it can send again.
+
 While a card waits and nothing is typed, Enter presses its main button and Esc
 skips it. When you have scrolled up, **Waiting for you** above the field goes to
 the card. Enter goes there too, and answers the card once you see it.

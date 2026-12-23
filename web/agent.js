@@ -119,6 +119,7 @@
     let pointed = null, leftOut = null, sending = false;
     // When a card last came or changed, and how many messages back the field is.
     let cardAt = 0, back = 0;
+    const again = button("", "Try again", tryAgain);
 
     function make(tag, className, content) {
       const node = document.createElement(tag);
@@ -318,13 +319,23 @@
       return sent;
     }
 
+    // The last message once more, about the request it was about and not the one
+    // on screen now. What was said names that by its label alone.
+    function tryAgain() {
+      const { text: words, about: label } = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you").pop();
+      const [, kind, number] = label?.match(/^(#|Replay )(\d+)/) || [];
+      return say(words, kind ? { label, [kind === "#" ? "request" : "tab"]: Number(number) } : null);
+    }
+
     // Everything around what was said.
     function render() {
       const waiting = !!waitingCard();
+      const failed = [...items.values()].pop()?.item.kind === "error";
+      for (const node of next.children) node.classList.toggle("hidden", (node === again) !== failed);
       working.classList.toggle("hidden", !busy || waiting);
       // What is written then skips the card.
       text.placeholder = waiting ? "Say what to do instead" : asks;
-      next.classList.toggle("hidden", busy || !hasSent());
+      next.classList.toggle("hidden", busy || !(failed || hasSent()));
       $("agentEmpty").classList.toggle("hidden", items.size > 0);
       $("agentMore").classList.toggle("hidden", !items.size);
       log.setAttribute("aria-busy", String(busy));
@@ -552,8 +563,8 @@
       return true;
     }
 
-    async function say(words) {
-      const at = pointed, owner = session;
+    async function say(words, at = pointed) {
+      const owner = session;
       if (!words.trim() || sending || !owner) return;
       sending = true;
       try {
@@ -565,6 +576,8 @@
         });
         if (owner === session) {
           if (text.value === words) { text.value = ""; fit(); }
+          // A second click would say it twice.
+          next.classList.toggle("hidden", true);
           toEnd();
         } else if (drafts.get(owner) === words) drafts.delete(owner);
       } catch (error) {
@@ -657,7 +670,7 @@
       event.preventDefault();
       say(text.value);
     });
-    next.append(...NEXT.map((words) => button("", words, () => say(words))));
+    next.append(...NEXT.map((words) => button("", words, () => say(words))), again);
     // A selection changes by a click or a key, wherever it is made; this runs
     // after what they do.
     for (const kind of ["click", "keyup"]) {
