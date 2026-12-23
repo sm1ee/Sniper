@@ -1786,6 +1786,34 @@ test('an arrow for Origin and Referer counts each request once', () => {
   }
 });
 
+test('an arrow of a site card counts each request once', () => {
+  const page = origin('https://www.example.com'), app = origin('https://app.example.com');
+  const api = origin('https://api.example.net'), login = origin('https://login.example.net');
+  // A page's request names it in both headers; app's to login only in Referer.
+  const link = (target, source, relationships, rows) => {
+    target.header_links.push(...relationships.map(relationship => ({ ...header(source.origin, relationship), request_count: rows, request_kinds: { api: rows }, cors_allowed_count: rows })));
+    target.header_sources = [...(target.header_sources || []), { source_origin: source.origin, request_count: rows, request_kinds: { api: rows }, cors_allowed_count: rows }];
+  };
+  const both = ['origin_header', 'referer_header'];
+  link(api, page, both, 3); link(api, app, both, 2); link(login, page, both, 4); link(login, app, ['referer_header'], 1);
+  const data = map.normalizeSnapshot(snapshot([page, app, api, login]), 'session-one');
+  const [from, to] = ['site:example.com', 'site:example.net'];
+  for (const [apart, rows] of [
+    [[], { [`${from} ${to}`]: 10 }],
+    [['example.net'], { [`${from} ${api.origin}`]: 5, [`${from} ${login.origin}`]: 5 }],
+    [['example.com'], { [`${page.origin} ${to}`]: 7, [`${app.origin} ${to}`]: 3 }],
+  ]) {
+    const { cards } = map.groupSites(data.origins, site => apart.includes(site));
+    const { edges } = map.graphLayout(cards, cards.map(card => card.origin));
+    assert.deepEqual(Object.fromEntries(edges.map(edge => [`${edge.source} ${edge.target}`, edge.count])), rows);
+    for (const edge of edges) {
+      assert.deepEqual([...edge.relationships], both);
+      assert.deepEqual({ ...edge.kinds }, { api: edge.count });
+      assert.deepEqual([...edge.cors], [edge.count, 0, edge.count]);
+    }
+  }
+});
+
 test('reciprocal metadata curves and direct relations remain unclipped without body overlays or self arrows', () => {
   const a = origin('https://a.example.com'), b = origin('https://b.example.com'), c = origin('https://c.example.com');
   a.redirects = [redirect(b.origin)]; b.redirects = [redirect(c.origin), redirect(b.origin)]; c.redirects = [redirect(b.origin)];

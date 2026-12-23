@@ -93,12 +93,14 @@
     const relinked = (origin) => ({
       redirects: origin.redirects.map((redirect) => ({ ...redirect, target_origin: card(redirect.target_origin) })),
       header_links: origin.header_links.map((link) => ({ ...link, source_origin: card(link.source_origin) })),
+      header_sources: array(origin.header_sources).map((source) => ({ ...source, source_origin: card(source.source_origin) })),
     });
     const sites = new Map([...members].map(([site, items]) => {
       const links = items.map(relinked);
       return [`site:${site}`, { ...referenceOrigin(`site:${site}`), site, members: items, favicon: items.find((item) => item.favicon)?.favicon, captured: items.some((item) => item.captured !== false),
         in_scope: items.some((item) => item.in_scope), request_count: items.reduce((sum, item) => sum + count(item.request_count), 0),
-        redirects: links.flatMap((item) => item.redirects), header_links: links.flatMap((item) => item.header_links) }];
+        redirects: links.flatMap((item) => item.redirects), header_links: links.flatMap((item) => item.header_links),
+        header_sources: links.flatMap((item) => item.header_sources) }];
     }));
     const cards = [];
     for (const origin of origins) {
@@ -1752,16 +1754,18 @@
     };
     // Origin and Referer from one source make one arrow that counts requests: a
     // row naming the source in both is one request in the server's
-    // header_sources. An older server sends no such count; each header then
+    // header_sources, which hold several of one source where a site card stands
+    // for several origins. An older server sends no such count; each header then
     // keeps its own.
     const headerEdges = (origin) => {
       const bySource = new Map();
       for (const link of origin.header_links) bySource.set(link.source_origin, [...(bySource.get(link.source_origin) || []), link]);
       return [...bySource].flatMap(([source, links]) => {
-        const rows = (origin.header_sources || []).find((item) => item.source_origin === source);
-        if (!rows || links.length < 2) return links.flatMap((link) => headerEdge(origin, link));
-        return headerEdge(origin, { ...rows, relationship: links[0].relationship }).map((edge) => ({ ...edge,
-          relationships: links.map((link) => link.relationship), labels: links.map((link) => LINK_LABELS[link.relationship] || "Referer header") }));
+        const rows = (origin.header_sources || []).filter((item) => item.source_origin === source);
+        if (!rows.length || links.length < 2) return links.flatMap((link) => headerEdge(origin, link));
+        const relationships = [...new Set(links.map((link) => link.relationship))];
+        return rows.flatMap((item) => headerEdge(origin, { ...item, relationship: relationships[0] })).map((edge) => ({ ...edge,
+          relationships, labels: relationships.map((relationship) => LINK_LABELS[relationship] || "Referer header") }));
       });
     };
     // The explicit overlay gets the first arrow slots. Metadata remains distinct
