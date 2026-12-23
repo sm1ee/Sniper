@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error as StdError,
     fmt,
     sync::{Arc, LazyLock, Weak},
@@ -30,6 +30,10 @@ const MAX_SEQUENCE_RESTORED_RUN_RECORD_BYTES: usize = 8 * 1024 * 1024;
 
 static SEQUENCE_VARIABLE_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{([^{}]+)\}\}").expect("valid sequence variable regex"));
+
+/// What a step's card takes for a name: `{{7*7}}` can be what is tested.
+static SEQUENCE_VARIABLE_NAME_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][\w.-]*$").expect("valid variable name regex"));
 
 #[derive(Debug)]
 pub struct SequencePersistenceError {
@@ -650,13 +654,8 @@ fn extract_from_response(
     Ok(extracted)
 }
 
-/// A variable of this sequence that `request` uses and no step has set yet. A
-/// name that no step takes stays as written: `{{7*7}}` can be what is tested.
-fn unset_variable<'a>(
-    request: &'a EditableRequest,
-    definition: &SequenceDefinition,
-    variables: &HashMap<String, String>,
-) -> Option<&'a str> {
+/// The names in `{{…}}` in every part of `request` that variables go into.
+fn variables_used(request: &EditableRequest) -> impl Iterator<Item = &str> {
     let texts = [&request.host, &request.path, &request.body];
     let headers = request.headers.iter().map(|header| &header.value);
     texts
@@ -664,14 +663,49 @@ fn unset_variable<'a>(
         .chain(headers)
         .flat_map(|text| SEQUENCE_VARIABLE_REGEX.captures_iter(text))
         .filter_map(|captures| Some(captures.get(1)?.as_str().trim()))
-        .find(|name| {
-            !variables.contains_key(*name)
-                && definition
-                    .steps
-                    .iter()
-                    .flat_map(|step| &step.extractions)
-                    .any(|rule| rule.variable_name.trim() == *name)
-        })
+}
+
+/// What a save says of steps that use a variable no earlier step sets, as the
+/// step's card does. The sequence is saved all the same: a step may be meant to
+/// send `{{name}}` as written.
+pub fn unset_variable_warnings(definition: &SequenceDefinition) -> Vec<String> {
+    let mut known = HashSet::new();
+    let mut warnings = Vec::new();
+    for (index, step) in definition.steps.iter().enumerate() {
+        let mut told = HashSet::new();
+        let unset: Vec<_> = variables_used(&step.request)
+            .filter(|name| SEQUENCE_VARIABLE_NAME_REGEX.is_match(name))
+            .filter(|name| !known.contains(name) && told.insert(*name))
+            .map(|name| format!("{{{{{name}}}}}"))
+            .collect();
+        if !unset.is_empty() {
+            warnings.push(format!(
+                "Step {}{}: no earlier step sets {}.",
+                index + 1,
+                in_quotes(&step.label),
+                unset.join(", ")
+            ));
+        }
+        known.extend(step.extractions.iter().map(|it| it.variable_name.trim()));
+    }
+    warnings
+}
+
+/// A variable of this sequence that `request` uses and no step has set yet. A
+/// name that no step takes stays as written: `{{7*7}}` can be what is tested.
+fn unset_variable<'a>(
+    request: &'a EditableRequest,
+    definition: &SequenceDefinition,
+    variables: &HashMap<String, String>,
+) -> Option<&'a str> {
+    variables_used(request).find(|name| {
+        !variables.contains_key(*name)
+            && definition
+                .steps
+                .iter()
+                .flat_map(|step| &step.extractions)
+                .any(|rule| rule.variable_name.trim() == *name)
+    })
 }
 
 /// `agent` is the token of the run that asked. Each request stays where the

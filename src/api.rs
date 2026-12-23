@@ -8639,6 +8639,7 @@ async fn upsert_sequence(
         )
         .await
     );
+    let warnings = sequence::unset_variable_warnings(&definition);
     let _mutation_guard = session.mutation_guard().await;
     let previous = session.sequence.snapshot_definitions().await;
     session.sequence.upsert_definition(definition).await;
@@ -8647,7 +8648,10 @@ async fn upsert_sequence(
         persist_rolled_back_session_snapshot(&state, &session, "sequence upsert").await;
         return response;
     }
-    StatusCode::NO_CONTENT.into_response()
+    if warnings.is_empty() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    Json(serde_json::json!({ "warnings": warnings })).into_response()
 }
 
 async fn delete_sequence(

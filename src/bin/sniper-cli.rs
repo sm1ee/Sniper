@@ -15177,7 +15177,10 @@ async fn handle_sequence(api: ApiClient, command: SequenceCommand) -> Result<()>
                 },
             )
             .await?;
-            print_json_with_session(&def, session_id)
+            // Asked here, not read from the answer: an older Sniper gives none.
+            let warnings = sniper::sequence::unset_variable_warnings(&def);
+            let warnings: Vec<_> = warnings.iter().map(String::as_str).collect();
+            print_json_with_warnings(&json_value_with_session(&def, session_id)?, &warnings)
         }
         SequenceCommand::Run(args) => {
             let workspace = load_workspace_state(&api, args.session_id).await?;
@@ -19550,9 +19553,13 @@ fn print_json<T: Serialize>(value: &T) -> Result<()> {
 }
 
 fn print_json_with_warnings<T: Serialize>(value: &T, warnings: &[&str]) -> Result<()> {
-    let data = serde_json::to_value(value).context("failed to encode JSON output")?;
+    let mut data = serde_json::to_value(value).context("failed to encode JSON output")?;
     let context = output_context();
     if !context.success_envelope {
+        // Without the envelope, whose `warnings` they are, they go in the object.
+        if let (Value::Object(map), false) = (&mut data, warnings.is_empty()) {
+            map.insert("warnings".to_string(), json!(warnings));
+        }
         return write_json_envelope(&data, context.format);
     }
     let envelope = json!({

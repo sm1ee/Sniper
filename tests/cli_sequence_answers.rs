@@ -1,5 +1,6 @@
-//! What `sniper-cli sequence` says of a run that failed: a caller that sees
-//! only the answer needs the step and the reason.
+//! What `sniper-cli sequence` says of a run that failed, and of a saved step
+//! that uses a variable nothing sets: a caller that sees only the answer needs
+//! the step and the reason.
 use std::{path::PathBuf, sync::Arc};
 
 use serde_json::{json, Value};
@@ -119,4 +120,48 @@ async fn a_failed_run_says_which_step_of_how_many_failed_and_why() {
         format!("sequence run failed: {}", run["error"].as_str().unwrap()),
         message
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_warns_of_a_variable_that_no_earlier_step_sets() {
+    let fixture = Fixture::start().await;
+    let warning = "Step 2 (\"Profile\"): no earlier step sets {{token}}.";
+    // `{{7*7}}` is no name: it can be what is tested.
+    let (id, saved) = fixture
+        .create(&[
+            ("Sign in", "/sign-in?q={{7*7}}"),
+            ("Profile", "/profile?t={{token}}"),
+        ])
+        .await;
+    assert_eq!(saved["warnings"], json!([warning]));
+    let (_, kept) = fixture.command(&["sequence", "get", "--id", &id]).await;
+    assert_eq!(kept["steps"].as_array().unwrap().len(), 2, "it is saved");
+    assert_eq!(kept.get("warnings"), None);
+
+    let file = fixture.dir.join("sequence.json");
+    let input = json!({ "file": file }).to_string();
+    let (exit, called) = fixture
+        .command(&["call", "sequence.create", "--input", &input, "--yes"])
+        .await;
+    assert_eq!(exit, 0, "{called}");
+    assert_eq!(called["warnings"], json!([warning]));
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut definition = kept;
+    definition["session_id"] = saved["session_id"].clone();
+    let save = |definition: Value| {
+        let request = client.post(format!("{}/api/sequences", fixture.api));
+        async move { request.json(&definition).send().await.unwrap() }
+    };
+    let answer: Value = save(definition.clone()).await.json().await.unwrap();
+    assert_eq!(answer, json!({ "warnings": [warning] }));
+
+    definition["steps"][0]["extractions"] = json!([
+        { "variable_name": "token", "source": "response_header", "pattern": "X-Token" },
+    ]);
+    let answer = save(definition).await;
+    assert_eq!(answer.status(), 204, "nothing to say");
+
+    let (_, quiet) = fixture.create(&[("Sign in", "/sign-in")]).await;
+    assert_eq!(quiet.get("warnings"), None);
 }
