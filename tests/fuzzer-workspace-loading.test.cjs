@@ -51,7 +51,7 @@ function fixture() {
     _websocketSummaryMutationById: new Map(), _websocketSummaryEventTimer: null,
     _websocketSummaryEventBuffer: new Map(), _lastWebsocketFallbackPoll: 0, _lastWebsocketPageRefreshAt: 0,
   });
-  for (const name of ['renderFuzzer', 'renderFuzzerPayloadsEditor', 'updateFuzzerRequestText',
+  for (const name of ['renderFuzzer', 'renderFuzzerPayloadsEditor', 'updateFuzzerRequestText', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget',
     'updateFuzzerPayloadsText', 'markFuzzerDraftChanged', 'loadWorkspaceState',
     'applyWorkspaceState', 'reloadSessionWorkspace', 'resetSessionScopedUiState', 'fuzzerBodyIsBinary', 'fuzzerShownText', 'fuzzerStoredText', 'fuzzerDraftShowsBytes']) {
     vm.runInContext(source(name), f.context);

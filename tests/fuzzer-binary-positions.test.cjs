@@ -28,7 +28,7 @@ function fixture() {
     renderFuzzerPayloadsEditor() {}, wireFuzzerMarkerSelection() {}, scheduleFuzzerSetupRender() {},
     scheduleWorkspaceStateSave() {}, fuzzerSetupNode: () => null,
   });
-  for (const name of ['renderFuzzer', 'updateFuzzerRequestText', 'markFuzzerDraftChanged', 'fuzzerBodyIsBinary',
+  for (const name of ['renderFuzzer', 'updateFuzzerRequestText', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget', 'markFuzzerDraftChanged', 'fuzzerBodyIsBinary',
     'fuzzerShownText', 'fuzzerStoredText', 'fuzzerDraftShowsBytes', 'fuzzerMarkerDraft', 'fuzzerRequestTextForAction', 'parseFuzzerRequestTemplate',
     'fuzzerRawOffsetForEditorOffset', 'markFuzzerPosition', 'markFuzzerEditorSelection', 'fuzzerMarkerRemoval',
     'renderFuzzerRemoveMarkerControl', 'removeFuzzerEditorPosition', 'clearFuzzerMarkers', 'undoFuzzerMarker']) {

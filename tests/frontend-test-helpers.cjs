@@ -43,6 +43,9 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
       "followSequenceStepEdit", "urlTargetOfEdit", "requestUrlTarget"])];
   }
+  if (names.includes("updateFuzzerRequestText")) {
+    names = [...new Set([...names, "followFuzzerRequestEdit", "urlTargetOfEdit", "requestUrlTarget"])];
+  }
   if (names.includes("renderToolPanels") && !("openFirstSequence" in globals)) context.openFirstSequence = () => {};
   const hexCallers = ["replayRequestHexText", "renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "updateReplaySearchPane"];
   if (names.some(name => hexCallers.includes(name))) {

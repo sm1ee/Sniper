@@ -56,3 +56,29 @@ test("a whole URL that is typed is where a step goes", () => {
     assert.equal(s.type(raw("other.example.com", "https://other.example.com/b")), "https://other.example.com:443");
   }
 });
+
+function draft(source, target = null) {
+  const state = {
+    fuzzerBaseRequest: request("shop.example.com"), fuzzerSourceTransactionId: source, fuzzerTarget: target,
+    fuzzerTargetRequestText: target && "https://shop.example.com", fuzzerRequestText: raw("shop.example.com"),
+  };
+  const c = load(state);
+  return { c, state, type(text) { c.updateFuzzerRequestText(text, { userEdit: true }); return place(c.activeFuzzerTargetForRequest(text)); } };
+}
+
+test("marks in Host try names on the server the captured request went to", () => {
+  const d = draft("row");
+  assert.equal(d.type(raw("shop.example.com", "/§1§")), null, "its Host still says it");
+  assert.equal(d.type(raw("§shop§.example.com")), "https://shop.example.com:443");
+  // The other way is there: the target can be taken off, and stays off.
+  d.c.clearFuzzerTarget();
+  assert.equal(d.type(raw("§shop§.example.com", "/2")), null);
+  assert.equal(draft("row", elsewhere).type(raw("§shop§.example.com")), "https://192.0.2.10:443");
+  assert.equal(draft(null).type(raw("§shop§.example.com")), null, "written by hand");
+});
+
+test("a whole URL that is typed is where a Fuzzer draft goes", () => {
+  const d = draft("row", elsewhere);
+  assert.equal(d.type(raw("shop.example.com", "/§1§")), "https://192.0.2.10:443");
+  assert.equal(d.type(raw("shop.example.com", "https://shop.example.com/§1§")), null);
+});

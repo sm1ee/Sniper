@@ -17571,6 +17571,12 @@ fn fuzzer_active_target_for_request(
     request: &EditableRequest,
 ) -> Option<RequestTargetOverride> {
     let target = fuzzer.target.as_ref()?;
+    // Marks in `Host` try names on one server: they do not let go of it.
+    let marked = request.host.contains('§');
+    let request = &EditableRequest {
+        host: request.host.replace('§', ""),
+        ..request.clone()
+    };
     if let Some(saved_authority) = fuzzer.target_request_authority.as_deref() {
         let (saved_scheme, saved_authority) = parse_saved_fuzzer_target_authority(saved_authority)?;
         if !saved_scheme.eq_ignore_ascii_case(&request.scheme) {
@@ -17588,7 +17594,7 @@ fn fuzzer_active_target_for_request(
     )
     .ok()?;
     let request_target = normalize_target_inputs(None, None, None, Some(request)).ok()?;
-    if normalized_targets_equivalent(&target_normalized, &request_target) {
+    if !marked && normalized_targets_equivalent(&target_normalized, &request_target) {
         return None;
     }
     Some(target.clone())
@@ -21747,6 +21753,48 @@ mod tests {
 
         let target = fuzzer_active_target_for_request(&fuzzer, &request).unwrap();
         assert_eq!(target.host, "override.example");
+    }
+
+    /// The screen keeps the target under a marked `Host`, and sends there.
+    #[test]
+    fn fuzzer_target_survives_marks_in_the_host() {
+        let request = |host: &str| EditableRequest {
+            scheme: "https".to_string(),
+            host: host.to_string(),
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        };
+        let fuzzer = FuzzerWorkspaceState {
+            target: Some(RequestTargetOverride {
+                scheme: "https".to_string(),
+                host: "192.0.2.10".to_string(),
+                port: "443".to_string(),
+            }),
+            target_request_authority: Some("https://shop.example.com".to_string()),
+            ..Default::default()
+        };
+
+        let marked = request("§shop§.example.com");
+        let target = fuzzer_active_target_for_request(&fuzzer, &marked).unwrap();
+        assert_eq!(target.host, "192.0.2.10");
+        // One that is the host itself is what keeps the payloads there.
+        let own = FuzzerWorkspaceState {
+            target: Some(RequestTargetOverride {
+                scheme: "https".to_string(),
+                host: "shop.example.com".to_string(),
+                port: "443".to_string(),
+            }),
+            ..fuzzer.clone()
+        };
+        assert!(fuzzer_active_target_for_request(&own, &marked).is_some());
+        let plain = request("shop.example.com");
+        assert!(fuzzer_active_target_for_request(&own, &plain).is_none());
+        let other = request("§other§.example.com");
+        assert!(fuzzer_active_target_for_request(&fuzzer, &other).is_none());
     }
 
     #[test]

@@ -22225,10 +22225,29 @@ function resetFuzzer() {
   renderFuzzer();
 }
 
+// A whole URL that is typed is where the draft goes. Marks in the Host of a
+// captured request try names on the server it went to: without a target, each
+// payload would be sent to a server of its own.
+function followFuzzerRequestEdit(text) {
+  const base = state.fuzzerBaseRequest;
+  if (urlTargetOfEdit(base, text, state.fuzzerRequestText)) {
+    state.fuzzerTarget = null;
+    state.fuzzerTargetRequestText = null;
+    return;
+  }
+  const marked = (request) => /^host[ \t]*:.*§/im.test(splitRawHttpMessage(request || "").head);
+  if (state.fuzzerTarget || !state.fuzzerSourceTransactionId || !base || !marked(text) || marked(state.fuzzerRequestText)) return;
+  const place = fuzzerRequestAuthorityFromText(text);
+  if (!place || !httpRequestAuthoritiesEquivalent(place.host, base.host, place.scheme)) return;
+  state.fuzzerTarget = normalizeFuzzerTargetOverride(authorityToTargetState(base.host, place.scheme));
+  state.fuzzerTargetRequestText = `${place.scheme}://${place.host}`;
+}
+
 function updateFuzzerRequestText(text, { userEdit = false } = {}) {
   if (userEdit && !workspaceLoaded) return;
   const normalized = text || "";
   if (state.fuzzerRequestText !== normalized) {
+    if (userEdit) followFuzzerRequestEdit(normalized);
     state.fuzzerRequestText = normalized;
     if (userEdit) markFuzzerDraftChanged();
     if (typeof scheduleFuzzerSetupRender === "function") scheduleFuzzerSetupRender();
