@@ -818,6 +818,12 @@ code {
   padding-inline: 6px;
 }
 
+/* Without its left half it is a button of its own, not one cut in two. */
+.top-strip[data-fit="5"] .browser-launch-caret {
+  border-left: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
 /* The logo is what reaches the window's edge; without it the buttons would. */
 .top-strip:is([data-fit="2"], [data-fit="3"], [data-fit="4"], [data-fit="5"]) {
   padding-right: 8px;
@@ -3189,8 +3195,16 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   box-shadow: inset 0 0 0 1px var(--point-border);
 }
 
-.tools-output-toolbar {
-  align-items: center;
+.tools-output-toolbar > div {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  min-width: 0;
+}
+
+.tools-output-toolbar p {
+  margin: 0;
 }
 
 .tools-output-list {
@@ -5026,11 +5040,7 @@ body.pane-resizing-y {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  margin: 12px;
   padding: 24px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--panel);
   text-align: center;
 }
 
@@ -5296,7 +5306,7 @@ body.pane-resizing-y {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  min-height: 28px;
+  min-height: var(--control-h);
   padding: 4px 6px;
   border: 1px solid var(--line);
   border-radius: 5px;
@@ -6281,9 +6291,12 @@ body.pane-resizing-y {
   background: rgba(255, 255, 255, 0.02);
 }
 
-/* Titles are a line, not a kicker over a title; keep the controls level. */
+/* Titles are a line, not a kicker over a title; keep the controls level. One
+   without a button is as tall as one with it: heads side by side end on one
+   line. */
 .panel-toolbar {
   align-items: center;
+  min-height: calc(var(--control-h) + 19px);
 }
 
 .panel-toolbar h2,
@@ -6295,6 +6308,7 @@ body.pane-resizing-y {
 }
 
 .panel-toolbar-compact {
+  min-height: calc(var(--control-h) + 9px);
   padding: 8px 16px 6px;
   display: flex;
   align-items: center;
@@ -8350,9 +8364,9 @@ button.utility-button.replay-tab-add {
   align-items: center;
 }
 
-/* One line of title and view tabs, as tall as the other panes' headers; both
-   classes, so a short window's taller panel toolbars leave it alone. */
+/* One line of title and view tabs, as tall as the other panes' headers. */
 .panel-toolbar.replay-panel-toolbar {
+  min-height: 0;
   padding-top: 3px;
   padding-bottom: 3px;
 }
@@ -9298,11 +9312,6 @@ button.utility-button.replay-tab-add {
     border-bottom: none;
   }
 
-  .replay-tab-strip {
-    flex-wrap: wrap;
-    align-items: stretch;
-  }
-
   .replay-tab-list {
     width: 100%;
   }
@@ -9344,12 +9353,6 @@ button.utility-button.replay-tab-add {
       minmax(132px, 1fr)
       1px
       minmax(164px, var(--workbench-pane-height, 36vh));
-  }
-
-  .panel-toolbar,
-  .replay-header {
-    padding-top: 12px;
-    padding-bottom: 12px;
   }
 }
 
@@ -9398,13 +9401,8 @@ button.utility-button.replay-tab-add {
     flex: 1 1 calc(50% - 8px);
   }
 
-  .utility-button,
   .status-pill {
     flex: 1 1 auto;
-  }
-
-  .utility-button.icon-button {
-    flex: 0 0 auto;
   }
 
   .history-table {
@@ -9501,7 +9499,6 @@ button.utility-button.replay-tab-add {
   }
 
   .metric-pill,
-  .utility-button,
   .status-pill {
     width: 100%;
   }
@@ -11351,7 +11348,6 @@ button.utility-button.replay-tab-add {
 .recon-source-label { grid-row: 1 / span 2; font-size: var(--font-xs); color: var(--text-dim); }
 .recon-source-group .recon-check { grid-column: 2; }
 .recon-start { justify-self: stretch; }
-.recon-setup .panel-toolbar { padding: 10px 14px; }
 :is(.recon-setup, .templates-side) .panel-toolbar :is(h2, .secondary-action) { white-space: nowrap; }
 .templates-side .panel-toolbar { flex-wrap: wrap; }
 .templates-side .panel-toolbar .toolbar-actions { flex-wrap: nowrap; margin-left: auto; }
@@ -11388,7 +11384,7 @@ button.utility-button.replay-tab-add {
 }
 .templates-side .panel-card { flex: 0 0 auto; background: none; overflow: visible; }
 .templates-side .panel-card + .panel-card { border-top: 1px solid var(--line); }
-.templates-side .panel-toolbar { padding: 10px 14px 0; border-bottom: 0; background: none; }
+.templates-side .panel-toolbar { min-height: calc(var(--control-h) + 10px); padding: 10px 14px 0; border-bottom: 0; background: none; }
 .templates-side .panel-toolbar h2 { font-size: var(--font-md); }
 /* Its header actions stay quiet until pointed at. */
 .templates-side .panel-toolbar .secondary-action:not(:hover) { border-color: transparent; background: none; color: var(--text-soft); }
@@ -11721,6 +11717,8 @@ button.utility-button.replay-tab-add {
   .fuzzer-results-table th:nth-child(3) { width: 68px; }
   .fuzzer-results-table th:nth-child(4),
   .fuzzer-results-table th:nth-child(5) { width: 80px; }
+  /* Below this the names of the columns run into each other: it scrolls. */
+  .fuzzer-shell .fuzzer-results-table { min-width: 480px; }
   .fuzzer-options .fuzzer-disclosure-body { grid-template-columns: 1fr; }
   .fuzzer-shell.fuzzer-results-empty .fuzzer-top-row { flex: 0 0 auto; }
 }
