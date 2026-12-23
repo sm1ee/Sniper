@@ -590,3 +590,42 @@ async fn an_error_without_a_message_ends_with_its_headers() {
         assert!(record.notes.is_empty(), "{what}: {:?}", record.notes);
     }
 }
+
+// A client may name another server than its tunnel goes to, as one does that
+// looks names up itself, or that is told which name to ask for.
+#[tokio::test]
+async fn a_call_goes_where_its_tunnel_does_whatever_name_it_has() {
+    for tls in [true, false] {
+        let origin = origin(tls, Arc::default()).await;
+        let (state, proxy) = start_proxy("grpc-names").await;
+        let port = origin.port();
+        let own = format!("localhost:{port}");
+        let other = format!("shop.example.com:{port}");
+        for tunnel in [&own, &format!("127.0.0.1:{port}")] {
+            for sni in ["localhost", "shop.example.com"] {
+                for name in [&own, &other, "shop.example.com"] {
+                    let what = format!("tls {tls}, {tunnel}, {sni}, {name}");
+                    let stream = tunnel_to(proxy, tunnel).await;
+                    let mut channel = match tls {
+                        true => channel_in(&state, stream, sni).await,
+                        false => speak_http2(stream).await,
+                    };
+                    let mut ask = unary(origin, "Unary");
+                    let scheme = if tls { "https" } else { "http" };
+                    let uri = format!("{scheme}://{name}/echo.Echo/Unary");
+                    *ask.uri_mut() = uri.parse().unwrap();
+                    let answer = soon(&what, channel.send_request(ask)).await.unwrap();
+                    assert_eq!(answer.status(), 200, "{what}");
+                    let read = answer.headers();
+                    // The port of the tunnel is added to a name without one.
+                    let named = match name.contains(':') {
+                        true => name.to_string(),
+                        false => other.clone(),
+                    };
+                    assert_eq!(read["x-authority"], named, "{what}");
+                    assert_eq!(read.get("x-host"), None, "{what}");
+                }
+            }
+        }
+    }
+}

@@ -1256,8 +1256,9 @@ fn forward_route(
 ) -> Result<ForwardRoute> {
     let over = RelayedOver::for_client(client_version, request, proxy);
     let own = needs_its_own_connection(session, request);
-    // Plain HTTP says the name in `Host`, which is sent as it is.
-    if let Some(AskedName(name)) = asked.filter(|_| request.scheme == "https") {
+    // Plain HTTP/1.1 says the name in `Host`, which is sent as it is.
+    let in_url = request.scheme == "https" || over == RelayedOver::Http2;
+    if let Some(AskedName(name)) = asked.filter(|_| in_url) {
         let target = parse_request_authority(&request.host, &request.scheme)?;
         if !proxy.enabled || proxy.bypasses(&target.host) {
             let port = target
@@ -2661,6 +2662,13 @@ async fn handle_forwardable_request(
     // The URL may name the site alone, and the tunnel only where it goes.
     if let Some(authority) = parts.uri.authority() {
         parts.headers = with_host(std::mem::take(&mut parts.headers), authority.as_str());
+    }
+    // HTTP/2 names the site in the URI, as HTTP/1.1 does in `Host`. In a tunnel
+    // neither decides where the request goes.
+    if authority_override.is_some() && parts.version == Version::HTTP_2 {
+        if let Some(path) = parts.uri.path_and_query().cloned() {
+            parts.uri = path.into();
+        }
     }
     if let Err(error) = validate_forwardable_host_headers(&parts.headers) {
         return record_http_rejection(
@@ -5300,11 +5308,17 @@ where
     let request_came = requested.clone();
     let service = service_fn(move |mut request: Request<Incoming>| {
         request_came.store(true, Ordering::Relaxed);
-        let asked = asked.clone().or_else(|| {
-            (scheme == "http")
-                .then(|| AskedName::of_plain_request(&authority_in_tunnel, &request))
-                .flatten()
-        });
+        let asked = match request.uri().authority() {
+            // The name that the server goes by, whatever TLS was asked for.
+            Some(name) if request.version() == Version::HTTP_2 => {
+                AskedName::in_tunnel_to(authority_in_tunnel.host(), name.host())
+            }
+            _ => asked.clone().or_else(|| {
+                (scheme == "http")
+                    .then(|| AskedName::of_plain_request(&authority_in_tunnel, &request))
+                    .flatten()
+            }),
+        };
         if let Some(asked) = asked {
             request.extensions_mut().insert(asked);
         }
@@ -7187,7 +7201,7 @@ async fn execute_streaming_http_exchange(
     let over_h2 = request_http_version == Some(Version::HTTP_2);
     let host_override =
         replay_host_override(&request_headers, outbound_uri_authority, &request.host)
-            .filter(|host| !(over_h2 && host_is_authority_of(host, &absolute_uri)));
+            .filter(|host| !(over_h2 && names_host_of(host, &absolute_uri)));
     let mut outbound_headers =
         outbound_request_headers(&request_headers, &request_body, host_override, false);
     // hyper sends a GET without a body whose size it does not know, unless told.
@@ -9042,6 +9056,16 @@ fn replay_host_override(
             .is_some()
             .then(|| HeaderValue::from_str(request_host).ok())
             .flatten()
+    })
+}
+
+/// Whether `host` has the name in the URL, whatever its port. One that
+/// `with_host` made of `:authority` lacks the port if that did.
+fn names_host_of(host: &HeaderValue, uri: &Uri) -> bool {
+    let host = host.to_str().ok().and_then(|host| host.parse().ok());
+    let both = host.as_ref().zip(uri.authority());
+    both.is_some_and(|(host, url): (&Authority, _)| {
+        authority_hosts_equivalent(host.host(), url.host())
     })
 }
 
