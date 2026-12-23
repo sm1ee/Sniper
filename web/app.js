@@ -16096,6 +16096,7 @@ function responseRenderModel(response) {
   if (!response) {
     return { note: "This request has no response to render." };
   }
+  response = readableMessage(response);
   const mime = String(response.content_type || "").split(";")[0].trim().toLowerCase();
   const html = mime === "text/html" || mime === "application/xhtml+xml";
   const image = /^image\/[\w.+-]+$/.test(mime);
@@ -29557,11 +29558,36 @@ function buildRawWebsocketResponse(session) {
   return headers ? `${statusLine}\n${headers}` : statusLine;
 }
 
+// A text that is not clean UTF-8 is kept as bytes. It is read here in the
+// charset that its type names, or its own <meta>, or else as UTF-8 with the
+// bad bytes marked. What is no text comes back as it was.
+function readableMessage(message) {
+  const type = String(message?.content_type || "");
+  if (!message?.body_preview || message.body_encoding !== "base64"
+    || !/^\s*(?:text\/|application\/(?!grpc)(?:[\w.-]+\+)?(?:json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded)\b)/i.test(type)) {
+    return message;
+  }
+  const bytes = base64ToBytes(message.body_preview);
+  if (!bytes) return message;
+  let head = "";
+  if (/html|xml/i.test(type)) for (const byte of bytes.subarray(0, 1024)) head += String.fromCharCode(byte);
+  const named = /charset\s*=\s*["']?([\w.:-]+)/i;
+  let decoder;
+  try {
+    decoder = new TextDecoder((named.exec(type) || named.exec(head) || /^<\?xml[^>]*\sencoding\s*=\s*["']([\w.:-]+)/i.exec(head))?.[1]);
+  } catch (_error) {
+    decoder = new TextDecoder();
+  }
+  const text = decoder.decode(bytes, { stream: Boolean(message.preview_truncated) });
+  return text.includes("\0") ? message : { ...message, body_preview: text, body_encoding: "utf8" };
+}
+
 function renderBody(message) {
   if (!message) {
     return "";
   }
 
+  message = readableMessage(message);
   let body = message.body_preview || "";
   // A binary body shows its bytes, one character each, as Burp's Raw tab
   // does; a stand-in said nothing about a PDF or a protobuf. Only the first
@@ -29787,7 +29813,7 @@ function prettyMarkup(source, { xml = false } = {}) {
 }
 
 function prettyFormat(text, message, { jsonLines = true } = {}) {
-  if (!message || message.body_encoding === "base64") {
+  if (!message || readableMessage(message).body_encoding === "base64") {
     return text;
   }
 
@@ -35879,12 +35905,14 @@ function replayRequestToFormat(format, tab = getActiveReplayTab()) {
 function copyResponseContentForRecord(record, format, { isCurrent = () => true } = {}) {
   if (!record?.response || !isCurrent()) return;
   let text = "";
+  const response = readableMessage(record.response);
   if (format === "response-headers") {
     text = `${buildRawResponseHead(record).replace(/\n/g, "\r\n")}\r\n`;
+  } else if (response.body_encoding === "base64" && response.body_preview) {
+    showToast("Binary body cannot be copied as text", "error");
+    return;
   } else if (format === "response-body") {
-    text = record.response.body_encoding === "base64"
-      ? safeDecodeBase64(record.response.body_preview || "")
-      : (record.response.body_preview || "");
+    text = response.body_preview || "";
     if (record.response.preview_truncated) {
       text = `${text}\n\n[preview truncated]`;
     }

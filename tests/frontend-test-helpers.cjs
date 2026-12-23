@@ -47,6 +47,13 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["saveMatchReplaceRules", "saveMatchReplaceSwitch"].includes(name))) {
     names = [...new Set([...names, "adoptNewerMatchReplaceRules"])];
   }
+  // A page in another charset is read as text by whatever shows a body.
+  if (names.some(name => ["renderBody", "prettyFormat", "responseRenderModel", "copyResponseContentForRecord"].includes(name))) {
+    names = [...new Set([...names, "readableMessage", "base64ToBytes"])];
+    context.TextDecoder ??= TextDecoder;
+    context.Uint8Array ??= Uint8Array;
+    context.atob ??= atob;
+  }
   if (names.includes("connectEvents")) names = [...new Set([...names, "followMatchReplaceChange"])];
   if (names.includes("parseCurlCommand")) {
     names = [...new Set([...names, "parseCurlFormField", "pathWithoutDotSegments", "rawPathFromUrlString"])];
