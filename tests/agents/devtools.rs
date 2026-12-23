@@ -33,6 +33,10 @@ pub enum Brings {
     Closes,
     /// The window that asks for a file.
     File,
+    /// A tab that is gone again at once.
+    NoTab,
+    /// A download with this name.
+    Download(&'static str),
 }
 
 #[derive(Default)]
@@ -332,6 +336,11 @@ impl Browser {
                 return (json!({}), kind.and_then(event));
             }
             "Page.navigate" => {
+                if let Some(Brings::Download(name)) = self.click {
+                    let result = json!({ "errorText": "net::ERR_ABORTED", "isDownload": true });
+                    let begun = json!({ "suggestedFilename": name });
+                    return (result, event("Page.downloadWillBegin", begun));
+                }
                 self.lead(tab, params["url"].as_str().unwrap());
                 json!({ "frameId": "main" })
             }
@@ -386,7 +395,12 @@ impl Browser {
                         self.tabs.retain(|(id, _)| id != tab);
                         None
                     }
+                    Some(Brings::NoTab) => event("Page.windowOpen", json!({})),
                     Some(Brings::File) => event("Page.fileChooserOpened", json!({})),
+                    Some(Brings::Download(name)) => event(
+                        "Page.downloadWillBegin",
+                        json!({ "suggestedFilename": name }),
+                    ),
                     Some(Brings::Name(name)) => {
                         self.nodes[1]["name"]["value"] = json!(name);
                         None

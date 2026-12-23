@@ -125,9 +125,11 @@ changed by the time you answer, nothing is done.
 For a sign-in, a CAPTCHA or a code, the agent gives you the browser and says what to
 do. It leaves the browser alone until you write to it again.
 
-- It cannot take screenshots, pick or save files, or see or use what another site
-  shows in a frame of the page, such as a card form. In ego lite it does not see
-  into frames at all.
+- It cannot take screenshots, choose a file to upload, or see or use what another
+  site shows in a frame of the page, such as a card form. In ego lite it does not
+  see into frames at all.
+- A download that it starts goes where your browser puts one. In ego lite the agent
+  is not told of it.
 - A dialog that is open before a step does something is yours to answer. One that a
   step brings up is closed with Cancel, unless the card says that it answers OK.
 - It never closes a tab of yours, and opens an address in a tab of its own.

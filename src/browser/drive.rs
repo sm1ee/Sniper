@@ -695,6 +695,8 @@ const IN_A_FRAME: &str =
 const SLOW: &str = "The page did not answer in time. If a dialog is open in it, ask the person to \
                     close it.";
 const NOT_READ: &str = "This page is not read, so no text in it is waited for.";
+const NOT_KEPT: &str =
+    "A new tab did not stay open: it was for a download, or the browser blocked it.";
 const NOT_THEIRS: &str = "This tab is the person's, so it stays open.";
 const A_FILE: &str = "The page asks for a file, which only the person can choose.";
 

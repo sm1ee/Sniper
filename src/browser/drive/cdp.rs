@@ -18,7 +18,7 @@ use tokio_tungstenite::{
 
 use super::{
     dialog_note, leads_away, may_read, origin, tree, went_on, Drive, Outcome, Page, Round, Step,
-    Tab, A_FILE, CHANGED, IN_A_FRAME, NOT_READ, NOT_THEIRS, NO_TAB, SLOW,
+    Tab, A_FILE, CHANGED, IN_A_FRAME, NOT_KEPT, NOT_READ, NOT_THEIRS, NO_TAB, SLOW,
 };
 
 /// How long the page has for one call.
@@ -257,6 +257,11 @@ impl Wire {
                 Some("Page.javascriptDialogOpening") => self.dialog(params).await?,
                 Some("Page.windowOpen") => self.opened_tab = true,
                 Some("Page.fileChooserOpened") => self.wants_file = true,
+                Some("Page.downloadWillBegin") => {
+                    let name = params["suggestedFilename"].as_str().unwrap_or_default();
+                    self.notes
+                        .push(format!("A download began: “{}”.", tree::folded(name)));
+                }
                 Some("Network.requestWillBeSent") => match params["type"].as_str() {
                     // The page is left, and what it asked for with it. The end of a
                     // frame's own request may be told to that frame alone.
@@ -732,7 +737,8 @@ impl Driver<'_> {
         let wire = self.wire().await?;
         wire.loading.clear();
         let opened = wire.call("Page.navigate", json!({ "url": url })).await?;
-        if let Some(why) = opened["errorText"].as_str().filter(|why| !why.is_empty()) {
+        let why = opened["errorText"].as_str().filter(|why| !why.is_empty());
+        if let Some(why) = why.filter(|_| opened["isDownload"] != true) {
             return Err(format!("It did not open: {why}."));
         }
         self.settle().await
@@ -908,7 +914,7 @@ impl Driver<'_> {
             }
             sleep(Duration::from_millis(100)).await;
         }
-        // Such as a window that the browser blocked.
+        self.notes.push(NOT_KEPT.to_string());
         Ok(())
     }
 
@@ -1902,6 +1908,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tab_that_does_not_stay_is_told() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        shop.with(|browser| browser.click = Some(Brings::NoTab));
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(outcome.notes, [NOT_KEPT]);
+        assert_eq!(drive.page.unwrap().url, SHOP);
+    }
+
+    #[tokio::test]
     async fn a_file_is_the_persons_to_choose() {
         let (shop, mut drive) = (shop().await, Drive::default());
         round(&shop, &mut drive, &[]).await.unwrap();
@@ -1913,6 +1930,18 @@ mod tests {
         let outcome = round(&shop, &mut drive, &twice).await.unwrap();
         assert_eq!((outcome.done, outcome.failed.as_deref()), (0, Some(A_FILE)));
         assert_eq!(shop.asked(on), [json!({ "enabled": true })]);
+    }
+
+    #[tokio::test]
+    async fn a_download_is_told() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        shop.with(|browser| browser.click = Some(Brings::Download("orders\n.csv")));
+        for step in [click(false), goto("https://shop.example.com/orders.csv")] {
+            let outcome = round(&shop, &mut drive, &[step]).await.unwrap();
+            assert_eq!((outcome.done, outcome.failed), (1, None));
+            assert_eq!(outcome.notes, ["A download began: “orders .csv”."]);
+        }
     }
 
     #[tokio::test]
