@@ -65,11 +65,18 @@ impl<T: Read + Unpin> Read for AsWrittenConn<T> {
 impl<T: Write + Unpin> Write for AsWrittenConn<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.started = true;
+        // hyper hangs up once it has an answer and has written its request.
+        let _ = ready!(self.as_mut().poll_flush(cx));
         Poll::Ready(Ok(buf.len()))
+    }
+
+    /// Keeps the body in a queue of hyper's own, where it counts as unwritten.
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

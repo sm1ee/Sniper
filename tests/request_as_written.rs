@@ -414,6 +414,52 @@ async fn an_answer_that_comes_before_the_whole_request_is_read() {
     drop(server.await.unwrap());
 }
 
+/// Answers a request by its head, and then reads on. Gives how much came.
+async fn reads_on(answer: &'static [u8]) -> (SocketAddr, tokio::task::JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0; 65_536];
+        let mut came = stream.read(&mut buffer).await.unwrap();
+        stream.write_all(answer).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+            came += read;
+        }
+        came
+    });
+    (address, server)
+}
+
+// hyper was told that all was sent as soon as it handed the request over, and
+// hung up on the rest when the answer was there.
+#[tokio::test]
+async fn a_large_body_is_sent_whole_when_its_answer_comes_first() {
+    const LENGTH: usize = 5_000_000;
+    let upload = |address: SocketAddr| {
+        let head =
+            format!("POST /x HTTP/1.1\r\nHost: {address}\r\nContent-Length: {LENGTH}\r\n\r\n");
+        let (mut request, _) = read(&head, &address.to_string());
+        request.body = "a".repeat(LENGTH);
+        (request, head.len() + LENGTH)
+    };
+    let state = state("written-whole");
+    let (address, server) = reads_on(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+    let (request, length) = upload(address);
+    let row = replay(&state, &request, None).await.unwrap();
+    assert_eq!(row.status, Some(200));
+    assert_eq!(server.await.unwrap(), length);
+
+    // Cancel still ends the send where it is.
+    let (address, server) = reads_on(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nok").await;
+    let (request, length) = upload(address);
+    let sent = replay(&state, &request, None);
+    let cancelled = tokio::time::timeout(Duration::from_millis(100), sent).await;
+    assert!(cancelled.is_err());
+    assert!(server.await.unwrap() < length);
+}
+
 #[tokio::test]
 async fn an_answer_ends_where_it_says_whatever_the_request_was() {
     let origin = Origin::start().await;
