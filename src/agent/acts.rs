@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::Outgoing;
 use crate::{
+    api::keep_held_destination,
     fuzzer::{plan_attack, FuzzerAttackOptions, FuzzerAttackPayload},
     intercept::{InterceptRule, InterceptScope},
     match_replace::MatchReplaceRule,
@@ -868,8 +869,11 @@ async fn of_a_held(
                 return Ok(act.detail(detail).on("intercept"));
             } else {
                 // It can go elsewhere now, so it is a send like any other.
-                let request: EditableRequest = read(&body["request"])?;
+                let mut request: EditableRequest = read(&body["request"])?;
                 let now = session.intercepts.get(held_id(id)?).await;
+                if let Some(held) = &now {
+                    keep_held_destination(&held.request, &mut request);
+                }
                 let now = now.map_or(Vec::new(), |held| held.request.headers);
                 let detail = format!(
                     "{}\n{}\n{}",

@@ -1550,6 +1550,76 @@ async fn a_card_names_the_place_and_the_host_it_is_asked_for_there() {
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
 }
 
+/// An edit that leaves `Host` alone goes where the held request went, which
+/// `Host` does not say: the card does, and Scope looks at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_of_a_held_request_names_the_place_it_goes_to() {
+    let fixture = Fixture::start().await;
+    let held = || -> sniper::intercept::InterceptRecord {
+        serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "peer_addr": "",
+            "is_websocket": false,
+            "request": {
+                "scheme": "http", "host": "192.0.2.10", "method": "GET", "path": "/orders/1",
+                "headers": [{ "name": "Host", "value": "shop.example.com" }],
+                "body": "", "body_encoding": "utf8", "preview_truncated": false,
+            },
+        }))
+        .unwrap()
+    };
+    let (tools, _messages) = fixture.agent();
+    let session = fixture.state.session().await;
+    let forward = |id: Uuid| {
+        json!({
+            "operation": "capture.intercept.forward", "input": { "id": id },
+            "content": "GET /orders/2 HTTP/1.1\nHost: shop.example.com\n\n",
+        })
+    };
+
+    let record = held();
+    let id = record.id;
+    let queue = session.clone();
+    let went = tokio::spawn(async move { queue.intercepts.enqueue(record).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (card, told) = fixture
+        .asked(&tools, "action", forward(id), Answer::Send)
+        .await;
+    let What::Allow { detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    let line = "GET http://192.0.2.10/orders/2 (Host: shop.example.com)\n";
+    assert!(detail.starts_with(line), "{detail}");
+    told.unwrap();
+    let sniper::intercept::InterceptResolution::Forward { request, .. } = went.await.unwrap()
+    else {
+        panic!("it was dropped");
+    };
+    assert_eq!(request.host, "192.0.2.10");
+
+    // Both the address and the name have to be in Scope.
+    let scope = json!({ "session_id": fixture.session, "scope_patterns": ["shop.example.com"] });
+    assert!(fixture
+        .post("/api/runtime", &scope)
+        .await
+        .status()
+        .is_success());
+    fixture.state.agents.set_mode(fixture.session, Mode::Scope);
+    let record = held();
+    let id = record.id;
+    let queue = session.clone();
+    let _went = tokio::spawn(async move { queue.intercepts.enqueue(record).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let refused = tools.call("action", forward(id)).await.unwrap_err();
+    assert!(
+        refused.contains("Out of scope") && refused.contains("192.0.2.10"),
+        "{refused}"
+    );
+}
+
 /// The target of a step can be a port alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_card_reads_a_target_that_names_a_port_alone() {

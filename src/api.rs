@@ -1888,7 +1888,7 @@ fn canonicalize_intercept_forward_request(
 /// The editors read where a request goes from its `Host`. One that came through
 /// a tunnel may name another site there than the host the tunnel goes to, and
 /// an edit that leaves `Host` alone does not send it elsewhere.
-fn keep_held_destination(held: &EditableRequest, edited: &mut EditableRequest) {
+pub(crate) fn keep_held_destination(held: &EditableRequest, edited: &mut EditableRequest) {
     fn host(request: &EditableRequest) -> Option<&str> {
         let mut headers = request.headers.iter();
         let header = headers.find(|header| header.name.eq_ignore_ascii_case("host"))?;
