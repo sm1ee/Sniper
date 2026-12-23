@@ -6140,6 +6140,7 @@ function resetSessionScopedUiState() {
   state.targetScopeExcludeDraft = "";
   state.targetScopeDirty = false;
   state.targetScopeEditorSessionId = null;
+  hidePortNotes();
   state.targetExpandedHosts = new Set();
   resetScannerConfigUiState();
   resetFindingsUiState();
@@ -21668,6 +21669,21 @@ function renderTargetScopeBlock() {
   els.targetScopeBlock.disabled = !hasScope;
   els.targetScopeBlock.checked = hasScope && Boolean(runtime.block_out_of_scope);
   els.targetScopeBlock.title = hasScope ? "" : "Save a host in or out of scope first";
+}
+
+/** Scope and the Auto scan list keep a host alone, so the field says what an
+ * entry with a port covers. A save puts the kept host in the field, which is no
+ * input: the note stays beside it until the next edit. */
+function showPortNote({ target }) {
+  const note = target.closest?.("label")?.querySelector("[data-port-note]");
+  if (!note) return;
+  const port = /(?:^|[\s,])(?:(?:[\w+.-]+:)?\/\/)?(?:[^\s,/?#@]*@)?(?:\[[^\]\s]*\]|[^\s,:/?#@[\]]+):\d+(?=$|[\s,/?#])/;
+  note.hidden = !port.test(target.value);
+}
+document.addEventListener("input", showPortNote);
+
+function hidePortNotes() {
+  for (const note of document.querySelectorAll("[data-port-note]")) note.hidden = true;
 }
 
 async function saveTargetScopeBlock() {

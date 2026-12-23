@@ -732,7 +732,8 @@ struct TemplatesAutoArgs {
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
     /// A host pattern, as Scope takes them, to send to besides Scope's hosts;
-    /// repeat for several. Replaces the list.
+    /// repeat for several. Replaces the list. A port is left out: every port
+    /// of the host is covered.
     #[arg(long = "host")]
     hosts: Vec<String>,
     /// Empty the host list.
@@ -2969,7 +2970,8 @@ struct TargetSetScopeArgs {
     #[arg(long)]
     clear: bool,
     /// A host in scope, such as *.example.com; repeat for more. Replaces the
-    /// list. A URL is cut down to its host.
+    /// list. A URL is cut down to its host. A port is left out: every port of
+    /// the host is covered.
     #[arg(long = "pattern", action = ArgAction::Append)]
     patterns: Vec<String>,
     #[arg(long)]
@@ -2977,7 +2979,8 @@ struct TargetSetScopeArgs {
     #[arg(long)]
     stdin: bool,
     /// A host to leave out of scope; repeat for more. Replaces the list. A
-    /// URL is cut down to its host.
+    /// URL is cut down to its host. A port is left out: every port of the host
+    /// is covered.
     #[arg(long = "exclude", action = ArgAction::Append)]
     excludes: Vec<String>,
     /// Clear all excluded scope patterns.

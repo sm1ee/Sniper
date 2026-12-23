@@ -1,0 +1,62 @@
+// Scope and the Auto scan list keep a host without its port. Where one was
+// typed, the field says so.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
+
+const web = (file) => fs.readFileSync(path.join(__dirname, "../web", file), "utf8");
+
+function field(value) {
+  const note = { hidden: true };
+  return { note, value, closest: () => ({ querySelector: () => note }) };
+}
+
+test("the note shows for a port that was typed, and for nothing else", () => {
+  const { showPortNote } = loadFunctions(["showPortNote"]);
+  const shown = (value) => { const target = field(value); showPortNote({ target }); return !target.note.hidden; };
+  for (const text of ["127.0.0.1:18080", "api.example.com\n*.example.com:8443", "https://example.com:8443/a?b=1",
+    "a.example.com, b.example.com:81", "[::1]:8080", "//example.com:80", "https://user:pw@example.com:8443/"]) {
+    assert.equal(shown(text), true, text);
+  }
+  for (const text of ["", "127.0.0.1", "*.example.com", "https://example.com/a:1", "::1", "fe80::1", "[::1]",
+    "https://user:123@example.com/", "https://example.com/?to=b.example.com:81"]) {
+    assert.equal(shown(text), false, text);
+  }
+});
+
+test("the note stays beside the entry that was kept, until the field is edited", () => {
+  const { showPortNote } = loadFunctions(["showPortNote"]);
+  const target = field("127.0.0.1:18080");
+  showPortNote({ target });
+  target.value = "127.0.0.1"; // a save puts back what it kept, which is no input
+  assert.equal(target.note.hidden, false);
+  showPortNote({ target });
+  assert.equal(target.note.hidden, true);
+});
+
+test("another session starts without the note", () => {
+  const note = { hidden: false };
+  const c = loadFunctions(["hidePortNotes"], { document: { querySelectorAll: () => [note] } });
+  c.hidePortNotes();
+  assert.equal(note.hidden, true);
+  const reset = web("app.js").split("\nfunction resetSessionScopedUiState() {")[1].split("\n}\n")[0];
+  assert.match(reset, /\n  hidePortNotes\(\);\n/);
+});
+
+test("an input with no note, and one outside a label, are left alone", () => {
+  const { showPortNote } = loadFunctions(["showPortNote"]);
+  showPortNote({ target: { value: "127.0.0.1:80", closest: () => null } });
+  showPortNote({ target: { value: "127.0.0.1:80", closest: () => ({ querySelector: () => null }) } });
+  showPortNote({ target: {} });
+});
+
+test("the fields that take hosts carry the note, hidden", () => {
+  const html = web("index.html");
+  for (const id of ["targetScopeEditor", "targetScopeExcludeEditor", "templatesAutoHosts"]) {
+    const label = html.slice(html.indexOf(`<textarea id="${id}"`)).split("</label>")[0];
+    assert.match(label, /<small [^>]*data-port-note hidden>Every port of the host is covered\.<\/small>/, id);
+  }
+  assert.match(web("app.js"), /document\.addEventListener\("input", showPortNote\)/);
+});
