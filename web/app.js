@@ -10416,7 +10416,7 @@ function summaryMatchesAdvancedSearch(item, filters) {
 }
 
 function summaryQuickSearchHaystack(item) {
-  const totalBytes = (item.request_bytes ?? 0) + (item.response_bytes ?? 0);
+  const length = item.response_bytes ?? 0;
   const startedAt = item.started_at || "";
   let formattedTime = "";
   try {
@@ -10433,8 +10433,8 @@ function summaryQuickSearchHaystack(item) {
     item.status ?? "",
     item.content_type || "",
     inferMimeType(item),
-    totalBytes,
-    formatSize(totalBytes),
+    length,
+    formatSize(length),
     startedAt,
     formattedTime,
   ].join(" ").toLowerCase();
@@ -29102,7 +29102,7 @@ function renderHistoryCell(colKey, item, entry) {
     case "status":
       return `<td><span class="status-pill-row ${statusTone(item.status)}">${escapeHtml(formatStatus(item.status))}</span></td>`;
     case "length":
-      return `<td class="col-center">${escapeHtml(item._sizeLabel || formatSize((item.request_bytes ?? 0) + (item.response_bytes ?? 0)))}</td>`;
+      return `<td class="col-center">${escapeHtml(item._sizeLabel || formatSize(item.response_bytes ?? 0))}</td>`;
     case "mime":
       return `<td class="col-center">${escapeHtml(item._mime || inferMimeType(item))}</td>`;
     case "notes": {
@@ -33334,8 +33334,8 @@ function precomputeItemIndexes() {
 
 function prepareHistoryItem(item) {
   observeAnnotationRevision(item);
-  item._totalBytes = (item.request_bytes ?? 0) + (item.response_bytes ?? 0);
-  item._sizeLabel = formatSize(item._totalBytes);
+  // Length is the response's: with the request in it, equal answers looked different.
+  item._sizeLabel = formatSize(item.response_bytes ?? 0);
   item._mime = inferMimeType(item);
   item._timeLabel = "";
   return item;

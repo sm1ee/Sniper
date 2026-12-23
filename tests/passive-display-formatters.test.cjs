@@ -65,14 +65,14 @@ test("history cells use the shared labels and refresh their derived time and siz
   });
   const item = { started_at: "2026-10-19T12:34:56.123456789Z", request_bytes: 1024, response_bytes: 512, status: null };
   c.prepareHistoryItem(item);
-  assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">1.5 KB</td>');
+  assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">512 B</td>');
   assert.equal(c.renderHistoryCell("status", item, {}), '<td><span class="status-pill-row none">n/a</span></td>');
   assert.equal(c.renderHistoryCell("started_at", item, {}), `<td>${c.escapeHtml(c.formatTimestamp(item.started_at))}</td>`);
   item.started_at = "2026-10-19T13:34:56Z";
   item.response_bytes = 1024;
   item.status = 204;
   c.prepareHistoryItem(item);
-  assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">2.0 KB</td>');
+  assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">1.0 KB</td>');
   assert.equal(c.renderHistoryCell("status", item, {}), '<td><span class="status-pill-row ok">204</span></td>');
   assert.equal(c.renderHistoryCell("started_at", item, {}), `<td>${c.escapeHtml(c.formatTimestamp(item.started_at))}</td>`);
 });

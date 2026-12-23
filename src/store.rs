@@ -1102,7 +1102,6 @@ struct CachedSummary {
     path_extension: Option<String>,
     port: Option<String>,
     mime: &'static str,
-    total_bytes: usize,
     is_tls: bool,
     quick_haystack: String,
     advanced_haystack: String,
@@ -1124,7 +1123,6 @@ impl CachedSummary {
         let path_lower = summary.path.to_ascii_lowercase();
         let port = effective_summary_port(&summary);
         let mime = infer_summary_mime(&summary);
-        let total_bytes = summary_total_bytes(&summary);
         let is_tls = is_tls_summary(&summary);
         let quick_haystack = format!(
             "{} {} {} {} {} {} {} {} {} {} {} {}",
@@ -1139,8 +1137,8 @@ impl CachedSummary {
                 .unwrap_or_default(),
             summary.content_type.as_deref().unwrap_or(""),
             mime,
-            total_bytes,
-            format_size(total_bytes),
+            summary.response_bytes,
+            format_size(summary.response_bytes),
             summary.started_at.to_rfc3339(),
             // As the Time column shows it: in this machine's time, and with a
             // comma in Chromium but "at" in the desktop app's WebKit.
@@ -1170,7 +1168,6 @@ impl CachedSummary {
             path_extension,
             port,
             mime,
-            total_bytes,
             is_tls,
             quick_haystack,
             advanced_haystack,
@@ -5418,8 +5415,9 @@ fn compare_filtered_record(
             .cmp(&right.summary.status.unwrap_or(0))
             .then_with(|| compare_sequence(left, right)),
         "length" => left
-            .total_bytes
-            .cmp(&right.total_bytes)
+            .summary
+            .response_bytes
+            .cmp(&right.summary.response_bytes)
             .then_with(|| compare_sequence(left, right)),
         "mime" => left
             .mime
@@ -5541,10 +5539,6 @@ fn infer_summary_mime(summary: &TransactionSummary) -> &'static str {
         }
     }
     "other"
-}
-
-fn summary_total_bytes(summary: &TransactionSummary) -> usize {
-    summary.request_bytes + summary.response_bytes
 }
 
 fn is_tls_summary(summary: &TransactionSummary) -> bool {
@@ -5821,8 +5815,8 @@ pub(crate) mod tests {
     fn history_size_search_matches_displayed_half_unit_values() {
         for (bytes, displayed) in [(1280, "1.3 KB"), (10752, "11 KB"), (512, "512 B")] {
             let mut summary = test_record("example.com").summary();
-            summary.request_bytes = bytes;
-            summary.response_bytes = 0;
+            summary.request_bytes = 0;
+            summary.response_bytes = bytes;
             let cached = CachedSummary::new(summary);
             assert!(matches_filters(
                 &cached,
@@ -12901,6 +12895,39 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             vec!["internal-note.local", "user-note.local", "plain.local"]
         );
+    }
+
+    #[tokio::test]
+    async fn length_is_the_response_alone_in_the_sort_and_the_quick_search() {
+        let mut long_answer = test_record("long.example.com");
+        long_answer.response.as_mut().unwrap().body_size = 70_000;
+        let mut long_question = test_record("short.example.com");
+        long_question.request.body_size = 900_000;
+        long_question.response.as_mut().unwrap().body_size = 26;
+        let store = TransactionStore::from_records(vec![long_question, long_answer]);
+
+        let hosts = async |filters: ListFilters| {
+            let page = store.list_page(&filters).await;
+            let hosts = page.items.into_iter().map(|item| item.host);
+            hosts.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            hosts(ListFilters {
+                sort_key: Some("length".into()),
+                sort_direction: Some("desc".into()),
+                ..Default::default()
+            })
+            .await,
+            ["long.example.com", "short.example.com"]
+        );
+        for (query, found) in [("26 b", 1), ("900026", 0), ("70000", 1)] {
+            let rows = hosts(ListFilters {
+                query: Some(query.into()),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(rows.len(), found, "{query}: {rows:?}");
+        }
     }
 
     #[tokio::test]
