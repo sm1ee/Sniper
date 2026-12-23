@@ -1127,7 +1127,9 @@ pub fn pump(
                 rate,
                 delay: None,
                 concurrency,
-                max_requests: planned.clamp(1, MAX_MAX_REQUESTS),
+                // A manual scan's limit. Redirects count towards it and are not
+                // planned, so the plan alone would cost the last templates.
+                max_requests: planned.max(default_max_requests()).min(MAX_MAX_REQUESTS),
                 apply_match_replace: false,
                 auto_hosts: Some(hosts),
                 // Unattended, it would fill history with every host it met.
@@ -3230,6 +3232,29 @@ mod tests {
         .0;
         assert_eq!(status["scanned"], 1, "{status}");
         assert_eq!(status["templates"], 1);
+    }
+
+    // A redirect counts towards the limit, and the plan counts requests before
+    // any redirect. With the plan as the limit, a followed redirect took its
+    // request from another template, and the host still counted as sent to.
+    #[tokio::test]
+    async fn redirects_leave_room_for_every_template_of_the_auto_scan() {
+        let (address, _, server) = site(1, false).await;
+        let state = scan_state("auto-redirect", &["127.0.0.1"]).await;
+        let on = ["example-login".into(), "example-config".into()];
+        state.templates.set_auto(&on, true).unwrap();
+        let session = state.session().await;
+        turn_auto(
+            &state,
+            serde_json::json!({"enabled": true, "acknowledged": true, "rate": 50}),
+        )
+        .await;
+        observe(&state, &session, "http", &address.to_string()).await;
+        let jobs = auto_settled(&session).await;
+        server.abort();
+        assert_eq!((jobs[0].planned, jobs[0].sent), (2, 3), "{jobs:?}");
+        assert_eq!(matched_names(&jobs[0]), ["example-config", "example-login"]);
+        assert!(jobs[0].warnings.is_empty(), "{:?}", jobs[0].warnings);
     }
 
     #[tokio::test]
