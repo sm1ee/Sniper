@@ -502,11 +502,11 @@ impl Programs {
         let name = model.map_or("this model", |model| &model.name);
         match (model.and_then(|model| model.pictures), choice.agent) {
             (Some(true), _) => None,
-            (Some(false), _) => Some(format!("{name} takes no pictures.")),
+            (Some(false), _) => Some(format!("{name} takes no images.")),
             // For a model that takes none it has a second one describe them,
             // of any provider, and tells nobody.
             (None, Kind::Omp) => Some(format!(
-                "OMP does not say whether {name} takes pictures, so none is sent."
+                "OMP does not say whether {name} takes images, so none is sent."
             )),
             // Its model is given a line instead, and tells the person.
             (None, _) => None,
@@ -2932,9 +2932,7 @@ mod tests {
         // A session that was deleted gets no folder again.
         std::fs::remove_dir_all(it.dir.join(it.session.to_string())).unwrap();
         let refused = it.show(Kind::Codex, "Look", vec![one]).await;
-        assert!(refused
-            .unwrap_err()
-            .starts_with("The picture was not kept: "));
+        assert!(refused.unwrap_err().starts_with("The image was not kept: "));
         assert!(!folder.exists() && it.pictures().is_empty());
     }
 
@@ -3058,8 +3056,8 @@ mod tests {
             std::fs::write(it.dir.join(name), text).unwrap();
         };
         for (kind, model, says) in [
-            (Kind::Codex, "gpt-hidden", "GPT-HIDDEN takes no pictures."),
-            (Kind::Omp, "toy/plain", "PLAIN takes no pictures."),
+            (Kind::Codex, "gpt-hidden", "GPT-HIDDEN takes no images."),
+            (Kind::Omp, "toy/plain", "PLAIN takes no images."),
         ] {
             let it = Fixture::new();
             own(&it, "own", &json!({ "model": model }).to_string());
@@ -3081,7 +3079,7 @@ mod tests {
         let it = Fixture::new();
         own(&it, "silent", "");
         let refused = it.show(Kind::Omp, "Look", vec![png(1, 1)]).await;
-        let says = "OMP does not say whether OLD takes pictures, so none is sent.";
+        let says = "OMP does not say whether OLD takes images, so none is sent.";
         assert_eq!(refused, Err(says.to_string()));
     }
 

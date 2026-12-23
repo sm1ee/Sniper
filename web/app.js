@@ -12529,6 +12529,8 @@ function bindAgentPanel() {
     fail: handleWorkspaceActionError,
     slideIn,
     copy: copyTextToClipboard,
+    openImage,
+    showImage,
     menu: showChoiceMenu,
     pick: showModelPicker,
     pointed: agentPointedAt,
@@ -12706,6 +12708,67 @@ function openOneUseDialog(backdrop, apply) {
   activeConfirmDialog = { modal: backdrop, close, apply };
   backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
   return close;
+}
+
+// A picture to measure, and to draw smaller or as another kind.
+async function openImage(blob) {
+  const url = URL.createObjectURL(blob), image = new Image();
+  try {
+    image.src = url;
+    await image.decode();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return {
+    width: image.naturalWidth,
+    height: image.naturalHeight,
+    draw(width, height, type, quality) {
+      const canvas = Object.assign(document.createElement("canvas"), { width, height });
+      const context = canvas.getContext("2d");
+      // JPEG has nothing to see through, and would be black there.
+      if (type === "image/jpeg") {
+        context.fillStyle = "#fff";
+        context.fillRect(0, 0, width, height);
+      }
+      context.drawImage(image, 0, 0, width, height);
+      return new Promise((done) => canvas.toBlob(done, type, quality));
+    },
+  };
+}
+
+// A picture of the agent panel, large and over everything.
+function showImage(source, name) {
+  const backdrop = document.createElement("div"), image = new Image();
+  backdrop.className = "modal-backdrop image-backdrop";
+  image.src = source;
+  image.alt = name;
+  image.tabIndex = 0;
+  image.setAttribute("role", "dialog");
+  image.setAttribute("aria-modal", "true");
+  image.setAttribute("aria-label", name);
+  backdrop.append(image);
+  openOneUseDialog(backdrop);
+  image.focus();
+  backdrop.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const at = { left: event.clientX, top: event.clientY, bottom: event.clientY };
+    const pointer = { getBoundingClientRect: () => at, focus: () => image.focus() };
+    showChoiceMenu(pointer, [{ rows: [{ label: "Copy image", pick: () => copyImage(source) }] }]);
+  });
+}
+
+async function copyImage(source) {
+  try {
+    // Given as a promise: Safari takes the write only within the click.
+    const png = fetch(source).then((response) => response.blob()).then(openImage)
+      .then((image) => image.draw(image.width, image.height, "image/png"));
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    showToast("Image copied.", "success");
+  } catch (error) {
+    console.error(error);
+    showToast("The image could not be copied.", "error");
+  }
 }
 
 // Where Cmd+K can go. The screens are read from their tabs, so a new one needs

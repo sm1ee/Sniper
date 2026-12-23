@@ -1609,6 +1609,80 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   opacity: 0.55;
 }
 
+/* Of one size whatever they show, so nothing moves when they arrive. */
+.agent-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agent-you .agent-images {
+  justify-content: flex-end;
+  margin: 4px 0;
+}
+
+.agent-image {
+  display: block;
+  width: 72px;
+  height: 72px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--panel-code);
+  overflow: hidden;
+}
+
+.agent-image:hover {
+  border-color: var(--text-dim);
+}
+
+.agent-image img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.agent-foot .agent-images > span {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: 8px;
+  background: var(--panel-soft);
+}
+
+.agent-foot .agent-image {
+  width: 100%;
+  height: 100%;
+}
+
+.agent-foot .agent-images > span > button:last-child {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--panel);
+  color: var(--text-soft);
+  font-size: var(--font-2xs);
+  line-height: 1;
+}
+
+.agent-foot .agent-images > span > button:last-child:hover {
+  background: color-mix(in srgb, var(--text) 9%, var(--panel));
+  color: var(--text);
+}
+
+.image-backdrop > img {
+  max-width: 100%;
+  max-height: calc(100svh - 40px);
+  border-radius: var(--radius-md);
+  outline: none;
+}
+
 .agent-about {
   display: block;
   overflow: hidden;

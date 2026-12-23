@@ -2114,7 +2114,7 @@
         <header class="agent-head">
           <span class="agent-title">Agent</span>
           <button class="agent-quiet" id="agentMode" type="button" aria-haspopup="menu" title="What the agent may do">Ask before sending</button>
-          <button class="utility-button icon-button hidden" id="agentMore" type="button" aria-haspopup="menu" aria-label="More" title="More">
+          <button class="utility-button icon-button" id="agentMore" type="button" aria-haspopup="menu" aria-label="More" title="More">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false">
               <circle cx="6" cy="12" r="0.75" /><circle cx="12" cy="12" r="0.75" /><circle cx="18" cy="12" r="0.75" />
             </svg>
@@ -2132,6 +2132,8 @@
             <span id="agentAboutLabel"></span>
             <button id="agentAboutRemove" type="button" aria-label="Leave this request out" title="Leave this request out">×</button>
           </span>
+          <div class="agent-images hidden" id="agentImages" role="group" aria-label="Images to send"></div>
+          <input class="hidden" id="agentImageFile" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple>
           <textarea id="agentText" rows="1" placeholder="Ask about this session" aria-label="Message to the agent"></textarea>
           <div class="agent-controls">
             <button class="agent-quiet" id="agentModel" type="button" aria-haspopup="dialog" title="Agent and model"></button>

@@ -75,18 +75,18 @@ pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// What it is, or in a line for the person why it is not taken.
 pub fn check(bytes: &[u8]) -> Result<&'static str, String> {
-    let kind = kind(bytes).ok_or("Only PNG, JPEG, GIF and WebP pictures can be sent.")?;
+    let kind = kind(bytes).ok_or("Only PNG, JPEG, GIF and WebP images can be sent.")?;
     if bytes.len() > LARGEST {
-        return Err(format!("A picture can have {} MB at most.", LARGEST >> 20));
+        return Err(format!("An image can have {} MB at most.", LARGEST >> 20));
     }
     match size(bytes) {
         Some((width, height)) if width.min(height) > 0 => match width.max(height) > LONGEST {
             true => Err(format!(
-                "A picture can have {LONGEST} pixels on a side at most."
+                "An image can have {LONGEST} pixels on a side at most."
             )),
             false => Ok(kind),
         },
-        _ => Err("This picture cannot be read.".to_string()),
+        _ => Err("This image cannot be read.".to_string()),
     }
 }
 
@@ -166,9 +166,7 @@ impl Agents {
         if matches!(agent, Kind::Codex | Kind::Omp) && !self.programs.has_listed(agent) {
             self.installed(Read::Old, &place.folder).await;
         }
-        let folder = self
-            .pictures_of(session)
-            .ok_or("No picture is kept here.")?;
+        let folder = self.pictures_of(session).ok_or("No image is kept here.")?;
         message.pictures = pictures.iter().map(|_| Uuid::new_v4()).collect();
         let paths = message
             .pictures
@@ -183,7 +181,7 @@ impl Agents {
             .await
             .map_err(anyhow::Error::from)
             .and_then(|written| written)
-            .map_err(|error| format!("The picture was not kept: {error}"))?;
+            .map_err(|error| format!("The image was not kept: {error}"))?;
         let said = self.message(session, message, last, place);
         if said.is_err() {
             let remove = move || {
@@ -273,7 +271,7 @@ pub(crate) mod tests {
     #[test]
     fn what_is_no_picture_or_too_large_is_refused_in_a_line() {
         let refused = |bytes: &[u8]| check(bytes).unwrap_err();
-        let other = "Only PNG, JPEG, GIF and WebP pictures can be sent.";
+        let other = "Only PNG, JPEG, GIF and WebP images can be sent.";
         let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script/></svg>";
         for bytes in [
             svg.as_slice(),
@@ -284,14 +282,14 @@ pub(crate) mod tests {
             assert_eq!(refused(bytes), other);
         }
         assert_eq!(check(&png(LONGEST, 1)), Ok("image/png"));
-        let too_wide = "A picture can have 2000 pixels on a side at most.";
+        let too_wide = "An image can have 2000 pixels on a side at most.";
         assert_eq!(refused(&png(LONGEST + 1, 1)), too_wide);
         assert_eq!(refused(&png(1, u32::MAX)), too_wide);
-        assert_eq!(refused(&png(0, 10)), "This picture cannot be read.");
+        assert_eq!(refused(&png(0, 10)), "This image cannot be read.");
         let mut heavy = png(10, 10);
         heavy.resize(LARGEST, 0);
         assert_eq!(check(&heavy), Ok("image/png"));
         heavy.push(0);
-        assert_eq!(refused(&heavy), "A picture can have 1 MB at most.");
+        assert_eq!(refused(&heavy), "An image can have 1 MB at most.");
     }
 }

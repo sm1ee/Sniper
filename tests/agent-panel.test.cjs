@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { createController, prose } = require("../web/agent.js");
+const { createController, fitImage, prose } = require("../web/agent.js");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
@@ -44,6 +44,10 @@ class Node {
   all(test) { return this.children.flatMap((child) => [...(test(child) ? [child] : []), ...child.all(test)]); }
 }
 
+const png = (more = "", type = "image/png") => new Blob([Buffer.from("\x89PNG\r\n\x1a\n" + more, "latin1")], { type });
+const inUrl = (more, type = "image/png") => `data:${type};base64,` + Buffer.from("\x89PNG\r\n\x1a\n" + more, "latin1").toString("base64");
+const inBody = (more) => inUrl(more).split(",")[1];
+
 const AGENTS = {
   agents: [
     { id: "claude", name: "Claude Code", model: "opus", models: [
@@ -74,11 +78,13 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
       const body = options && JSON.parse(options.body);
       calls.push(body ? [url, body] : url);
       const why = refuse[url];
-      return { ok: !why, text: async () => why || "", json: async () => (url.startsWith("/api/agent/choice") ? { agent: body.agent, model: body.model, effort: body.effort, fast: body.fast, helpers: body.helpers } : agents) };
+      return { ok: !why, text: async () => why || "", blob: async () => png("kept"), json: async () => (url.startsWith("/api/agent/choice") ? { agent: body.agent, model: body.model, effort: body.effort, fast: body.fast, helpers: body.helpers } : agents) };
     },
     async save(tab) { calls.push(tab ? "save " + tab : "save"); },
     async copy(text) { if (refuse.copy) throw new Error(refuse.copy); calls.push("copy " + text); },
     fail: (error) => failures.push(error.message),
+    openImage: async () => ({ width: 10, height: 10 }),
+    showImage: (source, name) => calls.push(`show ${name} ${source}`),
     slideIn() {},
     menu: (anchor, sections) => menus.push(sections),
     pick: (anchor, programs, reread) => { picks.push(programs); app.reread = reread; },
@@ -960,23 +966,187 @@ test("the conversation before this one can be gone back to", async () => {
   const menu = async () => { more.fire("click"); await settle(); return f.menus.at(-1).flatMap(({ rows }) => rows); };
   const said = [{ id: 1, kind: "you", text: "Hello" }];
   f.say(said, { working: false });
-  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Add image"]);
   f.say([], { conversation: "c2", working: false, previous: true });
-  assert.ok(!more.classList.contains("hidden"), "an empty one has a way back too");
   const rows = await menu();
-  assert.deepEqual(rows.map((row) => row.label), ["Previous conversation"]);
+  assert.deepEqual(rows.map((row) => row.label), ["Previous conversation", "Add image"], "an empty one has a way back too");
   rows[0].pick();
   await settle();
   assert.deepEqual(f.posts(), [["/api/agent/previous", { session_id: "s1" }]]);
 
   f.say([{ id: 1, kind: "you", text: "Other" }], { conversation: "c2", working: false, previous: true });
-  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Previous conversation"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Previous conversation", "Add image"]);
   // It opens at its end, wherever the other was scrolled to.
   Object.assign(log, { scrollHeight: 1000, scrollTop: 100 });
   f.say(said, { working: false, previous: true });
   assert.deepEqual([f.shown(), log.scrollTop], [["Hello"], 1000]);
   f.controller.show("s2");
-  assert.ok(more.classList.contains("hidden"));
+  assert.deepEqual((await menu()).map((row) => row.label), ["Add image"]);
+});
+
+// The clipboard as a browser gives it: an item for each file, and the same
+// files once more.
+const clipboard = (...files) => ({
+  items: [{ kind: "string" }, ...files.map((file) => ({ kind: "file", getAsFile: () => file }))], files, types: ["Files"],
+});
+const paste = async (f, data) => {
+  const event = f.get("agentPanel").fire("paste", { clipboardData: data });
+  await settle();
+  return event;
+};
+const held = (f) => f.get("agentImages").all((node) => node.tag === "img").map((node) => node.src);
+const send = async (f, words = "") => { f.get("agentText").value = words; f.get("agentForm").fire("submit"); await settle(); };
+const sent = (f) => f.posts().filter(([url]) => url === "/api/agent/message").map(([, { text, pictures }]) => [text, pictures]);
+
+test("an image above the field leaves the log at its end, or where it is read", async () => {
+  const f = fixture();
+  const log = f.get("agentLog"), row = f.get("agentImages");
+  const { toggle } = row.classList;
+  // The row takes its height from the log.
+  row.classList.toggle = (...change) => { toggle(...change); log.clientHeight = 330; };
+  for (const [top, then] of [[600, 1000], [100, 100]]) {
+    Object.assign(log, { clientHeight: 400, scrollHeight: 1000, scrollTop: top });
+    await paste(f, clipboard(png("a")));
+    assert.equal(log.scrollTop, then);
+    f.get("agentText").fire("input");
+    assert.equal(log.scrollTop, then, "while the person types");
+  }
+});
+
+test("an image that is pasted or dropped goes with the message, and words are not needed", async () => {
+  const f = fixture();
+  assert.ok((await paste(f, clipboard(png("a")))).prevented);
+  assert.deepEqual(held(f), [inUrl("a")]);
+  // WebKit can give files and no items.
+  await paste(f, { items: [], files: [png("b")] });
+  const drop = (kind, target, types, files) => {
+    const dataTransfer = { types, items: [], files };
+    return { ...f.app.document.fire(kind, { target, dataTransfer }), dataTransfer };
+  };
+  const inside = { closest: (selector) => (selector === "#agentPanel" ? {} : null) };
+  assert.deepEqual([drop("dragover", inside, ["Files"], []).dataTransfer.dropEffect], ["copy"]);
+  drop("drop", inside, ["Files"], [png("c")]);
+  await settle();
+  assert.deepEqual(held(f), [inUrl("a"), inUrl("b"), inUrl("c")]);
+  await send(f, "Look");
+  await send(f);
+  assert.deepEqual(sent(f), [["Look", [inBody("a"), inBody("b"), inBody("c")]]], "they are gone with it");
+  await paste(f, clipboard(png("d")));
+  await send(f);
+  assert.deepEqual(sent(f)[1], ["", [inBody("d")]]);
+
+  // A file beside the panel does not open in the place of Sniper, and what
+  // takes a file or a dragged tab does so still.
+  const beside = { closest: () => null }, editor = { closest: (selector) => (selector.includes("textarea") ? {} : null) };
+  const other = drop("dragover", beside, ["Files"], []);
+  assert.deepEqual([other.prevented, other.dataTransfer.dropEffect], [true, "none"]);
+  assert.ok(drop("drop", beside, ["Files"], [png("e")]).prevented);
+  assert.ok(!drop("drop", editor, ["Files"], [png("e")]).prevented);
+  assert.ok(!drop("dragover", inside, ["text/plain"], []).prevented);
+  await settle();
+  assert.deepEqual([held(f), f.failures], [[], []]);
+});
+
+test("words are pasted as ever", async () => {
+  const f = fixture();
+  const text = { items: [{ kind: "string", type: "text/plain" }], files: [], types: ["text/plain"] };
+  assert.ok(!(await paste(f, text)).prevented);
+  assert.ok(!(await paste(f, clipboard(new Blob(["%PDF"], { type: "application/pdf" })))).prevented);
+  assert.deepEqual([held(f), f.failures], [[], []]);
+});
+
+test("what is no image, or one too many, is said and the others stay", async () => {
+  const f = fixture();
+  await paste(f, clipboard(png("a"), new Blob(["<svg/>"], { type: "image/svg+xml" }), new Blob(["MZ"], { type: "image/png" })));
+  assert.deepEqual(held(f), [inUrl("a")]);
+  const other = "Only PNG, JPEG, GIF and WebP images can be sent.";
+  assert.deepEqual(f.failures.splice(0), [other, other]);
+  await paste(f, clipboard(..."bcdefg".split("").map((name) => png(name))));
+  assert.deepEqual(held(f), ["a", "b", "c", "d", "e"].map((name) => inUrl(name)));
+  assert.deepEqual(f.failures.splice(0), ["A message takes 5 images at most."]);
+  f.app.openImage = async () => { throw new Error("EncodingError"); };
+  f.get("agentImages").all((node) => node.attributes["aria-label"] === "Remove image 2")[0].fire("click");
+  assert.deepEqual(held(f), ["a", "c", "d", "e"].map((name) => inUrl(name)));
+  await paste(f, clipboard(png("f")));
+  assert.deepEqual([held(f).length, f.failures], [4, ["This image cannot be read."]]);
+});
+
+test("a message that is not taken leaves its images in the field, and each session has its own", async () => {
+  const f = fixture({ refuse: { "/api/agent/message": "Mini takes no images." } });
+  await paste(f, clipboard(png("a")));
+  await send(f, "Look");
+  assert.deepEqual([f.failures, held(f), f.get("agentText").value], [["Mini takes no images."], [inUrl("a")], "Look"]);
+  f.controller.show("s2");
+  assert.deepEqual([held(f), f.get("agentText").value], [[], ""]);
+  await paste(f, clipboard(png("b")));
+  f.controller.show("s1");
+  assert.deepEqual([held(f), f.get("agentText").value], [[inUrl("a")], "Look"]);
+});
+
+test("Enter right after a paste waits for the image, and the keys of a card are the field's", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const f = fixture(), text = f.get("agentText");
+  let opened;
+  f.app.openImage = () => new Promise((resolve) => { opened = resolve; });
+  f.say([card()]);
+  t.mock.timers.tick(600);
+  await paste(f, clipboard(png("a")));
+  assert.equal(f.get("agentSend").title, "Send", "and not Stop");
+  text.fire("keydown", { key: "Enter" });
+  await settle();
+  assert.deepEqual(f.posts(), []);
+  opened({ width: 10, height: 10 });
+  await settle();
+  assert.deepEqual(sent(f), [["", [inBody("a")]]]);
+  assert.equal(f.posts().length, 1, "the card is not answered by it");
+});
+
+test("the images of a message are small in the conversation and large with a click", async () => {
+  const f = fixture();
+  f.say([{ id: 1, kind: "you", text: "Look", pictures: ["p1", "p2"] }, { id: 2, kind: "error", text: "Overloaded" }], { working: false, unread: [{ text: "", pictures: ["p3"] }] });
+  const images = f.get("agentLog").all((node) => node.tag === "img").map((node) => node.src);
+  assert.deepEqual(images, ["p1", "p2", "p3"].map((id) => `/api/agent/picture/${id}?session_id=s1`));
+  f.get("agentLog").all((node) => node.attributes["aria-label"] === "Image 2")[0].fire("click");
+  assert.deepEqual(f.calls, ["show Image 2 /api/agent/picture/p2?session_id=s1"]);
+  // Those of the field too, and what is tried again has them once more.
+  await paste(f, clipboard(png("a")));
+  f.get("agentImages").all((node) => node.attributes["aria-label"] === "Image 1")[0].fire("click");
+  assert.equal(f.calls.pop(), "show Image 1 " + inUrl("a"));
+  f.press("Try again");
+  await settle();
+  assert.deepEqual(sent(f), [["Look", [inBody("kept"), inBody("kept")]]]);
+  assert.deepEqual(held(f), [inUrl("a")], "the field keeps its own");
+});
+
+test("a message without words says which language the person has", async () => {
+  const f = fixture();
+  f.app.language = "ko-KR";
+  await paste(f, clipboard(png("a")));
+  await send(f);
+  assert.equal(f.posts()[0][1].language, "ko-KR");
+});
+
+test("an image goes as it is when it is small enough, and else as the best that is", async () => {
+  // What each drawing would weigh: a photograph is small as JPEG alone.
+  const drawn = [];
+  const open = (width, height, weight) => async () => ({
+    width, height,
+    draw: async (width, height, type, quality) => {
+      drawn.push([width, height, type, quality]);
+      return new Blob([Buffer.alloc(weight(width, height, type, quality))], { type });
+    },
+  });
+  const small = png("a", "application/octet-stream");
+  assert.equal(await fitImage(small, open(1568, 1000, () => 0)), inUrl("a"), "with the type of its bytes");
+  assert.deepEqual(drawn.splice(0), []);
+  await fitImage(small, open(3136, 1000, () => 10));
+  assert.deepEqual(drawn.splice(0), [[1568, 500, "image/png", undefined]]);
+  const heavy = png("a".repeat(500 * 1024));
+  const url = await fitImage(heavy, open(1000, 500, (width, height, type, quality) => (type === "image/png" ? 9e5 : 1e6 * quality * width / 1000)));
+  assert.match(url, /^data:image\/jpeg;base64,/);
+  assert.deepEqual(drawn, [[1000, 500, "image/png", undefined], ...[0.8, 0.7, 0.55, 0.4].map((quality) => [1000, 500, "image/jpeg", quality])]);
+  // Nothing that is drawn: it ends all the same.
+  await assert.rejects(fitImage(heavy, async () => ({ width: 100, height: 100, draw: async () => null })), /cannot be read/);
 });
 
 // The lines of an empty conversation, by what they say.

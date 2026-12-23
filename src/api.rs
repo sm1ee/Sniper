@@ -9078,7 +9078,7 @@ struct AgentMessagePayload {
 fn read_agent_pictures(pictures: &[String]) -> Result<Vec<Vec<u8>>, String> {
     if pictures.len() > pictures::MOST {
         let most = pictures::MOST;
-        return Err(format!("A message takes {most} pictures at most."));
+        return Err(format!("A message takes {most} images at most."));
     }
     let read = pictures.iter().map(|picture| {
         let bytes = base64::engine::general_purpose::STANDARD.decode(picture);
@@ -13554,19 +13554,19 @@ mod tests {
         for (pictures, why) in [
             (
                 vec![png(1, 1); MOST + 1],
-                "A message takes 5 pictures at most.",
+                "A message takes 5 images at most.",
             ),
             (
                 vec![
                     png(1, 1),
                     b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec(),
                 ],
-                "Only PNG, JPEG, GIF and WebP pictures can be sent.",
+                "Only PNG, JPEG, GIF and WebP images can be sent.",
             ),
-            (vec![heavy], "A picture can have 1 MB at most."),
+            (vec![heavy], "An image can have 1 MB at most."),
             (
                 vec![png(LONGEST + 1, 1)],
-                "A picture can have 2000 pixels on a side at most.",
+                "An image can have 2000 pixels on a side at most.",
             ),
         ] {
             let (status, body) = refused(pictures).await;

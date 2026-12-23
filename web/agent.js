@@ -36,6 +36,13 @@
   const BUTTONS = [...NEXT, ...Object.values(STARTS).flat().map(([, line]) => plain(line))];
   // Characters of a request in its card; the Replay tab has the rest.
   const CARD_TEXT = 6000;
+  // Every program takes a picture of this size, and this many of them. The
+  // server refuses what is much larger (src/agent/pictures.rs).
+  const PICTURES = { most: 5, side: 1568, bytes: 500 * 1024 };
+  // What it is by its first bytes, as the server tells it.
+  const PICTURE_KINDS = [[/^\x89PNG/, "image/png"], [/^\xff\xd8\xff/, "image/jpeg"], [/^GIF8/, "image/gif"], [/^RIFF[^]{4}WEBP/, "image/webp"]];
+  // How one that is too large is drawn again, the best first.
+  const DRAWN_AS = [["image/png"], ...[0.8, 0.7, 0.55, 0.4].map((quality) => ["image/jpeg", quality])];
   // An Enter sooner than this after a card came was meant for something else.
   const CARD_SEEN_MS = 500;
 
@@ -133,6 +140,39 @@
     return blocks;
   }
 
+  async function dataUrl(blob, type) {
+    let bytes = "";
+    for (const byte of new Uint8Array(await blob.arrayBuffer())) bytes += String.fromCharCode(byte);
+    return `data:${type};base64,${root.btoa(bytes)}`;
+  }
+
+  // A picture as it goes to the agent, in a data: URL: as it is where it is
+  // small enough, and else drawn again, which leaves one frame of a moving one.
+  // `open` gives its size and draws it.
+  async function fitImage(file, open) {
+    const head = String.fromCharCode(...new Uint8Array(await file.slice(0, 12).arrayBuffer()));
+    const [, type] = PICTURE_KINDS.find(([starts]) => starts.test(head)) || [];
+    if (!type) throw new Error("Only PNG, JPEG, GIF and WebP images can be sent.");
+    const image = await open(new Blob([file], { type })).catch(() => ({}));
+    const longest = Math.max(image.width, image.height);
+    if (longest <= PICTURES.side && file.size <= PICTURES.bytes) return dataUrl(file, type);
+    for (let by = Math.min(1, PICTURES.side / longest); longest * by >= 1; by *= 0.75) {
+      const size = [image.width, image.height].map((side) => Math.max(1, Math.round(side * by)));
+      for (const as of DRAWN_AS) {
+        const drawn = await image.draw(...size, ...as);
+        if (drawn?.size <= PICTURES.bytes) return dataUrl(drawn, drawn.type);
+      }
+    }
+    throw new Error("This image cannot be read.");
+  }
+
+  // The files of a paste or a drop. A browser can give them twice, or in the
+  // second of these alone.
+  function filesOf(data) {
+    const items = [...(data?.items || [])].filter((item) => item.kind === "file").map((item) => item.getAsFile()).filter(Boolean);
+    return items.length ? items : [...(data?.files || [])];
+  }
+
   // The panel of the session on screen. `app` is what it needs of the window:
   // the session, the Replay tabs, what is selected, and menus.
   function createController(app) {
@@ -141,7 +181,8 @@
     const panel = $("agentPanel"), toggle = $("agentToggle"), log = $("agentLog"), text = $("agentText");
     const start = $("agentStart"), working = $("agentWorking"), next = $("agentNext"), about = $("agentAbout"), end = $("agentEnd");
     const asks = text.placeholder;
-    const items = new Map(), drafts = new Map();
+    // What is in the field of each session: its words, and its pictures.
+    const items = new Map(), drafts = new Map(), pictures = new Map();
     // What the person wrote and the agent has not come to.
     let unread = [];
     let session = null, conversation = null, mode = "ask", choice = null, busy = false;
@@ -284,7 +325,22 @@
       code: (text) => make("div", "agent-code", [make("pre", "", text), copyButton(text)]),
     };
 
-    const written = ({ about, text }) => [...(about ? [make("span", "agent-about", about)] : []), make("span", "", text)];
+    // Small, and large with a click.
+    function picture(source, at) {
+      const name = "Image " + (at + 1), image = make("img");
+      image.src = source;
+      image.alt = "";
+      const node = button("agent-image", "", () => app.showImage(source, name));
+      node.setAttribute("aria-label", name);
+      node.append(image);
+      return node;
+    }
+    const pictureUrl = (id) => `/api/agent/picture/${id}?session_id=${session}`;
+    const written = ({ about, text, pictures = [] }) => [
+      ...(about ? [make("span", "agent-about", about)] : []),
+      ...(pictures.length ? [make("div", "agent-images", pictures.map((id, at) => picture(pictureUrl(id), at)))] : []),
+      make("span", "", text),
+    ];
 
     function draw(entry) {
       const { item, node } = entry;
@@ -356,10 +412,17 @@
 
     // The last message once more, about the request it was about and not the one
     // on screen now. What was said names that by its label alone.
-    function tryAgain() {
-      const { text: words, about: label } = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you").pop();
+    async function tryAgain() {
+      const { text: words, about: label, pictures: ids = [] } = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you").pop();
       const [, kind, number] = label?.match(/^(#|Replay )(\d+)/) || [];
-      return say(words, kind ? { label, [kind === "#" ? "request" : "tab"]: Number(number) } : null);
+      const again = ids.map(async (id) => {
+        const response = await app.request(pictureUrl(id));
+        if (!response.ok) throw new Error("An image of this message could not be read.");
+        const blob = await response.blob();
+        return { url: await dataUrl(blob, blob.type) };
+      });
+      const at = kind ? { label, [kind === "#" ? "request" : "tab"]: Number(number) } : null;
+      return Promise.all(again).then((shown) => say(words, at, shown)).catch(app.fail);
     }
 
     function drawTime() {
@@ -380,7 +443,6 @@
       text.placeholder = waiting ? "Say what to do instead" : asks;
       next.classList.toggle("hidden", busy || !(failed || hasSent()));
       start.classList.toggle("hidden", items.size > 0);
-      $("agentMore").classList.toggle("hidden", !items.size && !previous);
       log.setAttribute("aria-busy", String(busy));
       $("agentMode").textContent = MODES.find(([key]) => key === mode)[1];
       $("agentMode").classList.toggle("is-unasked", mode === "never");
@@ -394,7 +456,7 @@
 
     // What is typed goes to it while it works too. With nothing typed the
     // button stops it.
-    const stops = () => busy && !text.value.trim();
+    const stops = () => busy && !text.value.trim() && !held().length;
     function drawSend() {
       const send = $("agentSend");
       send.classList.toggle("is-stop", stops());
@@ -488,7 +550,7 @@
       mode = "ask";
       busy = previous = false;
       clear();
-      fit();
+      drawHeld();
       render();
       drawEnd();
       point();
@@ -619,9 +681,8 @@
     }
 
     // The field takes its height from the conversation, whose end stays in view.
-    function fit() {
+    function fit(follow = atEnd()) {
       if (!text.value) wrote.delete(session);
-      const follow = atEnd();
       text.style.height = "auto";
       text.style.height = Math.min(text.scrollHeight, 160) + "px";
       if (follow) toEnd();
@@ -643,9 +704,55 @@
       return true;
     }
 
-    async function say(words, at = pointed) {
+    const held = (of = session) => pictures.get(of) || [];
+    function hold(of, now) {
+      pictures.set(of, now);
+      if (of === session) drawHeld();
+    }
+
+    function drawHeld() {
+      const now = held(), row = $("agentImages"), follow = atEnd();
+      row.replaceChildren(...now.map((each, at) => {
+        const remove = button("", "×", () => {
+          hold(session, held().filter((other) => other !== each));
+          text.focus();
+        });
+        remove.title = "Remove image " + (at + 1);
+        remove.setAttribute("aria-label", remove.title);
+        // Its place is there while it is read.
+        return make("span", "", [...(each.url ? [picture(each.url, at)] : []), remove]);
+      }));
+      row.classList.toggle("hidden", !now.length);
+      fit(follow);
+    }
+
+    function add(files) {
+      const of = session, room = PICTURES.most - held().length;
+      if (files.length > room) app.fail(new Error(`A message takes ${PICTURES.most} images at most.`));
+      const more = files.slice(0, room).map((file) => {
+        const each = {};
+        each.ready = fitImage(file, app.openImage).then((url) => {
+          each.url = url;
+          hold(of, held(of));
+        }).catch((error) => {
+          hold(of, held(of).filter((other) => other !== each));
+          app.fail(error);
+        });
+        return each;
+      });
+      hold(of, [...held(), ...more]);
+    }
+
+    // What is in the field. An Enter can come before a picture is read.
+    async function sayField() {
+      const of = session;
+      await Promise.all(held().map((each) => each.ready));
+      if (of === session) say(text.value, pointed, held());
+    }
+
+    async function say(words, at = pointed, shown = []) {
       const owner = session;
-      if (!words.trim() || sending || !owner) return;
+      if (!(words.trim() || shown.length) || sending || !owner) return;
       sending = true;
       try {
         // The agent reads the tab as it was saved.
@@ -654,8 +761,10 @@
           text: words,
           about: at ? { label: at.label, request: at.request, tab: at.tab } : undefined,
           // The words of a button are English, whatever the person speaks.
-          language: BUTTONS.some((each) => words.includes(each)) ? app.language : undefined,
+          language: !words.trim() || BUTTONS.some((each) => words.includes(each)) ? app.language : undefined,
+          pictures: shown.length ? shown.map(({ url }) => url.split(",")[1]) : undefined,
         });
+        hold(owner, held(owner).filter((each) => !shown.includes(each)));
         if (owner === session) {
           if (text.value === words) { text.value = ""; fit(); }
           // A second click would say it twice.
@@ -695,7 +804,7 @@
     const moreMenu = () => [{ rows: [
       ...(items.size ? [{ label: "New conversation", pick: () => tell("new") }] : []),
       ...(previous ? [{ label: "Previous conversation", pick: () => tell("previous") }] : []),
-    ] }];
+    ] }, { rows: [{ label: "Add image", pick: () => $("agentImageFile").click() }] }].filter(({ rows }) => rows.length);
     for (const [id, sections] of [["agentMode", modeMenu], ["agentMore", moreMenu], ["agentEffort", effortMenu]]) {
       $(id).addEventListener("click", (event) => {
         // The document closes a menu on any click that reaches it.
@@ -721,8 +830,33 @@
     $("agentForm").addEventListener("submit", (event) => {
       event.preventDefault();
       if (stops()) tell("stop");
-      else say(text.value);
+      else sayField();
     });
+    $("agentImageFile").addEventListener("change", () => {
+      add([...$("agentImageFile").files]);
+      // The same file can be chosen again.
+      $("agentImageFile").value = "";
+      text.focus();
+    });
+    // Words are pasted as ever, also those that come with a file that is none.
+    panel.addEventListener("paste", (event) => {
+      const files = filesOf(event.clipboardData);
+      if (!files.some((file) => file.type.startsWith("image/"))) return;
+      event.preventDefault();
+      add(files);
+    });
+    // A file that is dropped beside the panel would open in the place of
+    // Sniper. An editor takes one as its text.
+    for (const kind of ["dragover", "drop"]) {
+      document.addEventListener(kind, (event) => {
+        const { target, dataTransfer: data } = event;
+        const here = !!target?.closest?.("#agentPanel");
+        if (![...(data?.types || [])].includes("Files") || !here && target?.closest?.("input, textarea, [contenteditable]")) return;
+        event.preventDefault();
+        data.dropEffect = here ? "copy" : "none";
+        if (here && kind === "drop") add(filesOf(data));
+      });
+    }
     log.addEventListener("scroll", drawEnd);
     end.addEventListener("click", () => {
       const card = waitingCard();
@@ -731,13 +865,13 @@
       // It goes out of sight, and the keys that answer the card are the field's.
       text.focus({ preventScroll: true });
     });
-    text.addEventListener("input", fit);
+    text.addEventListener("input", () => fit());
     text.addEventListener("keydown", (event) => {
       // An Enter that ends a composition belongs to it, and WebKit reports it
       // after the composition is over, as key code 229.
       if (event.isComposing || event.keyCode === 229) return;
       const enter = event.key === "Enter" && !event.shiftKey, escape = event.key === "Escape";
-      const card = !text.value && waitingCard();
+      const card = !text.value && !held().length && waitingCard();
       if (card && (enter || escape)) {
         event.preventDefault();
         if (event.repeat || card.answering) return;
@@ -754,7 +888,7 @@
       if (!enter) return;
       event.preventDefault();
       // One held down on a line of an empty conversation goes on in the field.
-      if (!event.repeat) say(text.value);
+      if (!event.repeat) sayField();
     });
     next.append(...NEXT.map((words) => button("", words, () => say(words))), again);
     // A selection changes by a click or a key, wherever it is made; this runs
@@ -787,7 +921,7 @@
     };
   }
 
-  const api = { createController, prose };
+  const api = { createController, fitImage, prose };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperAgent = api;
 })(typeof window === "undefined" ? globalThis : window);
