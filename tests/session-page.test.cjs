@@ -331,6 +331,9 @@ test("the page keeps its tabs in place while a long list scrolls under them", ()
   assert.match(rule(".session-page"), /display: flex;[^}]*flex-direction: column;/);
   assert.match(rule(".session-page > .sub-tabs"), /flex: 0 0 auto;/);
   assert.match(rule(".session-page > .dashboard-shell"), /flex: 1 1 auto;[^}]*height: auto;/);
+  // Its card clips, so a view with less room than it needs has to grow: the
+  // list and the selected session were out of reach in a small window.
+  assert.match(rule(".dashboard-shell"), /grid-template-rows: minmax\(min-content, 1fr\);/);
   assert.match(css, /#sessionPageButton\[aria-pressed="true"\]\s*\{[^}]*color: var\(--point\);/);
 });
 

@@ -2461,10 +2461,22 @@ summary {
    as one page, rather than squeezing the table between the others. */
 .dashboard-shell {
   display: grid;
-  grid-template-rows: minmax(100%, auto);
+  grid-template-rows: minmax(min-content, 1fr);
   gap: 12px;
   padding: 12px;
   overflow: auto;
+}
+
+/* The table scrolls by itself, but not below a few rows: with less room the
+   view grows and scrolls as one. */
+#sessionAllPanel:not(.hidden) {
+  display: flex;
+  flex-direction: column;
+}
+
+#sessionAllPanel > .history-table-shell {
+  flex: 1 0 180px;
+  max-height: max-content;
 }
 
 .proxy-shell {
@@ -5653,6 +5665,12 @@ body.pane-resizing-y {
 
 .split-panel-tight {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+/* In the smallest window the agent's panel and the session list leave 350px. */
+#interceptPanel > .split-panel {
+  grid-template-columns: minmax(230px, 0.92fr) minmax(250px, 1.08fr);
+  overflow-x: auto;
 }
 
 .websocket-workbench {
@@ -10752,12 +10770,13 @@ button.utility-button.replay-tab-add {
   height: 100%;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(290px, 340px) minmax(0, 1fr);
+  grid-template-columns: minmax(290px, 340px) minmax(340px, 1fr);
   /* Jobs take the room they need, up to a little over a quarter. */
   grid-template-rows: fit-content(28%) minmax(0, 1fr);
   gap: 12px;
   padding: 12px;
-  overflow: hidden;
+  /* Beside the agent panel the endpoints can lie past the edge. */
+  overflow: auto hidden;
   background: var(--shell);
 }
 .recon-shell .panel-card { min-width: 0; min-height: 0; }
@@ -10833,7 +10852,7 @@ button.utility-button.replay-tab-add {
 .recon-evidence-item + .recon-evidence-item { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 8px; }
 .recon-pagination { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--text-dim); }
 @media (max-width: 1200px) {
-  .recon-shell { grid-template-columns: minmax(255px, 290px) minmax(0, 1fr); }
+  .recon-shell { grid-template-columns: minmax(255px, 290px) minmax(340px, 1fr); }
   .recon-results { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(150px, 1fr) minmax(120px, 35%); }
   .recon-detail { border-left: 0; border-top: 1px solid var(--line); }
   .list-detail-resizer { display: none; }

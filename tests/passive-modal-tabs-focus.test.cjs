@@ -353,6 +353,30 @@ test("tab indicator follows active-class changes and strip resize geometry", () 
   assertIndicatorPosition(f.appended[0], f.strip.active);
 });
 
+// Beside the agent panel the last tabs of Capture lie past the edge, and the
+// agent can open one of them.
+test("a strip too narrow for its tabs scrolls to the one that opens", () => {
+  const f = indicatorFixture();
+  Object.assign(f.strip, { clientWidth: 400, scrollLeft: 0 });
+  f.context.wireTabIndicator(f.strip);
+  assert.equal(f.strip.scrollLeft, 0);
+  const first = f.strip.active, last = { offsetLeft: 480, offsetTop: 1, offsetWidth: 90, offsetHeight: 28 };
+  f.strip.active = last;
+  f.mutationObservers[0].callback();
+  assert.equal(f.strip.scrollLeft, 170);
+  // Where the person scrolls it, it stays while the same tab is open.
+  f.strip.scrollLeft = 0;
+  f.mutationObservers[0].callback();
+  assert.equal(f.strip.scrollLeft, 0);
+  // A strip that gets narrower shows the open tab again.
+  f.strip.clientWidth = 300;
+  f.resizeObservers[0].callback();
+  assert.equal(f.strip.scrollLeft, 270);
+  f.strip.active = first;
+  f.mutationObservers[0].callback();
+  assert.equal(f.strip.scrollLeft, 35);
+});
+
 for (const reason of ["hidden strip", "no active tab"]) {
   test(`tab indicator hides for ${reason} and is placed again when usable`, () => {
     const f = indicatorFixture(); f.context.wireTabIndicator(f.strip);

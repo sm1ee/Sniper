@@ -26778,7 +26778,7 @@ function wireTabIndicator(strip) {
   indicator.setAttribute("aria-hidden", "true");
   strip.appendChild(indicator);
 
-  let placed = false;
+  let placed = false, shown = null;
   const place = () => {
     // A strip may name its own active class; Tools' decoder library uses "on".
     const active = strip.querySelector(strip.dataset.tabActive || ".active");
@@ -26800,6 +26800,13 @@ function wireTabIndicator(strip) {
       indicator.style.transition = "";
       placed = true;
     }
+    // A strip too narrow for its tabs scrolls. Once for each tab, so it stays
+    // where the person scrolls it.
+    if (active === shown) return;
+    shown = active;
+    const left = active.offsetLeft, right = left + active.offsetWidth;
+    if (left < strip.scrollLeft) strip.scrollLeft = left;
+    else if (right > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right - strip.clientWidth;
   };
 
   // Only class changes; the writes above touch style, so this cannot loop.
@@ -26810,7 +26817,10 @@ function wireTabIndicator(strip) {
   });
   // Covers the strip being shown, the window resizing, the operator changing
   // the base text size, and tabs that narrow to fit.
-  const resizes = new ResizeObserver(place);
+  const resizes = new ResizeObserver(() => {
+    shown = null;
+    place();
+  });
   for (const element of [strip, ...strip.children]) if (element !== indicator) resizes.observe(element);
   place();
 }
