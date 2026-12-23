@@ -217,7 +217,12 @@ pub fn install_cli_path() -> Result<CliPathInstall, String> {
     {
         let home = home_dir()?;
         let _profile_lock = lock_profiles(&home)?;
-        install_macos(&directory, &shell_targets()?, macos_search_dirs())
+        let mut result = install_macos(&directory, &shell_targets()?, macos_search_dirs())?;
+        if let Some(unread) = unread_by(&login_shell(), &directory) {
+            result.message = format!("{} {unread}", result.message);
+            result.warnings.push(unread);
+        }
+        Ok(result)
     }
 }
 
@@ -270,10 +275,56 @@ fn shell_targets() -> Result<Vec<PathBuf>, String> {
     let zsh_dir = env::var_os("ZDOTDIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+        .or_else(|| zsh_dir_from_startup(&home))
         .unwrap_or_else(|| home.clone());
     if !zsh_dir.is_absolute() {
         return Err("ZDOTDIR must be an absolute directory for automatic PATH setup.".to_string());
     }
+    Ok(profile_files(&home, &zsh_dir, &login_shell()))
+}
+
+/// The login shell's name, such as zsh. launchd gives SHELL to an app too.
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn login_shell() -> String {
+    env::var_os("SHELL")
+        .as_deref()
+        .and_then(|shell| Path::new(shell).file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// ZDOTDIR as .zshenv sets it. An app opened from Finder does not have it, and
+/// the .zshrc in the home folder is then one that zsh never reads. zsh reads
+/// .zshenv, and nothing else of the person, for a command.
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn zsh_dir_from_startup(home: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    const MARK: &[u8] = b"SNIPER-ZDOTDIR=";
+    let mut zsh = std::process::Command::new("/bin/zsh")
+        .args(["-c", "print -rn -- \"SNIPER-ZDOTDIR=$ZDOTDIR\""])
+        .env("HOME", home)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while zsh.try_wait().ok()?.is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = zsh.kill();
+            let _ = zsh.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let output = zsh.wait_with_output().ok()?.stdout;
+    let at = output.windows(MARK.len()).rposition(|part| part == MARK)?;
+    let value = output[at + MARK.len()..].to_vec();
+    (!value.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(value)))
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn profile_files(home: &Path, zsh_dir: &Path, shell: &str) -> Vec<PathBuf> {
     let mut targets = vec![zsh_dir.join(".zshrc")];
     for name in [".bash_profile", ".bashrc"] {
         let target = home.join(name);
@@ -281,7 +332,27 @@ fn shell_targets() -> Result<Vec<PathBuf>, String> {
             targets.push(target);
         }
     }
-    Ok(targets)
+    // A bash login reads the first of these alone, so a new .bash_profile would
+    // hide the others.
+    if shell == "bash" && !targets.contains(&home.join(".bash_profile")) {
+        let read = [".bash_login", ".profile"]
+            .map(|name| home.join(name))
+            .into_iter()
+            .find(|path| path.exists());
+        targets.push(read.unwrap_or_else(|| home.join(".bash_profile")));
+    }
+    targets
+}
+
+/// What to say when the login shell reads none of the files above.
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn unread_by(shell: &str, directory: &Path) -> Option<String> {
+    (!matches!(shell, "" | "zsh" | "bash" | "sh")).then(|| {
+        format!(
+            "{shell} does not read these files. Add {} to its PATH.",
+            directory.display()
+        )
+    })
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
@@ -974,6 +1045,40 @@ mod tests {
         assert_eq!(updated.matches("# Added by Sniper.app").count(), 1);
         assert!(!updated.contains("first.app"));
         assert!(updated.contains("next.app"));
+    }
+
+    // An app opened from Finder has no ZDOTDIR, so the line went into a .zshrc
+    // that this person's zsh never reads, and was called registered.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_files_are_those_the_login_shell_reads() {
+        let root = TempRoot::new();
+        let home = &root.0;
+        assert_eq!(zsh_dir_from_startup(home), None);
+        std::fs::write(
+            home.join(".zshenv"),
+            "echo hello\nexport ZDOTDIR=\"$HOME/my zsh\"\n",
+        )
+        .unwrap();
+        assert_eq!(zsh_dir_from_startup(home), Some(home.join("my zsh")));
+
+        let names = |shell| {
+            profile_files(home, home, shell)
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("zsh"), [".zshrc"]);
+        assert_eq!(names("bash"), [".zshrc", ".bash_profile"]);
+        std::fs::write(home.join(".profile"), "").unwrap();
+        assert_eq!(names("bash"), [".zshrc", ".profile"]);
+        std::fs::write(home.join(".bash_profile"), "").unwrap();
+        assert_eq!(names("bash"), [".zshrc", ".bash_profile"]);
+
+        assert_eq!(unread_by("zsh", home), None);
+        assert!(unread_by("fish", home)
+            .unwrap()
+            .starts_with("fish does not read"));
     }
 
     #[test]
