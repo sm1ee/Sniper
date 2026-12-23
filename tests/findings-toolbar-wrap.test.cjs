@@ -40,7 +40,7 @@ test("Findings toolbar and both groups wrap without automatic content-width floo
 test("Findings fields fit a narrow group while retaining a usable preferred search width", () => {
   assert.equal(search.flex, "1 1 160px");
   assert.equal(search["min-width"], "0");
-  assert.equal(search["max-width"], "220px");
+  assert.equal(search["max-width"], undefined, "it takes the free width, as in HTTP");
   assert.equal(select["min-width"], "0");
   assert.equal(select["max-width"], "100%", "long custom categories cannot widen the group");
 });
@@ -112,7 +112,7 @@ test("synthetic oversized custom categories are bounded before subsequent filter
 });
 
 const ids = [
-  "findingsFilterSeverity", "findingsFilterCategory", "findingsFilterSearch",
+  "findingsFilterSearch", "findingsFilterSeverity", "findingsFilterCategory",
   "findingsInScopeOnly", "findingsHistoryToggle", "scannerQuickToggle", "findingsSettingsButton",
   "findingsRescanButton", "findingsClearButton",
 ];

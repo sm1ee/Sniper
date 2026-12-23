@@ -7097,7 +7097,6 @@ button.utility-button.replay-tab-add {
   outline: none;
   flex: 1 1 160px;
   min-width: 0;
-  max-width: 220px;
 }
 
 .findings-filter-input:focus {

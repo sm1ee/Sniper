@@ -740,6 +740,7 @@
             <div class="findings-toolbar">
               <!-- Filter controls -->
               <div class="findings-filter-bar">
+                <input id="findingsFilterSearch" class="findings-filter-input" type="text" placeholder="Search" aria-label="Search findings" />
                 <select id="findingsFilterSeverity" class="findings-filter-select" aria-label="Filter findings by severity">
                   <option value="">All severities</option>
                   <option value="critical">Critical</option>
@@ -762,7 +763,6 @@
                   <option value="auth">Authentication</option>
                   <option value="known_cve">Known vulnerabilities</option>
                 </select>
-                <input id="findingsFilterSearch" class="findings-filter-input" type="text" placeholder="Search" aria-label="Search findings" />
               </div>
               <div class="findings-toolbar-actions">
                 <button class="scope-pill" id="findingsInScopeOnly" type="button" aria-pressed="false" title="Show only in-scope findings">In scope</button>
@@ -2377,7 +2377,7 @@
                 <input id="displayRenderResourcesInput" type="checkbox" />
                 <span>Load images, styles and fonts</span>
               </label>
-              <p class="modal-copy">Fetches external images, styles, and fonts through Sniper (not logged in HTTP history). Scripts never run.</p>
+              <p class="modal-copy">Fetched through Sniper and not listed in HTTP. Scripts never run.</p>
             </section>
             <section class="filter-group">
               <h3>Findings in HTTP</h3>
@@ -2394,7 +2394,6 @@
                   <option value="none">No color</option>
                 </select>
               </label>
-              <p class="modal-copy">Highlights rows with passive findings unless manually tagged.</p>
             </section>
           </div>
           <div class="settings-panel-plain" id="settingsShortcutsPanel" data-settings-panel="shortcuts" role="tabpanel" aria-labelledby="settingsShortcutsTab" tabindex="0">

@@ -10814,8 +10814,8 @@ function renderDashboard({ selectedRow = null } = {}) {
   els.dashboardTiles.innerHTML = sessionCount ? [
     tile("On disk", formatSize(totals.bytes), `${sessionCount} session${sessionCount === 1 ? "" : "s"}`),
     tile("Requests", totals.requests.toLocaleString(),
-      [totals.websockets ? `and ${totals.websockets.toLocaleString()} WebSocket session${totals.websockets === 1 ? "" : "s"}` : "",
-        totals.tcp || totals.tcpUnknown ? `${totals.tcp.toLocaleString()}${totals.tcpUnknown ? "+" : ""} TCP connections${totals.tcpUnknown ? " · some unavailable" : ""}` : ""].filter(Boolean).join(" · ")),
+      [totals.websockets ? `${totals.websockets.toLocaleString()} WebSocket` : "",
+        totals.tcp || totals.tcpUnknown ? `${totals.tcp.toLocaleString()}${totals.tcpUnknown ? "+" : ""} TCP${totals.tcpUnknown ? " · some unavailable" : ""}` : ""].filter(Boolean).join(" · ")),
     tile("Findings", findingTotal.toLocaleString(), severityLine(totals.findings)),
     tile("Last HTTP capture", totals.latest ? escapeHtml(formatTimestamp(totals.latest.at)) : "None yet",
       totals.latest ? escapeHtml(totals.latest.name) : ""),
