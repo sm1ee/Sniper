@@ -281,6 +281,9 @@ pub enum What {
         url: String,
         /// Every host that "don't ask again" is about.
         host: String,
+        /// The name of the saved sign-in it carries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sign_in: Option<String>,
         state: AskState,
     },
     /// A change that waits for the person, or did. Its requests are many, or
@@ -821,6 +824,7 @@ impl Agents {
         token: &str,
         tab_id: String,
         request: Outgoing,
+        sign_in: Option<String>,
         scope: &(Vec<String>, Vec<String>),
     ) -> Result<Uuid, String> {
         let decide = |conversation: &Conversation| conversation.decide(&request, scope);
@@ -829,6 +833,7 @@ impl Agents {
             method: request.method.clone(),
             url: request.url.clone(),
             host: request.hosts.join(", "),
+            sign_in,
             state: AskState::Waiting,
         };
         self.settle_or_ask(token, decide, card, request.hosts.clone())
@@ -1149,7 +1154,7 @@ mod tests {
         let mut changed = agents.subscribe();
         let task = tokio::spawn(async move {
             task_agents
-                .ask(&token, "tab".to_string(), request, &scope)
+                .ask(&token, "tab".to_string(), request, None, &scope)
                 .await
         });
         loop {
@@ -1426,7 +1431,7 @@ mod tests {
         // What the mode allowed, and no longer does, needs the person.
         agents.set_mode(session, Mode::Scope);
         let grant = agents
-            .ask(&token, "tab".to_string(), get.clone(), &set)
+            .ask(&token, "tab".to_string(), get.clone(), None, &set)
             .await
             .unwrap();
         agents.set_mode(session, Mode::Ask);
@@ -1513,7 +1518,11 @@ mod tests {
         let ask = || {
             let (agents, token) = (agents.clone(), token.clone());
             let (get, unset) = (get.clone(), unset.clone());
-            tokio::spawn(async move { agents.ask(&token, "tab".to_string(), get, &unset).await })
+            tokio::spawn(async move {
+                agents
+                    .ask(&token, "tab".to_string(), get, None, &unset)
+                    .await
+            })
         };
         let (first, second) = (ask(), ask());
         while items(&agents, session).len() < 2 {

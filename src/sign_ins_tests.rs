@@ -700,3 +700,39 @@ async fn an_answer_an_error_and_the_event_log_have_no_value() {
         .await;
     assert!(request_of(&text).headers.is_empty());
 }
+
+#[tokio::test]
+async fn a_saved_value_strays_only_where_no_client_sends_it() {
+    let app = App::new();
+    let session = app.session("One").await;
+    let shop = "https://shop.example.com";
+    let mine = row("https://shop.example.com/me", &[("cookie", A)], 200, &[]);
+    app.save(&session, "user A", mine).await.unwrap();
+    let sign_ins = &app.state.sign_ins;
+    let check = |cookie: &'static str, place: &'static str| {
+        let session = session.clone();
+        async move {
+            let sent = headers(&[("Cookie", cookie)]);
+            sign_ins.check(&sent, place, &session.store).await
+        }
+    };
+
+    check(A, shop).await.unwrap();
+    let api = "https://api.example.com";
+    let why =
+        "user A was not saved for https://api.example.com, only for https://shop.example.com.";
+    assert_eq!(check(A, api).await.unwrap_err(), why);
+    // Beside others too, and not one that no name has.
+    let among = "theme=dark; sid=3f9a8b7c6d5e4f3a2b1c; x=1";
+    assert_eq!(check(among, api).await.unwrap_err(), why);
+    check(B, api).await.unwrap();
+
+    // Sniper's own request there is no sign that it belongs there.
+    let mut own = row("https://api.example.com/me", &[("cookie", A)], 200, &[]);
+    own.notes.push(REPLAY_NOTE.to_string());
+    session.store.insert(own).await;
+    assert_eq!(check(A, api).await.unwrap_err(), why);
+    let client = row("https://api.example.com/me", &[("cookie", A)], 200, &[]);
+    session.store.insert(client).await;
+    check(A, api).await.unwrap();
+}

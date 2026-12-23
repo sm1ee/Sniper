@@ -20,7 +20,8 @@ use sniper::{
     browser::drive,
     model::MessageRecord,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
-    service_map_auth::{mask, signs_in},
+    service_map_auth::mask,
+    sign_ins,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -227,7 +228,11 @@ fn tool_list() -> Vec<Value> {
                         Where you want a hidden value back, write what stands for it.",
                 },
                 "body": text("The new body. Content-Length follows it."),
-                "sign_in_from": number("Use the cookies and sign-in headers of this captured request instead."),
+                "sign_in_from": {
+                    "type": ["integer", "string"],
+                    "description": "Use the cookies and sign-in headers of this captured request instead, or of a sign-in \
+                        the person saved, by its name. A name goes only to the hosts it was saved for: action sign_in.list has them.",
+                },
             }),
             &[],
         ),
@@ -509,7 +514,15 @@ struct ReplayOpen {
     #[serde(default)]
     headers: BTreeMap<String, Option<HeaderTexts>>,
     body: Option<String>,
-    sign_in_from: Option<u64>,
+    sign_in_from: Option<SignInFrom>,
+}
+
+/// A captured request by its number, or a saved sign-in by its name.
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "a sign-in is the number of a request or a name")]
+enum SignInFrom {
+    Request(u64),
+    Name(String),
 }
 
 /// What the agent writes for one header: a request can have it several times.
@@ -1269,10 +1282,6 @@ impl Tools {
         if sources.iter().filter(|given| **given).count() > 1 {
             bail!("give one of `from`, `from_tab` and `tab`");
         }
-        let sign_in = match open.sign_in_from {
-            Some(number) => Some(self.record(number).await?),
-            None => None,
-        };
         let _still = match open.tab {
             Some(_) => Some(self.sending.lock().await),
             None => None,
@@ -1314,22 +1323,24 @@ impl Tools {
             };
             (nothing, None)
         };
-        change(&mut request, &open, sign_in.as_ref(), &self.secrets)?;
+        let sign_in = match &open.sign_in_from {
+            Some(SignInFrom::Request(number)) => {
+                let record = self.record(*number).await?;
+                Some(sign_ins::of(&record.request.headers))
+            }
+            Some(SignInFrom::Name(name)) => {
+                Some(self.saved_sign_in(name, &request, &tab, &open).await?)
+            }
+            None => None,
+        };
+        change(&mut request, &open, sign_in.as_deref(), &self.secrets)?;
         if request.host.is_empty() {
             bail!("give an absolute `url`, or a request to start from");
         }
         tab.request_text = build_editable_raw_request_with_version(&request, version.as_deref());
         // As the send will read it, so what does not parse is said now.
         let parsed = parse_editable_raw_request_with_version(&tab.request_text, Some(&request))?;
-        // Nothing but a whole URL moves the request, also one that names the
-        // `Host` of a tab that goes elsewhere.
-        let whole = open.url.as_deref().map(str::trim);
-        if tab.target_host.is_empty() || whole.is_some_and(is_absolute_http_url) {
-            let target = normalize_target_inputs(None, None, None, Some(&request))?;
-            tab.target_scheme = target.scheme;
-            tab.target_host = target.host;
-            tab.target_port = target.port;
-        }
+        aim(&mut tab, &open, &request)?;
         tab.http_version_mode = parsed.http_version.unwrap_or_default();
         tab.base_request = Some(request.clone());
         tab.custom_label = open
@@ -1381,6 +1392,34 @@ impl Tools {
             tab.target_port,
             self.request_text(&parsed.request, 0).await?
         ))
+    }
+
+    /// The headers of a saved sign-in. The server gives them for the place the
+    /// request will go to, and for no other.
+    async fn saved_sign_in(
+        &self,
+        name: &str,
+        request: &EditableRequest,
+        tab: &ReplayTabState,
+        open: &ReplayOpen,
+    ) -> Result<Vec<HeaderRecord>> {
+        #[derive(Deserialize)]
+        struct Put {
+            request: EditableRequest,
+        }
+        let (mut request, mut tab) = (request.clone(), tab.clone());
+        let only_url = ReplayOpen {
+            url: open.url.clone(),
+            ..Default::default()
+        };
+        change(&mut request, &only_url, None, &self.secrets)?;
+        aim(&mut tab, open, &request)?;
+        request.headers.clear();
+        request.body.clear();
+        let target = replay_send_target_for_tab(&tab, &request)?;
+        let asked = json!({ "name": name, "request": request, "target": target });
+        let put: Put = self.api.post_json("/api/sign-ins/put", &asked).await?;
+        Ok(put.request.headers)
     }
 
     async fn replay_send(&self, send: ReplaySend) -> Result<String> {
@@ -1923,12 +1962,25 @@ fn restored(
     )
 }
 
+/// Sets where a tab goes. Nothing but a whole URL moves a request, also one
+/// that names the `Host` of a tab that goes elsewhere.
+fn aim(tab: &mut ReplayTabState, open: &ReplayOpen, request: &EditableRequest) -> Result<()> {
+    let whole = open.url.as_deref().map(str::trim);
+    if tab.target_host.is_empty() || whole.is_some_and(is_absolute_http_url) {
+        let target = normalize_target_inputs(None, None, None, Some(request))?;
+        tab.target_scheme = target.scheme;
+        tab.target_host = target.host;
+        tab.target_port = target.port;
+    }
+    Ok(())
+}
+
 /// Makes the changes the agent named. The rest of the request stays as it is,
 /// the values it was not shown included.
 fn change(
     request: &mut EditableRequest,
     open: &ReplayOpen,
-    sign_in: Option<&TransactionRecord>,
+    sign_in: Option<&[HeaderRecord]>,
     secrets: &Mutex<Secrets>,
 ) -> Result<()> {
     let stand_in = |value: &str| secrets.lock().unwrap().stand_in(value);
@@ -1992,16 +2044,8 @@ fn change(
             named(&mut request.headers, "Content-Length", vec![length]);
         }
     }
-    if let Some(from) = sign_in {
-        request
-            .headers
-            .retain(|header| !signs_in(&header.name, &header.value));
-        let theirs = from.request.headers.iter();
-        request.headers.extend(
-            theirs
-                .filter(|header| signs_in(&header.name, &header.value))
-                .cloned(),
-        );
+    if let Some(sign_in) = sign_in {
+        sign_ins::put(&mut request.headers, sign_in);
     }
     let had = request.headers.clone();
     for (name, texts) in &open.headers {

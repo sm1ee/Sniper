@@ -154,6 +154,16 @@ test("the stream of a session starts again without lines twice", () => {
   assert.equal(f.shown().length, 3);
 });
 
+test("a card says as whom the request goes, until the person edits it", () => {
+  const f = fixture();
+  f.app.tabs.t1 = { text: "GET /a HTTP/1.1\nCookie: s=1", origin: "http://example.com" };
+  f.say([card("waiting", { sign_in: "user B" })]);
+  assert.match(f.shown()[0], /^Send this request to http:\/\/example\.com as user B\?/);
+  f.app.tabs.t1.text = "GET /a HTTP/1.1";
+  f.controller.tabsChanged();
+  assert.match(f.shown()[0], /^Send this request to http:\/\/example\.com\?/);
+});
+
 const make = (tag, className, content) => {
   const node = new Node(tag);
   if (Array.isArray(content)) node.append(...content); else node.textContent = content || "";

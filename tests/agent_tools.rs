@@ -1154,6 +1154,104 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
     );
 }
 
+// A name can be of another session, whose History the agent does not have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_name_signs_a_request_in_only_where_it_was_saved_for() {
+    let theirs = "5d2e8f0a1b3c4d6e7f8091a2b3c4d5e6";
+    let fixture = Fixture::start().await;
+    let made = json!({ "name": "Other", "activate": false });
+    let made = fixture.post("/api/sessions", &made).await;
+    let made: Value = made.json().await.unwrap();
+    let other = made["id"].as_str().unwrap().to_string();
+    let request = json!({
+        "session_id": other,
+        "request": {
+            "scheme": "http", "host": fixture.shop, "method": "GET", "path": "/orders/7",
+            "headers": [{ "name": "Host", "value": fixture.shop },
+                { "name": "Cookie", "value": format!("session={theirs}") }],
+        },
+    });
+    let sent = fixture.post("/api/replay/send", &request).await;
+    assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
+    let save = json!({ "session_id": other, "request": "1", "name": "user B" });
+    let saved = fixture.post("/api/sign-ins", &save).await;
+    assert!(
+        saved.status().is_success(),
+        "{}",
+        saved.text().await.unwrap()
+    );
+
+    // Nothing in this session signs in with it, and a body has it.
+    let host = json!([{ "name": "Host", "value": fixture.shop }]);
+    fixture
+        .capture_with(&format!("/orders/{theirs}"), host)
+        .await;
+
+    let (tools, _messages) = fixture.agent();
+    let open = |arguments| tools.call("replay_open", arguments);
+    let hidden = |answer: Result<String, String>| {
+        let text = format!("{answer:?}");
+        assert!(!text.contains(theirs), "{text}");
+        answer
+    };
+    let read = tools.call("request_read", json!({ "request": 1 })).await;
+    let read = hidden(read).unwrap();
+    assert!(read.contains(&format!("order {HIDDEN}")), "{read}");
+    let list = tools
+        .call("action", json!({ "operation": "sign_in.list" }))
+        .await;
+    let list = hidden(list).unwrap();
+    assert!(
+        list.contains("user B") && list.contains(&fixture.shop),
+        "{list}"
+    );
+
+    let url = format!("http://{}/me", fixture.shop);
+    let as_them = json!({ "label": "As B", "url": url, "sign_in_from": "user B" });
+    let opened = hidden(open(as_them).await).unwrap();
+    assert!(opened.contains(&format!("session={HIDDEN}")), "{opened}");
+    let tab = fixture.tab(1).await;
+    let text = tab["request_text"].as_str().unwrap();
+    assert!(text.contains(&format!("session={theirs}")), "{text}");
+    // The answer has it in its body, where no header says what it is.
+    let send = json!({ "tab": 1 });
+    let (card, told) = fixture
+        .asked(&tools, "replay_send", send, Answer::Send)
+        .await;
+    let told = hidden(told).unwrap();
+    assert!(
+        told.contains(&format!("\"cookie\":\"session={HIDDEN}")),
+        "{told}"
+    );
+    let whom = json!(card)["sign_in"].clone();
+    assert_eq!(whom, "user B", "{card:?}");
+
+    // It does not get the value for another place, and does not take it there.
+    let elsewhere = url.replace("127.0.0.1", "localhost");
+    let why = "user B was not saved for http://localhost";
+    let there = json!({ "label": "x", "url": elsewhere, "sign_in_from": "user B" });
+    let refused = hidden(open(there).await).unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+    open(json!({ "tab": 1, "url": elsewhere })).await.unwrap();
+    let refused = hidden(tools.call("replay_send", json!({ "tab": 1 })).await).unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+    let attack = json!({ "tab": 1, "positions": ["GET /§me§"], "payloads": ["a"] });
+    let refused = hidden(tools.call("fuzzer_run", attack).await).unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+    let steps = json!([{ "tab": 1, "label": "One" }]);
+    let sequence = json!({ "name": "Elsewhere", "steps": steps });
+    let saved = hidden(tools.call("sequence_save", sequence).await).unwrap();
+    let id = saved.split(|at: char| !at.is_ascii_hexdigit() && at != '-');
+    let id = id
+        .into_iter()
+        .find(|it| Uuid::parse_str(it).is_ok())
+        .unwrap();
+    let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+    let refused = hidden(tools.call("action", run).await).unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+    assert!(!format!("{:?}", fixture.lines()).contains(theirs));
+}
+
 // An object has a name once, and a request can have a header twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_header_can_be_there_more_than_once() {

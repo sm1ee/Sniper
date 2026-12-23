@@ -290,10 +290,15 @@
       };
     }
 
-    function askCard(item) {
+    function askCard(entry) {
+      const { item } = entry, tab = app.tab(item.tab_id);
       const { origin, text: shown } = cardRequest(item);
+      // As whom is known of the request that was asked about, not of an edited one.
+      const now = tab && tab.origin + tab.text;
+      if (now) entry.asked ??= now;
+      const whom = item.sign_in && (!now || now === entry.asked) ? " as " + item.sign_in : "";
       const again = ["GET", "HEAD"].includes(item.method) && "Don't ask again for GET to " + item.host;
-      return { title: "Send this request to " + origin + "?", text: shown, button: "Send", again };
+      return { title: "Send this request to " + origin + whom + "?", text: shown, button: "Send", again };
     }
 
     async function answer(entry, reply) {
@@ -329,7 +334,7 @@
       }
       const card = item.kind === "allow"
         ? { title: item.title, text: item.detail.trimEnd(), button: item.button, again: item.again && "Don't ask again about " + item.again }
-        : askCard(item);
+        : askCard(entry);
       const drawn = JSON.stringify([card, entry.answering]);
       if (entry.drawn === drawn) return;
       entry.drawn = drawn;

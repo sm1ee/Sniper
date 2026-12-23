@@ -60,6 +60,7 @@ use crate::{
     scanner::{scanner_config_token, validate_scanner_config, ScannerConfigSnapshot},
     sequence::{self, SequenceDefinition},
     session::{SessionContext, SessionListing},
+    sign_ins,
     state::AppState,
     store::{BodySearchRequest, BodySearchSides, ListFilters, TransactionListPage},
     target::{TargetHostNode, TargetPathNode},
@@ -947,6 +948,7 @@ async fn agent_run_guard(
         "/api/agent/ask"
             | "/api/agent/step"
             | "/api/agent/hidden"
+            | "/api/sign-ins/put"
             | "/api/replay/send"
             | "/api/workspace-state"
             | "/api/findings"
@@ -1043,7 +1045,7 @@ async fn allow_act(
         .collect();
     named.extend(fields["session_id"].as_str().map(str::to_string));
     // A write that names no session goes to the one the proxy records into.
-    let of_no_session = ["/api/sessions", "/api/session-groups/"]
+    let of_no_session = ["/api/sessions", "/api/session-groups/", "/api/sign-ins"]
         .iter()
         .any(|start| path.starts_with(start))
         || matches!(
@@ -1062,12 +1064,13 @@ async fn allow_act(
         let context = resolve_session_for_required_id(state, Some(session))
             .await
             .map_err(|_| "This session is gone.".to_string())?;
-        let act = read_act(state, &context, &parts.method, path, &fields).await?;
+        let mut act = read_act(state, &context, &parts.method, path, &fields).await?;
+        act.sent_as(&state.sign_ins);
         Ok::<_, String>((act, context.runtime.scope_lists().await, context))
     };
     let (act, scope, context) = look().await?;
     for to in act.sends.iter().chain(&act.through) {
-        proxy::check_agent_target(state, None, &to.request, to.target.as_ref())
+        proxy::check_agent_target(state, &context, false, &to.request, to.target.as_ref())
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -1081,7 +1084,7 @@ async fn allow_act(
     state.agents.take_allowance(token, grant, &act, &scope)?;
     // Looking a name up tells it to others, so not before this.
     for to in act.sends.iter().chain(&act.through) {
-        proxy::check_agent_target(state, Some(&context), &to.request, to.target.as_ref())
+        proxy::check_agent_target(state, &context, true, &to.request, to.target.as_ref())
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -9703,20 +9706,23 @@ async fn agent_ask(
     let session = ok_or_return!(resolve_session_for_required_id(&state, Some(session_id)).await);
     // The person would be asked in vain. A name is looked up once they let it:
     // looking it up tells the name to others.
-    if let Err(why) =
-        proxy::check_agent_target(&state, None, &payload.request, payload.target.as_ref()).await
-    {
+    let (request, target) = (&payload.request, payload.target.as_ref());
+    if let Err(why) = proxy::check_agent_target(&state, &session, false, request, target).await {
         return (StatusCode::FORBIDDEN, why.to_string()).into_response();
     }
     let scope = session.runtime.scope_lists().await;
     // Not held while the person thinks.
     drop(session);
-    let request = Outgoing::new(&payload.request, payload.target.as_ref());
-    match state
+    let place = sign_ins::place(request, target);
+    let whom = place.ok().and_then(|place| {
+        let sign_ins = &state.sign_ins;
+        sign_ins.carried(&request.headers, &place)
+    });
+    let request = Outgoing::new(request, target);
+    let asked = state
         .agents
-        .ask(token, payload.tab_id, request, &scope)
-        .await
-    {
+        .ask(token, payload.tab_id, request, whom, &scope);
+    match asked.await {
         Ok(grant) => Json(serde_json::json!({ "grant": grant })).into_response(),
         Err(why) => (StatusCode::FORBIDDEN, why).into_response(),
     }
@@ -9752,7 +9758,12 @@ async fn agent_hidden(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, Some(session_id)).await);
     match crate::agent::hidden::Text::new(&payload.text) {
-        Ok(text) => Json(session.store.sign_in_values(&text).await).into_response(),
+        Ok(text) => {
+            let mut values = session.store.sign_in_values(&text).await;
+            // One of another session can be in this one's answers too.
+            values.extend(state.sign_ins.values_in(&text));
+            Json(values).into_response()
+        }
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
 }
@@ -12824,6 +12835,47 @@ mod tests {
             let (status, text) = it.at_once("POST", path, body).await;
             assert_eq!((status, text.contains("only the session")), (403, true));
         }
+    }
+
+    #[tokio::test]
+    async fn the_agent_uses_a_saved_sign_in_and_does_not_change_one() {
+        let it = AgentActs::new("sniper-route-agent-sign-ins").await;
+        let cookie = "sid=9c8b7a6d5e4f3a2b1c0d";
+        let mut template = test_editable_request("/orders/§1002§");
+        template.scheme = "https".to_string();
+        template.host = "shop.example.com".to_string();
+        template.headers = vec![HeaderRecord {
+            name: "Cookie".to_string(),
+            value: cookie.to_string(),
+        }];
+        let mut record = test_replay_response_record("/me", 200);
+        record.scheme = template.scheme.clone();
+        record.host = template.host.clone();
+        record.request.headers = template.headers.clone();
+        let sign_ins = &it.state.sign_ins;
+        sign_ins.save(it.session, "user B", &record).await.unwrap();
+
+        for path in ["", "/update", "/rename", "/remove", "/for"] {
+            let body = serde_json::json!({
+                "name": "user B", "from": "user B", "to": "user C", "request": "1",
+            });
+            let path = format!("/api/sign-ins{path}");
+            let (status, why) = it.at_once("POST", &path, body).await;
+            let plain = "The agent cannot do this. The person can, in the app.";
+            assert_eq!((status, why.as_str()), (403, plain), "{path}");
+        }
+        let (status, list) = it.at_once("GET", "/api/sign-ins", Default::default()).await;
+        assert_eq!((status, list.contains("user B")), (200, true), "{list}");
+        assert!(!list.contains("9c8b7a6d"), "{list}");
+
+        let attack = serde_json::json!({
+            "session_id": it.session, "template": template, "payloads": ["1"],
+        });
+        let (_, detail, _, _) = it
+            .asked("POST", "/api/fuzzer/attacks", attack, super::Answer::Skip)
+            .await;
+        assert!(detail.starts_with("As user B\nGET /orders/"), "{detail}");
+        let _ = std::fs::remove_dir_all(&it.data_dir);
     }
 
     #[tokio::test]

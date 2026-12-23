@@ -824,7 +824,7 @@ pub async fn try_send_replay_request_for_session(
                 "A Match & Replace rule would send this somewhere else, so nothing is sent."
             )));
         }
-        check_agent_target(&state, Some(&session), &request, target.as_ref())
+        check_agent_target(&state, &session, true, &request, target.as_ref())
             .await
             .map_err(ReplaySendError::without_record)?;
     }
@@ -1412,10 +1412,12 @@ pub(crate) fn kept_from_agent(state: &AppState) -> Vec<SocketAddr> {
 /// through hands over its sign-ins. A relay sends on to a target of its own,
 /// which nobody was shown. Scope looks at no port, so a person who tests an
 /// app on this machine lets the agent reach every port of it. A name is
-/// looked up when `looked_up_by` gives the session that sends.
+/// looked up when `look_up` says so. It also keeps the sign-ins the person
+/// saved at the hosts they were saved for.
 pub(crate) async fn check_agent_target(
     state: &AppState,
-    looked_up_by: Option<&SessionContext>,
+    session: &SessionContext,
+    look_up: bool,
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
 ) -> Result<()> {
@@ -1429,15 +1431,16 @@ pub(crate) async fn check_agent_target(
     let mut own = kept_from_agent(state);
     own.extend(state.own_listeners().relays());
     for listener in own {
-        let named = match looked_up_by {
-            Some(session) => name_resolves_to_own_listener(session, &uri, listener).await,
-            None => false,
-        };
-        if named || request_targets_own_listener(&uri, listener) {
+        if request_targets_own_listener(&uri, listener)
+            || look_up && name_resolves_to_own_listener(session, &uri, listener).await
+        {
             bail!("This is Sniper itself, so nothing is sent.");
         }
     }
-    Ok(())
+    let place = goes_to(request, target)?;
+    let sign_ins = &state.sign_ins;
+    let checked = sign_ins.check(&request.headers, &place, &session.store);
+    checked.await.map_err(|why| anyhow!(why))
 }
 
 /// What a request that a page or a template chose never goes to: Sniper's own

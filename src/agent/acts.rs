@@ -5,6 +5,8 @@
 //! run. A call that is not here is refused, so a new route is closed to the
 //! agent until somebody has decided what it needs.
 
+use std::collections::BTreeSet;
+
 use axum::http::Method;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
@@ -27,6 +29,7 @@ use crate::{
     runtime::RuntimeSettingsSnapshot,
     sequence::{SequenceDefinition, SequenceStep},
     session::SessionContext,
+    sign_ins::{self, SignIns},
     state::AppState,
     tcp_capture::{Direction, Protocol, TcpListenerInput},
     templates::scan::StartScan,
@@ -75,7 +78,8 @@ pub struct Act {
     pub risky: bool,
 }
 
-/// Where a request goes, without what it says there.
+/// Where a request goes, and what signs it in there. The rest of what it says
+/// is left out.
 #[derive(Clone, Debug)]
 pub struct Destination {
     pub request: EditableRequest,
@@ -118,10 +122,12 @@ impl Destination {
             .map(|header| header.value.trim());
         let mut hosts = vec![request.host.trim()];
         hosts.extend(named.filter(|host| !host.eq_ignore_ascii_case(request.host.trim())));
-        hosts
-            .into_iter()
-            .map(|host| Self::new(&request.scheme, host, target.cloned()))
-            .collect()
+        let to = |host| {
+            let mut to = Self::new(&request.scheme, host, target.cloned());
+            to.request.headers = sign_ins::of(&request.headers);
+            to
+        };
+        hosts.into_iter().map(to).collect()
     }
 
     /// Whether a host is known only once the requests go out. Nobody has
@@ -181,6 +187,20 @@ impl Act {
         Self {
             done: done.into(),
             ..Self::default()
+        }
+    }
+
+    /// Says on the card as whom its requests go out.
+    pub fn sent_as(&mut self, sign_ins: &SignIns) {
+        let whom = |to: &Destination| {
+            let place = sign_ins::place(&to.request, to.target.as_ref()).ok()?;
+            sign_ins.carried(&to.request.headers, &place)
+        };
+        let names: BTreeSet<_> = self.sends.iter().filter_map(whom).collect();
+        if !names.is_empty() {
+            let names: Vec<_> = names.into_iter().collect();
+            let detail = format!("As {}\n{}", names.join(", "), self.detail);
+            self.detail = cut(&detail, DETAIL);
         }
     }
 

@@ -121,14 +121,47 @@ impl SignIns {
         let (_, sign_in) = find(&saved, name)?;
         match sign_in.hosts.iter().find(|host| host.host == place) {
             Some(host) => Ok(host.headers.clone()),
-            None => {
-                let hosts: Vec<_> = sign_in.hosts.iter().map(|it| it.host.as_str()).collect();
-                Err(format!(
-                    "{name} was not saved for {place}, only for {}.",
-                    hosts.join(", ")
-                ))
+            None => Err(sign_in.not_for(place)),
+        }
+    }
+
+    /// Refuses a request that takes a saved value to a place it was not saved
+    /// for, for what the agent sends. A value that a client of the session
+    /// sends there too is no secret at that place.
+    pub async fn check(
+        &self,
+        headers: &[HeaderRecord],
+        place: &str,
+        history: &TransactionStore,
+    ) -> Answer<()> {
+        let strays: Vec<_> = {
+            let saved = self.saved();
+            let of = |(pair, _)| {
+                let has = |it: &&Host| identity(&it.headers).contains(&pair);
+                let mut whose = each(&saved).filter(|(_, it)| it.hosts.iter().any(|it| has(&it)));
+                let is_for = |(_, it): &(_, &SignIn)| {
+                    let mut hosts = it.hosts.iter().filter(has);
+                    hosts.any(|it| it.host == place)
+                };
+                let first = whose.next()?;
+                let fits = is_for(&first) || whose.any(|it| is_for(&it));
+                (!fits).then(|| (pair, first.1.not_for(place)))
+            };
+            pairs(headers).into_iter().filter_map(of).collect()
+        };
+        for (pair, why) in strays {
+            let sends = |record: &TransactionRecord| {
+                !record.is_sent_by_sniper()
+                    && place_of(record).is_ok_and(|it| it == place)
+                    && pairs(&record.request.headers)
+                        .iter()
+                        .any(|(it, _)| *it == pair)
+            };
+            if history.newest(sends).await.is_none() {
+                return Err(why);
             }
         }
+        Ok(())
     }
 
     /// The saved sign-in that a request to a place carries: the one with the
@@ -326,6 +359,12 @@ impl SignIns {
 }
 
 impl SignIn {
+    fn not_for(&self, place: &str) -> String {
+        let hosts: Vec<_> = self.hosts.iter().map(|it| it.host.as_str()).collect();
+        let (name, hosts) = (&self.name, hosts.join(", "));
+        format!("{name} was not saved for {place}, only for {hosts}.")
+    }
+
     fn info(&self, session_id: Uuid) -> SignInInfo {
         let hosts = self.hosts.iter().map(|host| HostInfo {
             host: host.host.clone(),

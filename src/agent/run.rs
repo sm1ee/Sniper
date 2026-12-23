@@ -3559,6 +3559,7 @@ mod tests {
                 method: "GET".to_string(),
                 url: "http://shop.example.com/callback?code=fixture-code".to_string(),
                 host: "shop.example.com".to_string(),
+                sign_in: None,
                 state: AskState::Skipped,
             },
             1,
