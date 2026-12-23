@@ -15,11 +15,13 @@ use uuid::Uuid;
 
 use super::{hidden, Outgoing};
 use crate::{
+    access::StartCheck,
     api::{keep_held_destination, names_a_server},
     browser::{
         drive::{self, Drive, Found, Page},
         BrowserKind, Driver,
     },
+    event_log::count_of,
     fuzzer::{plan_attack, FuzzerAttackOptions, FuzzerAttackPayload},
     intercept::{InterceptRule, InterceptScope},
     match_replace::MatchReplaceRule,
@@ -800,6 +802,37 @@ fn scan(body: &Value) -> Result<Act, String> {
     )
     .detail(detail)
     .on("scan")
+    .sending(sends);
+    act.always_asks = true;
+    Ok(act)
+}
+
+/// One card for all that a check of access sends.
+async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
+    let check: StartCheck = read(body)?;
+    if check.preview {
+        return Ok(Act::free(""));
+    }
+    // What is outside Scope is not in it.
+    let plan = check.plan(session, state).await?;
+    let places = plan.places();
+    let sends = places.iter().map(|place| Destination::url(place));
+    let sends = sends.collect::<Result<Vec<_>, _>>()?;
+    let hosts = cut(&places.join(", "), VALUE);
+    let mut whom = plan.accounts();
+    whom.extend(check.signed_out.then(|| "signed out".to_string()));
+    let mut act = Act::asks(
+        format!("Check access at {hosts}?"),
+        "Check",
+        format!("Started a check of access at {hosts}"),
+    )
+    .detail(format!(
+        "{} in all, GET and HEAD only: {} as captured, and as {}",
+        count_of(plan.sends(check.signed_out), "request"),
+        count_of(plan.endpoints.len(), "endpoint"),
+        whom.join(", "),
+    ))
+    .on("access")
     .sending(sends);
     act.always_asks = true;
     Ok(act)
@@ -1797,6 +1830,11 @@ pub async fn read_act(
             .on("findings")
             .again("the passive scan")
         }
+        ("POST", ["access", "checks"]) => access(state, session, body).await?,
+        ("POST", ["access", "checks", _, "stop"]) => {
+            Act::free("Stopped the check of access").on("access")
+        }
+
         ("POST", ["recon", "jobs"]) => recon(body)?,
         ("POST", ["recon", "jobs", _, "stop"]) => Act::free("Stopped Recon").on("recon"),
         ("POST", ["oast", "generate"]) => Act::free("Made an OAST address").on("oast"),

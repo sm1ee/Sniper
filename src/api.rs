@@ -1005,6 +1005,7 @@ async fn agent_run_guard(
     let starts: Option<fn(Uuid) -> Job> = match parts.uri.path() {
         "/api/fuzzer/attacks" => Some(Job::Attack),
         "/api/templates/scans" => Some(Job::Scan),
+        "/api/access/checks" => Some(Job::Access),
         "/api/recon/jobs" => Some(Job::Recon),
         _ => None,
     };
@@ -1025,7 +1026,7 @@ async fn agent_run_guard(
             let answer: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             if let Some(id) = answer["id"].as_str().and_then(|id| id.parse().ok()) {
                 let job = job(id);
-                if matches!(job, Job::Attack(_)) {
+                if matches!(job, Job::Attack(_) | Job::Access(_)) {
                     item_id = Some(id);
                 }
                 // The person stopped the run while this began.
@@ -9784,6 +9785,7 @@ pub(crate) async fn end_jobs(state: &Arc<AppState>, session_id: Uuid, jobs: Vec<
                 }
                 stopped
             }
+            Job::Access(id) => session.access.stop(Some(id)).await,
             Job::Recon(id) => session.recon.stop(Some(id)).await,
         };
     }
@@ -13172,6 +13174,94 @@ mod tests {
             "{:?}",
             it.items()
         );
+    }
+
+    #[tokio::test]
+    async fn a_check_of_access_asks_once_for_all_that_it_sends() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-access").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let session = it.state.session().await;
+        let walk = |path: &str, host: &str, cookie: &str| {
+            let mut record = test_replay_response_record(path, 200);
+            record.id = Uuid::new_v4();
+            record.scheme = "http".to_string();
+            record.host = host.to_string();
+            record.request.headers = vec![HeaderRecord {
+                name: "Cookie".to_string(),
+                value: cookie.to_string(),
+            }];
+            record
+        };
+        let (ada, bob) = ("sid=3f9a8b7c6d5e4f3a2b1c", "sid=9c8b7a6d5e4f3a2b1c0d");
+        let host = &*upstream.to_string();
+        let sign_ins = &it.state.sign_ins;
+        let saved = walk("/me", host, bob);
+        sign_ins.save(it.session, "user B", &saved).await.unwrap();
+        for record in [
+            walk("/orders/7", host, ada),
+            walk("/invoices/7", host, ada),
+            walk("/me", "other.example.com", ada),
+        ] {
+            session.store.insert(record).await;
+        }
+        let check = |requests: &[u64]| {
+            let requests: Vec<_> = requests.iter().map(u64::to_string).collect();
+            serde_json::json!({
+                "session_id": it.session, "requests": requests, "as": ["user B"], "signed_out": true,
+            })
+        };
+        let path = "/api/access/checks";
+
+        // What it counts sends nothing, so it needs no card.
+        let mut counts = check(&[1, 2]);
+        counts["preview"] = true.into();
+        let (status, text) = it.at_once("POST", path, counts).await;
+        assert_eq!(
+            (status, text.contains("\"planned\":8")),
+            (200, true),
+            "{text}"
+        );
+
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["127.0.0.1".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(scope).await.unwrap();
+        // "Send in Scope" does not stand for one either.
+        it.state.agents.set_mode(it.session, Mode::Scope);
+        let (title, detail, status, _) = it
+            .asked("POST", path, check(&[1, 2, 3]), super::Answer::Skip)
+            .await;
+        assert_eq!(status, 403);
+        assert_eq!(title, format!("Check access at http://{upstream}?"));
+        assert_eq!(
+            detail,
+            "8 requests in all, GET and HEAD only: 2 endpoints as captured, and as user B, signed out"
+        );
+        assert!(session.access.list().is_empty());
+        let (status, why) = it.at_once("POST", path, check(&[3])).await;
+        assert_eq!(
+            (status, why.contains("1 outside Scope")),
+            (403, true),
+            "{why}"
+        );
+
+        let (_, _, status, text) = it
+            .asked("POST", path, check(&[1, 2]), super::Answer::Send)
+            .await;
+        assert_eq!(status, 200, "{text}");
+        assert!(!text.contains("9c8b7a6d"), "{text}");
+        assert_eq!(it.last_step().1.as_deref(), Some("access"));
+        let id = session.access.list()[0].id;
+        assert!(
+            matches!(it.items().pop(), Some(What::Step(step)) if step.item_id == Some(id)),
+            "{:?}",
+            it.items()
+        );
+        let stop = serde_json::json!({ "session_id": it.session });
+        let (status, _) = it.at_once("POST", &format!("{path}/{id}/stop"), stop).await;
+        assert!(status == 200 || status == 404, "{status}");
     }
 
     #[tokio::test]

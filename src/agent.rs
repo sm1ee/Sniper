@@ -140,6 +140,7 @@ pub enum Mode {
 pub enum Job {
     Attack(Uuid),
     Scan(Uuid),
+    Access(Uuid),
     Recon(Uuid),
 }
 
