@@ -26235,16 +26235,17 @@ async function followRedirect() {
   }
 
   const location = String(locationHeader.value || "").trim();
+  let currentUrl;
   let redirectUrl;
   let currentTarget;
   try {
     currentTarget = getRepeaterTargetConfig(tab, currentRequest);
-    const currentUrl = buildUrlFromTarget(
+    currentUrl = new URL(buildUrlFromTarget(
       currentTarget.scheme || currentRequest.scheme || "https",
       currentTarget.host || currentRequest.host || "localhost",
       currentTarget.port || "",
       currentRequest.path || "/",
-    );
+    ));
     redirectUrl = new URL(location, currentUrl);
   } catch (_error) {
     showToast("Invalid redirect Location header", "error");
@@ -26272,37 +26273,41 @@ async function followRedirect() {
   const newBody = useGet ? "" : currentRequest.body;
   const newBodyEncoding = useGet ? "utf8" : (currentRequest.body_encoding || "utf8");
 
-  // Collect Set-Cookie from response
-  const setCookies = responseHeaders
-    .filter((h) => headerNameEquals(h, "set-cookie"))
-    .map((h) => {
-      // Extract just the cookie name=value (before ;)
-      const raw = h.value.split(";")[0].trim();
-      return raw;
-    })
-    .filter(Boolean);
-
-  // Merge with existing cookies (preserving all Cookie headers on same-origin redirects)
-  let existingCookies = [];
-  const currentHeaders = normalizedHeaders(currentRequest.headers);
-  if (sameOriginRedirect) {
-    existingCookies = currentHeaders
-      .filter((h) => headerNameEquals(h, "cookie"))
-      .flatMap((h) => h.value.split(";").map((c) => c.trim()).filter(Boolean));
-  }
-
-  // Override existing cookies with new ones (by name)
+  // Cookies go by host, path, Secure and expiry, as in a browser. The port does not count.
   const cookieMap = new Map();
-  for (const c of existingCookies) {
-    const eqIdx = c.indexOf("=");
-    const name = eqIdx > 0 ? c.substring(0, eqIdx) : c;
-    cookieMap.set(name, c);
+  const cookieName = (cookie) => cookie.split("=", 1)[0].trim();
+  const currentHeaders = normalizedHeaders(currentRequest.headers);
+  const sameHost = currentUrl.hostname === redirectUrl.hostname;
+  // Which of the request's own cookies are Secure is not known, so none goes from https to http.
+  if (sameHost && (newScheme === "https" || currentUrl.protocol === "http:")) {
+    currentHeaders
+      .filter((h) => headerNameEquals(h, "cookie"))
+      .flatMap((h) => h.value.split(";").map((c) => c.trim()).filter(Boolean))
+      .forEach((c) => cookieMap.set(cookieName(c), c));
   }
-  if (sameOriginRedirect) {
-    for (const c of setCookies) {
-      const eqIdx = c.indexOf("=");
-      const name = eqIdx > 0 ? c.substring(0, eqIdx) : c;
-      cookieMap.set(name, c);
+  for (const header of responseHeaders) {
+    if (!headerNameEquals(header, "set-cookie")) continue;
+    const [cookie, ...parts] = header.value.split(";").map((part) => part.trim());
+    if (!cookie) continue;
+    const attributes = new Map(parts.map((part) => [
+      cookieName(part).toLowerCase(),
+      part.includes("=") ? part.slice(part.indexOf("=") + 1).trim() : "",
+    ]));
+    const domain = (attributes.get("domain") || "").replace(/^\./, "").toLowerCase();
+    const inDomain = ({ hostname }) => hostname === domain || hostname.endsWith(`.${domain}`);
+    if (domain ? !inDomain(currentUrl) || !inDomain(redirectUrl) : !sameHost) continue;
+    const path = attributes.get("path")?.startsWith("/")
+      ? attributes.get("path")
+      : currentUrl.pathname.replace(/\/[^/]*$/, "") || "/";
+    const below = path.endsWith("/") ? path : `${path}/`;
+    if (redirectUrl.pathname !== path && !redirectUrl.pathname.startsWith(below)) continue;
+    const gone = /^-?\d+$/.test(attributes.get("max-age"))
+      ? Number(attributes.get("max-age")) <= 0
+      : Date.parse(attributes.get("expires")) <= Date.now();
+    if (gone || (attributes.has("secure") && newScheme !== "https")) {
+      cookieMap.delete(cookieName(cookie));
+    } else {
+      cookieMap.set(cookieName(cookie), cookie);
     }
   }
 
