@@ -394,7 +394,7 @@ fn substitute_variables_bounded(
         output.push_str(literal);
 
         let replacement = variables
-            .get(&captures[1])
+            .get(captures[1].trim())
             .map(String::as_str)
             .unwrap_or(whole.as_str());
         if replacement.len() > *remaining {
@@ -606,9 +606,33 @@ fn extract_from_response(
                 rule.variable_name
             ));
         }
-        extracted.insert(rule.variable_name.clone(), value);
+        extracted.insert(rule.variable_name.trim().to_string(), value);
     }
     Ok(extracted)
+}
+
+/// A variable of this sequence that `request` uses and no step has set yet. A
+/// name that no step takes stays as written: `{{7*7}}` can be what is tested.
+fn unset_variable<'a>(
+    request: &'a EditableRequest,
+    definition: &SequenceDefinition,
+    variables: &HashMap<String, String>,
+) -> Option<&'a str> {
+    let texts = [&request.host, &request.path, &request.body];
+    let headers = request.headers.iter().map(|header| &header.value);
+    texts
+        .into_iter()
+        .chain(headers)
+        .flat_map(|text| SEQUENCE_VARIABLE_REGEX.captures_iter(text))
+        .filter_map(|captures| Some(captures.get(1)?.as_str().trim()))
+        .find(|name| {
+            !variables.contains_key(*name)
+                && definition
+                    .steps
+                    .iter()
+                    .flat_map(|step| &step.extractions)
+                    .any(|rule| rule.variable_name.trim() == *name)
+        })
 }
 
 /// `agent` is the token of the run that asked. Each request stays where the
@@ -646,11 +670,12 @@ pub async fn run_sequence(
 
     for step in &definition.steps {
         let stopped = if agent.is_some_and(|token| !state.agents.may_send(token)) {
-            Some("The person stopped the agent.")
+            Some("The person stopped the agent.".to_string())
         } else if caller.as_ref().is_some_and(|it| it.strong_count() == 0) {
-            Some("The run ended here: the program or window that started it went away.")
+            Some("The run ended here: the program or window that started it went away.".to_string())
         } else {
-            None
+            unset_variable(&step.request, &definition, &variables)
+                .map(|name| format!("Not sent: no earlier step sets {{{{{name}}}}}."))
         };
         if let Some(reason) = stopped {
             step_results.push(StepResult {
@@ -660,7 +685,7 @@ pub async fn run_sequence(
                 status: None,
                 duration_ms: None,
                 extracted: HashMap::new(),
-                error: Some(reason.to_string()),
+                error: Some(reason),
             });
             failed = true;
             break;
@@ -845,21 +870,32 @@ pub async fn run_sequence(
         step_results,
     };
 
-    let _mutation_guard = session.mutation_guard().await;
-    let (completed_event, evicted_events) = session
-        .event_log
-        .push_with_evicted(
-            EventLevel::Info,
-            "sequence",
-            "Sequence completed",
+    let (level, title, message) = if failed {
+        (
+            EventLevel::Warn,
+            "Sequence failed",
             format!(
-                "\"{}\" finished with status {:?} ({}/{} steps)",
+                "\"{}\" stopped at step {} of {}",
                 definition.name,
-                record.status,
                 record.step_results.len(),
                 definition.steps.len()
             ),
         )
+    } else {
+        (
+            EventLevel::Info,
+            "Sequence completed",
+            format!(
+                "\"{}\" ran {}",
+                definition.name,
+                count_of(definition.steps.len(), "step")
+            ),
+        )
+    };
+    let _mutation_guard = session.mutation_guard().await;
+    let (completed_event, evicted_events) = session
+        .event_log
+        .push_with_evicted(level, "sequence", title, message)
         .await;
     let evicted_runs = session.sequence.insert_run(record.clone()).await;
     if let Err(error) = state.persist_session_state_mutation_locked(&session).await {
@@ -1181,6 +1217,21 @@ mod tests {
     }
 
     #[test]
+    fn spaces_around_a_variable_name_do_not_count() {
+        let rule = ExtractionRule {
+            variable_name: "token ".to_string(),
+            source: ExtractionSource::ResponseBody,
+            pattern: "token=(.+)".to_string(),
+            group: 1,
+        };
+        let variables = extract_from_response(&[rule], "token=abc", &[], false).unwrap();
+        assert_eq!(
+            substitute_variables("{{token}} {{ token }} {{7*7}}", &variables),
+            "abc abc {{7*7}}"
+        );
+    }
+
+    #[test]
     fn sequence_variables_normalize_content_length_after_body_expansion() {
         let request = EditableRequest {
             scheme: "https".to_string(),
@@ -1485,6 +1536,81 @@ mod tests {
         assert_eq!(session.store.snapshot(Some(10)).await.len(), 1);
 
         upstream_handle.await.unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_step_whose_variable_a_later_step_takes_is_not_sent() {
+        let config = AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 32,
+            max_transaction_entries: 32,
+            body_preview_bytes: 4096,
+            data_dir: std::env::temp_dir()
+                .join(format!("sniper-sequence-variable-order-{}", Uuid::new_v4())),
+        };
+        let data_dir = config.data_dir.clone();
+        let state = Arc::new(AppState::new(config).unwrap());
+        let session = state.session().await;
+        let step = |label: &str, path: &str, extractions| SequenceStep {
+            id: Uuid::new_v4(),
+            label: label.to_string(),
+            request: EditableRequest {
+                scheme: "http".to_string(),
+                host: "127.0.0.1:9".to_string(),
+                method: "GET".to_string(),
+                path: path.to_string(),
+                headers: Vec::new(),
+                body: String::new(),
+                body_encoding: BodyEncoding::Utf8,
+                preview_truncated: false,
+            },
+            source_transaction_id: None,
+            http_version: None,
+            target: None,
+            request_text: None,
+            request_parse_error: None,
+            extractions,
+        };
+        let definition = SequenceDefinition {
+            id: Uuid::new_v4(),
+            name: "Wrong order".to_string(),
+            steps: vec![
+                step("account", "/account?t={{token}}", Vec::new()),
+                step(
+                    "login",
+                    "/login",
+                    vec![ExtractionRule {
+                        variable_name: "token".to_string(),
+                        source: ExtractionSource::ResponseBody,
+                        pattern: "token=(.+)".to_string(),
+                        group: 1,
+                    }],
+                ),
+            ],
+        };
+
+        let run = run_sequence(state, session.clone(), definition, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(run.status, SequenceRunStatus::Failed);
+        assert_eq!(run.step_results.len(), 1);
+        assert_eq!(
+            run.step_results[0].error.as_deref(),
+            Some("Not sent: no earlier step sets {{token}}.")
+        );
+        assert!(session.store.snapshot(Some(10)).await.is_empty());
+        let events = session.event_log.snapshot(None).await;
+        assert!(
+            events.iter().any(|event| event.title == "Sequence failed"
+                && event.message == "\"Wrong order\" stopped at step 1 of 2"),
+            "{events:?}"
+        );
+        assert!(!events
+            .iter()
+            .any(|event| event.title == "Sequence completed"));
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
