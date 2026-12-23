@@ -13,7 +13,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::{
-    event_log::{EventLevel, EventLogEntry},
+    event_log::{count_of, EventLevel, EventLogEntry},
     model::{EditableRequest, RequestTargetOverride},
     proxy,
     session::SessionContext,
@@ -637,9 +637,9 @@ pub async fn run_sequence(
             "sequence",
             "Sequence started",
             format!(
-                "Running \"{}\" with {} step(s)",
+                "Running \"{}\" with {}",
                 definition.name,
-                definition.steps.len()
+                count_of(definition.steps.len(), "step")
             ),
         )
         .await;

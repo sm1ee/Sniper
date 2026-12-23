@@ -43,7 +43,7 @@ use crate::{
     },
     browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest},
     config::{StartupSettingsUpdate, StartupSettingsView},
-    event_log::{EventLevel, EventLogEntry},
+    event_log::{count_of, EventLevel, EventLogEntry},
     fuzzer::{self, FuzzerAttackPayload},
     history_selection::{selection_token, HistorySelection},
     match_replace::{MatchReplaceRule, MatchReplaceRulesPayload},
@@ -4766,13 +4766,7 @@ async fn update_runtime_settings(
             EventLevel::Info,
             "runtime",
             "Runtime settings updated",
-            format!(
-                "intercept={}, websocket_capture={}, scope_entries={}, block_out_of_scope={}",
-                snapshot.intercept_enabled,
-                snapshot.websocket_capture_enabled,
-                snapshot.scope_patterns.len(),
-                snapshot.block_out_of_scope
-            ),
+            snapshot.changes_from(&previous),
         )
         .await;
     // Sync OAST config when runtime settings change
@@ -4823,7 +4817,9 @@ async fn update_runtime_settings(
                     "intercept",
                     "Held traffic forwarded",
                     format!(
-                        "Intercept turned off: {requests} request(s) and {responses} response(s) forwarded"
+                        "Intercept turned off: {} and {} forwarded",
+                        count_of(requests, "request"),
+                        count_of(responses, "response")
                     ),
                 )
                 .await;
@@ -6126,7 +6122,11 @@ async fn update_match_replace_rules(
             EventLevel::Info,
             "match_replace",
             "Rules updated",
-            format!("{} rule(s) active in configuration", rules.len()),
+            format!(
+                "{}, {} on",
+                count_of(rules.len(), "rule"),
+                rules.iter().filter(|rule| rule.enabled).count()
+            ),
         )
         .await;
     if let Err(response) = persist_session_mutation_locked_or_response(&state, &session).await {
@@ -7976,7 +7976,7 @@ async fn forward_all_intercept_queue(
             (
                 count,
                 "All requests forwarded",
-                format!("{count} intercepted request(s) forwarded"),
+                format!("{} forwarded", count_of(count, "intercepted request")),
                 "request intercept forward all",
             )
         }
@@ -7985,7 +7985,7 @@ async fn forward_all_intercept_queue(
             (
                 count,
                 "All responses forwarded",
-                format!("{count} intercepted response(s) forwarded"),
+                format!("{} forwarded", count_of(count, "intercepted response")),
                 "response intercept forward all",
             )
         }
@@ -8240,7 +8240,7 @@ async fn clear_transactions(
                 EventLevel::Info,
                 "capture",
                 "History cleared",
-                format!("{removed} captured transaction(s) removed"),
+                format!("{} removed", count_of(removed, "captured request")),
             )
             .await;
 

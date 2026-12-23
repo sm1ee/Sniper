@@ -44,7 +44,7 @@ static MARKER_REGEX: LazyLock<Regex> =
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::{
-    event_log::EventLevel,
+    event_log::{count_of, EventLevel},
     model::{BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
     proxy,
     state::AppState,
@@ -784,8 +784,10 @@ pub async fn start_attack(
             "fuzzer",
             "Attack started",
             format!(
-                "Sending {} request(s) against {}{}",
-                record.planned, template.host, template.path
+                "Sending {} to {}{}",
+                count_of(record.planned, "request"),
+                template.host,
+                template.path
             ),
         )
         .await;
@@ -975,8 +977,10 @@ impl AttackRun {
                         "Attack completed"
                     },
                     format!(
-                        "{sent} of {planned} request(s) against {}{}",
-                        self.template.host, self.template.path
+                        "{sent} of {} sent to {}{}",
+                        count_of(planned, "request"),
+                        self.template.host,
+                        self.template.path
                     ),
                 )
                 .await;

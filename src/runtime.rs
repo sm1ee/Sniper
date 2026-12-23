@@ -194,6 +194,48 @@ impl Default for RuntimeSettingsSnapshot {
 }
 
 impl RuntimeSettingsSnapshot {
+    /// What differs from `previous`, in the words of the settings screen. Only
+    /// a switch's side and a list's length: the values can hold a password.
+    pub fn changes_from(&self, previous: &Self) -> String {
+        const SAID: [(&str, &str); 14] = [
+            ("intercept_enabled", "Intercept requests"),
+            ("intercept_scope_only", "Intercept in scope only"),
+            ("http_capture_enabled", "Capture HTTP"),
+            ("websocket_capture_enabled", "Capture WebSocket frames"),
+            ("scope_patterns", "In scope"),
+            ("excluded_scope_patterns", "Out of scope"),
+            ("block_out_of_scope", "Block out-of-scope requests"),
+            ("passthrough_hosts", "TLS passthrough"),
+            (
+                "upstream_insecure",
+                "Accept invalid upstream TLS certificates",
+            ),
+            ("upstream_proxy", "Proxy chain"),
+            ("upstream_bypass_hosts", "Proxy chain bypass"),
+            ("oast_enabled", "OAST"),
+            ("oast_provider", "OAST provider"),
+            ("oast_server_url", "OAST server"),
+        ];
+        let values = |runtime: &Self| serde_json::to_value(runtime).unwrap_or_default();
+        let (old, new) = (values(previous), values(self));
+        let said: Vec<String> = SAID
+            .iter()
+            .filter(|(field, _)| old[field] != new[field])
+            .map(|(field, name)| match &new[field] {
+                serde_json::Value::Bool(on) => {
+                    format!("{name}: {}", if *on { "on" } else { "off" })
+                }
+                serde_json::Value::Array(list) => format!("{name}: {} listed", list.len()),
+                _ => format!("{name} changed"),
+            })
+            .collect();
+        if said.is_empty() {
+            "Nothing changed".to_string()
+        } else {
+            said.join(" · ")
+        }
+    }
+
     pub fn redacted_for_read(mut self) -> Self {
         if !self.upstream_proxy.password.is_empty() {
             self.upstream_proxy.password = OAST_TOKEN_REDACTION.to_string();
@@ -607,6 +649,21 @@ mod tests {
     use super::{
         RuntimeSettings, RuntimeSettingsSnapshot, RuntimeSettingsUpdate, OAST_TOKEN_REDACTION,
     };
+
+    #[test]
+    fn a_change_is_told_in_the_words_of_the_screen_and_without_its_values() {
+        let before = RuntimeSettingsSnapshot::default();
+        assert_eq!(before.changes_from(&before), "Nothing changed");
+        let mut after = before.clone();
+        after.intercept_enabled = !before.intercept_enabled;
+        after.scope_patterns = vec!["app.example.com".into(), "api.example.com".into()];
+        after.upstream_proxy.password = "hunter2".into();
+        let said = after.changes_from(&before);
+        assert_eq!(
+            said,
+            "Intercept requests: on · In scope: 2 listed · Proxy chain changed"
+        );
+    }
 
     #[tokio::test]
     async fn peer_capture_inputs_match_full_status_with_large_unrelated_settings() {

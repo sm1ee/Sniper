@@ -140,9 +140,21 @@ impl EventLogStore {
     }
 }
 
+/// "1 request", "3 requests": a count as a message says it.
+pub(crate) fn count_of(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_reads_as_a_sentence_does() {
+        assert_eq!(count_of(0, "rule"), "0 rules");
+        assert_eq!(count_of(1, "request"), "1 request");
+        assert_eq!(count_of(2, "request"), "2 requests");
+    }
 
     #[tokio::test]
     async fn remove_and_restore_recovers_evicted_entry_after_failed_insert() {
