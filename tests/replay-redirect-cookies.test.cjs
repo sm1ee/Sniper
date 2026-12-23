@@ -3,13 +3,14 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
-function follow(from, location, setCookies, sent = ["base=1"]) {
+async function follow(from, location, setCookies, sent = ["base=1"]) {
   const url = new URL(from);
   const target = { scheme: url.protocol.slice(0, -1), host: url.hostname, port: url.port };
   const headers = [{ name: "Host", value: url.host }, { name: "Authorization", value: "Basic example" },
     ...sent.map((value) => ({ name: "Cookie", value }))];
   const response = { headers: [{ name: "Location", value: location },
     ...setCookies.map((value) => ({ name: "Set-Cookie", value }))] };
+  const tab = { id: "tab", requestText: "", responseRecord: { status: 302, response } };
   let made;
   const c = loadFunctions([
     "followRedirect", "normalizedHeaders", "headerNameEquals", "buildUrlFromTarget", "joinAuthority",
@@ -18,56 +19,58 @@ function follow(from, location, setCookies, sent = ["base=1"]) {
     "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority", "normalizeRepeaterTargetInput", "authorityToTargetState",
   ], {
     URL, els: {}, showToast(message) { throw new Error(message); },
-    getActiveReplayTab: () => ({ id: "tab", requestText: "", responseRecord: { status: 302, response } }),
+    getActiveReplayTab: () => tab,
     isReplayTabSending: () => false, cloneReplayTabState: () => null,
     createDefaultEditableRequest: () => ({}), getRepeaterTargetConfig: () => target,
     parseEditableRawRequest: () => ({ ...target, method: "GET", path: url.pathname + url.search, headers, body: "" }),
     replayEffectiveHttpVersion: () => null, buildEditableRawRequest: () => "",
+    requireOkResponse: async () => {},
+    fetch: async (_path, { body }) => ({ json: async () => JSON.parse(body) }),
     canStoreReplayRequest(_text, request) { made = request; return false; },
   });
-  c.followRedirect().catch((error) => { console.error(error); });
+  await c.followRedirect();
   const value = (name) => made.headers.find((header) => header.name.toLowerCase() === name)?.value;
   return { cookie: value("cookie"), authorization: value("authorization") };
 }
 
-const cookieTo = (...args) => follow(...args).cookie;
+const cookieTo = async (...args) => (await follow(...args)).cookie;
 const SHOP = "http://shop.example.com:8080/go";
 
-test("Follow does not send a cookie that the site took back", () => {
+test("Follow does not send a cookie that the site took back", async () => {
   for (const gone of ["base=; Max-Age=0; Path=/", "base=x; Max-Age=-1", "base=x; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/",
     // Max-Age counts, where there are both.
     "base=x; Expires=Fri, 01 Jan 2100 00:00:00 GMT; Max-Age=0"]) {
-    assert.equal(cookieTo(SHOP, "/show", [gone, "n=1"]), "n=1", gone);
+    assert.equal(await cookieTo(SHOP, "/show", [gone, "n=1"]), "n=1", gone);
   }
   for (const kept of ["base=2; Max-Age=60", "base=2; Expires=Fri, 01 Jan 2100 00:00:00 GMT", "base=2; Expires=soon", "base=2; Path=/"]) {
-    assert.equal(cookieTo(SHOP, "/show", [kept]), "base=2", kept);
+    assert.equal(await cookieTo(SHOP, "/show", [kept]), "base=2", kept);
   }
 });
 
-test("Follow keeps a cookie to its path and its domain", () => {
-  assert.equal(cookieTo(SHOP, "/show", ["p=1; Path=/admin"]), "base=1");
-  assert.equal(cookieTo(SHOP, "/administrator", ["p=1; Path=/admin"]), "base=1");
-  assert.equal(cookieTo(SHOP, "/admin", ["p=1; Path=/admin"]), "base=1; p=1");
-  assert.equal(cookieTo(SHOP, "/admin", ["p=1; Path=/admin/"]), "base=1");
-  assert.equal(cookieTo(SHOP, "/admin/users", ["p=1; Path=/admin"]), "base=1; p=1");
+test("Follow keeps a cookie to its path and its domain", async () => {
+  assert.equal(await cookieTo(SHOP, "/show", ["p=1; Path=/admin"]), "base=1");
+  assert.equal(await cookieTo(SHOP, "/administrator", ["p=1; Path=/admin"]), "base=1");
+  assert.equal(await cookieTo(SHOP, "/admin", ["p=1; Path=/admin"]), "base=1; p=1");
+  assert.equal(await cookieTo(SHOP, "/admin", ["p=1; Path=/admin/"]), "base=1");
+  assert.equal(await cookieTo(SHOP, "/admin/users", ["p=1; Path=/admin"]), "base=1; p=1");
   // Without a Path it is that of the directory that set it.
-  assert.equal(cookieTo("http://shop.example.com/auth/login", "/home", ["p=1"]), "base=1");
-  assert.equal(cookieTo("http://shop.example.com/auth/login", "/auth/done", ["p=1"]), "base=1; p=1");
-  assert.equal(cookieTo(SHOP, "/show", ["d=1; Domain=other.example.com"]), "base=1");
+  assert.equal(await cookieTo("http://shop.example.com/auth/login", "/home", ["p=1"]), "base=1");
+  assert.equal(await cookieTo("http://shop.example.com/auth/login", "/auth/done", ["p=1"]), "base=1; p=1");
+  assert.equal(await cookieTo(SHOP, "/show", ["d=1; Domain=other.example.com"]), "base=1");
   // One that another path has is not taken back either.
-  assert.equal(cookieTo(SHOP, "/show", ["base=; Max-Age=0; Path=/admin"]), "base=1");
+  assert.equal(await cookieTo(SHOP, "/show", ["base=; Max-Age=0; Path=/admin"]), "base=1");
   // A sign-in on one host for all of the domain.
-  assert.equal(cookieTo("https://login.example.com/", "https://shop.example.com/", ["all=1; Domain=.example.com; Secure", "own=1"]), "all=1");
+  assert.equal(await cookieTo("https://login.example.com/", "https://shop.example.com/", ["all=1; Domain=.example.com; Secure", "own=1"]), "all=1");
 });
 
-test("cookies stay with the host on another port and from http to https", () => {
+test("cookies stay with the host on another port and from http to https", async () => {
   for (const to of ["http://shop.example.com:9090/show", "https://shop.example.com/show"]) {
-    const made = follow(SHOP, to, ["n=1", "s=1; Secure"]);
+    const made = await follow(SHOP, to, ["n=1", "s=1; Secure"]);
     assert.equal(made.cookie, to.startsWith("https") ? "base=1; n=1; s=1" : "base=1; n=1", to);
     assert.equal(made.authorization, undefined, "that one is for the origin");
   }
-  assert.equal(follow(SHOP, "/show", []).authorization, "Basic example");
-  assert.equal(cookieTo(SHOP, "http://other.example.com/", ["n=1"]), undefined);
+  assert.equal((await follow(SHOP, "/show", [])).authorization, "Basic example");
+  assert.equal(await cookieTo(SHOP, "http://other.example.com/", ["n=1"]), undefined);
   // Which of the request's own were Secure is not known.
-  assert.equal(cookieTo("https://shop.example.com/", "http://shop.example.com/", ["n=1", "s=1; Secure"]), "n=1");
+  assert.equal(await cookieTo("https://shop.example.com/", "http://shop.example.com/", ["n=1", "s=1; Secure"]), "n=1");
 });

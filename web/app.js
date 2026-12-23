@@ -26519,11 +26519,6 @@ async function followRedirect() {
   const newAuthority = joinAuthority(newHost, newHostPort);
   newHeaders.unshift({ name: "host", value: newAuthority });
 
-  // Add merged cookies
-  if (cookieMap.size > 0) {
-    newHeaders.push({ name: "cookie", value: Array.from(cookieMap.values()).join("; ") });
-  }
-
   const newRequest = {
     scheme: newScheme,
     host: newAuthority,
@@ -26555,6 +26550,10 @@ async function followRedirect() {
     // Edited, sent or left meanwhile.
     if (getActiveReplayTab() !== tab || isReplayTabSending(tab.id)
       || tab.responseRecord !== followed || (tab.requestText || "") !== replayReqText) return;
+  }
+  // Not among those: a browser has a rule of its own for a cookie.
+  if (cookieMap.size > 0) {
+    newRequest.headers.push({ name: "cookie", value: Array.from(cookieMap.values()).join("; ") });
   }
 
   const requestText = buildEditableRawRequest(newRequest);
