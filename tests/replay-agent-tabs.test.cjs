@@ -72,7 +72,7 @@ test("an agent shows as a glyph that keeps its name", () => {
   }
   const drawn = (rule) => css.split(rule.replace("ACTORS", `:is(${actors.map((actor) => `[data-actor="${actor}" i]`).join(", ")})`) + " {")[1].split("}")[0];
   const mark = drawn("\n.session-actorACTORS");
-  assert.match(mark, /background: currentColor;[^}]*\n  mask: var\(--actor-glyph\)/, "a session's mark is the tab's glyph");
+  assert.match(mark, /\n  mask: var\(--actor-glyph\)/, "a session's mark is the tab's glyph");
   const glyph = drawn("\n.replay-tab-buttonACTORS::before");
   assert.match(glyph, /color: inherit;[^}]*background: currentColor;/, "the name's colour, not the badge's");
   assert.match(glyph, /\n  mask: var\(--actor-glyph\)/);
@@ -233,4 +233,24 @@ test("the CLI's marks arrive with the saved workspace and go back out with the n
   assert.equal(f.context.snapshotHttpReplayTab(mine).changed_by, "Codex");
   assert.equal(f.context.snapshotHttpReplayTab(mine).opened_by, null, "an unset mark is written as null");
   assert.equal(f.context.snapshotHttpReplayTab(opened).opened_by, "Claude");
+});
+
+test("the session list shows each program's mark in a colour of its own, clear on every theme", () => {
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
+  const light = (hex) => {
+    const [r, g, b] = [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16) / 255)
+      .map((part) => (part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a, b) => (Math.max(light(a), light(b)) + 0.05) / (Math.min(light(a), light(b)) + 0.05);
+  const behind = [...css.matchAll(/^  --(?:bg|panel): (#[0-9a-f]{6});/gm)].map((found) => found[1]);
+  assert.ok(behind.length > 20, "the backgrounds of the themes");
+  const colors = ["Claude", "Codex", "OMP", "OpenCode"].map((actor) => {
+    const color = css.split(`\n[data-actor="${actor}" i] {\n`)[1].match(/--actor-color: (#[0-9a-f]{6});/)?.[1];
+    assert.ok(color, actor);
+    for (const back of behind) assert.ok(contrast(color, back) >= 3, `${actor} on ${back}: ${contrast(color, back).toFixed(2)}`);
+    return color;
+  });
+  assert.equal(new Set(colors).size, 4);
+  assert.match(css, /\n\.session-actor:is\([^{]*\) \{[^}]*\n  background: var\(--actor-color\);/);
 });

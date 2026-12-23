@@ -2338,7 +2338,8 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 }
 
 /* Who made the session, before its name: the glyph a Replay tab shows for the
-   same name, in the name's colour. A name with no glyph stays text. */
+   same name, in a colour of the program's own, so that the list tells them
+   apart at a glance. A name with no glyph stays text. */
 .session-actor {
   margin-right: 6px;
 }
@@ -2354,7 +2355,7 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   width: 1em;
   height: 1em;
   vertical-align: -0.125em;
-  background: currentColor;
+  background: var(--actor-color);
   -webkit-mask: var(--actor-glyph) center / contain no-repeat;
   mask: var(--actor-glyph) center / contain no-repeat;
 }
@@ -6817,18 +6818,22 @@ body.pane-resizing-y {
    here, a session in the session list. */
 [data-actor="Claude" i] {
   --actor-glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round'/%3E%3C/svg%3E");
+  --actor-color: #c66542;
 }
 
 [data-actor="Codex" i] {
   --actor-glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.5 4l4 4-4 4M8 12h5.5' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --actor-color: #1d9268;
 }
 
 [data-actor="OMP" i] {
   --actor-glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.5 4h11M5.5 4v8.5M10.5 4v6.5a2 2 0 0 0 2 2' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --actor-color: #946bd7;
 }
 
 [data-actor="OpenCode" i] {
   --actor-glyph: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M5.5 4l-4 4 4 4M10.5 4l4 4-4 4' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --actor-color: #3a80dd;
 }
 
 .replay-tab-button[data-actor="Claude" i]::before {
