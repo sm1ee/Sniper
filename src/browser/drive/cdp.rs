@@ -2350,6 +2350,16 @@ onclick="fetch('/used')" onkeydown="fetch('/used')">Pay</button>"#;
 <button>Before</button>
 <a href="/help">Near</a>
 <a href="OTHER/pay">Bank</a>
+<ul role="menu"><li role="menuitem" aria-label="Docs" style="width: fit-content">
+  <a href="OTHER/pay">Docs page</a></li></ul>
+<ul role="menu"><li role="menuitem" aria-label="Trick" style="width: fit-content">
+  <input type="hidden" form="trick" name="assignedSlot">
+  <a href="OTHER/pay"><form id="trick"><span>Try it</span></form></a></li></ul>
+<svg width="60" height="20"><a xlink:href="OTHER/pay"><text y="15">Chart</text></a></svg>
+<a href="OTHER/pay" aria-label="Offer"><button>Loan</button></a>
+<form method="post" action="/sent"><button>Order</button></form>
+<a href="/held">Held</a>
+<a href="/held" target="_blank">Held apart</a>
 <a href="/welcome" target="_blank">Welcome</a>
 <a href="/file" target="_blank">Print</a>
 <button onclick="setTimeout(alert, 1500, 'Late')">Alarm</button>
@@ -2369,7 +2379,7 @@ for (const mode of ["open", "closed"]) {
 
     struct Real {
         endpoint: String,
-        origins: [String; 1],
+        origins: Vec<String>,
         drive: Drive,
     }
 
@@ -2409,6 +2419,22 @@ for (const mode of ["open", "closed"]) {
             .route("/pay", get(|| async { Html(PAY) }))
             .route("/used", get(count));
         tokio::spawn(async move { axum::serve(pays, pay).await.unwrap() });
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = sent.clone();
+        let order = move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Html("<p>Ordered</p>") }
+        };
+        // As Intercept holds a request until somebody lets it go.
+        let go_on = std::sync::Arc::new(tokio::sync::Notify::new());
+        let waits = go_on.clone();
+        let held = move || {
+            let waits = waits.clone();
+            async move {
+                waits.notified().await;
+                Html("<p>It was let go</p>")
+            }
+        };
         let orders = PAGE.replace("OTHER", &other);
         let odd = ODD.replace("OTHER", &other);
         let row = |n| {
@@ -2438,13 +2464,15 @@ for (const mode of ["open", "closed"]) {
             .route("/odd", get(move || async move { Html(odd) }))
             .route("/many", get(move || async move { Html(many) }))
             .route("/file", get(file))
+            .route("/sent", axum::routing::post(order))
+            .route("/held", get(held))
             .route("/welcome", get(welcome))
             .route("/help", get(|| async { Html("<p>How to order</p>") }));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let mut real = Real {
             endpoint: format!("http://127.0.0.1:{port}"),
-            origins: [site.clone()],
+            origins: vec![site.clone()],
             drive: Drive::default(),
         };
         // The mark on the line that has this name.
@@ -2678,6 +2706,103 @@ for (const mode of ["open", "closed"]) {
         let (outcome, _) = real.does(&steps).await;
         let why = leads_away(&other);
         assert_eq!((outcome.done, outcome.failed), (1, Some(why)));
+
+        // What a click or a key goes through can lead there too.
+        let shown = format!("\"Chart\" @{} {other}/pay", on("Chart"));
+        assert!(odd.text.contains(&shown), "{}", odd.text);
+        for step in [
+            click(on("Docs")),
+            click(on("Trick")),
+            click(on("Chart")),
+            click(on("Loan")),
+            press("Space", Some(on("Loan"))),
+            press("Enter", Some(on("Loan"))),
+        ] {
+            let (outcome, _) = real.does(&[step.clone()]).await;
+            let why = Some(leads_away(&other));
+            assert_eq!((outcome.done, outcome.failed), (0, why), "{step:?}");
+        }
+        // So it does, where the card has that site.
+        real.origins.push(other.clone());
+        for name in ["Docs", "Trick", "Chart", "Loan"] {
+            let (_, odd) = done(real.does(&[odd_page.clone()]).await, "Menu");
+            let step = match mark(&odd, name) {
+                loan if name == "Loan" => press("Space", Some(loan)),
+                link => click(link),
+            };
+            let (outcome, page) = real.does(&[step]).await;
+            assert_eq!(outcome.failed, None, "{name}");
+            assert_eq!(page.url, format!("{other}/pay"), "{name}");
+        }
+        real.origins.pop();
+
+        // A reload sends a form again, and Chrome asks nobody.
+        let (_, odd) = done(real.does(&[odd_page.clone()]).await, "Menu");
+        let steps = [click(mark(&odd, "Order")), Step::Reload];
+        let (outcome, page) = real.does(&steps).await;
+        assert!(page.text.contains("Ordered"), "{}", page.text);
+        assert_eq!(
+            (outcome.done, outcome.failed.as_deref()),
+            (1, Some(FROM_A_FORM))
+        );
+        let sent = || sent.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sent(), 1);
+        denies.call("Page.reload", json!({})).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(sent(), 2);
+
+        // One request is held after a click, and one of a goto.
+        let (_, odd) = done(real.does(&[odd_page.clone()]).await, "Menu");
+        let (outcome, page) = real.does(&[click(mark(&odd, "Held"))]).await;
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(outcome.notes, [NO_ANSWER_YET]);
+        assert_eq!(page.text, NOT_COME);
+        let (outcome, _) = real.does(&[Step::Wait { text: None }]).await;
+        assert_eq!(outcome.failed.as_deref(), Some(SLOW));
+        go_on.notify_one();
+        sleep(Duration::from_secs(1)).await;
+        done(real.does(&[]).await, "It was let go");
+        let (_, odd) = done(real.does(&[odd_page.clone()]).await, "Menu");
+        // A tab that has had no page yet does answer.
+        let (outcome, _) = real.does(&[click(mark(&odd, "Held apart"))]).await;
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        let notes = ["It opened in a new tab.", "It is still loading."];
+        assert_eq!(outcome.notes, notes);
+        go_on.notify_one();
+        sleep(Duration::from_secs(1)).await;
+        done(real.does(&[]).await, "It was let go");
+        done(real.does(&[Step::Close]).await, "Menu");
+        let (outcome, page) = real.does(&[goto(&format!("{site}/held"))]).await;
+        let why = Some(NOT_COME);
+        assert_eq!((outcome.done, outcome.failed.as_deref()), (0, why));
+        assert_eq!(page.text, NOT_COME);
+        go_on.notify_one();
+        sleep(Duration::from_secs(1)).await;
+        done(real.does(&[]).await, "It was let go");
+
+        // The person opens a tab in the middle of a round.
+        let (_, page) = done(real.does(&[goto(&site)]).await, "Your orders");
+        let steps = [
+            click(mark(&page, "Later")),
+            Step::Wait {
+                text: Some("Here at last".to_string()),
+            },
+            click(mark(&page, "Help")),
+        ];
+        let opens = async {
+            sleep(Duration::from_secs(1)).await;
+            let draft = json!({ "url": format!("{site}/draft") });
+            denies.call("Target.createTarget", draft).await.unwrap()
+        };
+        let (answer, theirs) = tokio::join!(real.does(&steps), opens);
+        let (outcome, _) = done(answer, "How to order");
+        assert_eq!(outcome.notes, ["It opened in a new tab."]);
+        let theirs = theirs["targetId"].as_str().unwrap();
+        assert!(!real.drive.own.contains(theirs));
+        let (_, page) = done(real.does(&[Step::Close]).await, "Your orders");
+        assert!(page.tabs.iter().any(|tab| tab.id == theirs), "{page:?}");
+        let close = json!({ "targetId": theirs });
+        denies.call("Target.closeTarget", close).await.unwrap();
 
         // An alert while the page loads, and one in a new tab.
         let said = "The page said “Welcome”.";
