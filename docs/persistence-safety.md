@@ -20,6 +20,9 @@ the new body file and its in-memory offsets together.
   With journal data the snapshot is rejected and the files are left untouched.
   Older versions of Sniper may have silently deduplicated such data; recover
   from those files or a known-good backup.
+- A save that a crash cut short leaves its temporary file, which can be a whole
+  copy of the history. The next start removes those of Sniper's own names from
+  the session directories.
 - Journal cleanup is confirmed apart from the save, so a successful save can
   still report unfinished disk cleanup.
 

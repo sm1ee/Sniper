@@ -2250,6 +2250,8 @@ impl SessionRegistry {
             }
         };
 
+        remove_interrupted_saves(&root_dir);
+
         if remove_orphan_quarantined_deleted_session_storage(&root_dir) {
             repair_registry = true;
         }
@@ -3484,6 +3486,62 @@ fn remove_deleted_session_storage_path(path: &Path, id: Uuid) -> bool {
             true
         }
     }
+}
+
+/// What a save was writing when Sniper was killed: whole copies of the traffic
+/// that no clear and no delete reaches. For the start alone, under the lock of
+/// the data directory, when no save can be at work.
+fn remove_interrupted_saves(root_dir: &Path) {
+    remove_temporary_files(root_dir, |name| name == "registry");
+    for entry in fs::read_dir(root_dir).into_iter().flatten().flatten() {
+        if !is_canonical_uuid(&entry.file_name().to_string_lossy())
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        remove_temporary_files(&entry.path(), |name| {
+            matches!(
+                name,
+                "snapshot"
+                    | "state"
+                    | "workspace"
+                    | "agent"
+                    | "transactions"
+                    | "transactions.meta"
+                    | ".transactions.journal.checkpoint"
+            )
+        });
+        let history = entry.path().join("tcp-history");
+        if fs::symlink_metadata(&history).is_ok_and(|metadata| metadata.is_dir()) {
+            remove_temporary_files(&history, is_canonical_uuid);
+        }
+    }
+}
+
+/// Files alone: a link of such a name is not Sniper's, nor is what it leads to.
+fn remove_temporary_files(dir: &Path, is_ours: impl Fn(&str) -> bool) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file_name = entry.file_name();
+        if !file_name
+            .to_str()
+            .and_then(|name| name.rsplit_once(".tmp-"))
+            .is_some_and(|(name, id)| is_ours(name) && is_canonical_uuid(id))
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        let path = entry.path();
+        match fs::remove_file(&path) {
+            Ok(()) => warn!(path = %path.display(), "removed what an interrupted save left"),
+            Err(error) => {
+                warn!(%error, path = %path.display(), "failed to remove what an interrupted save left")
+            }
+        }
+    }
+}
+
+fn is_canonical_uuid(value: &str) -> bool {
+    Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
 }
 
 fn rebuild_registry_from_session_dirs(
@@ -8719,6 +8777,78 @@ mod tests {
             assert_eq!(link_target.join("marker").exists(), !dangling);
             std::fs::remove_dir_all(data_dir).unwrap();
         }
+    }
+
+    // Killed in the middle of a save, Sniper left whole copies of the traffic
+    // beside the session, which no clear reached.
+    #[test]
+    fn a_start_removes_what_interrupted_saves_left() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-cut-saves-{}", Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let other = registry.create_session(Some("Not open".into())).unwrap();
+        let other_dir = registry.session_storage_path(other.id).unwrap();
+        let root = registry.root_dir.clone();
+        let id = Uuid::new_v4();
+        let mut left = vec![root.join(format!("registry.tmp-{id}"))];
+        let mut kept = vec![
+            root.join(format!("notes.tmp-{id}")),
+            root.join("registry.tmp-mine"),
+            other_dir.join("transactions.ndjson"),
+            other_dir.join(format!("other.tmp-{id}")),
+            other_dir.join("state.tmp-1"),
+            other_dir.join(format!("state.tmp-{}", id.simple())),
+            other_dir.join(format!(".transactions.ndjson.corrupt-{id}")),
+        ];
+        for dir in [active.storage_dir(), &other_dir] {
+            let history = dir.join("tcp-history");
+            std::fs::create_dir_all(&history).unwrap();
+            for name in [
+                "snapshot",
+                "state",
+                "workspace",
+                "agent",
+                "transactions",
+                "transactions.meta",
+                ".transactions.journal.checkpoint",
+            ] {
+                left.push(dir.join(format!("{name}.tmp-{id}")));
+            }
+            left.push(history.join(format!("{id}.tmp-{id}")));
+        }
+        kept.push(other_dir.join("tcp-history").join(format!("mine.tmp-{id}")));
+        for path in left.iter().chain(&kept) {
+            std::fs::write(path, b"synthetic traffic").unwrap();
+        }
+        // A name of Sniper's own that is not a file it wrote.
+        let folder = other_dir.join(format!("workspace.tmp-{}", Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        kept.push(folder);
+        #[cfg(unix)]
+        {
+            let target = data_dir.join("synthetic-target");
+            std::fs::write(&target, b"not Sniper's").unwrap();
+            let link = other_dir.join(format!("transactions.tmp-{}", Uuid::new_v4()));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let elsewhere = data_dir.join("synthetic-elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            let inside = elsewhere.join(format!("transactions.tmp-{id}"));
+            std::fs::write(&inside, b"not Sniper's").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.join(Uuid::new_v4().to_string())).unwrap();
+            kept.extend([target, link, inside]);
+        }
+        drop(active);
+        drop(registry);
+
+        drop(SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap());
+
+        for path in &left {
+            assert!(!path.exists(), "{} is still there", path.display());
+        }
+        for path in &kept {
+            assert!(path.exists(), "{} is gone", path.display());
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
