@@ -872,3 +872,38 @@ async fn each_client_has_the_servers_limit_of_calls_to_itself() {
         }
     }
 }
+
+/// The reset a client gets is the server's own, by which a gRPC library knows
+/// that it can send the call again.
+#[tokio::test]
+async fn a_call_the_server_did_not_take_is_refused_to_the_client_too() {
+    // GOAWAY with NO_ERROR says that streams above the last one it names were
+    // not looked at.
+    fn going_away(_: u32) -> Vec<u8> {
+        frame(7, 0, 0, &[0; 8])
+    }
+    for (what, answer) in [
+        ("refused", (|stream| reset(stream, 7)) as fn(u32) -> Vec<u8>),
+        ("going away", going_away),
+    ] {
+        let origin = origin_by_hand(answer).await;
+        let (state, proxy) = start_proxy("grpc-refused").await;
+        let mut channel = speak_http2(tunnel(proxy, origin).await).await;
+        let mut ask = unary(origin, "Unary");
+        let uri = ask.uri().to_string().replace("https:", "http:");
+        *ask.uri_mut() = uri.parse().unwrap();
+        let refused = soon(what, channel.send_request(ask)).await;
+        let refused = refused.map(|answer| answer.status()).unwrap_err();
+        let mut why = refused.to_string();
+        let mut source = std::error::Error::source(&refused);
+        while let Some(cause) = source {
+            why += &format!(": {cause}");
+            source = cause.source();
+        }
+        assert!(why.contains("refused stream"), "{what}: {why}");
+        let record = record_that(&state, "/echo.Echo/Unary", |_| true).await;
+        assert_eq!(record.request.body_bytes(), message("hello"), "{what}");
+        let notes = record.notes.join(" ");
+        assert!(notes.contains("not this 502"), "{what}: {notes}");
+    }
+}

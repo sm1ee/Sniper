@@ -186,6 +186,14 @@ impl Error {
         matches!(self.inner.kind, Kind::Upgrade)
     }
 
+    /// Sniper patch: the reset that tells an HTTP/2 client that its request was
+    /// not looked at, where that is what the server said of this one.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "http2"))]
+    pub fn refused_stream(&self) -> Option<BoxError> {
+        crate::retry::is_retryable_error(self)
+            .then(|| h2::Error::from(h2::Reason::REFUSED_STREAM).into())
+    }
+
     // private
 
     #[allow(unused)]

@@ -5301,6 +5301,24 @@ async fn serve_https_mitm(
     Ok(())
 }
 
+/// Goes with the answer to a request that its server did not look at. An HTTP/2
+/// client gets the server's reset in place of that answer, and by it knows that
+/// it can send the request again.
+#[derive(Clone, Debug)]
+struct NotLookedAt(Arc<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for NotLookedAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server did not look at the request")
+    }
+}
+
+impl std::error::Error for NotLookedAt {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
 /// Serves the HTTP requests a CONNECT tunnel carries, decrypted or plain, and
 /// says whether any came.
 async fn serve_tunnel_requests<I>(
@@ -5348,9 +5366,13 @@ where
         // hyper runs each HTTP/2 stream in a task of its own.
         let client = client.clone();
         async move {
-            match client {
+            let Ok(mut answer) = match client {
                 Some(client) => CLIENT_CONNECTION.scope(client, answer).await,
                 None => answer.await,
+            };
+            match answer.extensions_mut().remove::<NotLookedAt>() {
+                Some(reset) => Err(reset),
+                None => Ok(answer),
             }
         }
     });
@@ -7557,6 +7579,7 @@ async fn execute_streaming_http_exchange(
             )
         }
         Err(error) => {
+            let refused = error.refused_stream().filter(|_| over_h2);
             let message = log_unanswered(
                 &session,
                 error,
@@ -7568,7 +7591,10 @@ async fn execute_streaming_http_exchange(
             )
             .await;
             notes.push(message.clone());
-            let (response, response_capture) = synthetic_error_response_for_method(
+            if refused.is_some() {
+                notes.push("The client got the server's refusal, not this 502.".to_string());
+            }
+            let (mut response, response_capture) = synthetic_error_response_for_method(
                 StatusCode::BAD_GATEWAY,
                 &message,
                 &state,
@@ -7599,6 +7625,11 @@ async fn execute_streaming_http_exchange(
                 with_auto_color(record, request_color.clone()),
             )
             .await;
+            if let Some(refused) = refused {
+                response
+                    .extensions_mut()
+                    .insert(NotLookedAt(refused.into()));
+            }
             response
         }
     }

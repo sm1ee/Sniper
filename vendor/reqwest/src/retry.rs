@@ -267,7 +267,7 @@ impl<B> tower::retry::Policy<Req, http::Response<B>, crate::Error> for Policy {
     }
 }
 
-fn is_retryable_error(err: &crate::Error) -> bool {
+pub(crate) fn is_retryable_error(err: &crate::Error) -> bool {
     use std::error::Error as _;
 
     // pop the reqwest::Error
