@@ -984,7 +984,12 @@ fn round(
             "Programs on this computer can control this browser while it is open.".to_string(),
         );
     }
-    let mut act = Act::asks(title, button, done).again("the browser");
+    let mut act = Act::asks(title, button, done);
+    // It says more than a card for a step does, so an answer to one of those
+    // does not cover it.
+    if opens.is_none() {
+        act = act.again("the browser");
+    }
     // Not through `detail`, which would cut the last line.
     act.detail = lines.join("\n");
     act.always_asks = opens.is_some() || unsaid;
@@ -1934,6 +1939,8 @@ button @25"#,
         );
         assert_eq!(act.done, "Opened https://shop.example.com/a");
         assert!(act.always_asks);
+        // "Don't ask again" on a click is not about this.
+        assert_eq!(act.again, None);
         let act = card(steps, None, Some(BrowserKind::Ego)).unwrap();
         assert_eq!(act.detail, "Open https://shop.example.com/a");
 
