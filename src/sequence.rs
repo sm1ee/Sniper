@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     error::Error as StdError,
     fmt,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Weak},
 };
 
 use anyhow::{anyhow, Result};
@@ -618,6 +618,7 @@ pub async fn run_sequence(
     session: Arc<SessionContext>,
     definition: SequenceDefinition,
     agent: Option<&str>,
+    caller: Option<Weak<()>>,
 ) -> Result<SequenceRunRecord> {
     if definition.steps.is_empty() {
         return Err(anyhow!("Sequence has no steps"));
@@ -644,7 +645,14 @@ pub async fn run_sequence(
         .await;
 
     for step in &definition.steps {
-        if agent.is_some_and(|token| !state.agents.may_send(token)) {
+        let stopped = if agent.is_some_and(|token| !state.agents.may_send(token)) {
+            Some("The person stopped the agent.")
+        } else if caller.as_ref().is_some_and(|it| it.strong_count() == 0) {
+            Some("The run ended here: the program or window that started it went away.")
+        } else {
+            None
+        };
+        if let Some(reason) = stopped {
             step_results.push(StepResult {
                 step_id: step.id,
                 label: step.label.clone(),
@@ -652,7 +660,7 @@ pub async fn run_sequence(
                 status: None,
                 duration_ms: None,
                 extracted: HashMap::new(),
-                error: Some("The person stopped the agent.".to_string()),
+                error: Some(reason.to_string()),
             });
             failed = true;
             break;
@@ -1463,7 +1471,7 @@ mod tests {
             ],
         };
 
-        let run = run_sequence(state, session.clone(), definition, None)
+        let run = run_sequence(state, session.clone(), definition, None, None)
             .await
             .unwrap();
 
@@ -1573,7 +1581,7 @@ mod tests {
             ],
         };
 
-        let run = run_sequence(state, session.clone(), definition, None)
+        let run = run_sequence(state, session.clone(), definition, None, None)
             .await
             .unwrap();
 
@@ -1637,7 +1645,7 @@ mod tests {
             }],
         };
 
-        let run = run_sequence(state, session.clone(), definition, None)
+        let run = run_sequence(state, session.clone(), definition, None, None)
             .await
             .unwrap();
         assert_eq!(run.status, SequenceRunStatus::Failed);
@@ -1697,7 +1705,7 @@ mod tests {
             }],
         };
 
-        let run = run_sequence(state, session.clone(), definition, None)
+        let run = run_sequence(state, session.clone(), definition, None, None)
             .await
             .unwrap();
 
@@ -1770,7 +1778,7 @@ mod tests {
         std::fs::remove_file(&registry_path).unwrap();
         std::fs::create_dir(&registry_path).unwrap();
 
-        let error = run_sequence(state.clone(), session.clone(), definition, None)
+        let error = run_sequence(state.clone(), session.clone(), definition, None, None)
             .await
             .unwrap_err();
 

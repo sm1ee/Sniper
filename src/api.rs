@@ -8686,11 +8686,14 @@ async fn run_sequence(
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
     let agent = agent_token(&headers).map(str::to_string);
-    // A run is recorded at its end, so it goes on when its caller disconnects:
-    // the requests it had sent would otherwise belong to no run.
+    // A run is recorded at its end, so it outlives its caller: the requests it
+    // had sent would otherwise belong to no run. It sends no further step then,
+    // as Ctrl+C in sniper-cli asks for.
+    let waits = Arc::new(());
+    let caller = Some(Arc::downgrade(&waits));
     tokio::spawn(async move {
         let _session_owner = session_owner;
-        match sequence::run_sequence(state, session, definition, agent.as_deref()).await {
+        match sequence::run_sequence(state, session, definition, agent.as_deref(), caller).await {
             Ok(record) => Json(record).into_response(),
             Err(error) => (sequence_run_error_status(&error), error.to_string()).into_response(),
         }
@@ -12913,15 +12916,14 @@ mod tests {
         assert_eq!(call.await.unwrap().0, 403);
     }
 
-    // Its requests are sent whether or not somebody waits for the answer, so
-    // the run is there to read. One that the person stopped still ends.
+    // What it sent is there to read, and it sends no more.
     #[tokio::test]
     async fn a_sequence_whose_caller_hangs_up_leaves_its_run() {
         let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let it = AgentActs::new("sniper-route-sequence-hang-up").await;
         let session = it.state.session().await;
         it.state.agents.set_mode(it.session, Mode::Any);
-        for (stopped, sent) in [(false, 2), (true, 1)] {
+        for (stopped, reason) in [(false, "went away"), (true, "stopped the agent")] {
             let (upstream, accepted, release) = echo_upstream_holding_one().await;
             let step = |path: &str| {
                 let mut request = test_editable_request(path);
@@ -12962,18 +12964,10 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             };
             let steps = &record.step_results;
-            assert_eq!(
-                steps
-                    .iter()
-                    .filter(|step| step.transaction_id.is_some())
-                    .count(),
-                sent,
-                "{steps:?}"
-            );
-            assert_eq!(
-                steps[1].error.as_deref(),
-                stopped.then_some("The person stopped the agent.")
-            );
+            assert!(steps[0].transaction_id.is_some(), "{steps:?}");
+            assert!(steps[1].transaction_id.is_none(), "{steps:?}");
+            let error = steps[1].error.as_deref().unwrap_or_default();
+            assert!(error.contains(reason), "{error}");
         }
         let _ = std::fs::remove_dir_all(&it.data_dir);
     }
