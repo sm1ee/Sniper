@@ -4956,6 +4956,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
         && parsed_json
             .as_ref()
             .is_some_and(openapi_spec_value_detected)
+        || openapi_yaml_detected(body)
     {
         findings.push(make_finding(
             record,
@@ -5036,6 +5037,16 @@ fn json_value_looks_like_git_commit(value: &serde_json::Value) -> bool {
             .get("commit")
             .is_some_and(|commit| commit.is_object())
         && (object.get("author").is_some() || value.pointer("/commit/author").is_some())
+}
+
+/// A specification in YAML begins with its version, after comments at most; a
+/// manual that quotes one does not.
+fn openapi_yaml_detected(body: &str) -> bool {
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\A(?:\s*(?:#|---)[^\n]*\n)*\s*(?:openapi|swagger)\s*:\s*["']?[23]\."#)
+            .expect("valid specification pattern")
+    });
+    VERSION.is_match(body) && body.contains("\ninfo:") && body.contains("\npaths:")
 }
 
 fn openapi_spec_value_detected(value: &serde_json::Value) -> bool {
@@ -11397,6 +11408,37 @@ mod tests {
                 .any(|f| f.category == "info" && f.title.contains("Swagger")),
             "Should detect Swagger/OpenAPI spec exposure"
         );
+    }
+
+    // Only the JSON form was found.
+    #[test]
+    fn a_specification_in_yaml_is_found() {
+        let spec = "openapi: 3.0.1\ninfo:\n  title: Shop\npaths:\n  /orders:\n    get: {}\n";
+        let title = "Swagger/OpenAPI spec exposed".to_string();
+        for (kind, body) in [
+            ("application/yaml", spec.to_string()),
+            ("text/plain", format!("# Shop\n---\n{spec}")),
+            (
+                "text/plain",
+                spec.replace("openapi: 3.0.1", "swagger: \"2.0\"")
+                    .replace('\n', "\r\n"),
+            ),
+        ] {
+            assert!(titles_for("/docs", kind, &body).contains(&title), "{body}");
+        }
+        for (kind, body) in [
+            (
+                "text/markdown",
+                format!("# Write one\n\nBegin with:\n\n{spec}"),
+            ),
+            ("text/html", format!("<pre>\n{spec}</pre>")),
+            (
+                "text/plain",
+                "openapi: 3.0.1\nSee paths: and info: in it.\n".into(),
+            ),
+        ] {
+            assert!(!titles_for("/docs", kind, &body).contains(&title), "{body}");
+        }
     }
 
     #[test]
