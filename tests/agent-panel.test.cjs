@@ -112,12 +112,51 @@ test("the stream of a session starts again without lines twice", () => {
   assert.equal(f.shown().length, 3);
 });
 
-test("nothing the agent writes becomes markup, a link or a picture", () => {
-  const make = (tag, className, content) => {
-    const node = new Node(tag);
-    if (Array.isArray(content)) node.append(...content); else node.textContent = content || "";
-    return node;
+const make = (tag, className, content) => {
+  const node = new Node(tag);
+  if (Array.isArray(content)) node.append(...content); else node.textContent = content || "";
+  return node;
+};
+
+// The numbers the page shows for an answer, with what is inside an item in brackets.
+function numbered(text) {
+  const list = (node) => {
+    let number = Number(node.attributes.start || 1);
+    return node.children.map((item) => {
+      const inner = item.children.filter((child) => ["ol", "ul"].includes(child.tag)).map(list);
+      return (node.tag === "ol" ? number++ : "-") + (inner.length ? `(${inner.join(" ")})` : "");
+    }).join(" ");
   };
+  return prose(text, make).map((node) => (["ol", "ul"].includes(node.tag) ? list(node) : node.tag));
+}
+
+test("a numbered list keeps its numbers, whatever is inside and between its items", () => {
+  assert.deepEqual(numbered("1. a\n   - b\n   - c\n   - d\n   - e\n2. f\n3. g\n4. h"), ["1(- - - -) 2 3 4"]);
+  assert.deepEqual(numbered("1. a\n   1. b\n   2. c\n2. d\n   - e\n     1. f\n   - g\n   1. h\n\n3. i"), ["1(1 2) 2(-(1) - 1) 3"]);
+  assert.deepEqual(numbered("- a\n  1. b\n  2. c\n- d"), ["-(1 2) -"]);
+  assert.deepEqual(numbered("3. a\n4. b"), ["3 4"]);
+  assert.deepEqual(numbered("1. a\n\nBetween.\n\n2. b\n   ```\n   c\n   ```\n3. d\n4. e"), ["1", "p", "2", "pre", "3 4"]);
+});
+
+test("a block of code in an item is without the item's indent, and ends where it ends", () => {
+  const code = (text) => prose(text, make).filter((node) => node.tag === "pre").map((node) => node.textContent);
+  assert.deepEqual(code("1. a\n   ```http\n   GET / HTTP/1.1\n     b\n\n   c\n   ```\n2. d"), ["GET / HTTP/1.1\n  b\n\nc"]);
+  assert.deepEqual(code("1. ```\n   GET / HTTP/1.1\n   ```\n2. d"), ["GET / HTTP/1.1"]);
+  assert.deepEqual(numbered("1. ```\n   GET / HTTP/1.1\n   ```\n2. d"), ["1", "pre", "2"]);
+});
+
+test("a cell can hold a bar, and code, bold and numbers need no space around them", () => {
+  const drawn = (text) => {
+    const nodes = prose(text, make, { number: (part) => make("number", "", part) });
+    return nodes.flatMap((node) => node.all((each) => ["td", "code", "strong", "number"].includes(each.tag)))
+      .map((node) => `${node.tag} ${node.textContent}`);
+  };
+  assert.deepEqual(drawn("| a | b |\n|---|---|\n| `x \\| y` | #12 |"), ["td x | y", "code x | y", "td #12", "number #12"]);
+  assert.deepEqual(drawn("`/orders`에서 **`a`와 `*.example.com`**을 #123은 (#124)"),
+    ["code /orders", "strong a와 *.example.com", "code a", "code *.example.com", "number #123", "number #124"]);
+});
+
+test("nothing the agent writes becomes markup, a link or a picture", () => {
   const text = "<img src=x onerror=alert(1)> [here](http://example.com/?leak) ![](http://example.com/p.png)\n\n# Found\n- **`/orders`** is open\n  - for all\n1. one\n\n| a | b |\n|---|---|\n| 1 | <b>2</b> |\n```\n<script>\n```\nend";
   const blocks = prose(text, make);
   assert.deepEqual(blocks.map((node) => node.tag), ["p", "p", "ul", "ol", "div", "pre", "p"]);

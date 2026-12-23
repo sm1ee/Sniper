@@ -35,8 +35,11 @@
   function prose(text, make, { number, code = (text) => make("pre", "", text) } = {}) {
     const words = (text) => inline(text, make, number);
     const lines = text.split("\n"), blocks = [];
-    const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
-    let list = null, paragraph = [];
+    // A bar that belongs to a cell is written with a backslash.
+    const cells = (line) => line.trim().replace(/\\\|/g, "\0").replace(/^\||\|$/g, "").split("|")
+      .map((cell) => cell.trim().replace(/\0/g, "|"));
+    // The lists the last item was in, the outermost first.
+    let lists = [], paragraph = [];
     const endParagraph = () => {
       if (paragraph.length) blocks.push(make("p", "", words(paragraph.join("\n"))));
       paragraph = [];
@@ -46,23 +49,37 @@
       const item = line.match(/^(\s*)(?:[-*•]|(\d{1,4})[.)])\s+(.*)$/);
       if (item) {
         endParagraph();
-        const tag = item[2] ? "ol" : "ul";
-        const nested = item[1].length > 1;
-        if (!list || (list.tag !== tag && !nested)) {
+        const tag = item[2] ? "ol" : "ul", indent = item[1].length;
+        while (lists.length > 1 && indent < lists[lists.length - 1].indent) lists.pop();
+        let list = lists[lists.length - 1];
+        // In a list of its own, inside the item above it: the numbers around it
+        // do not count its items.
+        const nested = !!list && indent > list.indent + 1;
+        if (!list || nested || list.tag !== tag) {
+          if (!nested) lists.pop();
           list = { tag, node: make(tag, "") };
           if (item[2]) list.node.setAttribute("start", item[2]);
-          blocks.push(list.node);
+          const outer = lists[lists.length - 1];
+          if (outer) outer.item.append(list.node); else blocks.push(list.node);
+          lists.push(list);
         }
-        list.node.append(make("li", nested ? "is-nested" : "", words(item[3])));
+        list.indent = indent;
+        const fence = /^```[^`]*$/.test(item[3]);
+        list.item = make("li", "", fence ? [] : words(item[3]));
+        list.node.append(list.item);
+        // A block of code that begins beside its number is read as one below it.
+        if (fence) lines[at--] = " ".repeat(line.length - item[3].length) + item[3];
         continue;
       }
       // Blank lines are between the items of one list too.
       if (!line.trim()) { endParagraph(); continue; }
-      list = null;
+      lists = [];
       if (/^\s*```/.test(line)) {
         endParagraph();
         const block = [];
-        for (at += 1; at < lines.length && !/^\s*```/.test(lines[at]); at += 1) block.push(lines[at]);
+        // Without the indent of the item it is in, which is no part of the code.
+        const inside = new RegExp(`^\\s{0,${line.search(/\S/)}}`);
+        for (at += 1; at < lines.length && !/^\s*```/.test(lines[at]); at += 1) block.push(lines[at].replace(inside, ""));
         blocks.push(code(block.join("\n")));
       } else if (/^\s*\|/.test(line) && /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(lines[at + 1] || "")) {
         endParagraph();

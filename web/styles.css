@@ -1633,9 +1633,8 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   margin-top: 4px;
 }
 
-.agent-agent li.is-nested {
-  margin-left: 16px;
-  list-style-type: circle;
+.agent-agent li > :is(ul, ol) {
+  margin-top: 4px;
 }
 
 .agent-agent code {
