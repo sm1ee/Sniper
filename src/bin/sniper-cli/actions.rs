@@ -658,10 +658,14 @@ impl Tools {
         };
         let _alone = self.sending.lock().await;
         self.api.post_status("/api/sequences", &payload).await?;
-        Ok(format!(
+        let mut told = format!(
             "Saved. Its id is {}. Nothing is sent yet: action sequence.run runs it.",
             definition.id
-        ))
+        );
+        for warning in sniper::sequence::unset_variable_warnings(&definition) {
+            told += &format!("\n{warning}");
+        }
+        Ok(told)
     }
 
     async fn sequence(&self, id: Uuid) -> Result<SequenceDefinition> {

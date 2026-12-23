@@ -1431,6 +1431,28 @@ async fn a_sequence_step_with_a_whole_url_goes_to_it() {
     assert_eq!(steps[1]["request"]["host"], "shop.example.com");
 }
 
+// The window and `sniper-cli` said it, and the agent read only "Saved".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_is_told_of_a_variable_that_no_step_sets() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/login").await;
+    let (tools, _messages) = fixture.agent();
+    let profile = json!({
+        "request": 1, "label": "Profile", "headers": { "Authorization": "Bearer {{token}}" },
+    });
+    let mut login = json!({ "request": 1, "label": "Log in" });
+    let save = json!({ "name": "One", "steps": [login, profile] });
+    let saved = tools.call("sequence_save", save).await.unwrap();
+    let warning = r#"Step 2 ("Profile"): no earlier step sets {{token}}."#;
+    assert!(saved.contains(warning), "{saved}");
+    assert!(saved.starts_with("Saved. Its id is "), "{saved}");
+
+    login["extract"] = json!([{ "name": "token", "body": "access_token\":\"([^\"]+)" }]);
+    let save = json!({ "name": "Two", "steps": [login, profile] });
+    let saved = tools.call("sequence_save", save).await.unwrap();
+    assert!(!saved.contains("no earlier step"), "{saved}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_saves_a_sequence_that_signs_in_with_what_it_does_not_see() {
     let fixture = Fixture::start().await;
