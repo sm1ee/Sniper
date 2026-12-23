@@ -1276,6 +1276,7 @@ async fn no_operation_shows_what_signs_in() {
         raw_data: raw("callback-secret-0123456789"),
         correlation_id: "example".into(),
         delivered_once: false,
+        listing: None,
     };
     let session = fixture.state.session().await;
     let callback_id = callback.id;

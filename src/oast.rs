@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -17,6 +17,7 @@ use rsa::pkcs8::EncodePublicKey;
 use rsa::sha2::Sha256;
 use rsa::Oaep;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{broadcast, RwLock};
 use tracing::{debug, info, warn};
 use url::{form_urlencoded, Url};
@@ -102,6 +103,11 @@ pub struct OastCallback {
     /// that looks like an earlier one is a second call of the target.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivered_once: bool,
+    /// For a server that lists its callbacks at each poll: its id or time of
+    /// this one, and how many equal ones it listed before it. `None` in what an
+    /// older version saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,6 +125,8 @@ pub struct OastCallbackDedupKey {
     remote_addr: String,
     correlation_id: String,
     raw_data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listing: Option<String>,
 }
 
 impl OastCallback {
@@ -280,6 +288,46 @@ impl OastStore {
         }
         let _ = self.events.send(summary);
         true
+    }
+
+    /// Files what one poll brought, and tells whether that changed anything.
+    async fn push_poll(&self, callbacks: Vec<OastCallback>, generation: u64) -> bool {
+        let mut changed = self.adopt_saved(&callbacks).await;
+        for callback in callbacks {
+            changed |= self.push_if_generation(callback, generation).await;
+        }
+        changed
+    }
+
+    /// An older version kept no `listing`, and dropped each entry that looked
+    /// like one it had. What it saved gets the listing of the first such entry,
+    /// and the others stay out, or they would all come back once.
+    async fn adopt_saved(&self, listed: &[OastCallback]) -> bool {
+        let mut cleared_keys = self.cleared_keys.write().await;
+        let mut entries = self.entries.write().await;
+        let cleared = cleared_keys.iter().filter(|key| key.listing.is_none());
+        let mut saved: HashMap<_, _> = cleared.map(|key| (key.clone(), None)).collect();
+        let rows = entries.iter().enumerate();
+        saved.extend(
+            rows.filter(|(_, row)| row.listing.is_none())
+                .filter_map(|(index, row)| Some((callback_dedup_key(row)?, Some(index)))),
+        );
+        let mut adopted = HashSet::new();
+        for mut key in listed.iter().filter_map(callback_dedup_key) {
+            let listing = key.listing.take();
+            let Some(row) = saved.get_mut(&key) else {
+                continue;
+            };
+            adopted.insert(key.clone());
+            if let Some(index) = row.take() {
+                entries[index].listing = listing;
+            } else {
+                let key = OastCallbackDedupKey { listing, ..key };
+                push_cleared_key(&mut cleared_keys, key, self.max_entries);
+            }
+        }
+        cleared_keys.retain(|key| !adopted.contains(key));
+        !adopted.is_empty()
     }
 
     pub fn clear_generation(&self) -> u64 {
@@ -554,7 +602,20 @@ fn callback_dedup_key(callback: &OastCallback) -> Option<OastCallbackDedupKey> {
         remote_addr: callback.remote_addr.trim().to_string(),
         correlation_id: callback.correlation_id.trim().to_string(),
         raw_data: callback.raw_data.clone(),
+        listing: callback.listing.clone(),
     })
+}
+
+/// Tells equal entries of one answer apart, which are as many calls.
+fn count_equal_entries(callbacks: &mut [OastCallback]) {
+    let mut listed = HashMap::new();
+    for callback in callbacks {
+        let before: &mut usize = listed.entry(callback_dedup_key(callback)).or_default();
+        if let Some(listing) = &mut callback.listing {
+            listing.push_str(&format!(" {before}"));
+        }
+        *before += 1;
+    }
 }
 
 // ── Helper: extract domain from URL ──
@@ -767,6 +828,7 @@ fn callback_fields_within_oast_limits(callback: &OastCallback) -> bool {
         && callback.remote_addr.len() <= MAX_OAST_CALLBACK_FIELD_BYTES
         && callback.raw_data.len() <= MAX_OAST_CALLBACK_FIELD_BYTES
         && callback.correlation_id.len() <= MAX_OAST_CALLBACK_FIELD_BYTES
+        && callback.listing.as_ref().map_or(0, String::len) <= MAX_OAST_CALLBACK_FIELD_BYTES
 }
 
 // ── Generate payload (multi-backend aware) ──
@@ -1227,6 +1289,7 @@ fn parse_interactsh_interaction(json: &[u8]) -> Option<OastCallback> {
         raw_data: interaction.raw_request,
         correlation_id: interaction.unique_id,
         delivered_once: true,
+        listing: None,
     })
 }
 
@@ -1303,9 +1366,8 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> OastPoll {
         );
     }
 
-    events
+    let mut callbacks: Vec<_> = events
         .into_iter()
-        .take(MAX_OAST_POLL_CALLBACKS)
         .map(|ev| OastCallback {
             id: Uuid::new_v4(),
             received_at: Utc::now(),
@@ -1314,10 +1376,13 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> OastPoll {
             raw_data: ev.data,
             correlation_id: ev.id,
             delivered_once: false,
+            listing: Some(String::new()),
         })
-        .filter(callback_fields_within_oast_limits)
-        .collect::<Vec<_>>()
-        .into()
+        .collect();
+    count_equal_entries(&mut callbacks);
+    callbacks.truncate(MAX_OAST_POLL_CALLBACKS);
+    callbacks.retain(callback_fields_within_oast_limits);
+    callbacks.into()
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -1373,6 +1438,15 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> OastPoll 
             alias = "correlation_id"
         )]
         correlation_id: String,
+        /// What tells the call from an equal one, of whatever type.
+        #[serde(default)]
+        id: Value,
+        #[serde(default)]
+        received_at: Value,
+        #[serde(default)]
+        timestamp: Value,
+        #[serde(default)]
+        time: Value,
     }
 
     #[derive(Deserialize)]
@@ -1408,21 +1482,33 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> OastPoll 
         );
     }
 
-    raw_callbacks
+    let mut callbacks: Vec<_> = raw_callbacks
         .into_iter()
-        .take(MAX_OAST_POLL_CALLBACKS)
-        .map(|raw| OastCallback {
-            id: Uuid::new_v4(),
-            received_at: Utc::now(),
-            protocol: raw.protocol,
-            remote_addr: raw.remote_addr,
-            raw_data: raw.raw_data,
-            correlation_id: raw.correlation_id,
-            delivered_once: false,
+        .map(|raw| {
+            let given = [raw.id, raw.received_at, raw.timestamp, raw.time];
+            let at = given[1..].iter().filter_map(Value::as_str);
+            let at = at.filter_map(|at| at.parse().ok()).next();
+            let listing = given.iter().find_map(|value| match value {
+                Value::String(text) if !text.is_empty() => Some(text.clone()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            });
+            OastCallback {
+                id: Uuid::new_v4(),
+                received_at: at.unwrap_or_else(Utc::now),
+                protocol: raw.protocol,
+                remote_addr: raw.remote_addr,
+                raw_data: raw.raw_data,
+                correlation_id: raw.correlation_id,
+                delivered_once: false,
+                listing: Some(listing.unwrap_or_default()),
+            }
         })
-        .filter(callback_fields_within_oast_limits)
-        .collect::<Vec<_>>()
-        .into()
+        .collect();
+    count_equal_entries(&mut callbacks);
+    callbacks.truncate(MAX_OAST_POLL_CALLBACKS);
+    callbacks.retain(callback_fields_within_oast_limits);
+    callbacks.into()
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -1812,17 +1898,7 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
                 "OAST callbacks received"
             );
             let mutation_guard = session.mutation_guard().await;
-            let mut inserted = 0usize;
-            for callback in callbacks {
-                if session
-                    .oast
-                    .push_if_generation(callback, clear_generation)
-                    .await
-                {
-                    inserted += 1;
-                }
-            }
-            if inserted == 0 {
+            if !session.oast.push_poll(callbacks, clear_generation).await {
                 debug!(
                     provider = %config.provider,
                     session_id = %session.id(),
@@ -1934,11 +2010,7 @@ pub(crate) async fn poll_session_interactsh(
         return;
     }
     let _mutation_guard = session.mutation_guard().await;
-    let mut inserted = false;
-    for callback in callbacks {
-        inserted |= session.oast.push_if_generation(callback, generation).await;
-    }
-    if inserted {
+    if session.oast.push_poll(callbacks, generation).await {
         session.schedule_state_persist();
     }
 }
@@ -2074,6 +2146,7 @@ mod tests {
             raw_data: String::new(),
             correlation_id: protocol.to_string(),
             delivered_once: false,
+            listing: None,
         }
     }
 
@@ -2673,6 +2746,142 @@ mod tests {
         let callbacks = poll_boast(&base, &reqwest::Client::new()).await.callbacks;
 
         assert!(callbacks.is_empty());
+    }
+
+    /// Files what a Custom server that answers with `list` gives, as the poller
+    /// does.
+    async fn poll_custom_into(store: &OastStore, list: serde_json::Value) {
+        let body = list.to_string();
+        let (server_url, server) = serve_interactsh(move |_| ("200 OK", body.clone())).await;
+        let config = OastConfig {
+            enabled: true,
+            server_url,
+            token: String::new(),
+            polling_interval_secs: 1,
+            provider: OastProvider::Custom,
+        };
+        let generation = store.clear_generation();
+        let poll = poll_custom(&config, &reqwest::Client::new()).await;
+        server.abort();
+        store.push_poll(poll.callbacks, generation).await;
+    }
+
+    /// One DNS call as a Custom server gives it, with what `more` adds.
+    fn listed(more: serde_json::Value) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "protocol": "dns",
+            "remote_address": "127.0.0.1:53",
+            "correlation_id": "abc",
+        });
+        let more = more.as_object().unwrap().clone();
+        entry.as_object_mut().unwrap().extend(more);
+        entry
+    }
+
+    #[tokio::test]
+    async fn a_call_made_twice_is_two_rows_when_the_server_lists_it_twice() {
+        let store = OastStore::new(16);
+        let same = || listed(serde_json::json!({}));
+
+        poll_custom_into(&store, serde_json::json!([same()])).await;
+        poll_custom_into(&store, serde_json::json!([same()])).await;
+        assert_eq!(store.count().await, 1, "the entry is only listed again");
+        for _ in 0..2 {
+            poll_custom_into(&store, serde_json::json!([same(), same()])).await;
+            assert_eq!(store.count().await, 2);
+        }
+
+        store.clear().await;
+        poll_custom_into(&store, serde_json::json!([same(), same()])).await;
+        assert_eq!(store.count().await, 0, "these two were cleared");
+        poll_custom_into(&store, serde_json::json!([same(), same(), same()])).await;
+        assert_eq!(store.count().await, 1, "the third is a call made since");
+    }
+
+    // A server that gives only what is new, or drops what is old, never lists
+    // two equal entries at once.
+    #[tokio::test]
+    async fn an_id_or_a_time_of_the_server_tells_a_call_from_an_equal_one() {
+        for (name, first, second) in [
+            ("id", "one", "two"),
+            ("id", "7", "8"),
+            ("timestamp", "2026-01-02T03:04:05Z", "2026-01-02T03:04:06Z"),
+            (
+                "received_at",
+                "2026-01-02T03:04:05Z",
+                "2026-01-02T03:04:06Z",
+            ),
+            ("time", "2026-01-02T03:04:05Z", "2026-01-02T03:04:06Z"),
+        ] {
+            let store = OastStore::new(16);
+            let call = |value: &str| {
+                let value = value
+                    .parse::<u64>()
+                    .map_or_else(|_| serde_json::json!(value), |number| number.into());
+                listed(serde_json::json!({ name: value }))
+            };
+
+            poll_custom_into(&store, serde_json::json!([call(first)])).await;
+            poll_custom_into(&store, serde_json::json!([call(first)])).await;
+            assert_eq!(store.count().await, 1, "{name}: only listed again");
+            store.clear().await;
+            poll_custom_into(&store, serde_json::json!([call(first)])).await;
+            assert_eq!(store.count().await, 0, "{name}: this one was cleared");
+            poll_custom_into(&store, serde_json::json!([call(second)])).await;
+            assert_eq!(store.count().await, 1, "{name}: a call made since");
+
+            if name != "id" {
+                let at: DateTime<Utc> = second.parse().unwrap();
+                assert_eq!(store.snapshot().await[0].received_at, at, "{name}");
+            }
+        }
+    }
+
+    // It kept no id and no count, and dropped what looked the same.
+    #[tokio::test]
+    async fn callbacks_saved_by_an_older_version_do_not_come_back() {
+        let entry = |protocol: &str, id: &str| {
+            listed(serde_json::json!({ "protocol": protocol, "id": id }))
+        };
+        let old = serde_json::json!({
+            "id": Uuid::new_v4(),
+            "received_at": Utc::now(),
+            "protocol": "dns",
+            "remote_addr": "127.0.0.1:53",
+            "raw_data": "",
+            "correlation_id": "abc",
+        });
+        let mut cleared = old.clone();
+        cleared["protocol"] = "http".into();
+        let store = OastStore::new(16);
+        store
+            .restore(vec![serde_json::from_value(old).unwrap()])
+            .await;
+        store
+            .restore_cleared_keys(vec![serde_json::from_value(cleared).unwrap()])
+            .await;
+
+        let known = [
+            entry("dns", "1"),
+            entry("dns", "2"),
+            entry("http", "3"),
+            entry("http", "4"),
+        ];
+        poll_custom_into(&store, serde_json::json!(known)).await;
+        assert_eq!(store.count().await, 1);
+
+        // What is saved now tells them apart, across a restart too.
+        let restored = OastStore::new(16);
+        restored.restore(store.snapshot().await).await;
+        restored
+            .restore_cleared_keys(store.snapshot_cleared_keys().await)
+            .await;
+        poll_custom_into(&restored, serde_json::json!(known)).await;
+        assert_eq!(restored.count().await, 1);
+        let mut listed = known.to_vec();
+        listed.extend([entry("dns", "5"), entry("http", "6")]);
+        poll_custom_into(&restored, serde_json::json!(listed)).await;
+        assert_eq!(restored.count().await, 3, "two calls made since");
     }
 
     #[tokio::test]

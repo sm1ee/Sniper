@@ -3778,6 +3778,7 @@ mod tests {
                                 ),
                                 correlation_id: id.to_string(),
                                 delivered_once: false,
+                                listing: None,
                             })
                             .await;
                     }
@@ -3889,6 +3890,7 @@ mod tests {
                     raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
                     correlation_id: correlation.clone(),
                     delivered_once: false,
+                    listing: None,
                 })
                 .await;
             wait_for("the callback to match", || job().matched == 1).await;
@@ -3986,6 +3988,7 @@ mod tests {
                 raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
                 correlation_id: correlation,
                 delivered_once: false,
+                listing: None,
             })
             .await;
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -4689,6 +4692,7 @@ mod tests {
                     raw_data: "GET /x HTTP/1.1\r\n\r\n".into(),
                     correlation_id: correlation,
                     delivered_once: false,
+                    listing: None,
                 })
                 .await;
         }
