@@ -528,3 +528,55 @@ test("Replay is offered for TCP connections and not for UDP flows", async () => 
   assert.equal(f.get('tcpReplayTab').hidden, true);
 });
 
+
+// Both let every held read go, and the server knows nothing of an edit.
+for (const [name, button, last] of [['Forward all', 'tcpForwardAll', /intercept\/forward-all\?/], ['Off', 'tcpInterceptToggle', /tcp\/intercept\?/]]) {
+  const type = (f, value) => { f.get('tcpPendingHex').value = value; f.get('tcpPendingHex').listeners.input(); };
+  const second = {...pending, pending_id: 'p2', revision: 3};
+  async function twoEdits(first) {
+    const f = fixture(); f.controller.setConnection({...connection, target: '127.0.0.1:9000'}); await resolveRefresh(f, [pending]);
+    type(f, first);
+    f.controller.setConnection({...connection, id: 'c2'}); await resolveRefresh(f, [second]);
+    type(f, 'bb');
+    return f;
+  }
+  test(`${name} sends the edits first, also those of another connection`, async () => {
+    const f = await twoEdits('aa'), start = f.requests.length;
+    f.get(button).listeners.click();
+    for (const [id, item] of [['c1', pending], ['c2', second]]) {
+      await tick();
+      assert.match(f.requests.at(-1).path, new RegExp(`/api/tcp/connections/${id}/pending\\?`));
+      f.requests.at(-1).resolve({items: [item]});
+    }
+    for (const [id, item, base64] of [['c1', pending, 'qg=='], ['c2', second, 'uw==']]) {
+      await tick();
+      assert.match(f.requests.at(-1).path, new RegExp(`${id}/pending/${item.pending_id}/decision\\?`));
+      assert.deepEqual(JSON.parse(f.requests.at(-1).options.body), {action: 'forward', expected_revision: item.revision, replacement_base64: base64});
+      f.requests.at(-1).resolve({state: 'forwarding'});
+    }
+    await tick();
+    assert.equal(f.requests.length, start + 5);
+    assert.match(f.requests.at(-1).path, last);
+    f.requests.at(-1).resolve({count: 0}); await tick(); await resolveRefresh(f, []);
+    assert.equal(f.get('tcpInterceptError').textContent, '');
+  });
+
+  test(`${name} sends nothing while an edit is not valid, and says which`, async () => {
+    const f = await twoEdits('zz'), start = f.requests.length;
+    f.get(button).listeners.click(); await tick();
+    f.requests.at(-1).resolve({items: [pending]}); await tick();
+    assert.equal(f.requests.slice(start).filter(request => request.options).length, 0);
+    assert.match(f.get('tcpInterceptError').textContent, /^Nothing was sent: the edit of a read for 127\.0\.0\.1:9000 is not valid\./);
+    assert.doesNotMatch(f.get('tcpInterceptError').textContent, /Outcome unknown/);
+    await resolveRefresh(f, [second]);
+    assert.equal(f.get('tcpPendingHex').value, 'bb', 'the edits stay');
+  });
+
+  test(`${name} is not stopped by an edit of a read that has gone`, async () => {
+    const f = await twoEdits('zz');
+    f.get(button).listeners.click(); await tick();
+    f.requests.at(-1).resolve({}, 404); await tick();
+    f.requests.at(-1).resolve({items: []}); await tick();
+    assert.match(f.requests.at(-1).path, last);
+  });
+}

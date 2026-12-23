@@ -55,12 +55,12 @@ function element() {
 function fixture(mode, cm) {
   const config = modes[mode];
   const state = {
-    activeSession: { id: "session-a" }, interceptQueueTab: mode,
+    activeSession: { id: "session-a" }, interceptQueueTab: mode, runtime: { intercept_enabled: true },
     intercepts: [], responseIntercepts: [],
     selectedInterceptId: null, selectedInterceptRecord: null, interceptEditorSeedId: null,
     selectedResponseInterceptId: null, selectedResponseInterceptRecord: null, responseInterceptEditorSeedId: null,
   };
-  const els = {};
+  const els = { interceptStatus: element() };
   for (const name of [
     "interceptTableBody", "responseInterceptTableBody", "interceptDetailTitle", "interceptMeta",
     "forwardInterceptButton", "dropInterceptButton", "forwardResponseInterceptButton", "dropResponseInterceptButton",
@@ -85,7 +85,7 @@ function fixture(mode, cm) {
     "reconcileRequestInterceptSelection", "reconcileResponseInterceptSelection", "refreshInterceptDetailsForCurrentSelection",
     "applyInterceptScopeFilterLocally", "clearInterceptDrafts", "switchInterceptQueueTab", "updateInterceptQueueBadges",
     "activeInterceptCMKey", "updateInterceptSearch", "setInterceptPaneContent",
-    "forwardSelectedIntercept", "dropSelectedIntercept", "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept",
+    "forwardSelectedIntercept", "dropSelectedIntercept", "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept", "toggleIntercept",
     "buildEditableRawRequest", "buildEditableRawResponse", "parseEditableRawRequest", "parseEditableRawResponse",
     "normalizedHeaders", "mergeHeaders", "headerNameEquals", "headerValue", "splitRawHttpMessage",
     "parseReplayHttpVersionToken", "normalizeReplayHttpVersion", "editableRequestBodyLength", "editableResponseBodyLength",
@@ -113,6 +113,13 @@ function fixture(mode, cm) {
     copyTextToClipboard: async text => copied.push(text), handleClipboardActionError: assert.fail,
     showActionToast: (message, label, action) => notices.push({ message, label, action }),
     requireOkResponse: async response => assert.equal(response.ok, true),
+    _interceptToggleInFlight: false, _interceptToggleRequestSeq: 0, renderInterceptStatus() {}, loadRuntimeSettings: async () => {},
+    // As the server does: what is held goes out as it came.
+    postRuntimeSettings: async (url, body) => {
+      requests.push({ url, options: { method: "POST", body: JSON.stringify(body) } });
+      server.request = []; server.response = [];
+      return { ok: true, json: async () => ({ intercept_enabled: body.intercept_enabled }) };
+    },
     async fetch(url, options = {}) {
       requests.push({ url, options });
       const path = new URL(url, "https://example.com").pathname;
@@ -234,6 +241,38 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
     f.edit(f.draft); await f.context[f.config.forward]();
     f.edit(f.draft); await f.context[f.config.drop]();
     await f.load();
+    assert.deepEqual(f.notices, []);
+  });
+
+  test(`${label}: turning Intercept off sends every edit first, on screen or not`, async () => {
+    const f = fixture(mode, cm);
+    f.server[mode].push(record("held-c"));
+    await f.load(); f.edit(f.draft);
+    await f.context.selectInterceptQueueItem(mode, "held-b"); f.edit(f.draft);
+    const read = f.requests.length;
+    await f.context.toggleIntercept();
+    const posts = f.requests.slice(read).filter(item => item.options.method === "POST");
+    const base = mode === "request" ? "/api/intercepts" : "/api/response-intercepts";
+    assert.deepEqual(posts.map(item => item.url.split("?")[0]).sort(),
+      [`${base}/held-a/forward`, `${base}/held-b/forward`, "/api/runtime"].sort());
+    assert.equal(posts.at(-1).url, "/api/runtime");
+    for (const { options } of posts.slice(0, 2)) assert.equal(JSON.parse(options.body).edited, true);
+    assert.equal(f.state.runtime.intercept_enabled, false);
+    assert.deepEqual([f.notices, f.toasts], [[], []]);
+  });
+
+  test(`${label}: an edit that cannot be sent keeps Intercept on, with the text and the reason`, async () => {
+    const f = fixture(mode, cm);
+    await f.load();
+    await f.context.selectInterceptQueueItem(mode, "held-b"); f.edit("not a message");
+    const read = f.requests.length;
+    await f.context.toggleIntercept();
+    assert.deepEqual(f.requests.slice(read).filter(item => item.options.method === "POST"), []);
+    assert.equal(f.state.runtime.intercept_enabled, true);
+    assert.equal(f.state[f.config.selected], "held-b");
+    assert.equal(f.content(), "not a message");
+    assert.equal(f.toasts.length, 1);
+    assert.match(f.toasts[0][0], /^Intercept stays on: .*\/held-b/);
     assert.deepEqual(f.notices, []);
   });
 

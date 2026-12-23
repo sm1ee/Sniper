@@ -7510,6 +7510,50 @@ async function loadInterceptQueueDetail(kind, id, { explicit = false } = {}) {
   }
 }
 
+function takeHeldMessageOffScreen(kind, id) {
+  const q = interceptQueueSpec(kind);
+  state.interceptDrafts.delete(`${kind} ${id}`);
+  state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
+  if (state[q.selectedIdKey] === id) {
+    state[q.recordKey] = null;
+    state[q.seedKey] = null;
+    state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
+  }
+  q.render();
+  updateInterceptQueueBadges();
+}
+
+// Turned off, Intercept forwards what the server holds, and the server knows
+// nothing of an edit that was not sent. Throws while one cannot go, so that
+// Intercept stays on.
+async function forwardInterceptEdits() {
+  const sessionId = currentSessionId();
+  keepInterceptDraft("request");
+  keepInterceptDraft("response");
+  const edits = [...state.interceptDrafts.values()].map((draft) => {
+    if (!draft.record) throw new Error("Intercept stays on: an edited message could not be read again. Select it first.");
+    try {
+      return { ...draft, payload: interceptForwardPayload(draft.queue, draft.record, draft) };
+    } catch (error) {
+      throw new Error(`Intercept stays on: the edit of ${heldMessageName(draft)} cannot be sent. ${error.message}`);
+    }
+  });
+  try {
+    for (const { queue, id, payload } of edits) {
+      state.interceptEditSending = id;
+      const response = await fetch(sessionWritePath(`${interceptQueueSpec(queue).basePath}/${id}/forward`, sessionId),
+        { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+      // Not held any more: the next read of the queue offers its edit.
+      if (response.status === 404) continue;
+      await requireOkResponse(response, "Intercept stays on: an edit was not sent.");
+      if (sessionId !== currentSessionId()) return;
+      takeHeldMessageOffScreen(queue, id);
+    }
+  } finally {
+    state.interceptEditSending = null;
+  }
+}
+
 async function performSelectedInterceptAction(kind, action, bodyPayload) {
   const q = interceptQueueSpec(kind);
   const record = state[q.recordKey];
@@ -7517,17 +7561,6 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
   const sessionId = currentSessionId();
   const id = record.id;
 
-  const takeOffScreen = () => {
-    state.interceptDrafts.delete(`${kind} ${id}`);
-    state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
-    if (state[q.selectedIdKey] === id) {
-      state[q.recordKey] = null;
-      state[q.seedKey] = null;
-      state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
-    }
-    q.render();
-    updateInterceptQueueBadges();
-  };
   // The server can refuse an edit, and the text exists nowhere but in the
   // editor: an edited message leaves the screen once the server has taken it.
   // Anything else goes at once.
@@ -7537,7 +7570,7 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     state.interceptEditSending = id;
     keepInterceptDraft(kind);
   } else {
-    takeOffScreen();
+    takeHeldMessageOffScreen(kind, id);
   }
 
   const errorMessage = `Failed to ${action} intercepted ${q.noun}.`;
@@ -7548,7 +7581,7 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     const response = await fetch(sessionWritePath(`${q.basePath}/${id}/${action}`, sessionId), fetchOpts);
     await requireOkResponse(response, errorMessage);
     if (sessionId !== currentSessionId()) return;
-    if (edited) takeOffScreen();
+    if (edited) takeHeldMessageOffScreen(kind, id);
     await q.loadList(true);
     scheduleRefresh();
   } catch (e) {
@@ -17280,6 +17313,12 @@ function keepInterceptDraft(queue) {
   }
 }
 
+function heldMessageName({ queue, record }) {
+  const path = record.path ?? record.request.path;
+  const name = `${record.method ?? record.request.method} ${path.length > 60 ? `${path.slice(0, 60)}…` : path}`;
+  return queue === "response" ? `Response to ${name}` : name;
+}
+
 function clearInterceptDrafts() {
   state.interceptDrafts.clear();
   document.querySelectorAll(".lost-draft-notice").forEach((notice) => notice.remove());
@@ -17294,9 +17333,7 @@ function offerLostInterceptDrafts(queue, items) {
     const { record, text } = draft;
     if (!record) continue;
     const response = queue === "response";
-    const path = record.path ?? record.request.path;
-    const name = `${record.method ?? record.request.method} ${path.length > 60 ? `${path.slice(0, 60)}…` : path}`;
-    showActionToast(`${response ? `The response to ${name}` : name} is no longer held. Your edit was not sent.`,
+    showActionToast(`${heldMessageName(draft)} is no longer held. Your edit was not sent.`,
       response ? "Copy edit" : "Open in Replay", () => {
         if (response) {
           copyTextToClipboard(text).then(() => showToast("Copied edit")).catch(handleClipboardActionError);
@@ -24517,6 +24554,8 @@ async function toggleIntercept() {
   renderInterceptStatus();
 
   try {
+    if (turningOff) await forwardInterceptEdits();
+    if (sessionId !== currentSessionId()) return;
     const runtimeResponse = await postRuntimeSettings("/api/runtime", {
       session_id: sessionId,
       expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
@@ -24550,7 +24589,7 @@ async function toggleIntercept() {
     }
     loadRuntimeSettings().catch(console.error);
     if (turningOff) {
-      Promise.all([loadIntercepts(false), loadResponseIntercepts(false)]).catch(console.error);
+      Promise.all([loadIntercepts(), loadResponseIntercepts()]).catch(console.error);
     }
   } finally {
     if (requestSeq === _interceptToggleRequestSeq) {
@@ -24652,6 +24691,11 @@ async function saveProxySettings() {
     runtimeUpdate.oast_token = "";
   } else if (oastProvider !== "boast" && oastTokenValue && oastTokenValue !== OAST_TOKEN_REDACTION) {
     runtimeUpdate.oast_token = oastTokenValue;
+  }
+
+  if (runtimeUpdate.intercept_enabled === false) {
+    await forwardInterceptEdits();
+    if (sessionId !== currentSessionId()) return currentStartup;
   }
 
   let startupResult = currentStartup;
@@ -25111,15 +25155,19 @@ function interceptDraft(queue, record) {
   return { text, bytes, edited: normalize(text) !== normalize(original) };
 }
 
-async function forwardSelectedIntercept() {
-  if (!state.selectedInterceptRecord || state.selectedInterceptRecord.id !== state.selectedInterceptId) return;
-  const { text, bytes, edited } = interceptDraft("request", state.selectedInterceptRecord);
-  const request = parseEditableRawRequest(text, state.selectedInterceptRecord.request, true, { bytes });
-  if (state.selectedInterceptRecord.is_websocket && request.body) {
-    showToast("WebSocket upgrade requests must not include a request body.", "error");
-    return;
+function interceptForwardPayload(queue, record, { text, bytes, edited }) {
+  if (queue === "response") {
+    return { response: parseEditableRawResponse(text, record.response, record.method, { bytes }), edited };
   }
-  await performSelectedInterceptAction("request", "forward", { request, edited });
+  const request = parseEditableRawRequest(text, record.request, true, { bytes });
+  if (record.is_websocket && request.body) throw new Error("WebSocket upgrade requests must not include a request body.");
+  return { request, edited };
+}
+
+async function forwardSelectedIntercept() {
+  const record = state.selectedInterceptRecord;
+  if (!record || record.id !== state.selectedInterceptId) return;
+  await performSelectedInterceptAction("request", "forward", interceptForwardPayload("request", record, interceptDraft("request", record)));
 }
 
 async function dropSelectedIntercept() {
@@ -25298,15 +25346,9 @@ function renderResponseIntercepts() {
 }
 
 async function forwardSelectedResponseIntercept() {
-  if (!state.selectedResponseInterceptRecord || state.selectedResponseInterceptRecord.id !== state.selectedResponseInterceptId) return;
-  const { text, bytes, edited } = interceptDraft("response", state.selectedResponseInterceptRecord);
-  const editedResponse = parseEditableRawResponse(
-    text,
-    state.selectedResponseInterceptRecord.response,
-    state.selectedResponseInterceptRecord.method,
-    { bytes },
-  );
-  await performSelectedInterceptAction("response", "forward", { response: editedResponse, edited });
+  const record = state.selectedResponseInterceptRecord;
+  if (!record || record.id !== state.selectedResponseInterceptId) return;
+  await performSelectedInterceptAction("response", "forward", interceptForwardPayload("response", record, interceptDraft("response", record)));
 }
 
 async function dropSelectedResponseIntercept() {

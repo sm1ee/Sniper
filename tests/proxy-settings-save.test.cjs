@@ -347,3 +347,18 @@ test("Revert drops what was typed, and typing during a save is not part of it", 
   assert.equal(f.value("proxySettingPassthroughHosts"), "later.example.com");
   assert.equal(f.c.proxySettingsDirty(), true);
 });
+
+// Settings has the Intercept switch as well, and turning it off there sent the
+// original of a message that was edited on the Intercept screen.
+test("turning Intercept off here sends the edits of held messages first, or saves nothing", async () => {
+  const f = serverFixture(); f.server.runtime.intercept_enabled = true; await f.c.loadSettings();
+  let refusal = new Error("Intercept stays on: the edit cannot be sent."), sent = 0;
+  f.c.forwardInterceptEdits = async () => { assert.equal(f.posts.length, 0); sent++; if (refusal) throw refusal; };
+  f.element("proxySettingIntercept").checked = false;
+  await assert.rejects(f.c.saveProxySettings(), refusal);
+  assert.equal(f.posts.length, 0);
+  refusal = null;
+  await f.c.saveProxySettings();
+  assert.equal(sent, 2);
+  assert.equal(f.server.runtime.intercept_enabled, false);
+});

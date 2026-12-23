@@ -236,7 +236,7 @@ function loadFunctions(names, globals = {}) {
     "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept",
   ];
   if (names.some(name => interceptQueueCallers.includes(name))) {
-    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction"])];
+    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "interceptForwardPayload"])];
   }
   // The list asks what a search of the bodies found.
   if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "historyEmptyMessage"].includes(name))) {
@@ -249,11 +249,15 @@ function loadFunctions(names, globals = {}) {
   context.HISTORY_BODY_HITS_MAX = 5000;
   // Forward and the queue's menu read a held message from its editor, and
   // whatever changes the selection keeps an edit that is there.
+  for (const name of ["toggleIntercept", "saveProxySettings"]) {
+    if (names.includes(name) && !names.includes("loadIntercepts")) context.forwardInterceptEdits ??= async () => {};
+    else if (names.includes(name)) names = [...new Set([...names, "forwardInterceptEdits"])];
+  }
   const interceptDraftCallers = [...interceptQueueCallers, "runInterceptMenuAction", "selectInterceptQueueItem",
     "takeInterceptDraftRecovery", "handleInterceptDraftReadFailure", "reconcileRequestInterceptSelection", "reconcileResponseInterceptSelection"];
   if (names.some(name => interceptDraftCallers.includes(name))) {
     names = [...new Set([...names, ...["interceptQueueSpec", "interceptDraft", "keepInterceptDraft", "offerLostInterceptDrafts",
-      "interceptDraftForReplay"].filter(name => !(name in globals))])];
+      "heldMessageName", "interceptDraftForReplay"].filter(name => !(name in globals))])];
     if (globals.state) globals.state.interceptDrafts ??= new Map();
   }
   for (const name of names) {

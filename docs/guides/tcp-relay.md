@@ -75,7 +75,8 @@ relaying and counts what it did not record until you **Clear** it.
 Intercept holds **reads**, not messages: a read is whatever arrived at once.
 Hold one direction or both, every read or only those matching a filter. A held
 read can be edited, forwarded or dropped; **Forward all** and **Drop all** act on
-everything held, and turning Intercept off forwards it.
+everything held, and turning Intercept off forwards it. An edited read is
+forwarded as edited.
 
 ## Replay
 

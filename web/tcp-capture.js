@@ -912,7 +912,7 @@
           : EDIT_NOT_KEPT + " too many unsent edits. Forward, drop or reset one first.");
         return;
       }
-      drafts.set(key, {connectionId: connection.id, pendingId: item.pending_id, text: value, mode: pendingMode});
+      drafts.set(key, {connectionId: connection.id, target: connection.target, pendingId: item.pending_id, text: value, mode: pendingMode});
       if (actionError.startsWith(EDIT_NOT_KEPT)) showError("");
     }
     let readError = "", actionError = "", closeWait = null, connectionEpoch = 0;
@@ -1146,8 +1146,29 @@
       render(); renderHistory();
       if (changed) void refresh();
     }
+    // Forward all and Off let every held read go, and the server knows nothing
+    // of an edit that was not sent, whichever connection it is on.
+    async function draftDecisions(token) {
+      const decisions = [];
+      for (const id of new Set([...drafts.values()].map(draft => draft.connectionId))) {
+        const path = "/api/tcp/connections/" + encodeURIComponent(id) + "/pending";
+        const held = await json(readPath(path, token.session)).catch(error => { if (error.status === 404) return {items: []}; throw error; });
+        for (const item of held.items) {
+          const key = draftKey(id, item.pending_id), draft = drafts.get(key);
+          if (!draft || item.state !== "pending") continue;
+          let bytes;
+          try { bytes = readAs(draft.text, draft.mode); }
+          catch (error) { throw new Error("Nothing was sent: the edit of a read for " + draft.target + " is not valid. " + error.message); }
+          decisions.push({key, path: path + "/" + encodeURIComponent(item.pending_id) + "/decision",
+            body: {action: "forward", expected_revision: item.revision, replacement_base64: btoa(String.fromCharCode(...bytes))}});
+        }
+      }
+      return decisions;
+    }
     async function mutate(action) {
       if (busy || !policy) return;
+      // True until the first edit is on its way.
+      let unsent = drafts.size > 0 && (action === "forward-all" || (action === "toggle" && policy.enabled));
       const item = chosen(), id = connection?.id;
       let path = "/api/tcp/intercept", method = "PUT", body;
       if (action === "policy" || action === "toggle") {
@@ -1181,6 +1202,16 @@
       actionFocus = document.activeElement === trigger ? {element: trigger, action, token, owner, id, pendingId: item?.pending_id} : null;
       closeWait = null; showError(""); text("tcpInterceptNotice", ""); render();
       try {
+        if (unsent) {
+          const decisions = await draftDecisions(token);
+          unsent = false;
+          for (const decision of decisions) {
+            if (!current(token)) return;
+            await json(writePath(decision.path, token.session), {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(decision.body)});
+            drafts.delete(decision.key);
+          }
+          if (!current(token)) return;
+        }
         await json(writePath(path, token.session), {method, headers:{"content-type":"application/json"}, ...(body ? {body:JSON.stringify(body)} : {})});
         if (current(token) && (action === "forward" || action === "drop")) {
           drafts.delete(draftKey(id, item.pending_id));
@@ -1194,7 +1225,7 @@
         // Only a conflict says the decision was refused; any other failure may
         // have reached the socket, and the bytes are not sent again.
         if (current(token) && (action === "policy" || action === "toggle") && error.status === 400) showError("The hold filter was not accepted. Check it.");
-        else if (current(token) && owner === connectionEpoch && id === connection?.id) showError(error.status === 409 ? error.message : error.message + " Outcome unknown; not retried.");
+        else if (current(token) && owner === connectionEpoch && id === connection?.id) showError(error.status === 409 || unsent ? error.message : error.message + " Outcome unknown; not retried.");
       } finally {
         if (current(token)) { busy = false; render(); await refresh(); onChanged(); }
       }
