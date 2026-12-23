@@ -4045,6 +4045,7 @@ function applyWorkspaceState(snapshot) {
     : [];
 
   state.replayTabs = tabs;
+  takeBackReplaySends();
   state.replayFoldedGroups = Array.isArray(replayWS.folded_groups) ? [...replayWS.folded_groups] : [];
   state.replaySelectedTabIds = [];
   state.replayTabSequence = Math.max(
@@ -25711,7 +25712,11 @@ async function openReplayFromSelection() {
   }
 }
 
+// The sends of the session on screen, by tab.
 const _replaySendControllers = new Map();
+// Every one that is out: { tab, tabId, sessionId, controller }. Another session
+// on screen does not stop them.
+const _replaySendsOut = new Set();
 
 function isReplayTabSending(tabId) {
   return Boolean(tabId && _replaySendControllers.has(tabId));
@@ -25758,12 +25763,32 @@ function cancelReplaySend() {
   }
 }
 
+// For a session that leaves the screen. Its sends go on.
 function clearReplaySendInFlight() {
-  for (const controller of _replaySendControllers.values()) {
-    controller.abort();
-  }
   _replaySendControllers.clear();
   setReplaySending(false);
+}
+
+// For a session that is shown again, with new tabs.
+function takeBackReplaySends() {
+  for (const send of _replaySendsOut) {
+    if (send.sessionId !== (state.activeSession?.id || null)) continue;
+    send.tab = state.replayTabs.find((tab) => tab.id === send.tabId);
+    send.left = true;
+    if (send.tab) _replaySendControllers.set(send.tabId, send.controller);
+    send.shown?.();
+  }
+}
+
+// The tab that an answer belongs to, once its session is on screen. None where
+// the send was cancelled or the tab is gone.
+async function replayTabOfSend(send) {
+  const { tabId, sessionId, controller } = send;
+  while (send.tab && !controller.signal.aborted
+    && ((state.activeSession?.id || null) !== sessionId || _replaySendControllers.get(tabId) !== controller)) {
+    await new Promise((resolve) => { send.shown = resolve; });
+  }
+  return isReplayTabStillCurrent(send.tab, tabId, sessionId, controller) ? send.tab : null;
 }
 
 function isReplayTabStillCurrent(tab, tabId, sessionId, controller) {
@@ -25778,7 +25803,7 @@ function isReplayTabStillCurrent(tab, tabId, sessionId, controller) {
 }
 
 async function sendReplay() {
-  const tab = getActiveReplayTab();
+  let tab = getActiveReplayTab();
   if (!tab || tab.type === "websocket") {
     return;
   }
@@ -25839,6 +25864,7 @@ async function sendReplay() {
   const sendingSessionId = state.activeSession?.id || null;
   const httpVersion = replayEffectiveHttpVersion(request, requestText, tab.httpVersionMode);
   const replayController = new AbortController();
+  const send = { tab, tabId: sendingTabId, sessionId: sendingSessionId, controller: replayController };
   _replaySendControllers.set(sendingTabId, replayController);
   setReplaySending(true);
 
@@ -25867,6 +25893,7 @@ async function sendReplay() {
       renderReplayResponseView("");
     }
 
+    _replaySendsOut.add(send);
     let response, responseRecord, errorPayload;
     try {
       const targetPayload = replayTargetOverridePayload(tab, request, target);
@@ -25886,7 +25913,6 @@ async function sendReplay() {
         }),
         signal: replayController.signal,
       });
-      if (!isReplayTabStillCurrent(tab, sendingTabId, sendingSessionId, replayController)) return;
       if (response.ok) {
         responseRecord = await response.json();
       } else {
@@ -25894,7 +25920,8 @@ async function sendReplay() {
       }
     } catch (e) {
       if (e.name === "AbortError") return; // cancelled
-      if (!isReplayTabStillCurrent(tab, sendingTabId, sendingSessionId, replayController)) return;
+      tab = await replayTabOfSend(send);
+      if (!tab) return;
       const notice = e?.message || "Failed to send replay.";
       const draftUnchanged = replaySentDraftUnchanged(tab, requestText, target);
       if (draftUnchanged) {
@@ -25918,12 +25945,12 @@ async function sendReplay() {
       return;
     }
 
-    if (!isReplayTabStillCurrent(tab, sendingTabId, sendingSessionId, replayController)) {
-      return;
-    }
+    tab = await replayTabOfSend(send);
+    if (!tab) return;
 
     if (!response.ok) {
-      if (errorPayload.workspaceConflict) {
+      // Shown again, the session has read that newer workspace already.
+      if (errorPayload.workspaceConflict && !send.left) {
         restoreReplayTabConflictState(tab, conflictSnapshot);
         handleReplayWorkspaceRevisionConflict(errorPayload.workspaceSnapshot);
         return;
@@ -25980,6 +26007,7 @@ async function sendReplay() {
     }
     scheduleRefresh();
   } finally {
+    _replaySendsOut.delete(send);
     if (_replaySendControllers.get(sendingTabId) === replayController) {
       _replaySendControllers.delete(sendingTabId);
       setReplaySending(false);
@@ -26110,7 +26138,7 @@ function isRedirectRequestBodyHeader(header) {
 }
 
 async function followRedirect() {
-  const tab = getActiveReplayTab();
+  let tab = getActiveReplayTab();
   if (!tab || !tab.responseRecord) return;
   if (isReplayTabSending(tab.id)) return;
   const conflictSnapshot = cloneReplayTabState(tab);
@@ -26277,6 +26305,7 @@ async function followRedirect() {
   const followingTabId = tab.id;
   const followingSessionId = state.activeSession?.id || null;
   const replayController = new AbortController();
+  const send = { tab, tabId: followingTabId, sessionId: followingSessionId, controller: replayController };
   _replaySendControllers.set(followingTabId, replayController);
   setReplaySending(true);
 
@@ -26299,6 +26328,7 @@ async function followRedirect() {
 
     // Send the follow request
     const target = { scheme: newScheme, host: newHost, port: newPort };
+    _replaySendsOut.add(send);
     let response, responseRecord, errorPayload;
     try {
       response = await fetch("/api/replay/send", {
@@ -26315,7 +26345,6 @@ async function followRedirect() {
         }),
         signal: replayController.signal,
       });
-      if (!isReplayTabStillCurrent(tab, followingTabId, followingSessionId, replayController)) return;
       if (response.ok) {
         responseRecord = await response.json();
       } else {
@@ -26323,7 +26352,8 @@ async function followRedirect() {
       }
     } catch (e) {
       if (e.name === "AbortError") return;
-      if (!isReplayTabStillCurrent(tab, followingTabId, followingSessionId, replayController)) return;
+      tab = await replayTabOfSend(send);
+      if (!tab) return;
       const notice = e?.message || "Failed to follow redirect.";
       const draftUnchanged = replaySentDraftUnchanged(tab, requestText, target);
       if (draftUnchanged) {
@@ -26341,10 +26371,12 @@ async function followRedirect() {
       return;
     }
 
-    if (!isReplayTabStillCurrent(tab, followingTabId, followingSessionId, replayController)) return;
+    tab = await replayTabOfSend(send);
+    if (!tab) return;
 
     if (!response.ok) {
-      if (errorPayload.workspaceConflict) {
+      // Shown again, the session has read that newer workspace already.
+      if (errorPayload.workspaceConflict && !send.left) {
         restoreReplayTabConflictState(tab, conflictSnapshot);
         handleReplayWorkspaceRevisionConflict(errorPayload.workspaceSnapshot);
         return;
@@ -26387,6 +26419,7 @@ async function followRedirect() {
     }
     scheduleRefresh();
   } finally {
+    _replaySendsOut.delete(send);
     if (_replaySendControllers.get(followingTabId) === replayController) {
       _replaySendControllers.delete(followingTabId);
       setReplaySending(false);

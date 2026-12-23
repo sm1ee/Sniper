@@ -53,6 +53,7 @@ function loadFunctions(names, globals = {}) {
       "normalizeHttpRequestAuthority", "authorityToTargetState", "normalizeFuzzerTargetOverride"].filter(name => !(name in globals))])];
   }
   if (names.includes("renderToolPanels") && !("openFirstSequence" in globals)) context.openFirstSequence = () => {};
+  if (names.includes("applyWorkspaceState") && !names.includes("takeBackReplaySends")) context.takeBackReplaySends ??= () => {};
   const hexCallers = ["replayRequestHexText", "renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "updateReplaySearchPane"];
   if (names.some(name => hexCallers.includes(name))) {
     names = [...new Set([...names, "replayHexTextSource", "replayHexPageText", "syncReplayHexPager"])];

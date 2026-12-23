@@ -64,7 +64,7 @@ function fixture() {
     workspaceClientId: "ui-client", workspaceSaveVersion: 0, workspaceSaveDirty: false, workspaceSaveTimer: null,
     workspaceSaveLastSnapshot: null, workspaceSaveInFlight: false, workspaceSaveLoopPromise: null,
     workspaceTabCapNoticeShown: false, workspaceResponseTrimNoticeShown: false,
-    wsTranscriptSaveTimer: null, wsTranscriptFirstDirtyAt: 0, _replaySendControllers: new Map(),
+    wsTranscriptSaveTimer: null, wsTranscriptFirstDirtyAt: 0, _replaySendControllers: new Map(), _replaySendsOut: new Set(), takeBackReplaySends() {},
     WORKSPACE_UNLOAD_UNSAVED_MESSAGE: "Unsaved edits", WORKSPACE_UNLOAD_KEEPALIVE_MAX_BYTES: 60000,
     generateUuid: () => `00000000-0000-4000-8000-${String(++uuid).padStart(12, "0")}`,
     clamp: (n, low, high) => Math.min(high, Math.max(low, n)),

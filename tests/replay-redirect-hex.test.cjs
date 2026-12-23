@@ -18,7 +18,7 @@ function setup() {
     },
   });
   for (const name of [
-    'followRedirect', 'isReplayTabStillCurrent', 'setReplaySending', 'cancelReplaySend',
+    'followRedirect', 'replayTabOfSend', 'isReplayTabStillCurrent', 'setReplaySending', 'cancelReplaySend',
     'replayEffectiveHttpVersion', 'buildUrlFromTarget', 'joinAuthority', 'isDefaultPortForScheme',
     'redirectTargetsSameOrigin', 'isRedirectCredentialHeader', 'isRedirectRequestBodyHeader',
     'httpRequestAuthoritiesEquivalent', 'normalizeHttpRequestAuthority',

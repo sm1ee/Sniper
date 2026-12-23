@@ -30,7 +30,7 @@ function setup({ legacy = false } = {}) {
   });
   for (const name of [
     "openReplayFromSelection", "createRecordClipboardOwner", "openTransactionRecordInReplay", "isWebSocketUpgradeRecord",
-    "editableRequestFromRecord", "isRequestPreviewTruncated", "sendReplay", "isReplayTabStillCurrent",
+    "editableRequestFromRecord", "isRequestPreviewTruncated", "sendReplay", "replayTabOfSend", "isReplayTabStillCurrent",
     "setReplaySending", "replayEffectiveHttpVersion", "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority",
     "replayTargetOverridePayload", "replaySentDraftUnchanged", "applyReplaySentDraftIfUnchanged", "targetStatesEquivalent",
     "recordRepeaterHistory", "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme",

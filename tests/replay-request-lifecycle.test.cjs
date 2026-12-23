@@ -44,6 +44,7 @@ function setup() {
   f.els.replayResponseMeta = { textContent: "" };
   for (const name of [
     "sendReplay", "followRedirect", "isReplayTabStillCurrent", "setReplaySending", "cancelReplaySend", "clearReplaySendInFlight",
+    "takeBackReplaySends", "replayTabOfSend",
     "parseEditableRawRequest", "splitRawHttpMessage", "parseReplayHttpVersionToken", "headerValue",
     "editableRequestBodyLength", "validateRawHttpBodyFraming", "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority",
     "replayEffectiveHttpVersion", "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme",
@@ -190,7 +191,7 @@ for (const action of ["sendReplay", "followRedirect"]) {
       else assert.equal(f.restores.length, 1);
     });
 
-    for (const change of ["close", "cancel", "session reset", "session identity", "replacement"]) {
+    for (const change of ["close", "cancel", "replacement"]) {
       test(`${action} ignores decoded ${kind} after ${change}`, async () => {
         const f = setup(), pending = f.context[action](); await f.resolvePreflight();
         const body = await f.decode(kind); await f.interrupt(change);
@@ -200,6 +201,35 @@ for (const action of ["sendReplay", "followRedirect"]) {
         assert.deepEqual(f.errors, before.errors); assert.deepEqual(f.restores, before.restores);
         assert.deepEqual(f.toasts, before.toasts);
         assert.equal(f.context._replaySendControllers.size, 0);
+      });
+    }
+
+    // The answer was thrown away with the request, without a word.
+    for (const when of ["while the other is shown", "after the return"]) {
+      test(`${action} goes on under another session and its ${kind}, decoded ${when}, is in its tab again`, async () => {
+        const f = setup(), pending = f.context[action](); await f.resolvePreflight();
+        f.els.replayFollowRedirectButton = { classList: { add() {} } };
+        const leave = (id, tab) => {
+          f.context.clearReplaySendInFlight();
+          Object.assign(f.state, { activeSession: { id }, replayTabs: [tab], activeReplayTabId: tab.id });
+        };
+        leave("session-b", f.tab("b"));
+        assert.equal(f.replays[0].options.signal.aborted, false);
+        assert.equal(f.context.isReplayTabSending(f.a.id), false, "no tab of the other session is sending");
+        const before = f.snapshot(), body = await f.decode(kind);
+        if (when === "while the other is shown") { body.resolve(payload); await settled(); }
+        assert.deepEqual(f.snapshot(), before, "the other session is left alone");
+        // Shown again, it has new tabs, read from what was saved.
+        const again = plain(f.a); again.historyEntries = [];
+        leave("session-a", again);
+        f.context.takeBackReplaySends();
+        assert.equal(f.context.isReplayTabSending(again.id), true);
+        body.resolve(payload); await pending;
+        assert.equal(f.context.isReplayTabSending(again.id), false);
+        assert.equal(again.historyEntries.length, 1);
+        assert.equal(again.responseRecord?.id, { success: "old-result", error: "old-error-record" }[kind]);
+        if (kind === "conflict") assert.match(again.notice, /was not sent/);
+        assert.equal(f.restores.length, 0);
       });
     }
 

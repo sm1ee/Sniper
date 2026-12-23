@@ -270,7 +270,7 @@ for (const operation of ['create', 'view']) {
     assert.equal(f.requests.length, 1); assert.equal(aborts, 0);
     assert.equal(f.context._replaySendControllers.get(f.old.id), controller);
     f.succeed(0, {}); assert.equal(await pending, undefined);
-    assert.equal(aborts, 1); assert.equal(f.context._replaySendControllers.size, 0);
+    assert.equal(aborts, 0, 'another session on screen does not stop a send'); assert.equal(f.context._replaySendControllers.size, 0);
   });
 
   test(`${operation}: WebSocket render clears HTTP ownership without blocking session controls`, async () => {
