@@ -611,12 +611,13 @@ fn extract_from_response(
     Ok(extracted)
 }
 
-/// `by_agent` keeps each request where the agent asked to send it.
+/// `agent` is the token of the run that asked. Each request stays where the
+/// agent asked to send it then, and none follows once the run may not send.
 pub async fn run_sequence(
     state: Arc<AppState>,
     session: Arc<SessionContext>,
     definition: SequenceDefinition,
-    by_agent: bool,
+    agent: Option<&str>,
 ) -> Result<SequenceRunRecord> {
     if definition.steps.is_empty() {
         return Err(anyhow!("Sequence has no steps"));
@@ -643,6 +644,19 @@ pub async fn run_sequence(
         .await;
 
     for step in &definition.steps {
+        if agent.is_some_and(|token| !state.agents.may_send(token)) {
+            step_results.push(StepResult {
+                step_id: step.id,
+                label: step.label.clone(),
+                transaction_id: None,
+                status: None,
+                duration_ms: None,
+                extracted: HashMap::new(),
+                error: Some("The person stopped the agent.".to_string()),
+            });
+            failed = true;
+            break;
+        }
         let request = match apply_variables_to_request(&step.request, &variables) {
             Ok(request) => request,
             Err(error) => {
@@ -719,7 +733,9 @@ pub async fn run_sequence(
             step.target.clone(),
             step.source_transaction_id,
             step.http_version.clone(),
-            proxy::SentFrom::Sequence { by_agent },
+            proxy::SentFrom::Sequence {
+                by_agent: agent.is_some(),
+            },
         )
         .await
         {
@@ -1447,7 +1463,7 @@ mod tests {
             ],
         };
 
-        let run = run_sequence(state, session.clone(), definition, false)
+        let run = run_sequence(state, session.clone(), definition, None)
             .await
             .unwrap();
 
@@ -1557,7 +1573,7 @@ mod tests {
             ],
         };
 
-        let run = run_sequence(state, session.clone(), definition, false)
+        let run = run_sequence(state, session.clone(), definition, None)
             .await
             .unwrap();
 
@@ -1621,7 +1637,7 @@ mod tests {
             }],
         };
 
-        let run = run_sequence(state, session.clone(), definition, false)
+        let run = run_sequence(state, session.clone(), definition, None)
             .await
             .unwrap();
         assert_eq!(run.status, SequenceRunStatus::Failed);
@@ -1681,7 +1697,7 @@ mod tests {
             }],
         };
 
-        let run = run_sequence(state, session.clone(), definition, false)
+        let run = run_sequence(state, session.clone(), definition, None)
             .await
             .unwrap();
 
@@ -1754,7 +1770,7 @@ mod tests {
         std::fs::remove_file(&registry_path).unwrap();
         std::fs::create_dir(&registry_path).unwrap();
 
-        let error = run_sequence(state.clone(), session.clone(), definition, false)
+        let error = run_sequence(state.clone(), session.clone(), definition, None)
             .await
             .unwrap_err();
 

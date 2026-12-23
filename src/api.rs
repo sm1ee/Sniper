@@ -999,7 +999,10 @@ async fn allow_act(
         .any(|start| path.starts_with(start))
         || matches!(
             path,
-            "/api/browser/preference" | "/api/browser/share-sign-ins" | "/api/templates/passive"
+            "/api/browser/preference"
+                | "/api/browser/share-sign-ins"
+                | "/api/templates/passive"
+                | "/api/templates/auto/templates"
         );
     if named.iter().any(|id| Uuid::parse_str(id) != Ok(session))
         || (named.is_empty() && !of_no_session)
@@ -8634,7 +8637,7 @@ async fn run_sequence(
     if let Err(error) = validate_sequence_definition(&definition) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    match sequence::run_sequence(state, session, definition, is_from_agent(&headers)).await {
+    match sequence::run_sequence(state, session, definition, agent_token(&headers)).await {
         Ok(record) => Json(record).into_response(),
         Err(error) => (sequence_run_error_status(&error), error.to_string()).into_response(),
     }
@@ -12499,6 +12502,22 @@ mod tests {
             )
         );
         let gone = format!("/api/intercept-rules/{id}?session_id={}", it.session);
+        let (title, detail, ..) = it
+            .asked(
+                "PATCH",
+                &gone,
+                serde_json::json!({ "enabled": false }),
+                super::Answer::Skip,
+            )
+            .await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            (
+                "Change an Intercept rule?",
+                "− Requests, POST, any host, path with /pay\n\
+                 + Requests, POST, any host, path with /pay (off)\n"
+            )
+        );
         let (_, detail, ..) = it
             .asked(
                 "DELETE",
@@ -12533,6 +12552,176 @@ mod tests {
         for line in ["Local port: 9000", "Target host: db.example.com"] {
             assert!(detail.contains(line), "{detail}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_agent_changes_held_tcp_data_as_it_sends_a_request() {
+        use base64::Engine as _;
+        let it = AgentActs::new("sniper-route-agent-held-tcp").await;
+        let session = it.state.session().await;
+        let update = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["shop.example.com".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(update).await.unwrap();
+        let of = |path: String| format!("/api/tcp/{path}?session_id={}", it.session);
+        let base64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        let changed = serde_json::json!({
+            "action": "forward", "expected_revision": 0,
+            "replacement_base64": base64("SET stock:1002 0"),
+        });
+
+        let (outside, held) = session
+            .tcp_capture
+            .hold_for_test("db.example.com", b"GET stock:1002");
+        let decide = of(format!("connections/{outside}/pending/{held}/decision"));
+        it.state.agents.set_mode(it.session, Mode::Any);
+        let (status, text) = it.at_once("POST", &decide, changed.clone()).await;
+        assert_eq!(
+            (status, text.contains("db.example.com")),
+            (403, true),
+            "{text}"
+        );
+
+        it.state.agents.set_mode(it.session, Mode::Ask);
+        let (inside, held) = session
+            .tcp_capture
+            .hold_for_test("shop.example.com", b"GET stock:1002");
+        let decide = of(format!("connections/{inside}/pending/{held}/decision"));
+        let (title, detail, ..) = it
+            .asked("POST", &decide, changed, super::Answer::Skip)
+            .await;
+        assert_eq!(title, "Forward changed TCP data to shop.example.com:5432?");
+        assert_eq!(detail, "− GET stock:1002\n+ SET stock:1002 0\n");
+        let drop = serde_json::json!({ "action": "drop", "expected_revision": 0 });
+        let (title, detail, ..) = it.asked("POST", &decide, drop, super::Answer::Skip).await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            (
+                "Drop held TCP data to shop.example.com:5432?",
+                "GET stock:1002"
+            )
+        );
+        let close = of(format!("connections/{outside}/close"));
+        let (title, ..) = it
+            .asked("POST", &close, serde_json::Value::Null, super::Answer::Skip)
+            .await;
+        assert_eq!(title, "Close the TCP connection to db.example.com:5432?");
+        let replay = serde_json::json!({
+            "target_host": "shop.example.com", "target_port": 5432, "tls": false, "wait_ms": 100,
+            "messages": [base64("SET stock:1002 0"), "/wAB"],
+        });
+        let (_, detail, ..) = it
+            .asked("POST", &of("replay".into()), replay, super::Answer::Skip)
+            .await;
+        assert_eq!(detail, "SET stock:1002 0\n(binary, 3 bytes)\n");
+    }
+
+    #[tokio::test]
+    async fn a_card_says_that_turning_intercept_off_lets_go_of_what_is_held() {
+        let it = AgentActs::new("sniper-route-agent-intercept-off").await;
+        let session = it.state.session().await;
+        let turn =
+            |on: bool| serde_json::json!({ "session_id": it.session, "intercept_enabled": on });
+        let (_, detail, status, _) = it
+            .asked(
+                "POST",
+                "/api/runtime",
+                turn(true),
+                super::Answer::SendAndStopAsking,
+            )
+            .await;
+        assert_eq!((detail.as_str(), status), ("", 200));
+        let queue = session.intercepts.clone();
+        let held = InterceptRecord {
+            id: Uuid::new_v4(),
+            started_at: Utc::now(),
+            peer_addr: "127.0.0.1:12345".to_string(),
+            request: test_editable_request("/pay"),
+            is_websocket: false,
+        };
+        let _held = tokio::spawn(async move { queue.enqueue(held).await });
+        while session.intercepts.list().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The answer about turning it on was not about this.
+        let (title, detail, ..) = it
+            .asked("POST", "/api/runtime", turn(false), super::Answer::Skip)
+            .await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            ("Turn Intercept off?", "Everything held now is forwarded.")
+        );
+        let own = serde_json::json!({ "session_id": it.session });
+        let all = "/api/intercepts/forward-all";
+        it.asked("POST", all, own, super::Answer::Skip).await;
+        // The same for TCP.
+        session.tcp_capture.hold_for_test("db.example.com", b"PING");
+        let off = serde_json::json!({
+            "enabled": false, "direction": "both", "expected_revision": 0, "filter": null,
+        });
+        let path = format!("/api/tcp/intercept?session_id={}", it.session);
+        let (title, detail, ..) = it.asked("PUT", &path, off, super::Answer::Skip).await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            (
+                "Turn TCP Intercept off?",
+                "Everything held now is forwarded."
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_held_to_looking_sends_no_more_of_what_it_runs() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-look-only").await;
+        let look = serde_json::json!({ "session_id": it.session, "mode": "look" });
+        let settings = "/api/agent/settings";
+
+        let (upstream, accepted, release) = echo_upstream_holding_one().await;
+        let step = |path: &str| {
+            let mut request = test_editable_request(path);
+            request.method = "POST".to_string();
+            request.scheme = "http".to_string();
+            request.host = upstream.to_string();
+            request.headers.clear();
+            serde_json::json!({ "id": Uuid::new_v4(), "label": path, "request": request, "extractions": [] })
+        };
+        let id = Uuid::new_v4();
+        let sequence = serde_json::json!({
+            "session_id": it.session, "id": id, "name": "Orders",
+            "steps": [step("/held"), step("/next")],
+        });
+        let (status, text) = it.at_once("POST", "/api/sequences", sequence).await;
+        assert!(status < 300, "{status} {text}");
+        it.state.agents.set_mode(it.session, Mode::Any);
+        let own = serde_json::json!({ "session_id": it.session });
+        let run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
+        accepted.await.unwrap();
+        let mode = |body| api_route_json(it.state.clone(), reqwest::Method::POST, settings, body);
+        assert_eq!(mode(look.clone()).await.0, 204);
+        release.send(()).unwrap();
+        let (_, text) = run.await.unwrap();
+        let session = it.state.session().await;
+        assert_eq!(session.store.len().await, 1, "{text}");
+
+        // A TCP replay that waits a long time between two messages.
+        it.state.agents.set_mode(it.session, Mode::Any);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replay = serde_json::json!({
+            "target_host": "127.0.0.1", "target_port": port, "tls": false, "wait_ms": 30000,
+            "messages": ["b25l", "dHdv"],
+        });
+        let path = format!("/api/tcp/replay?session_id={}", it.session);
+        let call = it.call("POST", &path, replay);
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut read = [0u8; 16];
+        assert_eq!(stream.read(&mut read).await.unwrap(), 3);
+        assert_eq!(mode(look).await.0, 204);
+        let ended = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut read)).await;
+        assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
+        assert_eq!(call.await.unwrap().0, 403);
     }
 
     #[tokio::test]
@@ -31016,14 +31205,25 @@ async fn tcp_intercept_set_policy(
 
 async fn tcp_replay(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query): Query<SessionWriteQuery>,
     Json(request): Json<crate::tcp_capture::ReplayRequest>,
 ) -> Result<Json<crate::tcp_capture::TcpConnection>, (StatusCode, String)> {
-    state
-        .replay_tcp(request, query.session_id, query.expected_active_session_id)
-        .await
-        .map(Json)
-        .map_err(tcp_intercept_error)
+    let stopped = async {
+        match agent_token(&headers) {
+            Some(token) => state.agents.sends_no_more(token).await,
+            None => std::future::pending().await,
+        }
+    };
+    let replay = state.replay_tcp(request, query.session_id, query.expected_active_session_id);
+    tokio::select! {
+        sent = replay => sent.map(Json).map_err(tcp_intercept_error),
+        // The replay closes its connection when nobody waits for it.
+        _ = stopped => Err((
+            StatusCode::FORBIDDEN,
+            "The person stopped the agent.".to_string(),
+        )),
+    }
 }
 
 async fn tcp_intercept_forward_all(

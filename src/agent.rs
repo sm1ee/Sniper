@@ -639,6 +639,21 @@ impl Agents {
         })
     }
 
+    /// Whether a run may still send. It may not once it was stopped or the
+    /// person picked Look only, also in the middle of what it sends.
+    pub fn may_send(&self, token: &str) -> bool {
+        self.sessions().values().any(|conversation| {
+            let run = conversation.run.as_ref();
+            run.is_some_and(|run| run.token == token) && conversation.mode != Mode::Look
+        })
+    }
+
+    /// Comes back when a run may no longer send.
+    pub async fn sends_no_more(&self, token: &str) {
+        let mut changed = self.subscribe();
+        while self.may_send(token) && changed.changed().await.is_ok() {}
+    }
+
     /// Starts a run without a program: for one that a test plays itself.
     pub fn begin(&self, session: Uuid, kind: Kind) -> (String, mpsc::UnboundedReceiver<Turn>) {
         self.change(|sessions, revision| {

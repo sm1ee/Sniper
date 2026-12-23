@@ -89,11 +89,12 @@ card stays.
 Sniper checks this, not the agent, and checks again just before a request goes
 out. A request to Sniper itself is never sent, and neither is one that a Match &
 Replace rule would send to another host. The same goes for the requests of the
-Fuzzer, a sequence, a scan and Recon: all of them have to go where the agent may
-send. A scan, Recon and the browser show a card in **Send in Scope** too.
+Fuzzer, a sequence, a scan and Recon, and for TCP data that the agent sends or
+changes: all of them have to go where the agent may send. A scan, Recon and the browser show a card in **Send in Scope** too.
 
-**Stop** ends the program's run, and with it the attack, the scan or the Recon job
-that it started. So does **Look only**. What you started yourself goes on.
+**Stop** ends the program's run, and with it the attack, the scan, the Recon job,
+the sequence or the TCP replay that it started. **Look only** ends those too. What
+you started yourself goes on.
 
 **Ask before risky changes** shows no card for a send, a scan or most changes.
 With no Scope set, the agent can send to any host. A card still comes for what
@@ -110,8 +111,8 @@ try to talk it into either.
 ## What leaves your computer
 
 What the agent reads goes to the company behind its model, under your account
-there. Sniper hides the values of cookies, `Authorization` and API key headers,
-also where a URL or a body has them, and numbers them so that the agent can tell
+there. Sniper hides the values of cookies, `Authorization` and API key headers, in
+OAST callbacks and relayed TCP data too, also where a URL or a body has them, and numbers them so that the agent can tell
 whether two requests had the same one.
 
 What a sequence or a scanner rule of its own takes out of a header is not shown to

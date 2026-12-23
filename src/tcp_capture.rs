@@ -1617,6 +1617,21 @@ impl TcpCapture {
             .await
             .map_err(|_| InterceptError::Conflict("connection closed before acceptance".into()))?
     }
+    /// A connection to `target_host` with `bytes` held on their way there.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, target_host: &str, bytes: &[u8]) -> (Uuid, Uuid) {
+        self.intercept.lock().unwrap().policy.enabled = true;
+        let settings = TcpSettings {
+            target_host: target_host.to_string(),
+            target_port: 5432,
+            ..Default::default()
+        };
+        let id = Uuid::new_v4();
+        let record = self.new_record(id, "127.0.0.1:50000".into(), &settings);
+        self.history.lock().unwrap().records.insert(id, record);
+        let (pending, _) = self.admit(id, Direction::ClientToServer, bytes).unwrap();
+        (id, pending)
+    }
     fn admit(
         &self,
         id: Uuid,

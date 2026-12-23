@@ -6,6 +6,7 @@
 //! agent until somebody has decided what it needs.
 
 use axum::http::Method;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -21,7 +22,7 @@ use crate::{
     sequence::{SequenceDefinition, SequenceStep},
     session::SessionContext,
     state::AppState,
-    tcp_capture::TcpListenerInput,
+    tcp_capture::{Direction, TcpListenerInput},
     templates::scan::StartScan,
 };
 
@@ -284,7 +285,11 @@ fn listener_lines(listener: &Value) -> Vec<String> {
     fields(&flat).lines().map(str::to_string).collect()
 }
 
-fn settings(body: &Value, now: &RuntimeSettingsSnapshot) -> Act {
+/// On the card that turns an Intercept off.
+const LETS_GO: &str = "Everything held now is forwarded.";
+
+/// `holds` is whether Intercept holds anything now.
+fn settings(body: &Value, now: &RuntimeSettingsSnapshot, holds: bool) -> Act {
     let mut rest = body.clone();
     let mut scope = difference(&now.scope_patterns, &body["scope_patterns"], "");
     scope += &difference(
@@ -329,13 +334,16 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot) -> Act {
         }
         (false, Some(on), true) => {
             let word = shown(&Value::Bool(on));
-            Act::asks(
+            let act = Act::asks(
                 format!("Turn Intercept {word}?"),
                 "Apply",
                 format!("Turned Intercept {word}"),
             )
-            .on("intercept")
-            .again("Intercept")
+            .on("intercept");
+            match !on && holds {
+                true => act.detail(LETS_GO).again(HELD),
+                false => act.again("Intercept"),
+            }
         }
         _ => {
             let intercept = intercept.map_or(String::new(), |on| {
@@ -733,6 +741,11 @@ fn changed_headers(now: &[HeaderRecord], next: &[HeaderRecord]) -> String {
     difference(&lines(now), &Value::from(lines(next)), "")
 }
 
+/// What "don't ask again" is about where something held is let go. The answer
+/// to a card about Intercept itself does not cover it.
+const HELD: &str = "what is held";
+const HELD_TCP: &str = "held TCP data";
+
 /// A held request or response, by what the person knows it as.
 async fn held(session: &SessionContext, response: bool, id: &str) -> Result<String, String> {
     let id = held_id(id)?;
@@ -821,10 +834,17 @@ async fn of_a_held(
         }
         _ => return Err(NOT_FOR_THE_AGENT.to_string()),
     };
-    Ok(act.on("intercept").again("Intercept"))
+    Ok(act.on("intercept").again(HELD))
 }
 
-fn of_the_relay(
+/// Data of a TCP connection as the person can read it.
+fn tcp_text(base64: &str) -> String {
+    let bytes = STANDARD.decode(base64).unwrap_or_default();
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| format!("(binary, {} bytes)", error.as_bytes().len()))
+}
+
+async fn of_the_relay(
     session: &SessionContext,
     method: &Method,
     rest: &[&str],
@@ -846,6 +866,17 @@ fn of_the_relay(
         Act::asks(title, button, done)
             .detail(fields(body))
             .on("tcp")
+    };
+    // The id of a connection, and where it goes.
+    let connection = |id: &str| {
+        let id = Uuid::parse_str(id);
+        async move {
+            let id = id.map_err(|_| "This is not the id of a TCP connection.")?;
+            let found = session.tcp_capture.summaries().await;
+            let found = found.into_iter().find(|connection| connection.id == id);
+            let found = found.ok_or("There is no such TCP connection.")?;
+            Ok::<_, String>((id, found.target))
+        }
     };
     Ok(match (method.as_str(), rest) {
         ("POST", ["listeners"]) => {
@@ -873,6 +904,14 @@ fn of_the_relay(
             "Cleared the TCP connections",
         ),
         ("PUT", ["intercept"]) => {
+            let policy = session.tcp_capture.policy();
+            if body["enabled"] == false && policy.pending_count > 0 {
+                let done = "Turned TCP Intercept off";
+                return Ok(Act::asks("Turn TCP Intercept off?", "Apply", done)
+                    .detail(LETS_GO)
+                    .on("tcp")
+                    .again(HELD_TCP));
+            }
             plain("Change TCP Intercept?", "Apply", "Changed TCP Intercept").again("TCP Intercept")
         }
         ("POST", ["intercept", "forward-all"]) => plain(
@@ -880,34 +919,76 @@ fn of_the_relay(
             "Forward",
             "Forwarded all held TCP data",
         )
-        .again("TCP Intercept"),
+        .again(HELD_TCP),
         ("POST", ["intercept", "drop-all"]) => plain(
             "Drop all held TCP data?",
             "Drop",
             "Dropped all held TCP data",
         )
-        .again("TCP Intercept"),
-        ("POST", ["connections", _, "pending", _, "decision"]) => plain(
-            "Decide on held TCP data?",
-            "Apply",
-            "Decided on held TCP data",
-        ),
-        ("POST", ["connections", _, "close"]) => plain(
-            "Close a TCP connection?",
-            "Close",
-            "Closed a TCP connection",
-        ),
+        .again(HELD_TCP),
+        ("POST", ["connections", id, "pending", held, "decision"]) => {
+            let (id, to) = connection(id).await?;
+            let pending = session.tcp_capture.pending(id);
+            let pending = pending.map_err(|error| error.to_string())?.items;
+            let held = pending
+                .into_iter()
+                .find(|range| range.pending_id.to_string() == *held)
+                .ok_or("It is no longer held.")?;
+            let was = tcp_text(held.original_base64.as_deref().unwrap_or_default());
+            let from_client = held.direction == Direction::ClientToServer;
+            let place = match from_client {
+                true => format!("to {to}"),
+                false => format!("from {to}"),
+            };
+            let changed = body["replacement_base64"].as_str();
+            let (title, button, done, detail) = match (body["action"] == "drop", changed) {
+                (true, _) => ("Drop held", "Drop", "Dropped held", was),
+                (_, None) => ("Forward held", "Forward", "Forwarded held", was),
+                (_, Some(next)) => (
+                    "Forward changed",
+                    "Forward",
+                    "Forwarded changed",
+                    format!("− {was}\n+ {}\n", tcp_text(next)),
+                ),
+            };
+            let act = Act::asks(
+                format!("{title} TCP data {place}?"),
+                button,
+                format!("{done} TCP data {place}"),
+            )
+            .detail(detail)
+            .on("tcp");
+            match changed.is_some() && from_client {
+                // Bytes of its own: a send like any other.
+                true => act.sending(vec![Destination::new("http", &to, None)]),
+                false => act,
+            }
+        }
+        ("POST", ["connections", id, "close"]) => {
+            let (_, to) = connection(id).await?;
+            Act::asks(
+                format!("Close the TCP connection to {to}?"),
+                "Close",
+                format!("Closed the TCP connection to {to}"),
+            )
+            .on("tcp")
+        }
         ("POST", ["replay"]) => {
             let (host, port) = (text(body, "target_host"), &body["target_port"]);
             if host.is_empty() {
                 return Err("Name `target_host` and `target_port`.".to_string());
             }
             let to = format!("{host}:{port}");
-            plain(
-                &format!("Send TCP data to {to}?"),
+            let messages = body["messages"].as_array().into_iter().flatten();
+            let messages = messages.filter_map(Value::as_str);
+            let detail: Vec<_> = messages.map(|it| tcp_text(it) + "\n").collect();
+            Act::asks(
+                format!("Send TCP data to {to}?"),
                 "Send",
-                &format!("Sent TCP data to {to}"),
+                format!("Sent TCP data to {to}"),
             )
+            .detail(detail.concat())
+            .on("tcp")
             .sending(vec![Destination::new("http", &to, None)])
         }
         _ => return Err(NOT_FOR_THE_AGENT.to_string()),
@@ -930,7 +1011,11 @@ pub async fn read_act(
     let plain =
         |title: &str, button, done: &str| Act::asks(title, button, done).detail(fields(body));
     let mut act = match (method.as_str(), segments.as_slice()) {
-        ("POST", ["runtime"]) => settings(body, &session.runtime.snapshot().await),
+        ("POST", ["runtime"]) => {
+            let holds = !session.intercepts.list().await.is_empty()
+                || !session.response_intercepts.list().await.is_empty();
+            settings(body, &session.runtime.snapshot().await, holds)
+        }
         ("POST", ["match-replace"]) => {
             let next: Vec<MatchReplaceRule> = read(&body["rules"])?;
             let now = session.match_replace.snapshot().await;
@@ -1008,17 +1093,25 @@ pub async fn read_act(
         )
         .on("capture-settings"),
 
-        ("POST" | "DELETE", ["intercept-rules", rest @ ..]) => {
+        ("POST" | "PATCH" | "DELETE", ["intercept-rules", rest @ ..]) => {
+            let now = session.intercept_rules.list().await;
+            let of = |id: &str| now.iter().find(|rule| rule.id.to_string() == id);
             let next: Option<InterceptRule> = match rest {
                 [] => Some(read(body)?),
+                // It names the fields that change.
+                [id] if method == Method::PATCH => {
+                    let mut rule = json!(of(id).ok_or("There is no such Intercept rule.")?);
+                    for (name, value) in body.as_object().into_iter().flatten() {
+                        rule[name] = value.clone();
+                    }
+                    Some(read(&rule)?)
+                }
                 _ => None,
             };
-            let id = match &next {
-                Some(rule) => rule.id.to_string(),
-                None => rest.join("/"),
+            let now = match &next {
+                Some(rule) => of(&rule.id.to_string()),
+                None => of(&rest.join("/")),
             };
-            let now = session.intercept_rules.list().await;
-            let now = now.iter().find(|rule| rule.id.to_string() == id);
             let (title, button, done) = match (now, &next) {
                 (_, None) => (
                     "Delete an Intercept rule?",
@@ -1142,7 +1235,7 @@ pub async fn read_act(
         .risky(),
 
         ("POST", ["replay", "tabs", "duplicate"]) => Act::free(""),
-        ("POST", ["replay", "tabs", "set-pinned"]) => Act::free(""),
+        ("POST", ["replay", "tabs", "set-pinned" | "set-label"]) => Act::free(""),
         ("POST", ["replay", "tabs", "close"]) => {
             let tabs = session.workspace.snapshot().await.replay.tabs;
             let tab = tabs.iter().find(|tab| tab.id == text(body, "tab_id"));
@@ -1223,7 +1316,7 @@ pub async fn read_act(
         )
         .on("sessions")
         .again("names and groups of sessions"),
-        (_, ["tcp", rest @ ..]) => of_the_relay(session, method, rest, body)?,
+        (_, ["tcp", rest @ ..]) => of_the_relay(session, method, rest, body).await?,
         _ => return Err(NOT_FOR_THE_AGENT.to_string()),
     };
     act.risky |= method == Method::DELETE;
