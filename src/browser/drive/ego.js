@@ -222,7 +222,7 @@ function said(text, target) {
   const marks = [`@${target}`, `ref=${target}`];
   for (const line of text.split("\n")) {
     const plain = line.replace(/"(?:\\.|[^"\\])*"/g, " ").split(/\s+/);
-    if (!plain.some((word) => marks.includes(word.replace(/^[[(,]+|[\]),]+$/g, "")))) continue;
+    if (!plain.some((word) => marks.includes(word.replace(/^[[(,:]+|[\]),:]+$/g, "")))) continue;
     const role = plain.find((word) => /^[a-z]/i.test(word) && !word.includes("="));
     const quoted = [...line.matchAll(/(=\s*)?"((?:\\.|[^"\\])*)"/g)];
     const name = quoted.find((found) => !found[1])?.[2];

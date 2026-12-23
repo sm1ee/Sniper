@@ -327,7 +327,7 @@ pub fn origin(url: &str) -> Option<String> {
 }
 
 /// What can stand around a mark in ego's text.
-const BRACKETS: &[char] = &['[', ']', '(', ')', ','];
+const BRACKETS: &[char] = &['[', ']', '(', ')', ',', ':'];
 
 /// A page as the agent was shown it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -868,7 +868,8 @@ mod tests {
             "https://shop.example.com/",
             "- link \"Orders\" [ref=5] [url=https://shop.example.com/orders]\n\
              \x20 @6 button \"Sign in\"\n\
-             link \"Help\" ref=7 href=\"https://help.example.com/\"",
+             link \"Help\" ref=7 href=\"https://help.example.com/\"\n\
+             - textbox \"Name\" [ref=8]: Kim",
         );
         let marked = |target| page.marked(target).unwrap();
         assert_eq!((&*marked(5).role, &*marked(5).name), ("link", "Orders"));
@@ -881,6 +882,7 @@ mod tests {
             marked(7).leads_to.as_deref(),
             Some("https://help.example.com/")
         );
+        assert_eq!((&*marked(8).role, &*marked(8).name), ("textbox", "Name"));
     }
 
     #[test]
