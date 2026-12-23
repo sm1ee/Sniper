@@ -8095,7 +8095,7 @@ async fn use_browser_page(
     if now != *allowed || now.origins() != origins {
         return refuse("The page changed meanwhile. Read it, then ask again.".to_string());
     }
-    let opened = found.control.is_none();
+    let mut opened = found.control.is_none();
     if opened {
         let request = LaunchRequest {
             browser: Some(found.kind),
@@ -8104,6 +8104,8 @@ async fn use_browser_page(
         };
         let launched = ok_or_return!(open_browser(&state, Some(session_id), request).await);
         found.control = launched.control;
+        // One that ran already has tabs of the person's, also empty ones.
+        opened = !launched.reused;
     }
     let Some(control) = &found.control else {
         return refuse(format!(
