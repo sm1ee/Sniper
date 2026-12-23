@@ -26800,7 +26800,10 @@ function fitTopStrip(strip) {
 
 function wireTopStripFit(strip) {
   const resizes = new ResizeObserver(() => fitTopStrip(strip));
-  for (const element of [strip, ...strip.querySelectorAll(".main-tab, .top-utilities > *")]) resizes.observe(element);
+  // Its border box: the fit changes the strip's own padding, and a content box
+  // that changes in the callback makes the browser report a loop.
+  resizes.observe(strip, { box: "border-box" });
+  for (const element of strip.querySelectorAll(".main-tab, .top-utilities > *")) resizes.observe(element);
 }
 
 function selectSettingsTab(name) {
