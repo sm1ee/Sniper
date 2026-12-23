@@ -109,7 +109,7 @@
     const { document } = app;
     const $ = (id) => document.getElementById(id);
     const panel = $("agentPanel"), toggle = $("agentToggle"), log = $("agentLog"), text = $("agentText");
-    const working = $("agentWorking"), next = $("agentNext"), about = $("agentAbout");
+    const working = $("agentWorking"), next = $("agentNext"), about = $("agentAbout"), end = $("agentEnd");
     const asks = text.placeholder;
     const items = new Map(), drafts = new Map();
     // What the person wrote and the agent has not come to.
@@ -351,6 +351,7 @@
       drawUnread(changes.unread);
       render();
       if (follow) toEnd();
+      else drawEnd();
       // Only what it does now: what it did before moves nothing.
       for (const step of done) {
         if (step.show) goTo(step);
@@ -358,7 +359,36 @@
       }
     }
     const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < 48;
-    const toEnd = () => { log.scrollTop = log.scrollHeight; };
+    function toEnd() {
+      log.scrollTop = log.scrollHeight;
+      drawEnd();
+    }
+    // How far the card is below the top of what is in view.
+    const below = (entry) => entry.node.getBoundingClientRect().top - log.getBoundingClientRect().top;
+    function toCard(entry) {
+      log.scrollTop += below(entry) - 16;
+      // It is seen from now on.
+      cardAt = Date.now();
+      drawEnd();
+    }
+    // Whether the line that says what it asks is in view.
+    const isSeen = (entry) => below(entry) >= 0 && below(entry) + 32 <= log.clientHeight;
+
+    // For who has scrolled up: the way back, or to the card that waits.
+    let endSays = "";
+    function drawEnd() {
+      const waiting = !!waitingCard();
+      const says = atEnd() ? "" : waiting ? "Waiting for you" : "Go to the end";
+      if (says === endSays) return;
+      const comes = !endSays;
+      endSays = says;
+      end.classList.toggle("hidden", !says);
+      end.classList.toggle("is-waiting", waiting);
+      end.textContent = waiting ? says : "";
+      end.title = waiting ? "" : says;
+      end.setAttribute("aria-label", says);
+      if (comes) app.slideIn(end, "0, 8px");
+    }
 
     // The session on screen. What was typed for another one stays with it.
     function show(id) {
@@ -372,6 +402,7 @@
       clear();
       fit();
       render();
+      drawEnd();
       point();
     }
 
@@ -548,6 +579,13 @@
       if (stops()) tell("stop");
       else say(text.value);
     });
+    log.addEventListener("scroll", drawEnd);
+    end.addEventListener("click", () => {
+      const card = waitingCard();
+      if (card) toCard(card); else toEnd();
+      // It goes out of sight, and the keys that answer the card are the field's.
+      text.focus({ preventScroll: true });
+    });
     text.addEventListener("input", fit);
     text.addEventListener("keydown", (event) => {
       // An Enter that ends a composition belongs to it, and WebKit reports it
@@ -559,6 +597,7 @@
         event.preventDefault();
         if (event.repeat || card.answering) return;
         if (escape) answer(card, "skip");
+        else if (!isSeen(card)) toCard(card);
         else if (Date.now() - cardAt >= CARD_SEEN_MS) letThrough(card);
         return;
       }
@@ -594,6 +633,7 @@
         for (const entry of items.values()) {
           if (entry.item.kind === "ask" && entry.item.state === "waiting") drawCard(entry);
         }
+        drawEnd();
       },
     };
   }

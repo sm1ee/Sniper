@@ -35,7 +35,9 @@ class Node {
     for (const run of this.listeners[kind] || []) run(given);
     return given;
   }
-  focus() {}
+  focus() { Node.focused = this; }
+  // Where a test puts it, as far down as the log is scrolled.
+  getBoundingClientRect() { const top = (this.at || 0) - (this.parent?.scrollTop || 0); return { top, bottom: top + this.clientHeight }; }
   all(test) { return this.children.flatMap((child) => [...(test(child) ? [child] : []), ...child.all(test)]); }
 }
 
@@ -58,7 +60,8 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
   };
   document.createElement = (tag) => new Node(tag);
   const get = document.getElementById;
-  get("agentPanel").className = "hidden";
+  get("agentPanel").className = get("agentEnd").className = "hidden";
+  get("agentLog").clientHeight = 400;
   get("agentText").placeholder = html.match(/id="agentText"[^>]* placeholder="([^"]+)"/)[1];
   get("agentLog").append(get("agentWorking"), get("agentUnread"), get("agentNext"));
   Object.assign(app, {
@@ -307,6 +310,46 @@ test("the field says that another word is an answer to a card too", () => {
   f.say([card("waiting", { id: 10 })]);
   f.controller.show("s2");
   assert.equal(text.placeholder, "Ask about this session");
+});
+
+test("who has scrolled up gets a button to the end, or to the card that waits", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const f = fixture(), log = f.get("agentLog"), end = f.get("agentEnd"), text = f.get("agentText");
+  const shown = () => (end.classList.contains("hidden") ? null : end.textContent || end.attributes["aria-label"]);
+  Object.assign(log, { clientHeight: 400, scrollHeight: 1000, scrollTop: 600 });
+  f.say([{ id: 1, kind: "agent", text: "Hi" }]);
+  assert.equal(shown(), null, "at the end already");
+  log.scrollTop = 100;
+  log.fire("scroll");
+  assert.equal(shown(), "Go to the end");
+  end.fire("click");
+  assert.deepEqual([log.scrollTop, shown(), Node.focused], [1000, null, text]);
+
+  log.scrollTop = 100;
+  f.say([card()]);
+  assert.deepEqual([shown(), log.scrollTop], ["Waiting for you", 100], "and what is being read stays");
+  const node = log.children.find((child) => child.classList.contains("agent-card"));
+  node.at = 800;
+  // Enter shows the request first, and sends it once it was in view.
+  t.mock.timers.tick(600);
+  text.fire("keydown", { key: "Enter" });
+  await settle();
+  assert.deepEqual([f.posts(), log.scrollTop], [[], 784]);
+  text.fire("keydown", { key: "Enter" });
+  await settle();
+  assert.deepEqual(f.posts(), [], "nor by a second press before it is read");
+  log.scrollTop = 100;
+  end.fire("click");
+  assert.equal(log.scrollTop, 784);
+  t.mock.timers.tick(600);
+  text.fire("keydown", { key: "Enter" });
+  await settle();
+  assert.equal(f.posts().length, 1);
+
+  f.controller.show("s2");
+  Object.assign(log, { scrollHeight: 400, scrollTop: 0 });
+  f.say([]);
+  assert.equal(shown(), null);
 });
 
 test("a change is asked about with what it does, and is let through or not", async () => {
