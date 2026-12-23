@@ -19,6 +19,7 @@ function fixture(rows = [http, tunnel], query = "") {
     "foldHeaderSearchText", "isKnownCount", "countHiddenConnectItems", "renderHistory",
     "describeHttpFilters", "isSessionEmpty", "emptySessionMessage", "historyEmptyMessage", "escapeHtml",
     "createHistoryQueryState", "historyQuerySignature", "isCurrentHistoryQuerySignature",
+    "buildTransactionsPageUrl", "searchHistoryBodies",
   ], {
     state, els, formatTimestamp: () => "", isInScopeHost: () => true,
     SERVICE_MAP_FILTER_MIME_LABELS: { html: "HTML", script: "script", json: "JSON", css: "CSS", image: "images", websocket: "WebSocket", other: "other types" },
@@ -169,7 +170,74 @@ test("filter errors take precedence over complete and loading tunnel-only states
 });
 
 test("an ordinary no-match without hidden tunnels retains its filter explanation", () => {
-  const f = fixture([http], "absent");
+  const f = fixture([http]);
+  f.state.filterSettings.hideWithoutResponses = true;
+  f.state.items = [];
   assert.equal(f.message(), "No traffic matches the current filter settings.");
-  assert.doesNotMatch(f.render(), /Root CA|data-browser-launcher/);
+  assert.doesNotMatch(f.render(), /Root CA|data-browser-launcher|data-search-bodies/);
+});
+
+test("a text that is not found says where it was looked for and offers the bodies", () => {
+  const f = fixture([http], "access_token");
+  assert.match(f.render(), /Not found in hosts, paths and headers\.[^]*<button[^>]*data-search-bodies[^>]*>Search bodies<\/button>/);
+  // The filter dialog's text is looked for in the same places.
+  const filter = fixture([http]);
+  filter.state.filterSettings.searchTerm = "access_token";
+  filter.state.items = [];
+  assert.equal(filter.message(), "Not found in hosts, paths and headers.");
+  assert.doesNotMatch(filter.render(), /data-search-bodies/);
+});
+
+function bodySearchFixture(outcome) {
+  const f = fixture([{ ...http, sequence: 7 }], "access_token");
+  const calls = [], refreshes = [], toasts = [];
+  Object.assign(f.c, {
+    URLSearchParams, HTTP_HISTORY_PAGE_SIZE: 100,
+    fetch: async url => { calls.push(new URL(url, "http://127.0.0.1")); return { json: async () => outcome }; },
+    requireOkResponse: async () => {}, scheduleRefresh: options => refreshes.push(options),
+    showToast: (...args) => toasts.push(args),
+  });
+  return Object.assign(f, { calls, refreshes, toasts });
+}
+
+test("a search of the bodies asks with the list's filters and lists what it found", async () => {
+  const f = bodySearchFixture({ transactions: [{ sequence: 7 }, { sequence: 3 }], complete: true });
+  f.state.method = "POST";
+  f.state.filterSettings.port = "443";
+  await f.c.searchHistoryBodies();
+  const asked = Object.fromEntries(f.calls[0].searchParams);
+  assert.equal(f.calls[0].pathname, "/api/transactions-search");
+  assert.deepEqual([asked.value, asked.sides, asked.method, asked.port, asked.hide_connect, asked.session_id, asked.q],
+    ["access_token", "request-body,response-body", "POST", "443", "true", "fixture-session", undefined]);
+  assert.equal(f.refreshes.length, 1, "the list is read again with the hits");
+  const page = () => new URL(f.c.buildTransactionsPageUrl(), "http://127.0.0.1").searchParams;
+  assert.deepEqual([page().get("q"), page().get("body_hits")], ["access_token", "7,3"]);
+  f.state.method = "";
+  assert.equal(page().get("body_hits"), null, "other filters were not searched with");
+  f.state.method = "POST";
+  f.state.sortKey = "length";
+  assert.equal(page().get("body_hits"), "7,3", "the order of the list changes nothing");
+  assert.equal(f.c.summaryMatchesActiveHistoryFilters({ ...http, method: "POST", sequence: 7 }), true);
+  assert.equal(f.c.summaryMatchesActiveHistoryFilters({ ...http, method: "POST", sequence: 8 }), false);
+  f.state.query = "access_tokens";
+  assert.equal(page().get("body_hits"), null, "another text was not searched for");
+});
+
+test("a search of the bodies that finds nothing says what it looked at", async () => {
+  for (const [complete, message] of [
+    [true, "Not found in hosts, paths, headers and bodies."],
+    [false, "Not found in hosts, paths and headers, nor in the bodies that could be read."],
+  ]) {
+    const f = bodySearchFixture({ transactions: [], complete });
+    await f.c.searchHistoryBodies();
+    assert.match(f.els.historyTableBody.innerHTML, new RegExp(message));
+    assert.doesNotMatch(f.els.historyTableBody.innerHTML, /data-search-bodies/);
+    assert.equal(f.refreshes.length, 0);
+  }
+});
+
+test("a search of the bodies that stops early says so", async () => {
+  const f = bodySearchFixture({ transactions: [{ sequence: 7 }], complete: false, stopped_by: "max_matches" });
+  await f.c.searchHistoryBodies();
+  assert.match(f.toasts[0][0], /older requests/i);
 });

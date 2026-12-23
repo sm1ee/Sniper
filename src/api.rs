@@ -1217,6 +1217,9 @@ fn authority_to_origin_parts(authority: &str, scheme: &str) -> Option<(String, u
 struct TransactionQuery {
     session_id: Option<Uuid>,
     q: Option<String>,
+    /// Comma-separated sequence numbers from a search of the bodies: `q`
+    /// matches these records as well.
+    body_hits: Option<String>,
     search_headers: Option<bool>,
     method: Option<String>,
     limit: Option<usize>,
@@ -1336,6 +1339,10 @@ fn transaction_list_filters(
 ) -> ListFilters {
     ListFilters {
         query: query.q,
+        body_hits: csv_param(query.body_hits)
+            .iter()
+            .filter_map(|value| value.parse().ok())
+            .collect(),
         search_headers: query.search_headers.unwrap_or(false),
         method: query.method,
         limit: query.limit,
@@ -1429,6 +1436,11 @@ fn validate_transaction_query(query: &TransactionQuery) -> std::result::Result<(
         query.mime_types.as_deref(),
         query.color_tags.as_deref(),
     )?;
+    for value in csv_param(query.body_hits.clone()) {
+        value.parse::<u64>().map_err(|_| {
+            format!("invalid body_hits filter: {value} (expected sequence numbers such as 12,40)")
+        })?;
+    }
 
     if let Some(value) = query.since.as_deref() {
         validate_since(value).ok_or_else(|| format!("invalid since filter: {value}"))?;
@@ -27132,6 +27144,18 @@ mod tests {
         assert!(session.fuzzer.list(Some(10)).await.is_empty());
 
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn the_history_takes_the_numbers_a_search_of_the_bodies_found() {
+        let query = |hits: &str| super::TransactionQuery {
+            body_hits: Some(hits.into()),
+            ..Default::default()
+        };
+        assert!(super::validate_transaction_query(&query("12,40")).is_ok());
+        assert!(super::validate_transaction_query(&query("12,x")).is_err());
+        let filters = super::transaction_list_filters(query("12,40"), vec![], vec![]);
+        assert_eq!(filters.body_hits, [12, 40].into());
     }
 
     #[test]

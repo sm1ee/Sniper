@@ -28,6 +28,9 @@ use crate::unread::{UnreadHosts, UnreadIndex};
 #[derive(Clone, Debug, Default)]
 pub struct ListFilters {
     pub query: Option<String>,
+    /// Sequence numbers of records that a search of the bodies found: `query`
+    /// matches these as well.
+    pub body_hits: HashSet<u64>,
     /// UI history opts in; legacy CLI and destructive selections remain metadata-only.
     pub search_headers: bool,
     pub method: Option<String>,
@@ -69,6 +72,7 @@ pub struct ListFilters {
 /// defaults: an ignored or empty criterion could otherwise select everything.
 pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
     if filters.search_headers
+        || !filters.body_hits.is_empty()
         || filters.limit.is_some_and(|limit| limit != 0)
         || filters.offset.is_some()
         || filters.before_sequence.is_some()
@@ -5386,6 +5390,7 @@ fn matches_filters_with_scope<'a>(
     let Some(value) = query else { return true };
     cached.quick_haystack.contains(value)
         || (filters.search_headers && cached.header_haystack_lower.contains(value))
+        || filters.body_hits.contains(&summary.sequence)
 }
 
 fn compare_filtered_record(
@@ -12895,6 +12900,39 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             vec!["internal-note.local", "user-note.local", "plain.local"]
         );
+    }
+
+    #[tokio::test]
+    async fn the_quick_search_also_lists_what_a_search_of_the_bodies_found() {
+        let records = [(3, "three"), (2, "two"), (1, "one")]
+            .into_iter()
+            .map(|(sequence, name)| {
+                let mut record = test_record(&format!("{name}.example.com"));
+                record.sequence = sequence;
+                record
+            })
+            .collect();
+        let store = TransactionStore::from_records(records);
+        let filters = ListFilters {
+            query: Some("one.example".into()),
+            body_hits: [3].into(),
+            ..Default::default()
+        };
+        let page = store.list_page(&filters).await;
+        assert_eq!(page.filtered_total, Some(2));
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.sequence)
+                .collect::<Vec<_>>(),
+            [3, 1]
+        );
+        let elsewhere = ListFilters {
+            method: Some("POST".into()),
+            ..filters.clone()
+        };
+        assert!(store.list(&elsewhere).await.is_empty());
+        assert!(validate_delete_filters(&filters).is_err());
     }
 
     #[tokio::test]

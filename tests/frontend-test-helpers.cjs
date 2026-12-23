@@ -220,6 +220,12 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => interceptQueueCallers.includes(name))) {
     names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction"])];
   }
+  // The list asks what a search of the bodies found.
+  if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "historyEmptyMessage"].includes(name))) {
+    names = [...new Set([...names, "historyBodySearch"])];
+  }
+  context.HISTORY_TEXT_NOT_FOUND = "Not found in hosts, paths and headers.";
+  context.HISTORY_BODY_HITS_MAX = 5000;
   for (const name of names) {
     assert.match(name, /^[A-Za-z_$][\w$]*$/);
     const match = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"));

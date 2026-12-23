@@ -123,6 +123,9 @@ const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
 });
 const HISTORY_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const HTTP_HISTORY_PAGE_SIZE = 5000;
+// 5,000 numbers of up to seven digits fit in the address of one request.
+const HISTORY_BODY_HITS_MAX = 5000;
+const HISTORY_TEXT_NOT_FOUND = "Not found in hosts, paths and headers.";
 // Two pages: with one, each page read put out all the rows on screen, and the
 // list went back and forth between the two. The server gives this many at once.
 const HTTP_HISTORY_MAX_LOADED_ITEMS = 2 * HTTP_HISTORY_PAGE_SIZE;
@@ -512,6 +515,7 @@ const state = {
   historyDetailError: "",
   historyPaging: createHistoryPagingState(),
   historyListError: "",
+  historyBodySearch: null,
   historyDirty: false,
   historyResetScrollOnNextLoad: false,
   sessions: [],
@@ -1893,6 +1897,8 @@ function bindEvents() {
   });
   // The same two, beside the browser button of an empty history.
   els.historyTableBody.addEventListener("click", (event) => {
+    const bodies = event.target.closest?.("[data-search-bodies]");
+    if (bodies) withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
     const button = event.target.closest?.("[data-feed-action]");
     if (!button) return;
     withButtonProgress(button, () => runSessionFeedAction(button.dataset.feedAction, currentSessionId()))
@@ -6644,7 +6650,7 @@ function createHistoryQueryState() {
   const colorTags = filters.colorTags && typeof filters.colorTags[Symbol.iterator] === "function"
     ? [...filters.colorTags].sort()
     : [];
-  return {
+  const queryState = {
     sessionId: currentSessionId() || "",
     query: state.query || "",
     method: state.method || "",
@@ -6667,6 +6673,37 @@ function createHistoryQueryState() {
     advancedCaseSensitive: !!filters.caseSensitive,
     advancedNegative: !!filters.negativeSearch,
   };
+  const found = historyBodySearch(queryState);
+  if (found?.numbers) queryState.bodyHits = found.numbers;
+  return queryState;
+}
+
+// What a search of the bodies found, while the text, the filters and the session
+// are the ones it ran with. The order of the list makes no difference to it.
+function historyBodySearch({ sortKey, sortDirection, bodyHits, ...asked } = createHistoryQueryState()) {
+  const search = state.historyBodySearch;
+  return search && search.asked === JSON.stringify(asked) ? search : null;
+}
+
+// The search field looks at what the list holds: hosts, paths and headers.
+// Bodies are read from disk, so they are searched when asked.
+async function searchHistoryBodies() {
+  const { sortKey, sortDirection, bodyHits, ...asked } = createHistoryQueryState();
+  const params = new URLSearchParams(buildTransactionsPageUrl({ queryState: { ...asked, sortKey, sortDirection, query: "" } }).split("?")[1]);
+  params.set("value", asked.query);
+  params.set("sides", "request-body,response-body");
+  params.set("context", "0");
+  params.set("max_matches", "10000");
+  params.set("byte_budget", String(8 * 1024 ** 3));
+  const response = await fetch(`/api/transactions-search?${params}`);
+  await requireOkResponse(response, "Failed to search the bodies.");
+  const { transactions, complete, stopped_by: stoppedBy } = await response.json();
+  // The newest of them: the list is asked for them by number, in its address.
+  const hits = transactions.map((hit) => hit.sequence).slice(-HISTORY_BODY_HITS_MAX);
+  state.historyBodySearch = { asked: JSON.stringify(asked), hits: new Set(hits), numbers: hits.join(","), complete };
+  if (stoppedBy || hits.length < transactions.length) showToast("Too many matches. Some in older requests are not listed.");
+  if (hits.length) scheduleRefresh({ resetScroll: true });
+  else renderHistory();
 }
 
 function historyQuerySignature(queryState = createHistoryQueryState()) {
@@ -6693,6 +6730,7 @@ function buildTransactionsPageUrl({ limit, offset = 0, beforeSequence = null, af
   params.set("hide_connect", "true");
   params.set("search_headers", "true");
   if (queryState.query) params.set("q", queryState.query);
+  if (queryState.bodyHits) params.set("body_hits", queryState.bodyHits);
   if (queryState.method) params.set("method", queryState.method);
   if (queryState.inScopeOnly) params.set("in_scope_only", "true");
   if (queryState.hideWithoutResponses) params.set("hide_without_responses", "true");
@@ -10298,7 +10336,8 @@ function summaryMatchesActiveHistoryFilters(item, options = {}) {
   if (!summaryMatchesAdvancedSearch(item, filters)) return false;
   if (state.query
     && !summaryQuickSearchHaystack(item).includes(state.query.toLowerCase())
-    && !foldHeaderSearchText(item.header_search_text).includes(foldHeaderSearchText(state.query))) return false;
+    && !foldHeaderSearchText(item.header_search_text).includes(foldHeaderSearchText(state.query))
+    && !(state.historyBodySearch?.hits.has(item.sequence) && historyBodySearch())) return false;
   return true;
 }
 
@@ -15426,11 +15465,14 @@ function renderHistory(options = {}) {
     // how to get traffic in, so the way to do that is offered here and not only in
     // the toolbar. Any other empty list is a filter problem and keeps its message.
     const nothingCaptured = isSessionEmpty(hiddenConnectCount, paging);
+    const message = nothingCaptured ? emptySessionMessage() : historyEmptyMessage(hiddenConnectCount, paging);
+    const actions = nothingCaptured ? `${emptySessionActions()}<span data-browser-launcher></span>`
+      : message === HISTORY_TEXT_NOT_FOUND && state.query ? '<button class="secondary-action" type="button" data-search-bodies>Search bodies</button>' : "";
     const emptyMarkup = `
       <tr class="empty-row">
         <td colspan="${shownHistoryColumns().length}">
-          ${escapeHtml(nothingCaptured ? emptySessionMessage() : historyEmptyMessage(hiddenConnectCount, paging))}
-          ${nothingCaptured ? `<div class="empty-row-action">${emptySessionActions()}<span data-browser-launcher></span></div>` : ""}
+          ${escapeHtml(message)}
+          ${actions ? `<div class="empty-row-action">${actions}</div>` : ""}
         </td>
       </tr>
     `;
@@ -15564,6 +15606,12 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
     }
     return "No HTTP traffic matches the current filter settings. CONNECT tunnels are hidden from HTTP history.";
   }
+  const searched = state.query && historyBodySearch();
+  if (searched) {
+    return searched.complete ? "Not found in hosts, paths, headers and bodies."
+      : "Not found in hosts, paths and headers, nor in the bodies that could be read.";
+  }
+  if (state.query || (state.filterSettings.searchTerm && !state.filterSettings.negativeSearch)) return HISTORY_TEXT_NOT_FOUND;
   return "No traffic matches the current filter settings.";
 }
 
