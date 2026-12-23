@@ -465,6 +465,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/sign-ins.js", get(sign_ins_js))
         .route("/fuzzer-workflow.js", get(fuzzer_workflow_js))
         .route("/grpc-envelope.js", get(grpc_envelope_js))
+        .route("/graphql-query.js", get(graphql_query_js))
         .route("/cbor-reader.js", get(cbor_reader_js))
         .route("/cbor-editor.js", get(cbor_editor_js))
         .route("/msgpack-reader.js", get(msgpack_reader_js))
@@ -11011,6 +11012,13 @@ async fn grpc_envelope_js() -> Response {
     asset_response(
         "application/javascript; charset=utf-8",
         include_str!("../web/grpc-envelope.js"),
+    )
+}
+
+async fn graphql_query_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../web/graphql-query.js"),
     )
 }
 

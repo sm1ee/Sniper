@@ -211,17 +211,34 @@
     for (const [target, p] of Object.entries(panes)) {
       let message, sourceError = false;
       try { message = source[target](); } catch (_) { sourceError = true; }
-      p.button.hidden = !showFieldsButton(source, target, message, p.open);
+      const graphql = target === "request" && source.owner?.type !== "websocket"
+        ? root.SniperGraphqlQuery?.operations(message, p.open && p.format === "graphql") : null;
+      p.button.hidden = !graphql && !showFieldsButton(source, target, message, p.open);
+      p.button.textContent = graphql ? "GraphQL" : "Fields";
+      p.button.title = graphql ? "Read and edit the query and its variables" : p.title;
       if (!p.open) continue;
       p.card.querySelectorAll(".replay-view-tab").forEach(b => b.classList.remove("active"));
-      if (!p.formatChosen) p.format = formatFromMime(message);
+      if (graphql) p.format = "graphql";
+      else if (!p.formatChosen || p.format === "graphql") p.format = formatFromMime(message);
       // Other pane redraws must not reset this inspector's page or scroll.
       const key = [source.owner, sourceError, message?.body ?? message?.body_preview ?? "",
         message?.body_encoding, Boolean(message?.preview_truncated), Boolean(message), source.revision, source.editable, source.requestText, p.format, p.messageIndex,
         JSON.stringify((message?.headers || []).map(h => [String(h.name).toLowerCase(), String(h.value)]))];
       if (p.sourceKey && key.every((value, index) => value === p.sourceKey[index])) continue;
       p.sourceKey = key;
+      // What is typed here is already shown, and drawing it again would take the caret.
+      if (p.typing) continue;
       p.view.replaceChildren();
+      if (graphql) {
+        root.SniperGraphqlQuery.draw(p.view, graphql, source.writeText && ((index, field, value) => {
+          const now = getSource();
+          if (now.owner !== source.owner || !now.writeText) return;
+          const change = root.SniperGraphqlQuery.edited(now.request(), index, field, value);
+          p.typing = true;
+          try { now.writeText(change); } finally { p.typing = false; }
+        }));
+        continue;
+      }
       const el = (tag, text) => { const node = document.createElement(tag); node.textContent = text; return node; };
       const summary = el("div", ""); summary.className = "protobuf-fields-summary";
       const editable = target === "request" && source.editable && source.applyFields && !editBlockReason(message, p.format) && (p.format === "cbor" ? root.SniperCborEditor : p.format === "msgpack" ? root.SniperMessagePackEditor : root.SniperProtobufEdit);
@@ -352,7 +369,7 @@
       const target = button.dataset.fieldsTarget, card = button.closest(".panel-card");
       const view = document.createElement("div"); view.className = "protobuf-fields-view"; view.hidden = true;
       view.setAttribute("aria-label", `Replay ${target} binary fields`);
-      card.append(view); panes[target] = { card, view, button, open: false, format: "", formatChosen: false };
+      card.append(view); panes[target] = { card, view, button, title: button.title, open: false, format: "", formatChosen: false };
       button.setAttribute("aria-pressed", "false");
       button.addEventListener("click", () => {
         const source = getSource();

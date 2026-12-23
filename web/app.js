@@ -2851,6 +2851,17 @@ function bindEvents() {
         setReplayRequestEditorText(shown, { preserveSelection: false });
         syncReplayRequestTextFromEditor(shown);
       },
+      // GraphQL: the rest of the request stays as it is written.
+      writeText: state.replayMessageViews.request === "hex" ? null : ({ path, body }) => {
+        const text = tab.requestText, end = /\r?\n\r?\n/.exec(text);
+        const next = body === undefined
+          ? text.replace(/^(\S+ ).*?(?=(?: HTTP\/[\d.]+)?\r?\n)/, (_line, method) => method + path)
+          : text.slice(0, end.index + end[0].length) + body;
+        let candidate = null;
+        if (!acceptReplayRequestEdit(next, tab, value => { candidate = value; })) return;
+        setReplayRequestEditorText(next, { preserveSelection: false });
+        syncReplayRequestTextFromEditor(next, candidate);
+      },
       request: () => {
         if (!tab || tab.type === "websocket") return null;
         // Inspection never falls back to an older request after a parse error.

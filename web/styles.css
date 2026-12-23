@@ -11855,8 +11855,8 @@ button.utility-button.replay-tab-add {
 .protobuf-field-edit button { margin: 0; min-height: 24px; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; color: var(--text); font: inherit; padding: 4px 6px; cursor: pointer; }
 .protobuf-field-edit input { background: var(--panel); color: var(--text); border: 1px solid var(--line); padding: 4px 6px; }
 .protobuf-fields-view button:focus-visible, .protobuf-field-edit input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.protobuf-fields-summary select, .protobuf-fields-summary .grpc-message-picker { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 2px 6px; min-height: 24px; }
-.protobuf-fields-summary select:focus-visible, .protobuf-fields-summary .grpc-message-picker:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.protobuf-fields-view textarea, .protobuf-fields-summary select, .protobuf-fields-summary .grpc-message-picker { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 2px 6px; min-height: 24px; }
+.protobuf-fields-view textarea:focus-visible, .protobuf-fields-summary select:focus-visible, .protobuf-fields-summary .grpc-message-picker:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* A switch and not a view: a line parts it from Pretty, Raw and Hex, and it is
    filled while it is on. */
