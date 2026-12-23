@@ -71,8 +71,7 @@ function fixture() {
     console: { error: (...args) => errors.push(args) },
     localStorage: { getItem() { assert.fail("Unrelated local settings must be stubbed"); } },
     compareLoadGeneration: 0, appVersionReadGeneration: 0,
-    displaySettingsReturnFocus: null, displaySettingsPreviewActive: false,
-    displaySettingsEditedControls: new Set(),
+    displaySettingsReturnFocus: null, displaySizeTyped: false,
     fetch(url, options = {}) {
       assert.equal(url, "/api/app-version", "Only the mocked version read is allowed");
       assert.ok(!options.method || options.method === "GET", "No mutation requests");

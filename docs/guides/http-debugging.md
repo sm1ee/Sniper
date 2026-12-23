@@ -384,7 +384,7 @@ value or a `Date` header, is in the list with `"noise": true` and is not counted
 
 The **Render** tab in HTTP history, Replay and the Fuzzer's results draws HTML
 and images in a sandboxed frame, with scripts, forms, links and network access
-off. **Settings ▸ Display ▸ Render ▸ Load images, styles and fonts** lets it fetch
+off. **Settings ▸ Display ▸ Load images, styles and fonts in Render** lets it fetch
 the images, stylesheets and fonts a page names, through Sniper and the proxy
 chain. Those requests go to the target and any other host the page names, and
 HTTP history does not record them. Scripts never run.

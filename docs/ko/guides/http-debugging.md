@@ -228,7 +228,7 @@ UI에서 행을 누르면 상세 패널이 열린다. CLI는 `get`을 쓴다.
 
 ## 응답 렌더링
 
-HTTP 기록, Replay, Fuzzer 결과의 **Render** 탭은 스크립트, 폼, 링크, 네트워크 접근이 차단된 샌드박스 프레임에 HTML과 이미지를 그린다. **Settings ▸ Display ▸ Render ▸ Load images, styles and fonts**를 켜면 페이지가 참조하는 이미지·스타일시트·폰트를 Sniper와 프록시 체인을 거쳐 가져온다. 이 요청들은 대상과 페이지가 가리키는 외부 호스트로 전송되며 HTTP 기록에는 남지 않는다. 스크립트는 절대 실행되지 않는다.
+HTTP 기록, Replay, Fuzzer 결과의 **Render** 탭은 스크립트, 폼, 링크, 네트워크 접근이 차단된 샌드박스 프레임에 HTML과 이미지를 그린다. **Settings ▸ Display ▸ Load images, styles and fonts in Render**를 켜면 페이지가 참조하는 이미지·스타일시트·폰트를 Sniper와 프록시 체인을 거쳐 가져온다. 이 요청들은 대상과 페이지가 가리키는 외부 호스트로 전송되며 HTTP 기록에는 남지 않는다. 스크립트는 절대 실행되지 않는다.
 
 ## HTTP 기록에서 Finding 표시
 

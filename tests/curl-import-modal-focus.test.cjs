@@ -121,7 +121,7 @@ function fixture() {
   const emptyBinding = appSource.match(/^  els\.replayEmptyImportCurlButton\.addEventListener\("click", \(\) => openCurlImportModal\(\)\);$/m);
   assert.ok(emptyBinding);
   vm.runInContext(emptyBinding[0], context);
-  register('  document.getElementById("closeCurlImportButton").addEventListener(', '\n\n  els.applyDisplaySettingsButton.addEventListener(');
+  register('  document.getElementById("closeCurlImportButton").addEventListener(', '\n\n  els.retryDisplaySettingsButton.addEventListener(');
   register('  document.addEventListener("keydown", (event) => {\n    const activeModalAction', '\n\n  document.addEventListener("copy",');
   for (const callback of listeners.get('DOMContentLoaded') || []) callback();
   function key(key, options = {}) {

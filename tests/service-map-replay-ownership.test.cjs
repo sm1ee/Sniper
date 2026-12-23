@@ -223,8 +223,7 @@ function attachSettings(f) {
   const context = f.context;
   context.els.displaySettingsModal = node(); context.els.displaySettingsModal.classList.add('hidden');
   context.els.closeDisplaySettingsButton = { focus() {} }; context.els.openDisplaySettingsButton = node();
-  Object.assign(context, { displaySettingsReturnFocus: null, displaySettingsPreviewActive: false,
-    displaySettingsEditedControls: new Set(), hydrateDisplaySettingsForm() {}, applyDisplaySettingsState() {},
+  Object.assign(context, { displaySettingsReturnFocus: null, displaySizeTyped: false, hydrateDisplaySettingsForm() {}, applyDisplaySettingsState() {},
     renderShortcutReference() {}, loadVulndataStatus() {}, loadCliPathStatus() {}, selectSettingsTab() {}, isModalVisible: element => !element.classList.contains('hidden') });
   for (const name of ['openDisplaySettingsModal', 'closeDisplaySettingsModal']) {
     const match = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, 'm'));

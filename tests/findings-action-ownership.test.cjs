@@ -84,14 +84,14 @@ function wireSettingsSnapshot(f) {
     "sanitizeWebsocketSortDirection", "sanitizeWebsocketStackHeight", "sanitizeWsReplayLeftWidth",
     "sanitizeWsReplayFrameDetailHeight", "hydrateFilterForm", "syncColorTagFilterUI",
     "syncHttpInScopePill", "syncHttpCapturePill", "hydrateDisplaySettingsForm",
-    "previewDisplaySettingsFromForm", "applyDisplaySettingsState", "renderHistoryHeader",
+    "markDisplaySize", "applyDisplaySettingsState", "renderHistoryHeader",
     "applyHistoryColumnWidths", "applyWsColumnWidths", "updateWebsocketSortIndicators",
     "applySavedWorkbenchPaneWidths", "applySavedWebsocketPaneWidth", "applySavedWebsocketStackHeight",
     "applySavedWsReplayLayout", "applyWorkbenchStackHeight",
   ]) f.c[name] = value => value;
   f.c.isModalVisible = () => false;
   f.c.displaySettingsReady = false;
-  f.c.displaySettingsPreviewActive = false;
+  f.c.displaySizeTyped = false;
   vm.runInContext(appSource.match(/^function applyUiSettingsSnapshot\([^]*?^\}/m)[0], f.c);
 }
 

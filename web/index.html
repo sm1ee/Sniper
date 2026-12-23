@@ -2278,7 +2278,7 @@
               <h3>Appearance</h3>
               <label class="settings-field">
                 <span>Theme</span>
-                <select id="displayThemeSelect">
+                <select id="displayThemeSelect" disabled>
                   <option value="charcoal">Charcoal</option>
                   <option value="black">Black</option>
                   <option value="graphite">Graphite</option>
@@ -2295,21 +2295,20 @@
               </label>
 
               <label class="settings-field">
-                <span>Text size (px)</span>
-                <input id="displaySizeInput" type="number" min="8" max="20" step="1" required aria-describedby="displaySizeHint" />
-                <small id="displaySizeHint">8–20 px (default 12)</small>
+                <span>Text size</span>
+                <span class="settings-inline-control"><input id="displaySizeInput" type="number" min="8" max="20" step="1" required disabled aria-describedby="displaySizeHint" /> px</span>
+                <small id="displaySizeHint">8–20</small>
               </label>
 
               <p class="modal-copy" id="displaySettingsLoadStatus" role="status" aria-live="polite">Loading settings…</p>
-              <button class="secondary-action" id="retryDisplaySettingsButton" type="button" disabled>Retry</button>
-
+              <button class="secondary-action" id="retryDisplaySettingsButton" type="button">Retry</button>
             </section>
 
             <section class="filter-group">
               <h3>Fonts</h3>
               <label class="settings-field">
                 <span>UI font</span>
-                <select id="displayUiFontSelect">
+                <select id="displayUiFontSelect" disabled>
                   <option value="plex">IBM Plex Sans</option>
                   <option value="system">System UI</option>
                   <option value="pretendard">Pretendard</option>
@@ -2321,7 +2320,7 @@
 
               <label class="settings-field">
                 <span>Code font</span>
-                <select id="displayMonoFontSelect">
+                <select id="displayMonoFontSelect" disabled>
                   <option value="jetbrains">JetBrains Mono</option>
                   <option value="sfmono">SF Mono</option>
                   <option value="plexmono">IBM Plex Mono</option>
@@ -2332,18 +2331,15 @@
               </label>
             </section>
             <section class="filter-group">
-              <h3>Render</h3>
-              <label class="settings-toggle">
-                <input id="displayRenderResourcesInput" type="checkbox" />
-                <span>Load images, styles and fonts</span>
+              <h3>Requests</h3>
+              <label class="settings-field settings-switch">
+                <span>Load images, styles and fonts in Render</span>
+                <input class="switch-input" id="displayRenderResourcesInput" type="checkbox" role="switch" disabled aria-describedby="displayRenderHint" />
+                <small id="displayRenderHint">Fetched through Sniper and not listed in HTTP. Scripts never run.</small>
               </label>
-              <p class="modal-copy">Fetched through Sniper and not listed in HTTP. Scripts never run.</p>
-            </section>
-            <section class="filter-group">
-              <h3>Findings in HTTP</h3>
               <label class="settings-field">
-                <span>Row color</span>
-                <select id="displayFindingsColorSelect">
+                <span>Color of rows with findings</span>
+                <select id="displayFindingsColorSelect" disabled>
                   <option value="severity">By severity</option>
                   <option value="red">Red</option>
                   <option value="orange">Orange</option>
@@ -2355,6 +2351,7 @@
                 </select>
               </label>
             </section>
+            <button class="secondary-action" id="resetDisplaySettingsButton" type="button" disabled>Restore defaults</button>
           </div>
           <div class="settings-panel-plain" id="settingsShortcutsPanel" data-settings-panel="shortcuts" role="tabpanel" aria-labelledby="settingsShortcutsTab" tabindex="0">
             <section class="filter-group filter-group-wide">
@@ -2364,10 +2361,6 @@
           </div>
         </div>
 
-        <div class="modal-actions">
-          <button class="secondary-action" id="resetDisplaySettingsButton" type="button">Reset</button>
-          <button class="primary-action" id="applyDisplaySettingsButton" type="button" aria-describedby="displaySettingsLoadStatus" disabled>Apply</button>
-        </div>
       </div>
     </div>
 

@@ -41,7 +41,7 @@ function fixture() {
     getActiveModalAction: () => ({ modal }), restoreModalFocus() {},
   });
   const start = appSource.indexOf('  document.getElementById("closeCurlImportButton").addEventListener(');
-  const end = appSource.indexOf('\n\n  els.applyDisplaySettingsButton.addEventListener(', start);
+  const end = appSource.indexOf('\n\n  els.retryDisplaySettingsButton.addEventListener(', start);
   assert.ok(start >= 0 && end > start);
   vm.runInContext(appSource.slice(start, end), c);
   const markup = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');

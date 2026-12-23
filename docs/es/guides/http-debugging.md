@@ -388,7 +388,7 @@ previas; vuelve a capturar el tráfico para ver el resto.
 La pestaña **Render** en el historial HTTP, Replay y resultados de Fuzzer dibuja
 HTML e imágenes en un marco aislado (sandbox), con scripts, formularios, enlaces
 y acceso a red desactivados.
-**Settings ▸ Display ▸ Render ▸ Load images, styles and fonts** permite obtener
+**Settings ▸ Display ▸ Load images, styles and fonts in Render** permite obtener
 las imágenes, hojas de estilo y fuentes que referencia la página a través de
 Sniper y de la cadena de proxy. Esas peticiones van al destino y a cualquier
 otro host que mencione la página, y el historial HTTP no las registra. Los

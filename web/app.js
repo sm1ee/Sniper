@@ -1010,8 +1010,8 @@ for (const id of `
   responseInspectorResizer detailTitle detailTags summaryList inspectorRailButton
   requestHeaderCount responseHeaderCount requestHeadersBody responseHeadersBody inspectorContent
   notesPanel notesCard loggerTab displaySettingsModal
-  openDisplaySettingsButton closeDisplaySettingsButton applyDisplaySettingsButton
-  resetDisplaySettingsButton displaySettingsLoadStatus retryDisplaySettingsButton
+  openDisplaySettingsButton closeDisplaySettingsButton
+  resetDisplaySettingsButton displaySizeHint displaySettingsLoadStatus retryDisplaySettingsButton
   displayThemeSelect displaySizeInput displayUiFontSelect displayMonoFontSelect
   displayRenderResourcesInput displayFindingsColorSelect certificateName
   certificateExpiry certificatePemPath certificateDerPath certificatePage dataDir
@@ -1140,14 +1140,14 @@ let uiSettingsInitialPostGeneration = 0;
 let uiSettingsInitialPostRevision = 0;
 let displaySettingsReady = false;
 let pendingDisplaySettingsApply = null;
-const displaySettingsEditedControls = new Set();
+// A size that is being typed is not one yet: "1" on the way to "14".
+let displaySizeTyped = false;
 let lastUiSettingsPayload = null;
 let proxySettingsSaveInFlight = false;
 let proxySettingsSavePromise = null;
 let toolsBootPromise = null;
 // What the decoder input last read as, so a tool opens once per new value.
 let decoderInputKind = null;
-let displaySettingsPreviewActive = false;
 let displaySettingsReturnFocus = null;
 const cliPathState = createCliPathState();
 let filterSettingsReturnFocus = null;
@@ -1979,26 +1979,16 @@ function bindEvents() {
     if (event.target.id === "curlImportModal") closeCurlImportModal();
   });
 
-  els.applyDisplaySettingsButton.addEventListener("click", saveDisplaySettingsFromForm);
   els.retryDisplaySettingsButton.addEventListener("click", loadUiSettings);
-  displaySettingsFormControls().forEach((control) => {
-    const markEdited = () => displaySettingsEditedControls.add(control);
-    control.addEventListener("input", markEdited);
-    control.addEventListener("change", markEdited);
-  });
+  displaySettingsFormControls().forEach((control) => control.addEventListener("change", saveDisplaySettingsFromForm));
+  els.displaySizeInput.addEventListener("input", () => { displaySizeTyped = true; });
   els.resetDisplaySettingsButton.addEventListener("click", () => {
-    const defaults = createDefaultDisplaySettings();
-    els.displayThemeSelect.value = defaults.theme;
-    els.displaySizeInput.value = String(defaults.sizePx);
-    els.displayUiFontSelect.value = defaults.uiFont;
-    els.displayMonoFontSelect.value = defaults.monoFont;
-    els.displayRenderResourcesInput.checked = defaults.renderResources;
-    els.displayFindingsColorSelect.value = defaults.findingsColor;
-    displaySettingsFormControls().forEach((control) => displaySettingsEditedControls.add(control));
-    previewDisplaySettingsFromForm();
-  });
-  [els.displayThemeSelect, els.displayUiFontSelect, els.displayMonoFontSelect].forEach((element) => {
-    element.addEventListener("change", previewDisplaySettingsFromForm);
+    const before = state.displaySettings;
+    displaySizeTyped = false;
+    saveDisplaySettings(createDefaultDisplaySettings());
+    hydrateDisplaySettingsForm();
+    if (state.displaySettings === before) return;
+    showActionToast("Defaults restored", "Undo", () => saveDisplaySettings(before), "toast-success", 10000);
   });
 
   onClickWithProgress(els.openCertFolderButton, () => openCertificateFolder());
@@ -29216,21 +29206,19 @@ function selectSettingsTab(name) {
     tab.classList.toggle("active", on);
     tab.setAttribute("aria-selected", on ? "true" : "false");
   });
-  // Keep the hidden panels and action row in the layout so the dialog stays the same size.
+  // Keep the hidden panels in the layout so the dialog stays the same size.
   modal.querySelectorAll("[data-settings-panel]").forEach((panel) => {
     panel.classList.toggle("settings-panel-off", panel.dataset.settingsPanel !== name);
   });
-  modal.querySelector(".modal-actions")?.classList.toggle("settings-actions-off", name !== "display");
 }
 
 function openDisplaySettingsModal() {
   if (isModalVisible(els.displaySettingsModal)) return;
   compareLoadGeneration += 1;
   displaySettingsReturnFocus = document.activeElement;
+  displaySizeTyped = false;
   hydrateDisplaySettingsForm();
-  applyDisplaySettingsState();
   renderShortcutReference();
-  displaySettingsPreviewActive = false;
   els.displaySettingsModal.classList.remove("hidden");
   // After the modal is shown: the tabs have no offsetWidth to measure while it
   // is still display:none.
@@ -29614,18 +29602,12 @@ function disposeCliPathUi() {
 }
 
 function closeDisplaySettingsModal() {
-  const wasVisible = isModalVisible(els.displaySettingsModal);
-  if (displaySettingsPreviewActive) {
-    hydrateDisplaySettingsForm();
-    applyDisplaySettingsState();
-    displaySettingsPreviewActive = false;
-  }
+  if (!isModalVisible(els.displaySettingsModal)) return;
+  // A size typed and not left yet counts, as it would on a click elsewhere.
+  if (displaySizeTyped) saveDisplaySettingsFromForm();
   els.displaySettingsModal.classList.add("hidden");
-  if (wasVisible) {
-    displaySettingsEditedControls.clear();
-    restoreModalFocus(displaySettingsReturnFocus, els.openDisplaySettingsButton);
-    displaySettingsReturnFocus = null;
-  }
+  restoreModalFocus(displaySettingsReturnFocus, els.openDisplaySettingsButton);
+  displaySettingsReturnFocus = null;
 }
 
 // One dialog edits either HTTP history's filter or the Service Map's own one;
@@ -30241,41 +30223,53 @@ function displaySettingsFormControls() {
     els.displayMonoFontSelect, els.displayRenderResourcesInput, els.displayFindingsColorSelect];
 }
 
-function hydrateDisplaySettingsForm({ preserveDraft = false } = {}) {
-  const values = [state.displaySettings.theme, String(state.displaySettings.sizePx),
-    state.displaySettings.uiFont, state.displaySettings.monoFont, state.displaySettings.renderResources,
-    state.displaySettings.findingsColor];
-  displaySettingsFormControls().forEach((control, index) => {
-    if (preserveDraft && displaySettingsEditedControls.has(control)) return;
-    if (control === els.displayRenderResourcesInput) control.checked = values[index];
-    else control.value = values[index];
-  });
+function hydrateDisplaySettingsForm() {
+  const { theme, sizePx, uiFont, monoFont, renderResources, findingsColor } = state.displaySettings;
+  els.displayThemeSelect.value = theme;
+  els.displayUiFontSelect.value = uiFont;
+  els.displayMonoFontSelect.value = monoFont;
+  els.displayRenderResourcesInput.checked = renderResources;
+  els.displayFindingsColorSelect.value = findingsColor;
+  if (displaySizeTyped) return;
+  els.displaySizeInput.value = String(sizePx);
+  markDisplaySize(true);
+}
+
+function markDisplaySize(read) {
+  els.displaySizeInput.setAttribute("aria-invalid", String(!read));
+  els.displaySizeHint.textContent = read ? "8–20" : "Not saved. Enter a whole number from 8 to 20.";
 }
 
 function updateDisplaySettingsReadiness() {
   // An earlier save may still return a conflicting snapshot after the GET.
-  // Wait for that whole loop, but keep normal repeated Apply behavior once ready.
+  // Wait for that whole loop; once ready, a save that runs holds nothing back.
   if (uiSettingsLoadState === "loaded" && !uiSettingsSavePromise && !uiSettingsInFlight) {
     displaySettingsReady = true;
   }
-  els.applyDisplaySettingsButton.disabled = !displaySettingsReady;
+  // What is chosen before the saved values are here would be saved over them.
+  [...displaySettingsFormControls(), els.resetDisplaySettingsButton].forEach((control) => {
+    control.disabled = !displaySettingsReady;
+  });
   const message = displaySettingsReady ? "" : uiSettingsLoadState === "failed"
-    ? "Could not load settings. Retry before applying."
+    ? "Could not load settings."
     : uiSettingsLoadState === "waiting" ? "Saving settings…"
       : "Loading settings…";
   if (els.displaySettingsLoadStatus.textContent !== message) {
     els.displaySettingsLoadStatus.textContent = message;
   }
-  if (uiSettingsLoadState === "loading" && document.activeElement === els.retryDisplaySettingsButton) {
-    els.displayThemeSelect.focus();
-  }
-  els.retryDisplaySettingsButton.disabled = uiSettingsLoadState !== "failed";
-  els.retryDisplaySettingsButton.classList.toggle("hidden", uiSettingsLoadState === "loaded");
+  const retry = els.retryDisplaySettingsButton, done = uiSettingsLoadState === "loaded";
+  if (done && document.activeElement === retry) els.displayThemeSelect.focus();
+  retry.classList.toggle("hidden", done);
 }
 
-function collectDisplaySettingsFormValues() {
-  return sanitizeDisplaySettings({
-    sizePx: els.displaySizeInput.value,
+// A control saves when it changes. A size that cannot be read stays in its
+// field, which says so, and holds back nothing else.
+function saveDisplaySettingsFromForm() {
+  if (!displaySettingsReady) return;
+  displaySizeTyped = !els.displaySizeInput.checkValidity();
+  markDisplaySize(!displaySizeTyped);
+  saveDisplaySettings({
+    sizePx: displaySizeTyped ? state.displaySettings.sizePx : els.displaySizeInput.value,
     theme: els.displayThemeSelect.value,
     uiFont: els.displayUiFontSelect.value,
     monoFont: els.displayMonoFontSelect.value,
@@ -30284,42 +30278,20 @@ function collectDisplaySettingsFormValues() {
   });
 }
 
-// Theme and fonts preview as they are picked, because every value they can hold
-// is a finished one. The text size does not: typing 14 over 13 passes through
-// "1", and applying that resizes the whole workbench for a keystroke. It lands
-// on Apply instead.
-function previewDisplaySettingsFromForm() {
-  applyDisplaySettingsState({
-    ...collectDisplaySettingsFormValues(),
-    sizePx: state.displaySettings.sizePx,
-  });
-  displaySettingsPreviewActive = true;
-}
-
-function saveDisplaySettingsFromForm() {
-  if (!displaySettingsReady || !els.displaySizeInput.reportValidity()) return;
-  const next = collectDisplaySettingsFormValues();
-  // A failed save leaves the draft applied locally. Apply must still retry it.
-  if (!uiSettingsDirty && Object.entries(next).every(([key, value]) => state.displaySettings[key] === value)) {
-    closeDisplaySettingsModal();
-    return;
-  }
-  const { renderResources: renderResourcesBefore, findingsColor: findingsColorBefore } = state.displaySettings;
+function saveDisplaySettings(settings) {
+  const before = state.displaySettings, next = sanitizeDisplaySettings(settings);
+  // What a failed save left unsaved is tried again even where nothing changed.
+  if (!uiSettingsDirty && Object.entries(next).every(([key, value]) => before[key] === value)) return;
   state.displaySettings = next;
-  pendingDisplaySettingsApply = { ...state.displaySettings };
+  pendingDisplaySettingsApply = { ...next };
+  hydrateDisplaySettingsForm();
   applyDisplaySettingsState();
-  if (state.displaySettings.renderResources !== renderResourcesBefore) {
-    redrawResponsePreviews();
-  }
-  if (state.displaySettings.findingsColor !== findingsColorBefore) {
-    refreshHistoryFindings();
-  }
-  displaySettingsPreviewActive = false;
+  if (next.renderResources !== before.renderResources) redrawResponsePreviews();
+  if (next.findingsColor !== before.findingsColor) refreshHistoryFindings();
   window.clearTimeout(uiSettingsSaveTimer);
   uiSettingsSaveTimer = null;
   uiSettingsDirty = true;
   persistUiSettings().catch((error) => console.error(error));
-  closeDisplaySettingsModal();
 }
 
 function textSizeStep(event) {
@@ -30333,7 +30305,8 @@ function changeTextSize(step) {
   if (!displaySettingsReady || sizePx === state.displaySettings.sizePx) return;
   state.displaySettings = { ...state.displaySettings, sizePx };
   applyDisplaySettingsState();
-  hydrateDisplaySettingsForm({ preserveDraft: true });
+  displaySizeTyped = false;
+  hydrateDisplaySettingsForm();
   scheduleUiSettingsSave();
 }
 
@@ -30560,13 +30533,8 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   refreshHistoryFindings();
   document.getElementById("wsInScopeOnly")?.classList.toggle("active", state.websocketInScopeOnly);
   document.getElementById("wsHideClosed")?.classList.toggle("active", state.websocketLiveOnly);
-  const displayOpen = isModalVisible(els.displaySettingsModal);
-  hydrateDisplaySettingsForm({ preserveDraft: displayOpen });
-  if (displayOpen && displaySettingsPreviewActive) {
-    previewDisplaySettingsFromForm();
-  } else {
-    applyDisplaySettingsState();
-  }
+  hydrateDisplaySettingsForm();
+  applyDisplaySettingsState();
   renderHistoryHeader();
   applyHistoryColumnWidths();
   applyWsColumnWidths();

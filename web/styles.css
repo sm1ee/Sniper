@@ -8559,14 +8559,6 @@ button.utility-button.replay-tab-add {
   display: none;
 }
 
-.runtime-list {
-  padding: 16px;
-}
-
-.runtime-list dd {
-  font-size: var(--font-sm);
-}
-
 .modal-card-wide {
   width: min(1080px, 100%);
 }
@@ -8615,6 +8607,37 @@ button.utility-button.replay-tab-add {
 
 .display-settings-grid .settings-field small {
   grid-column: 2;
+}
+
+.display-settings-grid .settings-field input[type="number"] {
+  width: 72px;
+}
+
+.display-settings-grid .settings-field [aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.display-settings-grid .settings-field:has([aria-invalid="true"]) small {
+  color: var(--danger);
+}
+
+.display-settings-grid .settings-switch .switch-input {
+  justify-self: end;
+}
+
+.display-settings-grid .settings-switch small {
+  grid-column: 1;
+}
+
+#resetDisplaySettingsButton {
+  justify-self: start;
+  padding-inline: 0;
+  border-color: transparent;
+  background: none;
+}
+
+#resetDisplaySettingsButton:not(:hover) {
+  color: var(--text-soft);
 }
 
 .modal-list dd:empty,
@@ -10728,11 +10751,6 @@ button.utility-button.replay-tab-add {
   width: min(720px, calc(100vw - 32px));
 }
 
-/* Its room goes to the list above it: the window stays as tall as it was. */
-#displaySettingsModal .modal-actions.settings-actions-off {
-  display: none;
-}
-
 .settings-panels > [data-settings-panel] {
   grid-area: 1 / 1;
   /* The stack is as tall as the tallest tab; without this the shorter tabs
@@ -10878,7 +10896,6 @@ button.utility-button.replay-tab-add {
   background: var(--panel);
 }
 .capture-settings-savebar span { margin-right: auto; color: var(--text-dim); font-size: var(--font-sm); }
-#proxySettingsPanel .runtime-list { padding: 0; }
 @container workspace (max-width: 640px) {
   #proxySettingsPanel.capture-settings { grid-template-columns: minmax(0, 1fr); }
   .capture-settings-nav { display: none; }

@@ -228,7 +228,7 @@ console.log(String(await page.snapshot()));
 
 ## 渲染响应
 
-HTTP 历史、Replay 和 Fuzzer 结果中的 **Render** 标签页会在沙盒 iframe 中渲染 HTML 和图片，默认禁用脚本、表单、链接和网络访问。打开 **Settings ▸ Display ▸ Render ▸ Load images, styles and fonts** 后，它会经由 Sniper 和代理链拉取页面引用的图片、样式表和字体。这些请求会发往目标站点及页面引用的任何其他主机，且不会记入 HTTP 历史。脚本始终不会执行。
+HTTP 历史、Replay 和 Fuzzer 结果中的 **Render** 标签页会在沙盒 iframe 中渲染 HTML 和图片，默认禁用脚本、表单、链接和网络访问。打开 **Settings ▸ Display ▸ Load images, styles and fonts in Render** 后，它会经由 Sniper 和代理链拉取页面引用的图片、样式表和字体。这些请求会发往目标站点及页面引用的任何其他主机，且不会记入 HTTP 历史。脚本始终不会执行。
 
 ## 在历史记录中查看 Findings
 

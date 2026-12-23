@@ -249,8 +249,7 @@ function installSettingsControls(f) {
   f.els.closeDisplaySettingsButton = new f.Control('.settings-close');
   f.document.querySelector = () => f.els.openDisplaySettingsButton;
   Object.assign(f.context, {
-    compareLoadGeneration: 0, displaySettingsReturnFocus: null, displaySettingsPreviewActive: false,
-    displaySettingsEditedControls: new Set(), activeConfirmDialog: null,
+    compareLoadGeneration: 0, displaySettingsReturnFocus: null, displaySizeTyped: false, activeConfirmDialog: null,
     hydrateDisplaySettingsForm() {}, applyDisplaySettingsState() {}, renderShortcutReference() {}, loadVulndataStatus() {}, loadCliPathStatus() {},
     saveDisplaySettingsFromForm() { assert.fail('No Settings Apply'); }, fetch() { assert.fail('No API request'); },
   });
