@@ -184,6 +184,22 @@ fn a_sign_in_stands_where_the_old_one_stood() {
     // One that was signed out has no place for it but the end.
     put(&mut request, &headers(&[("Cookie", A)]));
     assert_eq!(request.last(), headers(&[("Cookie", A)]).first());
+
+    // What an app sends there while nobody is signed in is no credential.
+    let own = headers(&[("X-Session-Id", value_of(B))]);
+    for nobody in ["null", "guest", "0", "", "§null§"] {
+        let mut request = headers(&[("Host", "x"), ("x-session-id", nobody), ("Accept", "*/*")]);
+        put(&mut request, &own);
+        let signed_in = [
+            ("Host", "x"),
+            ("X-Session-Id", value_of(B)),
+            ("Accept", "*/*"),
+        ];
+        assert_eq!(request, headers(&signed_in), "{nobody}");
+        let text = format!("GET / HTTP/1.1\nx-session-id: {nobody}\nHost: x\n\n");
+        let signed_in = format!("GET / HTTP/1.1\nX-Session-Id: {}\nHost: x\n\n", value_of(B));
+        assert_eq!(put_in_text(&text, &own), signed_in);
+    }
 }
 
 #[test]

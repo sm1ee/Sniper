@@ -500,8 +500,16 @@ pub fn of(headers: &[HeaderRecord]) -> Vec<HeaderRecord> {
 /// Signs a request in with other headers, or out with none. The new ones stand
 /// where the first old one stood, and the rest keeps its order.
 pub fn put(headers: &mut Vec<HeaderRecord>, sign_in: &[HeaderRecord]) {
-    let old = |header: &HeaderRecord| signs_in(&header.name, &header.value);
+    let old = |header: &HeaderRecord| gives_way(header, sign_in);
     put_where(headers, old, sign_in.iter().cloned());
+}
+
+/// Whether a header goes when a request is signed in with others: it signs in,
+/// or it has the name of one that does. `X-Session-Id: null` is what an app
+/// sends there for nobody.
+fn gives_way(header: &HeaderRecord, sign_in: &[HeaderRecord]) -> bool {
+    let named = |new: &HeaderRecord| new.name.eq_ignore_ascii_case(&header.name);
+    signs_in(&header.name, &header.value) || sign_in.iter().any(named)
 }
 
 fn put_where<T>(all: &mut Vec<T>, old: impl Fn(&T) -> bool, new: impl Iterator<Item = T>) {
@@ -526,7 +534,7 @@ pub fn put_in_text(text: &str, sign_in: &[HeaderRecord]) -> String {
     // A path with a colon in it is no header.
     let first = lines.iter().take(1).cloned().collect::<String>();
     lines.drain(..lines.len().min(1));
-    let old = |line: &String| header_in(line).is_some_and(|it| signs_in(&it.name, &it.value));
+    let old = |line: &String| header_in(line).is_some_and(|it| gives_way(&it, sign_in));
     let new = sign_in.iter();
     let new = new.map(|header| format!("{}: {}{end}", header.name, header.value));
     put_where(&mut lines, old, new);
