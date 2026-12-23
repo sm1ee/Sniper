@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{
     dialog_note, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED, IN_A_FRAME,
-    NOT_THEIRS, WITH_PERSON,
+    NOT_READ, NOT_THEIRS, WITH_PERSON,
 };
 
 const SCRIPT: &str = include_str!("ego.js");
@@ -111,10 +111,13 @@ async fn run(
             .collect::<serde_json::Map<_, _>>(),
         "document": page.map(|page| &page.document),
         "origins": round.origins,
+        "known": round.known(page),
+        "closed": round.closed,
         "steps": round.steps,
         "changed": CHANGED,
         "not_theirs": NOT_THEIRS,
         "in_a_frame": IN_A_FRAME,
+        "not_read": NOT_READ,
     });
     let script = script(&given);
     let until = Instant::now() + if round.opened { STARTS } else { Duration::ZERO };
@@ -466,6 +469,52 @@ mod tests {
                 json!(["keyboard.press", "Enter"])
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_in_ego_is_not_given_the_text_that_is_waited_for() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        let wait = |text: Option<&str>| Step::Wait {
+            text: text.map(str::to_string),
+        };
+        ego.change(|state| state["shows"] = json!("Your order\n  4711 "));
+        let steps = [
+            goto(SHOP),
+            wait(None),
+            wait(Some("order  4711")),
+            Step::Press {
+                key: "Enter",
+                target: None,
+                accept: false,
+            },
+        ];
+        let outcome = ego.does(&mut drive, &steps).await;
+        assert_eq!((outcome.done, outcome.failed), (4, None));
+        assert_eq!(
+            ego.calls()[1..],
+            [json!(["p1.goto", SHOP]), json!(["keyboard.press", "Enter"])]
+        );
+
+        for (url, closed) in [
+            ("http://127.0.0.1:8443/", true),
+            ("http://sniper.example.com:8443/", true),
+            ("chrome://settings/", true),
+            ("https://pay.example.com/", false),
+        ] {
+            ego.change(|state| state["spaces"][0]["tabs"][0]["url"] = json!(url));
+            let round = Round {
+                steps: &[wait(Some("order"))],
+                closed: &[8443],
+                ..Round::default()
+            };
+            let outcome = ego.round(&mut drive, round).await.unwrap();
+            let why = closed.then(|| NOT_READ.to_string());
+            assert_eq!((outcome.done, outcome.failed), (usize::from(!closed), why));
+        }
     }
 
     #[cfg(unix)]

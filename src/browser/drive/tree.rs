@@ -262,9 +262,14 @@ fn quoted(text: &str) -> String {
     Value::from(text).to_string()
 }
 
+/// One line of it.
+pub fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// One line of it, and no more than is worth reading.
 pub fn folded(text: &str) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = words(text);
     match text.char_indices().nth(TEXT) {
         Some((end, _)) => format!("{}{CUT}", &text[..end]),
         None => text,

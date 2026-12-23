@@ -8110,9 +8110,12 @@ async fn use_browser_page(
             found.kind.title()
         ));
     };
+    let closed = proxy::kept_from_agent(&state).into_iter();
+    let closed: Vec<u16> = closed.map(|listener| listener.port()).collect();
     let round = drive::Round {
         steps: &steps,
         origins: &origins,
+        closed: &closed,
         opened,
         take: drive.with_person.is_some(),
         ..drive::Round::default()
@@ -13328,6 +13331,13 @@ mod tests {
             });
             let (status, _) = it.at_once("POST", "/api/browser/page", click).await;
             assert_eq!(status, 403);
+            // Nor does it learn by waiting what the page says.
+            let wait = serde_json::json!({
+                "session_id": it.session, "steps": [{ "do": "wait", "text": "All" }],
+            });
+            let (status, text) = it.at_once("POST", "/api/browser/page", wait).await;
+            assert_eq!(status, 200, "{text}");
+            assert!(text.contains("no text in it is waited for"), "{text}");
         }
     }
 

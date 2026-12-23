@@ -53,8 +53,11 @@ function pageOf(tab) {
     dismissDialog: async () => called("dismissDialog"),
     waitForLoadState: async () => {},
     keyboard: { press: async (key) => void calls.push(["keyboard.press", key]) },
-    async evaluate(run) {
+    async evaluate(run, given) {
+      // The scripts of the page would see it.
+      if (given !== undefined) calls.push(["evaluate", given]);
       const text = String(run);
+      if (text.includes("innerText")) return { text: state.shows ?? "", url: tab.url };
       if (text.includes("timeOrigin")) return tab.document;
       if (text.includes("MutationObserver")) return true;
       // Whether the mouse, or the keys, are in a frame of another site.

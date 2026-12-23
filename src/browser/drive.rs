@@ -597,6 +597,29 @@ pub struct Round<'a> {
     pub opened: bool,
     /// Whether the person had the browser and has written since.
     pub take: bool,
+    /// The ports that Sniper listens on. What a page there says is not for the
+    /// agent.
+    pub closed: &'a [u16],
+}
+
+impl Round<'_> {
+    /// The sites that were looked at before the round: those it acts on, and the
+    /// one of the page read last.
+    fn known(&self, page: Option<&Page>) -> Vec<String> {
+        let read = page.and_then(|page| origin(&page.url));
+        self.origins.iter().cloned().chain(read).collect()
+    }
+}
+
+/// Whether the agent may know what a page says. A name can lead to Sniper as
+/// well as an address, so its ports count under each.
+fn may_read(url: &str, known: &[String], closed: &[u16]) -> bool {
+    let port = url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.port_or_known_default());
+    origin(url).is_some_and(|origin| {
+        known.contains(&origin) || port.is_some_and(|port| !closed.contains(&port))
+    })
 }
 
 /// What came of a round. The page it ended on is in the `Drive`.
@@ -633,6 +656,7 @@ const NO_TAB: &str = "No tab is open. Open a page with goto.";
 const CHANGED: &str = "The page has changed since you read it.";
 const IN_A_FRAME: &str =
     "This would reach a frame of another site, which cannot be used from here. The person can do it.";
+const NOT_READ: &str = "This page is not read, so no text in it is waited for.";
 const NOT_THEIRS: &str = "This tab is the person's, so it stays open.";
 
 /// What is told of a dialog that a step brought up.

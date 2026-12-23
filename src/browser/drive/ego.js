@@ -72,7 +72,8 @@ async function quiet() {
     });
   for (let left = 2; left > 0; left--) {
     try {
-      return await tab.page.evaluate(still);
+      await tab.page.evaluate(still);
+      return;
     } catch {
       // The page was left for another one. That one is waited for.
     }
@@ -107,16 +108,29 @@ const focused = () => {
   return at?.tagName === "EMBED" || (!!at?.contentWindow && !at.contentDocument);
 };
 
+// Whether the agent may know what a page says.
+function mayRead(url) {
+  const { protocol, port, origin } = new URL(url);
+  if (!["http:", "https:"].includes(protocol)) return false;
+  const number = Number(port) || (protocol === "https:" ? 443 : 80);
+  return given.known.includes(origin) || !given.closed.includes(number);
+}
+
+// Waits until the page shows a text. The scripts of a page see what is given to
+// a function in it, so the text stays here.
 async function shows(text) {
-  const shown = (wanted) => {
-    const words = (text) => text.split(/\s+/).join(" ").trim().toLowerCase();
-    return words(document.body?.innerText ?? "").includes(words(wanted));
-  };
-  try {
-    await tab.page.waitForFunction(shown, text, { timeout: 15000 });
-  } catch {
-    return `The page did not show “${text}” within 15 seconds.`;
+  const words = (text) => text.split(/\s+/).join(" ").trim().toLowerCase();
+  const says = () => ({ text: document.body?.innerText ?? "", url: location.href });
+  for (const until = Date.now() + 15000; Date.now() < until; ) {
+    // A page that was left for another one gives nothing.
+    const shown = await tab.page.evaluate(says).catch(() => null);
+    if (shown && shown.url !== "about:blank") {
+      if (!mayRead(shown.url)) return given.not_read;
+      if (words(shown.text).includes(words(text))) return;
+    }
+    await new Promise((done) => setTimeout(done, 300));
   }
+  return `The page did not show “${text}” within 15 seconds.`;
 }
 
 async function back(page) {

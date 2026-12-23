@@ -17,8 +17,8 @@ use tokio_tungstenite::{
 };
 
 use super::{
-    dialog_note, origin, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED,
-    IN_A_FRAME, NOT_THEIRS, NO_TAB,
+    dialog_note, may_read, origin, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED,
+    IN_A_FRAME, NOT_READ, NOT_THEIRS, NO_TAB,
 };
 
 /// How long the page has for one call.
@@ -64,7 +64,7 @@ pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<O
     };
     let mut outcome = Outcome::default();
     for step in round.steps {
-        if let Err(why) = driver.step(step, round.origins).await {
+        if let Err(why) = driver.step(step, &round).await {
             outcome.failed = Some(why);
             break;
         }
@@ -461,7 +461,8 @@ struct Driver<'a> {
 }
 
 impl Driver<'_> {
-    async fn step(&mut self, step: &Step, origins: &[String]) -> Result<(), String> {
+    async fn step(&mut self, step: &Step, round: &Round<'_>) -> Result<(), String> {
+        let origins = round.origins;
         match step {
             Step::Goto { url } => return self.goto(url, origins).await,
             Step::Tab { number } => {
@@ -543,7 +544,7 @@ impl Driver<'_> {
                 wire.mouse("mouseWheel", (width / 2.0, height / 2.0), wheel)
                     .await?;
             }
-            Step::Wait { text: Some(text) } => return wait(wire, text).await,
+            Step::Wait { text: Some(text) } => return self.wait(text, round).await,
             Step::HandOver => {
                 // The person looks for it now.
                 wire.call("Page.bringToFront", json!({})).await?;
@@ -645,6 +646,47 @@ impl Driver<'_> {
             self.wire = Some(wire);
         }
         Ok(self.wire.as_mut().expect("it was just set"))
+    }
+
+    /// Waits until the page shows a text. It answers yes or no, so it holds to
+    /// the pages that the agent may read.
+    async fn wait(&mut self, text: &str, round: &Round<'_>) -> Result<(), String> {
+        let known = round.known(self.drive.page.as_ref());
+        let words = |text: &str| tree::words(text).to_lowercase();
+        let wanted = words(text);
+        let until = Instant::now() + SHOWN;
+        while Instant::now() < until {
+            // It has what is in frames and web components too.
+            let page = match self.page().await {
+                Err(why) if why == SLOW => return Err(why),
+                page => page.ok().flatten(),
+            };
+            // The page of a new tab is on its way.
+            let page = page.filter(|page| !matches!(&*page.url, "" | ":" | "about:blank"));
+            if let Some(page) = page {
+                if !may_read(&page.url, &known, round.closed) {
+                    return Err(NOT_READ.to_string());
+                }
+                if words(&page.text).contains(&wanted) {
+                    return Ok(());
+                }
+                // In one piece where it runs through several elements.
+                let wire = self.wire().await?;
+                let shown = wire.evaluate(CALL, "document.body?.innerText").await;
+                let shown = shown.is_ok_and(|shown| {
+                    words(shown["value"].as_str().unwrap_or_default()).contains(&wanted)
+                });
+                if shown && self.document().await?.0 == page.document {
+                    return Ok(());
+                }
+            }
+            let wire = self.wire().await?;
+            wire.pause(Duration::from_millis(300)).await?;
+        }
+        let seconds = SHOWN.as_secs();
+        Err(format!(
+            "The page did not show “{text}” within {seconds} seconds."
+        ))
     }
 
     fn take_notes(&mut self) {
@@ -825,30 +867,6 @@ async fn quiet(wire: &mut Wire) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-async fn wait(wire: &mut Wire, text: &str) -> Result<(), String> {
-    let until = Instant::now() + SHOWN;
-    let whole = |text: &str| {
-        let words: Vec<_> = text.split_whitespace().collect();
-        words.join(" ").to_lowercase()
-    };
-    let wanted = whole(text);
-    while Instant::now() < until {
-        let shown = wire.evaluate(CALL, "document.body?.innerText").await;
-        let shows = |shown: Value| {
-            let shown = shown["value"].as_str().unwrap_or_default();
-            whole(shown).contains(&wanted)
-        };
-        if shown.is_ok_and(shows) {
-            return Ok(());
-        }
-        wire.pause(Duration::from_millis(300)).await?;
-    }
-    let seconds = SHOWN.as_secs();
-    Err(format!(
-        "The page did not show “{text}” within {seconds} seconds."
-    ))
 }
 
 /// Whether the page has loaded and nothing in it changes for a while.
@@ -1238,6 +1256,53 @@ mod tests {
         let resolved = shop.asked("DOM.resolveNode");
         assert!(!resolved.is_empty());
         assert!(resolved.iter().all(|call| call["executionContextId"] == 5));
+    }
+
+    #[tokio::test]
+    async fn a_text_is_waited_for_where_the_agent_may_read() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        let wait = |text: &str| Step::Wait {
+            text: Some(text.to_string()),
+        };
+        // As the document has it, and what only the page's own text has.
+        let steps = [wait("all  OF the page"), wait("sign in")];
+        let outcome = round(&shop, &mut drive, &steps).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (2, None));
+
+        let endpoint = format!("http://127.0.0.1:{}", shop.port);
+        for (url, closed) in [
+            ("http://127.0.0.1:8443/", true),
+            ("http://sniper.example.com:8443/", true),
+            ("chrome://settings/", true),
+            ("https://pay.example.com/", false),
+        ] {
+            shop.with(|browser| {
+                browser.lead("T1", url);
+                browser.calls.clear();
+            });
+            let round = Round {
+                steps: &[wait("All of the page")],
+                closed: &[8443],
+                ..Round::default()
+            };
+            let outcome = go(&endpoint, &mut drive, round).await.unwrap();
+            let why = closed.then(|| NOT_READ.to_string());
+            assert_eq!((outcome.done, outcome.failed), (usize::from(!closed), why));
+            let asked = shop.asked("Runtime.evaluate");
+            assert_eq!(asked.is_empty(), closed, "{url}");
+        }
+        // One that was looked at when it was read is not taken for Sniper's.
+        let mut drive = Drive {
+            page: Some(Page::made_up("https://shop.example.com:8443/", "")),
+            ..Drive::default()
+        };
+        shop.with(|browser| browser.lead("T1", "https://shop.example.com:8443/a"));
+        let round = Round {
+            steps: &[wait("Sign in")],
+            closed: &[8443],
+            ..Round::default()
+        };
+        assert_eq!(go(&endpoint, &mut drive, round).await.unwrap().done, 1);
     }
 
     #[tokio::test]

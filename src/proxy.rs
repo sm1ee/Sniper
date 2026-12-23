@@ -1397,6 +1397,16 @@ pub(crate) fn goes_to(
     Ok(format!("{place}:{port}"))
 }
 
+/// What the agent is kept from: where Sniper listens, and the ports that
+/// browsers are driven through. Relays are not among them: a page is told by its
+/// port alone, and a relay can have that of the service it relays, 443 for one.
+pub(crate) fn kept_from_agent(state: &AppState) -> Vec<SocketAddr> {
+    let mut own = state.own_listeners().refused_to_remote();
+    let driven = crate::browser::driver_ports().into_iter();
+    own.extend(driven.map(|port| SocketAddr::from(([127, 0, 0, 1], port))));
+    own
+}
+
 /// Keeps the agent from Sniper itself, whatever Scope says: the API takes a
 /// request from this machine as the person's, and the port a browser is driven
 /// through hands over its sign-ins. A relay sends on to a target of its own,
@@ -1416,10 +1426,8 @@ pub(crate) async fn check_agent_target(
         .path_and_query("/")
         .build()
         .context("the target is not an address")?;
-    let mut own = state.own_listeners().refused_to_remote();
+    let mut own = kept_from_agent(state);
     own.extend(state.own_listeners().relays());
-    let driven = crate::browser::driver_ports().into_iter();
-    own.extend(driven.map(|port| SocketAddr::from(([127, 0, 0, 1], port))));
     for listener in own {
         let named = match looked_up_by {
             Some(session) => name_resolves_to_own_listener(session, &uri, listener).await,
