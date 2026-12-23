@@ -8142,7 +8142,8 @@ pub(crate) async fn open_upstream_websocket(
 }
 
 /// What a client checks before it takes a 101 for its WebSocket (RFC 6455
-/// section 4.1).
+/// section 4.1). A server may name no subprotocol, whatever was offered: a
+/// browser refuses that, and other clients go on.
 fn websocket_accept_error(
     headers: &HeaderMap,
     key: &str,
@@ -8160,7 +8161,7 @@ fn websocket_accept_error(
     }
     let chosen = headers.get(SEC_WEBSOCKET_PROTOCOL);
     let agreed = match (offered_protocols, chosen) {
-        (None, None) => true,
+        (_, None) => true,
         (Some(offered), Some(chosen)) => offered
             .to_str()
             .is_ok_and(|offered| offered.split(',').any(|one| *chosen == *one.trim())),

@@ -1606,6 +1606,41 @@ async fn a_websocket_opens_when_connection_names_keep_alive_too() {
     handle.abort();
 }
 
+// A server that names no subprotocol agrees to none, and the client decides
+// whether it goes on. One that was not offered fails the handshake.
+#[tokio::test]
+async fn a_websocket_opens_when_the_server_names_no_subprotocol() {
+    for (protocol, status) in [
+        ("", "101 "),
+        ("Sec-WebSocket-Protocol: superchat\r\n", "101 "),
+        ("Sec-WebSocket-Protocol: other\r\n", "502 "),
+    ] {
+        let (_, mut client, _state, handle) = upgrade_answered_with(
+            "websocket-no-subprotocol",
+            |key| {
+                let accept =
+                    tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                let head = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{protocol}\r\n"
+                );
+                vec![head.into_bytes()]
+            },
+            false,
+        )
+        .await;
+        let answered = read_head(&mut client).await;
+        assert!(
+            answered.starts_with(&format!("HTTP/1.1 {status}")),
+            "{protocol}: {answered}"
+        );
+        if protocol.is_empty() {
+            assert!(!answered.to_lowercase().contains("sec-websocket-protocol"));
+        }
+        handle.abort();
+    }
+}
+
 // The server here writes each answer before it reads the next message, and the
 // client sends without waiting. One loop carried both ways: while it waited to
 // send to the server it read nothing from it, and the server waited for that.
