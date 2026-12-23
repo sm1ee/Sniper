@@ -927,7 +927,7 @@ impl Tools {
                 } else {
                     ""
                 },
-                match &result.note {
+                match result.note.as_ref().or(result.cut_off.as_ref()) {
                     Some(note) => format!(" {}", cut(note, 200)),
                     None => String::new(),
                 }

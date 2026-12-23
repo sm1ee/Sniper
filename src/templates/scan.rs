@@ -4291,6 +4291,48 @@ mod tests {
         server.abort();
     }
 
+    // An event stream has no end to wait for: the limit dropped its status, its
+    // headers and what it had said.
+    #[tokio::test]
+    async fn a_scan_judges_what_came_of_an_answer_that_did_not_end() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = socket.read(&mut [0u8; 4096]).await;
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: shop open\n\n";
+                    let _ = socket.write_all(answer).await;
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                });
+            }
+        });
+        let templates = [("endless", "id: example-endless\ninfo: {}\nhttp:\n  - raw:\n      - |\n        @timeout: 300ms\n        GET /events HTTP/1.1\n        Host: {{Hostname}}\n    matchers:\n      - type: word\n        words: ['shop open']\n")];
+        let state = scan_state_with("endless", &[], &templates).await;
+        let session = state.session().await;
+        let started = start(
+            State(state.clone()),
+            Json(request(
+                session.id(),
+                serde_json::json!({
+                    "targets": [format!("http://{address}")],
+                    "ids": ["example-endless"], "acknowledged": true, "rate": 50,
+                }),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+        let job = finished(&state, id).await;
+        assert_eq!((job.sent, job.failed, job.matched), (1, 0, 1), "{job:?}");
+        let record = session.store.get(job.results[0].record_id).await.unwrap();
+        assert_eq!(record.status, Some(200));
+        let cut = record.cut_off().expect("a note that it did not end");
+        assert!(cut.contains("timed out after 300ms"), "{cut}");
+    }
+
     // A delay spaces the requests further apart than the rate does, as
     // Fuzzer's does, and the job keeps it.
     #[tokio::test]

@@ -1277,32 +1277,71 @@ async fn answers_with(answer: &'static [u8]) -> std::net::SocketAddr {
 const CUT_ANSWER: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nX-Shop: toy\r\n\r\nonly this";
 
+// Replay showed a 502 of Sniper's own for an answer that broke off, and what
+// the server had sent was nowhere.
+#[tokio::test]
+async fn a_replay_keeps_what_came_of_an_answer_that_was_cut_off() {
+    let (state, _proxy, handle) = start_proxy("replay-cut-answer").await;
+    let address = answers_with(CUT_ANSWER).await;
+    let request = serde_json::from_value(serde_json::json!({
+        "scheme": "http", "host": address.to_string(), "method": "GET", "path": "/broken",
+        "headers": [{ "name": "host", "value": address.to_string() }], "body": "",
+    }))
+    .unwrap();
+    let record = sniper::proxy::send_replay_request(state.clone(), request, None, None, None)
+        .await
+        .expect("an answer came");
+    assert_eq!(record.status, Some(200));
+    let response = record.response.as_ref().unwrap();
+    assert_eq!(
+        (&*response.body_preview, response.body_size),
+        ("only this", 9)
+    );
+    let shop = response.headers.iter().find(|it| it.name == "x-shop");
+    assert_eq!(shop.expect("the site's headers").value, "toy");
+    let cut = record.cut_off().expect("a note of the cut");
+    assert!(
+        cut.contains("end of file before message length reached"),
+        "{cut}"
+    );
+    let row = state.session().await.store.get(record.id).await.unwrap();
+    assert_eq!((row.status, row.notes), (Some(200), record.notes));
+    handle.abort();
+}
+
 // hyper threw away what it had not written yet when the site broke off, so a
 // client often got nothing at all while its row had a 200 and a body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_gets_all_that_came_of_an_answer_that_was_cut_off() {
     let (state, proxy, handle) = start_proxy("client-cut-answer").await;
     let address = answers_with(CUT_ANSWER).await;
-    let mut clients = tokio::task::JoinSet::new();
-    for _ in 0..40 {
-        clients.spawn(async move {
-            let mut stream = send_through(proxy, plain_get(address, "/broken")).await;
-            let mut answer = Vec::new();
-            let read = stream.read_to_end(&mut answer);
-            let _ = tokio::time::timeout(Duration::from_secs(10), read)
-                .await
-                .expect("the connection ends");
-            String::from_utf8_lossy(&answer).into_owned()
-        });
+    let session = state.session().await;
+    let rule = replace_rule("response", "body", "not in it", "there");
+    // Passed on as it comes, and read whole first for a rule on the body.
+    for rules in [vec![], vec![serde_json::from_value(rule).unwrap()]] {
+        let held = !rules.is_empty();
+        session.match_replace.replace_all(rules).await;
+        let mut clients = tokio::task::JoinSet::new();
+        for _ in 0..40 {
+            clients.spawn(async move {
+                let mut stream = send_through(proxy, plain_get(address, "/broken")).await;
+                let mut answer = Vec::new();
+                let read = stream.read_to_end(&mut answer);
+                let _ = tokio::time::timeout(Duration::from_secs(10), read)
+                    .await
+                    .expect("the connection ends");
+                String::from_utf8_lossy(&answer).into_owned()
+            });
+        }
+        for answer in clients.join_all().await {
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{held}: {answer:?}");
+            assert!(answer.contains("only this"), "{held}: {answer:?}");
+            // Nothing says that this was all of it.
+            let whole = answer.contains("\r\n0\r\n") || answer.contains("content-length: 9\r\n");
+            assert!(!whole, "{held}: {answer:?}");
+        }
     }
-    for answer in clients.join_all().await {
-        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer:?}");
-        assert!(answer.contains("only this"), "{answer:?}");
-        // Nothing says that this was all of it.
-        let whole = answer.contains("\r\n0\r\n") || answer.contains("content-length: 9\r\n");
-        assert!(!whole, "{answer:?}");
-    }
-    for row in rows(&state, 40).await {
+    for row in rows(&state, 80).await {
         assert_eq!(row.status, Some(200));
         assert_eq!(row.response.as_ref().unwrap().body_preview, "only this");
     }

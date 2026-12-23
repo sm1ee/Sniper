@@ -63,9 +63,9 @@ pub fn oddness(results: &[FuzzerAttackResult], heads: &[Option<ResponseHead>]) -
         .filter_map(|at| Some((at, heads.get(at)?.as_ref()?)))
         .collect();
 
-    let outcomes = results.iter().map(|result| match result.note {
-        None => result.status,
-        Some(_) => Some(0),
+    let outcomes = results.iter().map(|result| {
+        let status = result.note.is_none().then_some(result.status);
+        (status, result.cut_off.is_some())
     });
     add(&mut odd, &alike(outcomes.enumerate()));
     add(
@@ -299,6 +299,7 @@ mod tests {
                 duration_ms: Some(20 + index as u64 % 40),
                 response_bytes: size(payload),
                 note: None,
+                cut_off: None,
                 position: None,
                 matched: false,
             })
@@ -349,6 +350,13 @@ mod tests {
         // Two statuses are seldom, 500 and none; the rest is seldom alone.
         assert_eq!(odd[31], 8);
         assert_eq!((odd[7], odd[300]), (7, 7));
+    }
+
+    #[test]
+    fn an_answer_that_was_cut_off_is_odd_with_the_status_of_the_others() {
+        let mut results = attack(&payloads(400), |_| 1_000);
+        results[7].cut_off = Some("end of file".to_string());
+        assert_eq!(odd_ones(&oddness(&results, &[])), [7]);
     }
 
     #[test]

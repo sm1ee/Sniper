@@ -146,6 +146,10 @@ pub struct FuzzerAttackResult {
     #[serde(default)]
     pub response_bytes: usize,
     pub note: Option<String>,
+    /// Why the response did not come whole. It is an answer all the same, so
+    /// `note`, which says that there was none, stays empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_off: Option<String>,
     /// The position Sniper put the payload in; none for Battering ram.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<usize>,
@@ -1090,6 +1094,7 @@ impl AttackRun {
             duration_ms: None,
             response_bytes: 0,
             note: None,
+            cut_off: None,
             position,
             matched: false,
         };
@@ -1123,7 +1128,10 @@ impl AttackRun {
             _ = cancel.wait_for(|stop| *stop) => return None,
         };
         let record = match &sent {
-            Ok(record) => Some(record),
+            Ok(record) => {
+                result.cut_off = record.cut_off().map(str::to_string);
+                Some(record)
+            }
             Err(error) => {
                 result.note = Some(error.to_string());
                 error.record()
@@ -2068,6 +2076,7 @@ mod tests {
                     duration_ms: None,
                     response_bytes: 0,
                     note: Some("Not sent: synthetic invalid request".to_string()),
+                    cut_off: None,
                     position: None,
                     matched: false,
                 },
@@ -2079,6 +2088,7 @@ mod tests {
                     duration_ms: Some(1),
                     response_bytes: 2,
                     note: None,
+                    cut_off: None,
                     position: None,
                     matched: false,
                 },
@@ -2151,6 +2161,7 @@ mod tests {
                 duration_ms: Some(1),
                 response_bytes: 2,
                 note: None,
+                cut_off: None,
                 position: None,
                 matched: false,
             })
@@ -2476,6 +2487,31 @@ mod tests {
             [Some(200), Some(200)]
         );
         assert_eq!(attack.notes.len(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The payload that breaks a server in the middle of its answer is the one
+    // looked for, and its row had a 502 of Sniper's own.
+    #[tokio::test]
+    async fn an_answer_that_was_cut_off_keeps_its_status_and_size() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0u8; 4096]).await;
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nonly this";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        let (state, session, data_dir) = scratch_state("cut-off").await;
+        let template = local_template(addr, "/$payload$");
+        let payloads = vec!["a".to_string()];
+        let attack = run_to_end(state, Arc::clone(&session), template, payloads, None).await;
+        let result = &attack.results[0];
+        assert_eq!((result.status, result.response_bytes), (Some(200), 9));
+        assert_eq!(result.note, None);
+        assert!(result.cut_off.as_deref().unwrap().contains("end of file"));
+        assert_eq!(attack.status, FuzzerAttackStatus::Completed);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

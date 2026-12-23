@@ -1011,7 +1011,11 @@ pub async fn run_sequence(
             },
         )
         .await
-        {
+        // The next step must not send half a value.
+        .and_then(|record| match record.cut_off().map(str::to_string) {
+            Some(why) => Err(proxy::ReplaySendError::with_record(why, record)),
+            None => Ok(record),
+        }) {
             Ok(record) => {
                 let response_body = record
                     .response
@@ -2345,6 +2349,54 @@ mod tests {
         let records = session.store.snapshot(Some(10)).await;
         assert!(records.iter().any(|record| record.id == transaction_id));
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A value was taken from half an answer once what came of one is kept.
+    #[tokio::test]
+    async fn a_step_whose_answer_was_cut_off_ends_the_run_with_its_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0u8; 4096]).await;
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\ntoken=abc";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        let config = AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 32,
+            max_transaction_entries: 32,
+            body_preview_bytes: 4096,
+            data_dir: std::env::temp_dir().join(format!("sniper-sequence-cut-{}", Uuid::new_v4())),
+        };
+        let data_dir = config.data_dir.clone();
+        let state = Arc::new(AppState::new(config).unwrap());
+        let session = state.session().await;
+        let definition = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "name": "Cut", "steps": [{
+                "id": Uuid::new_v4(), "label": "token",
+                "request": {
+                    "scheme": "http", "host": address.to_string(), "method": "GET", "path": "/",
+                    "headers": [], "body": "", "body_encoding": "utf8", "preview_truncated": false,
+                },
+                "extractions": [{
+                    "variable_name": "token", "source": "response_body", "pattern": "token=(\\w+)", "group": 1,
+                }],
+            }],
+        }))
+        .unwrap();
+        let run = run_sequence(state, session, definition, None, None)
+            .await
+            .unwrap();
+        assert_eq!(run.status, SequenceRunStatus::Failed);
+        let step = &run.step_results[0];
+        assert_eq!((step.status, step.extracted.len()), (Some(200), 0));
+        assert!(step.transaction_id.is_some());
+        let error = step.error.as_deref().unwrap();
+        assert!(error.contains("end of file"), "{error}");
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

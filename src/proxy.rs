@@ -67,7 +67,7 @@ use crate::{
         decode_content_encoding, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
         MessageRecord, ObservedSocketPeer, ObservedSocketPeerRoute, OriginalRequest,
         RequestTargetOverride, TransactionRecord, WebSocketFrameDirection, WebSocketFrameKind,
-        WebSocketFrameRecord, WebSocketSessionRecord,
+        WebSocketFrameRecord, WebSocketSessionRecord, CUT_OFF_NOTE,
     },
     runtime_state::{self, RuntimeStateSnapshot},
     session::SessionContext,
@@ -122,6 +122,21 @@ struct UpstreamResponse {
     reason: Option<ReasonPhrase>,
     headers: HeaderMap,
     body: Bytes,
+    /// `body` is only what came of it.
+    cut_off: bool,
+}
+
+impl UpstreamResponse {
+    /// As the client gets it: whole, or what came and then a broken connection.
+    fn for_client(self, request_method: &str) -> Response<Body> {
+        let answer = if self.cut_off {
+            let body = cut_off_body(self.body);
+            rebuild_streaming_response(self.headers, self.status, body, None, request_method)
+        } else {
+            rebuild_response(self.headers, self.status, self.body, request_method)
+        };
+        with_reason(answer, self.reason)
+    }
 }
 
 struct ExecutedExchange {
@@ -183,6 +198,14 @@ tokio::task_local! {
     /// records it makes. Set once per accepted connection, and carried into
     /// the tunnel, MITM and WebSocket work that connection starts.
     static CLIENT_ADDRESS: IpAddr;
+    /// How long the scan whose request this task sends waits for the answer.
+    static SCAN_WAIT: Arc<ScanWait>;
+}
+
+struct ScanWait {
+    limit: Duration,
+    until: tokio::time::Instant,
+    head_came: AtomicBool,
 }
 
 fn current_client_address() -> Option<IpAddr> {
@@ -716,7 +739,7 @@ impl ReplaySendError {
         }
     }
 
-    fn with_record(message: String, record: TransactionRecord) -> Self {
+    pub(crate) fn with_record(message: String, record: TransactionRecord) -> Self {
         Self {
             message,
             record: Some(record),
@@ -1188,8 +1211,13 @@ pub(crate) async fn send_template_scan_request(
         (request, Vec::new(), None, None)
     };
     notes.push(crate::model::TEMPLATE_SCAN_NOTE.to_string());
-    let sent = tokio::time::timeout(
-        timeout,
+    let wait = Arc::new(ScanWait {
+        limit: timeout,
+        until: tokio::time::Instant::now() + timeout,
+        head_came: AtomicBool::new(false),
+    });
+    let mut exchange = std::pin::pin!(SCAN_WAIT.scope(
+        Arc::clone(&wait),
         execute_http_exchange(
             state.clone(),
             session.clone(),
@@ -1210,8 +1238,12 @@ pub(crate) async fn send_template_scan_request(
             None,
             None,
         ),
-    )
-    .await;
+    ));
+    let sent = match tokio::time::timeout_at(wait.until, &mut exchange).await {
+        // The read of its body ends at the same moment, with what came.
+        Err(_) if wait.head_came.load(Ordering::Relaxed) => Ok(exchange.await),
+        sent => sent,
+    };
     // The limit drops the exchange, and the row it would have made with it.
     let exchange = sent.unwrap_or_else(|_| {
         let message = format!("timed out after {timeout:?}");
@@ -1455,8 +1487,11 @@ pub(crate) async fn fetch_render_resource(
     }
     let content_type = render_resource_content_type(response.headers())
         .context("not an image, stylesheet or font")?;
-    let body = read_response_body_limited(response, RENDER_RESOURCE_MAX_BYTES).await?;
-    Ok(RenderResource { content_type, body })
+    let (body, cut) = read_response_body_limited(response, RENDER_RESOURCE_MAX_BYTES).await;
+    match cut {
+        Some(error) => Err(error),
+        None => Ok(RenderResource { content_type, body }),
+    }
 }
 
 /// The media type of something Render may draw with, or None for anything that
@@ -1555,9 +1590,12 @@ const SENT_AGAIN_NOTE: &str =
 /// sees it. That URL is reqwest's own reading, without its dot segments and with
 /// `%27` for `'`: `url` is the one that was asked for.
 fn describe_upstream_error(error: reqwest::Error, url: &str) -> String {
-    let error = error.without_url();
+    format!("{}, for {url}", error_chain(&error.without_url()))
+}
+
+fn error_chain(error: &reqwest::Error) -> String {
     let mut parts = vec![error.to_string()];
-    let mut source = std::error::Error::source(&error);
+    let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
         let text = cause.to_string();
         if !parts.iter().any(|part| part == &text) {
@@ -1565,7 +1603,7 @@ fn describe_upstream_error(error: reqwest::Error, url: &str) -> String {
         }
         source = cause.source();
     }
-    format!("{}, for {url}", parts.join(": "))
+    parts.join(": ")
 }
 
 /// Logs that a request got no answer, and gives the text for its row and for
@@ -5088,15 +5126,7 @@ async fn pass_on_whole_answer(
                 Ok(ResponseInterceptResolution::PassThrough) => {
                     // No intercept — use original raw bytes directly to avoid
                     // lossy UTF-8 conversion that corrupts gzip/br bodies.
-                    with_reason(
-                        rebuild_response(
-                            response.headers,
-                            response.status,
-                            response.body,
-                            response_method,
-                        ),
-                        response.reason,
-                    )
+                    response.for_client(response_method)
                 }
                 Ok(ResponseInterceptResolution::Forward {
                     response: edited,
@@ -5106,15 +5136,7 @@ async fn pass_on_whole_answer(
                         // Operator forwarded untouched (or Forward All / queue
                         // eviction): preserve the original raw headers and
                         // compressed body verbatim, just like PassThrough.
-                        with_reason(
-                            rebuild_response(
-                                response.headers,
-                                response.status,
-                                response.body,
-                                response_method,
-                            ),
-                            response.reason,
-                        )
+                        response.for_client(response_method)
                     } else {
                         let headers = verbatim_header_map_from_records(&edited.headers);
                         let body = Bytes::from(edited.body_bytes());
@@ -6683,8 +6705,8 @@ async fn execute_streaming_http_exchange(
         _ => None,
     };
     let (whole, ahead) = match read {
-        Some(Ok((body, false))) => (None, body),
-        Some(read) => (Some(read.map(|(body, _)| body)), Bytes::new()),
+        Some((body, Ok(false))) => (None, body),
+        Some((body, ended)) => (Some((body, ended.err())), Bytes::new()),
         None => (None, Bytes::new()),
     };
     let UnansweredRequest {
@@ -6979,7 +7001,7 @@ async fn stream_upstream_response_body(
                             break;
                         }
                         Some(Err(error)) => {
-                            let message = format!("Failed to read upstream response body: {error:#}");
+                            let message = format!("{CUT_OFF_NOTE} {}", error_chain(&error));
                             notes.push(message.clone());
                             let _ = tx.send(Err(std::io::Error::other(message))).await;
                             break;
@@ -7014,6 +7036,15 @@ async fn stream_upstream_response_body(
 /// shortcut: a client slower than this still loses up to the 400 KB that hyper
 /// holds; have its socket say what it wrote if one is met.
 const CUT_OFF_GRACE: Duration = Duration::from_millis(500);
+
+/// What came of a body that was read before it is passed on.
+fn cut_off_body(part: Bytes) -> Body {
+    Body::from_stream(async_stream::stream! {
+        yield Ok(part);
+        tokio::time::sleep(CUT_OFF_GRACE).await;
+        yield Err(std::io::Error::other("the upstream response was cut off"));
+    })
+}
 
 /// An HTTP/1.x response with neither Content-Length nor Transfer-Encoding is
 /// delimited by the connection closing (RFC 9112 §6.3), so EOF *is* the end of
@@ -7054,52 +7085,63 @@ fn append_body_preview(preview: &mut Vec<u8>, chunk: &[u8], max_preview: usize) 
     preview.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
 }
 
+/// What came of a body, up to `limit`, and why the rest did not. A server that
+/// breaks off in the middle of an answer is often what a tester looks for.
 async fn read_response_body_limited(
     mut response: reqwest::Response,
     limit: usize,
-) -> Result<Bytes> {
-    if response
-        .content_length()
-        .is_none_or(|length| length <= limit as u64)
-    {
-        if let (body, true) = read_ahead(&mut response, limit, None).await? {
-            return Ok(body);
+) -> (Bytes, Option<anyhow::Error>) {
+    let wait = SCAN_WAIT.try_with(Arc::clone).ok();
+    let left = wait.as_ref().map(|wait| {
+        wait.head_came.store(true, Ordering::Relaxed);
+        wait.until
+            .saturating_duration_since(tokio::time::Instant::now())
+    });
+    let (mut body, ended) = read_ahead(&mut response, limit, left).await;
+    let cut = match (ended, wait) {
+        (Ok(true), _) => None,
+        (Err(error), _) => Some(error),
+        (Ok(false), Some(wait)) if body.len() <= limit => {
+            Some(anyhow!("timed out after {:?}", wait.limit))
         }
-    }
-    bail!("upstream response body exceeds {limit} bytes");
+        (Ok(false), _) => {
+            body.truncate(limit);
+            Some(anyhow!("upstream response body exceeds {limit} bytes"))
+        }
+    };
+    (body, cut)
 }
 
 /// What a body holds, and whether that is all of it. It is not when the body
 /// goes over the limit or has not ended after `wait`; `response` then has the
-/// rest.
+/// rest. A body that broke off has an error there, and what came of it.
 async fn read_ahead(
     response: &mut reqwest::Response,
     limit: usize,
     wait: Option<Duration>,
-) -> Result<(Bytes, bool)> {
+) -> (Bytes, Result<bool>) {
     let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
     let started = tokio::time::Instant::now();
     let mut body = BytesMut::new();
-    loop {
+    let ended = loop {
         let chunk = match wait {
             Some(wait) => match tokio::time::timeout_at(started + wait, response.chunk()).await {
                 Ok(chunk) => chunk,
-                Err(_) => return Ok((body.freeze(), false)),
+                Err(_) => break Ok(false),
             },
             None => response.chunk().await,
         };
         match chunk {
             Ok(Some(chunk)) => body.extend_from_slice(chunk.as_ref()),
-            Ok(None) => return Ok((body.freeze(), true)),
-            Err(error) if close_delimited && is_unexpected_eof(&error) => {
-                return Ok((body.freeze(), true))
-            }
-            Err(error) => return Err(error).context("failed to read upstream response body chunk"),
+            Ok(None) => break Ok(true),
+            Err(error) if close_delimited && is_unexpected_eof(&error) => break Ok(true),
+            Err(error) => break Err(anyhow!(error_chain(&error))),
         }
         if body.len() > limit {
-            return Ok((body.freeze(), false));
+            break Ok(false);
         }
-    }
+    };
+    (body.freeze(), ended)
 }
 
 fn with_auto_color(mut record: TransactionRecord, color: Option<String>) -> TransactionRecord {
@@ -7417,6 +7459,7 @@ async fn execute_http_exchange_with_rules(
                 reason: None,
                 headers: response.headers,
                 body: Bytes::from(response_body),
+                cut_off: false,
             }),
         };
     }
@@ -7660,7 +7703,7 @@ async fn finish_buffered_http_exchange(
     absolute_uri: Uri,
     send_result: std::result::Result<reqwest::Response, reqwest::Error>,
     // The body, if it was read already.
-    read: Option<Result<Bytes>>,
+    read: Option<(Bytes, Option<anyhow::Error>)>,
     peer_capture: FrozenSocketPeerCapture,
     response_rules: Vec<MatchReplaceRule>,
 ) -> ExecutedExchange {
@@ -7704,89 +7747,79 @@ async fn finish_buffered_http_exchange(
                     observed_socket_peer,
                 );
             }
-            let body = match read {
-                Some(body) => body,
+            let (response_bytes, cut) = match read {
+                Some(read) => read,
                 None => {
                     read_response_body_limited(response, MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES)
                         .await
                 }
             };
-            match body {
-                Ok(response_bytes) => {
-                    let original_response_capture = MessageRecord::from_headers_and_body(
-                        &response_headers,
-                        response_bytes.as_ref(),
-                        state.config.body_preview_bytes,
-                    );
-                    let applied_response = match_replace::apply_response_rules_with_bodyless(
-                        response_headers,
-                        response_bytes,
-                        response_rules,
-                        response_must_not_include_body(status, method.as_str()),
-                    );
-                    let original_response_capture = applied_response
-                        .traffic_changed
-                        .then_some(original_response_capture);
-                    if applied_response.traffic_changed {
-                        session
-                            .event_log
-                            .push_about(
-                                EventLevel::Info,
-                                "match_replace",
-                                "Rules applied",
-                                applied_response.notes.join(" | "),
-                                "replace",
-                            )
-                            .await;
-                    }
-                    notes.extend(applied_response.notes.clone());
-                    notes.extend(applied_response.annotations.notes.clone());
-                    let response_capture = MessageRecord::from_headers_and_body(
-                        &applied_response.headers,
-                        applied_response.body.as_ref(),
-                        state.config.body_preview_bytes,
-                    );
-                    ExecutedExchange {
-                        record: with_auto_color(
-                            meta.into_record(
-                                status,
-                                Some(response_capture),
-                                notes,
-                                original_response_capture,
-                                resp_version,
-                                observed_socket_peer,
-                            ),
-                            applied_response.annotations.color,
-                        ),
-                        response: Ok(UpstreamResponse {
-                            status,
-                            reason,
-                            headers: applied_response.headers,
-                            body: applied_response.body,
-                        }),
-                    }
-                }
-                Err(error) => {
-                    let message = format!("Failed to read upstream response body: {error:#}");
-                    notes.push(message.clone());
-                    session
-                        .event_log
-                        .push_about(
-                            EventLevel::Warn,
-                            "proxy",
-                            "Response read failed",
-                            message.clone(),
-                            ("history", meta.id),
-                        )
-                        .await;
-                    meta.into_error_exchange(
-                        &state,
-                        StatusCode::BAD_GATEWAY,
+            if let Some(error) = &cut {
+                let message = format!("{CUT_OFF_NOTE} {error}");
+                notes.push(message.clone());
+                session
+                    .event_log
+                    .push_about(
+                        EventLevel::Warn,
+                        "proxy",
+                        "Response read failed",
                         message,
-                        notes,
-                        observed_socket_peer,
+                        ("history", meta.id),
                     )
-                }
+                    .await;
+            }
+            let original_response_capture = MessageRecord::from_headers_and_body(
+                &response_headers,
+                response_bytes.as_ref(),
+                state.config.body_preview_bytes,
+            );
+            let applied_response = match_replace::apply_response_rules_with_bodyless(
+                response_headers,
+                response_bytes,
+                response_rules,
+                response_must_not_include_body(status, method.as_str()),
+            );
+            let original_response_capture = applied_response
+                .traffic_changed
+                .then_some(original_response_capture);
+            if applied_response.traffic_changed {
+                session
+                    .event_log
+                    .push_about(
+                        EventLevel::Info,
+                        "match_replace",
+                        "Rules applied",
+                        applied_response.notes.join(" | "),
+                        "replace",
+                    )
+                    .await;
+            }
+            notes.extend(applied_response.notes.clone());
+            notes.extend(applied_response.annotations.notes.clone());
+            let response_capture = MessageRecord::from_headers_and_body(
+                &applied_response.headers,
+                applied_response.body.as_ref(),
+                state.config.body_preview_bytes,
+            );
+            ExecutedExchange {
+                record: with_auto_color(
+                    meta.into_record(
+                        status,
+                        Some(response_capture),
+                        notes,
+                        original_response_capture,
+                        resp_version,
+                        observed_socket_peer,
+                    ),
+                    applied_response.annotations.color,
+                ),
+                response: Ok(UpstreamResponse {
+                    status,
+                    reason,
+                    headers: applied_response.headers,
+                    body: applied_response.body,
+                    cut_off: cut.is_some(),
+                }),
             }
         }
         Err(error) => {
@@ -11075,7 +11108,7 @@ mod tests {
             .unwrap()
             .into();
         for (response, expected_status) in
-            [(normal, 503), (body_failure, 502), (encoding_failure, 502)]
+            [(normal, 503), (body_failure, 200), (encoding_failure, 502)]
         {
             let before = Utc::now();
             let record = captured_transaction("example.com");
@@ -11378,9 +11411,9 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let error = super::read_response_body_limited(response, 1 << 20)
-            .await
-            .unwrap_err();
+        let (body, cut) = super::read_response_body_limited(response, 1 << 20).await;
+        let error = cut.expect("the body has no end");
+        assert!(body.starts_with(b"aa"), "what came is kept");
         let elapsed = started.elapsed();
         assert!(
             elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_secs(4),
@@ -11536,12 +11569,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_response_body_limited_rejects_large_content_length() {
-        let response = response_from_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n").await;
+    async fn read_response_body_limited_keeps_what_is_within_the_limit() {
+        for framing in ["Content-Length: 4", "Connection: close"] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\nabcd").leak();
+            let response = response_from_raw(raw.as_bytes()).await;
 
-        let error = read_response_body_limited(response, 3).await.unwrap_err();
+            let (body, cut) = read_response_body_limited(response, 3).await;
 
-        assert!(error.to_string().contains("exceeds 3 bytes"));
+            assert_eq!(body.as_ref(), b"abc", "{framing}");
+            assert!(cut.unwrap().to_string().contains("exceeds 3 bytes"));
+        }
     }
 
     #[tokio::test]
@@ -11554,22 +11591,13 @@ mod tests {
         sender.send(Ok(Bytes::from("tick 1\n"))).unwrap();
         let wait = Some(Duration::from_millis(100));
 
-        let read = read_ahead(&mut response, 1 << 20, wait).await.unwrap();
+        let read = read_ahead(&mut response, 1 << 20, wait).await;
 
-        assert_eq!(read, (Bytes::from("tick 1\n"), false));
+        assert_eq!((read.0, read.1.unwrap()), (Bytes::from("tick 1\n"), false));
         sender.send(Ok(Bytes::from("tick 2\n"))).unwrap();
         drop(sender);
-        let read = read_ahead(&mut response, 1 << 20, wait).await.unwrap();
-        assert_eq!(read, (Bytes::from("tick 2\n"), true));
-    }
-
-    #[tokio::test]
-    async fn read_response_body_limited_rejects_stream_over_limit() {
-        let response = response_from_raw(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd").await;
-
-        let error = read_response_body_limited(response, 3).await.unwrap_err();
-
-        assert!(error.to_string().contains("exceeds 3 bytes"));
+        let read = read_ahead(&mut response, 1 << 20, wait).await;
+        assert_eq!((read.0, read.1.unwrap()), (Bytes::from("tick 2\n"), true));
     }
 
     #[test]

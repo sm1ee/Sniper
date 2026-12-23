@@ -19940,8 +19940,12 @@ function updateReplaySearchPane(target, text, options = {}) {
       return;
     }
   }
-  const took = isRequest ? NaN : Number(getActiveReplayTab()?.responseRecord?.duration_ms);
-  const withTime = (html) => (Number.isFinite(took) ? `${html} · ${took} ms` : html);
+  const record = isRequest ? null : getActiveReplayTab()?.responseRecord;
+  const took = isRequest ? NaN : Number(record?.duration_ms);
+  // The site did not send all of what is shown.
+  const cutOff = record?.notes?.find((note) => note.startsWith("Failed to read upstream response body:"));
+  const withTime = (html) => (Number.isFinite(took) ? `${html} · ${took} ms` : html)
+    + (cutOff ? ` · <span title="${escapeHtml(cutOff)}">cut off</span>` : "");
   // CM path for response (via existing _replayResponseCMView)
   if (!isRequest && _replayResponseCMView) {
     const result = _replayResponseCMView.applySearch(query || "", { scrollToFirst });
@@ -21516,7 +21520,7 @@ function renderFuzzerResultsVirtual() {
         <td>${result.duration_ms == null ? "-" : `${result.duration_ms} ms`}</td>
         <td>${escapeHtml(formatSize(result.response_bytes))}</td>
         <td class="cell-odd${odd ? "" : " is-none"}">${odd ?? "-"}</td>
-        <td title="${escapeHtml(result.note || "")}">${escapeHtml(result.note || String(result.transaction_id || "-").slice(0, 8))}</td>
+        <td title="${escapeHtml(result.note || result.cut_off || "")}">${escapeHtml(result.note || result.cut_off || String(result.transaction_id || "-").slice(0, 8))}</td>
       </tr>
     `);
   }

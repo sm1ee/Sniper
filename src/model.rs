@@ -605,6 +605,10 @@ pub const FUZZER_NOTE: &str = "Sent from Fuzzer.";
 /// says which agent.
 pub const AGENT_NOTE: &str = "Sent by the agent.";
 
+/// How the note begins of a response that did not come whole: it was cut off,
+/// or did not end in time. Its status, its headers and its part are the site's.
+pub const CUT_OFF_NOTE: &str = "Failed to read upstream response body:";
+
 /// The note of a CONNECT tunnel whose TLS was read and held no HTTP.
 pub const DECRYPTED_TCP_NOTE: &str =
     "TLS without HTTP inside: decrypted, relayed and recorded in TCP history.";
@@ -616,6 +620,12 @@ impl TransactionRecord {
         self.notes.iter().any(|note| {
             [FUZZER_NOTE, TEMPLATE_SCAN_NOTE, LEGACY_TEMPLATE_SCAN_NOTE].contains(&note.as_str())
         })
+    }
+
+    /// Why the response did not come whole, if it did not.
+    pub fn cut_off(&self) -> Option<&str> {
+        let mut notes = self.notes.iter().map(String::as_str);
+        notes.find(|note| note.starts_with(CUT_OFF_NOTE))
     }
 
     pub fn http(
