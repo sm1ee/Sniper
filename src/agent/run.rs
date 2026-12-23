@@ -1787,7 +1787,7 @@ fn omp_table(table: &str) -> HashMap<String, bool> {
         let cells: Vec<&str> = line.split('│').map(str::trim).collect();
         match cells[..] {
             [line] => {
-                if let Some((name, _)) = line.split_once(" (") {
+                if let Some((name, _)) = line.rsplit_once(" (") {
                     (provider, column) = (name, None);
                 }
             }
@@ -3095,12 +3095,16 @@ mod tests {
             │ opus-5       │      1M │     64K │ low,high │ yes    │\n\
             │ org/opus (x) │       - │       - │ -        │ no     │\n\
             └──────────────┴─────────┴─────────┴──────────┴────────┘\n\n\
+            anthropic (eu) (1)\n\
+            │ model  │ images │\n\
+            │ opus-5 │ no     │\n\n\
             toy (1)\n\
             │ model │ context │\n\
             │ yes   │ yes     │\n";
         let says = [
             ("anthropic/opus-5", true),
             ("anthropic/org/opus (x)", false),
+            ("anthropic (eu)/opus-5", false),
         ];
         let says = says.map(|(id, takes)| (id.to_string(), takes));
         assert_eq!(omp_table(table), HashMap::from(says));
