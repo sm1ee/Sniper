@@ -208,9 +208,10 @@ Replace rule would send to another host. The same goes for the requests of the
 Fuzzer, a sequence, a scan and Recon, and for TCP data that the agent sends or
 changes: all of them have to go where the agent may send. In the browser that is the
 address it goes to, the site of the page it uses, and where a link leads that a click
-or a key would open. A scan, Recon and opening a browser show a card in
-**Send in Scope** too. So does a link in ego lite that does not say where it leads,
-and if it leads to another site it is not opened.
+or a key would open. A scan, Recon, a check of access and opening a browser show a
+card in **Send in Scope** too. So does a link in ego lite that does not say where it
+leads, and if it leads to another site it is not opened. The card of a check of access
+names the hosts, the accounts and how many requests go out in all.
 Where a form of the page sends to is not looked at, nor what the page sends by itself:
 **Block requests outside Scope** stops both.
 
@@ -223,9 +224,9 @@ send to, and an upstream proxy that it sets cannot be Sniper. TCP data of the ag
 own to a server on this machine shows a card in every mode, and is refused in
 **Never ask**: that server could be a proxy, which goes where the data says.
 
-**Stop** ends the program's run, and with it the attack, the scan, the Recon job,
-the sequence or the TCP replay that it started. **Look only** ends those too. What
-you started yourself goes on.
+**Stop** ends the program's run, and with it the attack, the scan, the check of
+access, the Recon job, the sequence or the TCP replay that it started. **Look only**
+ends those too. What you started yourself goes on.
 
 **Ask before risky changes** shows no card for a send, a scan or most changes.
 With no Scope set, the agent can send to any host. A card still comes for what

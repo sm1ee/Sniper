@@ -78,6 +78,9 @@ works.
   the match & replace rules.
 - `src/fuzzer.rs`, `src/websocket.rs`: the payload fuzzer engine and WebSocket
   capture. `src/fuzzer/odd.rs` finds the results that answered unlike the others.
+- `src/access.rs`, `src/access/`, `web/access.js`: Check access. `plan.rs` chooses
+  one request for each endpoint, `access.rs` sends it as each account, and
+  `verdict.rs` judges the answers by `response_changes.rs`.
 - `src/response_changes.rs`, `web/replay-changes.js`: what differs between two
   responses. Replay's Changes button, `sniper-cli` and the agent ask the same
   function; the window only finds the place of each change in the text it shows.

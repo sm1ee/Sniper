@@ -549,6 +549,43 @@ sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --ye
 take `--sign-in <name>` or `--signed-out`. `sign-in list` shows names, hosts and
 the names of the headers, never the values.
 
+### Checking who else gets the same
+
+Walk through a service as one user, then right-click a request in HTTP history and
+choose **Check access…**. Pick the sign-ins saved for its hosts, **Signed out**, or
+both. The line below counts what would go out; nothing does before **Check**.
+
+Each endpoint goes out once for each choice, and twice as it was captured. What
+differs between those two changes by itself and is not counted. **Scan ▸ Access**
+shows a column for each account:
+
+| Verdict | The answer |
+| --- | --- |
+| **Same** | The owner's, with the same status and nothing different that counts |
+| **Different** | A 2xx with other data, such as `/me` gives |
+| **Refused** | 401, 403, a sign-in page, or a 404 or 405 where the owner gets a 2xx |
+| **Unclear** | Everything else: no answer, one cut off, too large, or with nothing in it |
+
+A row stands out when an account gets **Same** and signed out gets **Refused** or
+**Different**. It is a lead: the data may be meant for every user. Where signed out
+gets **Same** too, the page is public. Press a cell to see both responses with the
+changes marked.
+
+Only GET and HEAD go out, one request for each endpoint, the newest that was
+answered with a 2xx. Left out are static files, WebSockets, paths that sign out, GraphQL
+mutations, URLs with a key or a one-time code, hosts outside Scope and requests
+without a sign-in. When the owner looks signed out or gets no 2xx, the row says so
+and nobody else is asked. Each session keeps its last 20 checks, and the requests
+are in HTTP history.
+
+```bash
+sniper-cli access check --host app.example.com --as "user B" --signed-out --dry-run
+sniper-cli access check --host app.example.com --as "user B" --signed-out --yes
+sniper-cli access show --id <check-id>
+```
+
+Here `--dry-run` asks Sniper for the counts, the hosts and the accounts that fit.
+
 ## Where sessions live on disk
 
 A session holds its own captured traffic, scope, replay tabs and settings.

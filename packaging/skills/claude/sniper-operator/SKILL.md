@@ -271,6 +271,10 @@ sniper-cli --output compact sign-in list
 sniper-cli sign-in save --request <uuid> --name "user B" --session-id <session-uuid> --dry-run
 sniper-cli replay update --tab-id <tab-id> --sign-in "user B" --dry-run
 sniper-cli sign-in update "user B" --dry-run
+sniper-cli --output compact access check --host <host> --as "user B" --signed-out --dry-run
+sniper-cli access check --host <host> --as "user B" --signed-out --yes
+sniper-cli --output compact access show --id <check-id>
+sniper-cli access stop --id <check-id> --yes
 sniper-cli fuzzer set-template --transaction-id <uuid> --dry-run
 sniper-cli fuzzer set-template --transaction-id <uuid> --body-position 120:128 --dry-run
 sniper-cli fuzzer set-payloads --file payloads.txt --dry-run
