@@ -780,6 +780,23 @@ code {
   flex: 1 1 auto;
 }
 
+/* What the strip gives up, a step at a time, so that every tab shows. */
+.top-strip:not([data-fit="0"]) .utility-version,
+.top-strip:is([data-fit="2"], [data-fit="3"], [data-fit="4"], [data-fit="5"]) .app-logo,
+.top-strip:is([data-fit="4"], [data-fit="5"]) .proxy-status-label,
+.top-strip[data-fit="5"] .browser-launch-main {
+  display: none;
+}
+
+.top-strip:is([data-fit="3"], [data-fit="4"], [data-fit="5"]) .main-tab {
+  padding-inline: 6px;
+}
+
+/* The logo is what reaches the window's edge; without it the buttons would. */
+.top-strip:is([data-fit="2"], [data-fit="3"], [data-fit="4"], [data-fit="5"]) {
+  padding-right: 8px;
+}
+
 .top-utilities {
   display: flex;
   align-items: center;

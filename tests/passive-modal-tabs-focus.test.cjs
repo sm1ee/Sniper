@@ -289,7 +289,7 @@ for (const shiftKey of [false, true]) {
 function indicatorFixture() {
   const mutationObservers = [], resizeObservers = [], appended = [];
   const strip = {
-    classList: classList(), offsetWidth: 400, dataset: {},
+    classList: classList(), offsetWidth: 400, dataset: {}, children: [],
     active: { offsetLeft: 35, offsetTop: 1, offsetWidth: 82, offsetHeight: 28 },
     querySelector: selector => { assert.equal(selector, strip.dataset.tabActive || ".active"); return strip.active; },
     appendChild: node => appended.push(node),

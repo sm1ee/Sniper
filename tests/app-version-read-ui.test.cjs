@@ -104,7 +104,7 @@ function fixture() {
     "renderReplay", "renderDashboard", "renderEventLog", "renderMatchReplaceRules", "renderTarget", "renderFuzzer",
     "normalizeWorkbenchStackHeight", "initCliPathOnboarding", "applyDisplaySettingsState", "renderShortcutReference",
     "mountBrowserLaunchers", "installBrowserMenuDismissal", "bindCliPathControls", "bindVulndataControls", "loadVulndataStatus",
-    "wireReplayHistorySwipe", "wireTabIndicator", "renderSessionSidebar",
+    "wireReplayHistorySwipe", "wireTabIndicator", "wireTopStripFit", "renderSessionSidebar",
   ]) globals[name] = () => { calls.push(name); return Promise.resolve(); };
 
   const context = loadFunctions([

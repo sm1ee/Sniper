@@ -1683,6 +1683,7 @@ function bindEvents() {
   });
   wireReplayHistorySwipe();
   wireTabIndicator(document.querySelector(".main-tabs"));
+  wireTopStripFit(document.querySelector(".top-strip"));
   document.querySelectorAll(".sub-tabs, .target-tabs, .compare-tabs, .view-tabs").forEach(wireTabIndicator);
   wireTabIndicator(els.displaySettingsModal.querySelector(".settings-tabs"));
   wireTabIndicator(document.getElementById("tabs"));
@@ -26771,10 +26772,30 @@ function wireTabIndicator(strip) {
     attributes: true,
     attributeFilter: ["class"],
   });
-  // Covers the strip being shown, the window resizing, and the operator
-  // changing the base text size.
-  new ResizeObserver(place).observe(strip);
+  // Covers the strip being shown, the window resizing, the operator changing
+  // the base text size, and tabs that narrow to fit.
+  const resizes = new ResizeObserver(place);
+  for (const element of [strip, ...strip.children]) if (element !== indicator) resizes.observe(element);
   place();
+}
+
+// The main tabs were cut off, with nothing to say so, when the window was not
+// wide enough for them and the utilities beside them. Each step gives up what is
+// needed least, and the strip takes as few as the tabs need. Measured, since the
+// text size, the sidebar and an update button all change what fits.
+const TOP_STRIP_STEPS = 5;
+function fitTopStrip(strip) {
+  const tabs = strip.querySelector(".main-tabs");
+  for (let step = 0; step <= TOP_STRIP_STEPS; step += 1) {
+    strip.dataset.fit = String(step);
+    if (tabs.scrollWidth <= tabs.clientWidth) return;
+  }
+  tabs.querySelector(".main-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function wireTopStripFit(strip) {
+  const resizes = new ResizeObserver(() => fitTopStrip(strip));
+  for (const element of [strip, ...strip.querySelectorAll(".main-tab, .top-utilities > *")]) resizes.observe(element);
 }
 
 function selectSettingsTab(name) {
