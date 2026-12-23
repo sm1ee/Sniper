@@ -342,6 +342,8 @@ test('empty setup gives one actionable next step; running state remains honest',
   assert.equal(nodes.fuzzerPreflightNotice.textContent, 'Starting…');
   f.state.fuzzerAttackRecord = { running: true, planned: 4, results: [{}, {}] }; f.c.renderFuzzerSetup();
   assert.equal(nodes.fuzzerPreflightNotice.textContent, 'Sending… 2 of 4');
+  f.state.fuzzerAttackRecord.results[1].note = 'Not sent: synthetic'; f.c.renderFuzzerSetup();
+  assert.equal(nodes.fuzzerPreflightNotice.textContent, 'Sending… 2 of 4 · 1 sent, 1 failed');
 });
 test('the value row and the preview wait until there is something to show', () => {
   const f = fixture(), nodes = setupNodes(f);

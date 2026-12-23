@@ -550,6 +550,17 @@ test('a run stopped by a matching response marks that row and says which', () =>
   const rows = f.els.fuzzerResultsBody.innerHTML.match(/<tr class="fuzzer-result-row[^"]*"/g);
   assert.deepEqual(rows, ['<tr class="fuzzer-result-row"', '<tr class="fuzzer-result-row fuzzer-result-matched"']);
 });
+test('an attack tells the requests that went out from those that failed', () => {
+  const failed = index => ({ ...result(index, 502), note: 'Not sent: synthetic' });
+  const results = [result(0), failed(1), failed(2)];
+  const f = fixture(), meta = record => { f.c.setFuzzerAttackRecord(record); f.c.renderFuzzer(); return f.els.fuzzerMeta.textContent; };
+  assert.equal(meta({ ...run('run-f', results), status: 'failed', planned: 3 }), '3 payloads · 1 position · failed · 1 sent, 2 failed');
+  assert.equal(meta({ ...run('run-f', results), running: true, planned: 9 }), 'Sending… 3 of 9 requests · 1 position · 1 sent, 2 failed');
+  assert.equal(meta({ ...run('run-f', results), stopped: true, status: 'failed', planned: 9 }), 'Stopped after 3 of 9 requests · 1 position · 1 sent, 2 failed');
+  f.c.fuzzerResultsWorkflowState().runs = [{ id: 'run-f', status: 'failed', payload_count: 3, result_count: 3, failed_count: 2 }];
+  f.c.renderFuzzer();
+  assert.match(f.els.fuzzerSavedRunSelect.innerHTML, /3 payloads · failed · 1 sent, 2 failed</);
+});
 for (const boundary of ['draft', 'reset', 'session-bounce', 'new-run', 'picker-bounce', 'new-view']) {
   test(`Reuse confirmation cannot replace newer work after ${boundary}`, async () => {
     const f = fixture(); f.pick('run-b'); const read = f.reuse(); f.requests.at(-1).resolve(response(run('run-b'))); await read;
@@ -1151,7 +1162,7 @@ for (const newerWorkflow of [false, true]) test(`terminal picker follow ${newerW
   await tick();
   if (newerWorkflow) assert.equal(JSON.stringify(f.state.fuzzerResultsWorkflow), before);
   else {
-    assert.deepEqual(summary, { id: 'external-live', running: false, stopped: false, status: 'completed', result_count: 3,
+    assert.deepEqual(summary, { id: 'external-live', running: false, stopped: false, status: 'completed', result_count: 3, failed_count: 0,
       payload_count: 3, started_at: 'original time', host: 'example.com', path: '/original' });
     assert.deepEqual(unrelated, { id: 'other', running: true, status: 'running', payload_count: 9 });
     assert.equal(workflow.selectedRunId, 'other');

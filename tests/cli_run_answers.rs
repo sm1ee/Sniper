@@ -1,6 +1,6 @@
-//! What `sniper-cli sequence` says of a run that failed, and of a saved step
-//! that uses a variable nothing sets: a caller that sees only the answer needs
-//! the step and the reason.
+//! What `sniper-cli` says of a sequence or an attack that failed, and of a
+//! saved step that uses a variable nothing sets: a caller that sees only the
+//! answer needs the step, the count and the reason.
 use std::{path::PathBuf, sync::Arc};
 
 use serde_json::{json, Value};
@@ -16,7 +16,7 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
-        let dir = std::env::temp_dir().join(format!("sniper-sequence-answers-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("sniper-run-answers-{}", Uuid::new_v4()));
         let state = Arc::new(
             AppState::new(AppConfig {
                 data_dir: dir.clone(),
@@ -120,6 +120,43 @@ async fn a_failed_run_says_which_step_of_how_many_failed_and_why() {
         format!("sequence run failed: {}", run["error"].as_str().unwrap()),
         message
     );
+}
+
+// "11 of 11 requests sent" was said of an attack that could not send three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_attack_tells_what_was_sent_from_what_was_not() {
+    let fixture = Fixture::start().await;
+    let file = fixture.dir.join("template.txt");
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = upstream.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(upstream, axum::Router::new()).await });
+    let template = format!("GET /$payload$ HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    std::fs::write(&file, template).unwrap();
+    let file = file.to_str().unwrap();
+    let set = ["fuzzer", "set-template", "--scheme", "http", "--yes"];
+    let (exit, answer) = fixture
+        .command(&[&set[..], &["--request-file", file]].concat())
+        .await;
+    assert_eq!(exit, 0, "{answer}");
+    let set = ["fuzzer", "set-payloads", "--yes"];
+    let payloads = ["--payload", "a", "--payload", "b c"];
+    let (exit, answer) = fixture.command(&[&set[..], &payloads].concat()).await;
+    assert_eq!(exit, 0, "{answer}");
+
+    let run = ["fuzzer", "run", "--raw-payloads", "--yes"];
+    let (exit, failed) = fixture.command(&run).await;
+    assert_eq!(exit, 5, "{failed}");
+    assert_eq!(
+        failed["error"]["message"],
+        "fuzzer attack failed: 1 of 2 requests sent, 1 failed"
+    );
+    let id = failed["error"]["details"]["record"]["id"].as_str().unwrap();
+    let (_, status) = fixture.command(&["fuzzer", "status", "--id", id]).await;
+    let (_, list) = fixture.command(&["fuzzer", "list"]).await;
+    for attack in [&status, &list[0]] {
+        assert_eq!(attack["result_count"], 2, "{attack}");
+        assert_eq!(attack["failed_count"], 1, "{attack}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

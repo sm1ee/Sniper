@@ -14462,12 +14462,16 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 if let Some(save_error) = workspace_save_error {
                     return Err(cli_partial_apply_error(
                         format!(
-                            "fuzzer attack failed; workspace state was not saved: {save_error}"
+                            "fuzzer attack failed: {}; workspace state was not saved: {save_error}",
+                            record.requests_sent()
                         ),
                         output,
                     ));
                 }
-                return Err(cli_partial_apply_error("fuzzer attack failed", output));
+                return Err(cli_partial_apply_error(
+                    format!("fuzzer attack failed: {}", record.requests_sent()),
+                    output,
+                ));
             }
             let record_output = json_value_with_session_and_workspace_save_error(
                 &record,
@@ -14494,6 +14498,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 "payload_count": record.payload_count,
                 "planned": record.planned,
                 "result_count": record.results.len(),
+                "failed_count": record.failed_count(),
                 "marker_count": record.marker_count,
             }))
         }
@@ -14512,6 +14517,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 "stopped": record.stopped,
                 "planned": record.planned,
                 "result_count": record.results.len(),
+                "failed_count": record.failed_count(),
             }))
         }
         FuzzerCommand::Results(args) => {

@@ -19772,7 +19772,7 @@ function renderFuzzer() {
         : `${(attackRecord.payload_count ?? sent).toLocaleString()} payload${(attackRecord.payload_count ?? sent) === 1 ? "" : "s"}`,
     `${attackRecord.marker_count ?? 0} position${attackRecord.marker_count === 1 ? "" : "s"}`,
     ...(attackRecord.running || attackRecord.stopped ? [] : [attackRecord.status || "completed"]),
-  ].join(" · ");
+  ].join(" · ") + fuzzerFailedText(sent, fuzzerFailedCount(attackRecord.results));
   renderFuzzerResultsVirtual();
 }
 
@@ -19787,6 +19787,16 @@ function fuzzerResultsWorkflowState() {
     };
   }
   return state.fuzzerResultsWorkflow;
+}
+
+// A request that failed has a result too, so the number of results alone does
+// not say how many were sent.
+function fuzzerFailedText(results, failed) {
+  return failed ? ` · ${(results - failed).toLocaleString()} sent, ${failed.toLocaleString()} failed` : "";
+}
+
+function fuzzerFailedCount(results) {
+  return results.filter((result) => result?.note).length;
 }
 
 function fuzzerResultMetric(value) {
@@ -20006,7 +20016,7 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
   if (els.fuzzerSavedRunSelect) {
     const options = '<option value="">Choose a retained run</option>' + workflow.runs.map((run) => {
       const state = run.running ? "running" : run.stopped ? "stopped" : run.status || "completed";
-      const label = `${run.started_at || "Saved run"} · ${run.host || ""}${run.path || ""} · ${run.payload_count ?? run.result_count ?? 0} payload${(run.payload_count ?? run.result_count) === 1 ? "" : "s"} · ${state}`;
+      const label = `${run.started_at || "Saved run"} · ${run.host || ""}${run.path || ""} · ${run.payload_count ?? run.result_count ?? 0} payload${(run.payload_count ?? run.result_count) === 1 ? "" : "s"} · ${state}${fuzzerFailedText(run.result_count, run.failed_count)}`;
       return `<option value="${escapeHtml(run.id)}">${escapeHtml(label)}</option>`;
     }).join("");
     if (els.fuzzerSavedRunSelect.innerHTML !== options) els.fuzzerSavedRunSelect.innerHTML = options;
@@ -20465,7 +20475,7 @@ async function followRestoredFuzzerAttack(attackRecord, sessionId, ownsView) {
   if (ended && workflow?.sessionId === sessionId && workflow === state.fuzzerResultsWorkflow) {
     const summary = workflow.runs.find((run) => run.id === recordId);
     if (summary) Object.assign(summary, { running: false, stopped: !!ended.stopped, status: ended.status,
-      result_count: ended.results.length });
+      result_count: ended.results.length, failed_count: fuzzerFailedCount(ended.results) });
   }
   if (!state.fuzzerRunning && !state.fuzzerRunningAttackId && owner.draftNotice
     && state.fuzzerNotice === owner.draftNotice) {
@@ -21471,7 +21481,7 @@ function renderFuzzerSetup() {
   const running = state.fuzzerAttackRecord?.running ? state.fuzzerAttackRecord : null;
   // A start that failed says so here, beside Start, until the draft changes.
   const failed = state.fuzzerNoticeError && state.fuzzerNotice ? state.fuzzerNotice : "";
-  notice.textContent = failed || (busy ? (running ? `Sending… ${running.results.length.toLocaleString()} of ${(running.planned || model.requestCount).toLocaleString()}` : state.fuzzerRunningAttackId ? "Run in progress…" : "Starting…")
+  notice.textContent = failed || (busy ? (running ? `Sending… ${running.results.length.toLocaleString()} of ${(running.planned || model.requestCount).toLocaleString()}${fuzzerFailedText(running.results.length, fuzzerFailedCount(running.results))}` : state.fuzzerRunningAttackId ? "Run in progress…" : "Starting…")
     : errors[0] || (!model.markerCount ? "Select a value to replace." : !model.payloadCount ? "Add payloads." : ""));
   notice.classList?.toggle("fuzzer-notice-error", !!failed || (!busy && !!errors[0]));
   if (!notice.textContent && authorityMayChange) {

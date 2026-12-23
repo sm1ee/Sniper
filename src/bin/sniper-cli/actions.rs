@@ -789,10 +789,10 @@ impl Tools {
         let numbers: HashMap<_, _> = rows.iter().map(|row| (row.id, row.sequence)).collect();
         let state = fuzzer_attack_state(record);
         let mut text = format!(
-            "Attack {}: {}, {total} of {} requests sent.\n",
+            "Attack {}: {}, {}.\n",
             record.id,
             state.as_str().unwrap_or_default(),
-            record.planned.max(total)
+            record.requests_sent()
         );
         for result in shown {
             // Its number is known only among the newest requests; request_read

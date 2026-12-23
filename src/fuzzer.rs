@@ -292,6 +292,9 @@ pub struct FuzzerAttackSummary {
     pub path: String,
     pub payload_count: usize,
     pub result_count: usize,
+    /// How many of the results are requests that were not sent or got no answer.
+    #[serde(default)]
+    pub failed_count: usize,
     #[serde(default)]
     pub planned: usize,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -607,6 +610,23 @@ impl FuzzerStore {
 }
 
 impl FuzzerAttackRecord {
+    pub fn failed_count(&self) -> usize {
+        let failed = self.results.iter().filter(|result| result.note.is_some());
+        failed.count()
+    }
+
+    /// "8 of 11 requests sent, 3 failed": a request that failed has a result
+    /// too, so the number of results alone does not say what was sent.
+    pub fn requests_sent(&self) -> String {
+        let (results, failed) = (self.results.len(), self.failed_count());
+        let planned = count_of(self.planned.max(results), "request");
+        let sent = format!("{} of {planned} sent", results - failed);
+        match failed {
+            0 => sent,
+            failed => format!("{sent}, {failed} failed"),
+        }
+    }
+
     pub fn summary(&self) -> FuzzerAttackSummary {
         FuzzerAttackSummary {
             id: self.id,
@@ -617,6 +637,7 @@ impl FuzzerAttackRecord {
             path: self.template.path.clone(),
             payload_count: self.payload_count,
             result_count: self.results.len(),
+            failed_count: self.failed_count(),
             planned: self.planned,
             running: self.running,
             stopped: self.stopped,
@@ -968,17 +989,12 @@ impl AttackRun {
                 } else {
                     (EventLevel::Info, "Attack completed")
                 };
-                let failed = record.results.iter().filter(|it| it.note.is_some()).count();
-                let mut message = format!(
-                    "{} of {} sent to {}{}",
-                    record.results.len(),
-                    count_of(record.planned, "request"),
+                let message = format!(
+                    "{} · {}{}",
+                    record.requests_sent(),
                     self.template.host,
                     self.template.path
                 );
-                if failed > 0 {
-                    message.push_str(&format!("; {failed} failed"));
-                }
                 ended = Some((level, title, message));
             })
             .await;
@@ -2346,16 +2362,28 @@ mod tests {
         let addr = upstream(Duration::ZERO).await;
         let refused = "127.0.0.1:1".parse().unwrap();
         let (state, session, data_dir) = scratch_state("event-word").await;
-        for (addr, payloads, status, title, tail) in [
+        for (addr, payloads, status, title, counts) in [
             (
                 addr,
                 ["a", "b"],
                 "completed",
                 "Attack completed",
-                "/$payload$",
+                "2 of 2 requests sent",
             ),
-            (addr, ["a", "b c"], "failed", "Attack failed", "; 1 failed"),
-            (refused, ["a", "b"], "failed", "Attack failed", "; 2 failed"),
+            (
+                addr,
+                ["a", "b c"],
+                "failed",
+                "Attack failed",
+                "1 of 2 requests sent, 1 failed",
+            ),
+            (
+                refused,
+                ["a", "b"],
+                "failed",
+                "Attack failed",
+                "0 of 2 requests sent, 2 failed",
+            ),
         ] {
             session.event_log.clear().await;
             let attack = run_to_end(
@@ -2369,6 +2397,10 @@ mod tests {
             let listed = &session.fuzzer.list(None).await[0];
             assert_eq!(listed.id, attack.id);
             assert_eq!(serde_json::to_value(&listed.status).unwrap(), status);
+            let failed = attack.results.iter().filter(|it| it.note.is_some()).count();
+            let listed = serde_json::to_value(listed).unwrap();
+            assert_eq!(listed["result_count"], 2);
+            assert_eq!(listed["failed_count"], failed);
             // The event comes just after the record has ended.
             let mut ended = None;
             for _ in 0..200 {
@@ -2385,7 +2417,8 @@ mod tests {
             }
             let ended = ended.expect("the attack's end is logged");
             assert_eq!(ended.title, title, "{}", ended.message);
-            assert!(ended.message.ends_with(tail), "{}", ended.message);
+            let place = format!("{addr}/$payload$");
+            assert_eq!(ended.message, format!("{counts} · {place}"));
         }
         let _ = std::fs::remove_dir_all(data_dir);
     }
