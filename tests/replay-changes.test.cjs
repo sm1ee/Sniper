@@ -72,7 +72,7 @@ test("the button counts the real changes and says when there may be more", () =>
   assert.equal(countLabel({ real: 1 }), "1 change");
   assert.equal(countLabel({ real: 3 }), "3 changes");
   assert.equal(countLabel({ real: 1, stopped: "cut_body" }), "1+ changes");
-  assert.equal(countLabel({ real: 0, stopped: "cut_body" }), "0+ changes");
+  assert.equal(countLabel({ real: 0, stopped: "cut_body" }), "Not all compared");
   assert.equal(countLabel({ real: 2000, stopped: "many_changes" }), "2,000+ changes");
 });
 
