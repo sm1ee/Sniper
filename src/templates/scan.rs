@@ -2775,7 +2775,7 @@ mod tests {
             Json(request(
                 session.id(),
                 serde_json::json!({
-                    "targets": [format!("http://{address}")],
+                    "targets": [format!("http://{address}"), "http://127.0.0.1:1"],
                     "filter": {"search": "example-"},
                     "acknowledged": true,
                     "rate": 50,
@@ -2785,12 +2785,22 @@ mod tests {
         .await
         .unwrap()
         .0;
-        finished(
+        let job = finished(
             &state,
             serde_json::from_value(started["id"].clone()).unwrap(),
         )
         .await;
         server.abort();
+        // What got no answer is said to have gone where it was sent.
+        let errors = job.recent.iter().filter_map(|entry| {
+            let error = entry.error.as_deref()?;
+            Some((error, format!(", for {}", entry.url)))
+        });
+        let errors: Vec<_> = errors.collect();
+        assert_eq!(errors.len(), 5);
+        for (error, url) in errors {
+            assert!(error.ends_with(&url), "{error}");
+        }
         let mut seen = seen.lock().unwrap().clone();
         seen.sort();
         let mut wanted = [

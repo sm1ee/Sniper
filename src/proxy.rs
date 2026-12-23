@@ -1389,7 +1389,7 @@ pub(crate) async fn fetch_render_resource(
         .get(current_url.as_str())
         .send()
         .await
-        .map_err(|error| anyhow!(describe_upstream_error(&error)))?;
+        .map_err(|error| anyhow!(describe_upstream_error(error, current_url.as_str())))?;
     // Follow up to 5 redirects manually so every redirect hop is checked
     // against both lexical and DNS-resolved Sniper listener addresses.
     for _ in 0..5 {
@@ -1430,7 +1430,7 @@ pub(crate) async fn fetch_render_resource(
             .get(current_url.as_str())
             .send()
             .await
-            .map_err(|error| anyhow!(describe_upstream_error(&error)))?;
+            .map_err(|error| anyhow!(describe_upstream_error(error, current_url.as_str())))?;
     }
     if !response.status().is_success() {
         bail!("upstream answered {}", response.status());
@@ -1534,10 +1534,12 @@ const SENT_AGAIN_NOTE: &str =
 /// reqwest renders only the head of its error chain, so a TLS handshake failure
 /// arrives as "error sending request for url (...)" with the cause — the part
 /// that says what is actually wrong — dropped. Walk the chain so the operator
-/// sees it.
-fn describe_upstream_error(error: &reqwest::Error) -> String {
+/// sees it. That URL is reqwest's own reading, without its dot segments and with
+/// `%27` for `'`: `url` is the one that was asked for.
+fn describe_upstream_error(error: reqwest::Error, url: &str) -> String {
+    let error = error.without_url();
     let mut parts = vec![error.to_string()];
-    let mut source = std::error::Error::source(error);
+    let mut source = std::error::Error::source(&error);
     while let Some(cause) = source {
         let text = cause.to_string();
         if !parts.iter().any(|part| part == &text) {
@@ -1545,7 +1547,26 @@ fn describe_upstream_error(error: &reqwest::Error) -> String {
         }
         source = cause.source();
     }
-    parts.join(": ")
+    format!("{}, for {url}", parts.join(": "))
+}
+
+/// Logs that a request got no answer, and gives the text for its row and for
+/// whoever sent it. The log leaves out what the query holds.
+async fn log_unanswered(session: &SessionContext, error: reqwest::Error, url: &Uri) -> String {
+    let url = url.to_string();
+    let message = format!(
+        "Upstream request failed: {}",
+        describe_upstream_error(error, &url)
+    );
+    let logged = match url.split_once('?') {
+        Some((path, query)) if !query.is_empty() => message.replace(&url, &format!("{path}?…")),
+        _ => message.clone(),
+    };
+    session
+        .event_log
+        .push(EventLevel::Warn, "proxy", "Upstream request failed", logged)
+        .await;
+    message
 }
 
 fn parse_replay_http_version(value: Option<&str>) -> Result<Option<Version>> {
@@ -6468,6 +6489,7 @@ async fn execute_streaming_http_exchange(
             request_capture,
             original_request_capture,
             request_http_version,
+            absolute_uri,
             send_result,
             peer_capture,
             response_rules,
@@ -6620,20 +6642,8 @@ async fn execute_streaming_http_exchange(
             )
         }
         Err(error) => {
-            let message = format!(
-                "Upstream request failed: {}",
-                describe_upstream_error(&error)
-            );
+            let message = log_unanswered(&session, error, &absolute_uri).await;
             notes.push(message.clone());
-            session
-                .event_log
-                .push(
-                    EventLevel::Warn,
-                    "proxy",
-                    "Upstream request failed",
-                    message.clone(),
-                )
-                .await;
             let (response, response_capture) = synthetic_error_response_for_method(
                 StatusCode::BAD_GATEWAY,
                 &message,
@@ -7352,6 +7362,7 @@ async fn execute_http_exchange_with_rules(
         request_capture,
         original_request_capture,
         request_http_version,
+        absolute_uri,
         send_result,
         peer_capture,
         response_rules,
@@ -7378,6 +7389,7 @@ async fn finish_buffered_http_exchange(
     request_capture: MessageRecord,
     original_request_capture: Option<OriginalRequest>,
     request_http_version: Option<Version>,
+    absolute_uri: Uri,
     send_result: std::result::Result<reqwest::Response, reqwest::Error>,
     peer_capture: FrozenSocketPeerCapture,
     response_rules: Vec<MatchReplaceRule>,
@@ -7498,20 +7510,8 @@ async fn finish_buffered_http_exchange(
             }
         }
         Err(error) => {
-            let message = format!(
-                "Upstream request failed: {}",
-                describe_upstream_error(&error)
-            );
+            let message = log_unanswered(&session, error, &absolute_uri).await;
             notes.push(message.clone());
-            session
-                .event_log
-                .push(
-                    EventLevel::Warn,
-                    "proxy",
-                    "Upstream request failed",
-                    message.clone(),
-                )
-                .await;
             meta.into_error_exchange(&state, StatusCode::BAD_GATEWAY, message, notes, None)
         }
     }
@@ -10782,6 +10782,7 @@ mod tests {
                 record.request,
                 None,
                 Some(Version::HTTP_11),
+                Uri::from_static("https://example.com/"),
                 Ok(response),
                 enabled_peer_capture(),
                 Vec::new(),
@@ -10818,6 +10819,7 @@ mod tests {
             record.request,
             None,
             Some(Version::HTTP_11),
+            Uri::from_static("https://example.com/"),
             Err(error),
             enabled_peer_capture(),
             Vec::new(),
@@ -10935,9 +10937,9 @@ mod tests {
 
         // The chain has to add something the top-level message does not, or the
         // operator is back to guessing why the upstream refused them.
-        let described = super::describe_upstream_error(&error);
+        let described = super::describe_upstream_error(error, "https://127.0.0.1:1/");
         assert!(
-            described.len() > error.to_string().len(),
+            described.contains("(os error"),
             "error chain added nothing: {described}"
         );
     }

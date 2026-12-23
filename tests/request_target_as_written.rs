@@ -490,3 +490,115 @@ async fn an_edited_intercept_sends_the_target_as_written() {
     }
     assert_eq!(*seen.lock().unwrap(), lines(TARGETS));
 }
+
+// The HTTP client's error quotes its own reading of the URL, in which the dot
+// segments are gone: a person took it for what was sent.
+#[tokio::test]
+async fn what_is_said_of_a_failed_request_names_the_target_as_written() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    let host = addr.to_string();
+    let (state, proxy) = start_proxy("target-failed").await;
+    let session = state.session().await;
+    for path in ["/p/a/../b/x", "/p/%2e%2e/.%2e/x", "/q'/x"] {
+        let target = format!("{path}?s='1'&f=../y");
+        let request = get(&host, &target);
+        let mut said = Vec::new();
+
+        let replayed = send_replay_request(state.clone(), request.clone(), None, None, None).await;
+        said.push(("Replay", replayed.unwrap_err().to_string()));
+
+        let mut template = request.clone();
+        template.path = "/$payload$".into();
+        let attack = start_attack(
+            state.clone(),
+            session.clone(),
+            template,
+            vec![target[1..].to_string()],
+            None,
+            None,
+            None,
+            FuzzerAttackOptions {
+                attack_type: FuzzerAttackType::BatteringRam,
+                url_encode: false,
+                concurrency: 1,
+                delay: None,
+                stop_match: None,
+                by_agent: false,
+            },
+        )
+        .await
+        .unwrap();
+        let mut attack = session.fuzzer.get(attack.id).await.unwrap();
+        while attack.running {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            attack = session.fuzzer.get(attack.id).await.unwrap();
+        }
+        said.push(("Fuzzer", attack.results[0].note.clone().unwrap()));
+
+        let definition = SequenceDefinition {
+            id: Uuid::new_v4(),
+            name: "failed".into(),
+            steps: vec![SequenceStep {
+                id: Uuid::new_v4(),
+                label: "failed".into(),
+                request,
+                source_transaction_id: None,
+                http_version: None,
+                target: None,
+                request_text: None,
+                request_parse_error: None,
+                extractions: Vec::new(),
+            }],
+        };
+        let run = run_sequence(state.clone(), session.clone(), definition, None, None)
+            .await
+            .unwrap();
+        said.push(("Sequence", run.step_results[0].error.clone().unwrap()));
+
+        let answer = through_proxy(
+            proxy,
+            format!(
+                "GET http://{host}{target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        said.push(("the proxy's answer", answer));
+
+        let rows = session.store.snapshot(Some(4)).await;
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            assert_eq!(row.path, target);
+            said.push(("the row", row.notes.join(" ")));
+        }
+        for (who, text) in &said {
+            assert!(
+                text.contains(&format!("http://{host}{target}")),
+                "{who}: {text}"
+            );
+            assert!(text.contains("(os error"), "{who} gives no reason: {text}");
+        }
+
+        // The log names where it went, and leaves what the query holds out.
+        let log = session.event_log.list(Some(20)).await;
+        let failed: Vec<_> = log
+            .iter()
+            .filter(|entry| entry.title == "Upstream request failed")
+            .take(4)
+            .collect();
+        assert_eq!(failed.len(), 4);
+        for entry in failed {
+            let text = &entry.message;
+            assert!(
+                text.contains(&format!("http://{host}{path}?…")),
+                "log: {text}"
+            );
+            assert!(
+                !text.contains("s='1'") && !text.contains("f=../y"),
+                "log: {text}"
+            );
+            assert!(text.contains("(os error"), "log: {text}");
+        }
+    }
+}
