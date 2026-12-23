@@ -4901,6 +4901,7 @@ body.pane-resizing-y {
   font-size: var(--font-xs);
   padding: 4px 6px;
 }
+.sequence-step-card .step-note button,
 .sequence-step-card .step-header button {
   background: none;
   border: none;
@@ -4908,6 +4909,7 @@ body.pane-resizing-y {
   cursor: pointer;
   font-size: 1rem;
 }
+.sequence-step-card .step-note button:hover,
 .sequence-step-card .step-header .step-remove:hover {
   color: var(--danger);
 }
@@ -4946,6 +4948,21 @@ body.pane-resizing-y {
   color: var(--danger);
   font-size: var(--font-xs);
   overflow-wrap: anywhere;
+}
+.sequence-step-card .step-note {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 6px 0 0;
+  color: var(--text-dim);
+  font-size: var(--font-xs);
+  overflow-wrap: anywhere;
+}
+.sequence-step-card .step-note.hidden {
+  display: none;
+}
+.sequence-step-card .step-unset {
+  color: var(--warning);
 }
 .sequence-step-card .step-extractions-row {
   margin-top: 6px;

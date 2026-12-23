@@ -1,0 +1,97 @@
+// What a step sends that its text does not show, and the line endings the
+// browser's text field drops. Production functions over plain objects.
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
+
+const { withLineEndingsOf } = loadFunctions(["withLineEndingsOf"], {});
+
+test("a text field's line breaks get their endings back", () => {
+  const source = "POST /up HTTP/1.1\nHost: example.com\n\n--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1,2\n3,4\r\n--x--\r\n";
+  const shown = source.replace(/\r\n?/g, "\n");
+  assert.equal(withLineEndingsOf(source, shown), source);
+  // An edit inside a line, a header added above and a line added in the body.
+  assert.equal(withLineEndingsOf(source, shown.replace("1,2", "9,9")), source.replace("1,2", "9,9"));
+  assert.equal(withLineEndingsOf(source, shown.replace("Host: example.com\n", "Host: example.com\nX-A: 1\n")),
+    source.replace("Host: example.com\n", "Host: example.com\nX-A: 1\n"));
+  assert.equal(withLineEndingsOf(source, shown.replace("--x--", "new\n--x--")), source.replace("--x--", "new\r\n--x--"));
+  assert.equal(withLineEndingsOf(source, shown.replace("\n\n1,2\n3,4", "\n\n1,2")), source.replace("1,2\n3,4", "1,2"));
+  assert.equal(withLineEndingsOf(source, `${shown}more\n`), `${source}more\r\n`);
+  assert.equal(withLineEndingsOf(source, ""), "");
+  assert.equal(withLineEndingsOf("a\nb", "a\nc\nb"), "a\nc\nb");
+});
+
+const field = (value) => ({ value, attributes: {}, setAttribute(name, set) { this.attributes[name] = set; } });
+const note = () => ({ textContent: "", hidden: true, classList: { toggle(_name, on) { this.owner.hidden = on; } } });
+function card(text) {
+  const parts = { ".step-request-text": field(text), ".step-target": note(), ".step-target-text": { textContent: "" }, ".step-unset": note() };
+  for (const part of Object.values(parts)) if (part.classList) part.classList.owner = part;
+  return { parts, querySelector: (selector) => parts[selector] || null, querySelectorAll: () => [] };
+}
+function fixture(steps, texts) {
+  const cards = texts.map(card);
+  const state = { editingSequence: { id: "s", steps } };
+  const context = loadFunctions(["syncSequenceStepFromDom"], {
+    state, URL, document: { getElementById: () => ({ querySelectorAll: () => cards }) },
+    replayHttpVersionFromText: () => "", buildEditableRawRequest: (request) => request.raw,
+    parseEditableRawRequest: (text, request) => ({ ...request, body: text.slice(text.indexOf("\n\n") + 2) }),
+    sequenceRequestErrorMessage: () => "",
+  });
+  return { state, cards, context };
+}
+
+test("a captured multipart body is saved with the line endings it came with", () => {
+  const raw = "POST / HTTP/1.1\nHost: example.com\n\n--x\r\n\r\nv\r\n--x--\r\n";
+  const f = fixture([{ id: "1", label: "", request: { raw }, extractions: [] }], [raw.replace(/\r\n/g, "\n")]);
+  f.context.syncSequenceStepFromDom();
+  assert.equal(f.state.editingSequence.steps[0].request_text, raw);
+  assert.equal(f.state.editingSequence.steps[0].request.body, "--x\r\n\r\nv\r\n--x--\r\n");
+});
+
+test("a step says where it connects when that is not its host", () => {
+  const request = { raw: "GET / HTTP/1.1\nHost: www.example.com", scheme: "https", host: "www.example.com" };
+  const target = { scheme: "https", host: "origin.example.com", port: "443" };
+  const f = fixture([
+    { id: "1", request: { ...request }, target, extractions: [] },
+    { id: "2", request: { ...request }, target: { ...target, host: "www.example.com" }, extractions: [] },
+    { id: "3", request: { ...request }, target: null, extractions: [] },
+  ], [request.raw, request.raw, request.raw]);
+  f.context.renderSequenceStepNotes();
+  assert.equal(f.cards[0].parts[".step-target"].hidden, false);
+  assert.equal(f.cards[0].parts[".step-target-text"].textContent, "Connects to https://origin.example.com");
+  assert.equal(f.cards[1].parts[".step-target"].hidden, true);
+  assert.equal(f.cards[2].parts[".step-target"].hidden, true);
+  // The host is edited away from the target the step was made with.
+  f.state.editingSequence.steps[1].request.host = "staging.example.com";
+  f.context.renderSequenceStepNotes();
+  assert.equal(f.cards[1].parts[".step-target"].hidden, false);
+});
+
+test("a step names the variables that no earlier step sets", () => {
+  const token = { variable_name: "token", source: "response_body", pattern: "t=(.+)" };
+  const f = fixture([
+    { id: "1", request: {}, extractions: [token] },
+    { id: "2", request: {}, extractions: [] },
+    { id: "3", request: {}, extractions: [] },
+  ], ["GET /{{token}} HTTP/1.1", "GET /?a={{tokn}}&b={{ id }}&c={{tokn}} HTTP/1.1", "GET /{{ token }}?q={{7*7}} HTTP/1.1"]);
+  f.context.renderSequenceStepNotes();
+  assert.equal(f.cards[0].parts[".step-unset"].textContent, "No earlier step sets {{token}}");
+  assert.equal(f.cards[1].parts[".step-unset"].textContent, "No earlier step sets {{tokn}}, {{id}}");
+  assert.equal(f.cards[2].parts[".step-unset"].hidden, true);
+});
+
+test("deleting a sequence that has steps asks first", async () => {
+  const deleted = [], asked = [];
+  const { askToDeleteSequence } = loadFunctions(["askToDeleteSequence", "sequenceDisplayName"], {
+    state: { sequenceDefinitions: [{ id: "a", name: "Login", steps: [{}, {}] }, { id: "b", name: "New", steps: [] }] },
+    deleteSequence: async (id) => { deleted.push(id); }, handleSequenceActionError() {},
+    showConfirmDialog: (message, onConfirm) => asked.push([message, onConfirm]),
+  });
+  await askToDeleteSequence("a");
+  assert.deepEqual(deleted, []);
+  assert.match(asked[0][0], /Login/);
+  await asked[0][1]();
+  await askToDeleteSequence("b");
+  assert.deepEqual(deleted, ["a", "b"]);
+  assert.equal(asked.length, 1, "an empty sequence goes at once");
+});

@@ -225,10 +225,10 @@ test('name edit supersedes pending New while list-only completion preserves name
   assert.match(f.list.innerHTML, /data-seq-select="new-1"/); assert.equal(f.saves.length, 0);
 });
 
-test('name edit supersedes pending Run feedback without resetting the field on completion', async () => {
+test('a name edited during a Run stays, and the run still shows how it ended', async () => {
   const f = fixture(); await f.click('runSequenceButton'); await f.finishSave(); assert.equal(f.runs.length, 1);
   f.type('Newer run-era name'); const before = caret(f); await f.finishRun();
-  assert.equal(f.state.sequenceRunResult.id, 'old-run'); assert.equal(f.state.sequenceRunning, false);
+  assert.equal(f.state.sequenceRunResult.id, 'new-run'); assert.equal(f.state.sequenceRunning, false);
   assert.equal(f.state.editingSequence.name, 'Newer run-era name'); sameCaret(f, before);
 });
 

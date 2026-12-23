@@ -34,7 +34,7 @@ function fixture() {
     document, state, escapeHtml: value => String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;'),
     formatTimestamp: String, normalizeSequenceRunResult: () => null, jsonArray: v => Array.isArray(v) ? v : [],
     flushSequenceDraft: () => { saves++; return flush(); }, syncSequenceStepFromDom() {},
-    onClickWithProgress: (btn, fn) => { btn.click = fn; }, deleteSequence: async () => { deletes++; },
+    onClickWithProgress: (btn, fn) => { btn.click = fn; }, askToDeleteSequence: async () => { deletes++; },
     handleSequenceActionError: () => { errors++; },
   });
   c.renderSequencePanel();

@@ -22461,6 +22461,57 @@ function sequenceRequestErrorMessage(step, index, error) {
   return `Step ${index + 1}${label ? ` (${label})` : ""} raw HTTP request: ${error}`;
 }
 
+// A text field gives every line break as LF, and a multipart body needs its
+// CRLFs. Lines the edit left alone keep their endings; a break in an edited
+// part takes the ending of the break after it, or else of the one before.
+function withLineEndingsOf(source, edited) {
+  const endings = source.match(/\r\n?|\n/g) || [];
+  if (!endings.some((ending) => ending !== "\n")) return edited;
+  const before = source.split(/\r\n?|\n/);
+  const after = edited.split(/\r\n?|\n/);
+  const most = Math.min(before.length, after.length);
+  let start = 0;
+  while (start < most && before[start] === after[start]) start += 1;
+  let end = 0;
+  while (end < most - start && before.at(-1 - end) === after.at(-1 - end)) end += 1;
+  const breaks = after.length - 1;
+  const found = Array.from({ length: breaks }, (_, i) => (breaks - i <= end ? endings[endings.length - (breaks - i)]
+    : i < start ? endings[i] : undefined));
+  for (let i = breaks - 2; i >= 0; i -= 1) found[i] ??= found[i + 1];
+  for (let i = 0; i < breaks; i += 1) found[i] ??= found[i - 1] ?? endings.at(-1);
+  return after.map((line, i) => line + (found[i] ?? "")).join("");
+}
+
+function sequenceTargetOrigin(scheme, authority) {
+  try {
+    return new URL(`${scheme}://${authority}`).origin;
+  } catch (_error) {
+    return `${scheme}://${authority}`;
+  }
+}
+
+// What a step's request does not show: a target that is not its host, and
+// variables that will go out as written.
+function renderSequenceStepNotes() {
+  const cards = document.getElementById("sequenceStepsContainer")?.querySelectorAll(".sequence-step-card") || [];
+  const known = new Set();
+  cards.forEach((card, i) => {
+    const step = state.editingSequence?.steps[i];
+    const targetNote = card.querySelector(".step-target");
+    const unsetNote = card.querySelector(".step-unset");
+    if (!step || !targetNote || !unsetNote) return;
+    const { target, request } = step;
+    const origin = target ? sequenceTargetOrigin(target.scheme, `${target.host}:${target.port}`) : "";
+    targetNote.classList.toggle("hidden", !origin || origin === sequenceTargetOrigin(request?.scheme, request?.host));
+    card.querySelector(".step-target-text").textContent = `Connects to ${origin}`;
+    const used = [...(card.querySelector(".step-request-text")?.value || "").matchAll(/\{\{\s*([A-Za-z_][\w.-]*)\s*\}\}/g)];
+    const unset = [...new Set(used.map((match) => match[1]))].filter((name) => !known.has(name));
+    unsetNote.classList.toggle("hidden", !unset.length);
+    unsetNote.textContent = `No earlier step sets ${unset.map((name) => `{{${name}}}`).join(", ")}`;
+    for (const rule of step.extractions || []) known.add(String(rule.variable_name || "").trim());
+  });
+}
+
 function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
   if (!state.editingSequence) return;
   const container = document.getElementById("sequenceStepsContainer");
@@ -22474,12 +22525,14 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
     if (labelInput) step.label = labelInput.value;
     const reqTextarea = card.querySelector(".step-request-text");
     if (reqTextarea) {
-      if (!step.binary_body_blocked) step.request_text = reqTextarea.value;
-      const httpVersion = replayHttpVersionFromText(reqTextarea.value);
+      const text = step.binary_body_blocked ? reqTextarea.value
+        : withLineEndingsOf(step.request_text ?? buildEditableRawRequest(step.request), reqTextarea.value);
+      if (!step.binary_body_blocked) step.request_text = text;
+      const httpVersion = replayHttpVersionFromText(text);
       step.http_version = httpVersion || null;
       try {
         if (step.binary_body_blocked) throw new Error(step.binary_body_blocked);
-        const parsed = parseEditableRawRequest(reqTextarea.value, step.request);
+        const parsed = parseEditableRawRequest(text, step.request);
         parsed.http_version = httpVersion || undefined;
         Object.assign(step.request, parsed);
         delete step.request_parse_error;
@@ -22517,6 +22570,7 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
       if (patternHelp) patternHelp.textContent = guidance.help;
     });
   });
+  renderSequenceStepNotes();
   // Finish syncing every draft before reporting the first invalid request.
   // Focus the live field synchronously; no async completion may steal it later.
   if (firstInvalidRequest) {
@@ -22618,6 +22672,17 @@ async function flushSequenceDraftBeforeExternalSessionReload(options = {}) {
   return !state.sequenceDirty || !state.editingSequence;
 }
 
+async function askToDeleteSequence(id) {
+  const definition = state.sequenceDefinitions.find((def) => def.id === id);
+  const steps = definition?.steps?.length || 0;
+  if (!steps) return deleteSequence(id);
+  showConfirmDialog(
+    `Delete "${sequenceDisplayName(definition.name)}" and its ${steps} step${steps === 1 ? "" : "s"}?`,
+    () => deleteSequence(id).catch(handleSequenceActionError),
+    { title: "Delete sequence" },
+  );
+}
+
 async function deleteSequence(id) {
   const sessionId = currentSequenceSessionId();
   const response = await fetch(sessionWritePath(`/api/sequences/${id}`, sessionId), { method: "DELETE" });
@@ -22655,18 +22720,16 @@ async function runCurrentSequence() {
   const sessionId = currentSequenceSessionId();
   const runGeneration = (state.sequenceRunGeneration || 0) + 1;
   state.sequenceRunGeneration = runGeneration;
+  const ownsRun = () => state.sequenceRunGeneration === runGeneration && isCurrentSequenceSession(sessionId);
   let runDraftVersion = null;
 
   try {
     const saved = await saveCurrentSequence();
-    if (!saved) {
+    if (!ownsRun() || state.selectedSequenceId !== runSequenceId) {
       return;
     }
-    if (
-      state.sequenceRunGeneration !== runGeneration
-      || state.selectedSequenceId !== runSequenceId
-      || !isCurrentSequenceSession(sessionId)
-    ) {
+    if (!saved) {
+      showToast("Not run: the sequence changed while it was saved. Run it again.", "error");
       return;
     }
     runDraftVersion = state.sequenceDraftVersion || 0;
@@ -22683,45 +22746,29 @@ async function runCurrentSequence() {
         expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
       }),
     });
-    if (!isCurrentSequenceRun(runGeneration, runSequenceId, sessionId, runDraftVersion)) {
-      return;
-    }
+    if (!ownsRun()) return;
     if (!response.ok) {
       const errText = await readApiErrorMessage(response, `Sequence failed (${response.status})`);
-      if (!isCurrentSequenceRun(runGeneration, runSequenceId, sessionId, runDraftVersion)) {
-        return;
-      }
-      showToast(`Sequence failed: ${errText}`, "error");
+      if (ownsRun()) showToast(`Sequence failed: ${errText}`, "error");
       return;
     }
     const result = normalizeSequenceRunResult(await response.json());
-    if (!isCurrentSequenceRun(runGeneration, runSequenceId, sessionId, runDraftVersion)) {
-      return;
-    }
-    state.sequenceRunResult = result;
+    if (!ownsRun()) return;
+    // An edit made meanwhile does not hide how the run ended.
+    if (state.selectedSequenceId === runSequenceId) state.sequenceRunResult = result;
     await loadSequences({ sessionId });
     scheduleRefresh();
   } catch (err) {
-    const currentRun = runDraftVersion == null
-      ? state.sequenceRunGeneration === runGeneration
-        && state.selectedSequenceId === runSequenceId
-        && isCurrentSequenceSession(sessionId)
-      : isCurrentSequenceRun(runGeneration, runSequenceId, sessionId, runDraftVersion);
-    if (!currentRun) {
-      return;
-    }
-    showToast(`Sequence error: ${err.message}`, "error");
+    if (ownsRun()) showToast(`Sequence error: ${err.message}`, "error");
   } finally {
-    if (
-      state.sequenceRunGeneration === runGeneration
-      && isCurrentSequenceSession(sessionId)
-    ) {
+    if (ownsRun()) {
       state.sequenceRunning = false;
       // Settling a run releases its shared control even after navigation, but
       // must not replace an editor that now belongs to another draft.
       if (isCurrentSequenceRun(runGeneration, runSequenceId, sessionId, runDraftVersion)) {
         renderSequencePanel();
       } else {
+        renderSequenceRuns();
         syncSequenceRunButton();
       }
     }
@@ -22775,7 +22822,7 @@ function renderSequenceList() {
     });
   });
   listBody.querySelectorAll(".seq-delete").forEach((btn) => {
-    onClickWithProgress(btn, () => deleteSequence(btn.dataset.seqDelete).catch(handleSequenceActionError));
+    onClickWithProgress(btn, () => askToDeleteSequence(btn.dataset.seqDelete).catch(handleSequenceActionError));
   });
 
   if (restoreListFocus && (!document.activeElement || document.activeElement === document.body
@@ -22896,6 +22943,8 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         </div>
         <textarea class="step-request-text"${step.binary_body_blocked ? " readonly" : ""} spellcheck="false" aria-label="Step ${idx + 1} raw HTTP request" aria-invalid="${Boolean(requestError)}" aria-describedby="${requestErrorId}">${escapeHtml(reqText)}</textarea>
         <p class="step-request-error${requestError ? "" : " hidden"}" id="${requestErrorId}">${escapeHtml(requestError)}</p>
+        <p class="step-note step-target hidden"><span class="step-target-text"></span><button type="button" data-clear-target="${idx}" title="Connect to the host instead" aria-label="Connect step ${idx + 1} to its host instead">&times;</button></p>
+        <p class="step-note step-unset hidden"></p>
         <div class="step-extractions-row">
           ${extractionsHtml ? `<details class="step-extractions"${expandedSteps.has(step.id) || focusExtractionStepId === step.id ? " open" : ""}>
           <summary>${step.extractions.length} extraction${step.extractions.length === 1 ? "" : "s"}</summary>
@@ -22905,6 +22954,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         </div>
       </div>`;
     }).join("") || '<p class="empty-copy">No steps yet</p>';
+    renderSequenceStepNotes();
 
     if (!stepsContainer._sequenceDraftSyncWired) {
       stepsContainer._sequenceDraftSyncWired = true;
@@ -22919,6 +22969,13 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
     stepsContainer.querySelectorAll(".step-move").forEach((btn) => {
       btn.addEventListener("click", () => {
         moveSequenceStep(Number(btn.dataset.moveStep), Number(btn.dataset.moveDirection));
+      });
+    });
+    stepsContainer.querySelectorAll("[data-clear-target]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.editingSequence.steps[Number(btn.dataset.clearTarget)].target = null;
+        renderSequenceStepNotes();
+        markSequenceDraftDirty();
       });
     });
     stepsContainer.querySelectorAll(".step-remove").forEach((btn) => {

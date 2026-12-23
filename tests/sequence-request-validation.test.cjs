@@ -182,7 +182,7 @@ test('draft name, later request, label and extraction fields survive invalid pre
   cards[2].rows[0].fields['.ext-source'].value = 'response_header'; cards[2].rows[0].fields['.ext-pattern'].value = 'x-session';
   await f.run(); assert.equal(f.name.value, '  Unsaved name <&>  '); assert.deepEqual(range(f.name), nameRange);
   assert.equal(f.state.editingSequence.name, f.name.value); assert.equal(f.cards()[2], cards[2]);
-  assert.equal(f.state.editingSequence.steps[2].request_text, cards[2].request.value);
+  assert.equal(f.state.editingSequence.steps[2].request_text, cards[2].request.value.replace('\n', '\r\n'), 'the line ending the step came with');
   assert.equal(f.state.editingSequence.steps[2].label, 'Later label');
   assert.equal(f.state.editingSequence.steps[2].extractions[0].source, 'response_header');
   assert.equal(f.state.editingSequence.steps[2].extractions[0].pattern, 'x-session'); assert.equal(f.requests.length, 0);
@@ -213,13 +213,13 @@ test('shown errors update safely after label/request edits and render as escaped
   f.c.renderSequencePanel(); const html = f.container.markup;
   assert.match(html, /Step 2 \(&lt;b&gt;&quot;new&quot; &amp; label&lt;\/b&gt;\)/); assert.doesNotMatch(html, /<b>"new"/);
 });
-for (const failure of ['save', 'run']) test(`stale async ${failure} failure never focuses an old invalid field`, async () => {
+for (const failure of ['save', 'run']) test(`stale async ${failure} failure is told and never focuses an old invalid field`, async () => {
   const f = fixture({ invalid: [] }); await f.run();
   if (failure === 'run') await f.finishSave();
   f.state.selectedSequenceId = 'other'; f.state.editingSequence = { id: 'other', name: 'Other', steps: [] };
   f.c.renderSequencePanel(); f.name.focus(); const writes = f.container.writes;
   f.requests.at(-1).reject(new Error('Synthetic obsolete failure')); await Promise.allSettled(f.promises);
-  assert.equal(f.document.activeElement, f.name); assert.equal(f.container.writes, writes); assert.equal(f.notices.length, 0);
+  assert.equal(f.document.activeElement, f.name); assert.equal(f.container.writes, writes); assert.match(f.notices.join(), /Synthetic obsolete failure/);
 });
 test('visible validation has wrapping error styling and a non-color-only description', () => {
   const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
