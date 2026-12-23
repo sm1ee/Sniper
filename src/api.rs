@@ -1762,8 +1762,7 @@ fn validate_editable_request_host_with(
 }
 
 /// `lenient` keeps every structural check but the URI parse. A persisted replay
-/// draft is work in progress — a placeholder like `<VICTIM_ID>` is exactly what an
-/// operator types before filling it in, and it is not a valid URI yet. Requiring
+/// draft is work in progress, and what it holds may be no target yet. Requiring
 /// it to parse at *persist* time rejected the whole workspace over one unsent
 /// draft, which wedged every other tab and every later edit. The parse still runs
 /// at send time (`validate_runnable_editable_request`), where an unfinished path
@@ -13709,25 +13708,28 @@ mod tests {
     // to be read from the bound address. Reading it from the advertised one reported
     // "local" for 0.0.0.0 — the one bind that is actually reachable.
     // A replay tab is a draft: an operator seeds it from a capture and edits the
-    // path, often leaving a placeholder like <VICTIM_ID> in place mid-edit. That is
-    // not a valid URI, but persisting it must not reject the whole workspace — one
-    // such tab used to wedge every other tab and every later save. The strict parse
-    // still runs at send time.
+    // path, and persisting what is not a target yet must not reject the whole
+    // workspace — one such tab used to wedge every other tab and every later save.
+    // The strict parse still runs at send time.
     #[test]
-    fn a_draft_replay_path_with_a_placeholder_persists_but_will_not_send() {
-        let mut request = test_editable_request("/user/info_v2.json?id=<VICTIM_ID>");
+    fn a_draft_replay_path_that_is_no_target_persists_but_will_not_send() {
+        let mut request = test_editable_request("/user/info_v2.json?id=VICTIM ID");
         request.host = "app.example.com".to_string();
 
         // Persisted as a draft: allowed.
         assert!(
             super::validate_workspace_draft_request(&request).is_ok(),
-            "a draft path with a placeholder must persist"
+            "a draft path that is no target must persist"
         );
 
         // Sent for real: rejected, with the path named.
         let send_error = super::validate_runnable_editable_request(&request)
             .expect_err("an unfinished path must not be sendable");
         assert!(send_error.contains("invalid request path"), "{send_error}");
+
+        // `<` and `"` are what a test for script injection is made of.
+        request.path = "/user/info_v2.json?id=\"<b>".to_string();
+        assert_eq!(super::validate_runnable_editable_request(&request), Ok(()));
     }
 
     // The same lesson as the placeholder path above, for the body. Seeding a

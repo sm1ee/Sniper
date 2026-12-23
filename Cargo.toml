@@ -78,6 +78,8 @@ embed-resource = "3.0"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Environment", "Win32_Security", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_WindowsAndMessaging"] }
 
-# Keep raw proxy request targets out of WHATWG URL normalization.
+# Keep raw proxy request targets out of WHATWG URL normalization, and let one
+# hold the `"`, `<` and `>` that a client writes. vendor/README.md has the changes.
 [patch.crates-io]
+http = { path = "vendor/http" }
 reqwest = { path = "vendor/reqwest" }

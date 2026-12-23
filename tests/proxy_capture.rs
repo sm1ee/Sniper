@@ -362,10 +362,7 @@ async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
     // Straight to the proxy, then in a tunnel.
-    for (tunnel, target) in [
-        (false, format!("http://{upstream_addr}")),
-        (true, String::new()),
-    ] {
+    for tunnel in [false, true] {
         let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
         if tunnel {
             let connect =
@@ -374,7 +371,10 @@ async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
             let read = stream.read(&mut [0_u8; 1024]).await.unwrap();
             assert!(read > 0);
         }
-        let request = format!("GET {target}/?q=<script> HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
+        // No host has a `|`.
+        let request = format!(
+            "GET http://{upstream_addr}|/?q=script HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n"
+        );
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut received = Vec::new();
         let _ = stream.read_to_end(&mut received).await;
@@ -396,7 +396,7 @@ async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
         let named = entries[0].message.contains(&format!("to {upstream_addr}"));
         assert_eq!(named, tunnel, "{}", entries[0].message);
         for entry in entries {
-            assert!(entry.message.contains("%3C"), "{}", entry.message);
+            assert!(entry.message.contains("%XX"), "{}", entry.message);
             assert!(
                 entry.message.contains("from 127.0.0.1"),
                 "{}",

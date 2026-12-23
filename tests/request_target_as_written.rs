@@ -1,0 +1,492 @@
+//! The target of a request reaches the server byte for byte, whoever wrote it:
+//! a person in Replay, a payload, a sequence, or a client of the proxy. A path
+//! traversal test is made of the dot segments that a URL parser takes out.
+
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::body::Body;
+use http::{Request, Response};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder,
+};
+use rcgen::generate_simple_self_signed;
+use rustls::{
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    ServerConfig,
+};
+use sniper::{
+    config::AppConfig,
+    fuzzer::{start_attack, FuzzerAttackOptions, FuzzerAttackType},
+    model::{EditableRequest, HeaderRecord, RequestTargetOverride},
+    proxy::{send_replay_request, serve_proxy},
+    runtime::RuntimeSettingsUpdate,
+    sequence::{run_sequence, SequenceDefinition, SequenceStep},
+    state::AppState,
+    upstream_proxy::UpstreamProxy,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use tokio_rustls::TlsAcceptor;
+use uuid::Uuid;
+
+type Seen = Arc<Mutex<Vec<String>>>;
+
+/// Targets that a URL parser changes, or that only look as if it would.
+const TARGETS: &[&str] = &[
+    "/p/a/../b/%2e%2e/c/x",
+    "/icons/.%2e/%2e%2e/etc/passwd",
+    "/./a/%2E%2e/b",
+    "/a\\..\\b",
+    "/a/..%2f..;/%252e%252e/x",
+    "//a///b",
+    "/q?file=../../x&s='1'&t=%27",
+    "/q?a={b}|c^d`e`&[f]=%zz",
+    // curl sends these as they are typed.
+    "/q?a=\"b\"&c=<d>",
+    "/<b>\"c\"`d`/{e}",
+];
+
+/// An origin that keeps the request line of each request, and answers.
+async fn origin() -> (SocketAddr, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Seen::default();
+    let kept = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read_u8().await {
+                        Ok(byte) => head.push(byte),
+                        Err(_) => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let line = head.lines().next().unwrap().to_string();
+                kept.lock().unwrap().push(line);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// The same over HTTP/2 without TLS: it keeps `:path`.
+async fn h2_origin() -> (SocketAddr, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Seen::default();
+    let kept = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let target = request.uri().path_and_query().unwrap().to_string();
+                    kept.lock().unwrap().push(target);
+                    async { Ok::<_, Infallible>(Response::new(Body::from("ok"))) }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// An origin over TLS that offers `alpn`: it keeps the version and the target.
+async fn tls_origin(alpn: &[&str]) -> (SocketAddr, Seen) {
+    let certificate = generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let mut config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(certificate.cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                    certificate.key_pair.serialize_der(),
+                )),
+            )
+            .unwrap();
+    config.alpn_protocols = alpn.iter().map(|name| name.as_bytes().to_vec()).collect();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Seen::default();
+    let kept = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, kept) = (acceptor.clone(), kept.clone());
+            tokio::spawn(async move {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let target = request.uri().path_and_query().unwrap();
+                    let line = format!("{:?} {target}", request.version());
+                    kept.lock().unwrap().push(line);
+                    async { Ok::<_, Infallible>(Response::new(Body::from("ok"))) }
+                });
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+async fn start_proxy(name: &str) -> (Arc<AppState>, SocketAddr) {
+    let config = AppConfig {
+        proxy_addr: "127.0.0.1:0".parse().unwrap(),
+        ui_addr: "127.0.0.1:0".parse().unwrap(),
+        max_entries: 200,
+        max_transaction_entries: 200,
+        body_preview_bytes: 4096,
+        data_dir: std::env::temp_dir().join(format!("sniper-test-{name}-{}", Uuid::new_v4())),
+    };
+    let state = Arc::new(AppState::new(config).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy_state = state.clone();
+    tokio::spawn(async move {
+        let _ = serve_proxy(listener, proxy_state).await;
+    });
+    (state, address)
+}
+
+fn get(host: &str, path: &str) -> EditableRequest {
+    EditableRequest {
+        scheme: "http".into(),
+        host: host.into(),
+        method: "GET".into(),
+        path: path.into(),
+        headers: vec![HeaderRecord {
+            name: "Host".into(),
+            value: host.into(),
+        }],
+        body: String::new(),
+        body_encoding: Default::default(),
+        preview_truncated: false,
+    }
+}
+
+fn lines(targets: &[&str]) -> Vec<String> {
+    targets
+        .iter()
+        .map(|target| format!("GET {target} HTTP/1.1"))
+        .collect()
+}
+
+/// What each send came to: a target Sniper refused is said so, and not lost.
+async fn replay_all(
+    state: &Arc<AppState>,
+    host: &str,
+    targets: &[&str],
+    version: Option<&str>,
+) -> Vec<String> {
+    let mut refused = Vec::new();
+    for target in targets {
+        let sent = send_replay_request(
+            state.clone(),
+            get(host, target),
+            None,
+            None,
+            version.map(str::to_string),
+        )
+        .await;
+        match sent {
+            Ok(record) => assert_eq!(record.path, *target, "the row says another target"),
+            Err(error) => refused.push(format!("{target}: {error}")),
+        }
+    }
+    refused
+}
+
+#[tokio::test]
+async fn replay_sends_the_target_as_written() {
+    let (addr, seen) = origin().await;
+    let (state, _) = start_proxy("target-replay").await;
+    let refused = replay_all(&state, &addr.to_string(), TARGETS, None).await;
+    assert_eq!(refused, [] as [String; 0]);
+    assert_eq!(*seen.lock().unwrap(), lines(TARGETS));
+}
+
+#[tokio::test]
+async fn replay_over_http2_sends_the_target_as_written() {
+    let (addr, seen) = h2_origin().await;
+    let (state, _) = start_proxy("target-replay-h2").await;
+    let refused = replay_all(&state, &addr.to_string(), TARGETS, Some("HTTP/2")).await;
+    assert_eq!(refused, [] as [String; 0]);
+    assert_eq!(*seen.lock().unwrap(), TARGETS);
+}
+
+// Over TLS the server picks the version, and a target override changes where the
+// connection goes. Neither has a say in the target.
+#[tokio::test]
+async fn replay_over_tls_and_to_another_place_sends_the_target_as_written() {
+    for (alpn, version) in [
+        (&["h2", "http/1.1"][..], "HTTP/2.0"),
+        (&["http/1.1"][..], "HTTP/1.1"),
+    ] {
+        let (addr, seen) = tls_origin(alpn).await;
+        let (state, _) = start_proxy("target-replay-tls").await;
+        let runtime = &state.session().await.runtime;
+        runtime
+            .update(RuntimeSettingsUpdate {
+                upstream_insecure: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for target in TARGETS {
+            for host in [addr.to_string(), "example.com".to_string()] {
+                let mut request = get(&host, target);
+                request.scheme = "https".into();
+                let elsewhere = (host == "example.com").then(|| RequestTargetOverride {
+                    scheme: "https".into(),
+                    host: "127.0.0.1".into(),
+                    port: addr.port().to_string(),
+                });
+                send_replay_request(state.clone(), request, elsewhere, None, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        let wanted: Vec<_> = TARGETS
+            .iter()
+            .flat_map(|target| vec![format!("{version} {target}"); 2])
+            .collect();
+        assert_eq!(*seen.lock().unwrap(), wanted);
+    }
+}
+
+#[tokio::test]
+async fn replay_through_a_chain_sends_the_target_as_written() {
+    // The chain is the origin: it keeps the line it was asked with.
+    let (addr, seen) = origin().await;
+    let (state, _) = start_proxy("target-replay-chain").await;
+    state
+        .session()
+        .await
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            upstream_proxy: Some(UpstreamProxy {
+                enabled: true,
+                url: format!("http://{addr}"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let refused = replay_all(&state, "example.com", TARGETS, None).await;
+    assert_eq!(refused, [] as [String; 0]);
+    let wanted: Vec<_> = TARGETS
+        .iter()
+        .map(|target| format!("GET http://example.com{target} HTTP/1.1"))
+        .collect();
+    assert_eq!(*seen.lock().unwrap(), wanted);
+}
+
+#[tokio::test]
+async fn an_attack_sends_its_payload_as_written() {
+    let (addr, seen) = origin().await;
+    let (state, _) = start_proxy("target-fuzzer").await;
+    let session = state.session().await;
+    start_attack(
+        state.clone(),
+        session.clone(),
+        get(&addr.to_string(), "/a/../$payload$"),
+        TARGETS
+            .iter()
+            .map(|target| target[1..].to_string())
+            .collect(),
+        None,
+        None,
+        None,
+        FuzzerAttackOptions {
+            attack_type: FuzzerAttackType::BatteringRam,
+            url_encode: false,
+            concurrency: 1,
+            delay: None,
+            stop_match: None,
+            by_agent: false,
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 0..500 {
+        if seen.lock().unwrap().len() == TARGETS.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let wanted: Vec<_> = TARGETS
+        .iter()
+        .map(|target| format!("GET /a/..{target} HTTP/1.1"))
+        .collect();
+    assert_eq!(*seen.lock().unwrap(), wanted);
+}
+
+#[tokio::test]
+async fn a_sequence_sends_its_targets_as_written() {
+    let (addr, seen) = origin().await;
+    let (state, _) = start_proxy("target-sequence").await;
+    let session = state.session().await;
+    let steps = TARGETS
+        .iter()
+        .map(|target| SequenceStep {
+            id: Uuid::new_v4(),
+            label: target.to_string(),
+            request: get(&addr.to_string(), target),
+            source_transaction_id: None,
+            http_version: None,
+            target: None,
+            request_text: None,
+            request_parse_error: None,
+            extractions: Vec::new(),
+        })
+        .collect();
+    let definition = SequenceDefinition {
+        id: Uuid::new_v4(),
+        name: "targets".into(),
+        steps,
+    };
+    let run = run_sequence(state.clone(), session, definition, None, None)
+        .await
+        .unwrap();
+    let errors: Vec<_> = run
+        .step_results
+        .iter()
+        .filter_map(|step| step.error.clone())
+        .collect();
+    assert_eq!(errors, [] as [String; 0]);
+    assert_eq!(*seen.lock().unwrap(), lines(TARGETS));
+}
+
+/// Sends raw bytes to the proxy and reads its answer to the end.
+async fn through_proxy(proxy: SocketAddr, request: String) -> String {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test]
+async fn the_proxy_relays_the_target_as_written() {
+    let (addr, seen) = origin().await;
+    let (_state, proxy) = start_proxy("target-relay").await;
+    for target in TARGETS {
+        let answer = through_proxy(
+            proxy,
+            format!(
+                "GET http://{addr}{target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{target}: {answer}");
+    }
+    // In a tunnel the target has no host in it.
+    for target in TARGETS {
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        stream
+            .write_all(format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        stream
+            .write_all(
+                format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{target}: {answer}");
+    }
+    let mut wanted = lines(TARGETS);
+    wanted.extend(lines(TARGETS));
+    assert_eq!(*seen.lock().unwrap(), wanted);
+}
+
+#[tokio::test]
+async fn an_edited_intercept_sends_the_target_as_written() {
+    let (addr, seen) = origin().await;
+    let (state, proxy) = start_proxy("target-held").await;
+    let session = state.session().await;
+    session
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for target in TARGETS {
+        let client = tokio::spawn(through_proxy(
+            proxy,
+            format!("GET http://{addr}/held HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        ));
+        let mut held = Vec::new();
+        for _ in 0..500 {
+            held = session.intercepts.list().await;
+            if !held.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let held = held.first().expect("the request is held");
+        let mut request = session.intercepts.get(held.id).await.unwrap().request;
+        request.path = (*target).into();
+        session
+            .intercepts
+            .forward(held.id, request, true)
+            .await
+            .unwrap();
+        for _ in 0..500 {
+            let answers = session.response_intercepts.list().await;
+            if let Some(answer) = answers.first() {
+                let held = session.response_intercepts.get(answer.id).await.unwrap();
+                session
+                    .response_intercepts
+                    .forward(answer.id, held.response, false)
+                    .await
+                    .unwrap();
+                break;
+            }
+            if client.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let answer = client.await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{target}: {answer}");
+    }
+    assert_eq!(*seen.lock().unwrap(), lines(TARGETS));
+}

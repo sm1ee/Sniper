@@ -618,7 +618,7 @@ async fn log_unread_request(session: &SessionContext, error: &hyper::Error, whos
     let mut message =
         format!("Sniper could not read a request {whose} and sent nothing on: {error}.");
     if message.contains("URI") && !error.is_parse_too_large() {
-        message += " In a URL, write < > \" ` as %3C %3E %22 %60.";
+        message += " Its host is no name or address, or it has bytes that are not UTF-8: write those as %XX.";
     }
     session
         .event_log

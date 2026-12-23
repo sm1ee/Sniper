@@ -2734,6 +2734,76 @@ mod tests {
         panic!("the scan did not finish");
     }
 
+    // A traversal test is made of the dot segments that a URL parser takes
+    // out: a scan that loses them finds nothing and says that it looked.
+    #[tokio::test]
+    async fn a_template_path_goes_out_with_its_dot_segments() {
+        const PATHS: &str = "id: example-paths\ninfo:\n  severity: high\nhttp:\n  - method: GET\n    path:\n      - '{{BaseURL}}/icons/.%2e/%2e%2e/etc/passwd'\n      - '{{RootURL}}/a/../..;/%252e/b?f=../x'\n      - \"{{BaseURL}}/q?s='1'&t=%27\"\n      - '{{BaseURL}}/a\\..\\b'\n    matchers:\n      - type: word\n        words: ['never there']\n";
+        const RAW: &str = "id: example-raw\ninfo:\n  severity: high\nhttp:\n  - raw:\n      - |\n        GET /p/a/../b/%2e%2e/c/x?s='1' HTTP/1.1\n        Host: {{Hostname}}\n\n    matchers:\n      - type: word\n        words: ['never there']\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let kept = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kept = Arc::clone(&kept);
+                tokio::spawn(async move {
+                    loop {
+                        let mut head = Vec::new();
+                        while !head.ends_with(b"\r\n\r\n") {
+                            match stream.read_u8().await {
+                                Ok(byte) => head.push(byte),
+                                Err(_) => return,
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&head).into_owned();
+                        kept.lock()
+                            .unwrap()
+                            .push(head.lines().next().unwrap().to_string());
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+        let state = scan_state_with("dot-segments", &[], &[("paths", PATHS), ("raw", RAW)]).await;
+        let session = state.session().await;
+        let started = start(
+            State(state.clone()),
+            Json(request(
+                session.id(),
+                serde_json::json!({
+                    "targets": [format!("http://{address}")],
+                    "filter": {"search": "example-"},
+                    "acknowledged": true,
+                    "rate": 50,
+                }),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        finished(
+            &state,
+            serde_json::from_value(started["id"].clone()).unwrap(),
+        )
+        .await;
+        server.abort();
+        let mut seen = seen.lock().unwrap().clone();
+        seen.sort();
+        let mut wanted = [
+            "GET /icons/.%2e/%2e%2e/etc/passwd HTTP/1.1",
+            "GET /a/../..;/%252e/b?f=../x HTTP/1.1",
+            "GET /q?s='1'&t=%27 HTTP/1.1",
+            "GET /a\\..\\b HTTP/1.1",
+            "GET /p/a/../b/%2e%2e/c/x?s='1' HTTP/1.1",
+        ];
+        wanted.sort();
+        assert_eq!(seen, wanted);
+    }
+
     #[tokio::test]
     async fn a_scan_sends_only_to_its_target_and_keeps_only_matches() {
         let (other, other_log, other_server) = site(1, false).await;

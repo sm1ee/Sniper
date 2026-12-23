@@ -55,3 +55,25 @@ Unrelated reqwest clients keep upstream behavior.
    against rebuilt binaries. The latter covers running-instance HTTP, HTTPS
    MITM, Replay, capture/wire equality, request bodies/headers, redirects and
    authenticated HTTP/SOCKS chains with bypass. No system trust is changed.
+
+# http request-target patch
+
+Sniper vendors the crates.io `http` **1.4.0** source package because its
+`PathAndQuery` refuses bytes that clients send and servers read: `<`, `>` and a
+backtick in a path, and `"`, `<` and `>` in a query. curl sends them as they are
+typed, so the proxy answered such a request with 400, and Replay refused it.
+`httparse`, which reads the request line, accepts every one of them.
+
+- Registry package: https://crates.io/crates/http/1.4.0
+- Upstream repository: https://github.com/hyperium/http
+- Original `.crate` SHA-256:
+  `e3ba2a386d7f85a81f119ad7498ebe444d2e22c2af0b86b069416ace48b3311a`
+- `.cargo_vcs_info.json`, licenses, README and `Cargo.toml.orig` are retained.
+
+Only the two byte ranges in `src/uri/path.rs` differ from the published source,
+marked with `Sniper:`. In `Cargo.toml` the test targets and dev-dependencies are
+left out, as the package's `tests/` is not here. Controls, spaces and fragments
+are refused as before, and the authority parser is unchanged.
+
+To update, replace the source from the new registry archive, apply the two ranges
+again, and run `cargo test --test request_target_as_written`.
