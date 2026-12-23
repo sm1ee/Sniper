@@ -177,7 +177,13 @@ async fn a_filter_value_that_does_not_exist_is_refused_with_those_that_do() {
     let ask = |endpoint: &'static str, field: &'static str, value: &'static str| {
         let request = client
             .get(format!("{api}/api/{endpoint}"))
-            .query(&[(field, value), ("value", "x")]);
+            .query(&[(field, value)])
+            // The search needs a value; the map takes no field it does not know.
+            .query(if endpoint.starts_with("trans") {
+                &[("value", "x")][..]
+            } else {
+                &[]
+            });
         async move {
             let response = request.send().await.unwrap();
             (response.status().as_u16(), response.text().await.unwrap())
@@ -193,14 +199,9 @@ async fn a_filter_value_that_does_not_exist_is_refused_with_those_that_do() {
         ("status", "99", "100 to 599", "100"),
         ("status_range", "forbidden", "4xx", "4xx"),
         ("status_range", "403", "200-299", "200-299"),
-        (
-            "status_classes",
-            "success,4xx",
-            classes,
-            "success,client_error",
-        ),
-        ("mime_types", "xml", types, "JSON,other"),
-        ("color_tags", "pink", colors, "red,blue"),
+        ("status_classes", "success,4xx", classes, classes),
+        ("mime_types", "xml", types, types),
+        ("color_tags", "pink", colors, colors),
         ("finding_color", "pink", colors, "severity"),
     ] {
         for endpoint in history {
@@ -226,6 +227,11 @@ async fn a_filter_value_that_does_not_exist_is_refused_with_those_that_do() {
         let response = map.send().await.unwrap();
         assert_eq!(response.status(), 400, "{field}={wrong}");
         assert!(response.text().await.unwrap().contains(takes), "{field}");
+        // All of the values, and a group with nothing chosen.
+        for right in [takes, ""] {
+            let (status, answer) = ask("target/service-map", field, right).await;
+            assert_eq!(status, 200, "{field}={right}: {answer}");
+        }
     }
     server.abort();
     drop(state);
