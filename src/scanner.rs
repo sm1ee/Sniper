@@ -753,6 +753,16 @@ fn is_binary_body(msg: &MessageRecord) -> bool {
     msg.body_encoding == BodyEncoding::Base64
 }
 
+/// Whether a type, in lowercase and without its parameters, is one of text.
+pub(crate) fn is_text_mime(essence: &str) -> bool {
+    (essence.starts_with("text/")
+        || essence.ends_with("/xml")
+        || essence.ends_with("+xml")
+        || essence.contains("json")
+        || essence.contains("javascript"))
+        && !crate::model::is_binary_body_content_type(Some(essence))
+}
+
 /// A text answer that is kept as Base64 because it is not UTF-8, such as a
 /// page in EUC-KR, as text: its bytes read lossily, as the Service Map reads
 /// them. Every rule looks for ASCII, which those encodings keep. None for a
@@ -764,16 +774,11 @@ fn non_utf8_text_response(response: &MessageRecord) -> Option<MessageRecord> {
         return None;
     }
     let essence = response_mime_essence(response);
-    let text = essence.starts_with("text/")
-        || essence.ends_with("/xml")
-        || essence.ends_with("+xml")
-        || essence.contains("json")
-        || essence.contains("javascript");
     let compressed = !response.content_decoded
         && response
             .header_value("content-encoding")
             .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"));
-    if !text || compressed || crate::model::is_binary_body_content_type(Some(&essence)) {
+    if compressed || !is_text_mime(&essence) {
         return None;
     }
     let mut text = response.clone();
