@@ -4,10 +4,11 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
+// As the server lists them: the one that came last is first.
 const callbacks = [
-  { id: "a", received_at: "2026-12-23T04:00:00Z", protocol: "http", remote_addr: "192.0.2.10:9", correlation_id: "k" },
-  { id: "b", received_at: "2026-12-23T04:00:01.500Z", protocol: "dns", remote_addr: "192.0.2.9:53", correlation_id: "k" },
   { id: "c", received_at: "2026-12-23T04:00:01.500Z", protocol: "dns", remote_addr: "192.0.2.9:53", correlation_id: "c" },
+  { id: "b", received_at: "2026-12-23T04:00:01.500Z", protocol: "dns", remote_addr: "192.0.2.9:53", correlation_id: "k" },
+  { id: "a", received_at: "2026-12-23T04:00:00Z", protocol: "http", remote_addr: "192.0.2.10:9", correlation_id: "k" },
 ];
 const table = (sort) => loadFunctions(["sortedOastCallbacks", "toggleOastSort"], {
   state: { oastCallbacks: callbacks, oastSort: sort }, renderOastCallbacks: () => {},

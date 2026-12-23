@@ -16,12 +16,12 @@ test("the choice goes from one window to another", () => {
 });
 
 test("a choice made in a browser with v0.4.10 is taken over once", () => {
-  const run = (kept) => {
+  const run = (kept, uiSettingsLoadState = "loaded") => {
     const store = new Map(kept === undefined ? [] : [["sniper_auto_content_length", kept]]);
     let saves = 0;
     const box = { checked: true };
     const c = loadFunctions(["takeOverAutoContentLength"], {
-      state: { autoContentLength: true }, els: { proxySettingAutoContentLength: box }, scheduleUiSettingsSave: () => { saves += 1; },
+      state: { autoContentLength: true }, uiSettingsLoadState, els: { proxySettingAutoContentLength: box }, scheduleUiSettingsSave: () => { saves += 1; },
       localStorage: { getItem: (key) => store.get(key) ?? null, removeItem: (key) => store.delete(key) },
     });
     c.takeOverAutoContentLength();
@@ -30,4 +30,5 @@ test("a choice made in a browser with v0.4.10 is taken over once", () => {
   assert.deepEqual(run("false"), [false, false, 1, 0]);
   assert.deepEqual(run("true"), [true, true, 0, 0]);
   assert.deepEqual(run(undefined), [true, true, 0, 0]);
+  assert.deepEqual(run("false", "failed"), [true, true, 0, 1], "settings that did not load cannot be saved: it waits for the next start");
 });

@@ -118,7 +118,8 @@ const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   hour: "2-digit",
   minute: "2-digit",
   second: "2-digit",
-  hour12: false,
+  // Not hour12: false, which older browsers take to write midnight as 24.
+  hourCycle: "h23",
 });
 const HISTORY_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const HTTP_HISTORY_PAGE_SIZE = 5000;
@@ -14314,11 +14315,9 @@ function sortedOastCallbacks() {
   const { key, direction } = state.oastSort;
   const value = (cb) => key === "received_at" ? Date.parse(cb.received_at) : cb[key];
   const compare = (a, b) => key === "received_at" ? a - b : String(a).localeCompare(String(b), undefined, { numeric: true });
-  const sorted = state.oastCallbacks
-    .map((cb, index) => ({ cb, index }))
-    .sort((a, b) => compare(value(a.cb), value(b.cb)) || a.index - b.index)
-    .map(({ cb }) => cb);
-  return direction === "desc" ? sorted.reverse() : sorted;
+  // The server's list has the newest first, and equal ones stay in its order.
+  const sorted = [...state.oastCallbacks].sort((a, b) => compare(value(b), value(a)));
+  return direction === "desc" ? sorted : sorted.reverse();
 }
 
 function toggleOastSort(key) {
@@ -15961,7 +15960,7 @@ function mountServiceMapPacketViewer(container, { packet, row, isCurrent }) {
     const message = packet[side]?.message, raw = buildPacketMessagePresentation(message, side);
     const mode = side === "response" ? shownResponseView(modes.response, message?.body) : modes[side];
     let text = raw.text;
-    if (mode === "pretty" && message?.body.available && message.body.body_encoding === "utf8") text = prettyFormat(text, message.body);
+    if (mode === "pretty" && message?.body.available) text = prettyFormat(text, message.body);
     else if (mode === "hex") text = message?.body.available ? toHexDumpFromHttpParts(raw.head, message.body) : toHexDump(text);
     const marks = side === "response" && packet.variant === "current" && mode === "raw" && message
       ? packetEvidenceRanges(message, row.technology_observations, raw) : [];
@@ -28369,7 +28368,8 @@ function isUiSettingsLoadSnapshot(snapshot) {
 // Up to v0.4.10 a browser kept this switch for itself.
 function takeOverAutoContentLength() {
   const kept = localStorage.getItem("sniper_auto_content_length");
-  if (kept === null) return;
+  // Nothing can be saved over settings that did not load.
+  if (kept === null || uiSettingsLoadState !== "loaded") return;
   localStorage.removeItem("sniper_auto_content_length");
   if (kept !== "false") return;
   state.autoContentLength = false;
@@ -35812,10 +35812,19 @@ function isHttpPseudoHeaderName(name) {
   return String(name || "").trim().startsWith(":");
 }
 
+// The library percent-encodes some characters that a URL may hold as they are.
+// A server mostly reads both alike, so the copy says so and is not refused.
+function encodedUrlNote(parsed, library, inPath, inQuery = inPath) {
+  const [path, ...query] = (rawPathFromUrlString(parsed.url) || "").split("?");
+  const found = new Set([...(path.match(inPath) || []), ...(query.join("?").match(inQuery) || [])]);
+  return found.size ? `${library} percent-encodes ${[...found].join(" ")} in this URL. cURL sends it as it is.` : "";
+}
+
 function requestToPython(parsed) {
   if (!parsed || requestFormatExportBlockedReason(parsed, "python")) return "";
   const py = (s) => JSON.stringify(String(s));
-  const lines = [`import requests`, ""];
+  const note = encodedUrlNote(parsed, "requests", /[[\]{}|"<>^`]/g);
+  const lines = [...(note ? [`# ${note}`] : []), `import requests`, ""];
   const hasBody = parsed.bodyProvided || parsed.body.length > 0;
   const headerObj = exportableHeaders(parsed.headers, parsed.url);
   if (headerObj.length) {
@@ -35877,6 +35886,8 @@ function requestToFetch(parsed) {
   if (requestFormatExportBlockedReason(parsed, "fetch")) {
     return "";
   }
+  const note = encodedUrlNote(parsed, "fetch", /[{}"<>`]/g, /["<>']/g);
+  const call = `${note && `// ${note}\n`}fetch(${js(parsed.url)}`;
   const headerObj = exportableHeadersForUrl(parsed.headers, parsed.url);
   const opts = [];
   if (parsed.method !== "GET") opts.push(`  method: ${js(parsed.method)}`);
@@ -35889,8 +35900,8 @@ function requestToFetch(parsed) {
     const typed = headerObj.some((h) => headerNameEquals(h, "content-type"));
     opts.push(`  body: ${typed ? js(parsed.body) : `new TextEncoder().encode(${js(parsed.body)})`}`);
   }
-  if (!opts.length) return `fetch(${js(parsed.url)})\n  .then(res => res.text())\n  .then(console.log);`;
-  return `fetch(${js(parsed.url)}, {\n${opts.join(",\n")}\n})\n  .then(res => res.text())\n  .then(console.log);`;
+  if (!opts.length) return `${call})\n  .then(res => res.text())\n  .then(console.log);`;
+  return `${call}, {\n${opts.join(",\n")}\n})\n  .then(res => res.text())\n  .then(console.log);`;
 }
 
 function fetchExportBlockedReason(parsed) {
@@ -35946,7 +35957,8 @@ function requestToPowerShell(parsed) {
   // PowerShell also reads four typographic quotes as the quote of a '...'
   // string, so each of them ends the string unless it is doubled.
   const esc = (s) => s.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&");
-  const parts = [`Invoke-WebRequest -Uri '${esc(parsed.url)}'`];
+  const note = encodedUrlNote(parsed, "PowerShell", /[{}|"<>^`]/g);
+  const parts = [`${note && `# ${note}\n`}Invoke-WebRequest -Uri '${esc(parsed.url)}'`];
   // -Method takes one of a fixed list and stops the command at any other;
   // -CustomMethod (PowerShell 6 and later) takes any method.
   const listed = /^(?:GET|HEAD|POST|PUT|DELETE|TRACE|OPTIONS|MERGE|PATCH)$/i.test(parsed.method);

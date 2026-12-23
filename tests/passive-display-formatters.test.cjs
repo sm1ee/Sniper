@@ -29,6 +29,10 @@ test("timestamp display accepts every server precision and equivalent UTC offset
   ]) assert.equal(c.formatTimestamp(timestamp), expected);
 });
 
+test("the hour after midnight is 00, as the search reads it", () => {
+  assert.equal(fixture().formatTimestamp(new Date(2026, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 00:05:10");
+});
+
 test("missing or unparseable timestamp metadata has a neutral fallback", () => {
   const c = fixture();
   for (const value of [undefined, null, "", "invalid timestamp", "2026-99-99T00:00:00Z"])

@@ -6,7 +6,7 @@ const { loadFunctions } = require("./frontend-test-helpers.cjs");
 const c = loadFunctions([
   "parseRequestForExport", "parseHeaderLineForExport", "exportHeaderValue", "exportableHeaderCandidates",
   "requestFormatExportBlockedReason", "fetchExportBlockedReason", "requestToCurl", "requestToPython", "requestToFetch",
-  "requestToPowerShell", "exportableHeaders", "exportableHeadersForUrl", "isHttpPseudoHeaderName", "hostHeaderDiffersFromUrl",
+  "requestToPowerShell", "encodedUrlNote", "exportableHeaders", "exportableHeadersForUrl", "isHttpPseudoHeaderName", "hostHeaderDiffersFromUrl",
   "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority", "curlHttpVersionFlag", "urlNeedsPathAsIs",
   "rawPathFromUrlString", "shellQuote", "normalizedHeaders", "headerNameEquals", "normalizeReplayHttpVersion",
   "buildUrlFromTarget", "normalizeRepeaterTargetInput", "authorityToTargetState", "stripIpv6Brackets", "normalizePortValue",
@@ -35,6 +35,17 @@ test("a path that Python, fetch and PowerShell would change is left to cURL", ()
   assert.match(c.requestFormatExportBlockedReason(get("/a\\b"), "fetch"), /as it is/);
   assert.match(c.requestFormatExportBlockedReason(get("/a\\b"), "powershell"), /as it is/);
   assert.equal(c.requestFormatExportBlockedReason(get("/a?x=\\b"), "fetch"), "");
+});
+
+// Measured with requests 2.34 on urllib3 2.7, and with the URL of Node.
+test("a copy names the characters of the URL that its library sends encoded", () => {
+  const first = (format, path) => c[format](get(path)).split("\n")[0];
+  assert.equal(first("requestToPython", "/a?filter[name]=a|b"), "# requests percent-encodes [ ] | in this URL. cURL sends it as it is.");
+  assert.equal(first("requestToFetch", "/{id}?q='\"><svg>"), "// fetch percent-encodes { } ' \" > < in this URL. cURL sends it as it is.");
+  assert.equal(first("requestToPowerShell", "/x?q=\"><svg>"), "# PowerShell percent-encodes \" > < in this URL. cURL sends it as it is.");
+  assert.equal(first("requestToPython", "/a/b?c=1&d='(x)'"), "import requests");
+  assert.match(first("requestToFetch", "/a?filter[name]=a|b"), /^fetch\(/);
+  assert.match(first("requestToPowerShell", "/a?filter[name]=b"), /^Invoke-WebRequest/);
 });
 
 test("a body without a Content-Type is sent without one", () => {

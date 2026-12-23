@@ -55,6 +55,10 @@ function loadFunctions(names, globals = {}) {
     context.Uint8Array ??= Uint8Array;
     context.atob ??= atob;
   }
+  // A copied command says what its library changes in the URL.
+  if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell"].includes(name))) {
+    names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString"].filter(name => !(name in globals))])];
+  }
   if (names.includes("init")) context.takeOverAutoContentLength ??= () => {};
   if (names.includes("connectEvents")) names = [...new Set([...names, "followMatchReplaceChange"])];
   if (names.includes("parseCurlCommand")) {
