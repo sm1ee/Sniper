@@ -668,3 +668,38 @@ async fn a_call_that_nobody_reads_stops_no_other() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn the_row_of_a_call_has_its_client() {
+    let origin = origin(true, Arc::default()).await;
+    let (state, proxy) = start_proxy("grpc-client").await;
+    // A client that does not trust the certificate, and later does.
+    let stream = tunnel(proxy, origin).await;
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+    let name = ServerName::try_from("localhost").unwrap();
+    let refused = TlsConnector::from(Arc::new(config)).connect(name, stream);
+    assert!(refused.await.is_err());
+    let session = state.session().await;
+    let unread = async || session.store.unread_hosts(&[]).await.hosts.len();
+    for _ in 0..500 {
+        if unread().await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(unread().await, 1);
+
+    let mut channel = channel(&state, proxy, origin).await;
+    let answer = soon("the answer", channel.send_request(unary(origin, "Unary"))).await;
+    soon("the body", answer.unwrap().into_body().collect())
+        .await
+        .unwrap();
+    let record = record_for(&state, "/echo.Echo/Unary").await;
+    assert_eq!(record.client_address, Some(proxy.ip()));
+    assert_eq!(unread().await, 0, "the host was read");
+}

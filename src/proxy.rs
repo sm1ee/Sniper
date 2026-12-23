@@ -5312,6 +5312,7 @@ where
     let log_session = session.clone();
     let requested = Arc::new(AtomicBool::new(false));
     let request_came = requested.clone();
+    let client = CLIENT_CONNECTION.try_with(Arc::clone).ok();
     let service = service_fn(move |mut request: Request<Incoming>| {
         request_came.store(true, Ordering::Relaxed);
         let asked = match request.uri().authority() {
@@ -5328,14 +5329,22 @@ where
         if let Some(asked) = asked {
             request.extensions_mut().insert(asked);
         }
-        handle_tunnel_request(
+        let answer = handle_tunnel_request(
             request,
             state.clone(),
             session.clone(),
             peer_addr,
             connect_authority.clone(),
             scheme,
-        )
+        );
+        // hyper runs each HTTP/2 stream in a task of its own.
+        let client = client.clone();
+        async move {
+            match client {
+                Some(client) => CLIENT_CONNECTION.scope(client, answer).await,
+                None => answer.await,
+            }
+        }
     });
     let mut builder = AutoBuilder::new(TokioExecutor::new());
     builder
