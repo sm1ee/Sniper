@@ -190,6 +190,7 @@ impl Changes {
             mode: Mode::default(),
             choice: None,
             working: false,
+            working_ms: None,
             unread: Vec::new(),
             items: Vec::new(),
         }
@@ -337,6 +338,10 @@ pub struct Changes {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub choice: Option<Choice>,
     pub working: bool,
+    /// For how long it has worked on what it came to last. Not the time it
+    /// began at: the clock of the window can be another machine's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_ms: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<Unread>,
     pub items: Vec<Item>,
@@ -646,6 +651,9 @@ impl Agents {
                 mode: conversation.mode,
                 choice: conversation.choice.clone(),
                 working: conversation.working,
+                working_ms: conversation
+                    .working
+                    .then(|| conversation.asked_at.elapsed().as_millis() as u64),
                 unread: conversation.unread.clone(),
                 items,
             },
@@ -1491,6 +1499,15 @@ mod tests {
         assert_eq!(second.items.len(), 1);
         assert_eq!(second.items[0].id, 2);
         assert_eq!(second.conversation, first.conversation);
+        assert_eq!(second.working_ms, None);
+        {
+            let mut sessions = agents.sessions();
+            let conversation = sessions.get_mut(&session).unwrap();
+            conversation.working = true;
+            conversation.asked_at -= std::time::Duration::from_secs(15);
+        }
+        let (_, long) = agents.changes_since(session, 0).unwrap();
+        assert!(matches!(long.working_ms, Some(15_000..=60_000)));
 
         agents.new_conversation(session);
         let (_, third) = agents.changes_since(session, seen).unwrap();

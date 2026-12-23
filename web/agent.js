@@ -119,6 +119,8 @@
     let pointed = null, leftOut = null, sending = false;
     // When a card last came or changed, and how many messages back the field is.
     let cardAt = 0, back = 0;
+    // When the turn that runs began, and what redraws its time.
+    let began = 0, clock = null;
     const again = button("", "Try again", tryAgain);
 
     function make(tag, className, content) {
@@ -327,12 +329,20 @@
       return say(words, kind ? { label, [kind === "#" ? "request" : "tab"]: Number(number) } : null);
     }
 
+    function drawTime() {
+      const seconds = busy ? Math.floor((Date.now() - began) / 1000) : 0;
+      $("agentWorkingTime").textContent = seconds < 10 ? "" : duration(seconds);
+    }
+
     // Everything around what was said.
     function render() {
       const waiting = !!waitingCard();
       const failed = [...items.values()].pop()?.item.kind === "error";
       for (const node of next.children) node.classList.toggle("hidden", (node === again) !== failed);
       working.classList.toggle("hidden", !busy || waiting);
+      if (!busy) { root.clearInterval(clock); clock = null; }
+      else if (!clock) clock = root.setInterval(drawTime, 1000);
+      drawTime();
       // What is written then skips the card.
       text.placeholder = waiting ? "Say what to do instead" : asks;
       next.classList.toggle("hidden", busy || !(failed || hasSent()));
@@ -374,6 +384,9 @@
       const live = changes.conversation === conversation;
       if (!live) clear();
       ({ conversation, mode, working: busy, choice = null } = changes);
+      // The same start comes out a little different with each change.
+      const start = Date.now() - (changes.working_ms || 0);
+      if (Math.abs(start - began) > 1000) began = start;
       const done = changes.items.filter((item) => live && item.kind === "step" && !items.has(item.id));
       for (const item of changes.items) {
         let entry = items.get(item.id);

@@ -7,6 +7,9 @@ const { createController, prose } = require("../web/agent.js");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+// One left running would keep this process from ending.
+const every = globalThis.setInterval;
+globalThis.setInterval = (...args) => every(...args).unref();
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 // As much of a DOM as the panel uses.
@@ -853,6 +856,33 @@ test("every program the panel can name has a glyph", () => {
   const ids = [...rust.match(/pub fn id\(self\)[^]*?\n    \}/)[0].matchAll(/=> "(\w+)"/g)].map(([, id]) => id);
   assert.equal(ids.length, 4);
   for (const id of ids) assert.match(css, new RegExp(`\\[data-actor="${id}" i\\] \\{\\s*--actor-glyph`), id);
+});
+
+test("a turn that takes long says for how long it has run", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1e12 });
+  const f = fixture(), time = () => f.get("agentWorkingTime").textContent;
+  f.say([], { working_ms: 0 });
+  t.mock.timers.tick(9000);
+  assert.equal(time(), "");
+  t.mock.timers.tick(1000);
+  assert.equal(time(), "10s");
+  // A change comes a moment after the server looked at its clock.
+  t.mock.timers.tick(55005);
+  f.say([], { working_ms: 65000 });
+  assert.equal(time(), "1m 5s");
+  // The agent came to another message.
+  f.say([], { working_ms: 0 });
+  assert.equal(time(), "");
+  t.mock.timers.tick(12000);
+  assert.equal(time(), "12s");
+  f.say([], { working: false });
+  assert.equal(time(), "");
+  t.mock.timers.tick(20000);
+  assert.equal(time(), "");
+  // A window that opens on it later.
+  f.controller.show("s2");
+  f.say([], { conversation: "c2", working_ms: 125000 });
+  assert.equal(time(), "2m 5s");
 });
 
 test("what comes next is offered after a turn that sent something", async () => {

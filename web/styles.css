@@ -1551,6 +1551,10 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   color: var(--text-dim);
 }
 
+.agent-working span {
+  font-variant-numeric: tabular-nums;
+}
+
 .agent-you {
   align-self: flex-end;
   max-width: 88%;
