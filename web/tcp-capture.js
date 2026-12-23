@@ -1344,7 +1344,10 @@
         }
         const record = await response.json();
         if (!owns()) return;
-        busy = false; dirty = false; render();
+        // A refused one holds no bytes to show, so the form keeps its messages.
+        busy = false; dirty = record.status === "failed";
+        if (dirty) source = record.id;
+        render();
         await onSent(record);
       } catch (error) {
         if (!owns()) return;

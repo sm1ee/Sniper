@@ -111,3 +111,25 @@ test("Replay preserves unsent edits when reloading the same connection, and relo
   f.controller.load({ ...record, id: "c2" });
   assert.deepEqual(f.editors().map(editor => editor.value), ["one", "two"]);
 });
+
+// Nothing reached the target, so the new connection holds no bytes to fill the
+// form from: it came up empty, with the message gone.
+test("a refused send keeps the messages for another try", async () => {
+  const f = fixture();
+  f.controller.load(record);
+  f.get("tcpReplayTextMode").listeners.click();
+  f.editors()[0].value = "typed"; f.editors()[0].listeners.input();
+  f.get("tcpReplayPort").value = "19498";
+  const answer = async (status, chunks) => {
+    const failed = { id: `r-${status}`, source: "replay", status, target: "db.example.com:19498", chunks };
+    f.get("tcpReplaySend").listeners.click(); f.requests.at(-1).resolve(failed); await tick();
+    // The screen selects the connection that the send made.
+    f.controller.load(f.sent.at(-1));
+    return f.editors().map(editor => editor.value);
+  };
+  assert.deepEqual(await answer("failed", []), ["typed", "two"]);
+  assert.equal(f.get("tcpReplayTls").checked, true);
+  assert.deepEqual(await answer("closed", [chunk(0, "client_to_server", 0, "typed")]), ["typed"]);
+  f.controller.load(record);
+  assert.deepEqual(f.editors().map(editor => editor.value), ["one", "two"], "another connection fills the form");
+});
