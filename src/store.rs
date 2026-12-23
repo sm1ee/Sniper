@@ -553,8 +553,10 @@ struct StoreInner {
     locators: HashMap<Uuid, crate::session::BodyLocator>,
     unread: UnreadIndex,
     /// Records the journal did not take, or not as they are now. Only the next
-    /// full save has them, so until then a crash loses them.
-    unsaved: HashSet<Uuid>,
+    /// full save has them, so until then a crash loses them. With the event
+    /// sequence at that moment, which tells the saves that have it from one that
+    /// was under way.
+    unsaved: HashMap<Uuid, u64>,
 }
 
 /// Drops the body text a record carries, leaving sizes, headers and metadata.
@@ -1244,7 +1246,7 @@ impl StoreInner {
             service_map_structure_epoch: Uuid::new_v4(),
             by_id,
             locators: HashMap::new(),
-            unsaved: HashSet::new(),
+            unsaved: HashMap::new(),
         }
     }
 
@@ -1533,7 +1535,9 @@ impl TransactionStore {
             }
         }
         if journal_fallback_required && self.storage_dir.is_some() {
-            inner.unsaved.insert(record.id);
+            inner
+                .unsaved
+                .insert(record.id, self.latest_event_sequence());
         }
         inner.push(record, summary.clone());
         let mut retention_trimmed = false;
@@ -4149,7 +4153,7 @@ impl TransactionStore {
         // for records it replayed from the journal for the same reason.
         inner.locators.remove(&id);
         if !journaled && self.storage_dir.is_some() {
-            inner.unsaved.insert(id);
+            inner.unsaved.insert(id, self.latest_event_sequence());
         }
         drop(inner);
         self.publish_transaction_event(summary.clone());
@@ -4226,7 +4230,7 @@ impl TransactionStore {
             }
             // Its short line may fit on a disk that had no room for the record,
             // and a replay has nothing to put it on.
-            if require_journal_append && has_annotation_patch && inner.unsaved.contains(&id) {
+            if require_journal_append && has_annotation_patch && inner.unsaved.contains_key(&id) {
                 return Err(io::Error::other(
                     "The request itself is not saved yet, so this would be lost. Try again once it is.",
                 ));
@@ -4496,17 +4500,18 @@ impl TransactionStore {
         }
         inner.locators = locators;
         inner.file_generation = next_file_generation;
-        let StoreInner {
-            unsaved, locators, ..
-        } = &mut *inner;
-        unsaved.retain(|id| !locators.contains_key(id));
+        // Not by the locators: a row that changed during the save has none, and
+        // its journal line needs no more than the row that is now in the file.
+        inner
+            .unsaved
+            .retain(|_, refused| *refused >= snapshot.latest_event_sequence);
         Ok(())
     }
 
     /// Whether a crash now would lose a record, or what became of one.
     pub(crate) async fn has_unsaved(&self) -> bool {
         let inner = self.inner.read().await;
-        inner.unsaved.iter().any(|id| inner.by_id.contains_key(id))
+        inner.unsaved.keys().any(|id| inner.by_id.contains_key(id))
     }
 
     /// Single-worker notification with a retained permit. Register a waiter

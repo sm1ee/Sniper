@@ -31614,6 +31614,66 @@ mod tests {
         }
     }
 
+    // A response that ended while the save ran left the notice and the refusal
+    // of a note behind for good: nothing asks for another full save then.
+    #[tokio::test]
+    async fn a_save_ends_the_notice_of_a_row_that_changed_meanwhile() {
+        let (state, data_dir) = test_state("sniper-full-disk-notice-ends");
+        let session = state.session().await;
+        let full = [
+            session.storage_dir().join("transactions.journal"),
+            session.storage_dir().join("transactions.ndjson"),
+        ];
+        let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+        let rows = [
+            test_replay_response_record("/listed", 200),
+            test_replay_response_record("/refused-meanwhile", 200),
+        ];
+        full_disks().extend(full.clone());
+        session.store.insert(rows[0].clone()).await;
+        state.persist_session_context(&session).await.unwrap_err();
+        full_disks().retain(|path| !full.contains(path));
+
+        for refused_meanwhile in [true, false] {
+            let (entered, resume) =
+                session.pause_next_snapshot(crate::session::SnapshotTestPhase::Prepared);
+            let save = tokio::spawn({
+                let (state, session) = (state.clone(), session.clone());
+                async move { state.persist_session_context(&session).await }
+            });
+            entered.await.unwrap();
+            let ended = session.store.update_record_durable(rows[0].id, |row| {
+                row.status = Some(201);
+            });
+            ended.await.unwrap().unwrap();
+            // It is not on disk before the save ends, and the note would go with it.
+            let note = Some(Some("keep".to_string()));
+            let early = session
+                .store
+                .update_annotations_durable(rows[0].id, None, note.clone());
+            assert_eq!(early.await.is_err(), refused_meanwhile);
+            if refused_meanwhile {
+                full_disks().push(full[0].clone());
+                session.store.insert(rows[1].clone()).await;
+                full_disks().retain(|path| !full.contains(path));
+            }
+            resume.send(()).unwrap();
+            save.await.unwrap().unwrap();
+
+            // The save took the first row, and not the one that came during it.
+            assert_eq!(session.unsaved_capture().is_some(), refused_meanwhile);
+            let noted = |row: usize| {
+                let note = note.clone();
+                session
+                    .store
+                    .update_annotations_durable(rows[row].id, None, note)
+            };
+            noted(0).await.unwrap();
+            assert_eq!(noted(1).await.is_err(), refused_meanwhile);
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // A purge that failed leaves the rows gone from memory and the traffic on disk.
     // Clearing again finds nothing to delete, and still has to rewrite the files:
     // it is the only way left to take that traffic off disk.
