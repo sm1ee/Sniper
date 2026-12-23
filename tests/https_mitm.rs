@@ -373,6 +373,110 @@ async fn a_tunnel_to_another_host_carries_the_name_its_client_asks_for() {
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
+/// A server that is not one of HTTP: it greets, and gives back what it hears.
+async fn start_echo_over_tls(greeting: &'static [u8], alpn: &[&str]) -> HttpsUpstream {
+    let mut config = localhost_tls();
+    config.alpn_protocols = alpn.iter().map(|name| name.as_bytes().to_vec()).collect();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let mut tls = acceptor.accept(stream).await.unwrap();
+                tls.write_all(greeting).await.unwrap();
+                let (mut read, mut write) = tokio::io::split(tls);
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    HttpsUpstream { handle, port }
+}
+
+// A phone's push connection speaks its own protocol inside TLS. It was read as
+// HTTP, answered with a 400 and closed, every ten minutes.
+#[tokio::test]
+async fn tls_that_carries_no_http_is_relayed_to_its_server() {
+    let data_dir = std::env::temp_dir().join(format!("sniper-mitm-other-{}", uuid::Uuid::new_v4()));
+    let state = Arc::new(
+        AppState::new(AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        })
+        .unwrap(),
+    );
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy = tokio::spawn(serve_proxy(proxy_listener, state.clone()));
+    let session = state.session().await;
+
+    for (what, greeting, alpn, words) in [
+        ("push", &b""[..], &[][..], &b"&\x02\x09\x0a\x05hello"[..]),
+        ("words in lines", b"", &[], b"LOGIN alice\r\n"),
+        ("the server first", b"* OK ready\r\n", &[], b"a1 NOOP\r\n"),
+        ("a name of its own", b"", &["mqtt"], b"\x10\x0c\x00\x04MQTT"),
+    ] {
+        let upstream = start_echo_over_tls(greeting, alpn).await;
+        let target = format!("localhost:{}", upstream.port);
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let connect = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        stream.write_all(connect.as_bytes()).await.unwrap();
+        assert!(read_headers(&mut stream).await.starts_with("HTTP/1.1 200"));
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(state.certificates.root_der_bytes().to_vec().into())
+            .unwrap();
+        let mut config =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        config.alpn_protocols = alpn.iter().map(|name| name.as_bytes().to_vec()).collect();
+        let mut tls = TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            alpn.first().map(|name| name.as_bytes()),
+            "{what}"
+        );
+        for (say, hear) in [(&b""[..], greeting), (words, words)] {
+            tls.write_all(say).await.unwrap();
+            let mut heard = vec![0; hear.len()];
+            tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut heard))
+                .await
+                .unwrap_or_else(|_| panic!("{what}: nothing came"))
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_eq!(heard, hear, "{what}");
+        }
+
+        let relayed = session.tcp_capture.summaries().await;
+        let relayed = relayed
+            .iter()
+            .find(|record| record.target == target)
+            .unwrap_or_else(|| panic!("{what}: not in TCP history"));
+        assert!(relayed.client_tls && relayed.server_tls, "{what}");
+        drop(tls);
+        upstream.handle.abort();
+    }
+    assert!(session
+        .event_log
+        .list(None)
+        .await
+        .iter()
+        .all(|entry| entry.title != "Request not read"));
+    proxy.abort();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
 async fn wait_for_record(
     store: &TransactionStore,
     predicate: impl Fn(&TransactionSummary) -> bool,
@@ -428,21 +532,23 @@ struct HttpsUpstream {
     port: u16,
 }
 
-async fn start_https_upstream() -> HttpsUpstream {
+fn localhost_tls() -> ServerConfig {
     let certificate = generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_der = certificate.cert.der().to_vec();
     let key_der = certificate.key_pair.serialize_der();
-    let server_config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert_der)],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
-            )
-            .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+        )
+        .unwrap()
+}
+
+async fn start_https_upstream() -> HttpsUpstream {
+    let acceptor = TlsAcceptor::from(Arc::new(localhost_tls()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
 

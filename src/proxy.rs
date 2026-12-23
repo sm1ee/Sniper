@@ -599,7 +599,8 @@ async fn serve_listener(
                     Some(session) => session,
                     None => log_state.session().await,
                 };
-                log_unread_request(&session, &error).await;
+                let whose = format!("from {}", peer_addr.ip().to_canonical());
+                log_unread_request(&session, &error, &whose).await;
             }
         });
     }
@@ -608,12 +609,14 @@ async fn serve_listener(
 /// hyper answers a request it cannot read with an empty 400, 414 or 431, or not
 /// at all, and gives it to nobody, so History has no row of it. This is the one
 /// place that says why.
-/// The error's text names the part that is wrong and quotes nothing.
-async fn log_unread_request(session: &SessionContext, error: &hyper::Error) {
+/// The error's text names the part that is wrong and quotes nothing. `whose` is
+/// who sent it, and where to when that is known.
+async fn log_unread_request(session: &SessionContext, error: &hyper::Error, whose: &str) {
     if !error.is_parse() {
         return;
     }
-    let mut message = format!("Sniper could not read it and sent nothing on: {error}.");
+    let mut message =
+        format!("Sniper could not read a request {whose} and sent nothing on: {error}.");
     if message.contains("URI") && !error.is_parse_too_large() {
         message += " In a URL, write < > \" ` as %3C %3E %22 %60.";
     }
@@ -3583,6 +3586,10 @@ enum TunnelStart {
 /// How long a quiet client may wait before the target is dialled to hear
 /// whether it speaks first, as SMTP and MySQL do. TLS clients speak at once.
 const TUNNEL_QUIET: Duration = Duration::from_millis(500);
+/// A mail server may hold its greeting for several seconds before speaking, so
+/// allow well past that, but still bound the wait so a silent client and silent
+/// peer cannot pin descriptors forever.
+const TUNNEL_SILENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of a tunnel's first line is read to tell HTTP from anything else.
 const TUNNEL_HEAD_BYTES: usize = 8 * 1024;
 const TLS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3706,6 +3713,98 @@ async fn target_speaks_first(
     .unwrap_or(false)
 }
 
+/// `stream` with what was read from it already before the rest.
+fn after(read: impl AsRef<[u8]> + Send + Unpin + 'static, stream: Box<dyn Io>) -> Box<dyn Io> {
+    use tokio::io::AsyncReadExt as _;
+    if read.as_ref().is_empty() {
+        return stream;
+    }
+    let (rest, write) = tokio::io::split(stream);
+    Box::new(tokio::io::join(
+        std::io::Cursor::new(read).chain(rest),
+        write,
+    ))
+}
+
+/// Dials a CONNECT tunnel's target and speaks TLS with it, asking for `name`
+/// as the client did.
+async fn dial_tunnel_target_over_tls(
+    session: &SessionContext,
+    authority: &Authority,
+    name: &str,
+    alpn: Vec<Vec<u8>>,
+) -> Result<(tokio_rustls::client::TlsStream<tokio::net::TcpStream>, bool)> {
+    let proxy = session.runtime.upstream_proxy().await;
+    if let Err(refusal) = proxy.check_asked_name(name) {
+        log_blocked_tunnel(session, &refusal).await;
+        return Err(refusal.into());
+    }
+    let (stream, via_proxy) = dial_tunnel_target(session, authority)
+        .await
+        .map_err(|error| anyhow!("CONNECT tunnel could not reach the target: {error}"))?;
+    let insecure = session.runtime.upstream_insecure().await;
+    let stream = crate::tcp_capture::connect_tls(stream, name, insecure, alpn)
+        .await
+        .map_err(|_| anyhow!("TLS handshake with the target {authority} failed"))?;
+    Ok((stream, via_proxy))
+}
+
+/// Tells what a client speaks inside its TLS, as `sniff_tunnel` does outside
+/// it: its end, and the target's when it is not HTTP and was dialled to hear
+/// whether it speaks first.
+async fn sniff_decrypted(
+    mut client: impl Io + 'static,
+    session: &SessionContext,
+    authority: &Authority,
+    name: &str,
+) -> (Box<dyn Io>, TunnelStart, Option<(Box<dyn Io>, bool)>) {
+    use tokio::io::AsyncReadExt as _;
+    let mut seen = Vec::new();
+    let mut upstream = None;
+    let heard = tokio::time::timeout(TUNNEL_QUIET, client.read_buf(&mut seen)).await;
+    if heard.is_err() {
+        let dialled = dial_tunnel_target_over_tls(session, authority, name, Vec::new()).await;
+        if let Ok((mut server, via_proxy)) = dialled {
+            let mut greeting = Vec::new();
+            let client_speaks = async {
+                let _ = client.read_buf(&mut seen).await;
+            };
+            let server_speaks =
+                async { matches!(server.read_buf(&mut greeting).await, Ok(read) if read > 0) };
+            let server_first =
+                target_speaks_first(client_speaks, server_speaks, TUNNEL_SILENT_TIMEOUT).await;
+            let server = (after(greeting, Box::new(server)), via_proxy);
+            if server_first {
+                return (
+                    after(seen, Box::new(client)),
+                    TunnelStart::Other,
+                    Some(server),
+                );
+            }
+            upstream = Some(server);
+        }
+    }
+    let told = |seen: &[u8], complete| match tunnel_start(seen, complete) {
+        // Nothing came, and it is served as it always was.
+        Some(TunnelStart::Tls) if seen.is_empty() => Some(TunnelStart::Http),
+        Some(TunnelStart::Tls) => Some(TunnelStart::Other),
+        start => start,
+    };
+    let deadline = tokio::time::Instant::now() + TUNNEL_QUIET;
+    let start = loop {
+        let complete = seen.len() >= TUNNEL_HEAD_BYTES || tokio::time::Instant::now() >= deadline;
+        if let Some(start) = told(&seen, complete) {
+            break start;
+        }
+        let more = tokio::time::timeout_at(deadline, client.read_buf(&mut seen)).await;
+        if !matches!(more, Ok(Ok(read)) if read > 0) {
+            // Closed, failed, or quiet until the deadline: decide on what came.
+            break told(&seen, true).unwrap_or(TunnelStart::Other);
+        }
+    };
+    (after(seen, Box::new(client)), start, upstream)
+}
+
 /// Takes the client's end of a CONNECT tunnel and tells what it speaks
 /// without consuming it. A target dialled to hear whether it speaks first
 /// comes back only for `TunnelStart::Other`; otherwise it is closed at once.
@@ -3718,7 +3817,6 @@ async fn sniff_tunnel(
     TunnelStart,
     Option<(tokio::net::TcpStream, bool)>,
 ) {
-    use tokio::io::AsyncReadExt as _;
     // Only the proxy's own socket can be peeked; anything else is TLS, as before.
     let parts = match upgraded.downcast::<TokioIo<tokio::net::TcpStream>>() {
         Ok(parts) => parts,
@@ -3735,10 +3833,6 @@ async fn sniff_tunnel(
     {
         upstream = dial_tunnel_target(session, authority).await.ok();
         if let Some((server, _)) = &upstream {
-            // A mail server may hold its greeting for several seconds before
-            // speaking, so allow well past that, but still bound the wait so a
-            // silent client and silent peer cannot pin descriptors forever.
-            const TUNNEL_SILENT_TIMEOUT: Duration = Duration::from_secs(30);
             let client_speaks = async {
                 let _ = socket.readable().await;
             };
@@ -3769,15 +3863,7 @@ async fn sniff_tunnel(
             _ => break tunnel_start(&seen, true).unwrap_or(TunnelStart::Other),
         }
     };
-    let client: Box<dyn Io> = if buffered.is_empty() {
-        Box::new(socket)
-    } else {
-        let (read, write) = socket.into_split();
-        Box::new(tokio::io::join(
-            std::io::Cursor::new(buffered).chain(read),
-            write,
-        ))
-    };
+    let client = after(buffered, Box::new(socket));
     // Close any preconnected upstream socket immediately when the tunnel is
     // handled as TLS or HTTP instead of raw TCP relay.
     let upstream = if matches!(start, TunnelStart::Other) {
@@ -3803,7 +3889,6 @@ async fn serve_connect_tunnel(
     peer_addr: SocketAddr,
     request_http_version: Version,
 ) -> Result<()> {
-    use tokio::io::AsyncReadExt as _;
     let authority: Authority = target
         .parse()
         .with_context(|| format!("invalid CONNECT target authority: {target}"))?;
@@ -3842,12 +3927,8 @@ async fn serve_connect_tunnel(
                         return Ok(());
                     }
                     let upstream = dial_tunnel_target(&session, &authority).await?;
-                    let (read, write) = tokio::io::split(client);
                     let relayed = relay_passthrough_tunnel(
-                        Box::new(tokio::io::join(
-                            std::io::Cursor::new(heard).chain(read),
-                            write,
-                        )),
+                        after(heard, client),
                         upstream,
                         state,
                         session,
@@ -3919,30 +4000,45 @@ async fn serve_connect_tunnel(
                 "Neither TLS nor HTTP: relayed and recorded in TCP history.".to_string(),
             )
             .await;
-            let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
-            // A raw CONNECT relay can carry live traffic, which an idle
-            // browser keep-alive socket does not: it holds the session for
-            // switches while bytes pass.
-            let activity = TunnelActivity::new(session.id());
-            // The TCP record holds how the relay went.
-            let _ = relay_marking_activity(
-                activity.clone(),
-                session.tcp_capture.relay_tunnel(
-                    Box::new(MarksTunnelActivity {
-                        stream: client,
-                        activity,
-                    }),
-                    Box::new(upstream),
-                    peer.to_string(),
-                    target,
-                    TcpSource::Connect,
-                    via_proxy,
-                ),
-            )
-            .await;
+            let upstream = (Box::new(upstream) as Box<dyn Io>, via_proxy);
+            relay_raw_tunnel(&session, client, upstream, peer_addr, target, false).await;
             Ok(())
         }
     }
+}
+
+/// Relays a tunnel that carries no HTTP, and records it in TCP history.
+/// `decrypted` says that both ends are in TLS.
+async fn relay_raw_tunnel(
+    session: &SessionContext,
+    client: Box<dyn Io>,
+    (upstream, via_proxy): (Box<dyn Io>, bool),
+    peer_addr: SocketAddr,
+    target: String,
+    decrypted: bool,
+) {
+    let peer = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
+    // A raw CONNECT relay can carry live traffic, which an idle browser
+    // keep-alive socket does not: it holds the session for switches while
+    // bytes pass.
+    let activity = TunnelActivity::new(session.id());
+    // The TCP record holds how the relay went.
+    let _ = relay_marking_activity(
+        activity.clone(),
+        session.tcp_capture.relay_tunnel(
+            Box::new(MarksTunnelActivity {
+                stream: client,
+                activity,
+            }),
+            upstream,
+            peer.to_string(),
+            target,
+            TcpSource::Connect,
+            via_proxy,
+            decrypted,
+        ),
+    )
+    .await;
 }
 
 trait EmptyStringExt {
@@ -4221,6 +4317,7 @@ async fn relay_passthrough_tunnel(
             target,
             TcpSource::Passthrough,
             via_proxy,
+            false,
         ),
     )
     .await;
@@ -4308,15 +4405,67 @@ async fn serve_https_mitm(
         .server_name()
         .unwrap_or(authority.host())
         .to_owned();
-    let config = state
+    let offered: Vec<Vec<u8>> = hello
+        .client_hello()
+        .alpn()
+        .map(|protocols| protocols.map(<[u8]>::to_vec).collect())
+        .unwrap_or_default();
+    let mut config = state
         .certificates
         .server_config_for_host(&name)
         .with_context(|| format!("failed to build MITM certificate for {name}"))?;
+    // A client that names its protocol, and none that is HTTP, gets the one its
+    // server chooses: MQTT and mail clients take no other.
+    let mut upstream = None;
+    if !offered.is_empty()
+        && !offered
+            .iter()
+            .any(|name| name == b"h2" || name.starts_with(b"http/"))
+    {
+        let (server, via_proxy) =
+            dial_tunnel_target_over_tls(&session, &authority, &name, offered).await?;
+        let mut chosen = (*config).clone();
+        chosen.alpn_protocols = Vec::from_iter(server.get_ref().1.alpn_protocol().map(Vec::from));
+        config = Arc::new(chosen);
+        upstream = Some((Box::new(server) as Box<dyn Io>, via_proxy));
+    }
     let handshake = tokio_rustls::StartHandshake::from_parts(hello, client).into_stream(config);
     let tls_stream = tokio::time::timeout_at(deadline, handshake)
         .await
         .map_err(|_| anyhow!("TLS handshake timed out for {}", authority.host()))?
         .with_context(|| format!("TLS handshake failed for {}", authority.host()))?;
+    // A browser names HTTP in the handshake. One that names nothing is known by
+    // what it says.
+    let named = tls_stream.get_ref().1.alpn_protocol().is_some();
+    let (client, start, upstream): (Box<dyn Io>, _, _) = match upstream {
+        Some(upstream) => (Box::new(tls_stream), TunnelStart::Other, Some(upstream)),
+        None if named => (Box::new(tls_stream), TunnelStart::Http, None),
+        None => sniff_decrypted(tls_stream, &session, &authority, &name).await,
+    };
+    if start != TunnelStart::Http {
+        let upstream = match upstream {
+            Some(upstream) => upstream,
+            None => {
+                let (server, via_proxy) =
+                    dial_tunnel_target_over_tls(&session, &authority, &name, Vec::new()).await?;
+                (Box::new(server) as Box<dyn Io>, via_proxy)
+            }
+        };
+        let target = authority.as_str().to_string();
+        record_connect_tunnel(
+            &state,
+            &session,
+            target.clone(),
+            connect_capture,
+            started_at,
+            started,
+            request_http_version,
+            "TLS without HTTP inside: decrypted, relayed and recorded in TCP history.".to_string(),
+        )
+        .await;
+        relay_raw_tunnel(&session, client, upstream, peer_addr, target, true).await;
+        return Ok(());
+    }
     record_connect_tunnel(
         &state,
         &session,
@@ -4331,10 +4480,7 @@ async fn serve_https_mitm(
         ),
     )
     .await;
-    serve_tunnel_requests(
-        tls_stream, "https", state, session, peer_addr, authority, asked,
-    )
-    .await;
+    serve_tunnel_requests(client, "https", state, session, peer_addr, authority, asked).await;
     Ok(())
 }
 
@@ -4382,7 +4528,8 @@ async fn serve_tunnel_requests<I>(
     {
         warn!(%peer_addr, target = %authority, %error, scheme, "HTTP serving failed after CONNECT was recorded");
         if let Some(error) = error.downcast_ref::<hyper::Error>() {
-            log_unread_request(&log_session, error).await;
+            let whose = format!("from {} to {authority}", peer_addr.ip().to_canonical());
+            log_unread_request(&log_session, error, &whose).await;
         }
     }
 }

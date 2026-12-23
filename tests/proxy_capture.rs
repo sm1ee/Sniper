@@ -392,8 +392,16 @@ async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(entries.len(), 1 + usize::from(tunnel));
+        // The newest one is the first.
+        let named = entries[0].message.contains(&format!("to {upstream_addr}"));
+        assert_eq!(named, tunnel, "{}", entries[0].message);
         for entry in entries {
             assert!(entry.message.contains("%3C"), "{}", entry.message);
+            assert!(
+                entry.message.contains("from 127.0.0.1"),
+                "{}",
+                entry.message
+            );
             assert!(!entry.message.contains("script"), "{}", entry.message);
         }
     }

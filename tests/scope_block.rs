@@ -268,7 +268,8 @@ async fn a_tunnel_outside_scope_reaches_nobody() {
     .unwrap()
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let mut tls = connector
         .connect("127.0.0.1".try_into().unwrap(), stream)
         .await
         .unwrap();
@@ -289,7 +290,14 @@ async fn a_tunnel_outside_scope_reaches_nobody() {
         .iter()
         .any(|row| row.1 == "https" && row.3 == "/secure" && row.4 == Some(403)));
 
-    // Neither TLS nor HTTP: the bytes have nowhere to go.
+    // No HTTP inside the TLS, and no TLS at all: the bytes have nowhere to go.
+    let (stream, _) = bench.connect("127.0.0.1").await;
+    let mut tls = connector
+        .connect("127.0.0.1".try_into().unwrap(), stream)
+        .await
+        .unwrap();
+    tls.write_all(&[0, 1, 2, 3, 4, 5, 6, 7]).await.unwrap();
+    assert_eq!(read_all(&mut tls).await, "");
     let (mut stream, head) = bench.connect("127.0.0.1").await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     stream.write_all(&[0, 1, 2, 3, 4, 5, 6, 7]).await.unwrap();

@@ -841,7 +841,7 @@ pub enum TcpSource {
     Listener,
     /// Sent by TCP Replay.
     Replay,
-    /// A CONNECT tunnel through the HTTP proxy that carried neither TLS nor HTTP.
+    /// A CONNECT tunnel through the HTTP proxy that carried no HTTP.
     Connect,
     /// A passthrough host's tunnel through the HTTP proxy, relayed undecrypted.
     Passthrough,
@@ -2882,6 +2882,7 @@ impl TcpCapture {
     /// full. Dropping this future, as the proxy does to its tunnels on a
     /// session switch, closes the relay, which then records how it ended.
     /// Returns the bytes sent each way, as `copy_bidirectional` does.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn relay_tunnel(
         self: &Arc<Self>,
         mut client: Box<dyn Io>,
@@ -2890,6 +2891,7 @@ impl TcpCapture {
         target: String,
         source: TcpSource,
         via_proxy: bool,
+        decrypted: bool,
     ) -> std::io::Result<(u64, u64)> {
         let admitted = {
             let mut runtime = self.intercept.lock().unwrap();
@@ -2915,6 +2917,7 @@ impl TcpCapture {
                 record.target = target;
                 record.source = source;
                 record.via_proxy = via_proxy;
+                (record.client_tls, record.server_tls) = (decrypted, decrypted);
                 record.status = "open".into();
                 let (close, closed) = watch::channel(false);
                 let (done_tx, done_rx) = watch::channel(false);
@@ -3538,7 +3541,7 @@ async fn client_starts_tls(client: &TcpStream, upstream: &TcpStream) -> bool {
 
 /// TLS towards the target, named by SNI where the name is a host name, offering
 /// the application protocols in `alpn`.
-async fn connect_tls(
+pub(crate) async fn connect_tls(
     upstream: TcpStream,
     name: &str,
     insecure: bool,
@@ -7124,6 +7127,7 @@ mod tests {
             "db.example.com:5432".into(),
             TcpSource::Connect,
             false,
+            false,
         );
         // A session switch drops the proxy task that carries the tunnel.
         assert!(tokio::time::timeout(Duration::from_millis(100), relay)
@@ -7153,6 +7157,7 @@ mod tests {
                         "127.0.0.1:50000".into(),
                         "db.example.com:5432".into(),
                         TcpSource::Connect,
+                        false,
                         false,
                     )
                     .await
@@ -7196,6 +7201,7 @@ mod tests {
                         "pinned.example.com:443".into(),
                         TcpSource::Passthrough,
                         false,
+                        false,
                     )
                     .await
             }
@@ -7228,6 +7234,7 @@ mod tests {
                         "127.0.0.1:50000".into(),
                         "db.example.com:5432".into(),
                         TcpSource::Connect,
+                        false,
                         false,
                     )
                     .await
@@ -7268,6 +7275,7 @@ mod tests {
                         "db.example.com:5432".into(),
                         TcpSource::Connect,
                         false,
+                        false,
                     )
                     .await
             }
@@ -7305,6 +7313,7 @@ mod tests {
                 "127.0.0.1:50000".into(),
                 "pinned.example.com:443".into(),
                 source,
+                false,
                 false,
             )
             .await
@@ -7506,6 +7515,7 @@ mod tests {
                 "example.com:9000".into(),
                 TcpSource::Connect,
                 false,
+                false,
             )
             .await
         });
@@ -7541,6 +7551,7 @@ mod tests {
                 "127.0.0.1:40001".into(),
                 oversized,
                 TcpSource::Passthrough,
+                false,
                 false,
             )
             .await
