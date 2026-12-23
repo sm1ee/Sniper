@@ -57,6 +57,24 @@ impl Proxy {
         session.runtime.update(update).await.unwrap();
     }
 
+    /// The row of a request, once it is as `finished` wants it.
+    async fn row(
+        &self,
+        path: &str,
+        finished: impl Fn(&TransactionRecord) -> bool,
+    ) -> TransactionRecord {
+        let session = self.state.session().await;
+        for _ in 0..1_500 {
+            let rows = session.store.snapshot(None).await;
+            if let Some(row) = rows.iter().find(|row| row.path == path && finished(row)) {
+                // The list goes without what the disk has.
+                return session.store.get(row.id).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no such row of {path}");
+    }
+
     /// Sends a request from Replay; the row it gets, answered or not.
     async fn replay(&self, scheme: &str, host: SocketAddr) -> TransactionRecord {
         let request = serde_json::from_value(serde_json::json!({
@@ -489,6 +507,32 @@ fn upload(size: usize) -> Vec<u8> {
     (0..size).map(|at| (at % 251) as u8).collect()
 }
 
+const OVER_THE_LIMIT: usize = (64 << 20) + 100_000;
+
+/// Starts a request and sends `body` as far as it is taken, in chunks if
+/// `framing` says so.
+async fn send_upload(proxy: &Proxy, line: &str, framing: &str, body: &[u8]) -> TcpStream {
+    let mut client = TcpStream::connect(proxy.address).await.unwrap();
+    let head = format!("{line} HTTP/1.1\r\nHost: 127.0.0.1\r\n{framing}\r\n\r\n");
+    client.write_all(head.as_bytes()).await.unwrap();
+    let mut parts = Vec::new();
+    if framing.contains("chunked") {
+        for part in body.chunks(1 << 20) {
+            parts.extend([format!("{:x}\r\n", part.len()).into_bytes(), part.to_vec()]);
+            parts.push(b"\r\n".to_vec());
+        }
+        parts.push(b"0\r\n\r\n".to_vec());
+    } else {
+        parts.push(body.to_vec());
+    }
+    for part in parts {
+        if client.write_all(&part).await.is_err() {
+            break;
+        }
+    }
+    client
+}
+
 // The answer was a 413 of Sniper's own: the site never heard of the upload.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upload_over_the_limit_goes_to_the_site_as_it_comes() {
@@ -558,4 +602,33 @@ async fn an_upload_over_the_limit_goes_to_the_site_as_it_comes() {
         assert!(row.notes.iter().any(says), "{:?}", row.notes);
         assert!(row.original_request.is_none());
     }
+}
+
+// A small one never does: it is a page of Sniper's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_upload_to_the_certificate_page_does_not_leave() {
+    let proxy = Proxy::start("upload-to-sniper").await;
+    let chain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    proxy
+        .update(RuntimeSettingsUpdate {
+            upstream_proxy: Some(UpstreamProxy {
+                enabled: true,
+                url: format!("http://{}", chain.local_addr().unwrap()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await;
+    let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = chain.accept().await {
+            let _ = told.send(read_head(&mut socket).await);
+        }
+    });
+    let body = upload(OVER_THE_LIMIT);
+    let length = format!("Content-Length: {OVER_THE_LIMIT}");
+    let _client = send_upload(&proxy, "POST http://sniper/cert", &length, &body).await;
+    let row = proxy.row("/cert", |row| row.status.is_some()).await;
+    assert!(heard.try_recv().is_err(), "it left: {:?}", row.notes);
+    assert_eq!(row.status, Some(413));
 }

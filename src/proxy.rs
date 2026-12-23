@@ -2561,7 +2561,11 @@ async fn handle_forwardable_request(
     let mut body = body;
     let (request_bytes, live) = match collect_body(&mut body).await {
         Ok(bytes) => (bytes, None),
-        Err(BodyCollectionError::TooLarge { read, .. }) if on_upgrade.is_none() => {
+        // What asks Sniper itself is not passed on, whatever its size.
+        Err(BodyCollectionError::TooLarge { read, .. })
+            if on_upgrade.is_none()
+                && !special_host::is_special_host(absolute_uri.host().unwrap_or_default()) =>
+        {
             let live = LiveBody::new(read, body, state.config.body_preview_bytes);
             (Bytes::new(), Some(live))
         }
@@ -5283,7 +5287,7 @@ async fn forward_http_request(
         }
     };
     let response_rules = session.match_replace.snapshot().await;
-    if live.is_some() || !special_host::is_special_host(&forwarded_request.host) {
+    if !special_host::is_special_host(&forwarded_request.host) {
         return execute_streaming_http_exchange(
             state.clone(),
             session.clone(),
