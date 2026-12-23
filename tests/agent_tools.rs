@@ -1247,7 +1247,27 @@ async fn a_saved_name_signs_a_request_in_only_where_it_was_saved_for() {
     let there = json!({ "label": "x", "url": elsewhere, "sign_in_from": "user B" });
     let refused = hidden(open(there).await).unwrap_err();
     assert!(refused.contains(why), "{refused}");
-    open(json!({ "tab": 1, "url": elsewhere })).await.unwrap();
+    // Nor is it left there for the person to send, whatever it is made of.
+    let host = json!([{ "name": "Host", "value": fixture.shop },
+        { "name": "Cookie", "value": format!("session={theirs}") }]);
+    fixture.capture_with("/orders/8", host).await;
+    for made_of in [
+        json!({ "tab": 1 }),
+        json!({ "from_tab": 1 }),
+        json!({ "from": 2 }),
+        json!({ "from": 2, "url": elsewhere.replace("/me", "/orders/1") }),
+        json!({ "sign_in_from": 2 }),
+    ] {
+        let mut there = made_of.clone();
+        if there["url"].is_null() {
+            there["url"] = json!(elsewhere);
+        }
+        let refused = hidden(open(there).await).expect_err(&made_of.to_string());
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert_eq!(fixture.tab(1).await["target_host"], "127.0.0.1");
+    // The person can take it anywhere, and the agent cannot send it there.
+    fixture.move_tabs_to_localhost().await;
     let refused = hidden(tools.call("replay_send", json!({ "tab": 1 })).await).unwrap_err();
     assert!(refused.contains(why), "{refused}");
     let attack = json!({ "tab": 1, "positions": ["GET /§me§"], "payloads": ["a"] });

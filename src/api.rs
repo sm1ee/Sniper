@@ -755,6 +755,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/agent/new", post(new_agent_conversation))
         .route("/api/agent/previous", post(previous_agent_conversation))
         .route("/api/agent/ask", post(agent_ask))
+        .route("/api/agent/open", post(agent_open))
         .route("/api/agent/step", post(agent_step))
         .route("/api/agent/hidden", post(agent_hidden))
         .route("/api/agent/refused/:call", get(agent_refused))
@@ -947,6 +948,7 @@ async fn agent_run_guard(
     let own = matches!(
         request.uri().path(),
         "/api/agent/ask"
+            | "/api/agent/open"
             | "/api/agent/step"
             | "/api/agent/hidden"
             | "/api/sign-ins/put"
@@ -9731,6 +9733,34 @@ async fn agent_ask(
         Ok(grant) => Json(serde_json::json!({ "grant": grant })).into_response(),
         Err(why) => (StatusCode::FORBIDDEN, why).into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentOpenPayload {
+    request: EditableRequest,
+    target: Option<RequestTargetOverride>,
+}
+
+/// Whether the agent may leave a request in Replay. The person can send it
+/// from there, which nothing checks, so no saved sign-in of another place is
+/// left in it.
+async fn agent_open(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(AgentOpenPayload { request, target }): Json<AgentOpenPayload>,
+) -> Response {
+    let session_id = agent_token(&headers).and_then(|token| state.agents.session_of(token));
+    let Some(session_id) = session_id else {
+        return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
+    };
+    let session = ok_or_return!(resolve_session_for_required_id(&state, Some(session_id)).await);
+    // One that has no address yet goes nowhere.
+    if let Ok(place) = sign_ins::place(&request, target.as_ref()) {
+        if let Err(why) = state.sign_ins.check(&request, &place, &session).await {
+            return (StatusCode::FORBIDDEN, why).into_response();
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Debug, Deserialize)]

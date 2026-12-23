@@ -1348,6 +1348,10 @@ impl Tools {
             .as_deref()
             .map(normalize_replay_tab_label)
             .unwrap_or_default();
+        // Whatever it was made of: the person can send it, and is not asked.
+        let going = outgoing(&tab)?;
+        let going = json!({ "request": going.request, "target": going.target });
+        self.api.post_status("/api/agent/open", &going).await?;
 
         let own = open.tab.map(|number| self.own(number)).transpose()?;
         tab.id = own.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
