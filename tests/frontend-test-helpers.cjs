@@ -260,7 +260,7 @@ function loadFunctions(names, globals = {}) {
     "takeInterceptDraftRecovery", "handleInterceptDraftReadFailure", "reconcileRequestInterceptSelection", "reconcileResponseInterceptSelection"];
   if (names.some(name => interceptDraftCallers.includes(name))) {
     names = [...new Set([...names, ...["interceptQueueSpec", "interceptDraft", "keepInterceptDraft", "offerLostInterceptDrafts",
-      "heldMessageName", "interceptDraftForReplay"].filter(name => !(name in globals))])];
+      "heldMessageName", "interceptDraftForReplay", "replayRequestSizeError"].filter(name => !(name in globals))])];
     if (globals.state) globals.state.interceptDrafts ??= new Map();
   }
   for (const name of names) {

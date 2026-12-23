@@ -231,6 +231,35 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
     assert.equal(f.notices.length, 2, "it is offered once");
   });
 
+  if (mode === "request") test(`${label}: an edit that is too large for Replay is offered as a text`, async () => {
+    const f = fixture(mode, cm);
+    await f.load();
+    // Below the limit as it is, and above it as the JSON that Replay stores.
+    const large = `POST /edited HTTP/1.1\nHost: example.com\n\n${'"'.repeat(1_100_000)}`;
+    f.edit(large);
+    f.server[mode].shift();
+    await f.load();
+    assert.deepEqual(f.notices.map(item => item.label), ["Copy edit"]);
+    assert.notEqual(await f.notices[0].action(), false);
+    assert.ok(f.copied.length === 1 && f.copied[0] === large);
+    assert.deepEqual(f.replayed, []);
+  });
+
+  if (mode === "response") test(`${label}: a copy that fails says so to its notice`, async () => {
+    const f = fixture(mode, cm);
+    await f.load(); f.edit(f.draft);
+    f.server[mode].shift();
+    await f.load();
+    const copyText = f.context.copyTextToClipboard, errors = [];
+    f.context.handleClipboardActionError = error => errors.push(error.message);
+    f.context.copyTextToClipboard = async () => { throw new Error("Clipboard copy failed"); };
+    assert.equal(await f.notices[0].action(), false);
+    assert.deepEqual([errors, f.toasts], [["Clipboard copy failed"], []]);
+    f.context.copyTextToClipboard = copyText;
+    assert.notEqual(await f.notices[0].action(), false);
+    assert.deepEqual(f.copied, [f.draft]);
+  });
+
   test(`${label}: what leaves unedited, or by this window, is not offered`, async () => {
     const f = fixture(mode, cm);
     f.server[mode].push(record("held-c"));
@@ -413,6 +442,35 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
     assert.equal(f.state[f.config.seed], "held-a");
   });
 }
+
+test("a notice goes once its action worked, and not before", async () => {
+  const make = () => {
+    const node = { children: [], listeners: {}, setAttribute() {}, addEventListener(name, run) { this.listeners[name] = run; },
+      append(...nodes) { this.children.push(...nodes); }, appendChild(child) { child.parent = this; this.children.push(child); },
+      remove() { this.parent.children = this.parent.children.filter(item => item !== this); } };
+    return node;
+  };
+  const container = make(), answers = [false, undefined];
+  const f = loadFunctions(["showActionToast"], { document: { getElementById: () => container, createElement: make } });
+  f.showActionToast("Not sent.", "Copy edit", async () => answers.shift());
+  const press = async index => { container.children[0].children[index].listeners.click(); await tick(); };
+  await press(1);
+  assert.equal(container.children.length, 1);
+  await press(1);
+  assert.equal(container.children.length, 0);
+  f.showActionToast("Not sent.", "Copy edit", assert.fail);
+  await press(2);
+  assert.equal(container.children.length, 0);
+});
+
+test("opening a held request in Replay says whether a tab was made", () => {
+  const state = { replayTabs: [] }, none = () => {};
+  const f = loadFunctions(["openHeldRequestInReplay"], { state, cloneEditableRequest: copy, setActiveTool: none,
+    scheduleWorkspaceStateSave: none, renderToolPanels: none, createReplayTab: ({ requestText }) => requestText === "fits" ? { id: 1 } : null });
+  assert.equal(f.openHeldRequestInReplay({}, "too large"), false);
+  assert.equal(f.openHeldRequestInReplay({}, "fits"), true);
+  assert.equal(state.replayTabs.length, 1);
+});
 
 function deferredRead(f, queue = false) {
   const fetch = f.context.fetch;

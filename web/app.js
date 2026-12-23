@@ -333,7 +333,7 @@ function showToast(message, type = "success", durationMs = type === "error" ? 60
 }
 
 /** A message with something to do about it. It stays until that is done or the
- * person closes it. */
+ * person closes it; an action that did not work gives false. */
 function showActionToast(message, label, action, className = "") {
   const container = document.getElementById("toastContainer");
   if (!container) return;
@@ -346,7 +346,7 @@ function showActionToast(message, label, action, className = "") {
     const element = document.createElement("button");
     element.type = "button";
     element.textContent = name;
-    element.addEventListener("click", () => { toast.remove(); run?.(); });
+    element.addEventListener("click", async () => { if (await run?.() !== false) toast.remove(); });
     return element;
   };
   toast.append(text, button(label, action), button("Dismiss"));
@@ -17342,18 +17342,19 @@ function offerLostInterceptDrafts(queue, items) {
     state.interceptDrafts.delete(key);
     const { record, text } = draft;
     if (!record) continue;
-    const response = queue === "response";
+    let edit = null;
+    if (queue === "request") {
+      // Replay takes a text that does not read as a request yet, too.
+      edit = { request: record.request, requestText: text };
+      try { edit = interceptDraftForReplay(draft, record.request); } catch (_error) { /* opened as it is */ }
+      if (replayRequestSizeError(edit.requestText, edit.request)) edit = null;
+    }
     showActionToast(`${heldMessageName(draft)} is no longer held. Your edit was not sent.`,
-      response ? "Copy edit" : "Open in Replay", () => {
-        if (response) {
-          copyTextToClipboard(text).then(() => showToast("Copied edit")).catch(handleClipboardActionError);
-          return;
-        }
-        // Replay takes a text that does not read as a request yet, too.
-        let edit = { request: record.request, requestText: text };
-        try { edit = interceptDraftForReplay(draft, record.request); } catch (_error) { /* opened as it is */ }
-        openHeldRequestInReplay(edit.request, edit.requestText);
-      }, "lost-draft-notice");
+      edit ? "Open in Replay" : "Copy edit", () => edit ? openHeldRequestInReplay(edit.request, edit.requestText)
+        : copyTextToClipboard(text).then(() => showToast("Copied edit"), (error) => {
+          handleClipboardActionError(error);
+          return false;
+        }), "lost-draft-notice");
   }
 }
 
@@ -36175,7 +36176,8 @@ function interceptDraftForReplay({ text, bytes }, original) {
 }
 
 // Deliberately no sourceTransactionId: the id belongs to the intercept queue,
-// and replay would reject a send that cites it as a capture.
+// and replay would reject a send that cites it as a capture. Says whether a tab
+// was made.
 function openHeldRequestInReplay(held, requestText = null) {
   const request = cloneEditableRequest(held);
   const tab = createReplayTab({
@@ -36183,12 +36185,13 @@ function openHeldRequestInReplay(held, requestText = null) {
     sourceTransactionId: null,
     requestText: requestText ?? buildEditableRawRequest(request),
   });
-  if (!tab) return;
+  if (!tab) return false;
   state.replayTabs.push(tab);
   state.activeReplayTabId = tab.id;
   setActiveTool("replay");
   scheduleWorkspaceStateSave();
   renderToolPanels();
+  return true;
 }
 
 function runInterceptMenuAction(action, interceptId, clipboardOwner = createRecordClipboardOwner()) {
