@@ -12355,6 +12355,7 @@ mod tests {
         let sequence = |host: &str| {
             let mut request = test_editable_request("/orders");
             request.host = host.to_string();
+            request.headers[0].value = host.to_string();
             serde_json::json!({
                 "session_id": it.session, "id": id, "name": "Order", "steps": [{
                     "id": Uuid::new_v4(), "label": "List", "request": request, "extractions": [],
@@ -12515,6 +12516,7 @@ mod tests {
         let step = |body: &str| {
             let mut request = test_editable_request("/orders");
             request.host = "shop.example.com".to_string();
+            request.headers[0].value = request.host.clone();
             request.body = body.to_string();
             serde_json::json!({
                 "id": Uuid::nil(), "label": "List", "request": request, "extractions": [{

@@ -1628,23 +1628,31 @@ async fn a_card_of_a_held_request_names_the_place_it_goes_to() {
     );
 }
 
-/// The target of a step can be a port alone.
+/// The target of a step can be a port alone. One that has none goes where its
+/// `Host` says, whatever address is saved beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_card_reads_a_target_that_names_a_port_alone() {
+async fn a_card_reads_a_step_as_the_run_does() {
     let fixture = Fixture::start().await;
     let id = Uuid::new_v4();
     let port = fixture.shop.rsplit(':').next().unwrap();
-    let sequence = json!({
-        "session_id": fixture.session, "id": id, "name": "Orders",
-        "steps": [{
+    let step = |path: &str, host: &str, target: Value| {
+        json!({
             "id": Uuid::new_v4(), "label": "", "source_transaction_id": null, "extractions": [],
             "request": {
-                "scheme": "http", "host": "127.0.0.1:9", "method": "GET", "path": "/orders/1",
-                "headers": [{ "name": "Host", "value": "127.0.0.1:9" }],
+                "scheme": "http", "host": "127.0.0.1:9", "method": "GET", "path": path,
+                "headers": [{ "name": "Host", "value": host }],
                 "body": "", "body_encoding": "utf8", "preview_truncated": false,
             },
-            "target": { "scheme": "http", "host": "", "port": port },
-        }],
+            "target": target,
+        })
+    };
+    let alone = json!({ "scheme": "http", "host": "", "port": port });
+    let sequence = json!({
+        "session_id": fixture.session, "id": id, "name": "Orders",
+        "steps": [
+            step("/orders/1", "127.0.0.1:9", alone),
+            step("/orders/2", &fixture.shop, Value::Null),
+        ],
     });
     let saved = fixture.post("/api/sequences", &sequence).await;
     assert!(
@@ -1658,13 +1666,11 @@ async fn a_card_reads_a_target_that_names_a_port_alone() {
     let What::Allow { detail, .. } = card else {
         panic!("{card:?}");
     };
-    let step = format!(
-        "1. GET http://{}/orders/1 (Host: 127.0.0.1:9)\n",
-        fixture.shop
-    );
-    assert_eq!(detail, step);
+    let place = format!("http://{}", fixture.shop);
+    let steps = format!("1. GET {place}/orders/1 (Host: 127.0.0.1:9)\n2. GET {place}/orders/2\n");
+    assert_eq!(detail, steps);
     told.unwrap();
-    assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+    assert_eq!(fixture.seen.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

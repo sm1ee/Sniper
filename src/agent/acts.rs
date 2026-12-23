@@ -508,6 +508,16 @@ fn line(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> St
     format!("{} {place}{}{host}", request.method, request.path)
 }
 
+/// An attack and a sequence read the address of a request from its `Host`.
+fn as_run(request: &EditableRequest) -> EditableRequest {
+    let mut request = request.clone();
+    let mut headers = request.headers.iter();
+    if let Some(host) = headers.find(|header| header.name.eq_ignore_ascii_case("host")) {
+        request.host = host.value.clone();
+    }
+    request
+}
+
 fn attack(body: &Value) -> Result<Act, String> {
     let attack: FuzzerAttackPayload = read(body)?;
     let options = FuzzerAttackOptions {
@@ -525,6 +535,7 @@ fn attack(body: &Value) -> Result<Act, String> {
     if sends.iter().any(Destination::is_filled_in) {
         return Err("A payload would choose the host. Only the person can run that.".to_string());
     }
+    let request = &as_run(request);
     let (count, origin) = (plan.requests.len(), origin(request, target));
     let requests = if count == 1 { "request" } else { "requests" };
     let payloads: Vec<_> = plan.payloads.iter().map(|value| cut(value, 60)).collect();
@@ -549,7 +560,8 @@ fn attack(body: &Value) -> Result<Act, String> {
 }
 
 fn step_line(at: usize, step: &SequenceStep) -> String {
-    format!("{}. {}", at + 1, line(&step.request, step.target.as_ref()))
+    let request = as_run(&step.request);
+    format!("{}. {}", at + 1, line(&request, step.target.as_ref()))
 }
 
 /// What is different in a sequence, step by step.
