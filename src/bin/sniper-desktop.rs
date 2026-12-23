@@ -197,8 +197,10 @@ fn main() -> Result<()> {
     if let Err(error) = &result {
         // Finder, the Dock and `open` start an app under launchd, and nobody
         // sees what it prints. A terminal or a script does, and must not wait.
+        // The installer of an update must see this end, to put back the version
+        // before it.
         // SAFETY: getppid takes nothing and cannot fail.
-        if unsafe { libc::getppid() } == 1 {
+        if unsafe { libc::getppid() } == 1 && !sniper::state::update_installer_is_watching() {
             show_start_failure(&format!("{error:#}"));
         }
     }

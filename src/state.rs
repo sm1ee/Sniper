@@ -3949,6 +3949,35 @@ give_up "$reason"
 "#
 }
 
+/// Whether the installer of an update opened this app and still looks whether
+/// it stays open. The version before it is then beside it, under the
+/// installer's process number, and comes back only if this one ends.
+#[cfg(target_os = "macos")]
+pub fn update_installer_is_watching() -> bool {
+    std::env::current_exe()
+        .is_ok_and(|exe| exe.ancestors().nth(3).is_some_and(installer_watches_bundle))
+}
+
+#[cfg(target_os = "macos")]
+fn installer_watches_bundle(bundle: &Path) -> bool {
+    let (Some(folder), Some(name)) = (bundle.parent(), bundle.file_name()) else {
+        return false;
+    };
+    let backup = format!("{}.previous.", name.to_string_lossy());
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(&backup)?.parse::<libc::pid_t>().ok())
+                // SAFETY: signal 0 only asks whether the process is there.
+                .is_some_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
+        })
+}
+
 /// Why the last update failed, from the installer's log, when its last line
 /// says so. Installers before this one ended without a reason.
 fn failed_update_reason(log: &str) -> Option<&str> {
@@ -8322,6 +8351,36 @@ mod tests {
             assert!(failed_update_reason(&log).is_some(), "{case}: {log}");
             let _ = std::fs::remove_dir_all(folder);
         }
+    }
+
+    // The installer takes the new version for started when it is still open
+    // after two seconds. An alert kept it open, and the version before it,
+    // which worked, was deleted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_start_knows_that_an_installer_waits_for_it() {
+        use super::installer_watches_bundle;
+
+        let folder =
+            std::env::temp_dir().join(format!("sniper-installer-watch-{}", uuid::Uuid::new_v4()));
+        let bundle = folder.join("Sniper.app");
+        std::fs::create_dir_all(&bundle).unwrap();
+        assert!(!installer_watches_bundle(&bundle));
+
+        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        ended.wait().unwrap();
+        std::fs::create_dir(folder.join(format!("Sniper.app.previous.{}", ended.id()))).unwrap();
+        std::fs::create_dir(folder.join("Sniper.app.previous.old")).unwrap();
+        assert!(
+            !installer_watches_bundle(&bundle),
+            "one that was left behind"
+        );
+
+        std::fs::create_dir(folder.join(format!("Sniper.app.previous.{}", std::process::id())))
+            .unwrap();
+        assert!(installer_watches_bundle(&bundle));
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(update_installer_script().contains("backup=\"${bundle}.previous.$$\""));
     }
 
     #[test]
