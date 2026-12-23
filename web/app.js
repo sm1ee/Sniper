@@ -1018,6 +1018,7 @@ async function init() {
     loadInterceptRules(),
     loadMatchReplaceRules(),
     loadSequences(),
+    findRunningFuzzerAttack(),
     loadTargetSiteMap(),
   ]);
   for (const result of [...await loads, ...await ownLoads]) {
@@ -6166,6 +6167,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
     loadEventLog(),
     loadMatchReplaceRules(),
     loadSequences(),
+    findRunningFuzzerAttack(),
     loadTargetSiteMap(true),
     state.activeTool === "proxy" && state.activeProxyTab === "oast" ? loadOastCallbacks() : null,
     refreshScannerQuickToggle(),
@@ -20201,6 +20203,27 @@ async function followRestoredFuzzerAttack(attackRecord, sessionId, ownsView) {
     state.fuzzerNotice = "Fuzzer draft changed. Start a new run to see results for the current template.";
   }
   renderFuzzer();
+}
+
+// A draft edited while its attack ran no longer names that attack. The attack
+// goes on sending, and holds the session's next Start, so opening the session
+// looks for it: Stop must have something to stop.
+async function findRunningFuzzerAttack(sessionId = currentSessionId()) {
+  if (!sessionId) return;
+  const response = await fetch(sessionQueryPath("/api/fuzzer/attacks", sessionId));
+  if (!response.ok) return;
+  const running = jsonArray(await response.json()).find((run) => run?.running);
+  if (currentSessionId() !== sessionId || state.fuzzerRunning || state.fuzzerRunningAttackId) return;
+  const active = "Draft changed. The current run is still active; edits apply to the next run.";
+  if (!running) {
+    if (state.fuzzerNotice !== active) return;
+    state.fuzzerNotice = "Fuzzer draft changed. Start a new run to see results for the current template.";
+    renderFuzzer();
+  } else if (running.id !== state.fuzzerAttackRecordId) {
+    // Not waited for: it can run for hours.
+    followRestoredFuzzerAttack(running, sessionId, () => false).catch((error) => console.error(error));
+    if (state.fuzzerRestoredRun && state.fuzzerNotice === active) state.fuzzerRestoredRun.draftNotice = active;
+  }
 }
 
 async function hydrateFuzzerAttackRecordById(recordId, sessionId) {

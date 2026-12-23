@@ -749,7 +749,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8").replace(/\r\n/g, "\n");
 function loadAppFunctions(names, globals) {
-  const context = vm.createContext({ console, resetFindingsUiState() {},
+  const context = vm.createContext({ console, resetFindingsUiState() {}, findRunningFuzzerAttack: async () => {},
     currentSessionId: () => globals.state?.activeSession?.id || null, ...globals });
   for (const name of names) {
     const match = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"));
