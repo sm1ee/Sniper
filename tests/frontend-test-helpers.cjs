@@ -113,6 +113,8 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell", "requestFormatExportBlockedReason"].includes(name))) {
     names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString", "beginsWithAChunk"].filter(name => !(name in globals))])];
   }
+  // The preview goes where the engine does with a Host that names no server.
+  if (names.includes("fuzzerSetupPreflight") && !names.includes("namesARequestHost")) names = [...names, "namesARequestHost"];
   if (names.includes("init")) context.takeOverAutoContentLength ??= () => {};
   // What reads HTTP history reads the hosts that were not read too.
   for (const name of ["loadUnreadHosts", "scheduleUnreadHosts", "renderUnreadHosts"]) context[name] ??= () => {};

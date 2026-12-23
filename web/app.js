@@ -22725,7 +22725,10 @@ function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
   const payloads = splitFuzzerPayloadLines(payloadText);
   const target = activeFuzzerTargetForRequest(raw);
   const httpVersion = replayHttpVersionFromText(raw) || template.http_version || undefined;
-  const options = { target, httpVersion, attackType: state.fuzzerAttackType || "sniper", urlEncode: state.fuzzerUrlEncode !== false };
+  const options = {
+    target, httpVersion, attackType: state.fuzzerAttackType || "sniper", urlEncode: state.fuzzerUrlEncode !== false,
+    setsLength: state.autoContentLength !== false, namesAServer: namesARequestHost,
+  };
   const checked = SniperFuzzerWorkflow.preflight(template, payloads, options);
   const { error } = fuzzerRunControls();
   return { ...checked, ...(error ? { valid: false, errors: [error, ...(checked.errors || [])] } : {}),

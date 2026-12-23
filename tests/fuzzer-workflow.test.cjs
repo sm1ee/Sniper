@@ -218,10 +218,10 @@ test("a marker in a header name can create Host after literal expansion", () => 
   assert.match(workflow.preflight(template, ["Host"]).warnings.join(" "), /Header-name markers/);
 });
 
-test("Content-Length normalization matches Rust UTF-8 sizing, deduplication and ordering", () => {
+test("Content-Length normalization matches Rust UTF-8 sizing, each where it stands", () => {
   const template = request({ body: "q=$payload$", headers: [{ name: "content-length", value: "0" }, { name: "X-Keep", value: "yes" }, { name: "CONTENT-LENGTH", value: "20" }] });
   const expanded = workflow.expandTemplate(template, "é😀");
-  assert.deepEqual(expanded.headers, [{ name: "X-Keep", value: "yes" }, { name: "Content-Length", value: "8" }]);
+  assert.deepEqual(expanded.headers, [{ name: "content-length", value: "8" }, { name: "X-Keep", value: "yes" }, { name: "CONTENT-LENGTH", value: "8" }]);
   assert.deepEqual(workflow.expandTemplate(request({ body: "$payload$", headers: [] }), "x").headers, []);
   assert.equal(workflow.expandTemplate(template, "").headers.at(-1).value, "2");
 });
@@ -229,7 +229,7 @@ test("Content-Length normalization matches Rust UTF-8 sizing, deduplication and 
 test("base64 Content-Length uses decoded length only for canonical Rust STANDARD input", () => {
   for (const [body, length] of [["", "0"], ["YQ==", "1"], ["YWI=", "2"], ["YWJj", "3"], ["8J+YgA==", "4"]]) {
     const expanded = workflow.expandTemplate(request({ body, body_encoding: "base64", headers: [{ name: "content-length", value: "99" }] }), "x");
-    assert.deepEqual(expanded.headers, [{ name: "Content-Length", value: length }]);
+    assert.deepEqual(expanded.headers, [{ name: "content-length", value: length }]);
   }
   for (const body of ["YQ", "YR==", "YWJ=", "YQ==\n", "====", "A===", "-w=="]) {
     const expanded = workflow.expandTemplate(request({ body, body_encoding: "base64", headers: [{ name: "content-length", value: "99" }] }), "!");
@@ -361,7 +361,8 @@ test("an attack sends at most the backend's request limit", () => {
 });
 
 test("effective targets preserve overrides, explicit ports, IPv6 and payload-dependent Host", () => {
-  const template = request({ host: "logical.example.com:8080", headers: [{ name: "Host", value: "$payload$.example.com:8080" }] });
+  const host = "$payload$.example.com:8080";
+  const template = request({ host, headers: [{ name: "Host", value: host }] });
   const checked = workflow.preflight(template, ["one", "two"]);
   assert.equal(checked.effectiveTarget, "https://$payload$.example.com:8080");
   assert.equal(checked.samples[0].effectiveTarget, "https://one.example.com:8080");
@@ -486,6 +487,25 @@ test('targeted legacy removal cannot join payload-token fragments into a new pos
   const raw = 'POST / HTTP/1.1\r\nHost: example.com\r\n\r\n$pay$payload$load$';
   const at = raw.indexOf('$payload$');
   assert.throws(() => workflow.removeRequestSelection(raw, at, at + 9), /expose another position/);
+});
+
+// What build_request_with in src/fuzzer.rs does.
+test("a sample is the request that the engine sends, and goes where that goes", () => {
+  const length = (value, options) => workflow.expandTemplate(
+    request({ path: "/", body: "§hello§", headers: [{ name: "Content-Length", value }, { name: "X-Keep", value: "yes" }] }), "+5", options).headers;
+  assert.equal(length("3")[0].value, "2");
+  assert.equal(length("§3§")[0].value, "+5", "a marked length is the payload's");
+  assert.equal(length("§3§", { position: 1 })[0].value, "3");
+  assert.equal(length("3", { setsLength: false })[0].value, "3");
+
+  const namesAServer = (host) => !/[\s/]/.test(host);
+  const marked = request({ host: "§a.example.com§", path: "/", headers: [{ name: "Host", value: "§a.example.com§" }] });
+  const goesTo = (payload, target) => workflow.preflight(marked, [payload], { namesAServer, target }).samples[0].effectiveTarget;
+  assert.equal(goesTo("b.example.com:81"), "https://b.example.com:81");
+  assert.equal(goesTo("a.example.com/x"), "https://a.example.com:443", "no server has that name");
+  assert.equal(goesTo("a.example.com/x", { scheme: "http", host: "127.0.0.1", port: "8080" }), "http://127.0.0.1:8080");
+  const kept = workflow.preflight(request({ path: "/§a§", body: "ab", headers: [{ name: "Content-Length", value: "9" }] }), ["b"], { setsLength: false });
+  assert.equal(kept.samples[0].request.headers[0].value, "9");
 });
 
 test("a target with a space can be marked, and its marks taken away", () => {

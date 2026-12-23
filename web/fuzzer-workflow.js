@@ -402,7 +402,9 @@
   // (Battering ram); the others keep their originals. Positions count in the
   // order build_request uses: method, path, the authority when no Host header
   // names it, headers, body.
-  function expandTemplate(template, payload, { position = null, urlEncode = false } = {}) {
+  // `setsLength` is the setting that sets Content-Length again, and
+  // `namesAServer` whether a request can go to a host.
+  function expandTemplate(template, payload, { position = null, urlEncode = false, setsLength = true, namesAServer = () => true } = {}) {
     templateShape(template);
     if (typeof payload !== "string") throw new Error("Payload must be a string.");
     const request = { ...template, headers: template.headers.map(header => ({ ...header })) };
@@ -437,12 +439,12 @@
       request.body = fill(request.body, inBody);
     }
     const host = request.headers.find(header => isHeader(header, "host"));
-    if (host) request.host = host.value;
-    if (request.headers.some(header => isHeader(header, "content-length"))) {
+    if (host) request.host = namesAServer(host.value.trim()) ? host.value.trim() : clearPositions(template.host);
+    // A length that is a position is the payload's.
+    if (setsLength && !template.headers.some(header => isHeader(header, "content-length") && markerCount(header.value))) {
       const length = request.body_encoding === "base64" ? base64Length(request.body) : bytes(request.body);
-      if (length !== null) {
-        request.headers = request.headers.filter(header => !isHeader(header, "content-length"));
-        request.headers.push({ name: "Content-Length", value: String(length) });
+      for (const header of request.headers) {
+        if (length !== null && isHeader(header, "content-length")) header.value = String(length);
       }
     }
     return request;
@@ -487,15 +489,14 @@
   }
 
   function effectiveTarget(template, target) {
-    const hostHeader = template.headers.find(header => isHeader(header, "host"));
-    const request = authorityParts((hostHeader ? hostHeader.value : template.host).trim());
+    const request = authorityParts(template.host.trim());
     const scheme = String(target?.scheme || template.scheme).trim();
     const destination = target?.host ? authorityParts(String(target.host).trim()) : request;
     const port = String(target?.port || destination.port || request.port || (scheme.toLowerCase() === "http" ? "80" : "443"));
     return `${scheme}://${destination.host}:${port}`;
   }
 
-  function preflight(template, payloads, { target = null, httpVersion = null, attackType = "battering_ram", urlEncode = false } = {}) {
+  function preflight(template, payloads, { target = null, httpVersion = null, attackType = "battering_ram", urlEncode = false, setsLength = true, namesAServer = undefined } = {}) {
     templateShape(template);
     const validation = validatePayloads(payloads);
     const budget = requestBudget(template, urlEncode);
@@ -537,7 +538,7 @@
         // Leave room for that copy and a normalized Content-Length record.
         const previewBytes = 2 * estimatedBytes + bytes(payload) + 256 + 32 * template.headers.length;
         if (sampleBytes + previewBytes > limits.sampleBytes) { samplesOmitted += 1; continue; }
-        const request = expandTemplate(template, payload, { position, urlEncode });
+        const request = expandTemplate(template, payload, { position, urlEncode, setsLength, namesAServer });
         samples.push({ index, payload, position, request, estimatedBytes, effectiveTarget: effectiveTarget(request, target) });
         sampleBytes += previewBytes;
       }
