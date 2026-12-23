@@ -3810,6 +3810,24 @@ fn note_transfer_encoding_as_sent(
     });
 }
 
+/// Says on the row which headers a request went out without because HTTP/2 has
+/// none for a connection. Some are not among those `handed` to the HTTP client,
+/// and it takes out the others. Transfer-Encoding has a note of its own.
+fn note_left_out_over_http2(notes: &mut Vec<String>, written: &HeaderMap, handed: &HeaderMap) {
+    let of_connection = handed.get(CONNECTION).and_then(|value| value.to_str().ok());
+    let named = of_connection.unwrap_or_default().split(',').map(str::trim);
+    let left_out = written.keys().filter(|name| match name.as_str() {
+        "host" | "content-length" | "transfer-encoding" => false,
+        "connection" | "keep-alive" | "proxy-connection" | "upgrade" => true,
+        "te" if handed.get(TE).is_some_and(|value| value != "trailers") => true,
+        name => !handed.contains_key(name) || named.clone().any(|it| it.eq_ignore_ascii_case(name)),
+    });
+    let left_out = left_out.map(HeaderName::as_str).collect::<Vec<_>>();
+    if !left_out.is_empty() {
+        notes.push(format!("Not sent over HTTP/2: {}.", left_out.join(", ")));
+    }
+}
+
 fn text_response(status: StatusCode, message: impl Into<String>) -> Response<Body> {
     text_response_for_method(status, message, "GET")
 }
@@ -8466,6 +8484,7 @@ async fn execute_http_exchange_with_rules(
         // The server chose HTTP/2, which has names in lower case only.
         Ok(response) if response.version() == Version::HTTP_2 => {
             request_capture.headers = over_http2;
+            note_left_out_over_http2(&mut notes, &request_headers, &outbound_headers);
         }
         Ok(_) => {}
         Err(_) => {

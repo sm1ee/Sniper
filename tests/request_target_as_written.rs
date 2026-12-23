@@ -88,6 +88,10 @@ async fn origin() -> (SocketAddr, Seen) {
 
 /// The same over HTTP/2 without TLS: it keeps `:path`.
 async fn h2_origin() -> (SocketAddr, Seen) {
+    h2_origin_that_keeps(|request| request.uri().path_and_query().unwrap().to_string()).await
+}
+
+async fn h2_origin_that_keeps(what: fn(&Request<Incoming>) -> String) -> (SocketAddr, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Seen::default();
@@ -97,8 +101,7 @@ async fn h2_origin() -> (SocketAddr, Seen) {
             let kept = kept.clone();
             tokio::spawn(async move {
                 let service = service_fn(move |request: Request<Incoming>| {
-                    let target = request.uri().path_and_query().unwrap().to_string();
-                    kept.lock().unwrap().push(target);
+                    kept.lock().unwrap().push(what(&request));
                     async { Ok::<_, Infallible>(Response::new(Body::from("ok"))) }
                 });
                 let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -112,6 +115,17 @@ async fn h2_origin() -> (SocketAddr, Seen) {
 
 /// An origin over TLS that offers `alpn`: it keeps the version and the target.
 async fn tls_origin(alpn: &[&str]) -> (SocketAddr, Seen) {
+    tls_origin_that_keeps(alpn, |request| {
+        let target = request.uri().path_and_query().unwrap();
+        format!("{:?} {target}", request.version())
+    })
+    .await
+}
+
+async fn tls_origin_that_keeps(
+    alpn: &[&str],
+    what: fn(&Request<Incoming>) -> String,
+) -> (SocketAddr, Seen) {
     let certificate = generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let mut config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -139,9 +153,7 @@ async fn tls_origin(alpn: &[&str]) -> (SocketAddr, Seen) {
                     return;
                 };
                 let service = service_fn(move |request: Request<Incoming>| {
-                    let target = request.uri().path_and_query().unwrap();
-                    let line = format!("{:?} {target}", request.version());
-                    kept.lock().unwrap().push(line);
+                    kept.lock().unwrap().push(what(&request));
                     async { Ok::<_, Infallible>(Response::new(Body::from("ok"))) }
                 });
                 let _ = Builder::new(TokioExecutor::new())
@@ -236,6 +248,72 @@ async fn replay_over_http2_sends_the_target_as_written() {
     let refused = replay_all(&state, &addr.to_string(), TARGETS, Some("HTTP/2")).await;
     assert_eq!(refused, [] as [String; 0]);
     assert_eq!(*seen.lock().unwrap(), TARGETS);
+}
+
+/// HTTP/2 has no headers of a connection, so the row says which went out
+/// without a word before: Sniper leaves them out where HTTP/2 was asked for, and
+/// the HTTP client where the server chose it.
+#[tokio::test]
+async fn a_row_says_which_headers_http2_left_out() {
+    let names = |request: &Request<Incoming>| {
+        let mut names: Vec<_> = request.headers().keys().map(|name| name.as_str()).collect();
+        names.sort();
+        names.join(" ")
+    };
+    let (state, _) = start_proxy("headers-h2").await;
+    let insecure = RuntimeSettingsUpdate {
+        upstream_insecure: Some(true),
+        ..Default::default()
+    };
+    let runtime = &state.session().await.runtime;
+    runtime.update(insecure).await.unwrap();
+    let written = [
+        ("Connection", "Upgrade, X-Hop"),
+        ("Upgrade", "h2c"),
+        ("X-Hop", "1"),
+        ("Keep-Alive", "timeout=5"),
+        ("TE", "deflate"),
+        ("Trailer", "x-sum"),
+        ("X-Kept", "1"),
+    ];
+    let (plain, plain_seen) = h2_origin_that_keeps(names).await;
+    let (tls, tls_seen) = tls_origin_that_keeps(&["h2", "http/1.1"], names).await;
+    let left_out = "Not sent over HTTP/2: connection, upgrade, x-hop, keep-alive, te";
+    for (addr, seen, scheme, version, note, kept) in [
+        (
+            plain,
+            plain_seen,
+            "http",
+            Some("HTTP/2"),
+            format!("{left_out}, trailer."),
+            "x-kept",
+        ),
+        (
+            tls,
+            tls_seen,
+            "https",
+            None,
+            format!("{left_out}."),
+            "trailer x-kept",
+        ),
+    ] {
+        let mut request = get(&addr.to_string(), "/");
+        request.scheme = scheme.into();
+        for said in [vec![], vec![note]] {
+            let version = version.map(str::to_string);
+            let sent = request.clone();
+            let row = send_replay_request(state.clone(), sent, None, None, version).await;
+            let mut notes = row.unwrap().notes;
+            notes.retain(|note| note.contains("HTTP/2"));
+            assert_eq!(notes, said, "{scheme}");
+            let more = written.map(|(name, value)| HeaderRecord {
+                name: name.into(),
+                value: value.into(),
+            });
+            request.headers.extend(more);
+        }
+        assert_eq!(seen.lock().unwrap()[1], kept, "{scheme}");
+    }
 }
 
 // Over TLS the server picks the version, and a target override changes where the
