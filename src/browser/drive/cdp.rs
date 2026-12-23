@@ -12,7 +12,7 @@ use tokio::{
 };
 use tokio_tungstenite::{
     client_async_with_config,
-    tungstenite::{protocol::WebSocketConfig, Message},
+    tungstenite::{protocol::WebSocketConfig, Error, Message},
     WebSocketStream,
 };
 
@@ -31,6 +31,7 @@ const SHOWN: Duration = Duration::from_secs(15);
 const MESSAGE: usize = 64 << 20;
 
 const GONE: &str = "The tab is gone.";
+const TOO_LARGE: &str = "This page is too large to be read here.";
 const NO_ANSWER: &str = "The browser does not answer.";
 const NOT_COME: &str =
     "The page has not come yet: the site is slow, or Intercept holds its request. Read the page \
@@ -252,6 +253,7 @@ impl Wire {
             let message = match self.socket.next().await {
                 Some(Ok(Message::Text(text))) => text,
                 Some(Ok(message)) if !message.is_close() => continue,
+                Some(Err(Error::Capacity(_))) => return Err(TOO_LARGE.to_string()),
                 _ => return Err(GONE.to_string()),
             };
             let message = serde_json::from_str(&message)
@@ -861,7 +863,7 @@ impl Driver<'_> {
         while Instant::now() < until {
             // It has what is in frames and web components too.
             let page = match self.page().await {
-                Err(why) if why == SLOW => return Err(why),
+                Err(why) if [SLOW, TOO_LARGE].contains(&&*why) => return Err(why),
                 page => page.ok().flatten(),
             };
             // The page of a new tab is on its way.
@@ -1021,8 +1023,10 @@ impl Driver<'_> {
         let mut page = self.page().await;
         for _ in 0..2 {
             // A page that is on its way elsewhere is read where it arrives.
-            if page.as_ref().is_ok_and(Option::is_some) || page == Err(SLOW.to_string()) {
-                break;
+            match &page {
+                Ok(Some(_)) => break,
+                Err(why) if [SLOW, TOO_LARGE].contains(&&**why) => break,
+                _ => {}
             }
             if page.is_err() {
                 self.take_notes();
@@ -1077,7 +1081,7 @@ impl Driver<'_> {
             let call = json!({ "frameId": id });
             let nodes = match wire.call("Accessibility.getFullAXTree", call).await {
                 Ok(mut tree) => tree["nodes"].take(),
-                Err(_) if owned => continue,
+                Err(why) if owned && why != TOO_LARGE => continue,
                 Err(why) => return Err(why),
             };
             let Value::Array(nodes) = nodes else { continue };
@@ -2240,6 +2244,21 @@ mod tests {
             assert_eq!((outcome.done, outcome.failed), (1, None));
             assert_eq!(outcome.notes, ["A download began: “orders .csv”."]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_page_that_is_too_large_is_not_gone() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        shop.with(|browser| browser.nodes[1]["name"]["value"] = json!("a".repeat(MESSAGE)));
+        let why = "This page is too large to be read here.";
+        let read = round(&shop, &mut drive, &[]).await;
+        assert_eq!(read.unwrap_err(), why);
+        assert_eq!(shop.asked("Accessibility.getFullAXTree").len(), 1);
+        let wait = Step::Wait {
+            text: Some("a".to_string()),
+        };
+        let outcome = round(&shop, &mut drive, &[wait]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed.as_deref()), (0, Some(why)));
     }
 
     #[tokio::test]
