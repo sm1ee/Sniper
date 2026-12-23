@@ -1540,6 +1540,12 @@ impl AppState {
     /// Otherwise only a full save does, and the session list would show the
     /// counts of the last one until the session is loaded again.
     async fn register_live_counts(&self, session: &Arc<SessionContext>) -> Result<()> {
+        let journals = {
+            // Whatever a journal has by now is in memory too, and no save is
+            // about to empty it. What comes later makes the next start count.
+            let _persist_guard = session.owned_persist_guard().await;
+            session.journal_replay_bytes()
+        };
         let counts = session_live_counts(session).await;
         let overview = session.overview().await;
         let sessions = self.sessions.clone();
@@ -1552,6 +1558,7 @@ impl AppState {
                 metadata.fuzzer_count = counts.fuzzer_count;
                 metadata.rule_count = counts.rule_count;
                 metadata.overview = overview;
+                metadata.counted_journals = (journals > 0).then_some(journals);
             })
         })
         .await?
@@ -4982,6 +4989,83 @@ mod tests {
         })
         .unwrap();
         (data_dir, state)
+    }
+
+    // A session's journals stay after a quit, so each start read its whole
+    // history again, and the window waited for that.
+    #[tokio::test]
+    async fn a_start_counts_a_session_again_only_when_its_journals_have_more() {
+        let listed = |state: &AppState, id| state.sessions.summary(id).unwrap().request_count;
+        for before in ["a quit", "a crash", "a load", "a save"] {
+            let (data_dir, state) = rename_session_test_state();
+            let config = state.config.clone();
+            let first = state.sessions.active_session_id();
+            let id = state.sessions.create_session(None).unwrap().id;
+            let session = state.session_context_for_id(id).await.unwrap();
+            let message = MessageRecord::from_headers_and_body(&Default::default(), b"", 16);
+            let record = TransactionRecord::http(
+                chrono::Utc::now(),
+                "GET".into(),
+                "http".into(),
+                "example.com".into(),
+                "/".into(),
+                Some(200),
+                1,
+                message,
+                None,
+                Vec::new(),
+                None,
+                None,
+            );
+            let other = uuid::Uuid::new_v4().to_string();
+            let own = record.id.to_string();
+            session.store.insert(record).await;
+            session.store.settle_journal().await.unwrap();
+            let journal = session.storage_dir().join("transactions.journal");
+            let line = fs::read_to_string(&journal).unwrap();
+            if before != "a crash" {
+                state.persist_other_loaded_sessions().await.unwrap();
+            }
+            if before == "a save" {
+                // As when the quit is cancelled.
+                state.activate_session(id).await.unwrap();
+                state.persist_active_session().await.unwrap();
+                state.activate_session(first).await.unwrap();
+            }
+            drop((session, state));
+
+            if ["a quit", "a crash"].contains(&before) {
+                if before == "a crash" {
+                    assert_eq!(listed(&AppState::new(config.clone()).unwrap(), id), 1);
+                }
+                // No start reads this session, or it would put the number right.
+                let registry = data_dir.join("sessions/registry.json");
+                let mut held: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+                for session in held["sessions"].as_array_mut().unwrap() {
+                    if session["id"] == id.to_string() {
+                        session["request_count"] = serde_json::json!(77);
+                    }
+                }
+                fs::write(&registry, serde_json::to_vec(&held).unwrap()).unwrap();
+                assert_eq!(
+                    listed(&AppState::new(config.clone()).unwrap(), id),
+                    77,
+                    "{before}"
+                );
+                fs::write(&journal, format!("{line}{}", line.replace(&own, &other))).unwrap();
+            } else {
+                if before == "a load" {
+                    let state = AppState::new(config.clone()).unwrap();
+                    state.session_context_for_id(id).await.unwrap();
+                }
+                // Emptied, and then as long again with another request.
+                assert_eq!(fs::metadata(&journal).unwrap().len(), 0, "{before}");
+                fs::write(&journal, line.replace(&own, &other)).unwrap();
+            }
+            assert_eq!(listed(&AppState::new(config).unwrap(), id), 2, "{before}");
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
     }
 
     #[tokio::test]

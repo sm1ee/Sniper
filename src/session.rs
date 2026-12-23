@@ -98,6 +98,11 @@ pub struct SessionMetadata {
     /// that carry its name; nothing else is saved for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// How long the journals were whose traffic the counts include, if any. A
+    /// start counts again where they are not as long. Whoever sets the counts
+    /// sets this too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted_journals: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1552,14 +1557,7 @@ impl SessionContext {
     /// compacts them all, so this is the signal for when that rewrite is worth
     /// its cost.
     pub fn journal_replay_bytes(&self) -> u64 {
-        let journal = transaction_journal_path(&self.storage_dir);
-        let checkpoint = transaction_journal_checkpoint_path(&journal);
-        let websockets = websocket_journal_path(&self.storage_dir);
-        [journal, checkpoint, websockets]
-            .iter()
-            .filter_map(|path| fs::metadata(path).ok())
-            .map(|metadata| metadata.len())
-            .sum()
+        journal_bytes(&self.storage_dir)
     }
 
     pub async fn replace_workspace_snapshot_checked_and_persist(
@@ -2008,6 +2006,8 @@ impl SessionContext {
             TrafficOverview::from_records(transactions.iter().map(|(record, _)| record)),
             &snapshot,
         );
+        // This save empties the journals.
+        metadata.counted_journals = None;
 
         let snapshot_file = snapshot_path(&self.storage_dir);
         let transactions_file = transactions_path(&self.storage_dir);
@@ -2449,7 +2449,9 @@ impl SessionRegistry {
             .unwrap_or(registry.active_session_id);
         for session in &mut registry.sessions {
             let storage_dir = session_dir(&root_dir, session.id);
-            if session.id == first_id || !has_journaled_traffic(&storage_dir) {
+            let journals = journal_bytes(&storage_dir);
+            if session.id == first_id || journals == 0 || session.counted_journals == Some(journals)
+            {
                 continue;
             }
             match load_session_snapshot_read_only(
@@ -2458,12 +2460,14 @@ impl SessionRegistry {
                 max_transaction_entries,
             ) {
                 Ok(snapshot) => {
-                    repair_registry |= update_metadata_counts_from_snapshot(
+                    update_metadata_counts_from_snapshot(
                         session,
                         &snapshot,
                         max_entries,
                         max_transaction_entries,
                     );
+                    session.counted_journals = Some(journals);
+                    repair_registry = true;
                 }
                 Err(error) => warn!(
                     ?error,
@@ -2622,6 +2626,7 @@ impl SessionRegistry {
             overview: SessionOverview::default(),
             created_by,
             group: session_group_name(group.as_deref())?,
+            counted_journals: None,
         };
 
         persist_session_snapshot(&self.root_dir, &metadata, &StoredSessionSnapshot::default())?;
@@ -3430,7 +3435,9 @@ fn update_metadata_counts_from_snapshot(
         || metadata.event_count != next_event_count
         || metadata.fuzzer_count != next_fuzzer_count
         || metadata.rule_count != next_rule_count
-        || metadata.overview != next_overview;
+        || metadata.overview != next_overview
+        // A load empties the journals.
+        || metadata.counted_journals.is_some();
 
     metadata.request_count = next_request_count;
     metadata.websocket_count = next_websocket_count;
@@ -3438,6 +3445,7 @@ fn update_metadata_counts_from_snapshot(
     metadata.fuzzer_count = next_fuzzer_count;
     metadata.rule_count = next_rule_count;
     metadata.overview = next_overview;
+    metadata.counted_journals = None;
 
     changed
 }
@@ -3974,6 +3982,7 @@ fn recovered_session_metadata(
         overview: SessionOverview::default(),
         created_by: None,
         group: None,
+        counted_journals: None,
     };
     update_metadata_counts_from_snapshot(
         &mut metadata,
@@ -4000,6 +4009,7 @@ fn default_session_metadata(name: &str) -> SessionMetadata {
         overview: SessionOverview::default(),
         created_by: None,
         group: None,
+        counted_journals: None,
     }
 }
 
@@ -5093,7 +5103,7 @@ fn load_session_snapshot_with_mode(
     Ok(snapshot)
 }
 
-fn has_journaled_traffic(storage_dir: &Path) -> bool {
+fn journal_bytes(storage_dir: &Path) -> u64 {
     let journal = transaction_journal_path(storage_dir);
     [
         transaction_journal_checkpoint_path(&journal),
@@ -5101,7 +5111,9 @@ fn has_journaled_traffic(storage_dir: &Path) -> bool {
         websocket_journal_path(storage_dir),
     ]
     .iter()
-    .any(|path| fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0))
+    .filter_map(|path| fs::metadata(path).ok())
+    .map(|metadata| metadata.len())
+    .sum()
 }
 
 pub(crate) fn move_corrupt_session_file_aside(path: &Path, label: &str) -> Result<()> {
