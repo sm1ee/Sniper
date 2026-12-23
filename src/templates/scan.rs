@@ -1878,9 +1878,8 @@ impl Run {
                         // wait to hear them called.
                         let oast_ids = match &self.oast {
                             Some(watch) if block.reads_interaction => {
-                                let ids = run.oast_ids_in(&built);
-                                watch.expect(&ids);
-                                ids
+                                watch.expect(&built.oast_ids);
+                                built.oast_ids.clone()
                             }
                             _ => Vec::new(),
                         };
