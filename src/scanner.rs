@@ -3051,6 +3051,7 @@ fn password_response_matches(
             spans.push(head.start()..end);
         }
     }
+    spans.retain(|span| !password_is_a_label_among_labels(body, span));
     // The sort is stable, so a legacy match goes before the literal at the same
     // key. A key inside a value that is listed is a part of that value.
     spans.sort_by_key(|span| span.start);
@@ -3063,6 +3064,48 @@ fn password_response_matches(
         apart
     });
     spans
+}
+
+/// Whether the value is one word, `"password":"Passwort"`, in an object of
+/// labels: at least three more, each beginning as a word that is shown does,
+/// and nothing that a record of a user has, such as a number or an address.
+fn password_is_a_label_among_labels(body: &str, span: &std::ops::Range<usize>) -> bool {
+    static PAIR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""[^"\\]{1,80}"\s*:\s*(?:"((?:[^"\\]|\\.)*)"|[^\s"])"#)
+            .expect("valid label pattern")
+    });
+    // The labels next to it are enough: a table can have thousands.
+    const AROUND: usize = 1000;
+    let value = body[span.clone()].trim_end_matches('"');
+    let word = value.rsplit('"').next().unwrap_or(value);
+    let mut letters = word.chars();
+    if !letters
+        .next()
+        .is_some_and(|first| first.is_ascii_uppercase())
+        || !letters.all(|letter| letter.is_ascii_lowercase())
+    {
+        return false;
+    }
+    let is_label = |label: &str| {
+        let shown = |first: char| first.is_uppercase() || !first.is_ascii() || first == '\\';
+        label.starts_with(shown)
+            && !label.contains('@')
+            && (label.contains('\\') || !label.contains(|letter: char| letter.is_ascii_digit()))
+    };
+    let from = previous_char_boundary(body, span.start.saturating_sub(AROUND));
+    let to = next_char_boundary(body, (span.end + AROUND).min(body.len()));
+    let before = &body[from..span.start];
+    let before = &before[before.rfind(['{', '}']).map_or(0, |at| at + 1)..];
+    let after = &body[span.end..to];
+    let after = &after[..after.find(['{', '}']).unwrap_or(after.len())];
+    let mut labels = 0;
+    for pair in PAIR.captures_iter(before).chain(PAIR.captures_iter(after)) {
+        match pair.get(1) {
+            Some(label) if is_label(label.as_str()) => labels += 1,
+            _ => return false,
+        }
+    }
+    labels >= 3
 }
 
 // ASCII quote/backslash offsets are always UTF-8 boundaries. Each discovered
@@ -11606,6 +11649,52 @@ mod tests {
             r#"<script>if("password"===e.type||x)</script>"#,
         );
         assert!(!page.contains(&password), "a comparison in a page's script");
+    }
+
+    // `"password":"Passwort"` in a table of labels was a high finding.
+    #[test]
+    fn a_word_in_a_table_of_labels_is_not_a_password() {
+        let found = |body: &str| -> Vec<String> {
+            let record = make_record(
+                vec![],
+                vec![("content-type", "application/json")],
+                body,
+                200,
+            );
+            findings_for_rule(&record, "disclosure")
+                .into_iter()
+                .map(|finding| finding.evidence)
+                .collect()
+        };
+        for body in [
+            r#"{"login":"Anmelden","username":"Benutzername","password":"Passwort","remember":"Angemeldet bleiben"}"#,
+            r#"{"de":{"hello":"Hallo {name}","password":"Passwort","send":"Senden","back":"Zurück","close":"Schließen"}}"#,
+        ] {
+            assert_eq!(found(body), Vec::<String>::new(), "{body}");
+        }
+        // The secret beside the labels, and a word that nothing tells to be one.
+        for (body, evidence) in [
+            (
+                concat!(
+                    r#"{"login":"Anmelden","user":"Name","password":"Passwort","send":"Senden","#,
+                    r#""db_password":"Tr0ub4dor9Horse"}"#
+                ),
+                r#"password":"Tr0ub4dor9Horse""#,
+            ),
+            (r#"{"password":"Passwort"}"#, r#"password":"Passwort""#),
+            (
+                r#"{"id":7,"name":"Alice","city":"Berlin","country":"Germany","password":"Sunshine"}"#,
+                r#"password":"Sunshine""#,
+            ),
+            (
+                r#"{"name":"Alice","mail":"alice@example.com","city":"Berlin","country":"Germany","password":"Sunshine"}"#,
+                r#"password":"Sunshine""#,
+            ),
+        ] {
+            let found = found(body);
+            let listed = found.iter().any(|shown| shown.ends_with(evidence));
+            assert!(listed, "{body}: {found:?}");
+        }
     }
 
     fn password_match_for_test(body: &str, script: bool, corrected: bool) -> Option<String> {
