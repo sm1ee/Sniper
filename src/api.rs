@@ -7403,6 +7403,9 @@ fn target_site_map_hosts(
 
         host.request_count += 1;
         push_unique(&mut host.schemes, record.scheme.clone());
+        if record.is_a_guess {
+            continue;
+        }
 
         let path = host
             .paths
@@ -23347,6 +23350,7 @@ mod tests {
             status: Some(204),
             note_count: 2,
             is_websocket: true,
+            is_a_guess: false,
         }];
         let recon = crate::recon::ReconStore::from_snapshot(crate::recon::ReconSnapshot {
             endpoints: vec![
@@ -23470,6 +23474,7 @@ mod tests {
             status: Some(200),
             note_count: 0,
             is_websocket: false,
+            is_a_guess: false,
         })
         .collect();
         let recon = crate::recon::ReconStore::from_snapshot(crate::recon::ReconSnapshot {
@@ -23768,6 +23773,37 @@ mod tests {
         assert_eq!(site_map.len(), 1);
         assert_eq!(site_map[0].paths.len(), 1);
         assert_eq!(site_map[0].paths[0].note_count, 2);
+    }
+
+    // As in the Map: a guess says nothing about what the site has.
+    #[tokio::test]
+    async fn target_site_map_leaves_out_what_only_the_fuzzer_or_a_scan_tried() {
+        let (state, data_dir) = test_state("sniper-site-map-guesses");
+        let session = state.session().await;
+        for (path, status, note) in [
+            ("/orders", 200, "one note"),
+            ("/orders", 500, crate::model::FUZZER_NOTE),
+            ("/admin1", 404, crate::model::FUZZER_NOTE),
+            ("/.env", 200, crate::model::TEMPLATE_SCAN_NOTE),
+        ] {
+            let mut record = test_replay_response_record(path, status);
+            record.notes = vec![note.to_string()];
+            session.store.insert(record).await;
+        }
+        let site_map: Vec<crate::target::TargetHostNode> = response_json(
+            get_target_site_map(
+                State(state),
+                HeaderMap::new(),
+                Query(super::TargetSiteMapQuery { session_id: None }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(site_map[0].request_count, 4);
+        let paths = &site_map[0].paths;
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert_eq!((&*paths[0].path, paths[0].status), ("/orders", Some(200)));
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     // The Scope screen asks every 1.2 seconds. With 20,000 paths each answer was

@@ -267,6 +267,8 @@ pub struct SiteMapRecord {
     pub status: Option<u16>,
     pub note_count: usize,
     pub is_websocket: bool,
+    /// As in the Map: it counts for its host, and its path is left out.
+    pub is_a_guess: bool,
 }
 
 pub struct TransactionStore {
@@ -3337,6 +3339,7 @@ impl TransactionStore {
                 let (record_path, query) = path_and_query(&record.path);
                 if record.method != method
                     || record_path != path
+                    || record.is_a_guess()
                     || crate::service_map::canonical_origin(&format!(
                         "{}://{}",
                         record.scheme, record.host
@@ -3587,6 +3590,7 @@ impl TransactionStore {
                 status: record.status,
                 note_count: record.notes.len() + usize::from(record.user_note.is_some()),
                 is_websocket: record.is_websocket(),
+                is_a_guess: record.is_a_guess(),
             })
             .collect()
     }
@@ -8491,6 +8495,11 @@ pub(crate) mod tests {
             let parameters = paths["/orders"]["get"]["parameters"].as_array().unwrap();
             assert_eq!(parameters.len(), 1, "{parameters:?}");
             assert_eq!(parameters[0]["name"], "page");
+            let read = store
+                .service_map_parameters(Uuid::new_v4(), "https://api.example.com", "GET", "/orders")
+                .await;
+            assert_eq!((read.rows, read.parameters.len()), (1, 1));
+            assert_eq!(read.parameters[0].name, "page");
             drop(store);
             fs::remove_dir_all(dir).unwrap();
         }
