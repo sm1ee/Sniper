@@ -256,6 +256,9 @@ pub struct FuzzerAttackRecord {
     pub completed_at: DateTime<Utc>,
     pub status: FuzzerAttackStatus,
     pub template: EditableRequest,
+    /// The server the requests went to, where it was chosen beside the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<RequestTargetOverride>,
     #[serde(default)]
     pub payload_count: usize,
     #[serde(default)]
@@ -668,13 +671,22 @@ impl FuzzerAttackRecord {
         }
     }
 
+    /// Where it goes. The `Host` in the template can name another place.
+    fn destination(&self) -> String {
+        let chosen = self.target.as_ref().map(|target| {
+            let place = crate::agent::acts::origin(&self.template, Some(target));
+            place.split_once("://").map(|(_, host)| host.to_string())
+        });
+        chosen.flatten().unwrap_or(self.template.host.clone())
+    }
+
     pub fn summary(&self) -> FuzzerAttackSummary {
         FuzzerAttackSummary {
             id: self.id,
             started_at: self.started_at,
             completed_at: self.completed_at,
             status: self.status.clone(),
-            host: self.template.host.clone(),
+            host: self.destination(),
             path: self.template.path.clone(),
             payload_count: self.payload_count,
             result_count: self.results.len(),
@@ -825,6 +837,7 @@ pub async fn start_attack(
         completed_at: started_at,
         status: FuzzerAttackStatus::Completed,
         template: template.clone(),
+        target: target.clone(),
         payload_count: plan.payloads.len(),
         marker_count: plan.positions,
         results: Vec::new(),
@@ -848,7 +861,7 @@ pub async fn start_attack(
             format!(
                 "Sending {} to {}{}",
                 count_of(record.planned, "request"),
-                template.host,
+                record.destination(),
                 template.path
             ),
             ("fuzzer", record.id),
@@ -1034,7 +1047,7 @@ impl AttackRun {
                 let message = format!(
                     "{} · {}{}",
                     record.requests_sent(),
-                    self.template.host,
+                    record.destination(),
                     self.template.path
                 );
                 ended = Some((level, title, message));
@@ -2043,6 +2056,7 @@ mod tests {
             completed_at: started_at,
             status: FuzzerAttackStatus::Completed,
             template: local_template("127.0.0.1:1".parse().unwrap(), "/$payload$"),
+            target: None,
             payload_count: 3,
             marker_count: 1,
             results: vec![
@@ -3049,6 +3063,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    /// The log and the list named the Host header, a server that got nothing.
+    #[tokio::test]
+    async fn a_run_says_where_it_went_not_what_its_host_header_says() {
+        let addr = upstream(Duration::ZERO).await;
+        let (state, session, data_dir) = scratch_state("destination").await;
+        let mut template = local_template(addr, "/api/orders/$payload$");
+        template.host = "shop.example.com".to_string();
+        let options = FuzzerAttackOptions {
+            attack_type: FuzzerAttackType::Sniper,
+            url_encode: false,
+            concurrency: 1,
+            delay: None,
+            stop_match: None,
+            by_agent: false,
+        };
+        let target = RequestTargetOverride {
+            scheme: "http".to_string(),
+            host: addr.ip().to_string(),
+            port: addr.port().to_string(),
+        };
+        let started = start_attack(
+            state,
+            Arc::clone(&session),
+            template,
+            vec!["1".to_string()],
+            None,
+            None,
+            Some(target),
+            options,
+        )
+        .await
+        .unwrap();
+        wait_for_end(&session, started.id).await;
+
+        assert_eq!(session.fuzzer.list(None).await[0].host, addr.to_string());
+        let place = format!("{addr}/api/orders/$payload$");
+        let mut said = Vec::new();
+        for _ in 0..100 {
+            said = session.event_log.snapshot(None).await;
+            said.retain(|entry| entry.source == "fuzzer");
+            if said.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(said.len(), 2);
+        for entry in said {
+            assert!(entry.message.ends_with(&place), "{}", entry.message);
+        }
+        // Kept for Reuse setup, over a restart too.
+        let kept = serde_json::to_value(session.fuzzer.get(started.id).await.unwrap()).unwrap();
+        assert_eq!(kept["target"]["port"], addr.port().to_string());
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[test]
     fn fuzzer_attack_record_accepts_legacy_missing_collections() {
         let record: FuzzerAttackRecord = serde_json::from_value(serde_json::json!({
@@ -3113,6 +3183,7 @@ mod tests {
                     body_encoding: BodyEncoding::Utf8,
                     preview_truncated: false,
                 },
+                target: None,
                 payload_count: 1,
                 marker_count: 1,
                 results: Vec::new(),

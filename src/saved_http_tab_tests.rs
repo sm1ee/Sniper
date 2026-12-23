@@ -319,6 +319,7 @@ async fn saved_http_tab_duplicate_clones_every_saved_field_without_focus_or_capt
         completed_at: Utc::now(),
         status: FuzzerAttackStatus::Completed,
         template: request(),
+        target: None,
         payload_count: 2,
         marker_count: 1,
         results: vec![],

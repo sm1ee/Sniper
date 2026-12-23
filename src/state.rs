@@ -5777,6 +5777,7 @@ mod tests {
                     body_encoding: BodyEncoding::Utf8,
                     preview_truncated: false,
                 },
+                target: None,
                 payload_count: 1,
                 marker_count: 1,
                 results: Vec::new(),

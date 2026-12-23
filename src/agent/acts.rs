@@ -501,7 +501,7 @@ fn marked(request: &EditableRequest) -> String {
 }
 
 /// Where a request goes. Its `Host` can name another place.
-pub(super) fn origin(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
+pub(crate) fn origin(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
     let to = Destination::new(&request.scheme, request.host.trim(), target.cloned());
     // One that has no address is not sent.
     goes_to(&to.request, to.target.as_ref())

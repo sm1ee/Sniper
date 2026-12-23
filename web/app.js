@@ -4131,7 +4131,7 @@ function applyFuzzerWorkspace(fields, sessionId, { keepShownRun = false } = {}) 
       workflow.readGeneration += 1;
       workflow.readBusy = false;
       if (workflow.notice === "Loading saved run…"
-        || workflow.notice === "Reuse requires confirmation. Original source and transport overrides are not retained.") {
+        || workflow.notice === "Reuse requires confirmation.") {
         workflow.notice = "";
       }
     }
@@ -21355,9 +21355,13 @@ async function readFuzzerSavedRun(action) {
         || new TextEncoder().encode(payloadsText).length > 4 * 1024 * 1024 || payloads.length > 5000) {
         throw new Error("This retained run exceeds the request or payload editor limits. The current draft was not replaced.");
       }
-      workflow.notice = "Reuse requires confirmation. Original source and transport overrides are not retained.";
+      const target = normalizeFuzzerTargetOverride(record.target);
+      workflow.notice = "Reuse requires confirmation.";
       showConfirmDialog(
-        "Replace the current request and payload draft with this retained run?\n\nThe request is reconstructed from its saved template; original raw formatting, source transaction and target override are unavailable. Any current source and target override will be cleared. A saved template HTTP version is kept when present; otherwise the draft uses HTTP/1.1. The original separate HTTP-version override cannot be recovered. Review the destination and HTTP version before starting. Reuse does not send requests." + partialNotice,
+        "Replace the current request and payload draft with this retained run?\n\nThe request is reconstructed from its saved template"
+        + (target ? " and target; original raw formatting and source transaction are unavailable."
+          : "; original raw formatting, source transaction and target override are unavailable. Any current source and target override will be cleared.")
+        + " A saved template HTTP version is kept when present; otherwise the draft uses HTTP/1.1. The original separate HTTP-version override cannot be recovered. Review the destination and HTTP version before starting. Reuse does not send requests." + partialNotice,
         () => {
           if (!ownsSelection()) return;
           invalidateFuzzerRun();
@@ -21373,10 +21377,13 @@ async function readFuzzerSavedRun(action) {
           state.fuzzerStopMatchText = record.stop_match?.text || "";
           state.fuzzerStopRegex = !!record.stop_match?.regex;
           state.fuzzerSourceTransactionId = null;
-          state.fuzzerTarget = null;
+          state.fuzzerTarget = target;
           state.fuzzerTargetRequestText = null;
+          if (target) bindFuzzerTarget(requestText);
           clearFuzzerAttackRecord();
-          state.fuzzerNotice = "Reused saved template and result payloads. Source and target overrides were cleared; review the destination and HTTP version before starting.";
+          state.fuzzerNotice = target
+            ? "Reused saved template, target and result payloads. Review the HTTP version before starting."
+            : "Reused saved template and result payloads. Source and target overrides were cleared; review the destination and HTTP version before starting.";
           workflow.notice = "Saved run reused as a new draft. No requests were sent.";
           scheduleWorkspaceStateSave();
           renderFuzzer();

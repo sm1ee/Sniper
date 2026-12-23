@@ -61,7 +61,7 @@ payload는 UTF-8 바이트로 들어가고, 위치 밖의 바이트는 그대로
 `View or reuse a saved run`에서 `Refresh`를 누르고 실행을 고른다.
 
 - `View results`: 현재 요청, payload, 연결 대상을 그대로 두고 저장된 결과만 본다.
-- `Reuse setup`: 확인을 받은 뒤 요청과 payload 초안, 공격 방식, URL 인코딩, 동시 요청 수를 바꾼다. 저장된 실행에는 원래 원문 포맷, source transaction, target override가 없어 복구하지 않는다. 현재 초안에 있던 무관한 source와 target도 지운다. HTTP 버전은 저장된 template 버전이 있으면 그 값을, 없으면 HTTP/1.1을 쓴다. 실행 전에 대상과 버전을 다시 확인한다.
+- `Reuse setup`: 확인을 받은 뒤 요청과 payload 초안, 공격 방식, URL 인코딩, 동시 요청 수를 바꾼다. 연결 대상을 따로 정한 실행이면 그 대상도 되살린다. 저장된 실행에는 원래 원문 포맷과 source transaction이 없어 복구하지 않는다. 현재 초안에 있던 무관한 source와 target은 지운다. HTTP 버전은 저장된 template 버전이 있으면 그 값을, 없으면 HTTP/1.1을 쓴다. 실행 전에 대상과 버전을 다시 확인한다.
 - 중단된 Sniper 실행을 `Reuse setup`하면 결과에 남은 payload만 원래 순서대로 되살린다. 빠진 payload는 만들지 않고, 남은 개수를 확인 창에 보여 준다. 위치 정보가 맞지 않으면 재사용하지 않는다. 이때도 `View results`는 쓸 수 있다.
 - 줄바꿈이 든 API payload나 편집기 한도를 넘는 실행은 초안으로 복원하지 않는다. `View results`로는 볼 수 있다.
 

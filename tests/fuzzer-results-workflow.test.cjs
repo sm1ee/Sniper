@@ -51,8 +51,9 @@ function fixture() {
     'followRestoredFuzzerAttack', 'followFuzzerAttack', 'normalizeFuzzerAttackRecord', 'setFuzzerAttackRecord', 'clearFuzzerAttackRecord', 'showFuzzerResultDetail', 'hideFuzzerDetailPanel',
     'clearFuzzerResponsePane', 'invalidateFuzzerRun', 'resetFuzzer', 'updateFuzzerRequestText', 'updateFuzzerPayloadsText', 'markFuzzerDraftChanged',
     'requireOkResponse', 'readApiErrorMessage', 'cloneEditableRequest', 'buildEditableRawRequest', 'normalizedHeaders', 'mergeHeaders', 'headerNameEquals',
+    'normalizeRepeaterTargetInput', 'normalizePortValue', 'stripIpv6Brackets',
     'stopFuzzerAttack', 'setCompareBase', 'openCompareModal', 'closeCompareModal', 'clearCompareState', 'splitFuzzerPayloadLines', 'retireFindingActionProgress', 'invalidateFindingNavigation', 'setActiveTool',
-  ], { refreshHistoryFindings() {}, workspaceLoaded: true, HTMLElement: class HTMLElement {}, state, els, TextEncoder, FUZZER_POLL_MS: 0, setTimeout: callback => { timers.push(callback); return 0; }, document: { getElementById: id => els[id], activeElement: null },
+  ], { refreshHistoryFindings() {}, workspaceLoaded: true, HTMLElement: class HTMLElement {}, state, els, URL, TextEncoder, FUZZER_POLL_MS: 0, setTimeout: callback => { timers.push(callback); return 0; }, document: { getElementById: id => els[id], activeElement: null },
     _fuzzerAttackLoadGeneration: 0, _fuzzerDetailGeneration: 0,
     compareBaseId: null, compareBaseSessionId: null, compareLoadGeneration: 0,
     compareBaseRecord: null, compareTargetRecord: null, compareActiveTab: 'request', compareReturnFocus: null,
@@ -551,6 +552,19 @@ for (const scheme of ['http', 'https']) test(`Reuse waits for confirmation, clea
   assert.match(f.state.fuzzerRequestText, /^GET \/\$payload\$ HTTP\/2/);
   assert.deepEqual(Array.from(f.c.splitFuzzerPayloadLines(f.state.fuzzerPayloadsText)), ['a', '']);
   assert.equal(f.state.fuzzerAttackRecord, null); assert.equal(f.requests.length, 1);
+});
+// It went back to the Host header, a server that the run had not sent to.
+test('Reuse keeps the target that the run was sent to', async () => {
+  const f = fixture(), saved = run('run-b');
+  saved.target = { scheme: 'https', host: '127.0.0.1', port: '19211' };
+  f.pick('run-b'); const read = f.reuse();
+  f.requests.at(-1).resolve(response(saved)); await read;
+  assert.doesNotMatch(f.confirmations[0].message, /target override/i);
+  f.confirmations[0].confirm();
+  assert.deepEqual({ ...f.state.fuzzerTarget }, saved.target);
+  assert.equal(f.state.fuzzerTargetRequestText, 'https://example.com', 'it holds while the Host does');
+  assert.equal(f.state.fuzzerSourceTransactionId, null);
+  assert.doesNotMatch(f.state.fuzzerNotice, /cleared/);
 });
 test('Reuse of a Sniper run restores its payload list once and its attack options', async () => {
   const f = fixture(), saved = run('run-b');
