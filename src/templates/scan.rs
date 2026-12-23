@@ -338,6 +338,12 @@ impl TemplateScanStore {
         Some((job.id, job.targets.first()?.clone()))
     }
 
+    /// Whether origins wait while no scan runs and no pump looks at them.
+    fn waits(&self) -> bool {
+        let waiting = !self.snapshot.lock().unwrap().auto.queued.is_empty();
+        waiting && !self.is_running() && self.pump.try_lock().is_ok()
+    }
+
     /// Takes back the mark of an origin the auto scan did not send to after
     /// all, so that its next sighting queues it again.
     fn unmark(&self, origin: &str) {
@@ -1033,6 +1039,11 @@ pub async fn observe(
         || crate::proxy::targets_own_listener(state, session, &target.scheme, &target.authority)
             .await
     {
+        // Hosts that waited when Sniper quit go on here: starting Sniper
+        // sends nothing by itself.
+        if session.template_scans.waits() {
+            tokio::spawn(pump(Arc::clone(state), Arc::clone(session)));
+        }
         return;
     }
     {
@@ -3325,6 +3336,101 @@ mod tests {
             .filter(|seen| seen.path == "/.git/config")
             .count();
         assert_eq!(sent, 1);
+    }
+
+    fn wait_in_queue(session: &SessionContext, address: &std::net::SocketAddr) {
+        let mut snapshot = session.template_scans.snapshot.lock().unwrap();
+        snapshot.auto.enabled = true;
+        snapshot.auto.queued.push_back(format!("http://{address}"));
+    }
+
+    // The queue comes back with the session after a restart, and nothing is
+    // sent because Sniper started.
+    #[tokio::test]
+    async fn hosts_that_waited_over_a_restart_go_on_with_the_next_request() {
+        let (address, _, server) = site(1, false).await;
+        let state = scan_state_with("auto-restart", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        state
+            .templates
+            .set_auto(&["example-auto-config".into()], true)
+            .unwrap();
+        let session = state.session().await;
+        wait_in_queue(&session, &address);
+        assert!(auto_jobs(&session).is_empty());
+        // The host that waits is seen again.
+        observe(&state, &session, "http", &address.to_string()).await;
+        let jobs = auto_settled(&session).await;
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        // Another one, which the auto scan never sends to, does as well.
+        session.template_scans.unmark(&format!("http://{address}"));
+        wait_in_queue(&session, &address);
+        observe(&state, &session, "https", "outside.example.com").await;
+        assert_eq!(auto_settled(&session).await.len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn templates_turned_on_start_every_session_that_receives() {
+        let (address, _, server) = site(1, false).await;
+        let state = scan_state_with("auto-ports", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        let id = state
+            .create_inactive_session(Some("port".into()))
+            .await
+            .unwrap()
+            .id;
+        state.open_session_port(id).await.unwrap();
+        let port = state.session_port_context(id).unwrap();
+        port.runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                scope_patterns: Some(vec!["127.0.0.1".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let active = state.session().await;
+        wait_in_queue(&active, &address);
+        wait_in_queue(&port, &address);
+        let on = serde_json::json!({"ids": ["example-auto-config"], "enabled": true});
+        let _ = super::super::library::set_auto(
+            State(state.clone()),
+            Json(serde_json::from_value(on).unwrap()),
+        )
+        .await;
+        assert_eq!(auto_settled(&active).await.len(), 1);
+        assert_eq!(auto_settled(&port).await.len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stopping_an_agents_scan_gives_the_next_waiting_host_its_turn() {
+        let (slow, _, slow_server) = site(1, true).await;
+        let (address, _, server) = site(1, false).await;
+        let state = scan_state_with("auto-agent", &["127.0.0.1"], AUTO_TEMPLATES).await;
+        state
+            .templates
+            .set_auto(&["example-auto-config".into()], true)
+            .unwrap();
+        let session = state.session().await;
+        let job = start(
+            State(state.clone()),
+            Json(request(
+                session.id(),
+                serde_json::json!({
+                    "targets": [format!("http://{slow}")],
+                    "ids": ["example-auto-off"],
+                    "acknowledged": true,
+                }),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        let job: Uuid = serde_json::from_value(job["id"].clone()).unwrap();
+        wait_in_queue(&session, &address);
+        crate::api::end_jobs(&state, session.id(), vec![crate::agent::Job::Scan(job)]).await;
+        assert_eq!(auto_settled(&session).await.len(), 1);
+        slow_server.abort();
+        server.abort();
     }
 
     // A scan that could not start sent nothing: its origin is not kept as

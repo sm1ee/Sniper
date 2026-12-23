@@ -1904,14 +1904,21 @@ pub async fn set_passive(
 }
 
 /// Turns templates on or off for the auto scan, which then starts on hosts
-/// that waited for something to send.
+/// that waited for something to send, in each session that receives.
 pub async fn set_auto(
     State(state): State<Arc<AppState>>,
     Json(request): Json<PassiveRequest>,
 ) -> Response {
     let response = turn_on(&state, request, TemplateLibrary::set_auto, "auto_enabled").await;
-    let session = state.session().await;
-    tokio::spawn(crate::templates::scan::pump(Arc::clone(&state), session));
+    let mut receiving = vec![state.session().await];
+    let rows = state.sessions.activity_rows();
+    receiving.extend(
+        rows.iter()
+            .filter_map(|row| state.session_port_context(row.id)),
+    );
+    for session in receiving {
+        tokio::spawn(crate::templates::scan::pump(Arc::clone(&state), session));
+    }
     response
 }
 

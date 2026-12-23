@@ -9001,7 +9001,7 @@ async fn answer_agent(
 }
 
 /// Ends what an agent started and left running.
-async fn end_jobs(state: &Arc<AppState>, session_id: Uuid, jobs: Vec<Job>) {
+pub(crate) async fn end_jobs(state: &Arc<AppState>, session_id: Uuid, jobs: Vec<Job>) {
     if jobs.is_empty() {
         return;
     }
@@ -9013,7 +9013,15 @@ async fn end_jobs(state: &Arc<AppState>, session_id: Uuid, jobs: Vec<Job>) {
     for job in jobs {
         match job {
             Job::Attack(id) => session.fuzzer.stop(Some(id)).await,
-            Job::Scan(id) => session.template_scans.stop(Some(id)).await,
+            Job::Scan(id) => {
+                let stopped = session.template_scans.stop(Some(id)).await;
+                if stopped {
+                    // The auto scan's hosts may have waited for this one.
+                    let session = Arc::clone(&session);
+                    tokio::spawn(crate::templates::scan::pump(Arc::clone(state), session));
+                }
+                stopped
+            }
             Job::Recon(id) => session.recon.stop(Some(id)).await,
         };
     }
