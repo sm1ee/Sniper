@@ -2681,6 +2681,8 @@ struct HeardBody {
     size: usize,
     /// The size that its `Content-Length` gives.
     promised: Option<usize>,
+    /// The client left in the middle of it.
+    broke_off: bool,
 }
 
 impl LiveBody {
@@ -2693,6 +2695,7 @@ impl LiveBody {
             first,
             size: read.len(),
             promised: rest_size.map(|rest| read.len() + rest as usize),
+            broke_off: false,
         }));
         let body = ReadOn {
             read,
@@ -2729,14 +2732,18 @@ impl hyper::body::Body for ReadOn {
             return std::task::Poll::Ready(Some(Ok(Frame::data(read))));
         }
         let frame = std::task::ready!(std::pin::Pin::new(&mut self.rest).poll_frame(context));
-        if let Some(data) = frame
-            .as_ref()
-            .and_then(|frame| frame.as_ref().ok()?.data_ref())
-        {
-            let mut heard = self.heard.lock().unwrap_or_else(|error| error.into_inner());
-            heard.size = heard.size.saturating_add(data.len());
-            append_body_preview(&mut heard.first, data, self.max_preview);
+        let mut heard = self.heard.lock().unwrap_or_else(|error| error.into_inner());
+        match &frame {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    heard.size = heard.size.saturating_add(data.len());
+                    append_body_preview(&mut heard.first, data, self.max_preview);
+                }
+            }
+            Some(Err(_)) => heard.broke_off = true,
+            None => {}
         }
+        drop(heard);
         std::task::Poll::Ready(frame)
     }
 
@@ -6944,6 +6951,15 @@ async fn execute_streaming_http_exchange(
         first = first.body(live.body);
     }
     let mut send_result = first.send().await;
+    // The client left in the middle of its upload: no failure of the site. The
+    // guard makes the row.
+    let broke_off = |heard: &Heard| {
+        let heard = heard.lock().unwrap_or_else(|error| error.into_inner());
+        heard.broke_off
+    };
+    if send_result.is_err() && heard.as_ref().is_some_and(broke_off) {
+        return Response::new(Body::empty());
+    }
     // A body that passed as it came cannot be sent again.
     let sent_again = heard.is_none()
         && send_result
@@ -7480,7 +7496,8 @@ fn capture_streamed(
 fn capture_heard(headers: &HeaderMap, heard: &Heard, max_preview: usize) -> MessageRecord {
     let heard = heard.lock().unwrap_or_else(|error| error.into_inner());
     // An answer can come before the last of the upload.
-    let size = heard.promised.unwrap_or(heard.size);
+    let promised = heard.promised.filter(|_| !heard.broke_off);
+    let size = promised.unwrap_or(heard.size);
     capture_streamed(headers, &heard.first, size, max_preview)
 }
 

@@ -646,7 +646,7 @@ async fn an_upload_that_is_answered_early_has_its_whole_size() {
     assert_eq!(row.request.body_size, OVER_THE_LIMIT);
 }
 
-// The row had no body.
+// The row had a 502 and blamed the site, or it had no body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upload_whose_client_leaves_is_no_failure_of_the_site() {
     let proxy = Proxy::start("upload-client-left").await;
@@ -654,8 +654,8 @@ async fn an_upload_whose_client_leaves_is_no_failure_of_the_site() {
     let site = listener.local_addr().unwrap();
     let body = upload(OVER_THE_LIMIT);
     let length = format!("Content-Length: {OVER_THE_LIMIT}");
-    // While it waits for the answer.
-    for size in [OVER_THE_LIMIT] {
+    // In the middle of it, and while it waits for the answer.
+    for size in [OVER_THE_LIMIT - 10_000, OVER_THE_LIMIT] {
         let path = format!("/{size}");
         let line = format!("POST http://{site}{path}");
         let taken = async {
