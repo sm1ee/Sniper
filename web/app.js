@@ -1961,14 +1961,9 @@ function bindEvents() {
       : clamp(index + (event.key === "ArrowDown" ? 1 : -1), 0, rows.length - 1);
     rows[next].focus();
   });
-  // The ⋯ menu closes once an item is chosen or the click lands elsewhere.
+  // The ⋯ menu closes once an item is chosen.
   els.dashboardSessionsMore.addEventListener("click", (event) => {
     if (event.target.closest(".context-menu-item")) els.dashboardSessionsMore.open = false;
-  });
-  document.addEventListener("click", (event) => {
-    if (els.dashboardSessionsMore.open && !els.dashboardSessionsMore.contains(event.target)) {
-      els.dashboardSessionsMore.open = false;
-    }
   });
   onClickWithProgress(els.dashboardOpenStorageBtn, () => {
     const sessionId = state.dashboardStorageSessionId;
@@ -2331,11 +2326,6 @@ function bindEvents() {
     els.replayTabSettings.open = false;
     applyReplayArrangement();
     scheduleUiSettingsSave();
-  });
-  document.addEventListener("click", (event) => {
-    if (els.replayTabSettings.open && !els.replayTabSettings.contains(event.target)) {
-      els.replayTabSettings.open = false;
-    }
   });
   els.replayEmptyNewTabButton.addEventListener("click", () => openBlankReplayTab());
   els.replayEmptyImportCurlButton.addEventListener("click", () => openCurlImportModal());
@@ -36457,6 +36447,26 @@ function onOpenMenuKeydown(event) {
   items[next]?.focus();
 }
 document.addEventListener("keydown", onOpenMenuKeydown, true);
+
+// The ⋯ menus are <details>, which close neither on Esc nor on a click
+// elsewhere. Esc is read before a dialog reads it, and closes the menu alone.
+function onMoreMenuEscape(event) {
+  if (event.key !== "Escape" || event.isComposing) return;
+  const dialog = getActiveModalAction()?.modal;
+  const menu = Array.from(document.querySelectorAll("details.more-menu[open]"))
+    .find((open) => open.getClientRects().length > 0 && (!dialog || dialog.contains(open)));
+  if (!menu) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  menu.open = false;
+  menu.querySelector("summary").focus();
+}
+document.addEventListener("keydown", onMoreMenuEscape, true);
+document.addEventListener("click", (event) => {
+  for (const menu of document.querySelectorAll("details.more-menu[open]")) {
+    if (!menu.contains(event.target)) menu.open = false;
+  }
+}, true);
 
 // Esc puts a list's details away as their × does, when nothing nearer takes it.
 // Read before the menus are, which close on the same key.

@@ -1379,10 +1379,6 @@
       els.More.open = false;
       els.ImportFile.click();
     });
-    // The menu closes when the click lands elsewhere.
-    on(doc, "click", (event) => {
-      if (els.More?.open && !els.More.contains?.(event.target)) els.More.open = false;
-    });
     on(els.ImportFile, "change", () => {
       const file = els.ImportFile.files?.[0];
       els.ImportFile.value = "";
