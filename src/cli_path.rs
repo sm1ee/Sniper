@@ -298,7 +298,8 @@ fn login_shell() -> String {
 /// .zshenv, and nothing else of the person, for a command.
 #[cfg(all(not(windows), not(target_os = "linux")))]
 fn zsh_dir_from_startup(home: &Path) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
+    use std::io::Read as _;
+    use std::os::{fd::AsRawFd as _, unix::ffi::OsStringExt as _};
     const MARK: &[u8] = b"SNIPER-ZDOTDIR=";
     let mut zsh = std::process::Command::new("/bin/zsh")
         .args(["-c", "print -rn -- \"SNIPER-ZDOTDIR=$ZDOTDIR\""])
@@ -317,7 +318,13 @@ fn zsh_dir_from_startup(home: &Path) -> Option<PathBuf> {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let output = zsh.wait_with_output().ok()?.stdout;
+    // All that zsh printed is in the pipe. Its end may never come: a program
+    // that .zshenv left running holds the pipe open.
+    let mut pipe = zsh.stdout.take()?;
+    // SAFETY: the descriptor is the pipe's, open until the end of this function.
+    unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut output = Vec::new();
+    let _ = pipe.read_to_end(&mut output);
     let at = output.windows(MARK.len()).rposition(|part| part == MARK)?;
     let value = output[at + MARK.len()..].to_vec();
     (!value.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(value)))
@@ -1061,6 +1068,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(zsh_dir_from_startup(home), Some(home.join("my zsh")));
+
+        // A program that .zshenv leaves running keeps the output open.
+        std::fs::write(
+            home.join(".zshenv"),
+            "/bin/sleep 6 &\nexport ZDOTDIR=\"$HOME/my zsh\"\n",
+        )
+        .unwrap();
+        let asked = std::time::Instant::now();
+        assert_eq!(zsh_dir_from_startup(home), Some(home.join("my zsh")));
+        assert!(asked.elapsed() < std::time::Duration::from_secs(5));
 
         let names = |shell| {
             profile_files(home, home, shell)
