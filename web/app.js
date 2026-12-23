@@ -2193,15 +2193,17 @@ function bindEvents() {
         });
       }
     }
-    // So does a row of results, for the request it sent: what follows a good
-    // result is to try it again in Replay.
-    for (const rows of [els.fuzzerResultsBody, document.getElementById("sequenceRunResultsBody")]) {
+    // So does a row of results, for the request it is about: what follows a
+    // good result is to try it again in Replay. A click selects the row, but on
+    // a step of a Sequence run it leaves for HTTP history.
+    const sequenceSteps = document.getElementById("sequenceRunResultsBody");
+    for (const rows of [els.fuzzerResultsBody, els.findingsBody, sequenceSteps]) {
       rows?.addEventListener("contextmenu", (e) => {
         const row = e.target.closest("tr");
-        const recordId = row?.dataset.transactionId;
+        const recordId = row?.dataset.transactionId || row?.dataset.recordId;
         if (!recordId) return;
         e.preventDefault();
-        if (rows === els.fuzzerResultsBody) selectFuzzerRow(row);
+        if (rows !== sequenceSteps) row.click();
         paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()));
       });
     }

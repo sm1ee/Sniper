@@ -27,8 +27,8 @@ function fixture(cached = false, surface = 'requestView') {
   f.els.findingsDetailJump=element({recordId:record.id});
   // The panes that hold the record they show themselves.
   for(const key of ['fuzzerDetailReqCM','fuzzerDetailResCM','replayResponseCM','websocketHandshakeCM'])f.els[key]=element();
-  // The tables of results: a Fuzzer attack's and a Sequence run's.
-  f.els.fuzzerResultsBody=element();f.els.sequenceRunResultsBody=element();
+  // The tables of results: a Fuzzer attack's, the Findings and a Sequence run's.
+  f.els.fuzzerResultsBody=element();f.els.findingsBody=element();f.els.sequenceRunResultsBody=element();
   const oldGetElement=f.document.getElementById;f.document.getElementById=id=>id==='paneContextMenu'?pane:id==='sequenceRunResultsBody'?f.els.sequenceRunResultsBody:oldGetElement(id);
   f.document.addEventListener=doc.addEventListener;
   Object.assign(c,{URLSearchParams,window:{...c.window,innerWidth:1000,innerHeight:800},
@@ -134,16 +134,15 @@ for(const [surface,show] of Object.entries(held))test(`${surface} opens the pane
 });
 // A row of results is about the request it sent. Its menu acts on that one
 // without the row being opened first.
-for(const surface of ['fuzzerResultsBody','sequenceRunResultsBody'])test(`a row of ${surface} opens the pane menu for the request it sent`,async()=>{
+for(const [surface,key] of [['fuzzerResultsBody','transactionId'],['findingsBody','recordId'],['sequenceRunResultsBody','transactionId']])test(`a row of ${surface} opens the pane menu for the request it sent`,async()=>{
   const f=fixture(false,surface),chosen=[];f.state.selectedId=null;f.state.selectedRecord=null;
-  f.c.selectFuzzerRow=row=>chosen.push(row.dataset.transactionId);
-  const at=dataset=>({clientX:10,clientY:10,target:{closest:selector=>selector==='tr'&&dataset?{dataset}:null}});
+  const at=dataset=>({clientX:10,clientY:10,target:{closest:selector=>selector==='tr'&&dataset?{dataset,click:()=>chosen.push(dataset[key])}:null}});
   // A request that failed before it was sent, and the space below the rows.
-  let kept=0;for(const dataset of [{transactionId:''},{},null])f.els[surface].dispatch('contextmenu',{...at(dataset),preventDefault(){kept++;}});
+  let kept=0;for(const dataset of [{[key]:''},{},null])f.els[surface].dispatch('contextmenu',{...at(dataset),preventDefault(){kept++;}});
   assert.equal(kept,0);assert.equal(f.pane.classList.contains('hidden'),true);assert.deepEqual(chosen,[]);
-  let prevented=0;f.els[surface].dispatch('contextmenu',{...at({transactionId:record.id}),preventDefault(){prevented++;}});
+  let prevented=0;f.els[surface].dispatch('contextmenu',{...at({[key]:record.id}),preventDefault(){prevented++;}});
   assert.equal(prevented,1,"the webview's own menu stays away");assert.equal(f.pane.classList.contains('hidden'),false);
-  assert.deepEqual(chosen,surface==='fuzzerResultsBody'?[record.id]:[],'a Fuzzer row is the selected one then');
+  assert.deepEqual(chosen,surface==='sequenceRunResultsBody'?[]:[record.id],'the row is the selected one then; a step has no selection, its click leaves for History');
   f.click();assert.equal(f.requests.length,1);assert.equal(f.requests[0].url,'/api/transactions/record-a?session_id=session-a');
   f.requests[0].resolve({ok:true,json:async()=>record});await tick();
   assert.equal(successful(f),true);
