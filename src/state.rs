@@ -2249,10 +2249,11 @@ impl AppState {
             let contexts = self.session_contexts.lock().await;
             contexts.get(&id).cloned()
         };
-        // The Fuzzer stores every exchange, each with a brief tracked scan, so
-        // its attack ends before the session is checked for proxy work.
+        // The Fuzzer and Check access store every exchange, each with a brief
+        // tracked scan, so they end before the session is checked for proxy work.
         if let Some(session) = cached_session.as_ref() {
-            if session.fuzzer.stop(None).await {
+            let attacked = session.fuzzer.stop(None).await;
+            if session.access.stop(None).await || attacked {
                 crate::proxy::wait_for_session_proxy_work_to_finish(
                     id,
                     std::time::Duration::from_secs(2),
@@ -2415,14 +2416,17 @@ impl AppState {
         for session in contexts {
             let operation_lock = self.session_operation_lock(session.id()).await;
             let _operation_guard = operation_lock.lock_owned().await;
-            // A scan storing a match, or the Fuzzer storing an exchange,
-            // persists the session under the mutation guard, so both stop
-            // before the guard is taken.
+            // A scan storing a match, or the Fuzzer or Check access storing an
+            // exchange, persists the session under the mutation guard, so they
+            // stop before the guard is taken.
             let scanned = session.template_scans.stop(None).await;
             let fuzzed = session.fuzzer.stop(None).await;
+            let checked = session.access.stop(None).await;
             let _guard = session.owned_mutation_guard().await;
             let reconned = session.recon.stop(None).await;
-            if (scanned || fuzzed || reconned) && self.sessions.contains_session(session.id()) {
+            if (scanned || fuzzed || checked || reconned)
+                && self.sessions.contains_session(session.id())
+            {
                 session.persist_state_only().await?;
             }
         }

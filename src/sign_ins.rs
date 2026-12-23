@@ -531,6 +531,16 @@ pub fn of(headers: &[HeaderRecord]) -> Vec<HeaderRecord> {
     found
 }
 
+/// Whether a request has anything that can sign it in. A cookie that counts
+/// visits cannot, and any other one may.
+pub fn may_sign_in(headers: &[HeaderRecord]) -> bool {
+    let may = |((name, _), _): &(Pair, bool)| {
+        let cookie = name.strip_prefix(COOKIE);
+        cookie.is_none_or(|name| !name.is_empty() && !is_not_who(&name.to_ascii_lowercase()))
+    };
+    pairs(headers).iter().any(may)
+}
+
 /// Signs a request in with other headers, or out with none. The new ones stand
 /// where the first old one stood, and the rest keeps its order.
 pub fn put(headers: &mut Vec<HeaderRecord>, sign_in: &[HeaderRecord]) {
@@ -728,6 +738,11 @@ const NOT_WHO: [&str; 17] = [
     "datadome",
 ];
 
+/// The name of a cookie, in lower case.
+fn is_not_who(name: &str) -> bool {
+    NOT_WHO.iter().any(|start| name.starts_with(start))
+}
+
 /// In front of the name of a cookie, which a header can have too.
 const COOKIE: &str = "cookie ";
 
@@ -750,7 +765,7 @@ fn pairs(headers: &[HeaderRecord]) -> Vec<(Pair, bool)> {
             let (name, value) = (name.trim(), value.trim());
             let lower = name.to_ascii_lowercase();
             let who = !value.is_empty()
-                && !NOT_WHO.iter().any(|start| lower.starts_with(start))
+                && !is_not_who(&lower)
                 && !lower.contains("csrf")
                 && !lower.contains("xsrf")
                 && (is_secret(name, value) || names_a_user(&lower));

@@ -1,0 +1,452 @@
+//! Whether somebody else was given what the owner of a request is given. The
+//! table at the end is what it says of each kind of answer.
+
+use std::{ops::Range, sync::LazyLock};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    model::TransactionRecord,
+    response_changes::{compare, text, Change, Comparison, Part, Stopped},
+    sign_ins::looks_signed_out,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// The owner's own data.
+    Same,
+    /// An answer, and another one: likely data of their own.
+    Different,
+    Refused,
+    /// Nothing can be said. In doubt it is this one.
+    Unclear,
+}
+
+pub(super) const SIGNED_OUT: &str = "Looks signed out";
+pub(super) const CUT_OFF: &str = "The answer did not come whole";
+
+/// What `other` was given, by what the owner was given before it and after it:
+/// what differs between those two changes by itself. The owner's answers are
+/// 2xx, whole, and signed in.
+pub(super) fn judge(
+    owner: &TransactionRecord,
+    again: &TransactionRecord,
+    other: &TransactionRecord,
+) -> (Verdict, Option<&'static str>) {
+    use Verdict::*;
+    if looks_signed_out(other) {
+        return (Refused, Some(SIGNED_OUT));
+    }
+    match other.status {
+        Some(403 | 404 | 405) => return (Refused, None),
+        Some(200..=299) => {}
+        _ => return (Unclear, None),
+    }
+    if other.cut_off().is_some() {
+        return (Unclear, Some(CUT_OFF));
+    }
+    // The owner's first answer is the later side of both, so that the places of
+    // the changes are places in one text.
+    let own = compare(again.into(), owner.into());
+    let this = compare(other.into(), owner.into());
+    let many = |why: &Stopped| *why != Stopped::ManyChanges;
+    if let Some(why) = own.stopped.or(this.stopped.filter(many)) {
+        return (Unclear, Some(why.sentence()));
+    }
+    let by_itself: Option<Vec<_>> = in_body(&own).map(|change| change.range.clone()).collect();
+    let Some(by_itself) = by_itself else {
+        return (Unclear, Some("The owner's own answers differ"));
+    };
+    let body = text(owner.response.as_ref());
+    let units: Vec<u16> = body.iter().flat_map(|body| body.encode_utf16()).collect();
+    let mut in_doubt = false;
+    for change in in_body(&this) {
+        let Some(range) = &change.range else {
+            return (Different, None);
+        };
+        if by_itself.iter().any(|own| holds(own, range))
+            || change.noise && is_of_a_form(&units, range)
+        {
+            continue;
+        }
+        let touches = |own: &Range<usize>| own.start < range.end && range.start < own.end;
+        if !change.noise && !by_itself.iter().any(touches) {
+            return (Different, None);
+        }
+        in_doubt = true;
+    }
+    if in_doubt {
+        return (Unclear, Some("Only values that look random differ"));
+    }
+    if other.status != owner.status {
+        return (Unclear, None);
+    }
+    let says = match &body {
+        Some(body) => says_something(body, &units, &by_itself),
+        None => true,
+    };
+    match says {
+        true => (Same, None),
+        false => (Unclear, Some("The answer says nothing")),
+    }
+}
+
+/// The headers say who asked and when, and nothing of the data.
+fn in_body(found: &Comparison) -> impl Iterator<Item = &Change> {
+    found.changes.iter().filter(|it| it.part == Part::Body)
+}
+
+/// Whether a change lies in what changes by itself. One of no length is
+/// something that is not there: what stands beside a clock is no part of it.
+fn holds(own: &Range<usize>, change: &Range<usize>) -> bool {
+    if own == change {
+        return true;
+    }
+    match change.is_empty() {
+        true => own.start < change.start && change.end < own.end,
+        false => own.start <= change.start && change.end <= own.end,
+    }
+}
+
+/// Whether a value is the token of a page or a form, by what is written beside
+/// it. Each session has its own, and it is no part of the data.
+fn is_of_a_form(body: &[u16], value: &Range<usize>) -> bool {
+    const NEAR: usize = 120;
+    let ends = |unit: &u16| "<>{},;".encode_utf16().any(|end| end == *unit);
+    let before = &body[value.start.saturating_sub(NEAR)..value.start];
+    let before = &before[before.iter().rposition(ends).unwrap_or(0)..];
+    let after = &body[value.end..(value.end + NEAR).min(body.len())];
+    let after = &after[..after.iter().position(ends).unwrap_or(after.len())];
+    let beside = [before, after].map(String::from_utf16_lossy).concat();
+    let beside = beside.to_ascii_lowercase();
+    [
+        "csrf",
+        "xsrf",
+        "nonce",
+        "authenticity_token",
+        "verificationtoken",
+        "viewstate",
+        "\"_token\"",
+    ]
+    .iter()
+    .any(|name| beside.contains(name))
+}
+
+/// Whether anything is told once what changes by itself is taken away. Everybody
+/// gets `{"items":[]}`, a clock, and the empty page an app starts in.
+fn says_something(body: &str, units: &[u16], by_itself: &[Range<usize>]) -> bool {
+    let without = |put: &str| {
+        let (mut rest, mut at) = (String::new(), 0);
+        for own in by_itself {
+            rest += &String::from_utf16_lossy(&units[at..own.start.max(at)]);
+            rest += put;
+            at = own.end.max(at);
+        }
+        rest + &String::from_utf16_lossy(&units[at..])
+    };
+    if body.trim_start().starts_with(['{', '[']) {
+        // A value becomes `null`; a part of a text or a member is cut out.
+        let mut read = ["null", ""].into_iter().map(without);
+        if let Some(value) = read.find_map(|rest| serde_json::from_str::<Value>(&rest).ok()) {
+            return has_value(&value);
+        }
+    }
+    let mut rest = without(" ");
+    if body.trim_start().starts_with('<') {
+        for hidden in HIDDEN.iter() {
+            rest = hidden.replace_all(&rest, " ").into_owned();
+        }
+    }
+    rest.contains(char::is_alphanumeric)
+}
+
+fn has_value(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) => false,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => text.contains(char::is_alphanumeric),
+        Value::Array(items) => items.iter().any(has_value),
+        Value::Object(fields) => fields.values().any(has_value),
+    }
+}
+
+/// What a page does not show, and then its tags.
+static HIDDEN: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let whole = |name| format!(r"(?is)<{name}\b.*?</{name}\s*>");
+    let names = ["script", "style", "noscript", "template", "head"];
+    let tags = [r"(?s)<!--.*?-->|<[^>]*>|&#?\w+;".to_string()];
+    let shapes = names.map(whole).into_iter().chain(tags);
+    shapes
+        .map(|shape| Regex::new(&shape).expect("a valid pattern"))
+        .collect()
+});
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::model::{MessageRecord, CUT_OFF_NOTE};
+
+    fn answer(status: u16, kind: &str, body: &[u8]) -> TransactionRecord {
+        let headers = [(http::header::CONTENT_TYPE, kind.parse().unwrap())];
+        let headers = headers.into_iter().collect();
+        let message = |body| MessageRecord::from_headers_and_body(&headers, body, 4096);
+        TransactionRecord::http(
+            Utc::now(),
+            "GET".to_string(),
+            "https".to_string(),
+            "shop.example.com".to_string(),
+            "/orders/1001".to_string(),
+            Some(status),
+            1,
+            message(&[]),
+            Some(message(body)),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    fn json(status: u16, body: &str) -> TransactionRecord {
+        answer(status, "application/json", body.as_bytes())
+    }
+
+    fn page(body: &str) -> TransactionRecord {
+        answer(200, "text/html", body.as_bytes())
+    }
+
+    fn to(location: &str) -> TransactionRecord {
+        let mut answer = json(302, "");
+        let headers = &mut answer.response.as_mut().unwrap().headers;
+        headers.push(crate::model::HeaderRecord {
+            name: "location".to_string(),
+            value: location.to_string(),
+        });
+        answer
+    }
+
+    #[test]
+    fn what_somebody_else_was_given() {
+        use Verdict::*;
+        let order = r#"{"id":1001,"owner":"ada","total":42}"#;
+        let timed = |at: &str, id: &str| {
+            format!(
+                r#"{{"at":"2026-01-02T10:00:{at}Z","request":"{id}","owner":"ada","total":42}}"#
+            )
+        };
+        let (one, two, three) = (
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "3d813cbb-47fb-32ba-91df-831e1593ac29",
+        );
+        let form = |token: &str, name: &str| {
+            format!(
+                "<html><head><title>x</title></head><body><form><input type=hidden \
+                 name=csrf_token value=\"{token}\"></form><p>Orders of {name}</p></body></html>"
+            )
+        };
+        let (token, other_token) = ("k3Jd82hfKs91LqPz7XcV0bNm", "Zp07Wq5rTy3Ua9Sd1Fg6HjKl");
+        let shell = "<!doctype html><html><head><title>Shop</title></head><body>\
+                     <noscript>You need JavaScript.</noscript><div id=root></div>\
+                     <script src=/app.js></script></body></html>";
+        let table: Vec<(&str, [TransactionRecord; 3], Verdict)> = vec![
+            (
+                "the same data",
+                [json(200, order), json(200, order), json(200, order)],
+                Same,
+            ),
+            (
+                "401",
+                [json(200, order), json(200, order), json(401, "{}")],
+                Refused,
+            ),
+            (
+                "403",
+                [json(200, order), json(200, order), json(403, "{}")],
+                Refused,
+            ),
+            (
+                "404",
+                [json(200, order), json(200, order), json(404, "{}")],
+                Refused,
+            ),
+            (
+                "405",
+                [json(200, order), json(200, order), json(405, "{}")],
+                Refused,
+            ),
+            (
+                "a login page",
+                [
+                    json(200, order),
+                    json(200, order),
+                    to("/login?next=/orders"),
+                ],
+                Refused,
+            ),
+            (
+                "another redirect",
+                [json(200, order), json(200, order), to("/orders/7")],
+                Unclear,
+            ),
+            (
+                "429",
+                [json(200, order), json(200, order), json(429, "{}")],
+                Unclear,
+            ),
+            (
+                "500",
+                [json(200, order), json(200, order), json(500, "{}")],
+                Unclear,
+            ),
+            (
+                "their own data",
+                [
+                    json(200, order),
+                    json(200, order),
+                    json(200, r#"{"id":2002,"owner":"bob","total":7}"#),
+                ],
+                Different,
+            ),
+            (
+                "an error with 200",
+                [
+                    json(200, order),
+                    json(200, order),
+                    json(200, r#"{"error":"not yours"}"#),
+                ],
+                Different,
+            ),
+            (
+                "a field more than the owner has",
+                [
+                    json(200, &timed("01", one)),
+                    json(200, &timed("03", two)),
+                    json(
+                        200,
+                        &timed("02", three).replace(",\"owner", ",\"role\":\"guest\",\"owner"),
+                    ),
+                ],
+                Different,
+            ),
+            (
+                "a clock and a random id",
+                [
+                    json(200, &timed("01", one)),
+                    json(200, &timed("03", two)),
+                    json(200, &timed("02", three)),
+                ],
+                Same,
+            ),
+            (
+                "another id that the owner always gets",
+                [
+                    json(200, &timed("01", one)),
+                    json(200, &timed("01", one)),
+                    json(200, &timed("01", two)),
+                ],
+                Unclear,
+            ),
+            (
+                "nothing but a clock",
+                [
+                    json(200, r#"{"now":"2026-01-02T10:00:01Z"}"#),
+                    json(200, r#"{"now":"2026-01-02T10:00:03Z"}"#),
+                    json(200, r#"{"now":"2026-01-02T10:00:02Z"}"#),
+                ],
+                Unclear,
+            ),
+            (
+                "no body",
+                [json(200, ""), json(200, ""), json(200, "")],
+                Unclear,
+            ),
+            (
+                "an empty list",
+                [
+                    json(200, r#"{"items":[],"total":0,"more":false}"#),
+                    json(200, r#"{"items":[],"total":0,"more":false}"#),
+                    json(200, r#"{"items":[],"total":0,"more":false}"#),
+                ],
+                Unclear,
+            ),
+            (
+                "the token of the form is each session's own",
+                [
+                    page(&form(token, "ada")),
+                    page(&form(token, "ada")),
+                    page(&form(other_token, "ada")),
+                ],
+                Same,
+            ),
+            (
+                "a page of their own",
+                [
+                    page(&form(token, "ada")),
+                    page(&form(token, "ada")),
+                    page(&form(other_token, "bob")),
+                ],
+                Different,
+            ),
+            (
+                "the empty page of an app",
+                [page(shell), page(shell), page(shell)],
+                Unclear,
+            ),
+            (
+                "the same file",
+                [
+                    answer(200, "application/pdf", b"%PDF\xff\x00one"),
+                    answer(200, "application/pdf", b"%PDF\xff\x00one"),
+                    answer(200, "application/pdf", b"%PDF\xff\x00one"),
+                ],
+                Same,
+            ),
+            (
+                "a file that is made anew each time",
+                [
+                    answer(200, "application/pdf", b"%PDF\xff\x00one"),
+                    answer(200, "application/pdf", b"%PDF\xff\x00two"),
+                    answer(200, "application/pdf", b"%PDF\xff\x00six"),
+                ],
+                Unclear,
+            ),
+            (
+                "another status",
+                [json(200, order), json(200, order), json(203, order)],
+                Unclear,
+            ),
+        ];
+        for (what, [owner, again, other], verdict) in table {
+            assert_eq!(judge(&owner, &again, &other).0, verdict, "{what}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_all_there_is_unclear() {
+        let order = json(200, r#"{"id":1001,"owner":"ada"}"#);
+        let mut part = order.clone();
+        part.notes = vec![format!("{CUT_OFF_NOTE} timed out")];
+        assert_eq!(
+            judge(&order, &order, &part),
+            (Verdict::Unclear, Some(CUT_OFF))
+        );
+
+        // Sniper keeps only the beginning of a long one.
+        let mut long = order.clone();
+        long.response.as_mut().unwrap().preview_truncated = true;
+        for of in [
+            [&long, &order, &order],
+            [&order, &long, &order],
+            [&order, &order, &long],
+        ] {
+            let (verdict, why) = judge(of[0], of[1], of[2]);
+            assert_eq!(verdict, Verdict::Unclear);
+            assert!(why.unwrap().contains("beginning of a body"));
+        }
+    }
+}

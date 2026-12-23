@@ -1,0 +1,726 @@
+//! Check access: sends the chosen requests again as other accounts and signed
+//! out, and says where the answer is the same. The owner's request goes out
+//! twice, so that what changes by itself counts for nothing. The sends go the
+//! way every Replay send goes, a few endpoints at a time, and each has its row
+//! in HTTP history.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{watch, Mutex as AsyncMutex},
+    task::AbortHandle,
+    time::Instant,
+};
+use uuid::Uuid;
+
+use crate::{
+    event_log::{count_of, EventLevel},
+    fuzzer::FuzzerDelay,
+    model::{EditableRequest, HeaderRecord, TransactionRecord},
+    proxy::{try_send_replay_request_for_session, SentFrom},
+    session::SessionContext,
+    sign_ins::{looks_signed_out, of, put},
+    state::AppState,
+};
+
+pub(crate) mod plan;
+pub mod verdict;
+
+use plan::{told, Endpoint, LeftOut, Plan};
+use verdict::{judge, Verdict, CUT_OFF, SIGNED_OUT};
+
+const MOST_CHECKS: usize = 20;
+const MOST_ENDPOINTS: usize = 2_000;
+/// Endpoints that are asked at one time. The requests to one of them go out one
+/// after the other.
+const AT_ONCE: usize = 4;
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// A check without its rows, as the list has it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccessSummary {
+    pub id: Uuid,
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    pub running: bool,
+    /// Stopped before every endpoint was asked.
+    pub stopped: bool,
+    /// The names of the sign-ins it sends as, and whether it sends signed out.
+    pub accounts: Vec<String>,
+    pub signed_out: bool,
+    /// The requests that were chosen, and why some of them do not go out.
+    pub chosen: usize,
+    pub left_out: BTreeMap<LeftOut, usize>,
+    pub endpoints: usize,
+    /// The most requests it sends, and those it has sent.
+    pub planned: usize,
+    pub sent: usize,
+    pub stand_out: usize,
+    /// The accounts that looked signed out wherever they asked.
+    pub ended: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccessCheck {
+    #[serde(flatten)]
+    pub summary: AccessSummary,
+    pub rows: Vec<AccessRow>,
+}
+
+/// One endpoint, and what each was given there.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccessRow {
+    pub method: String,
+    /// `scheme://host[:port]`
+    pub host: String,
+    pub path: String,
+    /// The request of History that stands for the endpoint.
+    pub request: Uuid,
+    pub number: u64,
+    /// An account was given what the owner is given, and nobody is not.
+    pub stands_out: bool,
+    /// Why nothing is said of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_judged: Option<String>,
+    /// The saved sign-in that the request itself carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_answer: Option<AccessAnswer>,
+    /// By the name of the account.
+    #[serde(default)]
+    pub accounts: BTreeMap<String, AccessAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_out: Option<AccessAnswer>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AccessAnswer {
+    /// None for the owner, and in a row that is not judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub response_bytes: usize,
+    /// Its row in History, and the number of that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+}
+
+impl AccessCheck {
+    fn end(&mut self, stopped: bool) {
+        if self.summary.running {
+            self.summary.running = false;
+            self.summary.stopped = stopped;
+            self.summary.finished_at = Some(Utc::now());
+        }
+    }
+
+    fn add(&mut self, row: AccessRow) {
+        let Self { summary, rows } = self;
+        summary.stand_out += usize::from(row.stands_out);
+        rows.push(row);
+        rows.sort_by_key(|row| (!row.stands_out, row.number, row.request));
+        let ended = |name: &&String| {
+            let answers = rows.iter().filter_map(|row| row.accounts.get(*name));
+            let mut answers = answers.peekable();
+            answers.peek().is_some() && answers.all(|it| it.why.as_deref() == Some(SIGNED_OUT))
+        };
+        summary.ended = summary.accounts.iter().filter(ended).cloned().collect();
+    }
+}
+
+#[derive(Clone)]
+struct Running {
+    id: Uuid,
+    cancel: Arc<watch::Sender<bool>>,
+    /// Closed once the worker is gone.
+    ended: watch::Receiver<()>,
+    task: AbortHandle,
+}
+
+/// The checks of a session, the oldest first.
+#[derive(Default)]
+pub struct AccessStore {
+    checks: Mutex<Vec<AccessCheck>>,
+    running: Mutex<Option<Running>>,
+}
+
+impl AccessStore {
+    /// A restart sends nothing: a check that was running then is a stopped one.
+    pub fn from_snapshot(mut checks: Vec<AccessCheck>) -> Self {
+        checks.iter_mut().for_each(|check| check.end(true));
+        Self {
+            checks: Mutex::new(checks),
+            running: Mutex::default(),
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<AccessCheck> {
+        self.checks.lock().unwrap().clone()
+    }
+
+    /// The newest first.
+    pub fn list(&self) -> Vec<AccessSummary> {
+        let checks = self.checks.lock().unwrap();
+        checks.iter().rev().map(|it| it.summary.clone()).collect()
+    }
+
+    pub fn get(&self, id: Uuid) -> Option<AccessCheck> {
+        let checks = self.checks.lock().unwrap();
+        checks.iter().find(|it| it.summary.id == id).cloned()
+    }
+
+    pub fn is_running(&self) -> bool {
+        let running = self.running.lock().unwrap();
+        running
+            .as_ref()
+            .is_some_and(|it| it.ended.has_changed().is_ok())
+    }
+
+    fn update(&self, id: Uuid, change: impl FnOnce(&mut AccessCheck)) {
+        let mut checks = self.checks.lock().unwrap();
+        checks.iter_mut().find(|it| it.summary.id == id).map(change);
+    }
+
+    /// Stops the check that runs, that one only when `id` is given, and comes
+    /// back when it sends no more. True when one was running.
+    pub async fn stop(&self, id: Option<Uuid>) -> bool {
+        let running = self.running.lock().unwrap().clone();
+        let running = running.filter(|it| id.is_none_or(|id| it.id == id));
+        let Some(mut running) = running.filter(|it| it.ended.has_changed().is_ok()) else {
+            return false;
+        };
+        running.cancel.send_replace(true);
+        // Nothing is ever sent on it: it only closes.
+        let ended = tokio::time::timeout(STOP_GRACE, running.ended.changed());
+        if ended.await.is_err() {
+            running.task.abort();
+            let _ = running.ended.changed().await;
+        }
+        true
+    }
+}
+
+// ── Routes ──
+
+type ApiError = (StatusCode, String);
+
+fn session_load_error(error: anyhow::Error) -> ApiError {
+    if error.to_string().contains("was not found") {
+        return (StatusCode::NOT_FOUND, "Session not found.".to_string());
+    }
+    tracing::warn!(%error, "failed to load session for Check access");
+    let why = "Session could not be loaded.".to_string();
+    (StatusCode::INTERNAL_SERVER_ERROR, why)
+}
+
+#[derive(Deserialize)]
+pub struct SessionQuery {
+    pub session_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartCheck {
+    pub session_id: Uuid,
+    /// Requests of History, each by its id or its number.
+    pub requests: Vec<String>,
+    /// The names of saved sign-ins to send them as.
+    #[serde(default, rename = "as")]
+    pub accounts: Vec<String>,
+    #[serde(default)]
+    pub signed_out: bool,
+    #[serde(default)]
+    pub delay: Option<FuzzerDelay>,
+    /// Counts, and sends nothing.
+    #[serde(default)]
+    pub preview: bool,
+}
+
+/// What a check would send, as the accounts that were asked for.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AccessPreview {
+    pub preview: bool,
+    pub session_id: Uuid,
+    pub chosen: usize,
+    pub left_out: BTreeMap<LeftOut, usize>,
+    pub endpoints: usize,
+    pub planned: usize,
+    pub hosts: Vec<String>,
+    /// The saved sign-ins that fit those hosts, without the owner's.
+    pub accounts: Vec<String>,
+}
+
+impl StartCheck {
+    /// The error is a sentence for whoever asked.
+    pub(crate) async fn plan(
+        &self,
+        session: &SessionContext,
+        state: &AppState,
+    ) -> Result<Plan, String> {
+        if let Some(delay) = self.delay {
+            delay.check()?;
+        }
+        let mut ids = Vec::with_capacity(self.requests.len());
+        for request in &self.requests {
+            let request = request.trim().trim_start_matches('#');
+            ids.push(match (Uuid::parse_str(request), request.parse()) {
+                (Ok(id), _) => id,
+                (_, Ok(number)) => match session.store.numbered(number).await {
+                    Some(record) => record.id,
+                    None => return Err(format!("History does not have request {number}.")),
+                },
+                _ => return Err("A request is named by its id or its number.".to_string()),
+            });
+        }
+        let mut plan = Plan::of(session, &state.sign_ins, &ids).await;
+        if self.preview && self.accounts.is_empty() {
+            return Ok(plan);
+        }
+        if plan.endpoints.is_empty() {
+            let left_out = match told(&plan.left_out) {
+                none if none.is_empty() => "no request was chosen".to_string(),
+                left_out => format!("left out {left_out}"),
+            };
+            return Err(format!("There is nothing to check: {left_out}."));
+        }
+        if plan.endpoints.len() > MOST_ENDPOINTS {
+            let found = plan.endpoints.len();
+            return Err(format!(
+                "These are {found} endpoints. Choose at most {MOST_ENDPOINTS}."
+            ));
+        }
+        if self.accounts.is_empty() && !self.signed_out {
+            return Err("Choose an account, or signed out.".to_string());
+        }
+        plan.only(&self.accounts, &state.sign_ins)?;
+        Ok(plan)
+    }
+}
+
+pub async fn list(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SessionQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = state.read_session_context_for_id(query.session_id).await;
+    let session = session.map_err(session_load_error)?;
+    let checks = session.access.list();
+    let answer = serde_json::json!({ "session_id": session.id(), "checks": checks });
+    Ok(Json(answer))
+}
+
+pub async fn get(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<SessionQuery>,
+) -> Result<Json<AccessCheck>, ApiError> {
+    let session = state.read_session_context_for_id(query.session_id).await;
+    let check = session.map_err(session_load_error)?.access.get(id);
+    let none = || (StatusCode::NOT_FOUND, "There is no such check.".to_string());
+    check.map(Json).ok_or_else(none)
+}
+
+pub async fn start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(asked): Json<StartCheck>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = state.session_context_for_id(asked.session_id).await;
+    let session = session.map_err(session_load_error)?;
+    let plan = asked.plan(&session, &state).await;
+    let refused = |why| (StatusCode::BAD_REQUEST, why);
+    let mut plan = plan.map_err(refused)?;
+    if asked.preview {
+        let accounts = plan.accounts();
+        let only = plan.only(&asked.accounts, &state.sign_ins);
+        only.map_err(refused)?;
+        return Ok(Json(serde_json::json!(AccessPreview {
+            preview: true,
+            session_id: session.id(),
+            chosen: plan.chosen,
+            endpoints: plan.endpoints.len(),
+            planned: plan.sends(asked.signed_out),
+            hosts: plan.places(),
+            accounts,
+            left_out: plan.left_out,
+        })));
+    }
+    let by_agent = crate::agent::is_from_agent(&headers);
+    let changed = |why: &str| (StatusCode::CONFLICT, why.to_string());
+    let operation_lock = state.session_operation_lock(session.id()).await;
+    let _operation_guard = operation_lock.lock_owned().await;
+    if !state.sessions.contains_session(session.id())
+        || !state.is_current_session_context(&session).await
+    {
+        return Err(changed("The session changed or was deleted."));
+    }
+    let _guard = session.owned_mutation_guard().await;
+    if session.access.is_running() {
+        return Err(changed("A check of access runs in this session already."));
+    }
+    let summary = AccessSummary {
+        id: Uuid::new_v4(),
+        started_at: Utc::now(),
+        finished_at: None,
+        running: true,
+        stopped: false,
+        planned: plan.sends(asked.signed_out),
+        accounts: asked.accounts,
+        signed_out: asked.signed_out,
+        chosen: plan.chosen,
+        left_out: plan.left_out,
+        endpoints: plan.endpoints.len(),
+        sent: 0,
+        stand_out: 0,
+        ended: Vec::new(),
+    };
+    let (cancel, cancelled) = watch::channel(false);
+    let (gone, ended) = watch::channel(());
+    let run = Arc::new(Run {
+        state: Arc::clone(&state),
+        session: Arc::clone(&session),
+        id: summary.id,
+        signed_out: asked.signed_out,
+        delay: asked.delay,
+        next_start: AsyncMutex::new(Instant::now()),
+        by_agent,
+    });
+    let ends = Ends {
+        run: Arc::clone(&run),
+        finished: false,
+        _gone: gone,
+    };
+    {
+        let mut checks = session.access.checks.lock().unwrap();
+        let over = (checks.len() + 1).saturating_sub(MOST_CHECKS);
+        checks.drain(..over);
+        checks.push(AccessCheck {
+            summary: summary.clone(),
+            rows: Vec::new(),
+        });
+    }
+    // The worker waits for the slot, so that a stop finds it from the start.
+    let mut slot = session.access.running.lock().unwrap();
+    let task = tokio::spawn(run.execute(plan.endpoints, cancelled, ends));
+    *slot = Some(Running {
+        id: summary.id,
+        cancel: Arc::new(cancel),
+        ended,
+        task: task.abort_handle(),
+    });
+    drop(slot);
+    session.schedule_state_persist();
+    Ok(Json(serde_json::json!(summary)))
+}
+
+pub async fn stop(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(query): Json<SessionQuery>,
+) -> Result<Json<AccessCheck>, ApiError> {
+    let session = state.session_context_for_id(query.session_id).await;
+    let session = session.map_err(session_load_error)?;
+    let operation_lock = state.session_operation_lock(session.id()).await;
+    let _operation_guard = operation_lock.lock_owned().await;
+    // Not under the mutation guard: storing an exchange persists the session,
+    // which takes it.
+    let none = || {
+        (
+            StatusCode::NOT_FOUND,
+            "No check with that id is running.".to_string(),
+        )
+    };
+    if !session.access.stop(Some(id)).await {
+        return Err(none());
+    }
+    session.schedule_state_persist();
+    session.access.get(id).map(Json).ok_or_else(none)
+}
+
+// ── The run ──
+
+struct Run {
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    id: Uuid,
+    signed_out: bool,
+    delay: Option<FuzzerDelay>,
+    /// When the next request may go out, under `delay`.
+    next_start: AsyncMutex<Instant>,
+    by_agent: bool,
+}
+
+/// Ends the record with its worker, however the worker goes.
+struct Ends {
+    run: Arc<Run>,
+    /// Every endpoint was asked.
+    finished: bool,
+    /// Dropped after the record has ended.
+    _gone: watch::Sender<()>,
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        let Run { session, id, .. } = &*self.run;
+        let stopped = !self.finished;
+        session.access.update(*id, |check| check.end(stopped));
+        session.schedule_state_persist();
+    }
+}
+
+/// What came of one request.
+struct Sent {
+    answer: AccessAnswer,
+    /// None when it says nothing: `answer` has why.
+    record: Option<TransactionRecord>,
+}
+
+impl Sent {
+    fn nothing(why: String) -> Self {
+        let why = Some(why);
+        Self {
+            answer: AccessAnswer {
+                why,
+                ..AccessAnswer::default()
+            },
+            record: None,
+        }
+    }
+
+    /// Why nothing can be said by an answer of the owner's.
+    fn no_measure(&self) -> Option<String> {
+        let Some(record) = &self.record else {
+            return self.answer.why.clone();
+        };
+        match record.status {
+            _ if looks_signed_out(record) => Some(SIGNED_OUT.to_string()),
+            Some(200..=299) => None,
+            Some(status) => Some(format!("The owner gets {status}")),
+            None => Some("No answer".to_string()),
+        }
+    }
+}
+
+/// Without these the server would say that nothing has changed, and no more.
+fn is_conditional(header: &HeaderRecord) -> bool {
+    let name = header.name.to_ascii_lowercase();
+    matches!(name.as_str(), "if-none-match" | "if-modified-since")
+}
+
+fn credentials(headers: &[HeaderRecord]) -> Vec<(String, String)> {
+    let plain = |it: HeaderRecord| (it.name.to_ascii_lowercase(), it.value.trim().to_string());
+    of(headers).into_iter().map(plain).collect()
+}
+
+impl Run {
+    async fn execute(
+        self: Arc<Self>,
+        endpoints: Vec<Endpoint>,
+        mut cancelled: watch::Receiver<bool>,
+        mut ends: Ends,
+    ) {
+        let asking = futures_util::stream::iter(endpoints)
+            .for_each_concurrent(AT_ONCE, |endpoint| self.ask_and_keep(endpoint));
+        tokio::select! {
+            () = asking => ends.finished = true,
+            _ = cancelled.wait_for(|stop| *stop) => {}
+        }
+        let check = self.session.access.get(self.id);
+        if let Some(AccessCheck { summary, .. }) = check {
+            let title = match ends.finished {
+                true => "Access check finished",
+                false => "Access check stopped",
+            };
+            let message = format!(
+                "{} sent, {} of {} stand out",
+                count_of(summary.sent, "request"),
+                summary.stand_out,
+                count_of(summary.endpoints, "endpoint"),
+            );
+            let log = &self.session.event_log;
+            log.push_about(
+                EventLevel::Info,
+                "access",
+                title,
+                message,
+                ("access", self.id),
+            )
+            .await;
+        }
+        drop(ends);
+    }
+
+    async fn ask_and_keep(&self, endpoint: Endpoint) {
+        let row = self.ask(endpoint).await;
+        self.session.access.update(self.id, |check| check.add(row));
+        self.session.schedule_state_persist();
+    }
+
+    /// Asks one endpoint as everybody. The owner is asked first and last: what
+    /// changed between the two can have changed for the others in the meantime.
+    async fn ask(&self, endpoint: Endpoint) -> AccessRow {
+        let Endpoint { asks, place, .. } = &endpoint;
+        let mut row = AccessRow {
+            method: asks.method.clone(),
+            host: place.clone(),
+            path: asks.path.clone(),
+            request: endpoint.request,
+            number: endpoint.number,
+            stands_out: false,
+            not_judged: None,
+            owner: endpoint.owner.clone(),
+            owner_answer: None,
+            accounts: BTreeMap::new(),
+            signed_out: None,
+        };
+        let Some(record) = self.session.store.get(endpoint.request).await else {
+            row.not_judged = Some("No longer in History".to_string());
+            return row;
+        };
+        let mut request = EditableRequest::from_message_record(
+            &record.scheme,
+            &record.host,
+            &record.method,
+            &record.path,
+            &record.request,
+        );
+        request.headers.retain(|header| !is_conditional(header));
+
+        let owner = self.send(&request, record.id).await;
+        row.not_judged = owner.no_measure();
+        row.owner_answer = Some(owner.answer.clone());
+        if row.not_judged.is_some() {
+            return row;
+        }
+        let nobody = self.signed_out.then_some(None);
+        let whom = endpoint.others.iter().map(Some).chain(nobody);
+        let mut others = Vec::new();
+        for who in whom {
+            let sign_in = match who {
+                Some(name) => self.state.sign_ins.headers(name, place),
+                None => Ok(Vec::new()),
+            };
+            let sent = match sign_in {
+                Ok(sign_in) => {
+                    let mut request = request.clone();
+                    put(&mut request.headers, &sign_in);
+                    self.send(&request, record.id).await
+                }
+                Err(why) => Sent::nothing(why),
+            };
+            others.push((who.cloned(), sent));
+        }
+        let again = self.send(&request, record.id).await;
+        row.not_judged = again.no_measure();
+        let is_judged = row.not_judged.is_none();
+        // A long body takes a while to compare.
+        let judging = tokio::task::spawn_blocking(move || {
+            if let (true, Some(owner), Some(again)) = (is_judged, &owner.record, &again.record) {
+                for (_, Sent { answer, record }) in &mut others {
+                    let (verdict, why) = match record {
+                        Some(record) => judge(owner, again, record),
+                        None => (Verdict::Unclear, None),
+                    };
+                    answer.verdict = Some(verdict);
+                    answer.why = why.map(str::to_string).or(answer.why.take());
+                }
+            }
+            others
+        });
+        for (who, Sent { answer, .. }) in judging.await.unwrap_or_default() {
+            match who {
+                Some(name) => {
+                    row.accounts.insert(name, answer);
+                }
+                None => row.signed_out = Some(answer),
+            }
+        }
+        let is_given = |it: &AccessAnswer| it.verdict == Some(Verdict::Same);
+        let is_kept =
+            |it: &AccessAnswer| matches!(it.verdict, Some(Verdict::Refused | Verdict::Different));
+        row.stands_out =
+            row.accounts.values().any(is_given) && row.signed_out.as_ref().is_none_or(is_kept);
+        row
+    }
+
+    async fn send(&self, request: &EditableRequest, source: Uuid) -> Sent {
+        if let Some(delay) = self.delay {
+            // One request starts at a time, the delay after the one before it.
+            let mut next = self.next_start.lock().await;
+            tokio::time::sleep_until(*next).await;
+            *next = Instant::now() + delay.sample();
+        }
+        let by_agent = self.by_agent;
+        let sent = try_send_replay_request_for_session(
+            Arc::clone(&self.state),
+            Arc::clone(&self.session),
+            request.clone(),
+            None,
+            Some(source),
+            None,
+            SentFrom::Access { by_agent },
+        );
+        let sent = sent.await;
+        let count = |check: &mut AccessCheck| check.summary.sent += 1;
+        self.session.access.update(self.id, count);
+        let id = match &sent {
+            Ok(record) => Some(record.id),
+            Err(error) => error.record().map(|record| record.id),
+        };
+        // The number comes with its place in History.
+        let number = |record: &TransactionRecord| Some(record.sequence);
+        let store = &self.session.store;
+        let numbers = store.read_without_bodies(&[id], number).await;
+        let number = numbers.into_iter().next().flatten();
+        let record = match sent {
+            Ok(record) => record,
+            Err(error) => {
+                let mut nothing = Sent::nothing(error.to_string());
+                nothing.answer.request = id;
+                nothing.answer.number = number;
+                return nothing;
+            }
+        };
+        let why = if record.cut_off().is_some() {
+            Some(CUT_OFF)
+        } else if credentials(&record.request.headers) != credentials(&request.headers) {
+            Some("A Replace rule changed the sign-in")
+        } else {
+            None
+        };
+        let bytes = |it: &crate::model::MessageRecord| it.decoded_body_size.unwrap_or(it.body_size);
+        Sent {
+            answer: AccessAnswer {
+                verdict: None,
+                why: why.map(str::to_string),
+                status: record.status,
+                response_bytes: record.response.as_ref().map_or(0, bytes),
+                request: id,
+                number,
+            },
+            record: why.is_none().then_some(record),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "access_tests.rs"]
+mod tests;

@@ -338,6 +338,12 @@ fn jwt(value: &str) -> bool {
         })
 }
 
+/// Whether a URL has a credential in it, so that it opens for whoever has it.
+pub(crate) fn has_key_in_url(target: &str) -> bool {
+    let is_key = |signal: &AuthSignal| matches!(signal.kind, "query_key" | "aws_sigv4");
+    url(target).iter().any(is_key)
+}
+
 fn url(target: &str) -> Vec<AuthSignal> {
     let mut found = Vec::new();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));

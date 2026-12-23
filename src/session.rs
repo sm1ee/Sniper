@@ -554,6 +554,8 @@ struct StoredSessionSnapshot {
     recon: crate::recon::ReconSnapshot,
     #[serde(default)]
     template_scans: crate::templates::scan::TemplateScanSnapshot,
+    #[serde(default)]
+    access_checks: Vec<crate::access::AccessCheck>,
     #[serde(default, deserialize_with = "deserialize_tcp_listeners_lossy")]
     tcp_listeners: Vec<crate::tcp_capture::TcpListenerConfig>,
     #[serde(default)]
@@ -797,6 +799,7 @@ pub struct SessionContext {
     pub sequence: Arc<SequenceStore>,
     pub recon: Arc<crate::recon::ReconStore>,
     pub template_scans: Arc<crate::templates::scan::TemplateScanStore>,
+    pub access: Arc<crate::access::AccessStore>,
     pub oast: Arc<crate::oast::OastStore>,
     pub workspace: Arc<WorkspaceStateStore>,
     websocket_journal_tx: Option<mpsc::Sender<WebSocketJournalCommand>>,
@@ -990,6 +993,9 @@ impl SessionContext {
             recon: Arc::new(crate::recon::ReconStore::from_snapshot(snapshot.recon)),
             template_scans: Arc::new(crate::templates::scan::TemplateScanStore::from_snapshot(
                 snapshot.template_scans,
+            )),
+            access: Arc::new(crate::access::AccessStore::from_snapshot(
+                snapshot.access_checks,
             )),
             oast: {
                 let store = Arc::new(crate::oast::OastStore::new_with_config(
@@ -1771,6 +1777,7 @@ impl SessionContext {
             sequence_runs: self.sequence.snapshot_runs(Some(self.max_entries)).await,
             recon: self.recon.snapshot(),
             template_scans: self.template_scans.snapshot(),
+            access_checks: self.access.snapshot(),
             tcp_listeners: self.tcp_capture.listener_configs(),
             oast_callbacks: Some(self.oast.snapshot().await),
             oast_cleared_callback_keys: self.oast.snapshot_cleared_keys().await,
@@ -1792,6 +1799,7 @@ impl SessionContext {
         let running = [
             ("fuzzer", self.fuzzer.is_running()),
             ("scan", self.template_scans.is_running()),
+            ("access", self.access.is_running()),
             ("recon", self.recon.is_running()),
         ]
         .into_iter()

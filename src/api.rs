@@ -528,6 +528,12 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             "/api/templates/scans/:id/stop",
             post(crate::templates::scan::stop),
         )
+        .route(
+            "/api/access/checks",
+            get(crate::access::list).post(crate::access::start),
+        )
+        .route("/api/access/checks/:id", get(crate::access::get))
+        .route("/api/access/checks/:id/stop", post(crate::access::stop))
         .route("/api/templates/:id", get(crate::templates::library::get))
         .route("/service-map.js", get(service_map_js))
         .route("/product-icons.js", get(product_icons_js))

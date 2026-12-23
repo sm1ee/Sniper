@@ -633,6 +633,9 @@ pub const LEGACY_TEMPLATE_SCAN_NOTE: &str = "Sent by Template Scan.";
 /// The note a row a Fuzzer attack sent carries.
 pub const FUZZER_NOTE: &str = "Sent from Fuzzer.";
 
+/// The note a row that Check access sent carries.
+pub const ACCESS_NOTE: &str = "Sent by Check access.";
+
 /// The note a row the agent beside the session sent carries. The event log
 /// says which agent.
 pub const AGENT_NOTE: &str = "Sent by the agent.";
@@ -646,11 +649,17 @@ pub const DECRYPTED_TCP_NOTE: &str =
     "TLS without HTTP inside: decrypted, relayed and recorded in TCP history.";
 
 impl TransactionRecord {
-    /// Whether a Fuzzer attack or a scan sent it: its path is a guess, and no
-    /// sign that the site has it.
+    /// Whether a Fuzzer attack, a scan or Check access sent it: its path is a
+    /// guess, or one of another row, and no sign that the site has it.
     pub(crate) fn is_a_guess(&self) -> bool {
         self.notes.iter().any(|note| {
-            [FUZZER_NOTE, TEMPLATE_SCAN_NOTE, LEGACY_TEMPLATE_SCAN_NOTE].contains(&note.as_str())
+            [
+                FUZZER_NOTE,
+                TEMPLATE_SCAN_NOTE,
+                LEGACY_TEMPLATE_SCAN_NOTE,
+                ACCESS_NOTE,
+            ]
+            .contains(&note.as_str())
         })
     }
 
@@ -668,6 +677,7 @@ impl TransactionRecord {
                 TEMPLATE_SCAN_NOTE,
                 LEGACY_TEMPLATE_SCAN_NOTE,
                 FUZZER_NOTE,
+                ACCESS_NOTE,
                 AGENT_NOTE,
             ]
             .contains(&note.as_str())

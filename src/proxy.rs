@@ -118,6 +118,13 @@ pub(crate) const REPLAY_TIMEOUTS: RequestTimeouts = RequestTimeouts {
     idle: Duration::from_secs(120),
     total: Duration::from_secs(300),
 };
+/// Check access sends each request several times, and nobody waits for one of
+/// them: a slow page would hold up the whole check for minutes.
+const ACCESS_TIMEOUTS: RequestTimeouts = RequestTimeouts {
+    connect: REPLAY_CONNECT_TIMEOUT,
+    idle: Duration::from_secs(if cfg!(test) { 2 } else { 30 }),
+    total: Duration::from_secs(60),
+};
 const PROXY_ACCEPT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(50);
 const PROXY_ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 const WEBSOCKET_CAPTURE_PREVIEW_BYTES: usize = 64 * 1024;
@@ -742,6 +749,10 @@ pub enum SentFrom {
     Sequence {
         by_agent: bool,
     },
+    /// Check access, and whether the agent beside the session started it.
+    Access {
+        by_agent: bool,
+    },
     /// The agent beside the session, by its name.
     Agent(&'static str),
 }
@@ -751,8 +762,17 @@ impl SentFrom {
     fn is_bound(self) -> bool {
         match self {
             Self::Replay => false,
-            Self::Fuzzer { by_agent } | Self::Sequence { by_agent } => by_agent,
+            Self::Fuzzer { by_agent } | Self::Sequence { by_agent } | Self::Access { by_agent } => {
+                by_agent
+            }
             Self::Agent(_) => true,
+        }
+    }
+
+    fn timeouts(self) -> RequestTimeouts {
+        match self {
+            Self::Access { .. } => ACCESS_TIMEOUTS,
+            _ => REPLAY_TIMEOUTS,
         }
     }
 }
@@ -900,7 +920,7 @@ pub async fn try_send_replay_request_for_session(
         &request,
         target.as_ref(),
         requested_http_version,
-        REPLAY_TIMEOUTS,
+        sent_from.timeouts(),
         as_written.as_ref(),
     )
     .await
@@ -909,6 +929,7 @@ pub async fn try_send_replay_request_for_session(
         match sent_from {
             SentFrom::Replay | SentFrom::Sequence { .. } => crate::model::REPLAY_NOTE,
             SentFrom::Fuzzer { .. } => crate::model::FUZZER_NOTE,
+            SentFrom::Access { .. } => crate::model::ACCESS_NOTE,
             SentFrom::Agent(_) => crate::model::AGENT_NOTE,
         }
         .to_string(),
@@ -938,7 +959,7 @@ pub async fn try_send_replay_request_for_session(
         SocketPeerCapture::Disabled,
         request_color,
         None,
-        Some(REPLAY_TIMEOUTS),
+        Some(sent_from.timeouts()),
         None,
         None,
         as_written,
@@ -980,7 +1001,7 @@ pub async fn try_send_replay_request_for_session(
     let line = match sent_from {
         SentFrom::Replay | SentFrom::Sequence { .. } => Some(("replay", sent)),
         SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
-        SentFrom::Fuzzer { .. } => None,
+        SentFrom::Fuzzer { .. } | SentFrom::Access { .. } => None,
     };
     // The row first: a send that is stopped here has one.
     store_sent_record(&state, &session, record.clone()).await;
