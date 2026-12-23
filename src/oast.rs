@@ -232,6 +232,9 @@ impl OastStore {
     }
 
     async fn push_inner(&self, callback: OastCallback, generation: Option<u64>) -> bool {
+        // A list read before a Clear brings back what was cleared. One that is
+        // handed over once was never in the list.
+        let generation = generation.filter(|_| !callback.delivered_once);
         if generation.is_some_and(|expected| self.clear_generation() != expected) {
             return false;
         }
@@ -771,8 +774,8 @@ async fn register_interactsh(
     token: &str,
     client: &reqwest::Client,
 ) -> Result<InteractshRegistration, String> {
-    // 1. Generate RSA-2048 keypair (scope rng to avoid Send issues across await)
-    let (private_key, pem_b64, correlation_id, secret_key) = {
+    // 1. Generate RSA-2048 keypair, which holds a thread for a while
+    let keys = tokio::task::spawn_blocking(|| {
         let mut rng = rand::thread_rng();
         let priv_key = rsa::RsaPrivateKey::new(&mut rng, 2048)
             .map_err(|e| format!("RSA keygen failed: {e}"))?;
@@ -788,8 +791,10 @@ async fn register_interactsh(
         // 3. Generate correlation_id (20 hex chars) and random secret_key
         let cid = random_hex(20);
         let sk = random_hex(20);
-        (priv_key, pem_b64, cid, sk)
-    };
+        Ok::<_, String>((priv_key, pem_b64, cid, sk))
+    });
+    let (private_key, pem_b64, correlation_id, secret_key) =
+        keys.await.map_err(|error| error.to_string())??;
 
     // 4. Build registration URL
     let url = oast_endpoint_url(base_url, "register", &[]);
@@ -1682,7 +1687,7 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
 
         drop(operation_guard.take());
         let clear_generation = session.oast.clear_generation();
-        let poll = match config.provider {
+        let mut poll = match config.provider {
             OastProvider::Interactsh => {
                 poll_interactsh_from_store(&session.oast, &config, &client).await
             }
@@ -1709,16 +1714,21 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
                 latest_provider = %latest_config.provider,
                 "discarding stale OAST poll result after config changed"
             );
-            drop(operation_guard);
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
+            poll.unregistered = false;
+            // No later poll brings these again.
+            poll.callbacks.retain(|callback| callback.delivered_once);
+            if poll.callbacks.is_empty() && poll.lost.is_none() {
+                drop(operation_guard);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
         }
         let interval = Duration::from_secs(latest_config.polling_interval_secs.max(1));
 
         // A server that refuses each new registration too gets one line, not
         // one a round.
         if poll.unregistered && unregistered_session != Some(session.id()) {
-            log_unregistered(&session).await;
+            log_unregistered(&session, "so Sniper makes a new one").await;
         }
         unregistered_session = poll.unregistered.then(|| session.id());
         if let Some(lost) = poll.lost {
@@ -1765,13 +1775,11 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
     }
 }
 
-async fn log_unregistered(session: &Arc<SessionContext>) {
-    log_oast_warning(
-        session,
-        "OAST registration lost",
-        "The Interactsh server no longer has this session's registration, so Sniper makes a new one. Payloads generated before bring no more callbacks; generate them again.",
-    )
-    .await;
+async fn log_unregistered(session: &Arc<SessionContext>, then: &str) {
+    let message = format!(
+        "The Interactsh server no longer has this session's registration, {then}. Payloads generated before bring no more callbacks; generate them again."
+    );
+    log_oast_warning(session, "OAST registration lost", message).await;
 }
 
 async fn log_oast_warning(session: &Arc<SessionContext>, title: &str, message: impl Into<String>) {
@@ -1815,17 +1823,14 @@ pub(crate) async fn poll_session_interactsh(
     let generation = session.oast.clear_generation();
     let poll = poll_interactsh_from_store(&session.oast, &config, client).await;
     if poll.unregistered {
-        log_unregistered(session).await;
+        let then = "and gets a new one when the proxy records into it again";
+        log_unregistered(session, then).await;
     }
     if let Some(lost) = poll.lost {
         log_oast_warning(session, "OAST callbacks lost", lost).await;
     }
     let callbacks = poll.callbacks;
     if callbacks.is_empty() {
-        return;
-    }
-    let latest = session.oast.get_config().await;
-    if !oast_poll_target_still_current(&latest, &config) {
         return;
     }
     let _mutation_guard = session.mutation_guard().await;
@@ -2574,6 +2579,11 @@ mod tests {
 
         assert!(!store.push_if_generation(callback("dns"), generation).await);
         assert_eq!(store.count().await, 0);
+
+        // The server does not hand this one over again.
+        let mut once = callback("dns");
+        once.delivered_once = true;
+        assert!(store.push_if_generation(once, generation).await);
     }
 
     #[tokio::test]
