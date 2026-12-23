@@ -57,9 +57,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    event_log::EventLevel,
+    event_log::{count_of, EventLevel},
     intercept::{
-        InterceptRecord, InterceptResolution, ResponseInterceptRecord, ResponseInterceptResolution,
+        InterceptRecord, InterceptResolution, LetGo, ResponseInterceptRecord,
+        ResponseInterceptResolution, MAX_INTERCEPT_QUEUE_ENTRIES,
     },
     match_replace::{self, MatchReplaceRule},
     model::{
@@ -5179,8 +5180,52 @@ async fn maybe_intercept_request(
         // held even if activation subsequently fails or a different owner is busy.
         session.intercepts.discard_cancelled().await;
     }
+    let held = session.intercepts.held().await;
+    log_let_go(&session, &session.intercepts.let_go, held, "request").await;
     persist_session_state_quiet(&session);
     resolution
+}
+
+/// Says that a full queue sent on what it held, once for each time it is full,
+/// and what went after that once there is room again. `held` is what the queue
+/// holds now.
+async fn log_let_go(
+    session: &Arc<SessionContext>,
+    let_go: &Arc<LetGo>,
+    held: usize,
+    what: &'static str,
+) {
+    if held < MAX_INTERCEPT_QUEUE_ENTRIES {
+        say_let_go(session, let_go.take(), what).await;
+    } else if let_go.untold() {
+        let (session, let_go) = (session.clone(), let_go.clone());
+        tokio::spawn(async move {
+            // By then a burst is over, and one line has its number.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            say_let_go(&session, let_go.take(), what).await;
+        });
+    }
+}
+
+/// Intercept is on so that nothing leaves unseen, and no row says that these did.
+async fn say_let_go(session: &Arc<SessionContext>, count: usize, what: &str) {
+    if count == 0 {
+        return;
+    }
+    let went = count_of(count, &format!("held {what}"));
+    let message = format!(
+        "{went} went on unedited, the oldest first. Intercept holds {MAX_INTERCEPT_QUEUE_ENTRIES} at most."
+    );
+    session
+        .event_log
+        .push(
+            EventLevel::Warn,
+            "intercept",
+            "Intercept queue full",
+            message,
+        )
+        .await;
+    persist_session_state_quiet(session);
 }
 
 async fn maybe_intercept_response(
@@ -5261,6 +5306,14 @@ async fn maybe_intercept_response(
         // held even if activation subsequently fails or a different owner is busy.
         session.response_intercepts.discard_cancelled().await;
     }
+    let held = session.response_intercepts.held().await;
+    log_let_go(
+        &session,
+        &session.response_intercepts.let_go,
+        held,
+        "response",
+    )
+    .await;
     persist_session_state_quiet(&session);
     resolution
 }
@@ -12780,6 +12833,108 @@ mod tests {
         drop(original);
         drop(state);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_full_intercept_queue_says_once_how_many_it_let_go() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        for what in ["request", "response"] {
+            let (state, data_dir) = test_proxy_state("sniper-full-intercept-queue");
+            let session = state.session().await;
+            session
+                .runtime
+                .update(
+                    serde_json::from_value(serde_json::json!({
+                        "intercept_enabled": true, "intercept_scope_only": false
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let hold = |count: usize| {
+                for _ in 0..count {
+                    let (state, session) = (state.clone(), session.clone());
+                    let peer = "127.0.0.1:1".parse().unwrap();
+                    let request = editable_request("example.com");
+                    tokio::spawn(async move {
+                        if what == "request" {
+                            let _ = maybe_intercept_request(session, peer, request, false).await;
+                            return;
+                        }
+                        let record = TransactionRecord::http(
+                            Utc::now(),
+                            request.method,
+                            request.scheme,
+                            request.host,
+                            request.path,
+                            Some(200),
+                            0,
+                            message_record_with_sizes(0, None, false),
+                            None,
+                            Vec::new(),
+                            None,
+                            None,
+                        );
+                        let _ = maybe_intercept_response(
+                            &state,
+                            session,
+                            &record,
+                            StatusCode::OK,
+                            &HeaderMap::new(),
+                            &Bytes::new(),
+                        )
+                        .await;
+                    });
+                }
+            };
+            let told = || async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let events = session.event_log.list(None).await;
+                let told = events
+                    .into_iter()
+                    .filter(|event| event.title == "Intercept queue full");
+                told.map(|event| event.message).collect::<Vec<_>>()
+            };
+
+            hold(MAX_INTERCEPT_QUEUE_ENTRIES);
+            assert_eq!(told().await, Vec::<String>::new(), "nothing went yet");
+
+            hold(3);
+            let first = told().await;
+            assert_eq!(first.len(), 1, "{first:?}");
+            assert!(
+                first[0].starts_with(&format!("3 held {what}s ")),
+                "{first:?}"
+            );
+
+            // It is still full, which was said.
+            hold(2);
+            assert_eq!(told().await, first);
+
+            // With room again the rest is said, and a queue that fills up
+            // after that is a new line.
+            if what == "request" {
+                session.intercepts.drop_all().await;
+            } else {
+                session.response_intercepts.drop_all().await;
+            }
+            let second = told().await;
+            assert_eq!(second.len(), 2, "{second:?}");
+            assert!(
+                second[0].starts_with(&format!("2 held {what}s ")),
+                "{second:?}"
+            );
+            hold(MAX_INTERCEPT_QUEUE_ENTRIES + 1);
+            let third = told().await;
+            assert!(
+                third[0].starts_with(&format!("1 held {what} ")),
+                "{third:?}"
+            );
+
+            session.intercepts.drop_all().await;
+            session.response_intercepts.drop_all().await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
     }
 
     #[tokio::test]

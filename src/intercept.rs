@@ -1,4 +1,8 @@
 use std::collections::VecDeque;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
@@ -8,7 +12,7 @@ use uuid::Uuid;
 
 use crate::model::{EditableRequest, EditableResponse};
 
-const MAX_INTERCEPT_QUEUE_ENTRIES: usize = 512;
+pub(crate) const MAX_INTERCEPT_QUEUE_ENTRIES: usize = 512;
 
 // ── Intercept Rules ──
 
@@ -191,6 +195,34 @@ pub enum InterceptResolution {
     Drop(EditableRequest),
 }
 
+/// The held items a full queue let go, for the event log to say it once for
+/// each time the queue is full, and not once an item.
+#[derive(Default)]
+pub(crate) struct LetGo {
+    count: AtomicUsize,
+    told: AtomicBool,
+}
+
+impl LetGo {
+    /// `had_room` is whether the item that came last found the queue not full.
+    fn add(&self, evicted: usize, had_room: bool) {
+        if had_room {
+            self.told.store(false, Ordering::Relaxed);
+        }
+        self.count.fetch_add(evicted, Ordering::Relaxed);
+    }
+
+    /// Whether the caller has to say it: the first one since there was room.
+    pub(crate) fn untold(&self) -> bool {
+        self.count.load(Ordering::Relaxed) > 0 && !self.told.swap(true, Ordering::Relaxed)
+    }
+
+    /// How many went since this was last taken.
+    pub(crate) fn take(&self) -> usize {
+        self.count.swap(0, Ordering::Relaxed)
+    }
+}
+
 struct PendingIntercept {
     record: InterceptRecord,
     responder: oneshot::Sender<InterceptResolution>,
@@ -198,12 +230,14 @@ struct PendingIntercept {
 
 pub struct InterceptQueue {
     queue: Mutex<VecDeque<PendingIntercept>>,
+    pub(crate) let_go: Arc<LetGo>,
 }
 
 impl InterceptQueue {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
+            let_go: Arc::default(),
         }
     }
 
@@ -214,11 +248,13 @@ impl InterceptQueue {
             // Prune disconnected clients before enforcing the queue cap so
             // cancelled callers cannot evict live requests.
             queue.retain(|entry| !entry.responder.is_closed());
+            let had_room = queue.len() < MAX_INTERCEPT_QUEUE_ENTRIES;
             queue.push_back(PendingIntercept {
                 record: record.clone(),
                 responder: sender,
             });
-            trim_pending_request_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
+            let evicted = trim_pending_request_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
+            self.let_go.add(evicted, had_room);
         }
 
         receiver
@@ -395,12 +431,14 @@ struct PendingResponseIntercept {
 
 pub struct ResponseInterceptQueue {
     queue: Mutex<VecDeque<PendingResponseIntercept>>,
+    pub(crate) let_go: Arc<LetGo>,
 }
 
 impl ResponseInterceptQueue {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
+            let_go: Arc::default(),
         }
     }
 
@@ -409,11 +447,13 @@ impl ResponseInterceptQueue {
         {
             let mut queue = self.queue.lock().await;
             queue.retain(|entry| !entry.responder.is_closed());
+            let had_room = queue.len() < MAX_INTERCEPT_QUEUE_ENTRIES;
             queue.push_back(PendingResponseIntercept {
                 record,
                 responder: sender,
             });
-            trim_pending_response_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
+            let evicted = trim_pending_response_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
+            self.let_go.add(evicted, had_room);
         }
 
         receiver.await.unwrap_or(ResponseInterceptResolution::Drop)
