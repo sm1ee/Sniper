@@ -136,3 +136,36 @@ for (const mode of ['request', 'response']) {
     assert.equal(f.undo(), false); assert.equal(f.redo(), false);
   });
 }
+
+// CodeMirror first draws what it leaves out of a long wrapped line as one box as
+// wide as that text, and WebKit's layout of it froze the app for minutes. It
+// draws it as height once the gaps change, which a cursor inside one does.
+test('the gap in a long line is drawn again at once, in a new editor and in one that comes back', () => {
+  const f = fixture('request'), Base = f.context.CM.EditorView;
+  f.context.CM.EditorView = class extends Base {
+    constructor(config) {
+      super(config);
+      const { doc } = this.state, line = doc.line(doc.lines), dispatch = this.dispatch;
+      this.viewState = { lineGaps: line.length >= 20000 ? [{ from: line.from + 10000, to: line.to }] : [] };
+      this.dispatch = (...specs) => {
+        dispatch(...specs);
+        const [gap] = this.viewState.lineGaps, { head } = this.state.selection.main;
+        if (gap && head > gap.from && head < gap.to) this.redrawn = true;
+      };
+    }
+  };
+  f.b.request.body = 'A'.repeat(50000);
+  f.select(f.b);
+  assert.equal(f.cv().view.redrawn, true);
+  assert.equal(f.cv().view.state.selection.main.head, 0, 'the cursor stays where it was');
+  assert.equal(f.undo(), false, 'it is no edit');
+  f.edit('typed');
+  const CodeView = vm.runInContext('SniperCodeView', f.context), before = f.cv().view.state;
+  const back = new CodeView({}, {}, before);
+  assert.equal(back.view.redrawn, true);
+  assert.equal(back.view.state.selection.main.head, before.selection.main.head);
+  assert.equal(CM.undo(back.view), true);
+  assert.doesNotMatch(back.getText(), /typed/);
+  f.select(f.a);
+  assert.equal(f.cv().view.redrawn, undefined, 'short lines have no gap');
+});

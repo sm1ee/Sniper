@@ -39666,6 +39666,16 @@ class SniperCodeView {
       }),
       parent: container,
     });
+    // CodeMirror first draws what it leaves out of a long wrapped line as one
+    // box as wide as that text, and WebKit's layout of it takes time by the
+    // square of its length: 4 MB froze the app. A cursor inside changes the
+    // gaps, and they are then drawn as height.
+    const gap = this.view.viewState?.lineGaps?.[0];
+    if (gap) {
+      const { selection } = this.view.state;
+      this.view.dispatch({ selection: { anchor: (gap.from + gap.to) >> 1 } });
+      this.view.dispatch({ selection });
+    }
     const editorLabel = container?.getAttribute?.("data-editor-label");
     if (editorLabel?.trim()) this.view.contentDOM.setAttribute("aria-label", editorLabel);
   }
