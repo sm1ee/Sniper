@@ -78,6 +78,9 @@ const IDLE: Duration = Duration::from_secs(10 * 60);
 /// sign-in on disk that no longer works, and the person is signed out.
 const LEAVES_WITHIN: Duration = Duration::from_secs(60);
 const LISTS_WITHIN: Duration = Duration::from_secs(10);
+/// How long OMP may take to say which models take pictures. It asks each
+/// provider first and gives it 15 seconds, so one that hangs holds it that long.
+const PICTURES_WITHIN: Duration = Duration::from_secs(20);
 /// How long the models of one list are asked for their levels, one by one.
 const LEVELS_WITHIN: Duration = Duration::from_secs(5);
 /// How long a program may take to forget a conversation.
@@ -141,7 +144,8 @@ pub struct Model {
     /// cannot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
-    /// Whether it takes pictures. Nothing where the program does not say.
+    /// Whether it takes pictures. Nothing where the program does not say, or
+    /// says it elsewhere, as OMP does.
     #[serde(skip)]
     pub pictures: Option<bool>,
 }
@@ -335,6 +339,10 @@ pub(super) struct Programs {
     lists: Mutex<HashMap<Kind, Listed>>,
     /// Held while the programs are asked, so two windows ask once.
     asking: tokio::sync::Mutex<()>,
+    /// The models OMP sends pictures to and those it does not, and when it said
+    /// so.
+    omp_pictures: Mutex<Option<(Instant, HashMap<String, bool>)>>,
+    asking_omp: tokio::sync::Mutex<()>,
     /// The runs whose program keeps the conversation until it is told not to.
     keeping: watch::Sender<usize>,
     idle: Duration,
@@ -346,6 +354,8 @@ impl Default for Programs {
             environment: Mutex::default(),
             lists: Mutex::default(),
             asking: tokio::sync::Mutex::default(),
+            omp_pictures: Mutex::default(),
+            asking_omp: tokio::sync::Mutex::default(),
             keeping: watch::channel(0).0,
             idle: IDLE,
         }
@@ -379,6 +389,26 @@ impl Programs {
 
     pub(super) fn has_listed(&self, kind: Kind) -> bool {
         !self.list(kind).models.is_empty()
+    }
+
+    /// Has OMP say which models it sends a picture to, unless what it said is
+    /// younger than `kept`. When it cannot, what it said before stays, and it is
+    /// asked again the next time.
+    pub(super) async fn ask_omp(&self, kept: Duration, folder: &Path) {
+        let now = Instant::now();
+        let _asking = self.asking_omp.lock().await;
+        let said = self.omp_pictures.lock().unwrap().as_ref().map(|it| it.0);
+        // Also what came while this one waited.
+        if said.is_some_and(|at| at + kept > now) {
+            return;
+        }
+        let environment = self.environment().await;
+        let Some(program) = environment.find(Kind::Omp) else {
+            return;
+        };
+        if let Some(says) = omp_pictures(&program, &environment, folder).await {
+            *self.omp_pictures.lock().unwrap() = Some((Instant::now(), says));
+        }
     }
 
     /// The programs that are installed, with the models known so far. A list
@@ -501,12 +531,20 @@ impl Programs {
     }
 
     /// Why the model that would answer is not given pictures.
-    fn refuses_pictures(&self, choice: &Choice) -> Option<String> {
+    pub(super) fn refuses_pictures(&self, choice: &Choice) -> Option<String> {
         let list = self.list(choice.agent);
         let id = choice.model.as_ref().or(list.model.as_ref());
         let model = list.models.iter().find(|model| Some(&model.id) == id);
         let name = model.map_or("this model", |model| &model.name);
-        match (model.and_then(|model| model.pictures), choice.agent) {
+        let takes = match choice.agent {
+            Kind::Omp => {
+                let says = self.omp_pictures.lock().unwrap();
+                says.as_ref()
+                    .and_then(|(_, models)| models.get(id?).copied())
+            }
+            _ => model.and_then(|model| model.pictures),
+        };
+        match (takes, choice.agent) {
             (Some(true), _) => None,
             (Some(false), _) => Some(format!("{name} takes no images.")),
             // For a model that takes none it has a second one describe them,
@@ -1707,21 +1745,9 @@ async fn read_list(
 ) -> Result<List, String> {
     let mut dialect = dialect(kind, None, folder);
     let mut talk = Talk::start(program, environment, folder, &*dialect)?;
-    let list = tokio::time::timeout(LISTS_WITHIN, dialect.list(&mut talk));
-    let pictures = async {
-        match kind {
-            Kind::Omp => omp_pictures(program, environment, folder).await,
-            _ => HashMap::new(),
-        }
-    };
-    let (list, pictures) = tokio::join!(list, pictures);
+    let list = tokio::time::timeout(LISTS_WITHIN, dialect.list(&mut talk)).await;
     let list = match list {
-        Ok(Some(mut list)) => {
-            for model in &mut list.models {
-                model.pictures = model.pictures.or(pictures.get(&model.id).copied());
-            }
-            Ok(list)
-        }
+        Ok(Some(list)) => Ok(list),
         Ok(None) => Err(talk.last_words(kind.name()).await),
         Err(_) => Err(format!("{} did not list its models in time.", kind.name())),
     };
@@ -1729,14 +1755,16 @@ async fn read_list(
     list
 }
 
-/// Which models OMP sends a picture to. Neither what it gives over the
-/// protocol says it, nor `--json`, which has what a model is declared to take:
-/// the `images` column of its table has what OMP really sends.
+/// Which models OMP sends a picture to, or nothing when it could not say.
+/// Neither what it gives over the protocol says it, nor `--json`, which has
+/// what a model is declared to take: the `images` column of its table has what
+/// OMP really sends.
 async fn omp_pictures(
     program: &Path,
     environment: &Environment,
     folder: &Path,
-) -> HashMap<String, bool> {
+) -> Option<HashMap<String, bool>> {
+    std::fs::create_dir_all(folder).ok()?;
     let output = command(program, environment, folder)
         .args(["models", "--no-extensions"])
         .env("FORCE_COLOR", "0")
@@ -1744,11 +1772,11 @@ async fn omp_pictures(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(LISTS_WITHIN, output).await;
-    match output {
-        Ok(Ok(output)) => omp_table(&String::from_utf8_lossy(&output.stdout)),
-        _ => HashMap::new(),
-    }
+    let output = tokio::time::timeout(PICTURES_WITHIN, output).await.ok()?;
+    let output = output.ok()?;
+    let table = String::from_utf8_lossy(&output.stdout);
+    // One without the column is an answer too: this OMP does not say it.
+    (output.status.success() && table.contains('│')).then(|| omp_table(&table))
 }
 
 /// A provider's name and how many models it has, and their table under it:
@@ -2065,6 +2093,15 @@ impl Agents {
     /// The agent programs of this machine; see `Programs::installed`.
     pub async fn installed(self: &Arc<Self>, read: Read, folder: &Path) -> Vec<Installed> {
         let (agents, folder) = (self.clone(), folder.to_path_buf());
+        if read != Read::None {
+            let kept = match read {
+                Read::All => Duration::ZERO,
+                _ => LIST_KEPT,
+            };
+            // The lists do not wait for this one.
+            let (agents, folder) = (agents.clone(), folder.clone());
+            tokio::spawn(async move { agents.programs.ask_omp(kept, &folder).await });
+        }
         // On its own: a window that closes meanwhile takes back its question,
         // and the programs that were started for it have to leave all the same.
         tokio::spawn(async move { agents.programs.installed(read, &folder).await })
@@ -3104,6 +3141,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn omp_is_asked_again_which_models_take_pictures_when_it_failed_to_say() {
+        let it = Fixture::new();
+        let mute = it.dir.join("mute");
+        std::fs::write(&mute, "").unwrap();
+        it.list(Kind::Omp).await;
+        let refused = it.show(Kind::Omp, "Look", vec![png(1, 1)]).await;
+        let says = "OMP does not say whether OLD takes images, so none is sent.";
+        assert_eq!(refused, Err(says.to_string()));
+        // With the picture that is sent next, and not once its list is old.
+        std::fs::remove_file(&mute).unwrap();
+        it.show(Kind::Omp, "Look", vec![png(1, 1)]).await.unwrap();
+        it.answer().await;
+
+        // What it said stays when it fails later.
+        std::fs::write(&mute, "").unwrap();
+        let folder = it.place().folder;
+        it.agents.programs.ask_omp(Duration::ZERO, &folder).await;
+        let runs = it.starts();
+        it.write(Kind::Omp, "Again");
+        it.answer().await;
+        it.show(Kind::Omp, "And this?", vec![png(2, 2)])
+            .await
+            .unwrap();
+        it.answer().await;
+        assert_eq!(it.starts(), runs, "it still has the picture");
+    }
+
+    #[tokio::test]
     async fn omp_is_not_asked_to_go_on_with_pictures_for_a_model_that_takes_none() {
         let it = Fixture::new();
         it.show(Kind::Omp, "Look", vec![png(1, 1)]).await.unwrap();
@@ -3736,7 +3801,7 @@ mod tests {
             fast,
             pictures: None,
         };
-        // Claude Code and OpenCode do not say which take pictures.
+        // Codex alone says in its list which take pictures.
         let with = |mut models: Vec<Model>, pictures: &[bool]| {
             for (model, takes) in models.iter_mut().zip(pictures) {
                 model.pictures = Some(*takes);
@@ -3776,23 +3841,17 @@ mod tests {
                 &[true, true]
             )
         );
-        for (kind, pictures) in [
-            (Kind::Omp, [true, true, false].as_slice()),
-            (Kind::Opencode, &[]),
-        ] {
+        for kind in [Kind::Omp, Kind::Opencode] {
             let listed = it.list(kind).await;
             assert_eq!(listed.model.as_deref(), Some("toy/old"));
             let old = &["medium", "max"];
             assert_eq!(
                 listed.models,
-                with(
-                    vec![
-                        model("toy/new", "NEW", &["low", "high"], None, None),
-                        model("toy/old", "OLD", old, Some("max"), None),
-                        model("toy/plain", "PLAIN", &[], None, None),
-                    ],
-                    pictures
-                )
+                [
+                    model("toy/new", "NEW", &["low", "high"], None, None),
+                    model("toy/old", "OLD", old, Some("max"), None),
+                    model("toy/plain", "PLAIN", &[], None, None),
+                ]
             );
         }
         assert_eq!(it.starts(), 4, "a list is kept");

@@ -5,6 +5,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use base64::Engine as _;
@@ -166,13 +167,20 @@ impl Agents {
         if pictures.is_empty() {
             return self.message(session, message, last, place);
         }
-        let agent = match self.sessions().get(&session) {
-            Some(it) => it.choice.as_ref().unwrap_or(&last).agent,
-            None => last.agent,
-        };
+        let chosen = self
+            .sessions()
+            .get(&session)
+            .and_then(|it| it.choice.clone());
+        let choice = chosen.unwrap_or_else(|| last.clone());
         // These two say which models take pictures, once they were asked.
-        if matches!(agent, Kind::Codex | Kind::Omp) && !self.programs.has_listed(agent) {
+        if matches!(choice.agent, Kind::Codex | Kind::Omp)
+            && !self.programs.has_listed(choice.agent)
+        {
             self.installed(Read::Old, &place.folder).await;
+        }
+        // A no can be an old one, or come from a question that failed.
+        if choice.agent == Kind::Omp && self.programs.refuses_pictures(&choice).is_some() {
+            self.programs.ask_omp(Duration::ZERO, &place.folder).await;
         }
         let folder = self.pictures_of(session).ok_or("No image is kept here.")?;
         message.pictures = pictures.iter().map(|_| Uuid::new_v4()).collect();

@@ -19,7 +19,7 @@ def beside(name):
 
 def table():
     """What `omp models` prints. A file named "silent" makes it a version that
-    does not say which models take pictures."""
+    does not say which models take pictures, and "mute" makes it fail."""
     head = ["model", "context", "thinking", "images"]
     rows = [[id.split("/")[1], "200K", ",".join(MODELS[id]) or "-", "no" if id in BLIND else "yes"] for id in MODELS]
     rows = [row[: 3 if beside("silent") else 4] for row in [head, *rows]]
@@ -30,6 +30,8 @@ def table():
 
 
 if KIND == "omp" and sys.argv[2] == "models":
+    if beside("mute"):
+        sys.exit("A provider did not answer.")
     print(table())
     sys.exit()
 # OMP writes every session to a file, whatever it is told.
