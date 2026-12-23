@@ -10422,7 +10422,7 @@ function summaryMatchesAdvancedSearch(item, filters) {
   const headers = item.header_search_text || "";
   let matched = false;
   if (filters.regex) {
-    const flags = filters.caseSensitive ? "" : "i";
+    const flags = filters.caseSensitive ? "m" : "im";
     const cacheKey = `${flags}\0${term}`;
     let regex;
     if (summaryMatchesAdvancedSearch._lastKey === cacheKey) {
@@ -10443,7 +10443,10 @@ function summaryMatchesAdvancedSearch(item, filters) {
         return !filters.negativeSearch;
       }
     }
-    matched = regex.test(haystack) || (headers.length > 0 && regex.test(headers));
+    // As src/store.rs does: ^ and $ are the ends of the host, the request line,
+    // the path, the type and each header.
+    matched = [item.host, `${item.method || ""} ${item.path || ""}`, item.path, item.content_type, haystack, headers]
+      .some((text) => text && regex.test(text));
   } else if (filters.caseSensitive) {
     matched = haystack.includes(term) || (headers.length > 0 && headers.includes(term));
   } else {

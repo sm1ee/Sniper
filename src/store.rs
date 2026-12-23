@@ -5696,6 +5696,7 @@ impl AdvancedSearchMatcher {
             return Some(
                 RegexBuilder::new(term)
                     .case_insensitive(!filters.advanced_case_sensitive)
+                    .multi_line(true)
                     .build()
                     .map(|regex| Self::Regex {
                         regex,
@@ -5737,10 +5738,22 @@ impl AdvancedSearchMatcher {
                 }
             }
             Self::Regex { regex, negative } => {
-                let matched = regex.is_match(&cached.advanced_haystack)
-                    || (search_headers
-                        && !cached.header_haystack.is_empty()
-                        && regex.is_match(&cached.header_haystack));
+                // Each on its own, so that ^ and $ are the ends of the host, the
+                // request line, the path, the type and each header. The one text
+                // that holds them all stays, for a pattern that spans two.
+                let summary = &cached.summary;
+                let request_line = format!("{} {}", summary.method, summary.path);
+                let headers = search_headers.then_some(cached.header_haystack.as_str());
+                let matched = [
+                    summary.host.as_str(),
+                    &request_line,
+                    &summary.path,
+                    summary.content_type.as_deref().unwrap_or(""),
+                    &cached.advanced_haystack,
+                    headers.unwrap_or(""),
+                ]
+                .into_iter()
+                .any(|text| !text.is_empty() && regex.is_match(text));
                 if *negative {
                     !matched
                 } else {
@@ -12900,6 +12913,48 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             vec!["internal-note.local", "user-note.local", "plain.local"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_filter_regex_finds_the_ends_of_the_host_the_request_line_the_path_and_a_header() {
+        let mut record = history_header_record();
+        record.path = "/api/orders/1".into();
+        let mut with_a_query = record.clone();
+        with_a_query.id = Uuid::new_v4();
+        with_a_query.path = "/v1/api/orders/1?page=2".into();
+        let id = record.id;
+        let store = TransactionStore::from_records(vec![record, with_a_query]);
+        let found = async |term: &str, regex: bool| {
+            let rows = store
+                .list(&ListFilters {
+                    advanced_search: Some(term.into()),
+                    advanced_regex: regex,
+                    search_headers: true,
+                    ..Default::default()
+                })
+                .await;
+            rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
+        };
+        for term in [
+            r"/api/orders/\d+$",
+            "^/api/orders",
+            "^GET /api",
+            r"^GET /api/orders/\d+$",
+        ] {
+            assert_eq!(found(term, true).await, vec![id], "{term}");
+        }
+        for term in [
+            r"example\.com$",
+            "^example",
+            "^server: exampleserver",
+            "^set-cookie: first=one$",
+            // The host and the request line are still one text as well.
+            r"example\.com GET /",
+        ] {
+            assert_eq!(found(term, true).await.len(), 2, "{term}");
+        }
+        assert_eq!(found("com GET /api", false).await, vec![id]);
+        assert!(found("^GET", false).await.is_empty());
     }
 
     #[tokio::test]
