@@ -32,6 +32,8 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "findingsArrowNav"].includes(name))) {
     names = [...new Set([...names, ...["openFindingDetailPane", "keepFindingInView"].filter(name => !(name in globals))])];
   }
+  // Settings asks whether sniper-cli is on PATH each time it opens.
+  if (names.includes("openDisplaySettingsModal") && !names.includes("loadCliPathStatus")) context.loadCliPathStatus ??= () => {};
   if (names.includes("renderSequencePanel")) {
     names = [...new Set([...names, "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
   }

@@ -8,7 +8,7 @@ Sniperはインターセプトプロキシです。このガイドでは、ク�
 
 ## 起動する
 
-`sniper-desktop` はプロキシを同一プロセス内で動かすウィンドウ付きアプリです。`sniper` はウィンドウなしの同一サーバーです。どちらも `127.0.0.1:8080` でプロキシトラフィックを受け付けます。`sniper` は `127.0.0.1:23001` でUIとローカルAPIを提供します。`sniper-desktop` は `SNIPER_UI_ADDR` が未設定の場合、起動ごとに空きポートを割り当て、**Capture ▸ Settings ▸ Runtime details** の **UI listener** に表示します。
+`sniper-desktop` はプロキシを同一プロセス内で動かすウィンドウ付きアプリです。`sniper` はウィンドウなしの同一サーバーです。どちらも `127.0.0.1:8080` でプロキシトラフィックを受け付けます。`sniper` は `127.0.0.1:23001` でUIとローカルAPIを提供します。`sniper-desktop` は `SNIPER_UI_ADDR` が未設定の場合、起動ごとに空きポートを割り当て、**Settings ▸ Runtime** の **UI listener** に表示します。
 
 Sniperはデータディレクトリをロックするため、同じディレクトリで2つ目を起動すると `another Sniper runtime is already using data dir ...` で終了します。以下の手順は自身のセッションではなく、専用のディレクトリとポートを指定した使い捨てインスタンスで試してください。この例ではUIが `http://127.0.0.1:18901` で開きます。
 
@@ -243,7 +243,7 @@ curl -s -x http://127.0.0.1:18902 http://sniper/cert/root.pem -o /tmp/sniper-doc
 openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 ```
 
-プロキシ経由のブラウザで `http://sniper`（または `https://sniper`）を開くと **Download PEM** と **Download DER** ボタンがあります。DER形式は `http://sniper/cert/root.der` およびローカルAPIの `/api/certificates/root.der` からも取得できます。デスクトップUIでは **Capture ▸ Settings ▸ Root CA** から格納フォルダを開けます。
+プロキシ経由のブラウザで `http://sniper`（または `https://sniper`）を開くと **Download PEM** と **Download DER** ボタンがあります。DER形式は `http://sniper/cert/root.der` およびローカルAPIの `/api/certificates/root.der` からも取得できます。デスクトップUIでは **Settings ▸ Runtime ▸ Certificate authority ▸ Open folder** から格納フォルダを開けます。
 
 ルートCAを信頼したマシンは、秘密鍵を持つ者が署名した**あらゆる**ホストの証明書を受け入れます。秘密鍵はデータディレクトリ内に平文で保存されています。テスト用マシンでのみ信頼し、作業が終わったら削除してください。
 

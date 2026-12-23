@@ -26,7 +26,7 @@ test("Scope's site map marks in-scope hosts in the Map inspector's gold", () => 
 
 test("shared app surfaces use flat theme fills without decorative gloss", () => {
   const body = css.match(/^html,\nbody \{([^}]*)\}/m)[1];
-  const controls = css.match(/^\.metric-pill,\n\.utility-button,\n\.status-pill \{([^}]*)\}/m)[1];
+  const controls = css.match(/^\.metric-pill,\n\.utility-button \{([^}]*)\}/m)[1];
   assert.match(body, /background: var\(--bg\);/);
   assert.match(controls, /background: var\(--panel-elevated\);/);
   for (const block of [body, controls, rule(".modal-card"), rule(".primary-action")]) {

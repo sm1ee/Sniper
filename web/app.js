@@ -982,7 +982,7 @@ for (const id of `
   sessionSidebar sessionSidebarToggle sessionSidebarSearch sessionSidebarList sessionSidebarResizer
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
-  proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
+  proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr
   historyMeta historyUnread historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
@@ -1013,8 +1013,8 @@ for (const id of `
   openDisplaySettingsButton closeDisplaySettingsButton applyDisplaySettingsButton
   resetDisplaySettingsButton displaySettingsLoadStatus retryDisplaySettingsButton
   displayThemeSelect displaySizeInput displayUiFontSelect displayMonoFontSelect
-  displayRenderResourcesInput displayFindingsColorSelect settingsSpecialHostHttp certificateName
-  certificateExpiry certificatePemPath certificateDerPath specialHostHttps dataDir certificateNote
+  displayRenderResourcesInput displayFindingsColorSelect certificateName
+  certificateExpiry certificatePemPath certificateDerPath certificatePage dataDir
   downloadPemButton downloadDerButton closeInspectorButton interceptStatus openFilterSettingsButton
   filterModal closeFilterModalButton applyFilterSettingsButton resetFilterSettingsButton
   filterInScopeOnly filterHideWithoutResponses filterOnlyParameterized filterOnlyNotes filterOnlyNew filterOnlyNewLabel
@@ -1037,9 +1037,9 @@ for (const id of `
   proxySettingUpstreamInsecure proxySettingPassthroughHosts
   proxyChainBypassHosts proxySettingOastClearToken proxySettingOastTokenHint proxySettingBindHost
   proxySettingPort proxySettingListenerHelp saveProxySettingsButton reloadProxySettingsButton
-  openCertFolderButton proxySettingsProxyAddr proxySettingsNextProxyAddr proxySettingsUiAddr
-  proxySettingsCaptureCap proxySettingsBootstrap proxySettingsDataDir proxySettingsStartupPath
-  proxySettingsCertificateName replaySchemeSelect replayHostInput replayPortInput replayHostError
+  openCertFolderButton proxySettingsNextProxyAddr
+  proxySettingsCaptureCap proxySettingsStartupPath
+  replaySchemeSelect replayHostInput replayPortInput replayHostError
   replayPortError replayRequestHighlight replayRequestEditor replayRequestSearchInput
   replayRequestSearchMeta replayResponseMeta replayResponseCM replayResponseSearchInput
   curlImportModal compareModal replayResponseSearchMeta sendReplayButton cancelReplayButton
@@ -3714,7 +3714,6 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
 
   els.proxyAddr.textContent = state.settings.proxy_addr;
   els.uiAddr.textContent = state.settings.ui_addr;
-  els.settingsSpecialHostHttp.textContent = state.settings.certificate.special_host_http;
 
   updateProxyStatusIndicator(state.settings.proxy_online);
   updateRemoteUiIndicator(state.settings.remote_ui_exposed);
@@ -3724,12 +3723,8 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
   els.certificateExpiry.textContent = certificateDay(certificate.expires_at);
   els.certificatePemPath.textContent = certificate.pem_path;
   els.certificateDerPath.textContent = certificate.der_path;
-  els.specialHostHttps.textContent = certificate.special_host_https;
+  els.certificatePage.textContent = `${certificate.special_host_http}, ${certificate.special_host_https}`;
   els.dataDir.textContent = state.settings.data_dir;
-  els.certificateNote.innerHTML = `
-    Trust this CA to read HTTPS traffic. A proxied client can download it from
-    <code>${escapeHtml(certificate.special_host_https)}</code>.
-  `;
 
   renderInterceptStatus();
   renderProxySettings();
@@ -3751,8 +3746,7 @@ async function loadAppVersionInfo({ refresh = false } = {}) {
   const info = await response.json();
   if (generation !== appVersionReadGeneration) return info;
   state.appVersion = info;
-  els.appVersionLabel.textContent = `v${state.appVersion.current_version}`;
-  els.appVersionLabel.title = `Current version ${state.appVersion.current_version}`;
+  els.appVersionLabel.textContent = state.appVersion.current_version;
   // The installer works after Sniper has closed, so it is this start that can say it.
   if (info.update_failure && !updateFailureTold) {
     updateFailureTold = true;
@@ -7051,10 +7045,6 @@ async function fetchTransactionPage(offsetOrOptions = 0) {
       return null;
     }
     if (els.historyMeta) els.historyMeta.textContent = `HTTP filter error: ${message}`;
-    if (els.liveStatus) {
-      els.liveStatus.textContent = "Filter error";
-      els.liveStatus.classList.remove("online");
-    }
     throw new Error(message);
   }
   const page = await response.json();
@@ -9899,8 +9889,6 @@ function connectEvents() {
     // A deletion may fall between the initial page and subscription, or while
     // disconnected. Reconcile even if the server cannot replay deleted IDs.
     invalidateHistoryAfterEventGap();
-    els.liveStatus.textContent = "Proxy live";
-    els.liveStatus.classList.add("online");
     if (!openedOnce) {
       openedOnce = true;
       return;
@@ -9922,8 +9910,6 @@ function connectEvents() {
     }
     if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.markDirty(event);
     _lastHttpHistoryFallbackPoll = Date.now();
-    els.liveStatus.textContent = "Proxy live";
-    els.liveStatus.classList.add("online");
     scheduleUnreadHosts();
     if (!applyTransactionDeltaEvent(event, eventSessionId)) {
       scheduleIncrementalRefresh();
@@ -10036,8 +10022,6 @@ function connectEvents() {
     // A disconnected event stream cannot prove that a retained evidence source
     // stayed unchanged. Drop temporary body-reference state without re-reading.
     if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.disconnect();
-    els.liveStatus.textContent = "Retrying";
-    els.liveStatus.classList.remove("online");
   };
 }
 
@@ -10861,10 +10845,6 @@ function scheduleIncrementalRefresh() {
           return;
         }
         if (els.historyMeta) els.historyMeta.textContent = `HTTP refresh error: ${message || resp.status}`;
-        if (els.liveStatus) {
-          els.liveStatus.textContent = "Refresh error";
-          els.liveStatus.classList.remove("online");
-        }
         throw new Error(message || `HTTP refresh failed: ${resp.status}`);
       }
       const page = await resp.json();
@@ -15254,6 +15234,36 @@ async function clearOastCallbacks() {
   clearOastDetail();
 }
 
+// Reads the captured requests of the session on screen again. Says whether it did.
+async function rescanFindings() {
+  const sessionId = currentSessionId();
+  const stateGeneration = findingsStateGeneration;
+  // A cleared or revisited session must not revive this older action's UI.
+  const isCurrent = () => sessionId === currentSessionId()
+    && stateGeneration === findingsStateGeneration;
+  try {
+    const response = await fetch(sessionWritePath("/api/findings/rescan", sessionId), { method: "POST" });
+    if (!isCurrent()) return;
+    await requireOkResponse(response, "Failed to rescan findings.");
+    if (!isCurrent()) return;
+    resetFindingsUiState();
+    const refreshGeneration = findingsStateGeneration;
+    const refreshed = await loadFindings();
+    if (
+      refreshed === false
+      && sessionId === currentSessionId()
+      && refreshGeneration === findingsStateGeneration
+    ) {
+      showToast("Rescan completed, but findings could not be refreshed. Reopen the Findings tab to retry.", "error");
+    }
+    return true;
+  } catch (error) {
+    if (!isCurrent()) return;
+    console.error(error);
+    showToast(error?.message || "Failed to rescan findings.", "error");
+  }
+}
+
 function bindFindingsEvents() {
   // Sort headers
   document.querySelectorAll(".findings-sortable").forEach((th) => {
@@ -15323,33 +15333,7 @@ function bindFindingsEvents() {
     });
   }
   if (els.findingsRescanButton) {
-    onClickWithProgress(els.findingsRescanButton, async () => {
-      const sessionId = currentSessionId();
-      const stateGeneration = findingsStateGeneration;
-      // A cleared or revisited session must not revive this older action's UI.
-      const isCurrent = () => sessionId === currentSessionId()
-        && stateGeneration === findingsStateGeneration;
-      try {
-        const response = await fetch(sessionWritePath("/api/findings/rescan", sessionId), { method: "POST" });
-        if (!isCurrent()) return;
-        await requireOkResponse(response, "Failed to rescan findings.");
-        if (!isCurrent()) return;
-        resetFindingsUiState();
-        const refreshGeneration = findingsStateGeneration;
-        const refreshed = await loadFindings();
-        if (
-          refreshed === false
-          && sessionId === currentSessionId()
-          && refreshGeneration === findingsStateGeneration
-        ) {
-          showToast("Rescan completed, but findings could not be refreshed. Reopen the Findings tab to retry.", "error");
-        }
-      } catch (error) {
-        if (!isCurrent()) return;
-        console.error(error);
-        showToast(error?.message || "Failed to rescan findings.", "error");
-      }
-    });
+    onClickWithProgress(els.findingsRescanButton, rescanFindings);
   }
   if (els.findingsClearButton) {
     // Not a button that waits: one that is off cannot take the focus back.
@@ -19031,16 +19015,12 @@ function renderProxySettings() {
     fillProxySetting(els.proxySettingBindHost, startup.proxy_bind_host);
     fillProxySetting(els.proxySettingPort, String(startup.proxy_port));
   }
-  els.proxySettingsProxyAddr.textContent = state.settings.proxy_addr;
-  els.proxySettingsNextProxyAddr.textContent = startup?.proxy_addr || state.settings.proxy_addr;
-  els.proxySettingsUiAddr.textContent = state.settings.ui_addr;
+  // The row is there only while the next launch listens elsewhere.
+  els.proxySettingsNextProxyAddr.textContent = startup && startup.proxy_addr !== state.settings.proxy_addr ? startup.proxy_addr : "";
   els.proxySettingsCaptureCap.textContent = formatSize(state.settings.body_preview_bytes);
-  els.proxySettingsBootstrap.textContent = state.settings.certificate.special_host_https;
   renderOastSettingsControls({ hydrateValues: true });
 
-  els.proxySettingsDataDir.textContent = state.settings.data_dir;
   els.proxySettingsStartupPath.textContent = startup?.file_path || state.settings.data_dir;
-  els.proxySettingsCertificateName.textContent = `${state.settings.certificate.common_name} · expires ${certificateDay(state.settings.certificate.expires_at)}`;
   // Only what the fields cannot show: a listener still on its old address.
   els.proxySettingListenerHelp.textContent = startup?.rebind_error
     ? `${startup.rebind_error} Saved ${startup.proxy_addr} for the next launch.`
@@ -29202,7 +29182,7 @@ function wireTabIndicator(strip) {
 // wide enough for them and the utilities beside them. Each step gives up what is
 // needed least, and the strip takes as few as the tabs need. Measured, since the
 // text size, the sidebar and an update button all change what fits.
-const TOP_STRIP_STEPS = 5;
+const TOP_STRIP_STEPS = 4;
 function fitTopStrip(strip) {
   const tabs = strip.querySelector(".main-tabs");
   for (let step = 0; step <= TOP_STRIP_STEPS; step += 1) {
@@ -29257,12 +29237,15 @@ function openDisplaySettingsModal() {
   selectSettingsTab("runtime");
   els.closeDisplaySettingsButton.focus();
   loadVulndataStatus();
+  loadCliPathStatus();
 }
 
 // Settings ▸ Runtime ▸ Vulnerability data: the three files known-vulnerability
 // findings are matched against, their daily update, Update now and Import.
 let vulndataStatus = null;
 let vulndataPoll = 0;
+// Traffic from before this has not been held against data that came after it.
+let vulndataScannedAt = Date.now();
 
 function bindVulndataControls() {
   document.getElementById("vulndataAutoUpdate")?.addEventListener("click", toggleVulndataAutoUpdate);
@@ -29272,6 +29255,30 @@ function bindVulndataControls() {
     document.getElementById("vulndataImportFile")?.click();
   });
   document.getElementById("vulndataImportFile")?.addEventListener("change", (event) => importVulndataFiles(event.target));
+  document.getElementById("vulndataLicenses")?.addEventListener("click", showVulndataLicenses);
+  onClickWithProgress(document.getElementById("vulndataRescan"), async () => {
+    const at = Date.now();
+    if (!await rescanFindings()) return;
+    vulndataScannedAt = at;
+    renderVulndataStatus(vulndataStatus);
+  });
+}
+
+function showVulndataLicenses() {
+  const more = document.getElementById("vulndataMore");
+  more.open = false;
+  // Where the focus goes back to.
+  more.querySelector("summary").focus();
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `
+    <div class="modal-card vulndata-licenses" role="dialog" aria-modal="true" aria-label="Licenses">
+      <header class="modal-header"><h2>Licenses</h2><button class="modal-close" type="button" aria-label="Close">&times;</button></header>
+      <dl class="modal-list modal-body">${(vulndataStatus?.sources || []).map((source) => `<dt>${escapeHtml(source.name)}</dt><dd>${escapeHtml(source.license)}</dd>`).join("")}</dl>
+    </div>`;
+  const close = openOneUseDialog(backdrop);
+  backdrop.querySelector(".modal-close").addEventListener("click", close);
+  backdrop.querySelector(".modal-close").focus();
 }
 
 function loadVulndataStatus() {
@@ -29325,18 +29332,16 @@ function renderVulndataStatus(status) {
   if (list) {
     // A failure says why where it is read: the desktop app shows no title tooltip.
     list.innerHTML = status.sources.map((source) => {
-      const imported = source.origin === "import";
-      // TLS carried only what Sniper downloaded; an imported file came by hand.
-      const facts = [
-        source.fetched_at ? `${imported ? "Imported" : "Fetched"} ${formatTimestamp(source.fetched_at)}` : "Not fetched yet",
-        source.license,
-        imported ? "not verified" : "not verified (TLS only)",
-      ].filter(Boolean).join(" · ");
+      // Where an imported file came from, Sniper cannot know.
+      const facts = !source.fetched_at ? "Not fetched yet"
+        : source.origin === "import" ? `Imported ${certificateDay(source.fetched_at)} · not verified`
+          : formatTimestamp(source.fetched_at).replace(/:\d\d$/, "");
       const failed = source.error ? `<span class="vulndata-error">Last update failed: ${escapeHtml(source.error)}</span>` : "";
       return `<li><strong>${escapeHtml(source.name)}</strong><span class="vulndata-facts">${escapeHtml(facts)}</span>${failed}</li>`;
     }).join("");
   }
-  document.getElementById("vulndataRescanNote")?.classList.toggle("hidden", !status.revision);
+  document.getElementById("vulndataRescan")?.classList.toggle("hidden",
+    !status.revision || !status.sources.some((source) => Date.parse(source.fetched_at) > vulndataScannedAt));
   setVulndataMessage(status.updating ? "Updating…" : "", false);
   clearTimeout(vulndataPoll);
   if (status.updating) vulndataPoll = setTimeout(loadVulndataStatus, 2000);
@@ -29373,7 +29378,6 @@ function bindCliPathControls() {
   if (cliPathState.wired) return;
   cliPathState.wired = true;
   document.getElementById("installCliPathButton")?.addEventListener("click", installCliPath);
-  document.getElementById("refreshCliPathButton")?.addEventListener("click", () => loadCliPathStatus());
   document.getElementById("cliPathAddButton")?.addEventListener("click", installCliPath);
   document.getElementById("cliPathLaterButton")?.addEventListener("click", deferCliPath);
   document.getElementById("cliPathDismissButton")?.addEventListener("click", hideCliPathBanner);
@@ -29409,9 +29413,6 @@ function cliPathDescription() {
   if (cliPathState.status?.platform === "windows") {
     return "Adds this app's sniper-cli to your user PATH. A terminal app that is open may need a restart.";
   }
-  if (cliPathState.status?.platform === "linux") {
-    return "Checked against the running app's PATH, which may differ from your terminal's. The Debian package adds sniper-cli; the portable archive has it in bin.";
-  }
   return "Makes this app's sniper-cli available in a terminal.";
 }
 
@@ -29422,11 +29423,8 @@ function renderCliPathUi() {
   const hadBannerFocus = banner?.contains(document.activeElement);
   const showPrompt = cliPathState.banner === "prompt" || cliPathState.banner === "working";
   const showResult = cliPathState.banner === "result";
-  const description = cliPathDescription();
-  for (const id of ["cliPathDescription", "cliPathBannerDescription"]) {
-    const element = document.getElementById(id);
-    if (element) element.textContent = description;
-  }
+  const description = document.getElementById("cliPathBannerDescription");
+  if (description) description.textContent = cliPathDescription();
   const directory = document.getElementById("cliPathDirectory");
   if (directory) {
     directory.textContent = cliPathState.status?.directory ? cliPathState.status.directory : "";
@@ -29435,10 +29433,8 @@ function renderCliPathUi() {
   const button = document.getElementById("installCliPathButton");
   if (button) {
     button.disabled = busy || !cliPathCanInstall();
-    button.textContent = cliPathState.action === "install" ? "Adding to PATH…" : "Add sniper-cli to PATH";
+    button.textContent = cliPathState.action === "install" ? "Adding…" : "Add to PATH";
   }
-  const refresh = document.getElementById("refreshCliPathButton");
-  if (refresh) refresh.disabled = busy;
   const message = cliPathState.message || cliPathState.status?.message || "Checking command-line availability…";
   for (const id of ["installCliPathStatus", "cliPathBannerStatus"]) {
     const element = document.getElementById(id);
@@ -29501,7 +29497,7 @@ function loadCliPathStatus({ allowPrompt = false } = {}) {
       if (!current()) return;
       cliPathState.status = null;
       cliPathState.error = true;
-      cliPathState.message = `${error?.message || "Could not check command-line availability."} Use Refresh status in Settings → Runtime to try again.`;
+      cliPathState.message = `${error?.message || "Could not check command-line availability."} Open Settings → Runtime to try again.`;
       if (cliPathState.banner === "prompt") cliPathState.banner = "hidden";
     } finally {
       if (current()) {
@@ -40597,6 +40593,4 @@ function getCMView(key) {
 init().catch((error) => {
   console.error(error);
   els.historyMeta.textContent = "Failed to load Sniper.";
-  els.liveStatus.textContent = "Error";
-  els.liveStatus.classList.remove("online");
 });

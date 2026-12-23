@@ -57,8 +57,7 @@ function fixture() {
     els[name] = element(name, markup[0].match(/\bclass="([^"]*)"/)?.[1]);
   }
   els.sessionSidebar = { classList: { remove() {} } };
-  els.appVersionLabel.textContent = "v...";
-  els.appVersionLabel.title = "Current version";
+  els.appVersionLabel.textContent = "Loading…";
   els.openUpdateButton.textContent = "Update";
   document.activeElement = els.openDisplaySettingsButton;
   document.getElementById = () => null;
@@ -127,7 +126,7 @@ function fixture() {
   function snapshot() {
     return {
       state: JSON.stringify(state.appVersion),
-      label: els.appVersionLabel.textContent, labelTitle: els.appVersionLabel.title,
+      label: els.appVersionLabel.textContent,
       button: els.openUpdateButton.textContent, buttonTitle: els.openUpdateButton.title,
       hidden: els.openUpdateButton.classList.contains("hidden"),
       busy: els.openUpdateButton.getAttribute("aria-busy"),
@@ -142,7 +141,7 @@ test("actual startup completes with one pending read and keeps the update action
   await f.context.init();
   assert.equal(f.requests.length, 1);
   assert.equal(f.state.appVersion, null);
-  assert.equal(f.els.appVersionLabel.textContent, "v...");
+  assert.equal(f.els.appVersionLabel.textContent, "Loading…");
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), true);
   assert.equal(f.els.openUpdateButton.listeners.get("click").length, 1);
   assert.equal(f.els.openUpdateButton.listeners.get("click")[0], f.context.performSelfUpdate);
@@ -150,8 +149,7 @@ test("actual startup completes with one pending read and keeps the update action
   assert.ok(f.calls.includes("initCliPathOnboarding"));
   assert.deepEqual(f.intervals.map(interval => interval.delay).sort((a, b) => a - b), [1200, 3000, 60 * 60 * 1000]);
   f.json(0, AVAILABLE); await nextTurn();
-  assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
-  assert.equal(f.els.appVersionLabel.title, "Current version 0.3.2");
+  assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
   assert.equal(f.els.openUpdateButton.title, "Update to v9.9.9");
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), false);
   assert.equal(f.els.openUpdateButton.getAttribute("aria-busy"), null);
@@ -264,7 +262,7 @@ test("sequential reads replace optional version data and keep current and availa
   assert.equal(f.state.appVersion.latest_version, undefined);
   assert.equal(f.state.appVersion.latest_release_url, undefined);
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), true);
-  assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
+  assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
   await f.read({ ...AVAILABLE, latest_version: "v10.0.0", self_update_supported: false });
   assert.equal(f.els.openUpdateButton.title, "Update to v10.0.0");
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), false);
@@ -280,7 +278,7 @@ for (const latest of [undefined, null, ""]) {
     delete payload.latest_release_url;
     await f.read(payload);
     assert.equal(f.els.openUpdateButton.title, "Update available");
-    assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
+    assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
     assert.equal(f.els.openUpdateButton.classList.contains("hidden"), false);
     assert.equal(f.requests.length, 1);
   });
@@ -302,7 +300,7 @@ for (const url of [undefined, null, "", "not a URL", 42, { unexpected: true }]) 
     const f = fixture();
     await f.read({ ...AVAILABLE, latest_release_url: url, self_update_supported: false });
     assert.equal(f.els.openUpdateButton.title, "Update to v9.9.9");
-    assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
+    assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
     assert.equal(f.requests.length, 1);
   });
 }
@@ -311,7 +309,7 @@ test("optional release title is displayed literally without inserting markup", a
   const f = fixture();
   await f.read({ ...AVAILABLE, latest_version: '<b>v9.9.9</b> "synthetic"' });
   assert.equal(f.els.openUpdateButton.title, 'Update to <b>v9.9.9</b> "synthetic"');
-  assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
+  assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
 });
 
 for (const failure of ["network", "http", "json"]) {

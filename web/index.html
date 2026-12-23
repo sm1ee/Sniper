@@ -40,7 +40,6 @@
             <span class="remote-ui-dot"></span>
             <span class="remote-ui-label">Exposed</span>
           </span>
-          <span class="utility-version" id="appVersionLabel" title="Current version">v…</span>
           <button
             class="utility-button hidden"
             id="openUpdateButton"
@@ -923,7 +922,6 @@
               <button type="button" data-settings-jump="captureSettingsOast">OAST</button>
               <button type="button" data-settings-jump="tcpSettingsSection">TCP</button>
               <button type="button" data-settings-jump="captureSettingsHistory">History</button>
-              <button type="button" data-settings-jump="captureSettingsRuntime">Runtime</button>
             </nav>
             <div class="capture-settings-body" id="captureSettingsBody">
               <section class="capture-settings-section" id="captureSettingsProxy" aria-labelledby="captureSettingsProxyTitle">
@@ -1093,31 +1091,6 @@
                     <button class="primary-action" id="upstreamPeerSave" type="button" disabled>Save</button>
                   </div>
                 </div>
-              </section>
-
-              <section class="capture-settings-section" id="captureSettingsRuntime" aria-labelledby="captureSettingsRuntimeTitle">
-                <div class="capture-settings-head">
-                  <h2 id="captureSettingsRuntimeTitle">Runtime</h2>
-                  <button class="secondary-action" id="openCertFolderButton" type="button">Root CA</button>
-                </div>
-                <dl class="modal-list runtime-list">
-                  <dt>Proxy listener</dt>
-                  <dd id="proxySettingsProxyAddr">Loading…</dd>
-                  <dt>Next launch proxy</dt>
-                  <dd id="proxySettingsNextProxyAddr">Loading…</dd>
-                  <dt>UI listener</dt>
-                  <dd id="proxySettingsUiAddr">Loading…</dd>
-                  <dt>Body preview cap</dt>
-                  <dd id="proxySettingsCaptureCap">Loading…</dd>
-                  <dt>Bootstrap host</dt>
-                  <dd id="proxySettingsBootstrap">Loading…</dd>
-                  <dt>Data directory</dt>
-                  <dd id="proxySettingsDataDir">Loading…</dd>
-                  <dt>Startup settings</dt>
-                  <dd id="proxySettingsStartupPath">Loading…</dd>
-                  <dt>Root CA</dt>
-                  <dd id="proxySettingsCertificateName">Loading…</dd>
-                </dl>
               </section>
 
               <div class="capture-settings-savebar hidden" id="proxySettingsSaveBar" role="group" aria-label="Unsaved proxy settings">
@@ -2227,28 +2200,30 @@
 
           <div class="settings-panels">
           <div class="display-settings-grid" id="settingsRuntimePanel" data-settings-panel="runtime" role="tabpanel" aria-labelledby="settingsRuntimeTab">
-            <section class="filter-group">
-              <h3>Runtime</h3>
+            <section class="filter-group" aria-label="Runtime">
               <dl class="modal-list modal-list-compact">
+                <dt>Version</dt>
+                <dd id="appVersionLabel">Loading…</dd>
                 <dt>Proxy listener</dt>
                 <dd id="proxyAddr">Loading…</dd>
+                <dt>Next launch</dt>
+                <dd id="proxySettingsNextProxyAddr"></dd>
                 <dt>UI listener</dt>
                 <dd id="uiAddr">Loading…</dd>
-                <dt>Status</dt>
-                <dd><span class="status-pill settings-status online" id="liveStatus">Proxy live</span></dd>
-                <dt>Bootstrap host</dt>
-                <dd id="settingsSpecialHostHttp">http://sniper</dd>
+                <dt>Body preview cap</dt>
+                <dd id="proxySettingsCaptureCap">Loading…</dd>
+                <dt>Data directory</dt>
+                <dd id="dataDir">Loading…</dd>
+                <dt>Startup settings</dt>
+                <dd id="proxySettingsStartupPath">Loading…</dd>
               </dl>
             </section>
 <section class="filter-group">
               <h3>Command line</h3>
-              <p class="modal-copy" id="cliPathDescription">
-                Add bundled sniper-cli to your shell PATH.
-              </p>
+              <p class="modal-copy">Use sniper-cli in a terminal.</p>
               <p class="modal-copy cli-path-directory hidden" id="cliPathDirectory"></p>
               <div class="filter-group-actions">
-                <button class="secondary-action" id="installCliPathButton" type="button" disabled>Add sniper-cli to PATH</button>
-                <button class="secondary-action" id="refreshCliPathButton" type="button">Refresh status</button>
+                <button class="secondary-action" id="installCliPathButton" type="button" disabled>Add to PATH</button>
               </div>
               <p class="modal-copy settings-inline-status" id="installCliPathStatus" role="status" aria-live="polite" aria-atomic="true">Checking PATH…</p>
             </section>
@@ -2261,6 +2236,7 @@
                     <div class="context-menu more-menu-list" role="menu">
                       <button class="context-menu-item" id="vulndataUpdateNow" type="button" role="menuitem">Update now</button>
                       <button class="context-menu-item" id="vulndataImportMenu" type="button" role="menuitem">Import…</button>
+                      <button class="context-menu-item" id="vulndataLicenses" type="button" role="menuitem">Licenses…</button>
                     </div>
                   </details>
                 </div>
@@ -2270,7 +2246,7 @@
                 <button class="switch" id="vulndataAutoUpdate" type="button" role="switch" aria-checked="true" aria-labelledby="vulndataUpdateLabel"></button>
               </div>
               <ul class="vulndata-sources" id="vulndataSources"></ul>
-              <p class="modal-copy hidden" id="vulndataRescanNote">Run Rescan in Findings to check earlier traffic.</p>
+              <button class="secondary-action hidden" id="vulndataRescan" type="button">Rescan</button>
               <p class="modal-copy settings-inline-status" id="vulndataMessage" role="status" aria-live="polite"></p>
               <input class="hidden" id="vulndataImportFile" type="file" multiple accept=".json,.csv,.gz,application/json,text/csv,application/gzip" />
             </section>
@@ -2278,11 +2254,10 @@
               <div class="filter-group-header">
                 <h3>Certificate authority</h3>
                 <div class="filter-group-actions">
+                  <button class="secondary-action" id="openCertFolderButton" type="button">Open folder</button>
                 </div>
               </div>
-              <p class="modal-copy" id="certificateNote">
-                Trust this CA to read HTTPS traffic.
-              </p>
+              <p class="modal-copy">Trust this CA to read HTTPS traffic. A device that uses the proxy gets it from the certificate page.</p>
 
               <dl class="modal-list">
                 <dt>Common name</dt>
@@ -2293,10 +2268,8 @@
                 <dd id="certificatePemPath">Loading…</dd>
                 <dt>DER file</dt>
                 <dd id="certificateDerPath">Loading…</dd>
-                <dt>Data directory</dt>
-                <dd id="dataDir">Loading…</dd>
-                <dt>HTTPS bootstrap</dt>
-                <dd id="specialHostHttps">https://sniper</dd>
+                <dt>Certificate page</dt>
+                <dd id="certificatePage">Loading…</dd>
               </dl>
             </section>
           </div>

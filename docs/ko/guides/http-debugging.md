@@ -8,7 +8,7 @@ Sniper는 인터셉팅 프록시다. 클라이언트가 무엇을 보냈고 무�
 
 ## 실행하기
 
-`sniper-desktop`은 프록시를 내장한 데스크톱 앱이고 `sniper`는 창 없는 서버다. 둘 다 기본 프록시 포트는 `127.0.0.1:8080`이다. `sniper`의 UI·로컬 API는 `127.0.0.1:23001`이고 `sniper-desktop`은 `SNIPER_UI_ADDR`을 따로 주지 않으면 실행할 때마다 빈 포트를 골라 **Capture ▸ Settings ▸ Runtime details**의 **UI listener**에 표시한다.
+`sniper-desktop`은 프록시를 내장한 데스크톱 앱이고 `sniper`는 창 없는 서버다. 둘 다 기본 프록시 포트는 `127.0.0.1:8080`이다. `sniper`의 UI·로컬 API는 `127.0.0.1:23001`이고 `sniper-desktop`은 `SNIPER_UI_ADDR`을 따로 주지 않으면 실행할 때마다 빈 포트를 골라 **Settings ▸ Runtime**의 **UI listener**에 표시한다.
 
 Sniper는 데이터 디렉터리에 락을 걸므로 같은 디렉터리에 두 번째 인스턴스를 띄우면 `another Sniper runtime is already using data dir ...` 오류로 종료한다. 아래 예시는 내 세션을 건드리지 않도록 임시 디렉터리와 포트로 따로 띄운다. UI 주소는 `http://127.0.0.1:18901`이다.
 
@@ -243,7 +243,7 @@ curl -s -x http://127.0.0.1:18902 http://sniper/cert/root.pem -o /tmp/sniper-doc
 openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 ```
 
-프록시에 연결된 브라우저에서 `http://sniper`(또는 `https://sniper`)를 열면 **Download PEM**과 **Download DER** 버튼이 있다. DER은 `http://sniper/cert/root.der`와 로컬 API의 `/api/certificates/root.der`에서도 받는다. 데스크톱 UI의 **Capture ▸ Settings ▸ Root CA**는 인증서 폴더를 열어 준다.
+프록시에 연결된 브라우저에서 `http://sniper`(또는 `https://sniper`)를 열면 **Download PEM**과 **Download DER** 버튼이 있다. DER은 `http://sniper/cert/root.der`와 로컬 API의 `/api/certificates/root.der`에서도 받는다. 데스크톱 UI의 **Settings ▸ Runtime ▸ Certificate authority ▸ Open folder**는 인증서 폴더를 열어 준다.
 
 루트 CA를 신뢰한 머신은 그 개인 키를 가진 쪽이 발급한 *모든* 호스트 인증서를 받아들이며 개인 키는 데이터 디렉터리에 암호화 없이 저장된다. 테스트 머신에만 등록하고 작업이 끝나면 제거한다.
 

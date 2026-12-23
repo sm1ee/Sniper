@@ -23,7 +23,7 @@ test("the update button uses the browser launcher's control height in every stat
   assert.equal((css.match(/#openUpdateButton\s*\{/g) || []).length, 1);
   // The shared utility controls, including other toolbar actions, keep their
   // original sizing. Only the header updater opts into the compact height.
-  assert.match(css, /\.metric-pill,\s*\.utility-button,\s*\.status-pill\s*\{[^}]*min-height:\s*36px;/);
+  assert.match(css, /\.metric-pill,\s*\.utility-button\s*\{[^}]*min-height:\s*36px;/);
 });
 
 test("the update ring fits inside the smallest shared control height", () => {
@@ -258,7 +258,7 @@ test("version metadata reveals the update button and preserves its release toolt
   assert.equal(f.requests[0].url, "/api/app-version");
   f.requests[0].resolve({ ok: true, json: async () => f.state.appVersion });
   await pending;
-  assert.equal(f.context.els.appVersionLabel.textContent, "v0.0.0");
+  assert.equal(f.context.els.appVersionLabel.textContent, "0.0.0");
   assert.equal(f.button.title, RELEASE_TITLE);
   assert.equal(f.button.classList.contains("hidden"), false);
 });

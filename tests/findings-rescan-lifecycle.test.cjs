@@ -59,7 +59,7 @@ function fixture() {
     "displayHost", "extractHostPort", "defaultSummaryPortForScheme",
     "getFindingsRowHeight", "measuredRowPitch", "severityClass", "severityLabel", "escapeHtml", "updateFindingsBadge",
     "retainedEntriesCap", "formatCappedCount", "clearFindingDetail", "updateFindingsSelection", "loadFindingDetail",
-    "renderFindingDetailLoading", "setFindingDetailActionsEnabled", "showFindingDetail", "resetFindingsSearchUi",
+    "renderFindingDetailLoading", "setFindingDetailActionsEnabled", "showFindingDetail", "resetFindingsSearchUi", "rescanFindings",
   ], { refreshHistoryFindings() {},
     state, els, URLSearchParams, BUTTON_PROGRESS_DELAY_MS: 180,
     findingsData: [], findingsBadgeCount: 0, findingsLoadPromise: null, findingsLoadSessionId: null,

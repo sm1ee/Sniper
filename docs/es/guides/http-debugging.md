@@ -17,7 +17,7 @@ proceso. `sniper` es el mismo servidor sin ventana. Ambos aceptan tráfico del
 proxy en `127.0.0.1:8080`. `sniper` sirve la interfaz y la API local en
 `127.0.0.1:23001`. `sniper-desktop` toma un puerto libre en cada arranque salvo
 que `SNIPER_UI_ADDR` fije uno, y lo muestra como **UI listener** en
-**Capture ▸ Settings ▸ Runtime**.
+**Settings ▸ Runtime**.
 
 Sniper bloquea su directorio de datos, así que una segunda instancia sobre el
 mismo directorio sale con
@@ -415,7 +415,7 @@ openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 En un navegador conectado al proxy, `http://sniper` (o `https://sniper`) ofrece
 los botones **Download PEM** y **Download DER**. DER también está en
 `http://sniper/cert/root.der` y en `/api/certificates/root.der` en la API local.
-En la interfaz de escritorio, **Capture ▸ Settings ▸ Root CA** abre la carpeta
+En la interfaz de escritorio, **Settings ▸ Runtime ▸ Certificate authority ▸ Open folder** abre la carpeta
 con los archivos.
 
 Una máquina que confía en esa raíz acepta certificados para *cualquier* host de

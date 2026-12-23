@@ -16,7 +16,7 @@ test("no width of the window stretches a button such as the + of Replay's strip"
 });
 
 test("the launcher's right half has all its edges where the left half is given up", () => {
-  const [alone] = bodies('.top-strip[data-fit="5"] .browser-launch-caret');
+  const [alone] = bodies('.top-strip[data-fit="4"] .browser-launch-caret');
   assert.match(alone || "", /border-left: 1px solid/);
   assert.match(alone, /border-radius: var\(--radius-md\)/);
 });

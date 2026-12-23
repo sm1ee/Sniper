@@ -252,7 +252,7 @@ fn bundled_cli_directory() -> Result<PathBuf, String> {
     #[cfg(not(windows))]
     {
         if !should_install_cli_path(&directory) {
-            return Err("Move Sniper.app to Applications before adding the CLI to PATH. Mounted disk images and translocated apps are not supported.".to_string());
+            return Err("Move Sniper to Applications first.".to_string());
         }
         if !is_executable_file(&directory.join("sniper-cli")) {
             return Err("sniper-cli is missing or not executable in this app bundle.".to_string());

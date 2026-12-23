@@ -70,9 +70,9 @@ function fixture() {
   els.findingsDetailJump.dataset.recordId = record.id;
   els.findingsBody.querySelector = selector =>
     selector === ".history-row.selected" && selectedRow.classes.has("selected") ? selectedRow : null;
-  for (const name of ["proxyAddr", "uiAddr", "settingsSpecialHostHttp",
+  for (const name of ["proxyAddr", "uiAddr", 
     "certificateName", "certificateExpiry", "certificatePemPath", "certificateDerPath",
-    "specialHostHttps", "dataDir", "certificateNote"]) els[name] = element();
+    "certificatePage", "dataDir"]) els[name] = element();
   const interceptPill = element();
   const c = loadFunctions([
     "applyWorkspaceState", "readFuzzerWorkspace", "applyFuzzerWorkspace", "workspaceSnapshotMatchesActiveSession", "_applySettings", "loadSessions",

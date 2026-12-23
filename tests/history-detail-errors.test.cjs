@@ -38,7 +38,7 @@ function fixture() {
   for (const name of ["historyTableBody", "trafficRegion", "detailTitle", "detailTags", "notesPanel",
     "requestHeaderCount", "responseHeaderCount", "summaryList", "requestHeadersBody", "responseHeadersBody", "notesCard",
     "requestView", "requestLines", "responseView", "responseLines", "requestSearchInput", "responseSearchInput",
-    "requestSearchMeta", "responseSearchMeta", "requestMrToggle", "responseMrToggle", "historyMeta", "liveStatus", "lowerWorkbench"]) els[name] = node();
+    "requestSearchMeta", "responseSearchMeta", "requestMrToggle", "responseMrToggle", "historyMeta", "lowerWorkbench"]) els[name] = node();
   for (const id of ["fixture-a", "fixture-b", "fixture-c"]) {
     const row = node(); row.dataset.id = id; row.closest = selector => selector === ".history-row" ? row : null; rows.set(id, row);
   }

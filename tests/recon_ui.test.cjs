@@ -854,7 +854,7 @@ for (const hasController of [false, true]) {
   test(`settings hydration ${hasController ? "syncs the new Recon session" : "works without a Recon binding"}`, async () => {
     const state = { activeSession: { id: "old" } };
     const calls = [];
-    const els = Object.fromEntries(["proxyAddr", "uiAddr", "settingsSpecialHostHttp", "certificateName", "certificateExpiry", "certificatePemPath", "certificateDerPath", "specialHostHttps", "dataDir", "certificateNote"].map(id => [id, new NodeFixture()]));
+    const els = Object.fromEntries(["proxyAddr", "uiAddr", "certificateName", "certificateExpiry", "certificatePemPath", "certificateDerPath", "certificatePage", "dataDir"].map(id => [id, new NodeFixture()]));
     const context = loadAppFunctions(["_applySettings"], { state, els, document: { getElementById: () => null },
       syncHttpCapturePill() {}, formatSize: value => String(value), certificateDay: value => value, escapeHtml: value => value,
       updateProxyStatusIndicator() {}, updateRemoteUiIndicator() {}, renderInterceptStatus() {}, renderProxySettings() {}, renderDashboard() {},

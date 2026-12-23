@@ -15,7 +15,7 @@ For installation see [README.md](../../README.md); for design see
 the same server without the window. Both take proxy traffic on `127.0.0.1:8080`.
 `sniper` serves the UI and local API on `127.0.0.1:23001`. `sniper-desktop` takes
 a free port on each run unless `SNIPER_UI_ADDR` sets one, and shows it as
-**UI listener** under **Capture ▸ Settings ▸ Runtime**.
+**UI listener** under **Settings ▸ Runtime**.
 
 Sniper locks its data directory, so a second instance on it exits with
 `another Sniper runtime is already using data dir ...`. Try the steps below on a
@@ -415,7 +415,7 @@ openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 In a proxied browser, `http://sniper` (or `https://sniper`) has **Download PEM**
 and **Download DER** buttons. DER is also at `http://sniper/cert/root.der` and at
 `/api/certificates/root.der` on the local API. In the desktop UI,
-**Capture ▸ Settings ▸ Root CA** opens the folder that holds the files.
+**Settings ▸ Runtime ▸ Certificate authority ▸ Open folder** opens the folder that holds the files.
 
 A machine that trusts the root accepts a certificate for *any* host from whoever
 holds the private key, and the key sits unencrypted in your data directory.

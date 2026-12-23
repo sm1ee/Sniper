@@ -33,7 +33,7 @@ function fixture() {
     state, query: 'query-a', session: 'fixture-session', annotationSaveVersion: 1,
     _historyFullLoadInFlight: 0, _historyPagingGeneration: 0,
     _pendingTransactionSummaries: [], HTTP_HISTORY_PAGE_SIZE: 250,
-    els: { historyMeta: { textContent: '' }, liveStatus: { textContent: '', classList: { remove() {} } } },
+    els: { historyMeta: { textContent: '' } },
     fetch(url, options) { const request = { url, options, ...deferred() }; requests.push(request); return request.promise; },
     buildTransactionsPageUrl: () => 'fixture-only:page',
     sessionWritePath: (url) => `fixture-only:${url}`,

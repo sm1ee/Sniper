@@ -27,7 +27,7 @@ function fixture() {
     "toggleVulndataAutoUpdate", "updateVulndataNow", "importVulndataFiles", "escapeHtml",
   ], {
     document: { getElementById: node },
-    vulndataStatus: null, vulndataPoll: 0, setTimeout: () => 0, clearTimeout() {},
+    vulndataStatus: null, vulndataPoll: 0, vulndataScannedAt: Date.now(), certificateDay: (value) => `day ${value}`, setTimeout: () => 0, clearTimeout() {},
     formatTimestamp: (value) => value,
     requireOkResponse: async (response, message) => { if (!response.ok) throw new Error(message); },
     fetch: async (url, init = {}) => {
@@ -43,13 +43,26 @@ test("a source whose last update failed says so, with why, and no dialog", () =>
   f.c.renderVulndataStatus(status());
   const html = f.node("vulndataSources").innerHTML;
   assert.match(html, /CISA KEV[\s\S]*Last update failed: data\.example\.com could not be reached/);
-  // TLS carried only what Sniper downloaded; an imported file came by hand.
-  assert.match(html, /retire\.js<\/strong><span class="vulndata-facts">Imported 2026-11-04T00:00:00Z · Apache-2\.0 · not verified<\/span>/);
-  assert.match(html, /FIRST EPSS<\/strong><span class="vulndata-facts">Not fetched yet · Apache-2\.0 · not verified \(TLS only\)<\/span>/);
+  // Where an imported file came from, Sniper cannot know. What each source
+  // allows is behind Licenses…
+  assert.match(html, /retire\.js<\/strong><span class="vulndata-facts">Imported day 2026-11-04T00:00:00Z · not verified<\/span>/);
+  assert.match(html, /FIRST EPSS<\/strong><span class="vulndata-facts">Not fetched yet<\/span>/);
+  assert.doesNotMatch(html, /Apache/);
   assert.equal(f.node("vulndataAutoUpdate").attributes["aria-checked"], "true");
-  assert.ok(f.node("vulndataRescanNote").classes.has("hidden"), "no rescan note before the data loads");
-  f.c.renderVulndataStatus(status({ revision: "abc" }));
-  assert.ok(!f.node("vulndataRescanNote").classes.has("hidden"));
+  f.c.renderVulndataStatus(status({ sources: [source("kev", { fetched_at: "Dec 22 at 20:29:05", origin: "update" })] }));
+  assert.match(f.node("vulndataSources").innerHTML, /CISA KEV<\/strong><span class="vulndata-facts">Dec 22 at 20:29<\/span>/);
+});
+
+test("Rescan is offered where data came after the traffic was scanned", async () => {
+  const f = fixture(), offered = () => !f.node("vulndataRescan").classes.has("hidden");
+  const fetched = (at) => status({ revision: "abc", sources: [source("retire", { fetched_at: new Date(at).toISOString() })] });
+  f.c.renderVulndataStatus(fetched(Date.now() - 60_000));
+  assert.equal(offered(), false, "what was there when the window opened is not new");
+  f.c.renderVulndataStatus(fetched(Date.now() + 60_000));
+  assert.equal(offered(), true);
+  f.c.vulndataScannedAt = Date.now() + 120_000;
+  f.c.renderVulndataStatus(fetched(Date.now() + 60_000));
+  assert.equal(offered(), false);
 });
 
 test("the switch posts the value it turns to", async () => {

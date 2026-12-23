@@ -823,25 +823,24 @@ code {
 }
 
 /* What the strip gives up, a step at a time, so that every tab shows. */
-.top-strip:not([data-fit="0"]) .utility-version,
-.top-strip:is([data-fit="2"], [data-fit="3"], [data-fit="4"], [data-fit="5"]) .app-logo,
-.top-strip:is([data-fit="4"], [data-fit="5"]) .proxy-status-label,
-.top-strip[data-fit="5"] .browser-launch-main {
+.top-strip:not([data-fit="0"]) .app-logo,
+.top-strip:is([data-fit="3"], [data-fit="4"]) .proxy-status-label,
+.top-strip[data-fit="4"] .browser-launch-main {
   display: none;
 }
 
-.top-strip:is([data-fit="3"], [data-fit="4"], [data-fit="5"]) .main-tab {
+.top-strip:is([data-fit="2"], [data-fit="3"], [data-fit="4"]) .main-tab {
   padding-inline: 6px;
 }
 
 /* Without its left half it is a button of its own, not one cut in two. */
-.top-strip[data-fit="5"] .browser-launch-caret {
+.top-strip[data-fit="4"] .browser-launch-caret {
   border-left: 1px solid var(--line);
   border-radius: var(--radius-md);
 }
 
 /* The logo is what reaches the window's edge; without it the buttons would. */
-.top-strip:is([data-fit="2"], [data-fit="3"], [data-fit="4"], [data-fit="5"]) {
+.top-strip:not([data-fit="0"]) {
   padding-right: 8px;
 }
 
@@ -852,16 +851,6 @@ code {
   flex-wrap: nowrap;
   justify-content: flex-end;
   justify-self: end;
-}
-
-.utility-version {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 2px;
-  color: var(--text-dim);
-  font-size: var(--font-sm);
-  font-weight: 600;
-  white-space: nowrap;
 }
 
 .proxy-status-indicator {
@@ -967,8 +956,7 @@ code {
 }
 
 .metric-pill,
-.utility-button,
-.status-pill {
+.utility-button {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1000,7 +988,6 @@ code {
 }
 
 .metric-pill strong,
-.status-pill,
 .utility-button,
 .main-tab,
 .sub-tab,
@@ -1164,17 +1151,6 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   details > summary::before {
     transition: none !important;
   }
-}
-
-.status-pill {
-  min-width: 112px;
-  font-weight: 500;
-}
-
-.status-pill.online {
-  color: #50c878;
-  border-color: rgba(80, 200, 120, 0.4);
-  background: rgba(80, 200, 120, 0.14);
 }
 
 .main-tab,
@@ -8641,17 +8617,13 @@ button.utility-button.replay-tab-add {
   grid-column: 2;
 }
 
-.modal-list-compact {
-  grid-template-columns: 120px minmax(0, 1fr);
+.modal-list dd:empty,
+.modal-list dt:has(+ dd:empty) {
+  display: none;
 }
 
-.settings-status {
-  justify-content: flex-start;
-  min-width: 0;
-  min-height: unset;
-  padding: 4px 10px;
-  font-size: var(--font-xs);
-  width: fit-content;
+.modal-list-compact {
+  grid-template-columns: 120px minmax(0, 1fr);
 }
 
 .filter-group {
@@ -9542,10 +9514,6 @@ button.utility-button.replay-tab-add {
     flex: 1 1 calc(50% - 8px);
   }
 
-  .status-pill {
-    flex: 1 1 auto;
-  }
-
   .history-table {
     width: max(100%, var(--history-table-width, 760px));
     min-width: 760px;
@@ -9634,8 +9602,7 @@ button.utility-button.replay-tab-add {
     padding: 0;
   }
 
-  .metric-pill,
-  .status-pill {
+  .metric-pill {
     width: 100%;
   }
 
@@ -11573,9 +11540,12 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .vulndata-update { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .vulndata-update .switch { margin-left: auto; }
 .vulndata-sources { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; }
-.vulndata-sources li { display: grid; gap: 1px; min-width: 0; }
+.vulndata-sources li { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 1px 14px; align-items: baseline; min-width: 0; }
+.vulndata-sources strong { font-size: var(--font-sm); font-weight: 400; }
+#vulndataRescan { margin-top: 10px; }
+.modal-card.vulndata-licenses { width: min(480px, 90%); }
 .vulndata-facts { color: var(--text-soft); font-size: var(--font-xs); overflow-wrap: anywhere; }
-.vulndata-error { color: var(--danger); font-size: var(--font-xs); overflow-wrap: anywhere; }
+.vulndata-error { grid-column: 1 / -1; color: var(--danger); font-size: var(--font-xs); overflow-wrap: anywhere; }
 .templates-auto-fields { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 10px; align-items: start; }
 .templates-options[open] > summary { margin-bottom: 10px; }
 .templates-limits { grid-template-columns: repeat(2, minmax(0, 1fr)); }

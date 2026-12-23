@@ -7,8 +7,8 @@ const test = require("node:test");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const IDS = [
-  "cliPathBanner", "cliPathDescription", "cliPathBannerDescription", "cliPathDirectory",
-  "installCliPathButton", "refreshCliPathButton", "installCliPathStatus", "cliPathBannerStatus",
+  "cliPathBanner", "cliPathBannerDescription", "cliPathDirectory",
+  "installCliPathButton", "installCliPathStatus", "cliPathBannerStatus",
   "cliPathAddButton", "cliPathLaterButton", "cliPathDismissButton", "cliPathSettingsButton",
 ];
 const BANNER_IDS = new Set([
@@ -112,9 +112,7 @@ test("startup checks once, stays read-only, and offers optional setup without st
   assert.equal(hidden(f.nodes.cliPathBanner), false);
   assert.equal(f.nodes.installCliPathButton.disabled, false);
   assert.equal(f.document.activeElement, f.opener);
-  for (const id of ["cliPathBannerDescription", "cliPathDescription"]) {
-    assert.match(f.nodes[id].textContent, /startup files \(\.zshrc, \.bash_profile, \.bashrc\)/, "it says what it writes");
-  }
+  assert.match(f.nodes.cliPathBannerDescription.textContent, /startup files \(\.zshrc, \.bash_profile, \.bashrc\)/, "it says what it writes");
   assert.match(f.nodes.cliPathDirectory.textContent, /\/fixture\/Sniper.app/);
   assert.equal(f.requests.length, 1);
 });
@@ -140,9 +138,9 @@ test("a late first-run read leaves active dialog input and keyboard handling unt
 test("Windows copy describes user PATH rather than shell profiles", async () => {
   const f = fixture();
   await f.ready({ ...AVAILABLE, platform: "windows", directory: "C:\\Fixture\\Sniper" });
-  assert.match(f.nodes.cliPathDescription.textContent, /your user PATH/);
-  assert.doesNotMatch(f.nodes.cliPathDescription.textContent, /zshrc|bashrc/);
-  assert.match(f.nodes.cliPathDescription.textContent, /may need a restart/);
+  assert.match(f.nodes.cliPathBannerDescription.textContent, /your user PATH/);
+  assert.doesNotMatch(f.nodes.cliPathBannerDescription.textContent, /zshrc|bashrc/);
+  assert.match(f.nodes.cliPathBannerDescription.textContent, /may need a restart/);
 });
 
 for (const registered of [false, true]) {
@@ -160,15 +158,12 @@ for (const registered of [false, true]) {
     assert.equal(f.state.status.registered, registered);
     assert.equal(hidden(f.nodes.cliPathBanner), true);
     assert.equal(f.nodes.installCliPathButton.disabled, true);
-    assert.equal(f.nodes.refreshCliPathButton.disabled, false);
     assert.equal(f.nodes.installCliPathStatus.textContent, message);
-    assert.match(f.nodes.cliPathDescription.textContent, /running app's PATH.*differ from your terminal/);
-    assert.match(f.nodes.cliPathDescription.textContent, /Debian package adds.*portable archive/);
     f.nodes.installCliPathButton.click();
     await f.context.installCliPath();
     assert.equal(f.requests.length, 1);
     assert.equal(f.requests[0].options.method, undefined);
-    f.nodes.refreshCliPathButton.click();
+    f.context.loadCliPathStatus();
     await nextTurn();
     assert.equal(f.requests.length, 2);
     assert.equal(f.requests[1].url, "/api/cli-path");
@@ -205,7 +200,6 @@ test("only explicit Add starts installation and duplicate or conflicting choices
   assert.equal(f.state.decided, true);
   assert.equal(f.nodes.installCliPathButton.disabled, true);
   assert.equal(f.nodes.cliPathLaterButton.disabled, true);
-  assert.equal(f.nodes.refreshCliPathButton.disabled, true);
   assert.equal(f.nodes.cliPathBanner.attrs.get("aria-busy"), "true");
   assert.equal(f.document.activeElement, f.nodes.cliPathBanner);
   f.json(1, SUCCESS); await nextTurn();
@@ -297,9 +291,10 @@ test("failed startup check can be retried in Settings without creating a delayed
   f.requests[0].reject(new Error("Offline.")); await nextTurn();
   assert.equal(hidden(f.nodes.cliPathBanner), true);
   assert.equal(f.nodes.installCliPathButton.disabled, true);
-  assert.match(f.nodes.installCliPathStatus.textContent, /Offline.*Refresh status/);
-  f.nodes.refreshCliPathButton.click();
-  f.nodes.refreshCliPathButton.click(); await nextTurn();
+  assert.match(f.nodes.installCliPathStatus.textContent, /Offline.*Open Settings → Runtime/);
+  // Each time Settings opens.
+  f.context.loadCliPathStatus();
+  f.context.loadCliPathStatus(); await nextTurn();
   assert.equal(f.requests.length, 2);
   assert.equal(f.nodes.installCliPathStatus.classList.contains("error"), false);
   f.json(1, AVAILABLE); await nextTurn();
@@ -363,7 +358,6 @@ for (const [name, result] of INVALID_INSTALL_RESULTS) {
     assert.equal(f.state.error, true);
     assert.equal(f.state.action, null);
     assert.equal(f.nodes.installCliPathButton.disabled, false);
-    assert.equal(f.nodes.refreshCliPathButton.disabled, false);
     assert.equal(hidden(f.nodes.cliPathSettingsButton), false);
     assert.equal(hidden(f.nodes.cliPathDismissButton), false);
     for (const id of ["installCliPathStatus", "cliPathBannerStatus"]) {
