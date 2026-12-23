@@ -28,6 +28,9 @@ they stop what they are at and go on with yours. A card that waits is skipped.
 Esc in the field, or the square button, stops the agent. Under a finished answer
 is a button that copies it and the time it took.
 
+While a card waits and nothing is typed, Enter presses its main button and Esc
+skips it.
+
 Agents work in several sessions at the same time. The list of sessions shows where
 one works, where one is done, and with a number where one waits for you.
 

@@ -240,6 +240,63 @@ test("a card can stop asking for reads, and Skip sends nothing", async () => {
   assert.equal(post.shown()[0], "Skipped POST http://example.com/a");
 });
 
+test("with nothing typed, Enter answers a card that waits and Escape skips it", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const f = fixture(), text = f.get("agentText");
+  const key = async (key, more) => { const event = text.fire("keydown", { key, ...more }); await settle(); return event; };
+  const answers = () => f.posts().map(([url, body]) => [url.replace("/api/agent/", ""), body.answer].filter(Boolean).join(" "));
+  f.say([card()]);
+  await key("Enter");
+  assert.deepEqual(answers(), [], "it came while the person was typing");
+  t.mock.timers.tick(600);
+  for (const more of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+    await key("Enter", more);
+    await key("Escape", more);
+  }
+  assert.deepEqual(answers(), []);
+  assert.ok((await key("Enter")).prevented);
+  assert.deepEqual(answers(), ["answer send"]);
+
+  // The next card is another matter, and so is one whose request changed.
+  f.say([card("sent"), card("waiting", { id: 10, tab_id: "t2" })]);
+  await key("Enter");
+  t.mock.timers.tick(600);
+  f.app.tabs.t2 = { text: "DELETE /b HTTP/1.1", origin: "http://example.com" };
+  f.controller.tabsChanged();
+  await key("Enter");
+  assert.equal(answers().length, 1);
+  await key("Escape");
+  await key("Escape");
+  assert.deepEqual(answers().slice(1), ["answer skip"], "and not the whole run");
+  assert.equal(f.posts().at(-1)[1].item, 10);
+  f.say([card("skipped", { id: 10 })]);
+  await key("Escape", { repeat: true });
+  assert.equal(answers().length, 2);
+  await key("Escape");
+  assert.deepEqual(answers().slice(2), ["stop"]);
+});
+
+test("Enter answers a card as its button does, and with something typed the keys are the field's", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const f = fixture(), text = f.get("agentText");
+  f.say([card()]);
+  t.mock.timers.tick(600);
+  const box = f.get("agentLog").all((node) => node.type === "checkbox")[0];
+  box.checked = true;
+  box.fire("change");
+  text.value = "No, the other one";
+  text.fire("keydown", { key: "Enter" });
+  await settle();
+  text.value = "Wait";
+  text.fire("keydown", { key: "Escape" });
+  await settle();
+  text.value = "";
+  text.fire("keydown", { key: "Enter" });
+  await settle();
+  assert.deepEqual(f.posts().map(([url, body]) => [url, body.text || body.answer]), [
+    ["/api/agent/message", "No, the other one"], ["/api/agent/stop", undefined], ["/api/agent/answer", "send_and_stop_asking"]]);
+});
+
 test("a change is asked about with what it does, and is let through or not", async () => {
   const change = (state = "waiting", more = {}) => ({ id: 9, kind: "allow", title: "Change Scope?", detail: "+ example.com\n", button: "Apply", state, ...more });
   const f = fixture();

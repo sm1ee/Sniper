@@ -6,6 +6,8 @@
   const NEXT = ["Write up as finding", "Check other endpoints"];
   // Characters of a request in its card; the Replay tab has the rest.
   const CARD_TEXT = 6000;
+  // An Enter sooner than this after a card came was meant for something else.
+  const CARD_SEEN_MS = 500;
 
   const duration = (seconds) => {
     if (seconds < 1) return "<1s";
@@ -114,6 +116,8 @@
     let session = null, conversation = null, mode = "ask", choice = null, busy = false;
     let agents = [], last = null, reading = Promise.resolve();
     let pointed = null, leftOut = null, sending = false;
+    // When a card last came or changed.
+    let cardAt = 0;
 
     function make(tag, className, content) {
       const node = document.createElement(tag);
@@ -130,7 +134,8 @@
     }
     const isOpen = () => !panel.classList.contains("hidden");
     const isWaiting = ({ item }) => ["ask", "allow"].includes(item.kind) && item.state === "waiting";
-    const waits = () => [...items.values()].some(isWaiting);
+    // The card the keys answer: the one that has waited longest.
+    const waitingCard = () => [...items.values()].find(isWaiting);
 
     async function post(owner, path, body) {
       const response = await app.request("/api/agent/" + path, {
@@ -176,10 +181,11 @@
         await post(owner, "answer", { item: entry.item.id, answer: reply, shown });
       } catch (error) {
         app.fail(error);
+        entry.answering = false;
+        drawCard(entry);
       }
-      entry.answering = false;
-      drawCard(entry);
     }
+    const letThrough = (entry) => answer(entry, entry.always ? "send_and_stop_asking" : "send");
 
     function drawCard(entry) {
       const { item } = entry;
@@ -200,6 +206,7 @@
       const drawn = JSON.stringify([card, entry.answering]);
       if (entry.drawn === drawn) return;
       entry.drawn = drawn;
+      cardAt = Date.now();
       entry.node.className = "agent-card";
       const parts = [make("div", "agent-card-title", card.title)];
       if (card.text) parts.push(make("pre", "", card.text));
@@ -212,7 +219,7 @@
         parts.push(make("label", "agent-card-always", [make("span", "", card.again), box]));
       }
       const actions = [
-        button("agent-send-request", card.button, () => answer(entry, entry.always ? "send_and_stop_asking" : "send")),
+        button("agent-send-request", card.button, () => letThrough(entry)),
         ...(item.tab_id ? [button("", "Edit", () => app.openTab(item.tab_id))] : []),
         button("", "Skip", () => answer(entry, "skip")),
       ];
@@ -286,7 +293,7 @@
 
     // Everything around what was said.
     function render() {
-      const waiting = waits();
+      const waiting = !!waitingCard();
       working.classList.toggle("hidden", !busy || waiting);
       next.classList.toggle("hidden", busy || !hasSent());
       $("agentEmpty").classList.toggle("hidden", items.size > 0);
@@ -543,8 +550,18 @@
       // An Enter that ends a composition belongs to it, and WebKit reports it
       // after the composition is over, as key code 229.
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape" && busy) tell("stop");
-      if (event.key !== "Enter" || event.shiftKey) return;
+      const enter = event.key === "Enter" && !event.shiftKey, escape = event.key === "Escape";
+      const card = !text.value && waitingCard();
+      if (card && (enter || escape)) {
+        event.preventDefault();
+        if (event.repeat || card.answering) return;
+        if (escape) answer(card, "skip");
+        else if (Date.now() - cardAt >= CARD_SEEN_MS) letThrough(card);
+        return;
+      }
+      // Held down, the one that skipped a card would go on to stop the run.
+      if (escape && busy && !event.repeat) tell("stop");
+      if (!enter) return;
       event.preventDefault();
       say(text.value);
     });
