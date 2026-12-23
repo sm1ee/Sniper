@@ -23129,7 +23129,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
           <button class="secondary-action ext-add" type="button" data-add-ext="${idx}" aria-label="Add extraction to step ${idx + 1}">Add extraction</button>
         </div>
       </div>`;
-    }).join("") || '<p class="empty-copy">No steps yet</p>';
+    }).join("") || '<p class="empty-copy">No steps yet.</p>';
     renderSequenceStepNotes();
 
     if (!stepsContainer._sequenceDraftSyncWired) {
@@ -23213,7 +23213,7 @@ function renderSequenceRuns() {
         <td>${sr?.duration_ms != null ? `${sr.duration_ms.toLocaleString()} ms` : "-"}</td>
       </tr>`;
       }).join("")
-    : `<tr class="empty-row"><td colspan="4">No results yet</td></tr>`;
+    : `<tr class="empty-row"><td colspan="4">No results yet.</td></tr>`;
 
   document.getElementById("sequencePastRunsBody").innerHTML = state.sequencePastRuns.length
     ? state.sequencePastRuns.map((r) => `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">

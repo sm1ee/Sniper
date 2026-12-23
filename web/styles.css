@@ -7513,10 +7513,7 @@ button.utility-button.replay-tab-add {
 }
 
 .findings-detail-placeholder {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  padding: 12px 14px;
   color: var(--text-dim);
   font-size: var(--font-sm);
 }
@@ -11541,7 +11538,8 @@ button.utility-button.replay-tab-add {
 .tcp-table { table-layout: fixed; min-width: 856px; }
 .tcp-table th { position: relative; white-space: nowrap; cursor: pointer; }
 .tcp-table .tcp-col-index { width: 52px; }
-.tcp-table .tcp-col-number { width: 96px; }
+/* Wide enough for "Passthrough" at every text size. */
+.tcp-table .tcp-col-number { width: max(96px, calc(var(--font-sm) * 6.4 + 24px)); }
 .tcp-table td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #tcpHistoryRows tr { cursor: default; }
 #tcpHistoryRows tr.selected { background: var(--selection); }
