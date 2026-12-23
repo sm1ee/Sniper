@@ -21,6 +21,16 @@ for(const version of ['HTTP/1.0','HTTP/1.1','HTTP/2','HTTP/2.0'])test(`actual Re
 for(const action of ['send-to-replay','send-to-fuzzer','copy-url','copy-response-body'])test(`stored typed ${action} menu retires without any action`,async()=>{const f=fixture();f.open();f.retire();f.click(action);await tick();assert.equal(f.state.replayTabs.length,1);assert.equal(f.copies.length,0);assert.equal(f.requests.length,0);assert.deepEqual(f.tools,[]);assert.deepEqual(f.toasts,[]);});
 test('native clipboard call is initiated in the original action stack',async()=>{const f=fixture();f.packet.request.message.body.available=false;f.open();f.click('copy-url');assert.equal(f.copies.length,1);assert.equal(f.copies[0].text,'https://example.com/one?a=%2F&a=2');await tick();assert.equal(f.requests.length,0);});
 for(const action of ['copy-response-headers','copy-response-body','copy-response-raw'])test(`actual ${action} uses selected literal fields without notices`,async()=>{const f=fixture();f.packet.response.message.body.preview_truncated=true;f.open();f.click(action);assert.equal(f.copies.length,1);const value=f.copies[0].text;if(action==='copy-response-body')assert.equal(value,'reply');else assert.ok(value.startsWith('HTTP/1.1 200\r\nX-Example: one\r\nX-Example: two\r\n'));assert.doesNotMatch(value,/truncated|preview/);await tick();assert.equal(f.requests.length,0);});
+// The request pane offered to copy the response only.
+test('the menu of the request pane copies the request, that of the response pane the response',async()=>{const f=fixture();
+  const open=side=>{f.c.paneMenuOpen({clientX:10,clientY:10},f.target,side);return f.buttons.map(b=>b.dataset.paneAction).filter(a=>/^copy-re/.test(a));};
+  assert.deepEqual(open('request'),['copy-request-headers','copy-request-body','copy-request-raw']);
+  const head='POST /one?a=%2F&a=2 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\nCookie: a=1\r\nCookie: b=2\r\n';
+  for(const [action,text] of [['copy-request-headers',head],['copy-request-body','ok'],['copy-request-raw',`${head}\r\nok`]]){open('request');f.click(action);assert.equal(f.copies.at(-1).text,text);}
+  assert.deepEqual(open('response'),['copy-response-headers','copy-response-body','copy-response-raw']);
+  f.packet.request.message.body.available=false;open('request');
+  assert.deepEqual(f.buttons.filter(b=>/^copy-re/.test(b.dataset.paneAction)).map(b=>b.title),['','Request body unavailable','Request body unavailable']);
+});
 test('actual Fuzzer import is an unsent independent snapshot with null capture provenance',async()=>{const f=fixture();f.open();f.click('send-to-fuzzer');await tick();assert.equal(f.state.fuzzerSourceTransactionId,null);assert.equal(f.state.fuzzerRequestText,f.c.packetRequestText(f.c.packetRequestForAction(f.packet.request.message).request));assert.deepEqual(f.plain(f.state.fuzzerBaseRequest.headers),f.packet.request.message.headers);assert.equal(f.state.fuzzerTarget.host,'example.com');assert.equal(f.requests.length,0);assert.deepEqual(f.tools,['fuzzer']);});
 test('a packet whose Host names another server than it went to goes on with both',async()=>{
   const elsewhere=()=>{const f=fixture();f.packet.request.message.authority='192.0.2.10:8443';f.open();return f;};

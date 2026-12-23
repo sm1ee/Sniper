@@ -2173,9 +2173,15 @@ function bindEvents() {
   const paneCtx = document.getElementById("paneContextMenu");
   if (paneCtx) {
     let paneContextMenuTarget = null;
-    paneMenuOpen = (event, target) => {
+    paneMenuOpen = (event, target, side = "response") => {
       paneContextMenuTarget = target;
       for (const button of paneCtx.querySelectorAll?.("[data-pane-action]") || []) {
+        // The three copies are of the message whose pane was clicked.
+        const part = /^copy-(?:request|response)-(\w+)$/.exec(button.dataset.paneAction)?.[1];
+        if (part) {
+          button.dataset.paneAction = `copy-${side}-${part}`;
+          button.textContent = `Copy ${side} ${part}`;
+        }
         const reason = target.kind === "retained-packet" ? packetActionReason(target, button.dataset.paneAction)
           : button.dataset.paneAction === "send-to-fuzzer" && isWebSocketUpgradeRecord(target.record)
             ? "The Fuzzer cannot send a WebSocket upgrade" : "";
@@ -2191,11 +2197,8 @@ function bindEvents() {
       view.addEventListener("contextmenu", (e) => {
         if (!state.selectedId) return;
         e.preventDefault();
-        paneMenuOpen(e, createTransactionRecordMenuTarget(state.selectedId, currentSessionId()));
-        paneCtx.classList.remove("hidden");
-        const mw = paneCtx.offsetWidth, mh = paneCtx.offsetHeight;
-        paneCtx.style.left = `${Math.max(8, Math.min(e.clientX, window.innerWidth - mw - 8))}px`;
-        paneCtx.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - mh - 8))}px`;
+        paneMenuOpen(e, createTransactionRecordMenuTarget(state.selectedId, currentSessionId()),
+          view === els.requestView || view === els.requestViewCM ? "request" : "response");
       });
     });
     // The Findings detail shows a record's request and response too, and had
@@ -2206,7 +2209,7 @@ function bindEvents() {
         const recordId = els.findingsDetailJump?.dataset.recordId;
         if (!recordId) return;
         e.preventDefault();
-        paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()));
+        paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()), view === els.findingsReqCM ? "request" : "response");
       });
     });
     // These panes hold the record they show, and the menu acts on that one: a
@@ -2221,7 +2224,8 @@ function bindEvents() {
           const record = shownRecord();
           if (!record) return;
           e.preventDefault();
-          paneMenuOpen(e, createTransactionRecordMenuTarget(record.id, currentSessionId(), record));
+          paneMenuOpen(e, createTransactionRecordMenuTarget(record.id, currentSessionId(), record), view === els.fuzzerDetailReqCM
+            || (view === els.websocketHandshakeCM && document.getElementById("wsHandshakeReqBtn")?.classList.contains("active")) ? "request" : "response");
         });
       }
     }
@@ -2287,7 +2291,7 @@ function bindEvents() {
           .catch((error) => {
             if (isCurrent()) handleSendActionError(error);
           });
-      } else if (action.startsWith("copy-response-") || action.startsWith("copy-as-")) {
+      } else if (action.startsWith("copy-")) {
         copyMenuTargetRecord(target, action);
       }
     });
@@ -7242,8 +7246,8 @@ async function copyMenuTargetRecord(target, action) {
     const record = await loadMenuTargetRecord(target);
     if (!isCurrent()) return;
     if (!record) throw new Error("Selected transaction could not be loaded.");
-    if (action.startsWith("copy-response-")) {
-      await copyResponseContentForRecord(record, action.replace("copy-", ""), { isCurrent });
+    if (/^copy-(request|response)-/.test(action)) {
+      await copyMessageContentForRecord(record, action.replace("copy-", ""), { isCurrent });
       return;
     }
     const format = action.replace("copy-as-", "");
@@ -16368,9 +16372,9 @@ function mountServiceMapPacketViewer(container, { packet, row, isCurrent }) {
   const controller = createPacketViewerController({ panes, isCurrent: current,
     onMode(side, mode) { modes[side] = mode; draw(side); },
     onSearch(side, query) { searches[side] = query; const result = getCMView(panes[side].key)?.applySearch(query); if (result) panes[side].meta.innerHTML = buildSearchMeta(getCMView(panes[side].key).view.state.doc.lines, result.matchCount); },
-    onMenu(event) {
+    onMenu(event, side) {
       event.preventDefault();
-      paneMenuOpen?.(event, menuTarget);
+      paneMenuOpen?.(event, menuTarget, side);
     },
   });
   function draw(side) {
@@ -30638,16 +30642,17 @@ function packetRequestText(request) {
 }
 
 function packetActionReason(target, action) {
-  if (!["copy-url", "copy-as-curl", "copy-as-python", "copy-as-fetch", "copy-as-powershell", "send-to-replay", "send-to-fuzzer", "copy-response-headers", "copy-response-body", "copy-response-raw"].includes(action)) return "Unsupported packet action";
+  if (!["copy-url", "copy-as-curl", "copy-as-python", "copy-as-fetch", "copy-as-powershell", "send-to-replay", "send-to-fuzzer", "copy-request-headers", "copy-request-body", "copy-request-raw", "copy-response-headers", "copy-response-body", "copy-response-raw"].includes(action)) return "Unsupported packet action";
   const packet = target.packet;
   if (!target.isCurrent()) return "The selected source changed";
   if (action === "copy-url") return packetRequestTarget(packet.request?.message) ? "" : "Retained request target is unavailable";
-  if (action.startsWith("copy-response-")) {
-    const message = packet.response?.message;
-    if (!message) return "Response not retained";
-    if (action !== "copy-response-body" && (!message.http_version || !Number.isInteger(message.status_code))) return "Response start line not retained";
-    if (action !== "copy-response-headers" && !message.body.available) return "Response body unavailable";
-    if (action !== "copy-response-headers" && readableMessage(message.body).body_encoding !== "utf8") return "Binary preview cannot be copied as text";
+  const [, side, part] = /^copy-(request|response)-(\w+)$/.exec(action) || [];
+  if (side) {
+    const message = packet[side]?.message, name = side === "request" ? "Request" : "Response";
+    if (!message) return `${name} not retained`;
+    if (part !== "body" && (!message.http_version || !(side === "request" ? message.method && message.path : Number.isInteger(message.status_code)))) return `${name} start line not retained`;
+    if (part !== "headers" && !message.body.available) return `${name} body unavailable`;
+    if (part !== "headers" && readableMessage(message.body).body_encoding !== "utf8") return "Binary preview cannot be copied as text";
     return "";
   }
   return packetRequestForAction(packet.request?.message).reason;
@@ -30670,12 +30675,13 @@ async function runPacketMenuAction(target, action) {
     const blocked = requestFormatExportBlockedReason(parsed, format);
     if (blocked) { showToast(blocked, "error"); return Promise.resolve(false); }
     text = ({ curl: requestToCurl, python: requestToPython, fetch: requestToFetch, powershell: requestToPowerShell })[format]?.(parsed);
-  } else if (action.startsWith("copy-response-")) {
-    const message = target.packet.response.message, body = readableMessage(message.body);
-    if (action === "copy-response-body") { text = body.body_preview; label = body.preview_truncated ? "Copied response preview" : "Copied body"; }
+  } else {
+    const [, side, part] = action.split("-"), message = target.packet[side].message, body = readableMessage(message.body);
+    if (part === "body") { text = body.body_preview; label = body.preview_truncated ? `Copied ${side} preview` : "Copied body"; }
     else {
-      text = `${message.http_version} ${message.status_code}\r\n${message.headers.map(header => `${header.name}: ${header.value}`).join("\r\n")}\r\n`;
-      if (action === "copy-response-raw") { text += `\r\n${body.body_preview}`; if (body.preview_truncated) label = "Copied response preview"; }
+      const startLine = side === "request" ? `${message.method} ${message.path} ${message.http_version}` : `${message.http_version} ${message.status_code}`;
+      text = `${startLine}\r\n${message.headers.map(header => `${header.name}: ${header.value}`).join("\r\n")}\r\n`;
+      if (part === "raw") { text += `\r\n${body.body_preview}`; if (body.preview_truncated) label = `Copied ${side} preview`; }
     }
   }
   if (typeof text !== "string") return Promise.resolve(false);
@@ -37214,30 +37220,33 @@ function replayRequestToFormat(format, tab = getActiveReplayTab()) {
   return "";
 }
 
-function copyResponseContentForRecord(record, format, { isCurrent = () => true } = {}) {
-  if (!record?.response || !isCurrent()) return;
+// `format` is the message and its part: "request-headers", "response-body".
+function copyMessageContentForRecord(record, format, { isCurrent = () => true } = {}) {
+  const [side, part] = format.split("-");
+  if (!record?.[side] || !isCurrent()) return;
   let text = "";
-  const response = readableMessage(record.response);
-  if (format === "response-headers") {
-    text = `${buildRawResponseHead(record).replace(/\n/g, "\r\n")}\r\n`;
-  } else if (response.body_encoding === "base64" && response.body_preview) {
+  const message = readableMessage(record[side]);
+  if (part === "headers") {
+    const head = side === "request" ? buildRawRequestHead(record) : buildRawResponseHead(record);
+    text = `${head.replace(/\n/g, "\r\n")}\r\n`;
+  } else if (message.body_encoding === "base64" && message.body_preview) {
     showToast("Binary body cannot be copied as text", "error");
     return;
-  } else if (format === "response-body") {
-    text = response.body_preview || "";
-    if (record.response.preview_truncated) {
+  } else if (part === "body") {
+    text = message.body_preview || "";
+    if (message.preview_truncated) {
       text = `${text}\n\n[preview truncated]`;
     }
   } else {
-    text = buildRawResponse(record);
+    text = side === "request" ? buildRawRequest(record) : buildRawResponse(record);
   }
-  const label = format === "response-headers"
+  const label = part === "headers"
     ? "Copied headers"
-    : format === "response-body" && record.response.preview_truncated
-      ? "Copied response preview"
-      : format === "response-body"
+    : part === "body" && message.preview_truncated
+      ? `Copied ${side} preview`
+      : part === "body"
         ? "Copied body"
-        : "Copied raw response";
+        : `Copied raw ${side}`;
   return copyTextToClipboard(text, { isCurrent })
     .then(() => { if (isCurrent()) showToast(label); })
     .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); });

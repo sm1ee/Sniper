@@ -43,7 +43,7 @@ const functions = [
   "urlNeedsPathAsIs", "rawPathFromUrlString", "exportableHeaders", "exportableHeadersForUrl", "isHttpPseudoHeaderName",
   "hostHeaderDiffersFromUrl", "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority",
   "fetchExportBlockedReason", "requestFormatExportBlockedReason", "copyTextToClipboard", "handleClipboardActionError",
-  "copyResponseContentForRecord", "copyMenuTargetUrl", "transactionUrlFromSource",
+  "copyMessageContentForRecord", "copyMenuTargetUrl", "transactionUrlFromSource",
   "openInterceptContextMenu", "closeInterceptContextMenu", "runInterceptMenuAction",
   "loadInterceptForMenu", "interceptRecordAsTransactionShape",
 ];
@@ -244,6 +244,15 @@ for (const [format, label] of [["headers", "Copied headers"], ["body", "Copied b
       if (stage === "read") assert.deepEqual(f.writes, []);
     });
   }
+}
+
+for (const [format, label, text] of [["headers", "Copied headers", /^(GET|POST) [^]*\r\n$/], ["body", "Copied body", /request-a/], ["raw", "Copied raw request", /^(GET|POST) [^]*request-a/]]) {
+  test(`pane: request ${format} is copied from the captured record`, async () => {
+    const f = fixture("pane"); f.open(); f.click(`copy-request-${format}`);
+    f.requests[0].resolve(response(record())); await tick();
+    assert.match(f.writes[0].text, text); assert.doesNotMatch(f.writes[0].text, /response-a/);
+    f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [[label]]);
+  });
 }
 
 // Held-request menu checks invoke only copy-format actions. No forward, drop,
