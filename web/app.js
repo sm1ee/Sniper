@@ -295,7 +295,8 @@ async function withButtonProgress(button, work) {
   }
 }
 
-function showToast(message, type = "success", durationMs = 2000) {
+// An error says why, which takes longer to read than "Saved".
+function showToast(message, type = "success", durationMs = type === "error" ? 6000 : 2000) {
   const container = document.getElementById("toastContainer");
   if (!container) return;
   const toast = document.createElement("div");

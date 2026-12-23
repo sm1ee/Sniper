@@ -9273,41 +9273,59 @@ button.utility-button.replay-tab-add {
 }
 
 /* Toast notifications */
+/* Over the lower right corner: at the top it covered Save and the main tabs.
+   A new one goes above those already there, so none of them jumps. */
 .toast-container {
   position: fixed;
-  top: 16px;
   right: 16px;
+  bottom: calc(var(--control-h) + 20px);
   z-index: 10000;
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
+  align-items: flex-end;
   gap: 8px;
+  max-width: min(480px, calc(100vw - 32px));
   pointer-events: none;
 }
 
 .toast {
-  padding: 8px 16px;
-  border-radius: 6px;
+  --tone: var(--info);
+  position: relative;
+  padding: 10px 14px 10px 30px;
+  border: 1px solid color-mix(in srgb, var(--tone) 35%, var(--line-strong));
+  border-radius: var(--radius-md);
+  background: var(--panel-elevated);
+  box-shadow: var(--shadow);
+  color: var(--text);
   font-size: var(--font-sm);
-  color: #fff;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
   pointer-events: auto;
   animation: toast-in var(--motion);
   transition: opacity 0.3s ease;
 }
 
-.toast-success {
-  background: #22863a;
+.toast::before {
+  position: absolute;
+  top: calc(10px + 0.7em - 4px);
+  left: 13px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tone);
+  content: "";
 }
 
-.toast-info {
-  background: #2563eb;
+.toast-success {
+  --tone: var(--toggle-run);
 }
 
 .toast-warning {
-  background: #b45309;
+  --tone: var(--warning);
 }
 
 .toast-error {
-  background: #cb2431;
+  --tone: var(--danger);
 }
 
 .workspace-conflict-notice {
@@ -9320,7 +9338,7 @@ button.utility-button.replay-tab-add {
 .workspace-conflict-notice button {
   flex: none;
   padding: 4px 10px;
-  border: 1px solid rgba(255, 255, 255, 0.7);
+  border: 1px solid var(--line-strong);
   border-radius: 4px;
   background: transparent;
   color: inherit;
@@ -9334,7 +9352,7 @@ button.utility-button.replay-tab-add {
 }
 
 @keyframes toast-in {
-  from { opacity: 0; transform: translateY(-8px); }
+  from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
