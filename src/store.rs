@@ -1133,7 +1133,12 @@ impl CachedSummary {
             total_bytes,
             format_size(total_bytes),
             summary.started_at.to_rfc3339(),
-            summary.started_at.format("%b %d, %H:%M:%S"),
+            // As the Time column shows it: in this machine's time, and with a
+            // comma in Chromium but "at" in the desktop app's WebKit.
+            summary
+                .started_at
+                .with_timezone(&chrono::Local)
+                .format("%b %d, %H:%M:%S %b %d at %H:%M:%S"),
         )
         .to_ascii_lowercase();
         let advanced_haystack = format!(
@@ -5820,6 +5825,30 @@ pub(crate) mod tests {
             " ",
         ] {
             assert!(parse_history_since(since).is_none(), "{since}");
+        }
+    }
+
+    // Seen to fail where local time is not UTC.
+    #[tokio::test]
+    async fn the_quick_search_finds_a_request_by_the_time_its_row_shows() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        let mut record = test_record("example.com");
+        record.started_at = chrono::DateTime::parse_from_rfc3339("2026-12-23T05:05:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        store.insert(record.clone()).await;
+        let shown = record.started_at.with_timezone(&chrono::Local);
+        for query in [
+            shown.format("%H:%M").to_string(),
+            shown.format("%b %d, %H:%M:%S").to_string(),
+            shown.format("%b %d at %H:%M:%S").to_string(),
+            "2026-12-23T05:05:10".to_string(),
+        ] {
+            let filters = ListFilters {
+                query: Some(query.clone()),
+                ..Default::default()
+            };
+            assert_eq!(store.list(&filters).await.len(), 1, "{query}");
         }
     }
 
