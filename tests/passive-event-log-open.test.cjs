@@ -1,4 +1,4 @@
-// Explicit Event log navigation/read errors, using synthetic buttons and reads.
+// Opening Logger by its tab and read errors, using a synthetic tab and reads.
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const vm = require("node:vm");
@@ -11,17 +11,15 @@ function deferred() {
 const entry = id => ({ id, captured_at: "2026-01-01", level: "info", source: "fixture", title: id, message: "Saved event" });
 function fixture() {
   const state = { activeTool: "dashboard", eventLog: [entry("saved-old")] };
-  const requests = [], actions = [], toasts = [], panels = [], timers = new Map(), classes = new Set();
-  let timerId = 0, listener;
-  const button = { disabled: false, addEventListener(_type, callback) { listener = callback; },
-    classList: { add: (...values) => values.forEach(value => classes.add(value)), remove: (...values) => values.forEach(value => classes.delete(value)) } };
-  const els = { openEventLogButton: button, eventLogStatus: {}, eventLogTableBody: {} };
+  const requests = [], actions = [], toasts = [], panels = [];
+  let listener;
+  const els = { eventLogTableBody: {} };
   const c = loadFunctions([
-    "onClickWithProgress", "withButtonProgress", "retireFindingActionProgress", "invalidateFindingNavigation", "setActiveTool", "loadEventLog", "jsonArray",
+    "retireFindingActionProgress", "invalidateFindingNavigation", "setActiveTool", "loadEventLog", "jsonArray",
     "renderEventLog", "escapeHtml", "mergeEventLogEntries",
   ], {
     closeScannerSettings() {},
-    state, els, session: "saved-session", BUTTON_PROGRESS_DELAY_MS: 180, EVENT_LOG_LIMIT: 500,
+    state, els, session: "saved-session", EVENT_LOG_LIMIT: 500,
     _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 0, _eventLogClearGeneration: 0,
     sanitizeActiveTool: value => value, scheduleUiSettingsSave() {},
     renderToolPanels() { panels.push(state.activeTool); },
@@ -29,23 +27,17 @@ function fixture() {
     sessionQueryPath: (path, session) => `${session}:${path}`,
     requireOkResponse: async response => { if (!response.ok) throw new Error("Fixture HTTP failure"); },
     formatTimestamp: value => value, showToast(message, type) { toasts.push({ message, type }); },
-    console: { error() {} }, setTimeout(callback) { const id = ++timerId; timers.set(id, callback); return id; }, clearTimeout(id) { timers.delete(id); },
+    mainTabs: [{ dataset: { tool: "logger" }, addEventListener(_type, callback) { listener = callback; } }],
   });
   c.currentSessionId = () => c.session;
-  const withProgress = c.withButtonProgress;
-  c.withButtonProgress = (control, work) => {
-    const action = withProgress(control, work);
-    actions.push(action);
-    action.catch(() => {}); // Observe pre-fix rejection without losing its outcome.
-    return action;
-  };
-  const start = appSource.indexOf('  onClickWithProgress(els.openEventLogButton,');
-  const end = appSource.indexOf('  onClickWithProgress(els.dashboardReloadSessionsButton,', start);
+  const load = c.loadEventLog;
+  c.loadEventLog = () => { const action = load(); actions.push(action); action.catch(() => {}); return action; };
+  const start = appSource.indexOf("  mainTabs.forEach((tab) => {", appSource.indexOf("function bindEvents()"));
+  const end = appSource.indexOf("\n  proxyTabs.forEach", start);
   assert.ok(start >= 0 && end > start);
   vm.runInContext(appSource.slice(start, end), c);
   c.renderEventLog();
-  const click = () => listener({ target: button });
-  return { c, state, requests, actions, toasts, panels, timers, classes, button, click, els };
+  return { c, state, requests, actions, toasts, panels, click: () => listener(), els };
 }
 
 test("opening Event log displays its panel immediately while the read is pending", async () => {
@@ -66,19 +58,16 @@ for (const failure of ["network", "HTTP", "body"]) {
     if (failure === "network") f.requests[0].reject(new Error("Fixture network failure"));
     if (failure === "HTTP") f.requests[0].resolve({ ok: false });
     if (failure === "body") f.requests[0].resolve({ ok: true, json: async () => { throw new Error("Fixture body failure"); } });
-    assert.deepEqual((await Promise.allSettled(f.actions)).map(result => result.status), ["fulfilled"]);
+    assert.deepEqual((await Promise.allSettled(f.actions)).map(result => result.status), ["rejected"]);
     assert.equal(f.state.activeTool, "logger");
     assert.deepEqual(f.panels, ["logger"]);
     assert.equal(f.toasts.length, 1);
     assert.equal(f.toasts[0].type, "error");
     assert.match(f.toasts[0].message, /failure/i);
     assert.equal(f.state.eventLog[0].id, "saved-old");
-    assert.equal(f.button.disabled, false);
-    assert.equal(f.classes.size, 0);
-    assert.equal(f.timers.size, 0);
     f.click();
     f.requests[1].resolve({ ok: true, json: async () => [entry("saved-retry")] });
-    await Promise.all(f.actions);
+    await f.actions[1];
     assert.equal(f.state.eventLog[0].id, "saved-retry");
     assert.equal(f.toasts.length, 1);
   });
@@ -95,7 +84,7 @@ test("navigation away while Event log loads is not repainted by its delayed comp
   assert.deepEqual(f.panels, ["logger", "dashboard"]);
 });
 
-test("superseded Event log errors remain silent through the button boundary", async () => {
+test("superseded Event log errors remain silent through the tab", async () => {
   const f = fixture();
   f.click();
   const newer = f.c.loadEventLog();

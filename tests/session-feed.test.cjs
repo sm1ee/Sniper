@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
-const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const session = (id, active = false) => ({ id, name: `Session ${id}`, created_at: "2026-11-24T09:00:00Z", active });
 
@@ -208,10 +208,16 @@ test("the table of all sessions marks the session on screen and offers only what
   assert.doesNotMatch(rows.agent.html, /session-delete-button/);
 });
 
-test("the session list runs the full height, with the tabs and the status bar beside it", () => {
+test("the session list and the agent panel reach the window's bottom", () => {
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
   const rule = selector => css.match(new RegExp(`^${selector.replace(".", "\\.")} \\{[^}]*\\}`, "m"))[0];
   assert.match(rule(".session-sidebar"), /grid-row: 1 \/ -1;/);
   assert.match(rule(".top-strip"), /grid-column: 2 \/ -1;/);
-  assert.match(rule(".status-bar"), /grid-column: 2 \/ -1;/);
+  // The tabs and what is below them: no third row, so nothing is under the panel.
+  assert.match(rule(".app-shell"), /grid-template-rows: auto minmax\(0, 1fr\);/);
+  assert.match(rule(".agent-panel"), /grid-row: 2;/);
+  assert.doesNotMatch(html, /class="status-bar"|openEventLogButton|eventLogStatus/);
+  assert.doesNotMatch(css, /^\s*\.status-(bar|left|link)\b/m);
+  assert.doesNotMatch(appSource, /openEventLogButton|eventLogStatus/);
 });

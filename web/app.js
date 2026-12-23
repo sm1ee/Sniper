@@ -787,7 +787,7 @@ for (const id of `
   requestSearchMeta responseSearchMeta requestMrToggle responseMrToggle requestResponseResizer
   responseInspectorResizer detailTitle detailTags protocolStrip summaryList attributesCount
   requestHeaderCount responseHeaderCount requestHeadersBody responseHeadersBody inspectorContent
-  notesPanel notesCard openEventLogButton eventLogStatus displaySettingsModal
+  notesPanel notesCard displaySettingsModal
   openDisplaySettingsButton closeDisplaySettingsButton applyDisplaySettingsButton
   resetDisplaySettingsButton displaySettingsLoadStatus retryDisplaySettingsButton
   displayThemeSelect displaySizeInput displayUiFontSelect displayMonoFontSelect
@@ -1214,7 +1214,7 @@ function bindEvents() {
       if (state.activeTool === "map") targetServiceMapController?.refresh({ force: true });
       if (state.activeTool === "target") loadTargetSiteMap(true).catch((error) => console.error(error));
       if (state.activeTool === "logger") {
-        loadEventLog().catch((error) => console.error(error));
+        loadEventLog().catch((error) => showToast(error?.message || "Failed to load event log.", "error"));
       }
       if (state.activeTool === "proxy" && state.activeProxyTab === "http-history") {
         if (state.historyDirty) loadTransactions(true, consumeHistoryLoadOptions()).catch((error) => console.error(error));
@@ -1786,15 +1786,6 @@ function bindEvents() {
   });
 
   onClickWithProgress(els.openCertFolderButton, () => openCertificateFolder());
-  onClickWithProgress(els.openEventLogButton, async () => {
-    setActiveTool("logger");
-    renderToolPanels();
-    try {
-      await loadEventLog();
-    } catch (error) {
-      showToast(error?.message || "Failed to load event log.", "error");
-    }
-  });
   onClickWithProgress(els.dashboardReloadSessionsButton, () =>
     loadSessions().catch(handleWorkspaceActionError));
   els.sessionPageButton.addEventListener("click", toggleSessionPage);
@@ -9520,8 +9511,6 @@ function connectEvents() {
       if (!applyEventLogEvent(event)) {
         loadEventLog().catch((error) => console.error(error));
       }
-    } else {
-      els.eventLogStatus.textContent = "New activity";
     }
   });
 
@@ -19290,7 +19279,6 @@ function parseReplayHttpVersionToken(token) {
 }
 
 function renderEventLog() {
-  els.eventLogStatus.textContent = `${state.eventLog.length} entr${state.eventLog.length === 1 ? "y" : "ies"}`;
   const markup = state.eventLog.length
     ? state.eventLog
         .map((entry) => `

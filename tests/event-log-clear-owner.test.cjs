@@ -25,7 +25,7 @@ function fixture() {
     classList: { add: (...names) => names.forEach(name => classes.add(name)), remove: (...names) => names.forEach(name => classes.delete(name)) },
     addEventListener: (name, callback) => listeners.set(name, callback),
   };
-  const els = { clearEventLogButton: button, eventLogStatus: {}, eventLogTableBody: {} };
+  const els = { clearEventLogButton: button, eventLogTableBody: {} };
   const c = loadFunctions([
     "clearEventLog", "resetEventLogUiState", "loadEventLog", "mergeEventLogEntries", "jsonArray",
     "currentSessionId", "expectedActiveSessionIdForWrite", "sessionWritePath", "sessionQueryPath",
@@ -112,7 +112,7 @@ function fixture() {
 function take(f) {
   return { events: f.state.eventLog, rendered: f.renders.length,
     mutation: f.c._eventLogMutationGeneration, clear: f.c._eventLogClearGeneration,
-    load: f.c._eventLogLoadGeneration, status: f.els.eventLogStatus.textContent, html: f.els.eventLogTableBody.innerHTML };
+    load: f.c._eventLogLoadGeneration, html: f.els.eventLogTableBody.innerHTML };
 }
 function assertIdle(f) {
   assert.equal(f.button.disabled, false); assert.equal(f.button._buttonProgress, undefined);
@@ -185,7 +185,7 @@ test("current Clear targets its captured session once, advances counters, and re
   assert.equal(f.c._eventLogMutationGeneration, before.mutation + 1);
   assert.equal(f.c._eventLogClearGeneration, before.clear + 1);
   assert.equal(f.c._eventLogLoadGeneration, before.load);
-  assert.equal(f.renders.length, before.rendered + 1); assert.equal(f.els.eventLogStatus.textContent, "0 entries");
+  assert.equal(f.renders.length, before.rendered + 1);
   assert.deepEqual(f.toasts, []); assertIdle(f);
 });
 

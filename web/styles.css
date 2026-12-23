@@ -746,7 +746,7 @@ code {
   display: grid;
   /* The session sidebar's column closes as the sidebar slides out past the window's edge. */
   grid-template-columns: auto minmax(0, 1fr) auto;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
   min-height: 100svh;
   height: 100svh;
   padding: 0;
@@ -972,7 +972,6 @@ code {
 .summary-list dt,
 .header-row span,
 .header-row strong,
-.status-bar,
 .modal-copy,
 .modal-list dt,
 .modal-list dd {
@@ -1273,7 +1272,7 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   outline: none;
 }
 
-/* The agent of the session on screen, between the tabs and the status bar. */
+/* The agent of the session on screen, below the tabs. */
 .agent-panel {
   grid-column: 3;
   grid-row: 2;
@@ -5787,18 +5786,6 @@ body.pane-resizing-y {
   font-size: var(--font-xs);
 }
 
-.status-link {
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: var(--text-soft);
-  cursor: pointer;
-}
-
-.status-link:hover {
-  color: var(--text);
-}
-
 /* No fixed least width: beside the agent's panel it left Forward and the count
    at the right of Intercept behind that panel. */
 .split-panel {
@@ -6320,7 +6307,7 @@ body.pane-resizing-y {
    scrolled the strip out of sight. Three lines always stay visible. */
 .replay-tab-rows.wrap > .replay-tab-list {
   flex-wrap: wrap;
-  max-height: max(78px, calc(100vh - 550px));
+  max-height: max(78px, calc(100vh - 516px));
   overflow-x: hidden;
   overflow-y: auto;
   padding-bottom: 0;
@@ -6328,7 +6315,7 @@ body.pane-resizing-y {
 
 /* Two panes one below the other need more height. */
 .replay-shell:has(.replay-workbench.stacked) .replay-tab-rows.wrap > .replay-tab-list {
-  max-height: max(78px, calc(100vh - 805px));
+  max-height: max(78px, calc(100vh - 771px));
 }
 
 .replay-shell .replay-tab-rows.wrap > .replay-tab-list-pinned,
@@ -8231,30 +8218,6 @@ button.utility-button.replay-tab-add {
   border-radius: 6px;
 }
 
-.status-bar {
-  grid-column: 2 / -1;
-  grid-row: 3;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 34px;
-  margin-top: 0;
-  padding: 0 12px;
-  border: none;
-  border-top: 1px solid var(--line);
-  border-radius: 0;
-  background: rgba(255, 255, 255, 0.02);
-  color: var(--text-dim);
-}
-
-.status-left {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -9069,11 +9032,6 @@ button.utility-button.replay-tab-add {
     display: none;
   }
 
-  .status-bar {
-    padding-left: 10px;
-    padding-right: 10px;
-  }
-
   .top-utilities {
     gap: 8px;
   }
@@ -9097,20 +9055,9 @@ button.utility-button.replay-tab-add {
     min-width: 760px;
   }
 
-  .status-bar {
-    flex-direction: column;
-    align-items: stretch;
-    padding-top: 8px;
-    padding-bottom: 8px;
-  }
-
-  .status-left,
   .modal-actions {
+    flex-direction: column;
     width: 100%;
-  }
-
-  .modal-actions {
-    flex-direction: column;
   }
 }
 
@@ -9153,8 +9100,7 @@ button.utility-button.replay-tab-add {
     padding: 0;
   }
 
-  .top-strip,
-  .status-bar {
+  .top-strip {
     padding-left: 10px;
     padding-right: 10px;
   }
@@ -9189,11 +9135,6 @@ button.utility-button.replay-tab-add {
   .section-body,
   .notes-panel {
     padding: 10px 12px 14px;
-  }
-
-  .status-bar {
-    min-height: 32px;
-    margin-top: 0;
   }
 }
 
@@ -10477,7 +10418,7 @@ button.utility-button.replay-tab-add {
   .capture-settings-pair { grid-template-columns: 1fr; }
 }
 
-.history-recovered-notes { position: fixed; right: 18px; bottom: 30px; z-index: 1200; width: min(480px, calc(100vw - 36px)); max-height: 55vh; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--panel-code); color: var(--text); box-shadow: 0 4px 24px #0006; }
+.history-recovered-notes { position: fixed; right: 18px; bottom: calc(var(--control-h) + 20px); z-index: 1200; width: min(480px, calc(100vw - 36px)); max-height: 55vh; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--panel-code); color: var(--text); box-shadow: 0 4px 24px #0006; }
 .history-recovered-notes summary { cursor: pointer; font-weight: 600; }
 .history-recovered-notes p { line-height: 1.5; }
 .history-recovered-note { display: grid; gap: 8px; margin-top: 12px; }

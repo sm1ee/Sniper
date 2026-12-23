@@ -5,8 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
-const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
 const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
 
@@ -19,7 +18,7 @@ function rule(selector) {
 
 function fixture(entries = []) {
   const state = { activeTool: "dashboard", eventLog: entries };
-  const els = { eventLogStatus: {}, eventLogTableBody: {}, openEventLogButton: {} };
+  const els = { eventLogTableBody: {} };
   const context = loadFunctions(["renderEventLog", "escapeHtml", "setActiveTool"], {
     state, els, formatTimestamp: value => value,
     sanitizeActiveTool: value => value, closeScannerSettings() {},
@@ -71,53 +70,16 @@ test("Logger renders escaped full text without changing long tokens or whitespac
     `First  line\n\t${"m".repeat(256)}\n&lt;script&gt;synthetic &amp; text&lt;/script&gt;\n끝 😀  `,
   ]);
   assert.equal(JSON.stringify(entry), before);
-  assert.equal(f.els.eventLogStatus.textContent, "1 entry");
   assert.doesNotMatch(f.els.eventLogTableBody.innerHTML, /<script>|text-truncate/);
 });
 
-test("main Logger and footer Event log navigate to the same rendered table", async () => {
-  const f = fixture([{ captured_at: "fixture-time", level: "info", source: "synthetic.preview", title: "Fixture", message: "Read-only fixture" }]);
-  let mainClick, footerClick, reads = 0;
-  const panels = [];
-  f.context.mainTabs = [{ dataset: { tool: "logger" }, addEventListener(type, callback) {
-    assert.equal(type, "click"); mainClick = callback;
-  } }];
-  f.context.onClickWithProgress = (button, callback) => {
-    assert.equal(button, f.els.openEventLogButton); footerClick = callback;
-  };
-  f.context.loadEventLog = async () => { reads += 1; };
-  f.context.renderToolPanels = () => { panels.push(f.state.activeTool); f.context.renderEventLog(); };
-  f.context.showToast = () => assert.fail("read-only navigation should not report an error");
-  const mainStart = appSource.indexOf("  mainTabs.forEach((tab) => {", appSource.indexOf("function bindEvents()"));
-  const mainEnd = appSource.indexOf("\n  proxyTabs.forEach", mainStart);
-  assert.ok(mainStart >= 0 && mainEnd > mainStart);
-  vm.runInContext(appSource.slice(mainStart, mainEnd), f.context);
-  const footerStart = appSource.indexOf("  onClickWithProgress(els.openEventLogButton,");
-  const footerEnd = appSource.indexOf("  onClickWithProgress(els.dashboardReloadSessionsButton,", footerStart);
-  assert.ok(footerStart >= 0 && footerEnd > footerStart);
-  vm.runInContext(appSource.slice(footerStart, footerEnd), f.context);
-  mainClick();
-  const mainRows = f.els.eventLogTableBody.innerHTML;
-  f.state.activeTool = "dashboard";
-  await footerClick();
-  assert.deepEqual(panels, ["logger", "logger"]);
-  assert.equal(reads, 2);
-  assert.equal(f.els.eventLogTableBody.innerHTML, mainRows);
-  assert.match(mainRows, /synthetic\.preview/);
-  assert.equal((html.match(/class="mini-table event-log-table"/g) || []).length, 1);
-  assert.equal((html.match(/id="eventLogTableBody"/g) || []).length, 1);
-  assert.match(appSource, /if \(loggerVisible\) \{\s*renderEventLog\(\);\s*\}/);
-});
-
-test("Logger retains empty and short rows with accurate footer counts", () => {
+test("Logger retains empty and short rows", () => {
   const f = fixture();
   f.context.renderEventLog();
   assert.match(f.els.eventLogTableBody.innerHTML, /<td colspan="5">No events yet\.<\/td>/);
-  assert.equal(f.els.eventLogStatus.textContent, "0 entries");
   const entry = { captured_at: "fixture-time", level: "info", source: "fixture", title: "Short", message: "Saved event" };
   f.state.eventLog = [entry, { ...entry, title: "Second" }];
   f.context.renderEventLog();
-  assert.equal(f.els.eventLogStatus.textContent, "2 entries");
   assert.equal((f.els.eventLogTableBody.innerHTML.match(/<tr>/g) || []).length, 2);
   assert.match(f.els.eventLogTableBody.innerHTML, /<td>Short<\/td>/);
   assert.match(f.els.eventLogTableBody.innerHTML, /<td>Second<\/td>/);
