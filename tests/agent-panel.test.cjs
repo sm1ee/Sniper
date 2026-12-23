@@ -59,6 +59,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
   document.createElement = (tag) => new Node(tag);
   const get = document.getElementById;
   get("agentPanel").className = "hidden";
+  get("agentText").placeholder = html.match(/id="agentText"[^>]* placeholder="([^"]+)"/)[1];
   get("agentLog").append(get("agentWorking"), get("agentUnread"), get("agentNext"));
   Object.assign(app, {
     document, pointedAt: null, tabs: {},
@@ -295,6 +296,17 @@ test("Enter answers a card as its button does, and with something typed the keys
   await settle();
   assert.deepEqual(f.posts().map(([url, body]) => [url, body.text || body.answer]), [
     ["/api/agent/message", "No, the other one"], ["/api/agent/stop", undefined], ["/api/agent/answer", "send_and_stop_asking"]]);
+});
+
+test("the field says that another word is an answer to a card too", () => {
+  const f = fixture(), text = f.get("agentText");
+  f.say([card()]);
+  assert.equal(text.placeholder, "Say what to do instead");
+  f.say([card("skipped")]);
+  assert.equal(text.placeholder, "Ask about this session");
+  f.say([card("waiting", { id: 10 })]);
+  f.controller.show("s2");
+  assert.equal(text.placeholder, "Ask about this session");
 });
 
 test("a change is asked about with what it does, and is let through or not", async () => {

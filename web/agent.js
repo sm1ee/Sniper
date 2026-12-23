@@ -110,6 +110,7 @@
     const $ = (id) => document.getElementById(id);
     const panel = $("agentPanel"), toggle = $("agentToggle"), log = $("agentLog"), text = $("agentText");
     const working = $("agentWorking"), next = $("agentNext"), about = $("agentAbout");
+    const asks = text.placeholder;
     const items = new Map(), drafts = new Map();
     // What the person wrote and the agent has not come to.
     let unread = [];
@@ -295,6 +296,8 @@
     function render() {
       const waiting = !!waitingCard();
       working.classList.toggle("hidden", !busy || waiting);
+      // What is written then skips the card.
+      text.placeholder = waiting ? "Say what to do instead" : asks;
       next.classList.toggle("hidden", busy || !hasSent());
       $("agentEmpty").classList.toggle("hidden", items.size > 0);
       $("agentMore").classList.toggle("hidden", !items.size);
