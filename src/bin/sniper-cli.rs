@@ -3423,7 +3423,7 @@ struct SkillsInstallArgs {
 struct AutoReplaceSetArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
-    #[arg(long)]
+    #[arg(long, help = AUTO_REPLACE_FILE)]
     file: Option<PathBuf>,
     #[arg(long)]
     stdin: bool,
@@ -3581,7 +3581,7 @@ enum SequenceCommand {
         .required(true)
 ))]
 struct SequenceCreateArgs {
-    #[arg(long)]
+    #[arg(long, help = SEQUENCE_FILE)]
     file: Option<PathBuf>,
     #[arg(long)]
     stdin: bool,
@@ -3595,18 +3595,33 @@ struct ResponseInterceptForwardPayload {
     edited: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum AutoReplaceInput {
-    Rules(Vec<MatchReplaceRule>),
-    Payload(AutoReplaceRulesInput),
-}
+/// What `--file` holds, for `--help` and `schema input`.
+const AUTO_REPLACE_FILE: &str = r#"The whole new list as JSON, each rule with a new UUID as its id, or {"rules": the list}. Example: [{"id":"00000000-0000-4000-8000-000000000001","enabled":true,"description":"Turn the beta on","scope":"response","target":"body","search":"\"beta\":false","replace":"\"beta\":true","regex":false,"case_sensitive":true}]"#;
+const SEQUENCE_FILE: &str = r#"The sequence as JSON, with a new UUID for each id. A later step takes what an earlier one extracted as {{token}}. Example: {"id":"00000000-0000-4000-8000-000000000001","name":"Sign in","steps":[{"id":"00000000-0000-4000-8000-000000000002","label":"Get a token","request":{"scheme":"https","host":"example.com","method":"GET","path":"/token","headers":[{"name":"Accept","value":"application/json"}],"body":""},"extractions":[{"variable_name":"token","source":"response_body","pattern":"\"token\":\"([^\"]+)\"","group":1}]}]}"#;
 
 #[derive(Deserialize)]
 struct AutoReplaceRulesInput {
     #[serde(default)]
     session_id: Option<Uuid>,
     rules: Vec<MatchReplaceRule>,
+}
+
+/// Reads a list of rules, or an object that holds one. Which of the two it is
+/// comes first: an untagged enum says of either only that it fits neither.
+fn parse_auto_replace_rules(raw: &str) -> Result<AutoReplaceRulesInput> {
+    let parsed = if raw.trim_start().starts_with('[') {
+        serde_json::from_str(raw).map(|rules| AutoReplaceRulesInput {
+            session_id: None,
+            rules,
+        })
+    } else {
+        serde_json::from_str(raw)
+    };
+    parsed.map_err(|error| {
+        anyhow!(
+            "failed to parse auto-replace JSON, an array of rules or {{\"rules\": [...]}}: {error}"
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -7054,6 +7069,15 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             "type":["string","null"],"enum":sort_keys,
             "description":"Sort key for paged history output. Omission or null uses the server's default order."
         }));
+    }
+    let held = match operation {
+        "capture.auto_replace.set" => Some(AUTO_REPLACE_FILE),
+        "sequence.create" => Some(SEQUENCE_FILE),
+        _ => None,
+    };
+    if let Some(held) = held {
+        properties["file"]["description"] =
+            json!(format!("Path of a JSON file; stdin takes the same. {held}"));
     }
     if operation == "examples" {
         properties.insert("operation".into(), json!({
@@ -14985,26 +15009,12 @@ async fn handle_auto_replace(api: ApiClient, command: AutoReplaceCommand) -> Res
         }
         AutoReplaceCommand::Set(args) => {
             let raw = read_text_input(args.file, args.stdin)?;
-            let parsed: AutoReplaceInput = serde_json::from_str(&raw).context(
-                "failed to parse auto-replace JSON; expected either an array of rules or {\"rules\": [...]}",
-            )?;
-            let (payload, input_session_id) = match parsed {
-                AutoReplaceInput::Rules(rules) => (
-                    MatchReplaceRulesPayload {
-                        session_id: None,
-                        rules,
-                    },
-                    None,
-                ),
-                AutoReplaceInput::Payload(payload) => (
-                    MatchReplaceRulesPayload {
-                        session_id: None,
-                        rules: payload.rules,
-                    },
-                    payload.session_id,
-                ),
+            let input = parse_auto_replace_rules(&raw)?;
+            let payload = MatchReplaceRulesPayload {
+                session_id: None,
+                rules: input.rules,
             };
-            let session_id = auto_replace_write_session_id(args.session_id, input_session_id)?;
+            let session_id = auto_replace_write_session_id(args.session_id, input.session_id)?;
             let expected_active_session_id = if session_id.is_none() {
                 active_session_id(&api).await?
             } else {
@@ -15228,8 +15238,8 @@ async fn handle_sequence(api: ApiClient, command: SequenceCommand) -> Result<()>
                 session_id,
             } = args;
             let raw = read_text_input(file, stdin)?;
-            let input: SequenceCreateInput =
-                serde_json::from_str(&raw).context("failed to parse sequence JSON")?;
+            let input: SequenceCreateInput = serde_json::from_str(&raw)
+                .map_err(|error| anyhow!("failed to parse sequence JSON: {error}"))?;
             let active_session_id = if session_id.is_none() && input.session_id.is_none() {
                 active_session_id(&api).await?
             } else {
@@ -20527,11 +20537,8 @@ mod tests {
                 serde_json::json!([rule.clone()]),
                 serde_json::json!({"rules": [rule.clone()]}),
             ] {
-                let parsed: super::AutoReplaceInput = serde_json::from_value(input).unwrap();
-                let rules = match parsed {
-                    super::AutoReplaceInput::Rules(rules) => rules,
-                    super::AutoReplaceInput::Payload(payload) => payload.rules,
-                };
+                let parsed = super::parse_auto_replace_rules(&input.to_string()).unwrap();
+                let rules = parsed.rules;
                 let wire = serde_json::to_value(super::MatchReplaceRulesPayload {
                     session_id: None,
                     rules,

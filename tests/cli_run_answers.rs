@@ -202,3 +202,49 @@ async fn a_save_warns_of_a_variable_that_no_earlier_step_sets() {
     let (_, quiet) = fixture.create(&[("Sign in", "/sign-in")]).await;
     assert_eq!(quiet.get("warnings"), None);
 }
+
+// "failed to parse sequence JSON" was all there was, and its hint led to a
+// schema that named the options and not what the file holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_file_is_told_what_is_wrong_and_the_schema_shows_a_right_one() {
+    let fixture = Fixture::start().await;
+    let file = fixture.dir.join("input.json");
+    let path = file.to_str().unwrap();
+    let rules = ["capture", "auto-replace", "set", "--file", path, "--yes"];
+    let sequence = ["sequence", "create", "--file", path, "--yes"];
+    for (command, text, why) in [
+        (
+            &rules[..],
+            "[{\"enabled\":true}]",
+            "missing field `id` at line 1",
+        ),
+        (
+            &rules,
+            "{\"rules\":[{\"enabled\":true}]}",
+            "missing field `id` at line 1",
+        ),
+        (&rules, "{\"enabled\":true}", "missing field `rules`"),
+        (&rules, "[{]", "at line 1 column 3"),
+        (&sequence, "{\"name\":\"x\"}", "missing field `id`"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let (exit, failed) = fixture.command(command).await;
+        assert_eq!(exit, 2, "{failed}");
+        assert_eq!(failed["error"]["code"], "INVALID_INPUT");
+        let message = failed["error"]["message"].as_str().unwrap();
+        assert!(message.contains(why), "{text}: {message}");
+    }
+
+    for (operation, command) in [
+        ("capture.auto_replace.set", &rules[..]),
+        ("sequence.create", &sequence),
+    ] {
+        let (_, schema) = fixture.command(&["schema", "input", operation]).await;
+        let about = &schema["schema"]["properties"]["file"]["description"];
+        let about = about.as_str().unwrap();
+        let (_, example) = about.split_once("Example: ").unwrap();
+        std::fs::write(&file, example).unwrap();
+        let (exit, saved) = fixture.command(command).await;
+        assert_eq!(exit, 0, "{saved}");
+    }
+}
