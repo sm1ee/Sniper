@@ -3774,6 +3774,7 @@ fn remove_interrupted_saves(root_dir: &Path) {
                     | "state"
                     | "workspace"
                     | "agent"
+                    | "sign-ins"
                     | "transactions"
                     | "transactions.meta"
                     | ".transactions.journal.checkpoint"
@@ -9261,6 +9262,7 @@ mod tests {
                 "state",
                 "workspace",
                 "agent",
+                "sign-ins",
                 "transactions",
                 "transactions.meta",
                 ".transactions.journal.checkpoint",
