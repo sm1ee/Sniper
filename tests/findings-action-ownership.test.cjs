@@ -77,7 +77,7 @@ function fixture() {
 function wireSettingsSnapshot(f) {
   for (const name of [
     "updateUiSettingsServerRevision", "sanitizeDisplaySettings", "sanitizeHistoryColumnWidths",
-    "sanitizeHistoryColumnOrder", "sanitizeHttpQuery", "sanitizeHttpMethod", "sanitizeHttpSortKey",
+    "sanitizeHistoryColumnOrder", "sanitizeHistoryHiddenColumns", "sanitizeHttpQuery", "sanitizeHttpMethod", "sanitizeHttpSortKey",
     "sanitizeHttpSortDirection", "sanitizeHttpFilterSettings", "sanitizeWorkbenchHeight",
     "sanitizeWorkbenchPaneWidths", "sanitizeWebsocketPaneWidth", "sanitizeServiceMapDetailWidth", "sanitizeSessionSidebarWidth", "applySessionSidebarWidth",
     "applyServiceMapDetailWidth", "sanitizeWebsocketQuery", "sanitizeWebsocketSortKey",

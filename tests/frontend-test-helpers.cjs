@@ -15,6 +15,15 @@ function loadFunctions(names, globals = {}) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
   }
+  // What draws the HTTP table leaves out the columns a person hid, and the
+  // settings keep which those are. A fixture that says nothing of it hides none.
+  const columnCallers = ["renderHistory", "renderHistoryVirtual", "renderHistoryHeader", "fittedHistoryColumnWidths",
+    "bindColumnDragAndDrop", "snapshotUiSettings", "applyUiSettingsSnapshot"];
+  if (names.some(name => columnCallers.includes(name))) {
+    names = [...new Set([...names, ...["shownHistoryColumns", "redrawHistoryColumns"].filter(name => !(name in globals))])];
+    if (!names.includes("sanitizeHistoryHiddenColumns")) context.sanitizeHistoryHiddenColumns ??= (value) => value || [];
+    if (globals.state) globals.state.historyHiddenColumns ??= [];
+  }
   if (names.includes("renderSequencePanel")) {
     names = [...new Set([...names, "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
   }

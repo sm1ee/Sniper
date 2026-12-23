@@ -423,6 +423,9 @@ pub struct AppUiSettingsSnapshot {
     pub ws_column_widths: BTreeMap<String, u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_column_order: Vec<String>,
+    /// The columns of the HTTP table that a person put away.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_hidden_columns: Vec<String>,
     pub http_query: String,
     pub http_method: String,
     pub http_sort_key: String,
@@ -511,6 +514,7 @@ impl Default for AppUiSettingsSnapshot {
             history_column_widths: default_history_column_widths(),
             ws_column_widths: default_ws_column_widths(),
             history_column_order: Vec::new(),
+            history_hidden_columns: Vec::new(),
             http_query: String::new(),
             http_method: String::new(),
             http_sort_key: "index".to_string(),
@@ -673,6 +677,11 @@ impl AppUiSettingsSnapshot {
 
         sanitized.history_column_order = self
             .history_column_order
+            .into_iter()
+            .filter(|key| !key.trim().is_empty())
+            .collect();
+        sanitized.history_hidden_columns = self
+            .history_hidden_columns
             .into_iter()
             .filter(|key| !key.trim().is_empty())
             .collect();
@@ -2067,6 +2076,7 @@ mod tests {
             "domains".into(),
             "requests".into(),
         ];
+        snapshot.history_hidden_columns = vec!["tls".into(), " ".into()];
         snapshot.session_sections_collapsed = vec![
             "default".into(),
             "acme".into(),
@@ -2138,6 +2148,7 @@ mod tests {
             persisted.session_sections_collapsed,
             ["pinned", "sessions", "default"]
         );
+        assert_eq!(persisted.history_hidden_columns, ["tls"]);
         // An order this build does not know is the dragged one.
         let mut unknown = AppUiSettingsSnapshot::default();
         assert_eq!(unknown.session_sort, "manual");

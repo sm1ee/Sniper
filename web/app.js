@@ -574,6 +574,7 @@ const state = {
   displaySettings: createDefaultDisplaySettings(),
   historyColumnWidths: createDefaultHistoryColumnWidths(),
   historyColumnOrder: [...DEFAULT_HISTORY_COLUMN_ORDER],
+  historyHiddenColumns: [],
   wsColumnWidths: createDefaultWsColumnWidths(),
   filterSettings: createDefaultFilterSettings(),
   // Service Map's own display filter, as Burp keeps one for its site map.
@@ -1329,6 +1330,13 @@ function bindEvents() {
     event.preventDefault();
     event.stopPropagation();
     beginNoteEdit(cell, row.dataset.id).catch((error) => console.error(error));
+  });
+  els.historyTable.tHead?.addEventListener("contextmenu", (event) => {
+    const header = event.target.closest("th");
+    if (!header) return;
+    event.preventDefault();
+    event.stopPropagation();
+    showHistoryColumnMenu(header);
   });
   els.historyTableBody.addEventListener("contextmenu", (event) => {
     const row = event.target.closest(".history-row");
@@ -12062,21 +12070,36 @@ async function revealSessionFolder(sessionId) {
 
 // A menu of choices for a button: under it, or over it where the window ends.
 // Each section is { label, rows: [{ label, on, pick }] }, and `on` is left out
-// of a row that does something rather than choose.
+// of a row that does something rather than choose. Where more than one can be
+// on, a row has `keep`, which leaves the menu open, and `sections` is a function
+// that gives the marks of the moment.
 function showChoiceMenu(anchor, sections) {
   closeSessionContextMenu();
-  const rows = sections.flatMap((section) => section.rows);
   const menu = document.createElement("div");
   menu.className = "context-menu session-context-menu choice-menu";
   menu.setAttribute("role", "menu");
-  menu.innerHTML = sections.map((section) => (section.label ? `<div class="context-menu-section"><span class="context-menu-label">${escapeHtml(section.label)}</span></div>` : "")
-    + section.rows.map(({ label, on }) => `<button class="context-menu-item" type="button" role="${on === undefined ? "menuitem" : `menuitemradio" aria-checked="${on}`}">${escapeHtml(label)}`
-      + `${on ? '<span class="context-menu-shortcut" aria-hidden="true">✓</span>' : ""}</button>`).join("")).join("");
+  let rows, buttons;
+  const draw = () => {
+    const shown = typeof sections === "function" ? sections() : sections;
+    rows = shown.flatMap((section) => section.rows);
+    menu.innerHTML = shown.map((section, index) => (section.label ? `<div class="context-menu-section"><span class="context-menu-label">${escapeHtml(section.label)}</span></div>` : index ? '<div class="context-menu-divider"></div>' : "")
+      + section.rows.map(({ label, on, keep }) => `<button class="context-menu-item" type="button" role="${on === undefined ? "menuitem" : `menuitem${keep ? "checkbox" : "radio"}" aria-checked="${on}`}">${escapeHtml(label)}`
+        + `${on ? '<span class="context-menu-shortcut" aria-hidden="true">✓</span>' : ""}</button>`).join("")).join("");
+    buttons = [...menu.querySelectorAll(".context-menu-item")];
+  };
+  draw();
   placeMenuAt(anchor, menu);
-  const buttons = [...menu.querySelectorAll(".context-menu-item")];
   menu.addEventListener("click", (event) => {
-    const row = rows[buttons.indexOf(event.target.closest(".context-menu-item"))];
+    const index = buttons.indexOf(event.target.closest(".context-menu-item")), row = rows[index];
     if (!row) return;
+    if (row.keep) {
+      // The document closes the menu on a click that reaches it.
+      event.stopPropagation();
+      row.pick();
+      draw();
+      buttons[index].focus();
+      return;
+    }
     closeSessionContextMenu();
     anchor.focus();
     row.pick();
@@ -15185,7 +15208,7 @@ function renderHistory(options = {}) {
     const nothingCaptured = isSessionEmpty(hiddenConnectCount, paging);
     const emptyMarkup = `
       <tr class="empty-row">
-        <td colspan="${state.historyColumnOrder.length}">
+        <td colspan="${shownHistoryColumns().length}">
           ${escapeHtml(nothingCaptured ? emptySessionMessage() : historyEmptyMessage(hiddenConnectCount, paging))}
           ${nothingCaptured ? `<div class="empty-row-action">${emptySessionActions()}<span data-browser-launcher></span></div>` : ""}
         </td>
@@ -15228,7 +15251,8 @@ function renderHistoryVirtual() {
 
   const viewportHeight = shell.clientHeight;
   const totalCount = entries.length;
-  const colCount = state.historyColumnOrder.length;
+  const columns = shownHistoryColumns();
+  const colCount = columns.length;
   // Sticky headers still occupy table height; excluding them hides the final row.
   const headerHeight = els.historyTable.tHead?.getBoundingClientRect().height || 0;
   const requestedScrollTop = shell.scrollTop;
@@ -15252,7 +15276,7 @@ function renderHistoryVirtual() {
       const tagClass = item.color_tag
         ? ` tagged-${escapeHtml(item.color_tag)}`
         : state._historyFindings?.get(item.id)?.rowClass || "";
-      const cells = state.historyColumnOrder.map((colKey) => renderHistoryCell(colKey, item, entry)).join("");
+      const cells = columns.map((colKey) => renderHistoryCell(colKey, item, entry)).join("");
       rows.push(`<tr class="history-row ${selected}${tagClass}" data-id="${item.id}">${cells}</tr>`);
     }
 
@@ -28227,14 +28251,14 @@ function saveHistoryColumnWidths() {
 // the table fits: the short ones first, then Host and URL. What is over goes to
 // the URL.
 function fittedHistoryColumnWidths() {
-  const shown = { ...state.historyColumnWidths };
+  const shown = Object.fromEntries(Object.entries(state.historyColumnWidths).filter(([key]) => !state.historyHiddenColumns.includes(key)));
   const room = els.historyTable.parentElement?.clientWidth;
   if (!room) return shown;
   const { sizePx } = state.displaySettings;
   const total = () => Object.values(shown).reduce((sum, width) => sum + width, 0);
   const isSet = (key) => state.historyColumnWidths[key] !== HISTORY_COLUMN_RULES[key].default;
   // As the style sheet has it: five digits and the padding.
-  shown.index = Math.max(shown.index, Math.ceil(5 * 0.6 * sizePx + 12));
+  if (shown.index) shown.index = Math.max(shown.index, Math.ceil(5 * 0.6 * sizePx + 12));
   const give = (key) => {
     const { default: width, min } = HISTORY_COLUMN_RULES[key];
     return key === "index" || isSet(key) ? 0 : Math.max(0, width - Math.round(min * Math.max(1, sizePx / 15)));
@@ -28246,7 +28270,7 @@ function fittedHistoryColumnWidths() {
     if (over <= 0 || !most) continue;
     keys.forEach((key) => { shown[key] -= Math.ceil(give(key) * Math.min(1, over / most)); });
   }
-  const last = isSet("path") ? state.historyColumnOrder.at(-1) : "path";
+  const last = isSet("path") || !shown.path ? shownHistoryColumns().at(-1) : "path";
   shown[last] += Math.max(0, room - total());
   return shown;
 }
@@ -28303,6 +28327,48 @@ function sanitizeHistoryColumnOrder(candidate) {
   return order;
 }
 
+function shownHistoryColumns() {
+  return state.historyColumnOrder.filter((key) => !state.historyHiddenColumns.includes(key));
+}
+
+// A table with no column at all would have no header to bring one back from.
+function sanitizeHistoryHiddenColumns(candidate) {
+  const hidden = DEFAULT_HISTORY_COLUMN_ORDER.filter((key) => Array.isArray(candidate) && candidate.includes(key));
+  return hidden.length < DEFAULT_HISTORY_COLUMN_ORDER.length ? hidden : [];
+}
+
+function redrawHistoryColumns() {
+  renderHistoryHeader();
+  applyHistoryColumnWidths();
+  renderHistory();
+  scheduleUiSettingsSave();
+}
+
+function toggleHistoryColumn(key) {
+  const hidden = state.historyHiddenColumns.includes(key)
+    ? state.historyHiddenColumns.filter((other) => other !== key)
+    : [...state.historyHiddenColumns, key];
+  if (hidden.length === state.historyColumnOrder.length) return;
+  state.historyHiddenColumns = hidden;
+  redrawHistoryColumns();
+}
+
+function resetHistoryColumns() {
+  state.historyHiddenColumns = [];
+  state.historyColumnOrder = [...DEFAULT_HISTORY_COLUMN_ORDER];
+  state.historyColumnWidths = createDefaultHistoryColumnWidths();
+  redrawHistoryColumns();
+}
+
+function showHistoryColumnMenu(anchor) {
+  showChoiceMenu(anchor, () => [
+    { rows: state.historyColumnOrder.map((key) => ({
+      label: HISTORY_COLUMN_DEFS[key].label, on: !state.historyHiddenColumns.includes(key), keep: true, pick: () => toggleHistoryColumn(key),
+    })) },
+    { rows: [{ label: "Reset columns", pick: resetHistoryColumns }] },
+  ]);
+}
+
 function renderHistoryHeader() {
   const thead = els.historyTable?.querySelector("thead tr");
   if (!thead) return;
@@ -28310,7 +28376,7 @@ function renderHistoryHeader() {
   const previousFocus = document.activeElement;
   const restoreColumn = previousFocus?.classList?.contains("column-resize-handle") && thead.contains(previousFocus)
     ? previousFocus.dataset.columnKey : null;
-  thead.innerHTML = state.historyColumnOrder
+  thead.innerHTML = shownHistoryColumns()
     .map((colKey) => {
       const def = HISTORY_COLUMN_DEFS[colKey];
       const limits = HISTORY_COLUMN_RULES[colKey];
@@ -28478,10 +28544,7 @@ function bindColumnDragAndDrop() {
       order.splice(insertIdx, 0, fromKey);
 
       state.historyColumnOrder = order;
-      renderHistoryHeader();
-      applyHistoryColumnWidths();
-      renderHistory();
-      scheduleUiSettingsSave();
+      redrawHistoryColumns();
     });
   });
 }
@@ -28739,6 +28802,7 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   }
   state.historyColumnWidths = sanitizeHistoryColumnWidths(snapshot?.history_column_widths);
   state.historyColumnOrder = sanitizeHistoryColumnOrder(snapshot?.history_column_order);
+  state.historyHiddenColumns = sanitizeHistoryHiddenColumns(snapshot?.history_hidden_columns);
   state.query = sanitizeHttpQuery(snapshot?.http_query);
   state.method = sanitizeHttpMethod(snapshot?.http_method);
   state.sortKey = sanitizeHttpSortKey(snapshot?.http_sort_key);
@@ -28855,6 +28919,7 @@ function snapshotUiSettings() {
     active_proxy_tab: sanitizeActiveProxyTab(state.startupProxyTab ?? state.activeProxyTab),
     history_column_widths: { ...state.historyColumnWidths },
     history_column_order: [...state.historyColumnOrder],
+    history_hidden_columns: [...state.historyHiddenColumns],
     ws_column_widths: { ...state.wsColumnWidths },
     http_query: sanitizeHttpQuery(state.query),
     http_method: sanitizeHttpMethod(state.method),

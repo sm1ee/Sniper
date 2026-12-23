@@ -699,7 +699,7 @@ function wireSettingsSnapshot(f) {
   // Appearance/layout work is inert; navigation uses the full production function.
   const source = appSource.match(/^function applyUiSettingsSnapshot\([^]*?^\}/m)[0];
   for (const name of ['updateUiSettingsServerRevision', 'sanitizeDisplaySettings', 'sanitizeActiveProxyTab',
-    'sanitizeHistoryColumnWidths', 'sanitizeHistoryColumnOrder', 'sanitizeHttpQuery', 'sanitizeHttpMethod',
+    'sanitizeHistoryColumnWidths', 'sanitizeHistoryColumnOrder', 'sanitizeHistoryHiddenColumns', 'sanitizeHttpQuery', 'sanitizeHttpMethod',
     'sanitizeHttpSortKey', 'sanitizeHttpSortDirection', 'sanitizeHttpFilterSettings', 'sanitizeWorkbenchHeight',
     'sanitizeWorkbenchPaneWidths', 'sanitizeWebsocketPaneWidth', 'sanitizeServiceMapDetailWidth', 'sanitizeSessionSidebarWidth', 'applySessionSidebarWidth', 'applyServiceMapDetailWidth',
     'sanitizeWebsocketQuery', 'sanitizeWebsocketSortKey', 'sanitizeWebsocketSortDirection', 'sanitizeWebsocketStackHeight',

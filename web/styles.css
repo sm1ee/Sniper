@@ -2825,10 +2825,13 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 }
 
 /* Tools has no view strip either: its one workbench fills the shell, however
-   short the outputs are. Nor has Logger. */
+   short the outputs are. Nor has Logger, which is one list to the edges. */
 .tools-shell,
 .logger-shell {
   grid-template-rows: minmax(0, 1fr);
+}
+
+.tools-shell {
   padding: 12px;
 }
 
@@ -6089,7 +6092,7 @@ body.pane-resizing-y {
   padding: 0;
 }
 
-:is(#tcpPanel, #oastPanel) .panel-card,
+:is(#tcpPanel, #oastPanel, .logger-shell) .panel-card,
 .ws-sessions-card,
 .websocket-handshake-column,
 .websocket-frames-column {
