@@ -381,7 +381,7 @@ to a target. All except evidence need the active session and never load another.
 | --- | --- | --- |
 | Evidence | `scope service-map-evidence` | Safe metadata for the row, with no bodies or raw headers. `--include-socket-peer` adds its recorded socket peer (see [Observed socket peer](observed-socket-peer.md)). |
 | Packet | `scope service-map packet --variant current` (or `original`) | Both selected retained messages, ordered headers and body previews under one exact source key. No annotations or reconstructed wire transcript. |
-| Body references | `scope service-map body-references` | Canonical origins of literal absolute HTTP(S) URLs in a UTF-8 HTML or JavaScript response preview, with byte offsets. Nothing is decoded, parsed or run, and relative URLs are not resolved. |
+| Body references | `scope service-map body-references` | Canonical origins of literal absolute HTTP(S) URLs in a UTF-8 HTML or JavaScript response preview, with byte offsets. Nothing is decoded, parsed or run, relative URLs are not resolved, and a URL whose host a template such as `${host}` fills in is left out. |
 | Link declarations | `scope service-map link-declarations` | Target origins of `service-doc`, `service-desc`, `describedby` and `preconnect` in the `Link` headers of a GET or HEAD 200 response. |
 | HTML generators | `scope service-map html-generators` | WordPress or Drupal, with any version, from `<meta name="generator">` in a UTF-8 `text/html` preview. It needs explicit `html` and `head` elements, and unusual markup stops it early. |
 | Socket peer matches | `scope service-map socket-peer-matches` | See [below](#explicit-recorded-socket-peer-matches). |

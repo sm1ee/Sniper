@@ -399,6 +399,64 @@ fn url_delimiter(byte: u8) -> bool {
         )
 }
 
+/// Whether an HTML entity of a quote or an angle bracket starts here. It ends
+/// a URL as the character does, in JSON or a script kept in an attribute.
+fn markup_entity(bytes: &[u8]) -> bool {
+    // "&#x00027;" is as long as one gets.
+    let Some(end) = bytes.iter().take(10).position(|byte| *byte == b';') else {
+        return false;
+    };
+    let name = match std::str::from_utf8(&bytes[..end]) {
+        Ok(name) if name.starts_with('&') => name[1..].to_ascii_lowercase(),
+        _ => return false,
+    };
+    let number = name
+        .strip_prefix('#')
+        .and_then(|number| match number.strip_prefix('x') {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => number.parse().ok(),
+        });
+    matches!(name.as_str(), "quot" | "apos" | "lt" | "gt")
+        || matches!(number, Some(34 | 39 | 60 | 62))
+}
+
+/// Where the URL at `start` ends, and whether its host is all there: a
+/// template such as `${host}` can fill in the rest. The URL parser takes `$`,
+/// `&`, `;` and `,` in a host, so a host is ended here, by what no name,
+/// address or port can have.
+fn url_end(text: &str, start: usize) -> (usize, bool) {
+    let bytes = text.as_bytes();
+    let ends =
+        |at: usize| at == bytes.len() || url_delimiter(bytes[at]) || markup_entity(&bytes[at..]);
+    let authority = start + text[start..].find("://").map_or(0, |at| at + 3);
+    let mut end = authority;
+    while !ends(end) && !matches!(bytes[end], b'/' | b'?' | b'#') {
+        end += 1;
+    }
+    let host = text[authority..end]
+        .rfind('@')
+        .map_or(authority, |at| authority + at + 1);
+    // Only an IPv6 address has brackets, around it.
+    let address = match text[host..end].strip_prefix('[') {
+        Some(rest) => rest.find(']').map_or(0, |at| at + 2),
+        None => 0,
+    };
+    let host_end = text[host + address..end]
+        .find(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !"-._:%".contains(c))
+        .map_or(end, |at| host + address + at);
+    let rest = &bytes[host_end..];
+    if rest.starts_with(b"{") || rest.starts_with(b"${") {
+        return (host_end, false);
+    }
+    if host_end < end {
+        return (host_end, true);
+    }
+    while !ends(end) {
+        end += 1;
+    }
+    (end, true)
+}
+
 pub(crate) fn scan_preview(
     session_id: Uuid,
     evidence_id: String,
@@ -446,9 +504,8 @@ pub(crate) fn scan_preview(
             continue;
         }
         let start = offset;
-        while offset < bytes.len() && !url_delimiter(bytes[offset]) {
-            offset += 1;
-        }
+        let (end, host_is_whole) = url_end(&preview.prefix, start);
+        offset = end;
         if result.candidates_scanned == MAX_CANDIDATES {
             reasons.insert("candidate_limit");
             continue;
@@ -456,6 +513,9 @@ pub(crate) fn scan_preview(
         result.candidates_scanned += 1;
         if offset - start > MAX_CANDIDATE_BYTES {
             reasons.insert("candidate_bytes");
+            continue;
+        }
+        if !host_is_whole {
             continue;
         }
         // A URL cut by our prefix cap is not evidence for a possibly truncated
@@ -589,6 +649,67 @@ mod tests {
         assert!(result.complete);
         assert!(result.references.is_empty());
         assert_eq!(result.candidates_scanned, 0);
+    }
+
+    // The URL parser takes `$`, `&`, `;` and `,` in a host, so the text after a
+    // URL became part of its name, or made it a URL that does not parse.
+    #[test]
+    fn body_references_end_a_host_where_no_host_goes_on() {
+        let api = "https://api.example.com";
+        for (body, expected) in [
+            (
+                "{&quot;u&quot;:&quot;https://api.example.com&quot;}",
+                &[api][..],
+            ),
+            (
+                "https://api.example.com&quot;,&quot;key&quot;:&quot;v",
+                &[api],
+            ),
+            (
+                "https://api.example.com/a&quot;,&quot;https://b.example.com/",
+                &[api, "https://b.example.com"],
+            ),
+            (
+                "https://api.example.com&#34; https://api.example.com&#x27;",
+                &[api],
+            ),
+            (
+                "https://api.example.com&#039;x https://api.example.com&LT;/a&gt;",
+                &[api],
+            ),
+            (
+                "https://api.example.com,https://b.example.com",
+                &[api, "https://b.example.com"],
+            ),
+            ("https://api.example.com, https://api.example.com;", &[api]),
+            ("[https://api.example.com]", &[api]),
+            (
+                "https://api.example.com:8443,x",
+                &["https://api.example.com:8443"],
+            ),
+            ("[https://[::1]:8443]", &["https://[::1]:8443"]),
+            ("https://user:p$w,d@api.example.com/x&amp;y=1,2;3", &[api]),
+            // A template fills in the name, or a pattern stands for it.
+            ("`https://${host}/path`", &[]),
+            ("`https://api-${region}.example.com/`", &[]),
+            ("`https://api.example.com:${port}/`", &[]),
+            ("https://{host}/ https://api-{region}.example.com", &[]),
+            ("https://*.example.com https://%s/x https://", &[]),
+            ("`https://api.example.com/${path}`", &[api]),
+        ] {
+            let found = scan(&record(body)).references.into_iter();
+            let found: Vec<_> = found.map(|reference| reference.target_origin).collect();
+            assert_eq!(found, expected, "{body}");
+        }
+    }
+
+    // Text that starts a URL again and again without an end is read once.
+    #[test]
+    fn body_references_read_a_text_without_ends_in_one_pass() {
+        let started = std::time::Instant::now();
+        let result = scan(&record(&"https://h,".repeat(MAX_SCAN_BYTES / 10)));
+        assert_eq!(result.candidates_scanned, MAX_CANDIDATES);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
