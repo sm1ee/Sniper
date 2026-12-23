@@ -694,6 +694,11 @@ impl FuzzerAttackRecord {
         chosen.flatten().unwrap_or(self.template.host.clone())
     }
 
+    fn url_for_the_log(&self) -> String {
+        let target = proxy::target_for_the_log(&self.template.path);
+        crate::model::url_as_written(&self.destination(), &target)
+    }
+
     pub fn summary(&self) -> FuzzerAttackSummary {
         FuzzerAttackSummary {
             id: self.id,
@@ -873,10 +878,9 @@ pub async fn start_attack(
             "fuzzer",
             "Attack started",
             format!(
-                "Sending {} to {}{}",
+                "Sending {} to {}",
                 count_of(record.planned, "request"),
-                record.destination(),
-                template.path
+                record.url_for_the_log()
             ),
             ("fuzzer", record.id),
         )
@@ -1061,12 +1065,7 @@ impl AttackRun {
                 } else {
                     (EventLevel::Info, "Attack completed")
                 };
-                let message = format!(
-                    "{} · {}{}",
-                    record.requests_sent(),
-                    record.destination(),
-                    self.template.path
-                );
+                let message = format!("{} · {}", record.requests_sent(), record.url_for_the_log());
                 ended = Some((level, title, message));
             })
             .await;

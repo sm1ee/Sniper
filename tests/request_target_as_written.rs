@@ -610,3 +610,62 @@ async fn what_is_said_of_a_failed_request_names_the_target_as_written() {
     assert!(text.contains("(os error") && text.contains("b?…"), "{text}");
     assert!(!text.contains("user") && !text.contains("secret"), "{text}");
 }
+
+// The log can be shown to others: it has no user, no password and nothing of a
+// query, whatever stands in the target.
+#[tokio::test]
+async fn the_log_of_what_was_sent_has_no_user_and_no_query() {
+    let (origin, _) = origin().await;
+    let (state, _) = start_proxy("target-log").await;
+    let session = state.session().await;
+    let host = origin.to_string();
+    for target in [
+        format!("http://alice:hunter22@{host}/a"),
+        format!("http://alice:p?hunter22@{host}/a"),
+        "/search?q=a b&access_token=hunter22".to_string(),
+        "/search?q=\"a\"&access_token=hunter22".to_string(),
+    ] {
+        let request = get(&host, &target);
+        let sent = send_replay_request(state.clone(), request.clone(), None, None, None).await;
+        sent.unwrap();
+        let mut template = request;
+        template.method = "\u{a7}GET\u{a7}".into();
+        let options = FuzzerAttackOptions {
+            attack_type: FuzzerAttackType::Sniper,
+            url_encode: false,
+            concurrency: 1,
+            delay: None,
+            stop_match: None,
+            by_agent: false,
+        };
+        let payloads = vec!["GET".to_string()];
+        let to = (None, None, None);
+        let started = start_attack(
+            state.clone(),
+            session.clone(),
+            template,
+            payloads,
+            to.0,
+            to.1,
+            to.2,
+            options,
+        );
+        let attack = started.await.unwrap().id;
+        while session.fuzzer.get(attack).await.unwrap().running {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut titles = Vec::new();
+        for entry in session.event_log.list(Some(3)).await {
+            let text = &entry.message;
+            let said = ["alice", "hunter22", "access_token"];
+            assert!(!said.iter().any(|it| text.contains(it)), "{target}: {text}");
+            assert!(text.contains(&host), "{target}: {text}");
+            titles.push(entry.title);
+        }
+        titles.sort();
+        assert_eq!(
+            titles,
+            ["Attack completed", "Attack started", "Request sent"]
+        );
+    }
+}

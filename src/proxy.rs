@@ -976,7 +976,9 @@ pub async fn try_send_replay_request_for_session(
         return Err(ReplaySendError::with_record(message, record));
     }
 
-    let sent = format!("{} {}{}", record.method, record.host, record.path);
+    let target = target_for_the_log(&record.path);
+    let url = crate::model::url_as_written(&record.host, &target);
+    let sent = format!("{} {url}", record.method);
     let line = match sent_from {
         SentFrom::Replay | SentFrom::Sequence { .. } => Some(("replay", sent)),
         SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
@@ -1909,18 +1911,25 @@ fn client_certificate_hint(error: &reqwest::Error) -> &'static str {
 
 /// A target as the event log may have it: without its query, and without the
 /// user that one written as a whole URL can name.
-fn target_for_the_log(target: &str) -> String {
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+pub(crate) fn target_for_the_log(target: &str) -> String {
+    let (path, query) = target.split_at(target.find(['?', '#']).unwrap_or(target.len()));
     let mut kept = path.to_string();
     let server = match path.split_once("://") {
         Some((scheme, _)) => Some(scheme.len() + 3),
         None => (!path.starts_with('/')).then_some(0),
     };
+    // `http://alice:p?w@host/`: the user goes on after the mark.
+    if let Some(start) = server.filter(|start| !path[*start..].contains('/')) {
+        let rest = query.split('/').next().unwrap_or_default();
+        if rest.contains('@') {
+            return format!("{}…", &path[..start]);
+        }
+    }
     if let Some((start, at)) = server.and_then(|start| Some((start, path[start..].rfind('@')?))) {
         kept.replace_range(start..start + at, "…");
     }
-    if !query.is_empty() {
-        kept += "?…";
+    if query.len() > 1 {
+        kept = format!("{kept}{}…", &query[..1]);
     }
     kept
 }
