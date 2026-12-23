@@ -906,6 +906,9 @@ fn package_product(name: &str) -> Option<&'static str> {
 /// A product in the table, with the version found for it.
 pub(crate) fn known(id: &str, version: Option<&str>) -> Option<Detection> {
     let (id, name, category) = PRODUCTS.iter().find(|(known, _, _)| *known == id)?;
+    // `§` takes letters and dots, so in `jquery.easing.1.3.min.js` it takes
+    // the file's `.min` too.
+    let version = version.map(|v| v.strip_suffix(".min").unwrap_or(v));
     Some(Detection {
         product_id: (*id).into(),
         name: (*name).into(),
@@ -1920,12 +1923,16 @@ mod tests {
             ("https://example.com/js/jquery.blockUI.js", "jquery_blockui", None),
             ("https://example.com/js/jquery.cookie.js", "jquery_cookie", None),
             ("https://example.com/js/jquery.simplemodal-1.4.4.js", "simplemodal", Some("1.4.4")),
+            ("https://example.com/js/jquery.simplemodal-1.4.4.min.js", "simplemodal", Some("1.4.4")),
             ("https://example.com/_lib/jquery.bxslider.min.js", "bxslider", None),
             ("https://example.com/js/jquery.easing.1.3.js", "jquery_easing", Some("1.3")),
+            ("https://example.com/js/jquery.easing.1.3.min.js", "jquery_easing", Some("1.3")),
             ("https://example.com/js/owl.carousel.min.js", "owl_carousel", None),
             ("https://example.com/js/jquery.form.min.js", "jquery_form", None),
             ("https://static.nid.example.com/js/naveridlogin_js_sdk_2.0.0.js", "naver_login", Some("2.0.0")),
+            ("https://static.nid.example.com/js/naveridlogin_js_sdk_2.0.2.min.js", "naver_login", Some("2.0.2")),
             ("https://example.com/pluginfree/js/nppfs-1.13.0.js", "nprotect", Some("1.13.0")),
+            ("https://example.com/pluginfree/js/nppfs-1.13.0.min.js", "nprotect", Some("1.13.0")),
             ("https://example.com/livewire/livewire.min.js", "livewire", None),
             ("https://www.googletagmanager.com/gtm.js", "google_tag_manager", None),
             ("https://www.google-analytics.com/analytics.js", "google_analytics", None),
