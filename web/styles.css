@@ -3227,6 +3227,11 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   max-width: 120px;
 }
 
+.filter-bar > .agent-chip {
+  flex: none;
+  align-self: center;
+}
+
 .filter-summary {
   min-width: 0;
   min-height: var(--control-h);

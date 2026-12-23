@@ -420,6 +420,14 @@ A client that does not trust the root fails; curl reports
 Decrypted HTTPS requests appear in the history like any other, next to a
 `CONNECT` row for the tunnel.
 
+## Only what one click sends
+
+Press **⌘E** (Windows/Linux **Ctrl+E**) in HTTP history, or tick **Only new from
+now** under **Filter**, then click. The list shows only requests that started
+after that moment, beside **Since 21:40**; press again to start anew, and Esc or
+its × to end it. Each session keeps its own until the window closes. From the
+CLI, `capture http list --since` takes a time or `30s`.
+
 ## Filtering by scope
 
 In the UI, the **Scope** tab shows an include list and an exclude list beside the

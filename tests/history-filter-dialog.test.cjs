@@ -37,7 +37,7 @@ function fixture() {
   }
   const els = {};
   for (const key of [
-    "filterInScopeOnly", "filterHideWithoutResponses", "filterOnlyParameterized", "filterOnlyNotes",
+    "filterInScopeOnly", "filterHideWithoutResponses", "filterOnlyParameterized", "filterOnlyNotes", "filterOnlyNew",
     "filterSearchTerm", "filterRegex", "filterCaseSensitive", "filterNegativeSearch",
     "filterMimeHtml", "filterMimeScript", "filterMimeJson", "filterMimeCss", "filterMimeImage", "filterMimeWebsocket", "filterMimeOther",
     "filterStatus2xx", "filterStatus3xx", "filterStatus4xx", "filterStatus5xx", "filterStatusOther",
@@ -48,7 +48,7 @@ function fixture() {
     assert.ok(input, `Missing Filter input: ${key}`);
     els[key].type = input[1];
   }
-  for (const key of ["closeFilterModalButton", "openFilterSettingsButton", "resetFilterSettingsButton", "applyFilterSettingsButton"])
+  for (const key of ["closeFilterModalButton", "openFilterSettingsButton", "resetFilterSettingsButton", "applyFilterSettingsButton", "historySinceClear", "filterOnlyNewLabel"])
     els[key] = element("BUTTON");
   for (const key of ["filterModal", "displaySettingsModal", "curlImportModal"]) {
     els[key] = element("DIV"); els[key].classList.add("hidden");
@@ -60,11 +60,11 @@ function fixture() {
   els.colorTagFilter.children = ["red", "blue"].map(color => ({ ...element("BUTTON"), dataset: { color } }));
   document.activeElement = els.openFilterSettingsButton;
   document.querySelector = () => els.openFilterSettingsButton;
-  const state = { displaySettings: {}, historyColumnWidths: {}, historyColumnOrder: [], wsColumnWidths: {} };
+  const state = { historySince: new Map(), displaySettings: {}, historyColumnWidths: {}, historyColumnOrder: [], wsColumnWidths: {} };
   const mapFilterChanges = [];
   const context = loadFunctions([
     "createDefaultFilterSettings", "openFilterModal", "closeFilterModal", "isModalVisible", "restoreModalFocus", "trapModalFocus", "getActiveModalAction",
-    "hydrateFilterForm", "applyFilterSettings", "syncColorTagFilterUI", "truncateUiSettingsText", "sanitizeHttpFilterSettings", "sanitizeHttpBooleanMap", "sanitizeHttpColorTags", "serializeHttpFilterSettings",
+    "hydrateFilterForm", "applyFilterSettings", "setHistorySince", "syncColorTagFilterUI", "truncateUiSettingsText", "sanitizeHttpFilterSettings", "sanitizeHttpBooleanMap", "sanitizeHttpColorTags", "serializeHttpFilterSettings",
     "isUiSettingsLoadSnapshot", "loadUiSettings", "retireFindingActionProgress", "invalidateFindingNavigation", "applyUiSettingsSnapshot", "updateUiSettingsServerRevision", "snapshotUiSettings", "nextUiSettingsSnapshot", "scheduleUiSettingsSave", "scheduleUiSettingsRetry", "persistUiSettings",
     "serviceMapFilterApplied", "serviceMapFilterQuery", "serviceMapFilterSummary", "describeHttpFilters", "selectedMimeTypes", "selectedStatusClasses",
   ], { refreshHistoryFindings() {},
@@ -522,6 +522,27 @@ test("the Service Map Filter edits only the map's own settings and saves both fi
   assert.equal(f.state.serviceMapFilterSettings.mime.image, true, "Reset restores the map defaults");
   assert.equal(f.mapFilterChanges.length, 2);
   assert.equal(f.state.filterSettings.searchTerm, "saved");
+});
+
+test("Only new from now starts at Apply, stays through a later Apply, and ends unticked or with Reset", async () => {
+  const f = fixture(), since = () => f.state.historySince.get(f.context.currentSessionId());
+  const apply = (checked) => { f.context.openFilterModal(); f.els.filterOnlyNew.checked = checked ?? f.els.filterOnlyNew.checked; f.context.applyFilterSettings(); };
+  apply(true);
+  const from = since();
+  assert.ok(Math.abs(Date.parse(from) - Date.now()) < 5000);
+  apply();
+  assert.equal(since(), from, "an Apply for another filter does not start it anew");
+  apply(false);
+  assert.equal(since(), undefined);
+  apply(true);
+  f.context.openFilterModal("serviceMap");
+  f.els.resetFilterSettingsButton.dispatch("click");
+  assert.ok(since(), "the map's own Reset leaves it");
+  f.context.closeFilterModal(); f.context.openFilterModal();
+  f.els.resetFilterSettingsButton.dispatch("click");
+  assert.equal(since(), undefined);
+  await f.save();
+  assert.doesNotMatch(JSON.stringify(f.writes), /since/i);
 });
 
 test("the map's hidden link kinds load from settings, default to frames and resource loads, and save back", async () => {

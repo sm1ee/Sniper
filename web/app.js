@@ -567,6 +567,8 @@ const state = {
   inspectorCollapsed: true,
   query: "",
   method: "",
+  // Per session, the moment HTTP history shows rows from: see `historySince`.
+  historySince: new Map(),
   sortKey: "index",
   sortDirection: "desc",
   settings: null,
@@ -784,7 +786,7 @@ for (const id of `
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
   proxyStatusLabel remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
-  historyMeta historyUnread historyTable historyTableBody searchInput methodFilter proxyShell replayShell
+  historyMeta historyUnread historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
@@ -818,7 +820,7 @@ for (const id of `
   certificateExpiry certificatePemPath certificateDerPath specialHostHttps dataDir certificateNote
   downloadPemButton downloadDerButton closeInspectorButton interceptStatus openFilterSettingsButton
   filterModal closeFilterModalButton applyFilterSettingsButton resetFilterSettingsButton
-  filterInScopeOnly filterHideWithoutResponses filterOnlyParameterized filterOnlyNotes
+  filterInScopeOnly filterHideWithoutResponses filterOnlyParameterized filterOnlyNotes filterOnlyNew filterOnlyNewLabel
   filterSearchTerm filterRegex filterCaseSensitive filterNegativeSearch filterMimeHtml
   filterMimeScript filterMimeJson filterMimeCss filterMimeImage filterMimeWebsocket filterMimeOther
   filterStatus2xx filterStatus3xx filterStatus4xx filterStatus5xx filterStatusOther
@@ -1744,6 +1746,10 @@ function bindEvents() {
 
   els.openFilterSettingsButton.addEventListener("click", openFilterModal);
   els.historyMeta.addEventListener("click", openFilterModal);
+  els.historySinceClear.addEventListener("click", () => {
+    if (document.activeElement === els.historySinceClear) els.trafficRegion.focus({ preventScroll: true });
+    setHistorySince("");
+  });
   els.closeFilterModalButton.addEventListener("click", closeFilterModal);
   els.filterModal.addEventListener("click", (event) => {
     if (event.target === els.filterModal) {
@@ -1766,6 +1772,7 @@ function bindEvents() {
       return;
     }
     state.filterSettings = createDefaultFilterSettings();
+    setHistorySince("");
     hydrateFilterForm();
     filterSettingsEditedControls.clear();
     els.filterModal.querySelectorAll("input").forEach((control) => filterSettingsEditedControls.add(control));
@@ -3003,6 +3010,25 @@ function bindEvents() {
     ) {
       event.preventDefault();
       toggleColorTagFilter(HTTP_COLOR_TAG_ORDER[parseInt(event.code.slice(-1), 10) - 1]);
+      return;
+    }
+
+    // Cmd+E: only what comes from now on. Ctrl+E in a field on a Mac goes to the
+    // end of its line.
+    if (
+      !event.defaultPrevented &&
+      !event.repeat &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === "e" &&
+      (event.metaKey || !IS_APPLE_PLATFORM || !isEditableTarget(event.target)) &&
+      !event.target?.closest?.("#agentPanel, #sessionSidebar") &&
+      state.activeTool === "proxy" &&
+      state.activeProxyTab === "http-history"
+    ) {
+      event.preventDefault();
+      setHistorySince(new Date().toISOString());
       return;
     }
 
@@ -6643,6 +6669,24 @@ function transactionPath(id, sessionId = currentSessionId()) {
   return sessionQueryPath(`/api/transactions/${encodeURIComponent(id)}`, sessionId);
 }
 
+// HTTP history shows only the rows that started at this moment or later. It is
+// this window's and the session's, so it is not saved with the other filters.
+function historySince() {
+  return state.historySince?.get(currentSessionId()) || "";
+}
+
+function setHistorySince(since) {
+  const sessionId = currentSessionId();
+  if (since) state.historySince.set(sessionId, since);
+  else if (!state.historySince.delete(sessionId)) return;
+  clearHttpHistorySelectionPreview();
+  scheduleRefresh({ resetScroll: true });
+}
+
+function historySinceTime(since = historySince()) {
+  return new Date(since).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+}
+
 function createHistoryQueryState() {
   const filters = state.filterSettings || {};
   const colorTags = filters.colorTags && typeof filters.colorTags[Symbol.iterator] === "function"
@@ -6652,6 +6696,7 @@ function createHistoryQueryState() {
     sessionId: currentSessionId() || "",
     query: state.query || "",
     method: state.method || "",
+    since: historySince(),
     sortKey: state.sortKey || "index",
     sortDirection: state.sortDirection || "desc",
     inScopeOnly: !!filters.inScopeOnly,
@@ -6730,6 +6775,7 @@ function buildTransactionsPageUrl({ limit, offset = 0, beforeSequence = null, af
   if (queryState.query) params.set("q", queryState.query);
   if (queryState.bodyHits) params.set("body_hits", queryState.bodyHits);
   if (queryState.method) params.set("method", queryState.method);
+  if (queryState.since) params.set("since", queryState.since);
   if (queryState.inScopeOnly) params.set("in_scope_only", "true");
   if (queryState.hideWithoutResponses) params.set("hide_without_responses", "true");
   if (queryState.onlyParameterized) params.set("only_parameterized", "true");
@@ -10320,6 +10366,8 @@ function summaryMatchesActiveHistoryFilters(item, options = {}) {
   const method = String(item.method || "").toUpperCase();
   if (!options.includeConnect && method === "CONNECT") return false;
   if (state.method && String(item.method || "").toLowerCase() !== state.method.toLowerCase()) return false;
+  const since = historySince();
+  if (since && Date.parse(item.started_at) < Date.parse(since)) return false;
 
   const filters = state.filterSettings;
   if (filters.inScopeOnly && !isInScopeHost(item.host || "")) return false;
@@ -15447,6 +15495,12 @@ function renderHistory(options = {}) {
   ].join(" · ");
   els.historyMeta.textContent = summary;
   els.historyMeta.title = summary;
+  const since = historySince();
+  els.historySince?.classList.toggle("hidden", !since);
+  if (since) {
+    els.historySinceLabel.textContent = `Since ${historySinceTime(since)}`;
+    els.historySinceLabel.title = formatTimestamp(since);
+  }
   renderSortHeaders();
 
   // Store entries for virtual scroll
@@ -15595,6 +15649,7 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
       ? "No loaded traffic matches yet. Older history is still loading."
       : "No loaded traffic matches yet. Older history will load as needed.";
   }
+  if (historySince()) return `No matching requests since ${historySinceTime()}.`;
   if (hiddenConnectCount > 0) {
     // Hidden CONNECT totals are filter-scoped; a loaded-row fallback is weaker
     // still. Only current exact counts can establish what the whole session holds.
@@ -28799,6 +28854,7 @@ function openFilterModal(target) {
   if (title) title.textContent = forMap ? "Service Map filter" : "Filter settings";
   // The map keeps scope on its own In scope only toggle.
   els.filterInScopeOnly?.closest?.("label")?.classList.toggle("hidden", forMap);
+  els.filterOnlyNew?.closest?.("label")?.classList.toggle("hidden", forMap);
   filterSettingsReturnFocus = document.activeElement;
   filterSettingsEditedControls.clear();
   hydrateFilterForm();
@@ -30298,6 +30354,9 @@ function hydrateFilterForm({ preserveDraft = false } = {}) {
   update(els.filterHideWithoutResponses, filters.hideWithoutResponses);
   update(els.filterOnlyParameterized, filters.onlyParameterized);
   update(els.filterOnlyNotes, filters.onlyNotes);
+  const since = historySince();
+  update(els.filterOnlyNew, Boolean(since));
+  els.filterOnlyNewLabel.textContent = since ? `Only new since ${historySinceTime(since)}` : "Only new from now";
   update(els.filterSearchTerm, filters.searchTerm);
   update(els.filterRegex, filters.regex);
   update(els.filterCaseSensitive, filters.caseSensitive);
@@ -30377,6 +30436,9 @@ function applyFilterSettings() {
     return;
   }
   state.filterSettings = { ...next, colorTags: state.filterSettings.colorTags };
+  if (els.filterOnlyNew.checked !== Boolean(historySince())) {
+    setHistorySince(els.filterOnlyNew.checked ? new Date().toISOString() : "");
+  }
   closeFilterModal();
   syncHttpInScopePill();
   syncHttpCapturePill();
@@ -35762,6 +35824,7 @@ const SHORTCUT_REFERENCE = [
     ["mod+i", "Send to Fuzzer"],
     ["mod+1", "Color-tag the selected row (1-6)"],
     [IS_APPLE_PLATFORM ? "ctrl+mod+1" : "ctrl+shift+1", "Filter by color tag (1-6)"],
+    ["mod+e", "Only new from now"],
     ["up", "Previous row"],
     ["down", "Next row"],
     ["mod+a", "Select the whole message pane"],

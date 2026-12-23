@@ -150,6 +150,12 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["showSessionViewMenu", "toggleSessionRowDetail"].includes(name))) {
     names = [...new Set([...names, "sessionRowDetailChoices"])];
   }
+  // Whatever asks HTTP history's filter asks since when it shows rows.
+  if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "renderHistory", "historyEmptyMessage",
+    "hydrateFilterForm", "applyFilterSettings"].includes(name))) {
+    names = [...new Set([...names, ...["historySince", "historySinceTime"].filter(name => !(name in globals))])];
+    if (!("currentSessionId" in globals)) context.currentSessionId ??= () => "fixture-session";
+  }
   // Whatever draws or moves a folder asks where Default is among the groups.
   if (names.some(name => ["renderSessionSidebar", "dropSidebarGroup", "renameSessionGroup"].includes(name))) {
     names = [...new Set([...names, ...["sessionFolderOrder", "sessionSidebarLayout"].filter(name => !(name in globals))])];
