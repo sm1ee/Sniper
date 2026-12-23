@@ -12710,12 +12710,13 @@ function openOneUseDialog(backdrop, apply) {
   return close;
 }
 
-// A picture to measure, and to draw smaller or as another kind.
-async function openImage(blob) {
+// A picture to measure, and to draw smaller or as another kind. One of more
+// than `most` pixels is only measured: a small file can unpack to gigabytes.
+async function openImage(blob, most = Infinity) {
   const url = URL.createObjectURL(blob), image = new Image();
   try {
-    image.src = url;
-    await image.decode();
+    await new Promise((loaded, failed) => Object.assign(image, { onload: loaded, onerror: failed, src: url }));
+    if (image.naturalWidth * image.naturalHeight <= most) await image.decode();
   } finally {
     URL.revokeObjectURL(url);
   }

@@ -9171,7 +9171,8 @@ async fn agent_captured_picture(
             .filter(|response| !response.preview_truncated),
         None => None,
     };
-    picture_response(response.map(|response| response.body_bytes()))
+    let bytes = response.map(|response| response.body_bytes());
+    picture_response(bytes.filter(|bytes| pictures::can_show(bytes)))
 }
 
 /// A picture as what its own bytes say it is, with nothing in it that a page
@@ -13637,8 +13638,10 @@ mod tests {
         let png = crate::agent::pictures::tests::png(1, 1);
         let mut html = HeaderMap::new();
         html.insert("content-type", "text/html".parse().unwrap());
-        // The second says it is a page, the third is one and says it is a
-        // picture, and the last was cut off.
+        // The second says it is a page, the fourth is one and says it is a
+        // picture, the next was cut off, and the last would take 200 MB.
+        let large = crate::agent::pictures::tests::png(50_000, 1_000);
+        let larger = crate::agent::pictures::tests::png(50_000, 1_001);
         let page = b"<svg onload='x()'></svg>".to_vec();
         let mut image = HeaderMap::new();
         image.insert("content-type", "image/png".parse().unwrap());
@@ -13647,8 +13650,10 @@ mod tests {
         for (headers, body, most) in [
             (&none, &png, 1000),
             (&html, &png, 1000),
+            (&none, &large, 1000),
             (&image, &page, 1000),
             (&none, &png, 20),
+            (&none, &larger, 1000),
         ] {
             let mut record = test_replay_response_record("/logo", 200);
             record.response = Some(MessageRecord::from_headers_and_body(headers, body, most));
@@ -13662,7 +13667,7 @@ mod tests {
             let url = format!("{base}/api/agent/captured/{number}?session_id={session}");
             client.get(url).send()
         };
-        for number in &numbers[..2] {
+        for (number, picture) in numbers.iter().zip([&png, &png, &large]) {
             let response = get(*number, session.id()).await.unwrap();
             assert_eq!(response.status(), 200, "{number}");
             for (name, value) in [
@@ -13673,10 +13678,10 @@ mod tests {
             ] {
                 assert_eq!(response.headers()[name], value, "{name}");
             }
-            assert_eq!(response.bytes().await.unwrap(), png);
+            assert_eq!(response.bytes().await.unwrap(), picture);
         }
-        let mut refused = vec![(numbers[3] + 1, session.id()), (0, session.id())];
-        refused.extend(numbers[2..].iter().map(|number| (*number, session.id())));
+        let mut refused = vec![(numbers[5] + 1, session.id()), (0, session.id())];
+        refused.extend(numbers[3..].iter().map(|number| (*number, session.id())));
         refused.push((numbers[0], Uuid::new_v4()));
         for (number, session) in refused {
             let status = get(number, session).await.unwrap().status();

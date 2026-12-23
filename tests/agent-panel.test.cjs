@@ -1293,8 +1293,30 @@ test("an image goes as it is when it is small enough, and else as the best that 
   const url = await fitImage(heavy, open(1000, 500, (width, height, type, quality) => (type === "image/png" ? 9e5 : 1e6 * quality * width / 1000)));
   assert.match(url, /^data:image\/jpeg;base64,/);
   assert.deepEqual(drawn, [[1000, 500, "image/png", undefined], ...[0.8, 0.7, 0.55, 0.4].map((quality) => [1000, 500, "image/jpeg", quality])]);
+  const many = open(50_001, 1000, () => 10);
+  await assert.rejects(fitImage(small, many), /^Error: An image can have 50 million pixels at most\.$/);
   // Nothing that is drawn: it ends all the same.
   await assert.rejects(fitImage(heavy, async () => ({ width: 100, height: 100, draw: async () => null })), /cannot be read/);
+});
+
+test("an image that would take gigabytes is not decoded", async () => {
+  const decoded = [];
+  const open = async (blob, most) => {
+    class Image {
+      naturalWidth = 1000; naturalHeight = 1000;
+      set src(url) { setTimeout(() => (blob === "broken" ? this.onerror(new Error("no image")) : this.onload())); }
+      async decode() { decoded.push(blob); }
+    }
+    const { openImage } = loadFunctions(["openImage"], { Image, URL: { createObjectURL: String, revokeObjectURL() {} } });
+    const { width, height } = await openImage(blob, most);
+    return [width, height];
+  };
+  assert.deepEqual(await open("over", 999_999), [1000, 1000], "its size is known all the same");
+  assert.deepEqual(decoded, []);
+  await open("fits", 1_000_000);
+  await open("drawing");
+  assert.deepEqual(decoded, ["fits", "drawing"]);
+  await assert.rejects(open("broken", 1));
 });
 
 // The lines of an empty conversation, by what they say.

@@ -22,6 +22,9 @@ pub const MOST: usize = 5;
 pub const LARGEST: usize = 1024 * 1024;
 /// On either side, in pixels. Every program takes one of this size.
 pub const LONGEST: u32 = 2000;
+/// In all, of one that a window shows and no program is given. Each takes four
+/// bytes of memory. The panel has the same number for what is pasted.
+const MOST_PIXELS: u64 = 50_000_000;
 
 /// What a picture is by its own bytes. SVG is none: it can carry script.
 pub fn kind(bytes: &[u8]) -> Option<&'static str> {
@@ -71,6 +74,11 @@ pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         _ => None,
     }
+}
+
+/// Whether a window can show one from captured traffic.
+pub fn can_show(bytes: &[u8]) -> bool {
+    size(bytes).is_some_and(|(width, height)| u64::from(width) * u64::from(height) <= MOST_PIXELS)
 }
 
 /// What it is, or in a line for the person why it is not taken.

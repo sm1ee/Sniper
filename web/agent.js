@@ -37,8 +37,9 @@
   // Characters of a request in its card; the Replay tab has the rest.
   const CARD_TEXT = 6000;
   // Every program takes a picture of this size, and this many of them. The
-  // server refuses what is much larger (src/agent/pictures.rs).
-  const PICTURES = { most: 5, side: 1568, bytes: 500 * 1024 };
+  // server refuses what is much larger (src/agent/pictures.rs). One of more
+  // pixels than the last is not read at all.
+  const PICTURES = { most: 5, side: 1568, bytes: 500 * 1024, pixels: 50e6 };
   // What it is by its first bytes, as the server tells it.
   const PICTURE_KINDS = [[/^\x89PNG/, "image/png"], [/^\xff\xd8\xff/, "image/jpeg"], [/^GIF8/, "image/gif"], [/^RIFF[^]{4}WEBP/, "image/webp"]];
   // How one that is too large is drawn again, the best first.
@@ -167,12 +168,13 @@
 
   // A picture as it goes to the agent, in a data: URL: as it is where it is
   // small enough, and else drawn again, which leaves one frame of a moving one.
-  // `open` gives its size and draws it.
+  // `open` gives its size and draws it, if it has not too many pixels.
   async function fitImage(file, open) {
     const head = String.fromCharCode(...new Uint8Array(await file.slice(0, 12).arrayBuffer()));
     const [, type] = PICTURE_KINDS.find(([starts]) => starts.test(head)) || [];
     if (!type) throw new Error("Only PNG, JPEG, GIF and WebP images can be sent.");
-    const image = await open(new Blob([file], { type })).catch(() => ({}));
+    const image = await open(new Blob([file], { type }), PICTURES.pixels).catch(() => ({}));
+    if (image.width * image.height > PICTURES.pixels) throw new Error("An image can have 50 million pixels at most.");
     const longest = Math.max(image.width, image.height);
     if (longest <= PICTURES.side && file.size <= PICTURES.bytes) return dataUrl(file, type);
     for (let by = Math.min(1, PICTURES.side / longest); longest * by >= 1; by *= 0.75) {
