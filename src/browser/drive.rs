@@ -18,6 +18,7 @@ use super::{BrowserKind, Control, LaunchContext, Running};
 use crate::{agent::hidden::CUT, state::AppState};
 
 mod cdp;
+mod ego;
 mod tree;
 
 #[cfg(test)]
@@ -475,10 +476,13 @@ pub struct Drive {
     /// What the person had written when they got the browser. The agent has it
     /// again once they have written more.
     pub with_person: Option<(Uuid, usize)>,
+    /// The task space in ego lite that holds the tabs of this session. It
+    /// keeps its name when the session gets another.
+    space: String,
     /// The tab in use.
     tab: Option<String>,
     /// The tabs the agent opened. The others are the person's: it reads them,
-    /// but closes none and leads none elsewhere.
+    /// but closes none and leads none elsewhere. ego knows its own itself.
     own: HashSet<String>,
 }
 
@@ -488,8 +492,17 @@ pub struct Drive {
 pub struct Drives(Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<Drive>>>>);
 
 impl Drives {
-    pub fn of(&self, session: Uuid) -> Arc<tokio::sync::Mutex<Drive>> {
-        self.0.lock().unwrap().entry(session).or_default().clone()
+    pub fn of(&self, state: &AppState, session: Uuid) -> Arc<tokio::sync::Mutex<Drive>> {
+        let name = state.sessions.summary(session).map(|session| session.name);
+        let new = || {
+            let space = format!("{} · Sniper", name.unwrap_or_default());
+            Arc::new(tokio::sync::Mutex::new(Drive {
+                space,
+                ..Drive::default()
+            }))
+        };
+        let mut drives = self.0.lock().unwrap();
+        drives.entry(session).or_insert_with(new).clone()
     }
 
     pub fn forget(&self, session: Uuid) {
@@ -585,6 +598,7 @@ pub struct Outcome {
 pub async fn go(control: &Control, drive: &mut Drive, round: Round<'_>) -> Result<Outcome, String> {
     match control {
         Control::Cdp { endpoint } => cdp::go(endpoint, drive, round).await,
+        Control::EgoCli { server_name, .. } => ego::go(server_name, drive, round).await,
         _ => Err("This browser cannot be used from here.".to_string()),
     }
 }

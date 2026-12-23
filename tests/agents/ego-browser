@@ -1,0 +1,133 @@
+#!/usr/bin/env node
+// Plays ego lite's command. It runs the script from stdin on task spaces that it
+// keeps in a file named after the server, and writes down there what was called.
+// The functions are those of ego's own guide.
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const [server, runtime] = process.argv.slice(2);
+if (runtime !== "nodejs") throw new Error("only nodejs is played");
+const file = path.join(os.tmpdir(), server.replace("--ego-server-name=", "") + ".json");
+const state = JSON.parse(fs.readFileSync(file, "utf8"));
+const calls = (state.calls ??= []);
+const keep = () => fs.writeFileSync(file, JSON.stringify(state));
+
+const SNAPSHOT = `- heading "Shop"
+- button "Sign in" [ref=21]
+- textbox "Name" [ref=22]
+- combobox "Country" [ref=23]`;
+
+function pageOf(tab) {
+  const called = (name, ...given) => void calls.push([`${tab.label}.${name}`, ...given]);
+  const lead = (url) => {
+    tab.url = url;
+    tab.document = String(Number(tab.document) + 1);
+  };
+  return {
+    targetId: tab.targetId,
+    label: tab.label,
+    url: async () => tab.url,
+    title: async () => `Title of ${tab.label}`,
+    async goto(url) {
+      called("goto", url);
+      lead(url);
+      if (!state.dies) return;
+      keep();
+      process.exit(1);
+    },
+    reload: async () => called("reload"),
+    async click(target) {
+      called("click", target);
+      const { dialog, leads, popup } = state.click ?? {};
+      if (leads) lead(leads);
+      if (!popup) return { popups: [], dialog };
+      const label = add(tab.space, popup, "p1").label;
+      return { popups: [{ label, targetId: `T-${label}` }] };
+    },
+    fill: async (target, text) => called("fill", target, text),
+    selectOption: async (target, value) => called("selectOption", target, value),
+    press: async (target, key) => called("press", target, key),
+    hover: async (target) => called("hover", target),
+    acceptDialog: async () => called("acceptDialog"),
+    dismissDialog: async () => called("dismissDialog"),
+    waitForLoadState: async () => {},
+    keyboard: { press: async (key) => void calls.push(["keyboard.press", key]) },
+    async evaluate(run) {
+      const text = String(run);
+      if (text.includes("timeOrigin")) return tab.document;
+      if (text.includes("MutationObserver")) return true;
+      throw new Error("not played");
+    },
+    snapshot: async ({ scope }) => (scope === "full_page" ? SNAPSHOT : ""),
+    async close() {
+      const { tabs } = tab.space;
+      tabs.splice(tabs.indexOf(tab), 1);
+    },
+  };
+}
+
+function add(space, url, openedBy) {
+  space.last = (space.last ?? 0) + 1;
+  const label = `p${space.last}`;
+  const tab = { label, targetId: `T-${label}`, url, title: label, openedBy, document: "1" };
+  space.tabs.push(tab);
+  Object.defineProperty(tab, "space", { value: space });
+  return tab;
+}
+
+function taskOf(space, taken) {
+  for (const tab of space.tabs) Object.defineProperty(tab, "space", { value: space });
+  return {
+    name: space.name,
+    tabs: async () => space.tabs.map((tab) => ({ ...tab, page: pageOf(tab) })),
+    page: (label) => pageOf(space.tabs.find((tab) => tab.label === label)),
+    newPage: async () => pageOf(add(space, "about:blank", "agent")),
+    userPage() {
+      if (!taken) throw new Error("the person did not have it");
+      return pageOf(space.tabs[0]);
+    },
+    async handOff() {
+      space.ownership = "agentDelegatedToUser";
+    },
+  };
+}
+
+const get = (name, how) => async (wanted) => {
+  calls.push([name, wanted]);
+  const space = state.spaces.find((space) => space.name === wanted);
+  how(space?.ownership);
+  space.ownership = "agent";
+  return taskOf(space, name !== "useTaskSpace");
+};
+const only = (...allowed) => (ownership) => {
+  if (!allowed.includes(ownership)) throw new Error(`it is ${ownership}`);
+};
+const api = {
+  listTaskSpaces: async () => state.spaces.map(({ name, ownership }) => ({ name, ownership })),
+  createTaskSpace: async (name) => {
+    calls.push(["createTaskSpace", name]);
+    const space = { name, ownership: "agent", tabs: [] };
+    state.spaces.push(space);
+    add(space, "about:blank", "agent");
+    return taskOf(space);
+  },
+  useTaskSpace: get("useTaskSpace", only("agent")),
+  claimTaskSpace: get("claimTaskSpace", only("user")),
+  takeOverTaskSpace: get("takeOverTaskSpace", only("agentDelegatedToUser")),
+};
+if (state.old) delete api.createTaskSpace;
+
+(async () => {
+  if (state.silent) {
+    state.silent -= 1;
+    keep();
+    console.error("no server of this name");
+    process.exit(1);
+  }
+  const script = fs.readFileSync(0, "utf8");
+  const AsyncFunction = (async () => {}).constructor;
+  await new AsyncFunction(...Object.keys(api), script)(...Object.values(api));
+  keep();
+  console.log('[1 "Shop · Sniper" ready: p1 "Title"]');
+})();

@@ -1,0 +1,545 @@
+//! ego lite, through its own command. It keeps the agent's tabs in a task space
+//! of their own, beside the person's.
+
+use std::{path::Path, process::Stdio, time::Duration};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    time::{sleep, timeout, Instant},
+};
+use uuid::Uuid;
+
+use super::{
+    dialog_note, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED, NOT_THEIRS,
+    WITH_PERSON,
+};
+
+const SCRIPT: &str = include_str!("ego.js");
+/// How long a round may take in all.
+const ROUND: Duration = Duration::from_secs(120);
+/// How long ego may take to listen after Sniper opened it.
+const STARTS: Duration = Duration::from_secs(25);
+
+const NO_ANSWER: &str = "ego lite does not answer. Ask the person to look at it.";
+const BROKE: &str = "ego lite broke off in the middle. Read the page to see how far it came.";
+
+pub async fn go(server: &str, drive: &mut Drive, round: Round<'_>) -> Result<Outcome, String> {
+    let command = super::super::command_found("ego-browser").ok_or(
+        "The command that drives ego lite is not there. Ask the person to finish the setup that \
+         ego lite begins with.",
+    )?;
+    run(&command, server, drive, round).await
+}
+
+/// What the script says when it comes to its end.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Answer {
+    /// Why no step was begun.
+    stopped: Option<String>,
+    done: usize,
+    failed: Option<Failed>,
+    notes: Vec<String>,
+    dialogs: Vec<Dialog>,
+    page: Option<Read>,
+    /// Why the page could not be read.
+    unread: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Failed {
+    WentOn { went_on: String },
+    Text(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct Dialog {
+    kind: String,
+    said: String,
+    ok: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Read {
+    document: String,
+    text: String,
+    url: String,
+    title: String,
+    tabs: Vec<ReadTab>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ReadTab {
+    id: String,
+    title: String,
+    url: String,
+    current: bool,
+}
+
+async fn run(
+    command: &Path,
+    server: &str,
+    drive: &mut Drive,
+    round: Round<'_>,
+) -> Result<Outcome, String> {
+    let page = drive.page.as_ref();
+    let wanted = match round.tab {
+        None => None,
+        Some(number) => {
+            let tab = page.and_then(|page| page.tab(number));
+            let tab = tab.ok_or(format!("There is no tab {number} in the last answer."))?;
+            Some(tab.id.clone())
+        }
+    };
+    // Unknown to the pages, which could have a line of theirs printed.
+    let mark = format!("sniper-{} ", Uuid::new_v4().simple());
+    let given = json!({
+        "mark": mark,
+        "space": drive.space,
+        "creates": matches!(round.steps.first(), Some(Step::Goto { .. })),
+        "takes": round.take,
+        "tab": wanted.as_ref().or(drive.tab.as_ref()),
+        "wants": wanted,
+        "tabs": page.iter().flat_map(|page| &page.tabs)
+            .map(|tab| (tab.number.to_string(), Value::from(&*tab.id)))
+            .collect::<serde_json::Map<_, _>>(),
+        "document": page.map(|page| &page.document),
+        "origins": round.origins,
+        "steps": round.steps,
+        "changed": CHANGED,
+        "not_theirs": NOT_THEIRS,
+    });
+    let script = script(&given);
+    let until = Instant::now() + if round.opened { STARTS } else { Duration::ZERO };
+    let answer = loop {
+        let answer = ask(command, server, &script, &mark).await?;
+        let begun = answer
+            .as_ref()
+            .filter(|it| it.stopped.as_deref() != Some("not_ready"));
+        if begun.is_some() || Instant::now() >= until {
+            break answer.ok_or(NO_ANSWER)?;
+        }
+        sleep(Duration::from_secs(1)).await;
+    };
+    outcome(answer, drive, round)
+}
+
+/// The script with the data in its place.
+fn script(given: &Value) -> String {
+    SCRIPT.replacen("\"GIVEN\"", &literal(given), 1)
+}
+
+/// JSON that is also a literal of JavaScript, wherever the script is put.
+fn literal(value: &Value) -> String {
+    let json = value.to_string();
+    json.replace('<', "\\u003c")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Runs the script. Nothing when it did not come to its steps, as while ego
+/// starts.
+async fn ask(
+    command: &Path,
+    server: &str,
+    script: &str,
+    mark: &str,
+) -> Result<Option<Answer>, String> {
+    let work = async {
+        let mut child = Command::new(command)
+            .arg(format!("--ego-server-name={server}"))
+            .arg("nodejs")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        // Not as an argument: other users of this machine read those.
+        if let Some(mut stdin) = child.stdin.take() {
+            // One that ends at once reads nothing of it.
+            let _ = stdin.write_all(script.as_bytes()).await;
+        }
+        child.wait_with_output().await
+    };
+    let slow = "ego lite took too long. Read the page to see how far it came.";
+    let Ok(output) = timeout(ROUND, work).await.map_err(|_| slow)? else {
+        return Ok(None);
+    };
+    // ego's own lines are around those of the script.
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let mut lines = printed.lines().filter_map(|line| line.strip_prefix(mark));
+    let Some(last) = lines.next_back() else {
+        return Ok(None);
+    };
+    let answer = serde_json::from_str(last);
+    answer.map(Some).map_err(|_| BROKE.to_string())
+}
+
+fn outcome(answer: Answer, drive: &mut Drive, round: Round<'_>) -> Result<Outcome, String> {
+    if let Some(stopped) = answer.stopped {
+        return match stopped.as_str() {
+            "with_person" => Ok(Outcome {
+                failed: Some(WITH_PERSON.to_string()),
+                with_person: true,
+                ..Outcome::default()
+            }),
+            "old" => Err(
+                "This ego lite is older than Sniper needs. Ask the person to update it."
+                    .to_string(),
+            ),
+            "no_space" => {
+                Err("You have no page open in ego lite. Open one with browser_do.".to_string())
+            }
+            "closed" => Err("This tab is closed.".to_string()),
+            _ => Err(NO_ANSWER.to_string()),
+        };
+    }
+    let mut notes: Vec<String> = Vec::new();
+    for dialog in &answer.dialogs {
+        let said = tree::folded(&dialog.said);
+        notes.push(dialog_note(&dialog.kind, &said, dialog.ok));
+    }
+    notes.extend(answer.notes);
+    let with_person =
+        answer.done == round.steps.len() && matches!(round.steps.last(), Some(Step::HandOver));
+    drive.tab = None;
+    drive.page = match answer.page {
+        _ if with_person => None,
+        Some(read) => {
+            let tabs: Vec<Tab> = read
+                .tabs
+                .into_iter()
+                .enumerate()
+                .map(|(at, tab)| Tab {
+                    number: at + 1,
+                    title: tree::folded(&tab.title),
+                    url: tab.url,
+                    current: tab.current,
+                    id: tab.id,
+                })
+                .collect();
+            drive.tab = tabs
+                .iter()
+                .find(|tab| tab.current)
+                .map(|tab| tab.id.clone());
+            Some(Page {
+                url: read.url,
+                title: tree::folded(&read.title),
+                text: read.text,
+                tabs,
+                document: read.document,
+            })
+        }
+        None => {
+            let why = answer.unread.as_deref().unwrap_or(super::NO_TAB);
+            Some(Page::not_shown(why, Vec::new()))
+        }
+    };
+    Ok(Outcome {
+        done: answer.done,
+        failed: answer.failed.map(|failed| match failed {
+            Failed::WentOn { went_on: url } => went_on(&url),
+            Failed::Text(why) => tree::folded(&why),
+        }),
+        notes,
+        with_person,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_agent_wrote_stays_a_value_in_the_script() {
+        let text = "\"'`\\ ${1}\n\r</script>\u{2028}\u{2029}<!-- \"GIVEN\"";
+        let given = json!({ "steps": [{ "do": "type", "target": 7, "text": text }] });
+        let literal = literal(&given);
+        assert!(!literal.contains(['<', '\n', '\r', '\u{2028}', '\u{2029}']));
+        assert_eq!(serde_json::from_str::<Value>(&literal).unwrap(), given);
+        let whole = script(&given);
+        let (before, after) = SCRIPT.split_once("\"GIVEN\"").unwrap();
+        assert_eq!(whole, format!("{before}{literal}{after}"));
+    }
+
+    /// Plays `ego-browser`: it runs the script on spaces that it keeps in a
+    /// file, and writes down there what was called.
+    #[cfg(unix)]
+    struct Ego {
+        server: String,
+        kept: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Ego {
+        /// None where this machine has no node to run it.
+        fn new(spaces: Value) -> Option<Self> {
+            let node = std::process::Command::new("node").arg("--version").output();
+            if node.is_err() {
+                eprintln!("skipped: node is not installed");
+                return None;
+            }
+            let server = format!("sniper-test-{}", Uuid::new_v4());
+            let kept = std::env::temp_dir().join(format!("{server}.json"));
+            std::fs::write(&kept, json!({ "spaces": spaces }).to_string()).unwrap();
+            Some(Self { server, kept })
+        }
+
+        fn state(&self) -> Value {
+            serde_json::from_slice(&std::fs::read(&self.kept).unwrap()).unwrap()
+        }
+
+        fn change(&self, change: impl FnOnce(&mut Value)) {
+            let mut state = self.state();
+            change(&mut state);
+            state["calls"] = json!([]);
+            std::fs::write(&self.kept, state.to_string()).unwrap();
+        }
+
+        fn calls(&self) -> Vec<Value> {
+            let mut calls = self.state()["calls"].take();
+            calls.as_array_mut().map(std::mem::take).unwrap_or_default()
+        }
+
+        async fn round(&self, drive: &mut Drive, round: Round<'_>) -> Result<Outcome, String> {
+            drive.space = "Shop · Sniper".to_string();
+            let command = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agents/ego-browser");
+            run(&command, &self.server, drive, round).await
+        }
+
+        async fn does(&self, drive: &mut Drive, steps: &[Step]) -> Outcome {
+            let round = Round {
+                steps,
+                origins: &["https://shop.example.com".to_string()],
+                ..Round::default()
+            };
+            self.round(drive, round).await.unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Ego {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.kept);
+        }
+    }
+
+    #[cfg(unix)]
+    fn goto(url: &str) -> Step {
+        Step::Goto {
+            url: url.to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn click(accept: bool) -> Step {
+        Step::Click { target: 21, accept }
+    }
+
+    #[cfg(unix)]
+    const SHOP: &str = "https://shop.example.com/";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_is_opened_in_a_space_of_its_own_and_used() {
+        let Some(ego) = Ego::new(json!([{ "name": "Mine", "ownership": "user", "tabs": [] }]))
+        else {
+            return;
+        };
+        let mut drive = Drive::default();
+        let error = ego.round(&mut drive, Round::default()).await.unwrap_err();
+        assert!(error.contains("no page open"), "{error}");
+
+        let outcome = ego.does(&mut drive, &[goto(SHOP)]).await;
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(
+            ego.calls(),
+            [
+                json!(["createTaskSpace", "Shop · Sniper"]),
+                json!(["p1.goto", SHOP]),
+            ]
+        );
+        let page = drive.page.clone().unwrap();
+        assert_eq!((&*page.url, page.tabs.len()), (SHOP, 1));
+        let marked = page.marked(21).unwrap();
+        assert_eq!((&*marked.role, &*marked.name), ("button", "Sign in"));
+
+        ego.change(|_| {});
+        let text = "a\"'`\\</script>\n${1}\u{2028}";
+        let steps = [
+            Step::Type {
+                target: 22,
+                text: text.to_string(),
+            },
+            Step::Press {
+                key: "Enter",
+                target: None,
+                accept: false,
+            },
+            Step::Select {
+                target: 23,
+                text: "KR".to_string(),
+            },
+            click(false),
+        ];
+        let outcome = ego.does(&mut drive, &steps).await;
+        assert_eq!((outcome.done, outcome.failed), (4, None));
+        assert_eq!(
+            ego.calls(),
+            [
+                json!(["useTaskSpace", "Shop · Sniper"]),
+                json!(["p1.fill", "@22", text]),
+                json!(["keyboard.press", "Enter"]),
+                json!(["p1.selectOption", "@23", "KR"]),
+                json!(["p1.click", "@21"]),
+            ]
+        );
+        // The person's own space is as it was.
+        assert_eq!(ego.state()["spaces"][0]["name"], "Mine");
+        assert_eq!(ego.state()["spaces"][0]["ownership"], "user");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_round_in_ego_stops_where_the_page_is_another_one() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        ego.does(&mut drive, &[goto(SHOP)]).await;
+        ego.change(|state| state["spaces"][0]["tabs"][0]["document"] = json!("other"));
+        let outcome = ego.does(&mut drive, &[click(false)]).await;
+        assert_eq!(
+            (outcome.done, outcome.failed.as_deref()),
+            (0, Some(CHANGED))
+        );
+
+        ego.change(|state| state["click"] = json!({ "leads": "https://pay.example.com/a" }));
+        let outcome = ego.does(&mut drive, &[click(false), Step::Reload]).await;
+        let why = "The page went on to https://pay.example.com. Look at it, then go on.";
+        assert_eq!((outcome.done, outcome.failed.as_deref()), (1, Some(why)));
+        assert_eq!(drive.page.unwrap().url, "https://pay.example.com/a");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dialogs_and_new_tabs_of_ego_are_told() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        ego.does(&mut drive, &[goto(SHOP)]).await;
+        let asks = json!({ "dialog": { "type": "confirm", "message": "Delete it?" } });
+        ego.change(|state| state["click"] = asks);
+        for (accept, call, note) in [
+            (
+                false,
+                "p1.dismissDialog",
+                "The page asked “Delete it?”: Cancel. `accept` answers OK.",
+            ),
+            (true, "p1.acceptDialog", "The page asked “Delete it?”: OK."),
+        ] {
+            let outcome = ego.does(&mut drive, &[click(accept)]).await;
+            assert_eq!(outcome.notes, [note]);
+            assert_eq!(ego.calls().last(), Some(&json!([call])));
+        }
+
+        ego.change(|state| state["click"] = json!({ "popup": "https://shop.example.com/help" }));
+        let outcome = ego.does(&mut drive, &[click(false)]).await;
+        assert_eq!(outcome.notes, ["It opened in a new tab."]);
+        let page = drive.page.clone().unwrap();
+        assert_eq!(page.url, "https://shop.example.com/help");
+        assert!(page.tabs[1].current);
+
+        // The agent's own tab is closed, and one of the person's is not.
+        ego.change(|state| {
+            state["spaces"][0]["tabs"][0]["openedBy"] = json!("unknown");
+        });
+        let steps = [Step::Close, Step::Tab { number: 1 }, Step::Close];
+        let outcome = ego.does(&mut drive, &steps).await;
+        assert_eq!(
+            (outcome.done, outcome.failed.as_deref()),
+            (2, Some(NOT_THEIRS))
+        );
+        // It leads that one nowhere either.
+        ego.does(&mut drive, &[goto(SHOP)]).await;
+        let urls = ego.state()["spaces"][0]["tabs"].clone();
+        assert_eq!(urls.as_array().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_space_that_the_person_has_is_taken_back_only_when_told() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        ego.does(&mut drive, &[goto(SHOP)]).await;
+        let outcome = ego.does(&mut drive, &[Step::HandOver]).await;
+        assert!(outcome.with_person && drive.page.is_none());
+        for (ownership, takes) in [
+            ("agentDelegatedToUser", "takeOverTaskSpace"),
+            ("user", "claimTaskSpace"),
+            // The person gave it back in ego.
+            ("agent", "useTaskSpace"),
+        ] {
+            ego.change(|state| state["spaces"][0]["ownership"] = json!(ownership));
+            if ownership != "agent" {
+                let outcome = ego.does(&mut drive, &[]).await;
+                assert!(outcome.with_person);
+                assert_eq!(outcome.failed.as_deref(), Some(WITH_PERSON));
+                assert!(ego.calls().is_empty());
+            }
+            let round = Round {
+                take: true,
+                ..Round::default()
+            };
+            let outcome = ego.round(&mut drive, round).await.unwrap();
+            assert!(!outcome.with_person);
+            assert_eq!(ego.calls(), [json!([takes, "Shop · Sniper"])]);
+            assert_eq!(drive.page.as_ref().unwrap().url, SHOP);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ego_that_is_too_old_or_silent_is_said() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        ego.change(|state| state["old"] = json!(true));
+        let error = ego.round(&mut drive, Round::default()).await.unwrap_err();
+        assert!(error.contains("older than Sniper needs"), "{error}");
+        ego.change(|state| *state = json!({ "spaces": [], "silent": 1 }));
+        let error = ego.round(&mut drive, Round::default()).await.unwrap_err();
+        assert_eq!(error, NO_ANSWER);
+        // What broke off in the middle is not done a second time.
+        ego.change(|state| state["dies"] = json!(true));
+        let round = Round {
+            steps: &[goto(SHOP)],
+            origins: &["https://shop.example.com".to_string()],
+            opened: true,
+            ..Round::default()
+        };
+        assert_eq!(ego.round(&mut drive, round).await, Err(BROKE.to_string()));
+        let called = ego.calls().iter().filter(|it| it[0] == "p1.goto").count();
+        assert_eq!(called, 1);
+        ego.change(|state| *state = json!({ "spaces": [] }));
+        // One that Sniper opened just now is still starting.
+        ego.change(|state| state["silent"] = json!(1));
+        let round = Round {
+            steps: &[goto(SHOP)],
+            origins: &["https://shop.example.com".to_string()],
+            opened: true,
+            ..Round::default()
+        };
+        assert_eq!(ego.round(&mut drive, round).await.unwrap().done, 1);
+    }
+}
