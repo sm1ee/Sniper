@@ -3336,6 +3336,7 @@ struct WebSocketListArgs {
     session_id: Option<Uuid>,
     #[arg(long)]
     query: Option<String>,
+    /// How many connections; 5000 unless given. `--page` says whether there are more.
     #[arg(long, value_parser = parse_nonzero_usize)]
     limit: Option<usize>,
     #[arg(long)]
