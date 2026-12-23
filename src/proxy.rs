@@ -6999,10 +6999,21 @@ async fn stream_upstream_response_body(
 
     Body::from_stream(async_stream::stream! {
         while let Some(chunk) = rx.recv().await {
+            if chunk.is_err() {
+                tokio::time::sleep(CUT_OFF_GRACE).await;
+            }
             yield chunk;
         }
     })
 }
+
+/// How long a client has to take what came of a body before its connection
+/// ends. hyper throws away what it has not written yet when a body fails, so
+/// a short answer that broke off arrived as nothing at all.
+///
+/// shortcut: a client slower than this still loses up to the 400 KB that hyper
+/// holds; have its socket say what it wrote if one is met.
+const CUT_OFF_GRACE: Duration = Duration::from_millis(500);
 
 /// An HTTP/1.x response with neither Content-Length nor Transfer-Encoding is
 /// delimited by the connection closing (RFC 9112 §6.3), so EOF *is* the end of
