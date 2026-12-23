@@ -248,9 +248,13 @@
 
     // Whether the last turn put a request on the wire.
     function hasSent() {
-      const kinds = [...items.values()].map(({ item }) => item);
-      return kinds.slice(kinds.findLastIndex((item) => item.kind === "you") + 1)
-        .some((item) => item.kind === "step" && item.record_id && item.tab_id);
+      // Not findLastIndex: the first WebKit of macOS 12 is without it.
+      let sent = false;
+      for (const { item } of items.values()) {
+        if (item.kind === "you") sent = false;
+        else if (item.kind === "step" && item.record_id && item.tab_id) sent = true;
+      }
+      return sent;
     }
 
     // Everything around what was said.
