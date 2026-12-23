@@ -9143,6 +9143,9 @@ async function pollAuxiliaryData() {
     tasks.push(loadHistoryRetentionSettings());
   }
 
+  // A session that did not receive was refused its setting. Ask afresh once it does.
+  if (state.upstreamPeerSettings?.refused && !state.upstreamPeerSettings.dirty
+    && sessionFeed(currentSessionId()).kind !== "none") state.upstreamPeerSettings = null;
   if (state.activeTool === "proxy" && state.activeProxyTab === "proxy-settings"
     && !state.upstreamPeerSettings?.loading && !state.upstreamPeerSettings?.saving
     && !state.upstreamPeerSettings?.uncertain && !state.upstreamPeerSettings?.writeConflict
@@ -17574,6 +17577,7 @@ async function loadUpstreamPeerSettings() {
     if (response.status === 409 && ownsRead()) {
       settings.conflict = true;
       settings.writeConflict = true;
+      settings.refused = true;
     }
     await requireOkResponse(response, "Failed to check the upstream socket peer setting.");
     const snapshot = validateUpstreamPeerSnapshot(await response.json(), settings.sessionId);

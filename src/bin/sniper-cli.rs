@@ -120,7 +120,7 @@ struct SessionLimitArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct RequiredSessionIdArgs {
-    /// Explicit current active session UUID; this command never switches sessions.
+    /// Explicit session UUID; this command never switches sessions.
     #[arg(long)]
     session_id: Uuid,
 }
@@ -2213,7 +2213,7 @@ impl CreateSessionArgs {
 
 #[derive(Subcommand, Debug)]
 enum HistoryCommand {
-    /// Inspect or explicitly enable future observed socket peer capture for the active session.
+    /// Inspect or explicitly enable future observed socket peer capture for a session that receives traffic now.
     UpstreamPeer {
         #[command(subcommand)]
         command: UpstreamPeerCommand,
@@ -2241,9 +2241,9 @@ enum HistoryCommand {
 
 #[derive(Subcommand, Debug)]
 enum UpstreamPeerCommand {
-    /// Read saved configuration and effective status; requires the current active session.
+    /// Read saved configuration and effective status of a session that receives traffic now: the active one, or one with its own port open.
     Get(RequiredSessionIdArgs),
-    /// Save the active session switch. Off is the default and does not erase observations.
+    /// Save the switch of a session that receives traffic now. Off is the default and does not erase observations.
     #[command(
         after_help = "Requires --yes. Applies only to eligible future ordinary captured HTTP(S) responses; eligible in-flight work may finish after Off. Socket peers may be proxies or shared endpoints, not origin ownership. Observations persist in session files, exports and full-record JSON. No probes, backfill, Replay, WebSocket, CONNECT, TLS details or rendered-resource capture."
     )]
@@ -2261,7 +2261,7 @@ impl UpstreamPeerCommand {
 
 #[derive(Args, Debug, Serialize)]
 struct UpstreamPeerSetArgs {
-    /// Explicit current active session UUID; this command never switches sessions.
+    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused.
     #[arg(long)]
     session_id: Uuid,
     /// Enable or disable future socket peer capture. Off does not erase retained observations.
@@ -4668,8 +4668,8 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.list", "capture http list", "List captured HTTP transactions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
         ("capture.http.get", "capture http get --id <uuid>", "Get one captured HTTP transaction.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.search", "capture http search --value <text>", "Find a literal value in captured URLs, headers and bodies. Check `complete` before treating no matches as absence.", Read, false, &["value"], vec![json!({"value":"access_token","side":["response-body"]})]);
-        ("capture.http.upstream_peer.get", "capture http upstream-peer get --session-id <uuid>", "Read default-Off observed socket peer configuration and effective status for the current active session only; no activation, upstream requests or traffic reads.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
-        ("capture.http.upstream_peer.set", "capture http upstream-peer set --session-id <uuid> --enabled <true|false>", "Explicitly save the active session's future observed socket peer switch. Requires --yes. One pinned configuration GET then one compare-and-swap POST; no retry or backfill. Retained observations remain in session files, exports and full-record JSON after Off. A socket peer may be a proxy or shared endpoint, not origin ownership.", Write, true, &["session_id", "enabled"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":true}), json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":false})]);
+        ("capture.http.upstream_peer.get", "capture http upstream-peer get --session-id <uuid>", "Read default-Off observed socket peer configuration and effective status of a session that receives traffic now (the active one, or one with its own port open); no activation, upstream requests or traffic reads.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.http.upstream_peer.set", "capture http upstream-peer set --session-id <uuid> --enabled <true|false>", "Explicitly save the future observed socket peer switch of a session that receives traffic now (the active one, or one with its own port open). Requires --yes. One pinned configuration GET then one compare-and-swap POST; no retry or backfill. Retained observations remain in session files, exports and full-record JSON after Off. A socket peer may be a proxy or shared endpoint, not origin ownership.", Write, true, &["session_id", "enabled"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":true}), json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":false})]);
         ("capture.http.retention.get", "capture http retention get [--session-id <uuid>]", "Read one session's saved HTTP retention policy and cleanup status without changing it. Off is the default.", Read, false, &[], vec![json!({}), json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.retention.set", "capture http retention set [--session-id <uuid>] (--off|--max-entries <integer>)", "Explicitly save Off or a keep-newest total-history target. Cleanup permanently deletes oldest unprotected rows; durable saved HTTP tab source originals and in-progress rows are protected, so totals may exceed the target. Requires --yes.", Write, true, &[], vec![json!({"off":true}), json!({"max_entries":10000})]);
         ("capture.http.select", "capture http select --session-id <uuid> [--id <uuid>|filters]", "Preview exactly which saved HTTP records match IDs or nonempty metadata filters. Returns count, IDs and a session-bound selection_token; writes nothing.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","host":"example.com"})]);
@@ -8562,9 +8562,9 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
         command.operation_name(),
         "capture.http.upstream_peer.get" | "capture.http.upstream_peer.set"
     ) {
-        notes.push("Dry-run is fully offline. The explicit session must already be active; execution never switches or activates it. Discovery and settings reads do not inspect traffic or contact upstream services.");
+        notes.push("Dry-run is fully offline. The explicit session must already receive traffic, as the active one or on its own open port; execution never switches or activates it. Discovery and settings reads do not inspect traffic or contact upstream services.");
         if command.operation_name().ends_with(".set") {
-            notes.push("Execution performs one session-fenced configuration GET and one token-bound POST with expected_active_session_id. No redirects, automatic retry or uncertain-write readback. Inspect the same session's settings deliberately after an uncertain outcome.");
+            notes.push("Execution performs one session-fenced configuration GET and one token-bound POST. No redirects, automatic retry or uncertain-write readback. Inspect the same session's settings deliberately after an uncertain outcome.");
         }
         notes.push("Default Off. Eligibility is frozen before an ordinary captured HTTP(S) request's first send; eligible in-flight responses may finish after Off. No backfill, probes, Replay, WebSocket, CONNECT, rendered resources or TLS/DNS details. Observations persist in session files, exports and full-record JSON; Off does not erase them. A proxy, CDN or shared socket peer does not prove origin ownership or a backend chain.");
     }
@@ -15268,7 +15268,7 @@ fn upstream_peer_input_schema(operation: &str) -> Option<Value> {
     }
     let mut session_id = legacy_uuid_input_schema(
         false,
-        "Explicit current active session UUID. Never loads or activates a session.",
+        "UUID of a session that receives traffic now: the active one, or one with its own port open. Never loads or activates a session.",
     );
     let hyphenated = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
     session_id["pattern"] = json!(format!(
@@ -15324,10 +15324,11 @@ fn upstream_peer_from_input(operation: &str, input: &Value) -> Result<UpstreamPe
 }
 
 fn upstream_peer_path(session_id: Uuid) -> String {
+    // No expected active session: one with its own port need not be active.
     session_query_path_with_expected_active(
         "/api/transactions/upstream-peer-settings",
         Some(session_id),
-        Some(session_id),
+        None,
     )
 }
 
@@ -19669,7 +19670,7 @@ fn cli_error_payload(operation: &str, error: &anyhow::Error) -> CliErrorPayload 
         return CliErrorPayload {
             code: peer.code,
             message: peer.message.to_owned(),
-            hint: Some("Deliberately inspect capture http upstream-peer get --session-id <the same active session UUID> before another write; never automatically retry or switch sessions."),
+            hint: Some("Deliberately inspect capture http upstream-peer get --session-id <the same session UUID> before another write; never automatically retry or switch sessions."),
             retryable: false,
             details: json!({"session_id":peer.session_id,"outcome":peer.outcome,"status":peer.status}),
             exit_code: if peer.status.is_some_and(|status| status >= 500) { 6 } else { 5 },

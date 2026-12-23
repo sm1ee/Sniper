@@ -5489,7 +5489,7 @@ fn upstream_peer_settings_session_conflict() -> Response {
     upstream_peer_settings_error(
         StatusCode::CONFLICT,
         "UPSTREAM_PEER_SESSION_CHANGED",
-        "Observed socket peers are recorded for the session the proxy listener records into.",
+        "This setting can be read and changed while its session receives traffic: from the proxy, or on an open port of its own.",
     )
 }
 
@@ -5498,18 +5498,20 @@ async fn pin_upstream_peer_settings_session(
     query: &UpstreamPeerSettingsQuery,
 ) -> std::result::Result<Arc<SessionContext>, Response> {
     // Never resolve an inactive saved context: even a Check must be bounded and
-    // must not hydrate retained history or activate background work.
-    let session = state.active_session_for_read().await;
-    if query.session_id.is_some_and(|id| id != session.id())
-        || query
-            .expected_active_session_id
-            .is_some_and(|id| id != session.id())
-        || state.sessions.active_session_id() != session.id()
-        || !state.sessions.contains_session(session.id())
-    {
-        return Err(upstream_peer_settings_session_conflict());
+    // must not hydrate retained history or activate background work. A session
+    // with an open port is loaded, and records peers as the active one does.
+    let session = match query.session_id {
+        Some(id) => resolve_live_service_map_session(state, id).await,
+        None => Some(state.active_session_for_read().await),
+    };
+    match session {
+        Some(session)
+            if upstream_peer_settings_context_is_current(state, &session, query).await =>
+        {
+            Ok(session)
+        }
+        _ => Err(upstream_peer_settings_session_conflict()),
     }
-    Ok(session)
 }
 
 async fn upstream_peer_settings_context_is_current(
@@ -5517,13 +5519,13 @@ async fn upstream_peer_settings_context_is_current(
     session: &Arc<SessionContext>,
     query: &UpstreamPeerSettingsQuery,
 ) -> bool {
-    let current = state.active_session_for_read().await;
-    Arc::ptr_eq(&current, session)
-        && state.sessions.active_session_id() == session.id()
-        && state.sessions.contains_session(session.id())
-        && query
-            .expected_active_session_id
-            .is_none_or(|id| id == session.id())
+    service_map_live_session_still_valid(state, session).await
+        && expected_active_session_conflict_response(
+            state,
+            query.expected_active_session_id,
+            Some(session.id()),
+        )
+        .is_none()
 }
 
 async fn get_upstream_peer_settings(
@@ -29902,6 +29904,53 @@ mod tests {
         assert!(!active.upstream_peer_capture_eligible().await);
         drop(active);
         drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    // A session records peers from its own port too, so its switch is read and
+    // written while that port is open, by the context the port records into.
+    #[tokio::test]
+    async fn peer_settings_of_a_session_with_its_own_port_are_read_and_written() {
+        let (state, path) = test_state("peer-settings-own-port");
+        let id = state
+            .create_inactive_session(Some("Own port".into()))
+            .await
+            .unwrap()
+            .id;
+        state.open_session_port(id).await.unwrap();
+        let session = state.session_port_context(id).unwrap();
+        let uri = format!("/api/transactions/upstream-peer-settings?session_id={id}");
+
+        let read = peer_settings_request(state.clone(), "GET", &uri, None).await;
+        assert_eq!(read.status(), StatusCode::OK);
+        let read: crate::upstream_peer_settings::UpstreamPeerSettingsSnapshot =
+            response_json(read).await;
+        assert_eq!((read.session_id, read.enabled), (id, false));
+        let body = serde_json::json!({"enabled":true,"expected_config_token":read.config_token})
+            .to_string();
+        let saved = peer_settings_request(state.clone(), "POST", &uri, Some(&body)).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert!(session.upstream_peer_capture_eligible().await);
+        let active = state.active_session_for_read().await;
+        assert!(!active.upstream_peer_capture_eligible().await);
+
+        // A caller that expects this session to be the proxy's is still told.
+        let guarded = format!("{uri}&expected_active_session_id={id}");
+        assert_eq!(
+            peer_settings_request(state.clone(), "GET", &guarded, None)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        state.close_session_port(id).await.unwrap();
+        assert_eq!(
+            peer_settings_request(state.clone(), "GET", &uri, None)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        drop((session, active, state));
         let _ = std::fs::remove_dir_all(path);
     }
 

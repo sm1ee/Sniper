@@ -134,7 +134,7 @@ Run these only when the user asks. Each takes `--session-id <active-session-uuid
 
 ### Socket peer capture
 
-`capture http upstream-peer get --session-id <active-uuid>` reads the setting, and `capture http upstream-peer set --session-id <active-uuid> --enabled true|false --yes` saves it (`capture.http.upstream_peer.get` / `capture.http.upstream_peer.set`). It is Off by default and applies to the active session only.
+`capture http upstream-peer get --session-id <uuid>` reads the setting, and `capture http upstream-peer set --session-id <uuid> --enabled true|false --yes` saves it (`capture.http.upstream_peer.get` / `capture.http.upstream_peer.set`). It is Off by default. Name a session that receives traffic now: the active one, or one with its own port open.
 
 - It records ordinary HTTP(S) responses from then on: not Replay, WebSocket, CONNECT, rendered resources or TLS and DNS details, and nothing earlier. A request keeps the eligibility it had when first sent, so in-flight responses can still be recorded after Off.
 - After an uncertain save, read the same session before you save again.
