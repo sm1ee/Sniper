@@ -67,6 +67,11 @@ test("a chip says since when, and the empty list says it too", () => {
   f.context.renderHistory();
   assert.match(f.chip, /^Since \d\d:\d\d$/);
   assert.match(f.els.historyTableBody.innerHTML, /No matching requests since \d\d:\d\d\./);
+  // A text that is not found can still be in a body.
+  f.context.state.query = "access_token";
+  f.context.renderHistory();
+  assert.match(f.els.historyTableBody.innerHTML, /Not found in hosts, paths and headers\.[^]*data-search-bodies/);
+  f.context.state.query = "";
   f.context.setHistorySince("");
   f.context.renderHistory();
   assert.equal(f.chip, "");

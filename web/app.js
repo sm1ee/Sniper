@@ -15710,7 +15710,8 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
       ? "No loaded traffic matches yet. Older history is still loading."
       : "No loaded traffic matches yet. Older history will load as needed.";
   }
-  if (historySince()) return `No matching requests since ${historySinceTime()}.`;
+  // With a text to look for, what helps is where it was looked for.
+  if (historySince() && !state.query) return `No matching requests since ${historySinceTime()}.`;
   if (hiddenConnectCount > 0) {
     // Hidden CONNECT totals are filter-scoped; a loaded-row fallback is weaker
     // still. Only current exact counts can establish what the whole session holds.
