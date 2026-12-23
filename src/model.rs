@@ -610,6 +610,14 @@ pub const DECRYPTED_TCP_NOTE: &str =
     "TLS without HTTP inside: decrypted, relayed and recorded in TCP history.";
 
 impl TransactionRecord {
+    /// Whether a Fuzzer attack or a scan sent it: its path is a guess, and no
+    /// sign that the site has it.
+    pub(crate) fn is_a_guess(&self) -> bool {
+        self.notes.iter().any(|note| {
+            [FUZZER_NOTE, TEMPLATE_SCAN_NOTE, LEGACY_TEMPLATE_SCAN_NOTE].contains(&note.as_str())
+        })
+    }
+
     pub fn http(
         started_at: DateTime<Utc>,
         method: String,

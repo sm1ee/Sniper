@@ -277,6 +277,10 @@ differ only in an ID share one row under a template, carried as `path_group`
 128 hex digits mixing digits and letters. Both lists filter the loaded snapshot
 by method and path substring, case-sensitive, without new reads.
 
+A request that the Fuzzer or Active Scan sent counts for its origin and for no
+endpoint, here and in the OpenAPI document: its path is a guess. A path is
+listed once another request has used it.
+
 Opening an endpoint lists its parameters from its newest 200 rows: name, place
 (`query`, `form`, top-level `json` or `multipart`), row count, and up to three
 values as captured. A value over 80 characters is cut there and ends with an

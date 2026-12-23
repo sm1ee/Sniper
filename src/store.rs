@@ -3435,6 +3435,7 @@ impl TransactionStore {
                     let (path, query) = path_and_query(&record.path);
                     if !METHODS.contains(&method.as_str())
                         || !path.starts_with('/')
+                        || record.is_a_guess()
                         || !*same_origin
                             .entry((record.scheme.as_str(), record.host.as_str()))
                             .or_insert_with(|| {
@@ -8450,6 +8451,31 @@ pub(crate) mod tests {
                 "string",
                 "the GET rows have no body to read, so they take none of the budget"
             );
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn openapi_leaves_out_what_only_the_fuzzer_or_a_scan_tried() {
+            let mut rows = vec![
+                api_record(1, "GET", "/orders?page=1", "", 10),
+                api_record(2, "GET", "/orders?debug=1", "", 10),
+                api_record(3, "GET", "/admin1", "", 10),
+                api_record(4, "GET", "/.env", "", 10),
+            ];
+            rows[1].notes = vec![crate::model::FUZZER_NOTE.into()];
+            rows[2].notes = vec![crate::model::FUZZER_NOTE.into()];
+            rows[3].notes = vec![crate::model::TEMPLATE_SCAN_NOTE.into()];
+            let (store, dir) = fixture_store(&rows, true).await;
+            let document = store
+                .service_map_openapi(Uuid::new_v4(), "https://api.example.com")
+                .await
+                .unwrap();
+            let paths = document["paths"].as_object().unwrap();
+            assert_eq!(paths.keys().collect::<Vec<_>>(), ["/orders"]);
+            let parameters = paths["/orders"]["get"]["parameters"].as_array().unwrap();
+            assert_eq!(parameters.len(), 1, "{parameters:?}");
+            assert_eq!(parameters[0]["name"], "page");
             drop(store);
             fs::remove_dir_all(dir).unwrap();
         }
