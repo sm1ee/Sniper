@@ -512,7 +512,7 @@ pub struct Drive {
     pub with_person: Option<(Uuid, usize)>,
     /// The task space in ego lite that holds the tabs of this session. It
     /// keeps its name when the session gets another.
-    space: String,
+    pub(crate) space: String,
     /// The tab in use.
     tab: Option<String>,
     /// The one before it, where a page opened the tab in use.
@@ -531,7 +531,9 @@ impl Drives {
     pub fn of(&self, state: &AppState, session: Uuid) -> Arc<tokio::sync::Mutex<Drive>> {
         let name = state.sessions.summary(session).map(|session| session.name);
         let new = || {
-            let space = format!("{} · Sniper", name.unwrap_or_default());
+            // Sessions can have the same name, and one ego holds the spaces of all.
+            let id = &session.simple().to_string()[..4];
+            let space = format!("{} · Sniper {id}", name.unwrap_or_default());
             Arc::new(tokio::sync::Mutex::new(Drive {
                 space,
                 ..Drive::default()

@@ -13323,6 +13323,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sessions_of_one_name_have_spaces_of_their_own() {
+        let (state, data_dir) = test_state("sniper-route-agent-browser-names");
+        let mut spaces = Vec::new();
+        for _ in 0..2 {
+            let made = state.sessions.create_session(Some("Shop".into())).unwrap();
+            let drive = state.drives.of(&state, made.id);
+            spaces.push(drive.lock().await.space.clone());
+        }
+        assert!(spaces[0].starts_with("Shop · Sniper"), "{spaces:?}");
+        assert_ne!(spaces[0], spaces[1]);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn only_the_sessions_own_agent_reaches_its_browser() {
         let (it, shop) = agent_with_a_browser("sniper-route-agent-browser-own").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
