@@ -324,6 +324,64 @@ fn only_an_answer_for_nobody_looks_signed_out() {
             Some("https://shop.example.com/auth/callback?code=1"),
             false,
         ),
+        // An app that lives below such a word, and the page it signs in on.
+        (
+            "https://id.example.com/auth/admin",
+            302,
+            Some("/auth/admin/master/console/"),
+            false,
+        ),
+        (
+            "https://id.example.com/auth/admin/",
+            302,
+            Some("/auth/realms/master/protocol/openid-connect/auth"),
+            true,
+        ),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/auth/google"),
+            true,
+        ),
+        // Words that only have the letters.
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/catalog-index"),
+            false,
+        ),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/catalog_info/5"),
+            false,
+        ),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/blog-intro"),
+            false,
+        ),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/design-info"),
+            false,
+        ),
+        ("https://shop.example.com/me", 302, Some("/userlogin"), true),
+        ("https://shop.example.com/me", 302, Some("/log-in"), true),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/loginForm.do"),
+            true,
+        ),
+        (
+            "https://shop.example.com/me",
+            302,
+            Some("/member/doLogin"),
+            true,
+        ),
     ] {
         let got: Vec<_> = location.map(|it| ("Location", it)).into_iter().collect();
         let row = row(url, &[], status, &got);
@@ -693,6 +751,22 @@ async fn an_update_takes_the_newest_request_that_is_signed_in() {
     );
     assert_eq!(sign_ins.headers("user B", place).unwrap()[0].value, newer);
     assert_eq!(update().await.err().unwrap(), NOTHING_NEWER);
+
+    // An app can live below a word that a page to sign in on has too.
+    for (path, cookie) in [
+        ("/auth/admin/realms", "sid=1a2b3c4d5e6f7a8b9c0d"),
+        ("/sso/me", "sid=2b3c4d5e6f7a8b9c0d1e"),
+        ("/api/auth/me", "sid=3c4d5e6f7a8b9c0d1e2f"),
+        ("/catalog-index", "sid=4d5e6f7a8b9c0d1e2f3a"),
+    ] {
+        let url = format!("{place}{path}");
+        session
+            .store
+            .insert(row(&url, &[("Cookie", cookie)], 200, &[]))
+            .await;
+        update().await.expect(path);
+        assert_eq!(sign_ins.headers("user B", place).unwrap()[0].value, cookie);
+    }
 }
 
 #[tokio::test]

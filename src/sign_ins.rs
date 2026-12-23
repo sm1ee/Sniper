@@ -594,29 +594,51 @@ pub fn looks_signed_out(record: &TransactionRecord) -> bool {
     if host.is_some_and(|host| host.split('.').next().is_some_and(is_login_word)) {
         return true;
     }
-    // Not the page to sign in on itself, by its other address.
-    let trim = |path: &str| path.trim_end_matches('/').to_string();
-    signs_in_on(to.path()) && trim(to.path()) != trim(path_of(&record.path))
+    // A word at the same place in both is of the app that lives there, or of the
+    // page to sign in on itself.
+    let own: Vec<_> = path_of(&record.path).split('/').collect();
+    let mut words = to.path().split('/').enumerate();
+    !is_way_back(to.path())
+        && words.any(|(at, word)| is_login_word(word) && own.get(at) != Some(&word))
 }
 
 fn path_of(target: &str) -> &str {
     target.split(['?', '#']).next().unwrap_or_default()
 }
 
+/// Whether a path is of a page to sign in on. Whole apps live below `/auth` or
+/// `/sso`, so such a word counts at the end alone.
 fn signs_in_on(path: &str) -> bool {
-    path.split('/').any(is_login_word) && !path.split('/').any(|it| it == "callback")
+    let end = path.split('/').rfind(|word| !word.is_empty());
+    !is_way_back(path) && (path.split('/').any(says_login) || end.is_some_and(is_login_word))
+}
+
+fn is_way_back(path: &str) -> bool {
+    path.split('/').any(|word| word == "callback")
 }
 
 fn is_login_word(word: &str) -> bool {
-    let word = word.split('.').next().unwrap_or_default();
-    let word = word.to_ascii_lowercase().replace(['-', '_'], "");
-    ["login", "signin", "logon"]
-        .iter()
-        .any(|it| word.contains(it))
+    let plain = word.split('.').next().unwrap_or_default();
+    let plain = plain.to_ascii_lowercase().replace(['-', '_'], "");
+    says_login(word)
         || matches!(
-            word.as_str(),
+            plain.as_str(),
             "auth" | "authorize" | "authenticate" | "sso" | "saml" | "saml2"
         )
+}
+
+/// `userLogin.do` and `sign-in` do, and `catalog-index` does not.
+fn says_login(word: &str) -> bool {
+    let word = word.split('.').next().unwrap_or_default();
+    let word = word.to_ascii_lowercase();
+    let parts: Vec<_> = word.split(['-', '_']).collect();
+    let has = |part: &&str| {
+        ["login", "signin", "logon"]
+            .iter()
+            .any(|it| part.contains(it))
+    };
+    let is = |two: &[&str]| matches!(two, ["log" | "sign", "in" | "on"]);
+    parts.iter().any(has) || parts.windows(2).any(is)
 }
 
 /// Cookies that count visits or spread the load. They change while the person
