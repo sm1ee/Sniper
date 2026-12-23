@@ -71,6 +71,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     async save(tab) { calls.push(tab ? "save " + tab : "save"); },
     async copy(text) { if (refuse.copy) throw new Error(refuse.copy); calls.push("copy " + text); },
     fail: (error) => failures.push(error.message),
+    slideIn() {},
     menu: (anchor, sections) => menus.push(sections),
     pick: (anchor, programs, reread) => { picks.push(programs); app.reread = reread; },
     pointed: () => app.pointedAt,

@@ -304,7 +304,11 @@ function showToast(message, type = "success", durationMs = 2000) {
   container.appendChild(toast);
   setTimeout(() => {
     toast.style.opacity = "0";
-    setTimeout(() => toast.remove(), 300);
+    setTimeout(() => {
+      const play = trackMoves(container, ".toast", (box) => box);
+      toast.remove();
+      play();
+    }, 300);
   }, durationMs);
 }
 
@@ -1290,7 +1294,7 @@ function bindEvents() {
 
   sectionToggles.forEach((toggle) => {
     toggle.addEventListener("click", () => {
-      toggle.parentElement.classList.toggle("collapsed");
+      slideHeight(toggle.parentElement, () => toggle.parentElement.classList.toggle("collapsed"));
     });
   });
 
@@ -11018,11 +11022,17 @@ function renderSessionSidebar(changedIds = null) {
   const selection = focused?.classList?.contains("session-sidebar-rename")
     ? [focused.selectionStart, focused.selectionEnd] : null;
   if (editing) sessionRenameInput = null;
+  // A search draws the list for every letter: nothing should slide under it.
+  const play = query ? () => {} : trackMoves(list, ".session-sidebar-group-head, .session-sidebar-group-list > li", (box) => {
+    const { id, group, section } = box.querySelector(".session-sidebar-row, .session-sidebar-group-toggle")?.dataset || {};
+    return id ?? (group === undefined ? section && `section ${section}` : `group ${group}`);
+  });
   list.innerHTML = markup;
   if (!query && state.sessionSidebarScrollTop != null) {
     list.scrollTop = state.sessionSidebarScrollTop;
     state.sessionSidebarScrollTop = null;
   }
+  play();
   // A folded folder or a filter can hide the usual tab stop.
   if (!list.querySelector(".session-sidebar-row.active")) {
     const first = list.querySelector(".session-sidebar-row");
@@ -11909,6 +11919,8 @@ function placeMenuAt(anchor, menu) {
   const below = at.bottom + 4 + size.height <= window.innerHeight;
   menu.style.left = `${Math.max(4, Math.min(at.left, window.innerWidth - size.width - 4))}px`;
   menu.style.top = `${below ? at.bottom + 4 : Math.max(4, at.top - size.height - 4)}px`;
+  // It comes from its button.
+  if (!below) menu.style.setProperty("--menu-from", "4px");
   sessionContextMenuEl = menu;
 }
 
@@ -12054,6 +12066,7 @@ function bindAgentPanel() {
       return flushWorkspaceState();
     },
     fail: handleWorkspaceActionError,
+    slideIn,
     copy: copyTextToClipboard,
     menu: showChoiceMenu,
     pick: showModelPicker,
@@ -12201,6 +12214,7 @@ function closeSessionContextMenu() {
 }
 
 document.addEventListener("click", () => closeSessionContextMenu());
+document.addEventListener("click", slideDetails);
 document.addEventListener("contextmenu", () => closeSessionContextMenu());
 
 function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel = "Delete", cancelLabel = "Cancel", confirmClass = "danger-action" } = {}) {
@@ -12224,9 +12238,13 @@ function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel
     </div>
   `;
   document.body.appendChild(backdrop);
+  let closed = false;
   const close = () => {
-    if (!backdrop.isConnected) return;
-    backdrop.remove();
+    if (closed) return;
+    closed = true;
+    // It goes out of view like the other windows, and then for good.
+    backdrop.classList.add("hidden");
+    setTimeout(() => backdrop.remove(), MOTION.duration);
     if (activeConfirmDialog?.modal === backdrop) activeConfirmDialog = null;
     restoreModalFocus(returnFocus);
   };
@@ -14603,7 +14621,10 @@ function renderInspectorPanels() {
   if (!els.lowerWorkbench) {
     return;
   }
+  const opens = els.lowerWorkbench.classList.contains("inspector-collapsed") && !state.inspectorCollapsed;
   els.lowerWorkbench.classList.toggle("inspector-collapsed", state.inspectorCollapsed);
+  // From the rail it is opened by.
+  if (opens) slideIn(els.lowerWorkbench.querySelector(".inspector-layout"), "12px, 0");
   railTabs.forEach((tab) => {
     tab.classList.toggle("active", tab.dataset.inspectorTab === state.activeInspectorTab);
   });
@@ -19187,7 +19208,11 @@ function renderTarget() {
         state.targetExpandedHosts.add(host);
       }
 
-      renderTarget();
+      slideHeight(button.parentElement, () => {
+        renderTarget();
+        return Array.from(targetTree.querySelectorAll(".target-host-toggle"))
+          .find((drawn) => drawn.dataset.targetHost === host)?.parentElement;
+      });
     });
   });
   targetTree.dataset.renderedSessionId = sessionId || "";
@@ -24904,39 +24929,12 @@ function clearReplayTabDropSlot() {
   });
 }
 
-// Moving the slot in the DOM relocates every tab after it in one frame, which
-// reads as a jump. Record where the tabs were, let the move happen, then play
-// them back from their old positions (FLIP) so the gap looks like it opens.
+// Moving the slot in the DOM relocates every tab after it. The tabs stay the
+// same elements while one is dragged.
 function animateReplayTabStrip(mutate) {
-  const strip = els.replayTabStrip;
-  if (!strip) {
-    mutate();
-    return;
-  }
-  const boxes = Array.from(strip.querySelectorAll(".replay-tab, .replay-tab-group"));
-  const before = boxes.map((box) => box.getBoundingClientRect());
+  const play = trackMoves(els.replayTabStrip, ".replay-tab, .replay-tab-group", (box) => box);
   mutate();
-  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-  // Vertical too: wrapped rows and the pinned row move tabs between lines.
-  const moves = new Map(boxes.map((box, index) => {
-    const after = box.getBoundingClientRect();
-    return [box, [before[index].left - after.left, before[index].top - after.top]];
-  }));
-  moves.forEach(([left, top], box) => {
-    // A group carries its tabs, so they are played back within it alone.
-    const [groupLeft, groupTop] = moves.get(box.parentElement) || [0, 0];
-    const dx = left - groupLeft;
-    const dy = top - groupTop;
-    if (!dx && !dy) return;
-    // Web Animations rather than a transition on an inline transform: releasing
-    // one of those needs requestAnimationFrame, which does not run while the
-    // window is hidden or occluded — the strip would stay frozen mid-slide with
-    // the tabs offset. This also leaves no inline styles to clean up.
-    box.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], {
-      duration: 180,
-      easing: "cubic-bezier(0.2, 0, 0, 1)",
-    });
-  });
+  play();
 }
 
 function replayTabById(id) {
@@ -25255,6 +25253,8 @@ function renderReplayTabs(options = {}) {
     if (!tab.group) return tabMarkup(tab);
     return tab.group === otherTabs[index - 1]?.group ? "" : groupMarkup(tab.group);
   });
+  const play = trackMoves(els.replayTabStrip, ".replay-tab, .replay-tab-group, .replay-tab-group-name",
+    (box) => box.dataset.replayTabId ?? `group ${box.dataset.replayTabGroup ?? `name ${box.textContent}`}`);
   els.replayTabStrip.innerHTML =
     `<div class="replay-tab-list replay-tab-list-pinned" data-replay-tab-row="pinned" aria-label="Pinned tabs">${pinnedTabs.map(tabMarkup).join("")}</div>`
     + `<div class="replay-tab-list replay-tab-list-agent" data-replay-tab-row="agent" aria-label="Opened from sniper-cli">${agentTabs.map(tabMarkup).join("")}</div>`
@@ -25412,6 +25412,7 @@ function renderReplayTabs(options = {}) {
   // the tab they dragged is usually not the active one, so jumping to the active
   // tab throws the strip somewhere they were not looking.
   if (!options.keepScroll) scrollActiveReplayTabIntoView();
+  play();
 
   // Rebuilding the strip detaches its focused button. Keep keyboard actions on
   // their logical control, without taking focus from an editor or newer dialog.
@@ -26692,6 +26693,80 @@ function onReplaySwipeWheel(event, workbench) {
 
 function prefersReducedMotion() {
   return !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+}
+
+// ─── Motion ───
+// Whatever opens, folds or moves does it as the session list does: as long and
+// along the same curve. styles.css has the same two as --motion.
+// Web Animations rather than a transition on an inline style: releasing one of
+// those needs requestAnimationFrame, which does not run while the window is
+// hidden, and the thing would stay where it was mid-slide.
+const MOTION = { duration: 200, easing: "cubic-bezier(0.2, 0, 0, 1)" };
+
+function slideIn(box, from = "0, -6px") {
+  if (!box?.animate || prefersReducedMotion()) return;
+  box.animate([{ opacity: 0, transform: `translate(${from})` }, { opacity: 1, transform: "none" }], MOTION);
+}
+
+// Runs `change`, which makes the box taller or shorter, and lets it grow or
+// shrink to that, so what is below it slides. `change` returns the box that
+// took its place when it drew the part anew. No more than the window's height
+// moves: a longer part would fold out of sight first and jump at the end.
+function slideHeight(box, change) {
+  if (!box?.animate || prefersReducedMotion()) {
+    change();
+    return;
+  }
+  const height = (part) => Math.min(part.getBoundingClientRect().height, window.innerHeight);
+  const from = height(box);
+  const now = change() || box;
+  const to = height(now);
+  if (from === to) return;
+  now.animate([{ height: `${from}px`, overflow: "clip" }, { height: `${to}px`, overflow: "clip" }], MOTION);
+}
+
+// Rows that change places in one frame read as a jump. Call this before the
+// change and what it returns after it: a row that is still there slides from
+// where it was, and a new one comes in. The rows may be other elements by then,
+// so `keyOf` tells which is which.
+function trackMoves(list, selector, keyOf) {
+  if (!list?.animate || prefersReducedMotion()) return () => {};
+  const boxes = () => [...list.querySelectorAll(selector)].filter((box) => keyOf(box) !== undefined);
+  const before = new Map(boxes().map((box) => [keyOf(box), box.getBoundingClientRect()]));
+  return () => {
+    // The Replay strip leaves its place to its rows and has none of its own.
+    const view = list.getClientRects()[0] || { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+    const inView = (at) => at.bottom > view.top && at.top < view.bottom && at.right > view.left && at.left < view.right;
+    const now = boxes();
+    // Another list altogether: nothing in it has moved.
+    if (!now.some((box) => before.has(keyOf(box)))) return;
+    const moves = new Map(now.map((box) => {
+      const was = before.get(keyOf(box)), at = box.getBoundingClientRect();
+      return [box, { seen: inView(at) || Boolean(was && inView(was)), by: was && [was.left - at.left, was.top - at.top] }];
+    }));
+    for (const [box, { seen, by }] of moves) {
+      if (!seen) continue;
+      const outer = moves.get(box.parentElement);
+      if (!by) {
+        // What it is in comes in with it.
+        if (!outer || outer.by) slideIn(box);
+        continue;
+      }
+      // A box carries what is in it, so that is played back within it alone.
+      const [dx, dy] = [by[0] - (outer?.by?.[0] || 0), by[1] - (outer?.by?.[1] || 0)];
+      if (dx || dy) box.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], MOTION);
+    }
+  };
+}
+
+// A part that folds slides open and shut. "⋯" is a menu and drops by itself.
+function slideDetails(event) {
+  const summary = event.target.closest?.("summary");
+  const details = summary?.parentElement;
+  if (event.defaultPrevented || !details || details.matches(".more-menu")
+    || summary.contains(event.target.closest("a, button, input, select, label"))) return;
+  event.preventDefault();
+  slideHeight(details, () => { details.open = !details.open; });
 }
 
 function wireReplayHistorySwipe() {

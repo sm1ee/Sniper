@@ -50,7 +50,8 @@ function fixture() {
   ], {
     state, document, els: { contextMenu: node() }, URLSearchParams, console: { error() {} },
     window: { clearTimeout: id => timers.delete(id), getComputedStyle: () => ({ visibility: "visible" }) },
-    setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; }, clearTimeout: id => timers.delete(id),
+    // What waits for a slide, which takes no time here, is not a timer left behind.
+    setTimeout(callback, delay) { if (delay === 0) return callback(); timers.set(++nextTimer, callback); return nextTimer; }, clearTimeout: id => timers.delete(id),
     BUTTON_PROGRESS_DELAY_MS: 180, activeConfirmDialog: null, compareLoadGeneration: 0,
     workspaceLoaded: true, workspaceStateGeneration: 7, workspaceSaveDirty: false, workspaceSaveTimer: null,
     workspaceSaveInFlight: false, workspaceSaveLoopPromise: null, workspaceSaveConflictPending: false, wsTranscriptSaveTimer: null,

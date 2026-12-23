@@ -42,6 +42,19 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "fuzzerBodyIsBinary", "fuzzerShownText", "fuzzerStoredText", "fuzzerDraftShowsBytes",
       "fuzzerMarkerDraft", "fuzzerBaseRequestFor"])];
   }
+  // What draws rows again lets them slide. The rows of a fixture do not move.
+  const moving = ["renderSessionSidebar", "renderReplayTabs", "animateReplayTabStrip", "showToast"];
+  if (names.some(name => moving.includes(name))) {
+    names = [...new Set([...names, ...["trackMoves", "slideIn", "prefersReducedMotion"].filter(name => !(name in globals))])];
+  }
+  if (names.includes("renderTarget")) {
+    names = [...new Set([...names, ...("slideHeight" in globals ? [] : ["slideHeight"])])];
+  }
+  // A confirmation is taken away once it has gone out of view: at once here.
+  if (names.includes("showConfirmDialog")) {
+    context.MOTION ??= { duration: 0 };
+    context.setTimeout ??= (callback) => { callback(); };
+  }
   // The Session table names a session as the sidebar does, and a severity as
   // the Findings table does.
   if (names.includes("renderDashboard")) names = [...new Set([...names, "sessionIdentity", "severityLabel"])];

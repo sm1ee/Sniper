@@ -21,7 +21,7 @@ function setup() {
     'beginReplayTabRename', 'commitReplayTabRename', 'toggleReplayTabPin',
     'syncReplayRequestTextFromEditor', 'clearReplayResponseForDraftChange', 'syncReplayToolbar',
     'parseEditableRawRequest', 'splitRawHttpMessage', 'parseReplayHttpVersionToken',
-    'headerValue', 'editableRequestBodyLength', 'validateRawHttpBodyFraming', 'renderReplayTabs', 'refreshReplayTabLabel', 'selectReplayTabs',
+    'headerValue', 'editableRequestBodyLength', 'validateRawHttpBodyFraming', 'trackMoves', 'renderReplayTabs', 'refreshReplayTabLabel', 'selectReplayTabs',
   ]) vm.runInContext(source(name), f.context);
   for (const input of [f.els.replayHostInput, f.els.replayPortInput]) {
     input.listeners = {};

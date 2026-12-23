@@ -298,6 +298,7 @@
           entry = { node: make("div") };
           items.set(item.id, entry);
           log.insertBefore(entry.node, working);
+          if (live) app.slideIn(entry.node, "0, 8px");
         }
         entry.item = item;
         draw(entry);
@@ -498,7 +499,8 @@
       point();
       fit();
       toEnd();
-      text.focus();
+      // Still past the window's edge: brought into view, it would not slide in.
+      text.focus({ preventScroll: true });
     }
 
     toggle.addEventListener("click", () => open(!isOpen()));

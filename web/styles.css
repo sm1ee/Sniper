@@ -66,6 +66,9 @@
      whose own rows are 13px. Derived from the base text size so it still tracks
      when that is changed in Settings. Modal buttons are deliberately not on it. */
   --control-h: max(22px, calc(var(--ui-root-size) + 14px));
+  /* How long whatever opens, folds or moves takes, and how it slows down.
+     app.js has the same two as MOTION. */
+  --motion: 200ms cubic-bezier(0.2, 0, 0, 1);
   /* Toggle states. Only the border carries "on" now, so the colour has to hold
      up against the panel on its own, and it is also the label colour, so the bar
      is text contrast. The light themes override these: a tint picked for a
@@ -1167,7 +1170,7 @@ summary {
   min-height: 0;
   border-right: 1px solid var(--line);
   background: var(--shell);
-  transition: margin-left 200ms cubic-bezier(0.2, 0, 0, 1);
+  transition: margin-left var(--motion);
 }
 
 /* Its column is as wide as what is left of it in the window. Hidden once it is
@@ -1176,7 +1179,7 @@ summary {
 .session-sidebar.is-collapsed {
   margin-left: calc(-1 * min(var(--session-sidebar-width, 208px), 45vw));
   visibility: hidden;
-  transition: margin-left 200ms cubic-bezier(0.2, 0, 0, 1), visibility 0s 200ms;
+  transition: margin-left var(--motion), visibility 0s 200ms;
 }
 
 /* The list's trailing edge: drag it, or focus it and press ←/→. It lies over
@@ -1224,6 +1227,19 @@ summary {
   min-height: 0;
   border-left: 1px solid var(--line);
   background: var(--shell);
+  /* It slides past the window's edge like the session list. An engine that
+     cannot keep `display` for the slide takes it away at once. */
+  transition: margin-right var(--motion), display 200ms allow-discrete;
+}
+
+.agent-panel.hidden {
+  margin-right: calc(-1 * min(var(--agent-panel-width, 372px), 45vw));
+}
+
+@starting-style {
+  .agent-panel {
+    margin-right: calc(-1 * min(var(--agent-panel-width, 372px), 45vw));
+  }
 }
 
 .agent-resizer {
@@ -2414,7 +2430,8 @@ summary {
   }
 
   .session-sidebar,
-  .session-sidebar.is-collapsed {
+  .session-sidebar.is-collapsed,
+  .agent-panel {
     transition: none;
   }
 }
@@ -8089,6 +8106,28 @@ button.utility-button.replay-tab-add {
   -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
   z-index: 5000;
+  transition: opacity var(--motion), display 200ms allow-discrete;
+}
+
+/* A window comes up over the app and goes the same way. One that goes takes no
+   more clicks. */
+.modal-backdrop.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.modal-backdrop.hidden > .modal-card {
+  transform: translateY(8px) scale(0.98);
+}
+
+@starting-style {
+  .modal-backdrop {
+    opacity: 0;
+  }
+
+  .modal-backdrop > .modal-card {
+    transform: translateY(8px) scale(0.98);
+  }
 }
 
 .modal-card {
@@ -8103,6 +8142,14 @@ button.utility-button.replay-tab-add {
   background: var(--panel);
   box-shadow: var(--shadow);
   overflow: hidden;
+  transition: transform var(--motion);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-backdrop,
+  .modal-card {
+    transition: none;
+  }
 }
 
 .modal-header {
@@ -9139,7 +9186,7 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-sm);
   color: #fff;
   pointer-events: auto;
-  animation: toast-in 0.25s ease-out;
+  animation: toast-in var(--motion);
   transition: opacity 0.3s ease;
 }
 
@@ -9208,6 +9255,25 @@ button.utility-button.replay-tab-add {
 
 .context-menu.hidden {
   display: none;
+}
+
+/* A menu slides out from its button. Moved, not scaled: where it goes is
+   worked out from its size as soon as it is there. It leaves at once, so the
+   next click is never on a menu that is going. */
+.context-menu,
+.session-context-menu {
+  animation: menu-in 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes menu-in {
+  from { opacity: 0; transform: translateY(var(--menu-from, -4px)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .context-menu,
+  .session-context-menu {
+    animation: none;
+  }
 }
 
 /* "⋯": a button that drops a menu below it. What is seldom needed waits here. */
@@ -10102,7 +10168,7 @@ button.utility-button.replay-tab-add {
   height: 0;
   background: transparent;
   pointer-events: none;
-  transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1), width 0.2s cubic-bezier(0.2, 0, 0, 1);
+  transition: transform var(--motion), width var(--motion);
 }
 
 .tab-indicator::after {

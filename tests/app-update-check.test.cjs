@@ -33,7 +33,7 @@ function fixture({ realDialog = false } = {}) {
     createElement() {
       const buttons = {}, listeners = {};
       const node = {
-        isConnected: false, innerHTML: "",
+        isConnected: false, innerHTML: "", classList: { add() {} },
         remove() { this.isConnected = false; },
         addEventListener(type, callback) { listeners[type] = callback; },
         clickBackdrop() { listeners.click({ target: node }); },
