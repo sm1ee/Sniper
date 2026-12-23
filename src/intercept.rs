@@ -12,7 +12,7 @@ const MAX_INTERCEPT_QUEUE_ENTRIES: usize = 512;
 
 // ── Intercept Rules ──
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterceptScope {
     #[default]
@@ -106,30 +106,23 @@ impl InterceptRuleStore {
     }
 
     pub async fn matches_any(&self, request: &EditableRequest) -> bool {
-        let rules = self.rules.read().await;
-        if rules.is_empty() {
-            return true; // No rules = intercept everything (backward compat)
-        }
-        rules.iter().any(|rule| {
-            rule.matches(request)
-                && matches!(rule.scope, InterceptScope::Request | InterceptScope::Both)
-        })
+        self.holds(request, InterceptScope::Request).await
     }
 
     pub async fn matches_any_response(&self, request: &EditableRequest) -> bool {
+        self.holds(request, InterceptScope::Response).await
+    }
+
+    /// With no rule on, Intercept holds both directions. That covers an empty
+    /// list and one whose rules are all off: with the switch on and the queue
+    /// empty, nothing on screen said what was missing.
+    async fn holds(&self, request: &EditableRequest, side: InterceptScope) -> bool {
         let rules = self.rules.read().await;
-        if rules.is_empty() {
-            // Same answer as the request side: no rules means intercept
-            // everything. The two used to disagree — an empty list held every
-            // request and no response at all — and nothing in the UI said so, so
-            // turning intercept on and seeing the Response Queue stay empty
-            // looked like a bug with no way to tell what was missing.
-            return true;
-        }
-        rules.iter().any(|rule| {
-            rule.matches(request)
-                && matches!(rule.scope, InterceptScope::Response | InterceptScope::Both)
-        })
+        let mut on = rules.iter().filter(|rule| rule.enabled).peekable();
+        on.peek().is_none()
+            || on.any(|rule| {
+                (rule.scope == side || rule.scope == InterceptScope::Both) && rule.matches(request)
+            })
     }
 
     pub async fn snapshot(&self) -> Vec<InterceptRule> {
@@ -695,6 +688,30 @@ mod tests {
             .await;
         assert!(store.matches_any(&request).await);
         assert!(store.matches_any_response(&request).await);
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_is_off_counts_as_no_rule() {
+        let rule = |enabled, host: &str| InterceptRule {
+            id: Uuid::new_v4(),
+            enabled,
+            scope: InterceptScope::Both,
+            host_pattern: host.to_string(),
+            path_pattern: String::new(),
+            method_filter: Vec::new(),
+        };
+        let request = request();
+
+        // All off: held as with an empty list, not let through without a word.
+        let store = InterceptRuleStore::from_rules(vec![rule(false, "other.example.com")]);
+        assert!(store.matches_any(&request).await);
+        assert!(store.matches_any_response(&request).await);
+
+        // One on: that one decides, and the ones that are off add nothing.
+        let store =
+            InterceptRuleStore::from_rules(vec![rule(false, ""), rule(true, "other.example.com")]);
+        assert!(!store.matches_any(&request).await);
+        assert!(!store.matches_any_response(&request).await);
     }
 
     #[test]

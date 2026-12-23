@@ -7314,6 +7314,8 @@ function renderInterceptRules() {
   // save must not drop what was typed in it.
   const focused = document.activeElement;
   const editing = [...container.querySelectorAll("[data-rule-id]")].filter((row) => row.querySelector('[data-field="scope"]'));
+  const noneOn = state.interceptRules?.length && !state.interceptRules.some((rule) => rule.enabled)
+    ? `<div class="intercept-rules-empty">No rule is on, so both requests and responses are held.</div>` : "";
   container.innerHTML = rules.map((rule, index) => {
     const methods = rule.method_filter?.length ? rule.method_filter.join(", ") : "Any";
     const host = rule.host_pattern || "*";
@@ -7331,7 +7333,7 @@ function renderInterceptRules() {
       <button class="secondary-action" type="button" data-rule-edit="${rule.id}" aria-label="Edit intercept rule ${index + 1}">Edit</button>
       <button class="intercept-rule-delete" type="button" data-rule-delete="${rule.id}" aria-label="Delete intercept rule ${index + 1}" title="Delete rule">&times;</button>
     </div>`;
-  }).join("");
+  }).join("") + noneOn;
   for (const row of editing) {
     container.querySelector(`[data-rule-id="${row.dataset.ruleId}"]`)?.replaceWith(row);
     if (row.contains(focused)) focused.focus();

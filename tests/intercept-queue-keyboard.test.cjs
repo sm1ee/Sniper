@@ -274,6 +274,16 @@ function ruleControlsFixture() {
   return { c, counts, row, list, document, control, click, key, listeners };
 }
 
+test('the rule list says that everything is held when no rule in it is on', () => {
+  const f = ruleControlsFixture(); f.c.renderInterceptRules();
+  assert.doesNotMatch(f.list.innerHTML, /are held/);
+  f.c.state.interceptRules[0].enabled = false; f.c.renderInterceptRules();
+  assert.match(f.list.innerHTML, /data-rule-id="rule-a"/);
+  assert.match(f.list.innerHTML, /No rule is on, so both requests and responses are held\./);
+  f.c.state.newInterceptRule = { id: 'new', enabled: true, scope: 'request' }; f.c.renderInterceptRules();
+  assert.match(f.list.innerHTML, /are held/, 'a rule not saved yet decides nothing');
+});
+
 test('Intercept rule native Edit opens locally with scope focus and descriptive control names', () => {
   const f = ruleControlsFixture(); f.c.renderInterceptRules();
   assert.match(f.list.innerHTML, /type="button" data-rule-edit="rule-a" aria-label="Edit intercept rule 1"/);
