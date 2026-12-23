@@ -8628,10 +8628,10 @@ async fn delete_selected_transactions(
         let _operation_guard = ok_or_return!(guard_session_write_operation(&state, &session, false).await);
         let _mutation_guard = session.mutation_guard().await;
         match session.store.delete_selection(&payload).await {
-            Ok((removed, rows)) => {
+            Ok((removed, rows, no_row_is_left)) => {
                 // Even when nothing was removed: a retry after a failed purge finds
                 // nothing to delete, and is the only way left to take it off disk.
-                let purged = state.purge_deleted_transactions_mutation_locked(&session).await;
+                let purged = state.purge_deleted_transactions_mutation_locked(&session, no_row_is_left).await;
                 Json(serde_json::json!({
                     "ok": true, "action": "delete", "session_id": payload.session_id, "removed": removed, "hosts": host_counts(&rows),
                     "ids": rows.iter().map(|row| row.id).collect::<Vec<_>>(),
@@ -8725,15 +8725,8 @@ async fn clear_transactions(
         // Even when nothing was removed: clearing again after a failed purge finds
         // nothing to delete, and is the only way left to take it off disk.
         let purged = state
-            .purge_deleted_transactions_mutation_locked(&session)
-            .await
-            && match crate::session::remove_damaged_history_copies(session.storage_dir()) {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(?error, "failed to remove damaged copies of the history");
-                    false
-                }
-            };
+            .purge_deleted_transactions_mutation_locked(&session, true)
+            .await;
         session
             .event_log
             .push_about(
@@ -31737,6 +31730,70 @@ mod tests {
         assert_eq!(body["purged"], true);
         assert!(!on_disk(&dir), "clearing again left the traffic on disk");
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Only one of the four took the copy along, which holds what was captured.
+    #[tokio::test]
+    async fn every_way_to_clear_a_history_takes_its_damaged_copy_along() {
+        let clear = "saved.v1.http.clear";
+        for way in [
+            "route",
+            "selection",
+            clear,
+            "saved.v1.http.delete",
+            "a part",
+        ] {
+            let (state, data_dir) = test_state("sniper-clear-damaged-copy");
+            let session = state.session().await;
+            let mut ids = Vec::new();
+            for path in ["/one", "/two"] {
+                let record = test_replay_response_record(path, 200);
+                ids.push(record.id);
+                session.store.insert(record).await;
+            }
+            session.persist().await.unwrap();
+            let copy = session
+                .storage_dir()
+                .join(format!(".transactions.ndjson.corrupt-{}", Uuid::new_v4()));
+            std::fs::write(&copy, "synthetic traffic").unwrap();
+            let selected = if way == "a part" { &ids[..1] } else { &ids[..] };
+            let mut input = serde_json::json!({ "session_id": session.id(), "ids": selected });
+            let (method, path) = match way {
+                "route" => {
+                    input.as_object_mut().unwrap().remove("ids");
+                    (reqwest::Method::DELETE, "/api/transactions")
+                }
+                "selection" | "a part" => (reqwest::Method::DELETE, "/api/transactions/selected"),
+                operation => {
+                    if operation == clear {
+                        input.as_object_mut().unwrap().remove("ids");
+                    }
+                    input["operation_id"] = serde_json::json!(Uuid::new_v4());
+                    input = serde_json::json!({ "operation": operation, "input": input });
+                    (reqwest::Method::POST, "/api/saved/v1/call")
+                }
+            };
+
+            // A request that comes meanwhile is none of those that were cleared.
+            let (entered, resume) =
+                session.pause_next_snapshot(crate::session::SnapshotTestPhase::Prepared);
+            let cleared =
+                tokio::spawn(api_route_response(state.clone(), method, path, Some(input)));
+            entered.await.unwrap();
+            let late = test_replay_response_record("/late", 200);
+            session.store.insert(late).await;
+            resume.send(()).unwrap();
+            let (status, body) = cleared.await.unwrap();
+
+            assert_eq!(status, reqwest::StatusCode::OK, "{way}: {body}");
+            assert_eq!(
+                session.store.len().await,
+                3 - selected.len(),
+                "{way}: {body}"
+            );
+            assert_eq!(copy.exists(), way == "a part", "{way}");
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
     }
 
     #[tokio::test]

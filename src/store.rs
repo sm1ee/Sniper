@@ -1569,11 +1569,12 @@ impl TransactionStore {
 
     /// Resolve and check the reviewed selection while capture/update mutations
     /// are excluded, so a changing response cannot invalidate it between the
-    /// token check and the durable deletion.
+    /// token check and the durable deletion. The last value says whether no row
+    /// is left, before a request that comes meanwhile adds one.
     pub async fn delete_selection(
         &self,
         selection: &crate::history_selection::HistorySelection,
-    ) -> io::Result<(usize, Vec<TransactionSummary>)> {
+    ) -> io::Result<(usize, Vec<TransactionSummary>, bool)> {
         let _mutation_guard = self.insert_lock.lock().await;
         selection
             .validate(true)
@@ -1591,10 +1592,12 @@ impl TransactionStore {
             ));
         }
         let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
-        if ids.is_empty() {
-            return Ok((0, rows));
-        }
-        Ok((self.delete_ids_locked(&ids).await?, rows))
+        let removed = if ids.is_empty() {
+            0
+        } else {
+            self.delete_ids_locked(&ids).await?
+        };
+        Ok((removed, rows, self.is_empty().await))
     }
 
     pub async fn delete_all(&self) -> io::Result<usize> {
@@ -10012,7 +10015,7 @@ pub(crate) mod tests {
                     store
                         .delete_selection(&selection)
                         .await
-                        .map(|(count, _)| count)
+                        .map(|(count, ..)| count)
                 }
             })
         };

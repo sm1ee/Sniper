@@ -396,7 +396,7 @@ async fn mutate(state: &Arc<AppState>, operation: &str, input: Value) -> Respons
             };
             let _mutation_guard = session.mutation_guard().await;
             let deleted = if matches!(kind, SavedOperationKind::HttpClear) {
-                session.store.delete_all().await
+                session.store.delete_all().await.map(|count| (count, true))
             } else {
                 let mut selection_input = mutation_input;
                 selection_input
@@ -409,17 +409,17 @@ async fn mutate(state: &Arc<AppState>, operation: &str, input: Value) -> Respons
                     .store
                     .delete_selection(&selection)
                     .await
-                    .map(|(count, _)| count)
+                    .map(|(count, _, no_row_is_left)| (count, no_row_is_left))
             };
             match deleted {
-                Ok(deleted_count) => {
+                Ok((deleted_count, no_row_is_left)) => {
                     // The tombstone already made the deletion durable; this only takes
                     // the deleted traffic off disk, so its failure does not change the
                     // outcome (it is logged, and the next save purges the files). It
                     // runs even when nothing was deleted, so a retry after a failed
                     // purge still rewrites the files.
                     state_for_mutation
-                        .purge_deleted_transactions_mutation_locked(&session)
+                        .purge_deleted_transactions_mutation_locked(&session, no_row_is_left)
                         .await;
                     SavedOperationCompletion::applied(
                         if matches!(kind, SavedOperationKind::HttpClear) {

@@ -17,7 +17,7 @@ the new body file and its in-memory offsets together.
 - A body file found cut short or gone when the session is loaded keeps the rows
   the metadata cache still lists, without bodies. The same one copy is kept, a
   later one replaces it, and the event log says how many rows are affected.
-  Clearing the history deletes the copy too.
+  Clearing the history, or deleting its last rows, deletes the copy too.
 - A save that fails, on a full disk for one, leaves the unsaved rows in memory.
   The window says "Capture is not being saved" until a save works, and a note on
   such a row is refused.

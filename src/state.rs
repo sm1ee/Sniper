@@ -2463,9 +2463,11 @@ impl AppState {
     /// gets rid of captured credentials, so the rewrite happens now rather than at
     /// the next save. If it fails the deletion still stands and the next save
     /// purges the files; the event log says so instead of leaving it unseen.
+    /// With no row left, the copies of a history that could not be read go too.
     pub async fn purge_deleted_transactions_mutation_locked(
         &self,
         session: &Arc<SessionContext>,
+        no_row_is_left: bool,
     ) -> bool {
         self.read_only_session_contexts
             .lock()
@@ -2505,6 +2507,13 @@ impl AppState {
                 session_id = %session.id(),
                 "deleted HTTP records were purged but the session list was not updated"
             );
+        }
+        if no_row_is_left {
+            if let Err(error) = crate::session::remove_damaged_history_copies(session.storage_dir())
+            {
+                tracing::warn!(?error, "failed to remove damaged copies of the history");
+                return false;
+            }
         }
         true
     }
