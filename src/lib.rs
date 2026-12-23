@@ -18,6 +18,7 @@ pub mod platform;
 pub mod proxy;
 pub mod recon;
 pub mod recon_sources;
+pub mod response_changes;
 pub mod runtime;
 pub mod runtime_state;
 pub mod saved_contract;
