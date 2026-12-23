@@ -41,7 +41,7 @@ use crate::{
         is_from_agent, pictures, About, Agents, Answer, Changes, Choice, Installed, Job, Mode,
         Outgoing, Place, Step, RUN_HEADER,
     },
-    browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest},
+    browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest, LaunchedBrowser},
     config::{StartupSettingsUpdate, StartupSettingsView},
     event_log::{count_of, EventLevel, EventLogEntry},
     fuzzer::{self, FuzzerAttackPayload},
@@ -7890,14 +7890,25 @@ async fn launch_browser(
         fresh: payload.fresh,
         agent: payload.agent,
     };
-    let preferred = preferred_browser(&state).await;
+    match open_browser(&state, payload.session_id, request).await {
+        Ok(launched) => Json(launched).into_response(),
+        Err(refused) => refused,
+    }
+}
+
+/// Opens a browser for a session, or for the one the proxy listener records
+/// into when none is named.
+async fn open_browser(
+    state: &AppState,
+    session_id: Option<Uuid>,
+    request: LaunchRequest,
+) -> std::result::Result<LaunchedBrowser, Response> {
+    let preferred = preferred_browser(state).await;
     // Said first: it is so whatever browsers this machine has, and a machine
     // with none answered "not installed" for a listener that was down.
-    let for_listener = payload
-        .session_id
-        .map_or(true, |id| id == state.sessions.active_session_id());
+    let for_listener = session_id.map_or(true, |id| id == state.sessions.active_session_id());
     if for_listener && !state.is_proxy_online() {
-        return proxy_down_response();
+        return Err(proxy_down_response());
     }
     // Asked before the session's port is opened. A launch refused for what it
     // asks would otherwise leave the session with a number it keeps for good.
@@ -7908,18 +7919,15 @@ async fn launch_browser(
             main,
             state.certificates.root_der_bytes(),
         );
-        if let Some(session) = payload
-            .session_id
-            .filter(|id| *id != state.sessions.active_session_id())
-        {
+        if let Some(session) = session_id.filter(|id| *id != state.sessions.active_session_id()) {
             ctx = ctx.for_session(session, main);
         }
         ctx.preferred = preferred;
         if let Some(error) = browser::refusal(&ctx, &request) {
-            return launch_error_response(error);
+            return Err(launch_error_response(error));
         }
     }
-    let target = ok_or_return!(browser_launch_target(&state, payload.session_id).await);
+    let target = browser_launch_target(state, session_id).await?;
     // The profiles of sessions deleted since: one a browser held at the time is
     // removed here, once that browser has quit.
     {
@@ -7940,7 +7948,7 @@ async fn launch_browser(
     ctx.preferred = preferred;
     ctx.share_sign_ins = state.ui_settings.snapshot().await.browser.share_sign_ins;
     match browser::launch(&ctx, request).await {
-        Ok(launched) => Json(launched).into_response(),
+        Ok(launched) => Ok(launched),
         Err(error) => {
             // The port was opened for this browser, which did not open.
             // Whoever else asked for the port meanwhile keeps it.
@@ -7958,7 +7966,7 @@ async fn launch_browser(
                     );
                 }
             }
-            launch_error_response(error)
+            Err(launch_error_response(error))
         }
     }
 }

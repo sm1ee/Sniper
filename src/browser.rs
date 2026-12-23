@@ -111,6 +111,19 @@ impl BrowserKind {
         }
     }
 
+    /// What it calls itself, for a sentence.
+    pub fn title(self) -> &'static str {
+        match self {
+            BrowserKind::Chrome => "Chrome",
+            BrowserKind::Edge => "Edge",
+            BrowserKind::Brave => "Brave",
+            BrowserKind::Chromium => "Chromium",
+            BrowserKind::Ego => "ego lite",
+            BrowserKind::Aside => "Aside",
+            BrowserKind::BrowserosNeo => "BrowserOS neo",
+        }
+    }
+
     /// Every name `parse` accepts, so a message or an argument parser never carries a
     /// copy of the list that a new browser would have to remember to update.
     pub fn names() -> Vec<&'static str> {
@@ -392,7 +405,7 @@ impl Driver {
     /// Whether this machine has been through the driver's own first-run setup.
     /// ego registers `ego-browser` when its setup ends, and nothing else does.
     fn first_run_done(self) -> bool {
-        self != Driver::EgoCli || command_found("ego-browser")
+        self != Driver::EgoCli || command_found("ego-browser").is_some()
     }
 
     /// The switches this driver adds so that something can drive the browser.
@@ -603,7 +616,7 @@ fn driver_requirements(driver: Driver) -> Vec<Requirement> {
     match driver {
         Driver::Cdp | Driver::BrowserosMcp => Vec::new(),
         Driver::AsideCli => {
-            let command = command_found("aside");
+            let command = command_found("aside").is_some();
             vec![Requirement {
                 name: "aside command",
                 found: command,
@@ -616,7 +629,7 @@ fn driver_requirements(driver: Driver) -> Vec<Requirement> {
             // Hints appear only for what is missing, and they point at where to look.
             // None of them is a command to run: this output is read by agents, and a
             // line that installs software must not read as one they may execute.
-            let (command, skill) = (command_found("ego-browser"), ego_skill_found());
+            let (command, skill) = (command_found("ego-browser").is_some(), ego_skill_found());
             vec![
                 Requirement {
                     name: "ego-browser command",
@@ -638,17 +651,21 @@ fn driver_requirements(driver: Driver) -> Vec<Requirement> {
 
 /// A driver's command on PATH, or in ~/.local/bin, where these CLIs' installers
 /// put it and which a desktop app's PATH often lacks.
-fn command_found(name: &str) -> bool {
+fn command_found(name: &str) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         format!("{name}.exe")
     } else {
         name.to_string()
     };
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&name).is_file()));
-    on_path
-        || crate::platform::user_home_dir()
-            .is_some_and(|home| home.join(".local").join("bin").join(&name).is_file())
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let local = crate::platform::user_home_dir().map(|home| home.join(".local").join("bin"));
+    first_existing(
+        std::env::split_paths(&path)
+            .chain(local)
+            .map(|dir| dir.join(&name))
+            .collect(),
+        |command| command.is_file(),
+    )
 }
 
 fn ego_skill_found() -> bool {
@@ -760,6 +777,16 @@ impl<'a> LaunchContext<'a> {
             main_proxy_addr: proxy_addr,
             share_sign_ins: false,
         }
+    }
+
+    /// The profile a browser has here, unless it gets a throwaway one.
+    fn profile(&self, kind: BrowserKind) -> PathBuf {
+        let root = self.data_dir.join("browser-profiles");
+        match self.session {
+            Some(session) => session_profiles_dir(&root, session),
+            None => root,
+        }
+        .join(kind.name())
     }
 
     /// For a session that has its own port, which `proxy_addr` must be.
@@ -995,10 +1022,9 @@ async fn launch_at(
     let proxy = proxy_arg(ctx.proxy_addr);
 
     let profiles_root = ctx.data_dir.join("browser-profiles");
-    let profile = match ctx.session {
-        _ if request.fresh => profiles_root.join(format!("fresh-{}", Uuid::new_v4())),
-        Some(session) => session_profiles_dir(&profiles_root, session).join(kind.name()),
-        None => profiles_root.join(kind.name()),
+    let profile = match request.fresh {
+        true => profiles_root.join(format!("fresh-{}", Uuid::new_v4())),
+        false => ctx.profile(kind),
     };
     let server_name = driver.server_name(ctx.proxy_addr.port(), &profile);
     let first_run_done = driver.first_run_done();
@@ -2243,6 +2269,87 @@ fn current_owner(
     adopt_holder(profile, exe, driver)
 }
 
+/// Whether a browser runs on the profile that a launch here would use.
+#[derive(Debug)]
+pub enum Running {
+    No,
+    Here(Control),
+    /// It was opened for a person alone, or for another proxy.
+    OutOfReach,
+}
+
+/// Looks for that browser and the way to drive it, and starts nothing.
+pub async fn running(ctx: &LaunchContext<'_>, kind: BrowserKind) -> Running {
+    let (profile, driver) = (ctx.profile(kind), kind.driver());
+    let written = profile.join(driver.port_file());
+    let server_name = driver.server_name(ctx.proxy_addr.port(), &profile);
+    let owner = tokio::task::spawn_blocking(move || {
+        let live = live_profiles()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let exe = find_executable(kind).unwrap_or_default();
+        current_owner(&profile, &live, &exe, driver)
+    });
+    let Ok(Some(owner)) = owner.await else {
+        return Running::No;
+    };
+    if owner.proxy != proxy_arg(ctx.proxy_addr) {
+        return Running::OutOfReach;
+    }
+    let mut port = None;
+    if owner.devtools_port {
+        let text = tokio::fs::read_to_string(written).await.unwrap_or_default();
+        port = driver.parse_port(&text);
+    }
+    if let Some(port) = port {
+        // What a browser that has ended wrote stays there.
+        let answers = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+        if !matches!(
+            tokio::time::timeout(DEVTOOLS_POLL * 10, answers).await,
+            Ok(Ok(_))
+        ) {
+            return Running::OutOfReach;
+        }
+    }
+    match driver.control(port, server_name.as_deref()) {
+        Some(control) => Running::Here(control),
+        None => Running::OutOfReach,
+    }
+}
+
+/// The browser for an agent that is driven from here (`drive`): the one it has
+/// used, else what opens by default. With it the default, where that one
+/// cannot be driven so.
+pub fn drivable(
+    ctx: &LaunchContext<'_>,
+    used: Option<BrowserKind>,
+) -> Option<(BrowserKind, Option<BrowserKind>)> {
+    choose_drivable(used, ctx.preferred, |kind| {
+        let installed = find_executable(kind).is_some()
+            // One that runs is there, wherever it was installed.
+            || read_owner(&ctx.profile(kind)).is_some();
+        installed && kind.driver().first_run_done()
+    })
+}
+
+fn choose_drivable(
+    used: Option<BrowserKind>,
+    preferred: Option<BrowserKind>,
+    usable: impl Fn(BrowserKind) -> bool,
+) -> Option<(BrowserKind, Option<BrowserKind>)> {
+    let can =
+        |kind: &BrowserKind| matches!(kind.driver(), Driver::Cdp | Driver::EgoCli) && usable(*kind);
+    if let Some(used) = used.filter(can) {
+        return Some((used, None));
+    }
+    let default = preferred.or_else(|| BrowserKind::ALL.into_iter().find(|kind| usable(*kind)));
+    let kind = default
+        .filter(can)
+        .or_else(|| BrowserKind::ALL.into_iter().find(can))?;
+    Some((kind, default.filter(|default| *default != kind)))
+}
+
 /// The pid Chromium recorded as holding a profile. Its lock is a symlink whose
 /// target is `<host>-<pid>`; the host can contain dashes itself, so the pid is what
 /// follows the last one. macOS and Linux only: Windows keeps its lock elsewhere and
@@ -3245,6 +3352,86 @@ mod tests {
                 .contains(&kind)
                 .then(|| PathBuf::from(format!("/apps/{}", kind.name())))
         }
+    }
+
+    #[test]
+    fn an_agent_gets_a_browser_that_can_be_driven_from_here() {
+        use BrowserKind::*;
+        let of = |used, preferred, there: &[BrowserKind]| {
+            choose_drivable(used, preferred, |kind| there.contains(&kind))
+        };
+        assert_eq!(of(None, None, &[Aside, Ego, Chrome]), Some((Ego, None)));
+        assert_eq!(of(None, Some(Edge), &[Ego, Edge]), Some((Edge, None)));
+        assert_eq!(
+            of(Some(Chrome), Some(Edge), &[Chrome, Edge]),
+            Some((Chrome, None))
+        );
+        // One that went away since, and one that only its own command drives.
+        assert_eq!(of(Some(Chrome), None, &[Edge]), Some((Edge, None)));
+        assert_eq!(
+            of(None, Some(Aside), &[Aside, Brave]),
+            Some((Brave, Some(Aside)))
+        );
+        assert_eq!(
+            of(None, None, &[BrowserosNeo, Edge]),
+            Some((Edge, Some(BrowserosNeo)))
+        );
+        assert_eq!(of(None, Some(Aside), &[Aside, BrowserosNeo]), None);
+    }
+
+    #[tokio::test]
+    async fn a_running_browser_is_found_with_the_way_to_drive_it() {
+        let data_dir = std::env::temp_dir().join(format!("sniper-running-{}", Uuid::new_v4()));
+        let proxy: SocketAddr = "127.0.0.1:28080".parse().unwrap();
+        let session = Uuid::new_v4();
+        let ctx = LaunchContext::new(&data_dir, proxy, &[]);
+        let owned = |profile: &Path, proxy: &str, devtools_port: bool| {
+            fs::create_dir_all(profile).unwrap();
+            let owner = Owner {
+                pid: std::process::id(),
+                exe: std::env::current_exe().unwrap(),
+                proxy: proxy.to_string(),
+                devtools_port,
+                started: None,
+            };
+            write_owner(profile, &owner).unwrap();
+        };
+        let kind = BrowserKind::Chrome;
+        assert!(matches!(running(&ctx, kind).await, Running::No));
+
+        let profile = data_dir.join("browser-profiles").join("chrome");
+        owned(&profile, "127.0.0.1:28080", false);
+        assert!(matches!(running(&ctx, kind).await, Running::OutOfReach));
+        // It says it has a port, and nothing answers there.
+        owned(&profile, "127.0.0.1:28080", true);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let written = profile.join("DevToolsActivePort");
+        fs::write(
+            &written,
+            format!("{}\n/devtools/browser/x", free_loopback_port().unwrap()),
+        )
+        .unwrap();
+        assert!(matches!(running(&ctx, kind).await, Running::OutOfReach));
+        fs::write(&written, format!("{port}\n/devtools/browser/x")).unwrap();
+        let Running::Here(Control::Cdp { endpoint }) = running(&ctx, kind).await else {
+            panic!("it runs");
+        };
+        assert_eq!(endpoint, format!("http://127.0.0.1:{port}"));
+        owned(&profile, "127.0.0.1:28081", true);
+        assert!(matches!(running(&ctx, kind).await, Running::OutOfReach));
+
+        // A session's own browser is another one. ego is known by its name.
+        let own = LaunchContext::new(&data_dir, proxy, &[]).for_session(session, proxy);
+        assert!(matches!(running(&own, kind).await, Running::No));
+        owned(&own.profile(BrowserKind::Ego), "127.0.0.1:28080", false);
+        let Running::Here(Control::EgoCli { server_name, .. }) =
+            running(&own, BrowserKind::Ego).await
+        else {
+            panic!("it runs");
+        };
+        assert!(server_name.starts_with("sniper-28080-"));
+        fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[test]
