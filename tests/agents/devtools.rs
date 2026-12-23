@@ -43,6 +43,8 @@ pub struct Browser {
     pub click: Option<Brings>,
     /// Why a click does not reach an element.
     pub covered: &'static str,
+    /// Whether the elements are in a frame of the page's own site.
+    pub framed: bool,
     /// Whether the element has a label, which a click does reach.
     pub label: bool,
     /// The frame that stands where the mouse is, and the one that comes up there
@@ -158,7 +160,10 @@ impl Devtools {
             }
             let (result, event) =
                 self.with(|browser| browser.answer(&tab, method, &call["params"]));
-            let answer = json!({ "id": call["id"], "result": result });
+            let mut answer = json!({ "id": call["id"], "result": result });
+            if let Some(why) = answer["result"].get("refused") {
+                answer = json!({ "id": call["id"], "error": { "message": why } });
+            }
             if method != "Page.close"
                 && !self.with(|browser| browser.tabs.iter().any(|(id, _)| *id == tab))
             {
@@ -240,9 +245,14 @@ impl Browser {
                     self.on_its_way -= 1;
                     url = Some(":");
                 }
-                json!({ "frameTree": { "frame": {
+                let mut tree = json!({ "frame": {
                     "id": "main", "loaderId": document, "url": url,
-                } } })
+                } });
+                if self.framed {
+                    let inside = json!({ "id": "inside", "loaderId": "inside", "url": url });
+                    tree["childFrames"] = json!([{ "frame": inside }]);
+                }
+                json!({ "frameTree": tree })
             }
             "Accessibility.getFullAXTree" => json!({ "nodes": self.nodes }),
             "DOMSnapshot.captureSnapshot" => self.snapshot.clone(),
@@ -251,7 +261,15 @@ impl Browser {
                 [5, 5, 5, 5, 5, 5, 5, 5],
                 [10, 20, 110, 20, 110, 60, 10, 60],
             ] }),
-            "Page.createIsolatedWorld" => json!({ "executionContextId": 5 }),
+            "Page.createIsolatedWorld" => json!({
+                "executionContextId": if params["frameId"] == "inside" { 6 } else { 5 },
+            }),
+            // An element is only to be had in a world of its own frame.
+            "DOM.resolveNode"
+                if params["executionContextId"] != if self.framed { 6 } else { 5 } =>
+            {
+                json!({ "refused": "Node with given id does not belong to the document" })
+            }
             "DOM.resolveNode" => json!({ "object": {
                 "objectId": if params["backendNodeId"] == 30 { "label" } else { "node" },
             } }),

@@ -304,11 +304,11 @@ impl Wire {
         Ok(())
     }
 
-    /// Where the fixed functions below run: in the page's document, beside its
-    /// own scripts. What those made of the functions of the DOM counts for
+    /// Where the fixed functions below run: in the document of a frame, beside
+    /// its own scripts. What those made of the functions of the DOM counts for
     /// nothing there.
-    async fn world(&mut self) -> Result<Value, String> {
-        let call = json!({ "frameId": self.main, "worldName": "sniper" });
+    async fn world(&mut self, frame: &str) -> Result<Value, String> {
+        let call = json!({ "frameId": frame, "worldName": "sniper" });
         let mut world = self.call("Page.createIsolatedWorld", call).await?;
         Ok(world["executionContextId"].take())
     }
@@ -316,11 +316,27 @@ impl Wire {
     /// What a fixed expression comes to: its value, or the element that it is.
     /// Nothing that the agent wrote goes in it.
     async fn evaluate(&mut self, limit: Duration, expression: &str) -> Result<Value, String> {
+        let world = self.world(&self.main.clone()).await?;
         let call = json!({
-            "expression": expression, "contextId": self.world().await?, "awaitPromise": true,
+            "expression": expression, "contextId": world, "awaitPromise": true,
         });
         let mut answer = self.call_within(limit, "Runtime.evaluate", call).await?;
         Ok(answer["result"].take())
+    }
+
+    /// The element of a mark. It is to be had only in a world of its own frame.
+    async fn element(&mut self, target: u64) -> Result<Value, String> {
+        let mut why = String::new();
+        for frame in self.own_frames().await? {
+            let world = self.world(&frame).await?;
+            let node = json!({ "backendNodeId": target, "executionContextId": world });
+            match self.call("DOM.resolveNode", node).await {
+                Ok(mut node) => return Ok(node["object"]["objectId"].take()),
+                Err(error) if [SLOW, GONE].contains(&&*error) => return Err(error),
+                Err(error) => why = error,
+            }
+        }
+        Err(gone(target, why))
     }
 
     /// Runs one of the fixed functions below on the element of a mark, and gives
@@ -340,13 +356,10 @@ impl Wire {
         given: Value,
         by_value: bool,
     ) -> Result<Value, String> {
-        let world = self.world().await?;
-        let node = json!({ "backendNodeId": target, "executionContextId": world });
-        let node = self.call("DOM.resolveNode", node).await;
-        let node = node.map_err(|error| gone(target, error))?;
+        let element = self.element(target).await?;
         let call = json!({
             "functionDeclaration": function,
-            "objectId": node["object"]["objectId"],
+            "objectId": element,
             "arguments": given.as_array().into_iter().flatten()
                 .map(|value| json!({ "value": value })).collect::<Vec<_>>(),
             "returnByValue": by_value,
@@ -368,8 +381,8 @@ impl Wire {
             .ok_or(format!("@{target} has no place on the page."))
     }
 
-    /// The frames of the page's own site.
-    async fn own_frames(&mut self) -> Result<HashSet<String>, String> {
+    /// The frames of the page's own site, the page itself first.
+    async fn own_frames(&mut self) -> Result<Vec<String>, String> {
         let tree = self.call("Page.getFrameTree", json!({})).await?;
         let frames = shown_frames(&tree["frameTree"]).into_iter();
         Ok(frames.map(|(id, _)| id).collect())
@@ -415,7 +428,9 @@ impl Wire {
         let node = json!({ "backendNodeId": hit["backendNodeId"] });
         let node = self.call("DOM.describeNode", node).await?;
         let own = self.own_frames().await?;
-        let inside = hit["frameId"].as_str().is_some_and(|id| !own.contains(id));
+        let inside = hit["frameId"]
+            .as_str()
+            .is_some_and(|id| !own.iter().any(|own| own == id));
         match inside || has_another_frame(&node["node"], &own) {
             true => Err(IN_A_FRAME.to_string()),
             false => Ok(()),
@@ -1007,10 +1022,12 @@ fn shown_frames(tree: &Value) -> Vec<(String, bool)> {
 
 /// Whether a node, as `DOM.describeNode` gives it, is a frame that is not one of
 /// `own`, or has one in it.
-fn has_another_frame(node: &Value, own: &HashSet<String>) -> bool {
+fn has_another_frame(node: &Value, own: &[String]) -> bool {
     let inside = [&node["shadowRoots"], &node["children"]].into_iter();
     let mut inside = inside.filter_map(Value::as_array).flatten();
-    node["frameId"].as_str().is_some_and(|id| !own.contains(id))
+    node["frameId"]
+        .as_str()
+        .is_some_and(|id| !own.iter().any(|own| own == id))
         || inside.any(|node| has_another_frame(node, own))
 }
 
@@ -1204,6 +1221,15 @@ mod tests {
             (&json!(60.0), &json!(40.0))
         );
         assert_eq!(mouse[1]["button"], "left");
+    }
+
+    #[tokio::test]
+    async fn an_element_in_a_frame_of_the_same_site_is_used_as_any_other() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        shop.with(|browser| browser.framed = true);
+        round(&shop, &mut drive, &[]).await.unwrap();
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
     }
 
     #[tokio::test]
