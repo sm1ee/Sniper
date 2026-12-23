@@ -8,7 +8,7 @@ function fixture() {
   const server = { revision: 7, lists: 0, listOk: true, during: null };
   const app = { session: "session-a" };
   const c = loadFunctions(["pollFindings"], {
-    findingsPolled: "", findingsStateGeneration: 0,
+    findingsPolled: "", findingsStateGeneration: 0, findingsLoadPromise: null, findingsLoadSessionId: null,
     currentSessionId: () => app.session, sessionQueryPath: path => path,
     fetch: async () => { await server.during?.(); return { ok: true, json: async () => ({ count: 3, revision: server.revision }) }; },
     loadFindings: async () => { server.lists += 1; return server.listOk ? undefined : false; },
@@ -39,6 +39,17 @@ test("a list that was not read, or that the window emptied, is read again", asyn
   app.session = "session-b";
   await c.pollFindings();
   assert.equal(server.lists, 4, "another session's list");
+});
+
+test("a list that was being read when the look began does not count as read", async () => {
+  const { c, server } = fixture();
+  c.findingsLoadPromise = Promise.resolve();
+  c.findingsLoadSessionId = "session-a";
+  await c.pollFindings();
+  c.findingsLoadPromise = null;
+  await c.pollFindings();
+  await c.pollFindings();
+  assert.equal(server.lists, 2);
 });
 
 test("a server that gives no revision is read each time, and a session left meanwhile is not", async () => {

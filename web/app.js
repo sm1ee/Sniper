@@ -12415,7 +12415,9 @@ async function pollFindings() {
   const { revision } = response.ok ? await response.json() : {};
   const polled = [sessionId, findingsStateGeneration, revision].join();
   if (sessionId !== currentSessionId() || (revision && polled === findingsPolled)) return;
-  if (await loadFindings() !== false) findingsPolled = polled;
+  // One that is under way was perhaps read before that revision.
+  const underWay = findingsLoadPromise && findingsLoadSessionId === sessionId;
+  if (await loadFindings() !== false && !underWay) findingsPolled = polled;
 }
 
 async function updateFindingsBadgeOnly() {
