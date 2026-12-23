@@ -5899,6 +5899,17 @@ fn replay_transaction_journal_file(
                     }
                     continue;
                 }
+                // The file lost its bodies, and this line still has them. What
+                // came after it is in the lines that follow.
+                if let Some(existing) = records
+                    .get_mut(&record.id)
+                    .filter(|existing| bodies_are_lost(existing))
+                {
+                    transaction_locators.remove(&record.id);
+                    annotation_mutated_record_ids.insert(record.id);
+                    *existing = record;
+                    continue;
+                }
                 if seen.insert(record.id) {
                     replayed_transaction_ids.insert(record.id);
                     inserted_order.push_back(record.id);
@@ -12897,6 +12908,64 @@ mod tests {
                     assert!(events.is_empty(), "{since}: {events:?}");
                 }
             }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // A save that a crash stopped at its end leaves the checkpoint, with every
+    // row whole. The metadata named those rows, so the replay passed them over.
+    #[tokio::test]
+    async fn bodies_that_the_journal_still_has_are_kept() {
+        for tenths in [0, 5, 9] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let note = Some(Some("after the insert".to_string()));
+            let rows = [deletion_test_record(7), deletion_test_record(8)];
+            for row in &rows {
+                session.store.insert(row.clone()).await;
+            }
+            let noted = session
+                .store
+                .update_annotations_durable(rows[0].id, None, note);
+            noted.await.unwrap().unwrap();
+            session.store.delete_ids(&[ids[0]]).await.unwrap();
+            let (entered, resume) =
+                session.pause_next_snapshot(super::SnapshotTestPhase::BeforeCleanup);
+            let save = tokio::spawn({
+                let session = session.clone();
+                async move { session.persist().await }
+            });
+            entered.await.unwrap();
+            let checkpoint = super::transaction_journal_checkpoint_path(
+                &super::transaction_journal_path(session.storage_dir()),
+            );
+            let journaled = std::fs::read(&checkpoint).unwrap();
+            resume.send(()).unwrap();
+            save.await.unwrap().unwrap();
+            std::fs::write(&checkpoint, journaled).unwrap();
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            drop(session);
+            cut_history_file(&dir, tenths);
+
+            // The first six are in no journal any more.
+            let saved = |count: usize| count.saturating_sub(2);
+            let mut first = None;
+            for _ in 0..2 {
+                let (listed, whole, events, copies) = opened_history(&registry, id).await;
+                let expected: Vec<_> = [rows[1].id, rows[0].id]
+                    .into_iter()
+                    .chain(ids[1..].iter().copied())
+                    .collect();
+                assert_eq!(listed, expected);
+                assert!(whole >= 2, "cut to {tenths}: {whole} whole");
+                assert_eq!((events.len(), copies), (1, 1));
+                let lost = format!("{} of 7 requests", 5 - saved(whole));
+                assert!(events[0].starts_with(&lost), "{lost}: {}", events[0]);
+                assert_eq!(*first.get_or_insert(whole), whole);
+            }
+            let opened = registry.load_context(id).unwrap();
+            let noted = opened.store.get(rows[0].id).await.unwrap();
+            assert_eq!(noted.user_note.as_deref(), Some("after the insert"));
+            assert!(!super::bodies_are_lost(&noted));
             let _ = std::fs::remove_dir_all(data_dir);
         }
     }
