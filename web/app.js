@@ -21728,6 +21728,24 @@ async function openFuzzerFromSelection() {
   );
 }
 
+// A draft says where it goes in its Host alone. A captured request that went
+// elsewhere, as through a tunnel to an address, keeps that as its target.
+function draftOfCapturedRequest(captured) {
+  const named = headerValue(captured.headers, "host")?.trim();
+  let isHost = false;
+  try {
+    const url = new URL(`${captured.scheme}://${named}`);
+    isHost = url.pathname === "/" && !url.username;
+  } catch (_error) { /* The editor says what is wrong with it. */ }
+  if (!named || !isHost || httpRequestAuthoritiesEquivalent(named, captured.host, captured.scheme)) {
+    return { request: captured, target: null };
+  }
+  return {
+    request: { ...captured, host: named },
+    target: normalizeFuzzerTargetOverride(authorityToTargetState(captured.host, captured.scheme)),
+  };
+}
+
 function openFuzzerFromRecord(record) {
   if (!workspaceLoaded) return false;
   if (state.fuzzerRunning) throw new Error("Wait for the current Fuzzer run to finish before replacing its request.");
@@ -21735,12 +21753,12 @@ function openFuzzerFromRecord(record) {
     throw new Error("Tunnel records cannot be sent to Fuzzer.");
   }
 
-  const request = editableRequestFromRecord(record);
+  const { request, target } = draftOfCapturedRequest(editableRequestFromRecord(record));
   invalidateFuzzerRun();
   state.fuzzerBaseRequest = request;
   state.fuzzerSourceTransactionId = record.id;
-  state.fuzzerTarget = null;
-  state.fuzzerTargetRequestText = null;
+  state.fuzzerTarget = target;
+  state.fuzzerTargetRequestText = target && fuzzerTargetAuthorityFromEditableRequest(request);
   state.fuzzerNotice = isRequestPreviewTruncated(record)
     ? buildTruncatedBodyNotice(record, "Fuzzer")
     : "";
@@ -21762,7 +21780,7 @@ async function sendRecordToSequence(record, isCurrent = null) {
     throw new Error("Tunnel records cannot be sent to Sequence.");
   }
 
-  const request = editableRequestFromRecord(record);
+  const { request, target } = draftOfCapturedRequest(editableRequestFromRecord(record));
   if (!state.editingSequence) {
     if (!(await createNewSequence())) {
       return;
@@ -21780,7 +21798,7 @@ async function sendRecordToSequence(record, isCurrent = null) {
     request,
     source_transaction_id: record.id,
     http_version: normalizeReplayHttpVersion(request.http_version || ""),
-    target: null,
+    target,
     extractions: [],
   });
   markSequenceDraftDirty();
@@ -29595,13 +29613,14 @@ async function runPacketMenuAction(target, action) {
     .catch(error => { if (isCurrent()) handleClipboardActionError(error); return false; });
 }
 
-function openFuzzerFromPacket(target, request) {
-  return openFuzzerFromRecordLoader(() => request, target.isCurrent, () => {
+function openFuzzerFromPacket(source, captured) {
+  return openFuzzerFromRecordLoader(() => captured, source.isCurrent, () => {
+  const { request, target } = draftOfCapturedRequest(captured);
   invalidateFuzzerRun();
   state.fuzzerBaseRequest = request;
   state.fuzzerSourceTransactionId = null;
-  state.fuzzerTarget = null;
-  state.fuzzerTargetRequestText = null;
+  state.fuzzerTarget = target;
+  state.fuzzerTargetRequestText = target && fuzzerTargetAuthorityFromEditableRequest(request);
   state.fuzzerNotice = "";
   state.fuzzerRequestText = packetRequestText(request);
   state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;

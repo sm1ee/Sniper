@@ -547,9 +547,10 @@ impl Tools {
         match (request, tab) {
             (Some(number), None) => {
                 let record = self.record(number).await?;
+                let mut request = record.editable_request();
                 let going = Outgoing {
-                    request: record.editable_request(),
-                    target: None,
+                    target: keep_captured_target(&mut request)?,
+                    request,
                     http_version: record.http_version.clone(),
                 };
                 Ok((going, Some(record.id)))

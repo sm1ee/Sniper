@@ -55,6 +55,17 @@ function loadFunctions(names, globals = {}) {
     context.Uint8Array ??= Uint8Array;
     context.atob ??= atob;
   }
+  // What takes a captured request keeps the place it went to.
+  if (names.some(name => ["openFuzzerFromRecord", "openFuzzerFromPacket", "sendRecordToSequence"].includes(name))) {
+    names = [...new Set([...names, "draftOfCapturedRequest"])];
+  }
+  if (names.includes("draftOfCapturedRequest")) {
+    context.URL ??= URL;
+    names = [...new Set([...names, ...["headerValue", "normalizedHeaders", "headerNameEquals", "httpRequestAuthoritiesEquivalent",
+      "normalizeHttpRequestAuthority", "authorityToTargetState", "stripIpv6Brackets", "normalizePortValue", "defaultHttpPortForScheme",
+      "normalizeFuzzerTargetOverride", "normalizeRepeaterTargetInput", "fuzzerTargetAuthorityFromEditableRequest"]
+      .filter(name => !(name in globals))])];
+  }
   // A copied command says what its library changes in the URL.
   if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell"].includes(name))) {
     names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString"].filter(name => !(name in globals))])];

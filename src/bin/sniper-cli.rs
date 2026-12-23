@@ -11753,15 +11753,10 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
         }
         HistoryCommand::Fuzzer(args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            let (base_request, source_transaction_id, request_text) =
+            let (mut base_request, source_transaction_id, request_text) =
                 resolve_request_source(&api, workspace.session_id, Some(args.id), None, false)
                     .await?;
-            let target = build_optional_target_override(
-                args.scheme,
-                args.host,
-                args.port,
-                base_request.as_ref(),
-            )?;
+            let target = fuzzer_target(base_request.as_mut(), args.scheme, args.host, args.port)?;
             let target_request_authority = target
                 .as_ref()
                 .and(base_request.as_ref())
@@ -14366,12 +14361,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 source_transaction_id,
                 &normalized.scheme,
             );
-            let target = build_optional_target_override(
-                args.scheme,
-                args.host,
-                args.port,
-                base_request.as_ref(),
-            )?;
+            let target = fuzzer_target(base_request.as_mut(), args.scheme, args.host, args.port)?;
             let target_request_authority = target
                 .as_ref()
                 .and(base_request.as_ref())
@@ -17622,6 +17612,41 @@ fn build_optional_target_override(
     build_target_override(&normalized.scheme, &normalized.host, &normalized.port)
 }
 
+/// A draft says where it goes in its `Host` alone. A captured request that went
+/// elsewhere, as through a tunnel to an address, keeps that as its target.
+fn keep_captured_target(request: &mut EditableRequest) -> Result<Option<RequestTargetOverride>> {
+    let mut headers = request.headers.iter();
+    let Some(host) = headers.find(|header| header.name.eq_ignore_ascii_case("host")) else {
+        return Ok(None);
+    };
+    let named = host.value.trim().to_string();
+    // What the send would refuse is left for the send to say.
+    let is_host = Url::parse(&format!("{}://{named}", request.scheme))
+        .is_ok_and(|url| url.path() == "/" && url.username().is_empty());
+    if !is_host || request_authorities_equivalent(&named, &request.host, &request.scheme) {
+        return Ok(None);
+    }
+    let went = normalize_target_inputs(None, None, None, Some(request))?;
+    request.host = named;
+    build_target_override(&went.scheme, &went.host, &went.port)
+}
+
+/// The target of a Fuzzer draft: what the options name, or where the captured
+/// request went.
+fn fuzzer_target(
+    request: Option<&mut EditableRequest>,
+    scheme: Option<String>,
+    host: Option<String>,
+    port: Option<String>,
+) -> Result<Option<RequestTargetOverride>> {
+    let named = build_optional_target_override(scheme, host, port, request.as_deref())?;
+    let captured = match request {
+        Some(request) => keep_captured_target(request)?,
+        None => None,
+    };
+    Ok(named.or(captured))
+}
+
 fn normalize_replay_port(port: &str) -> Result<String> {
     let port = port.trim();
     let parsed = port
@@ -20367,10 +20392,10 @@ mod tests {
         default_cli_data_dir, default_editable_request, discover_api_base_url,
         discover_api_base_url_from_data_dir, dry_run_command, ensure_http_replay_tab,
         explicit_or_active_session_id, failed_record_output, fuzzer_active_target_for_request,
-        fuzzer_target_request_authority_for_request, history_list_path, history_search_path,
-        install_skills, json_value_with_session_and_workspace_save_error, manifest_operations,
-        next_replay_tab_sequence, normalize_api_base_url, normalize_replay_port,
-        normalize_target_inputs, oast_fields_for_output, operation_spec,
+        fuzzer_target, fuzzer_target_request_authority_for_request, history_list_path,
+        history_search_path, install_skills, json_value_with_session_and_workspace_save_error,
+        manifest_operations, next_replay_tab_sequence, normalize_api_base_url,
+        normalize_replay_port, normalize_target_inputs, oast_fields_for_output, operation_spec,
         parse_editable_raw_request, parse_editable_raw_request_bytes_with_version,
         parse_editable_raw_request_with_version, parse_editable_raw_response,
         parse_editable_raw_response_bytes, parse_editable_raw_response_for_request_method,
@@ -21708,6 +21733,43 @@ mod tests {
         };
 
         assert!(fuzzer_active_target_for_request(&fuzzer, &request).is_none());
+    }
+
+    #[test]
+    fn a_draft_of_a_request_that_went_elsewhere_than_its_host_keeps_the_place() {
+        let draft = |host: &str, named: &str, scheme: Option<&str>| {
+            let mut request = default_editable_request();
+            request.scheme = "https".to_string();
+            request.host = host.to_string();
+            request.headers = vec![HeaderRecord {
+                name: "host".to_string(),
+                value: named.to_string(),
+            }];
+            let scheme = scheme.map(str::to_string);
+            let target = fuzzer_target(Some(&mut request), scheme, None, None).unwrap();
+            let target = target.map(|it| format!("{}://{}:{}", it.scheme, it.host, it.port));
+            (request.host, target.unwrap_or_default())
+        };
+        let is = |host: &str, target: &str| (host.to_string(), target.to_string());
+        assert_eq!(
+            draft("192.0.2.10:8443", "shop.example.com", None),
+            is("shop.example.com", "https://192.0.2.10:8443")
+        );
+        assert_eq!(
+            draft("192.0.2.10", "shop.example.com:8443", None),
+            is("shop.example.com:8443", "https://192.0.2.10:443")
+        );
+        assert_eq!(
+            draft("192.0.2.10:8080", "shop.example.com", Some("http")),
+            is("shop.example.com", "http://192.0.2.10:8080"),
+            "a scheme alone does not move it to the name"
+        );
+        for named in ["shop.example.com:443", "not a host"] {
+            assert_eq!(
+                draft("shop.example.com", named, None),
+                is("shop.example.com", "")
+            );
+        }
     }
 
     #[test]
