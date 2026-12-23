@@ -256,24 +256,24 @@ for (const key of ["ArrowUp", "ArrowDown"]) {
   });
 }
 
-test("the session shortcut opens a hidden sidebar and selects the query", () => {
+test("the go-to shortcut opens from anywhere, with a Korean keyboard too", () => {
   const f = fixture();
-  const search = f.els.sessionSidebarSearch = f.node("INPUT");
-  let selected = 0, opened = 0;
-  search.select = () => selected++;
-  f.state.sessionSidebarHidden = true;
-  f.context.toggleSessionSidebar = () => { f.state.sessionSidebarHidden = false; opened++; };
+  let opened = 0;
+  f.context.openGoTo = () => opened++;
+  f.context.IS_APPLE_PLATFORM = true;
   assert.equal(f.key("k", f.node(), { metaKey: true }).defaultPrevented, true);
-  assert.equal(f.document.activeElement, search);
-  assert.equal(f.key("ㅏ", search, { ctrlKey: true, code: "KeyK" }).defaultPrevented, true);
-  assert.equal(opened, 1);
-  assert.equal(selected, 2);
+  assert.equal(f.key("ㅏ", f.node("INPUT"), { metaKey: true, code: "KeyK" }).defaultPrevented, true);
+  assert.equal(f.key("k", f.node("BUTTON"), { ctrlKey: true }).defaultPrevented, true);
+  f.context.IS_APPLE_PLATFORM = false;
+  assert.equal(f.key("k", f.node("INPUT"), { ctrlKey: true }).defaultPrevented, true);
+  assert.equal(opened, 4);
   assertUnchanged(f);
 });
 
-test("the session shortcut leaves editors, dialogs and IME composition alone", () => {
+test("the go-to shortcut leaves a Mac's Ctrl+K, dialogs and IME composition alone", () => {
   const f = fixture();
-  f.els.sessionSidebarSearch = { focus: assert.fail, select: assert.fail };
+  f.context.openGoTo = assert.fail;
+  f.context.IS_APPLE_PLATFORM = true;
   for (const target of [f.node("INPUT"), f.node("TEXTAREA"), Object.assign(f.node(), { isContentEditable: true })]) {
     assert.equal(f.key("k", target, { ctrlKey: true }).defaultPrevented, false);
   }

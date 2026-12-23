@@ -1830,7 +1830,6 @@ function bindEvents() {
   els.sessionSidebarGroupName.addEventListener("blur", () => {
     if (!els.sessionSidebarGroupName.value.trim()) closeSidebarGroupName();
   });
-  els.sessionSidebarSearch.title = `Find session or group (${formatShortcut("mod+k")})`;
   els.sessionSidebarSearch.addEventListener("input", () => {
     renderSessionSidebar();
     if (els.sessionSidebarSearch.value.trim()) els.sessionSidebarList.scrollTop = 0;
@@ -2824,15 +2823,13 @@ function bindEvents() {
       closeFilterModal();
     }
 
-    // Ctrl+K belongs to the text editor while typing.
+    // Ctrl+K belongs to the text editor while typing on a Mac.
     if (!event.defaultPrevented && !event.isComposing && event.keyCode !== 229
       && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
       && (event.code === "KeyK" || event.key?.toLowerCase() === "k")
-      && (event.target === els.sessionSidebarSearch || event.target?.tagName === "BUTTON" || !isEditableTarget(event.target))) {
+      && (event.metaKey || !IS_APPLE_PLATFORM || event.target?.tagName === "BUTTON" || !isEditableTarget(event.target))) {
       event.preventDefault();
-      if (state.sessionSidebarHidden) toggleSessionSidebar();
-      els.sessionSidebarSearch.focus();
-      els.sessionSidebarSearch.select();
+      openGoTo();
       return;
     }
 
@@ -12408,10 +12405,110 @@ document.addEventListener("click", () => closeSessionContextMenu());
 document.addEventListener("click", slideDetails);
 document.addEventListener("contextmenu", () => closeSessionContextMenu());
 
-function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel = "Delete", cancelLabel = "Cancel", confirmClass = "danger-action" } = {}) {
+// Puts a window that is made for one use over the app, and gives what closes it.
+function openOneUseDialog(backdrop, apply) {
   compareLoadGeneration += 1;
   activeConfirmDialog?.close();
   const returnFocus = document.activeElement;
+  document.body.appendChild(backdrop);
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    // It goes out of view like the other windows, and then for good.
+    backdrop.classList.add("hidden");
+    setTimeout(() => backdrop.remove(), MOTION.duration);
+    if (activeConfirmDialog?.modal === backdrop) activeConfirmDialog = null;
+    restoreModalFocus(returnFocus);
+  };
+  activeConfirmDialog = { modal: backdrop, close, apply };
+  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
+  return close;
+}
+
+// Where Cmd+K can go. The screens are read from their tabs, so a new one needs
+// no name here.
+function goToPlaces() {
+  const named = (tab) => tab.firstChild.textContent.trim();
+  const screens = mainTabs.flatMap((tab) => {
+    const inside = { proxy: proxyTabs, templates: els.scanTabs }[tab.dataset.tool];
+    if (!inside) return [{ name: named(tab), detail: "", go: () => tab.click() }];
+    return inside.map((own) => ({ name: named(own), detail: named(tab), go: () => { tab.click(); own.click(); } }));
+  });
+  return [
+    { label: "Screens", rows: [...screens, { name: "Settings", detail: "", go: openDisplaySettingsModal }] },
+    { label: "Replay tabs", rows: getReplayTabVisualOrder()
+      .map((tab) => ({ name: replayTabLabel(tab), detail: tab.group || "", go: () => openReplayTab(tab.id) })) },
+    { label: "Sessions", rows: state.sessions.filter(({ id }) => id !== currentSessionId())
+      .map(({ id, name, group, overview }) => ({ name, detail: [group, sessionIdentity(overview)].filter(Boolean).join(" · "),
+        go: () => viewSessionById(id).catch(handleWorkspaceActionError) })) },
+  ];
+}
+
+function matchPlaces(sections, query) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const later = ({ name }) => (words.length && !name.toLowerCase().startsWith(words[0]) ? 1 : 0);
+  return sections.map(({ label, rows }) => ({ label, rows: rows
+    .filter(({ name, detail }) => words.every((word) => `${name} ${detail}`.toLowerCase().includes(word)))
+    .sort((a, b) => later(a) - later(b)) }))
+    .filter(({ rows }) => rows.length);
+}
+
+function openGoTo() {
+  const sections = goToPlaces();
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop go-to-backdrop";
+  backdrop.innerHTML = `
+    <div class="modal-card go-to" role="dialog" aria-modal="true" aria-label="Go to">
+      <input type="text" role="combobox" aria-expanded="true" aria-controls="goToList" aria-label="Find screen, Replay tab or session"
+        placeholder="Find screen, Replay tab or session" autocomplete="off" spellcheck="false">
+      <div class="go-to-list" id="goToList" role="listbox" aria-label="Places"></div>
+    </div>
+  `;
+  const input = backdrop.querySelector("input");
+  const list = backdrop.querySelector(".go-to-list");
+  let rows = [], options = [], at = 0;
+  const point = (index) => {
+    at = index;
+    options.forEach((option, own) => option.setAttribute("aria-selected", String(own === at)));
+    input.setAttribute("aria-activedescendant", options[at]?.id || "");
+    options[at]?.scrollIntoView({ block: "nearest" });
+  };
+  const draw = () => {
+    const found = matchPlaces(sections, input.value);
+    rows = found.flatMap((section) => section.rows);
+    let id = 0;
+    list.innerHTML = found.map((section) => `<div role="group" aria-label="${section.label}"><div class="context-menu-label" aria-hidden="true">${section.label}</div>`
+      + section.rows.map(({ name, detail }) => `<div class="context-menu-item" role="option" id="goTo${id++}"><span>${escapeHtml(name)}</span>`
+        + `<span class="go-to-detail">${escapeHtml(detail)}</span></div>`).join("") + "</div>").join("")
+      || '<div class="session-sidebar-empty" role="status">No matches</div>';
+    options = [...list.querySelectorAll('[role="option"]')];
+    list.scrollTop = 0;
+    point(0);
+  };
+  const go = (row) => {
+    if (!row) return;
+    close();
+    // As after a click on a tab: the arrow keys are the new screen's.
+    document.activeElement?.blur();
+    row.go();
+  };
+  const close = openOneUseDialog(backdrop, () => go(rows[at]));
+  input.addEventListener("input", draw);
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (step && rows.length) point((at + step + rows.length) % rows.length);
+    else if ((event.metaKey || event.ctrlKey) && event.code === "KeyK") close();
+    else return;
+    event.preventDefault();
+  });
+  list.addEventListener("click", (event) => go(rows[options.indexOf(event.target.closest('[role="option"]'))]));
+  draw();
+  input.focus();
+}
+
+function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel = "Delete", cancelLabel = "Cancel", confirmClass = "danger-action" } = {}) {
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop confirm-dialog-backdrop";
   backdrop.innerHTML = `
@@ -12428,21 +12525,9 @@ function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel
       </div>
     </div>
   `;
-  document.body.appendChild(backdrop);
-  let closed = false;
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    // It goes out of view like the other windows, and then for good.
-    backdrop.classList.add("hidden");
-    setTimeout(() => backdrop.remove(), MOTION.duration);
-    if (activeConfirmDialog?.modal === backdrop) activeConfirmDialog = null;
-    restoreModalFocus(returnFocus);
-  };
-  activeConfirmDialog = { modal: backdrop, close };
+  const close = openOneUseDialog(backdrop);
   backdrop.querySelector(".confirm-dialog-cancel").addEventListener("click", close);
   backdrop.querySelector(".confirm-dialog-ok").addEventListener("click", () => { close(); onConfirm(); });
-  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
   backdrop.querySelector(".confirm-dialog-cancel").focus();
 }
 
@@ -34751,7 +34836,7 @@ const SHORTCUT_REFERENCE = [
     ["mod+i", "Send to Fuzzer"],
   ]],
   ["Anywhere", [
-    ["mod+k", "Find a session"],
+    ["mod+k", "Go to a screen, Replay tab or session"],
     ["shift+mod+plus", "Larger text"],
     ["shift+mod+minus", "Smaller text"],
     ["shift+mod+f", "Open the Fuzzer, with the selection if there is one"],

@@ -93,6 +93,7 @@ function loadFunctions(names, globals = {}) {
   }
   // A confirmation is taken away once it has gone out of view: at once here.
   if (names.includes("showConfirmDialog")) {
+    names = [...new Set([...names, "openOneUseDialog"])];
     context.MOTION ??= { duration: 0 };
     context.setTimeout ??= (callback) => { callback(); };
   }
