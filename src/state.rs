@@ -1525,6 +1525,8 @@ impl AppState {
         let id = session.id();
         Arc::strong_count(session) == 2
             && !session.parts_in_use()
+            // Not in the session's files.
+            && !session.tcp_capture.policy_is_set()
             && !crate::proxy::session_has_active_proxy_work(id)
             && !crate::proxy::session_has_pending_persist(id)
             // Memory has what a failed save could not write.
@@ -5957,9 +5959,20 @@ mod tests {
         assert!(!state.drop_unused_session(id).await, "it was read since");
         assert!(!state.drop_unused_session(id).await, "a TCP replay runs");
         drop(replaying);
-        drop(state.writable_session_context(Some(id)).await.unwrap());
-        assert!(!state.drop_unused_session(id).await, "it was changed since");
-        assert!(state.drop_unused_session(id).await);
+        // No file has what TCP Intercept is set to.
+        for enabled in [true, false] {
+            let session = state.writable_session_context(Some(id)).await.unwrap();
+            let policy = crate::tcp_capture::PolicyUpdate {
+                enabled,
+                direction: crate::tcp_capture::PolicyDirection::Both,
+                expected_revision: session.tcp_capture.policy().revision,
+                filter: None,
+            };
+            session.tcp_capture.set_policy(policy).unwrap();
+            drop(session);
+            assert!(!state.drop_unused_session(id).await, "it was changed since");
+            assert_eq!(state.drop_unused_session(id).await, !enabled);
+        }
         assert!(!state.session_contexts.lock().await.contains_key(&id));
         for _ in 0..200 {
             if loaded.upgrade().is_none() {

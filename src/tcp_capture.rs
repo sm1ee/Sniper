@@ -1453,6 +1453,11 @@ impl TcpCapture {
         let runtime = self.intercept.lock().unwrap();
         runtime.policy_snapshot()
     }
+    /// Whether anything of the policy is not as a session starts with it.
+    pub fn policy_is_set(&self) -> bool {
+        let policy = &self.intercept.lock().unwrap().policy;
+        policy.enabled || policy.direction != PolicyDirection::Both || policy.filter.is_some()
+    }
     pub fn set_policy(&self, update: PolicyUpdate) -> Result<InterceptPolicy, InterceptError> {
         let mut runtime = self.intercept.lock().unwrap();
         if runtime.policy.revision != update.expected_revision {
