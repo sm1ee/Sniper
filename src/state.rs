@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use crate::{
     certificate::{CertificateAuthority, CertificateExport},
     config::{AppConfig, StartupSettingsStore, StartupSettingsView},
-    event_log::EventLevel,
+    event_log::{EventAbout, EventLevel},
     saved_operations::SavedOperationLedger,
     session::{SessionContext, SessionRegistry, SessionSummary},
     ui_settings::AppUiSettingsStore,
@@ -1675,8 +1675,9 @@ impl AppState {
                         "runtime",
                         "Session port did not reopen",
                         format!(
-                            "Port {} of session {id} did not open again after the shutdown was cancelled ({error}). Open it again from the session.",
-                            addr.port()
+                            "Port {} of session {} did not open again after the shutdown was cancelled ({error}). Open it again from the session.",
+                            addr.port(),
+                            self.session_named(id)
                         ),
                     )
                     .await;
@@ -2596,6 +2597,13 @@ impl AppState {
         &self.own_listeners
     }
 
+    /// As the event log names it: its name, or its id once it is deleted.
+    fn session_named(&self, id: uuid::Uuid) -> String {
+        let sessions = self.sessions.summaries();
+        let named = sessions.into_iter().find(|session| session.id == id);
+        named.map_or(id.to_string(), |session| format!("\"{}\"", session.name))
+    }
+
     /// The main listener is where the operator put it, the environment
     /// included. A session that kept that number for a port of its own loses
     /// it and gets another when its port is opened next.
@@ -2607,7 +2615,8 @@ impl AppState {
                     "runtime",
                     "Session port number released",
                     format!(
-                        "The proxy listener started on {port}, the number session {session} kept for its own port. That session gets another number when its port is opened."
+                        "The proxy listener started on {port}, the number session {} kept for its own port. That session gets another number when its port is opened.",
+                        self.session_named(session)
                     ),
                 )
                 .await;
@@ -3162,11 +3171,12 @@ impl AppState {
         source: impl Into<String>,
         title: impl Into<String>,
         message: impl Into<String>,
+        about: impl Into<EventAbout>,
     ) {
         let session = self.session().await;
         session
             .event_log
-            .push(EventLevel::Error, source, title, message)
+            .push_about(EventLevel::Error, source, title, message, about)
             .await;
     }
 }

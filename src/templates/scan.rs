@@ -41,7 +41,7 @@ use super::{
     model::RISK_TAGS,
 };
 use crate::{
-    event_log::EventLevel,
+    event_log::{count_of, EventLevel},
     fuzzer::FuzzerDelay,
     model::{BodyEncoding, EditableRequest, HeaderRecord, TransactionRecord},
     oast::OastCallback,
@@ -942,7 +942,7 @@ async fn launch(
     session.schedule_state_persist();
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Info,
             "templates",
             if job.auto {
@@ -951,11 +951,12 @@ async fn launch(
                 "Manual scan started"
             },
             format!(
-                "{} templates, {} targets, {} requests planned",
-                job.templates,
-                job.targets.len(),
-                job.planned
+                "{}, {}, {} planned",
+                count_of(job.templates, "template"),
+                count_of(job.targets.len(), "target"),
+                count_of(job.planned, "request")
             ),
+            "scan",
         )
         .await;
     let oast = oast
@@ -1170,11 +1171,12 @@ pub fn pump(
                     session.schedule_state_persist();
                     session
                         .event_log
-                        .push(
+                        .push_about(
                             EventLevel::Warn,
                             "templates",
                             "Auto scan skipped a host",
                             error["error"].as_str().unwrap_or_default().to_string(),
+                            "scan",
                         )
                         .await;
                 }
@@ -1290,7 +1292,7 @@ pub async fn set_auto_scan(
     session.schedule_state_persist();
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Info,
             "templates",
             if request.enabled {
@@ -1299,6 +1301,7 @@ pub async fn set_auto_scan(
                 "Auto scan turned off"
             },
             String::new(),
+            "scan",
         )
         .await;
     if request.enabled {
@@ -1792,7 +1795,7 @@ impl Run {
         self.session.schedule_state_persist();
         self.session
             .event_log
-            .push(
+            .push_about(
                 EventLevel::Info,
                 "templates",
                 match (self.extra_hosts.is_some(), cancelled) {
@@ -1802,9 +1805,12 @@ impl Run {
                     (false, false) => "Manual scan finished",
                 },
                 format!(
-                    "{} requests sent, {} matched, {} failed",
-                    counts.0, counts.1, counts.2
+                    "{} sent, {} matched, {} failed",
+                    count_of(counts.0, "request"),
+                    counts.1,
+                    counts.2
                 ),
+                "scan",
             )
             .await;
         // Clear the finished handle so a subsequent stop on this completed job

@@ -800,7 +800,7 @@ pub async fn start_attack(
     session.fuzzer.insert(record.clone()).await;
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Info,
             "fuzzer",
             "Attack started",
@@ -810,6 +810,7 @@ pub async fn start_attack(
                 template.host,
                 template.path
             ),
+            ("fuzzer", record.id),
         )
         .await;
     let (cancel, cancelled) = watch::channel(false);
@@ -1003,7 +1004,7 @@ impl AttackRun {
         if let Some((level, title, message)) = ended {
             self.session
                 .event_log
-                .push(level, "fuzzer", title, message)
+                .push_about(level, "fuzzer", title, message, ("fuzzer", self.id))
                 .await;
         }
         self.session.schedule_state_persist();
@@ -2419,6 +2420,12 @@ mod tests {
             assert_eq!(ended.title, title, "{}", ended.message);
             let place = format!("{addr}/$payload$");
             assert_eq!(ended.message, format!("{counts} · {place}"));
+            let about = serde_json::json!({ "screen": "fuzzer", "id": attack.id });
+            for event in session.event_log.snapshot(None).await {
+                if event.source == "fuzzer" {
+                    assert_eq!(serde_json::to_value(&event).unwrap()["about"], about);
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(data_dir);
     }

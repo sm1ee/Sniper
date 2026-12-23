@@ -15,10 +15,38 @@ pub enum EventLevel {
     Error,
 }
 
+/// Where a row of the Logger leads: a screen by the name `sniper-cli` has for
+/// it, and the item there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventAbout {
+    pub screen: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+}
+
+impl From<&str> for EventAbout {
+    fn from(screen: &str) -> Self {
+        let screen = screen.to_string();
+        Self { screen, id: None }
+    }
+}
+
+impl From<(&str, Uuid)> for EventAbout {
+    fn from((screen, id): (&str, Uuid)) -> Self {
+        let id = Some(id);
+        Self {
+            id,
+            ..screen.into()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EventLogEntry {
     pub id: Uuid,
     pub captured_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<EventAbout>,
     pub level: EventLevel,
     pub source: String,
     pub title: String,
@@ -55,7 +83,20 @@ impl EventLogStore {
         title: impl Into<String>,
         message: impl Into<String>,
     ) -> EventLogEntry {
-        self.push_with_evicted(level, source, title, message)
+        self.push_with_evicted(level, source, title, message, None)
+            .await
+            .0
+    }
+
+    pub async fn push_about(
+        &self,
+        level: EventLevel,
+        source: impl Into<String>,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        about: impl Into<EventAbout>,
+    ) -> EventLogEntry {
+        self.push_with_evicted(level, source, title, message, Some(about.into()))
             .await
             .0
     }
@@ -66,10 +107,12 @@ impl EventLogStore {
         source: impl Into<String>,
         title: impl Into<String>,
         message: impl Into<String>,
+        about: Option<EventAbout>,
     ) -> (EventLogEntry, Vec<EventLogEntry>) {
         let entry = EventLogEntry {
             id: Uuid::new_v4(),
             captured_at: Utc::now(),
+            about,
             level,
             source: source.into(),
             title: without_queries(&title.into()),
@@ -221,7 +264,7 @@ mod tests {
         let store = EventLogStore::new(1);
         let old = store.push(EventLevel::Info, "test", "old", "old").await;
         let (new, evicted) = store
-            .push_with_evicted(EventLevel::Info, "test", "new", "new")
+            .push_with_evicted(EventLevel::Info, "test", "new", "new", None)
             .await;
 
         assert_eq!(
@@ -235,6 +278,30 @@ mod tests {
             entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
             vec![old.id]
         );
+    }
+
+    #[tokio::test]
+    async fn an_entry_says_what_it_is_about_only_where_that_is_known() {
+        let store = EventLogStore::new(10);
+        let plain = store.push(EventLevel::Info, "test", "plain", "").await;
+        let id = Uuid::new_v4();
+        store
+            .push_about(EventLevel::Info, "test", "sent", "", ("history", id))
+            .await;
+        store
+            .push_about(EventLevel::Info, "test", "changed", "", "scope")
+            .await;
+        let written = serde_json::to_value(store.snapshot(None).await).unwrap();
+        assert_eq!(written[0]["about"], serde_json::json!({"screen": "scope"}));
+        assert_eq!(
+            written[1]["about"],
+            serde_json::json!({"screen": "history", "id": id})
+        );
+        assert!(written[2].get("about").is_none());
+        // A session of an older version has entries like the last one.
+        let read: Vec<EventLogEntry> = serde_json::from_value(written).unwrap();
+        assert_eq!(read[1].about, Some(("history", id).into()));
+        assert_eq!((read[2].id, &read[2].about), (plain.id, &None));
     }
 
     #[tokio::test]

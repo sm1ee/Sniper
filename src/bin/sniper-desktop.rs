@@ -334,10 +334,7 @@ fn run_desktop() -> Result<()> {
         runtime.block_on(state.log_info(
             "runtime",
             "Sniper desktop started",
-            format!(
-                "Proxy listener {} and UI listener {} are ready",
-                config.proxy_addr, config.ui_addr
-            ),
+            format!("Proxy at {}, UI at {}", config.proxy_addr, config.ui_addr),
         ));
         Some(proxy_generation)
     } else {
@@ -350,6 +347,7 @@ fn run_desktop() -> Result<()> {
                 "Could not bind proxy to {}. The UI is available but proxy capture is offline.",
                 config.proxy_addr
             ),
+            "capture-settings",
         ));
         None
     };

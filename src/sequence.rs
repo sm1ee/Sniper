@@ -738,6 +738,7 @@ pub async fn run_sequence(
                 definition.name,
                 count_of(definition.steps.len(), "step")
             ),
+            Some(("sequence", definition.id).into()),
         )
         .await;
 
@@ -969,7 +970,13 @@ pub async fn run_sequence(
     let _mutation_guard = session.mutation_guard().await;
     let (completed_event, evicted_events) = session
         .event_log
-        .push_with_evicted(level, "sequence", title, message)
+        .push_with_evicted(
+            level,
+            "sequence",
+            title,
+            message,
+            Some(("sequence", definition.id).into()),
+        )
         .await;
     let evicted_runs = session.sequence.insert_run(record.clone()).await;
     if let Err(error) = state.persist_session_state_mutation_locked(&session).await {
@@ -1684,6 +1691,10 @@ mod tests {
                 && event.message == "\"Wrong order\" stopped at step 1 of 2"),
             "{events:?}"
         );
+        let about = serde_json::json!({ "screen": "sequence", "id": run.sequence_id });
+        for event in &events {
+            assert_eq!(serde_json::to_value(event).unwrap()["about"], about);
+        }
         assert!(!events
             .iter()
             .any(|event| event.title == "Sequence completed"));

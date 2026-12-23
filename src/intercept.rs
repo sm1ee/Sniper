@@ -156,6 +156,12 @@ pub struct InterceptRecord {
 }
 
 impl InterceptRecord {
+    /// As the event log names it.
+    pub(crate) fn named(&self) -> String {
+        let request = &self.request;
+        format!("{} {}{}", request.method, request.host, request.path)
+    }
+
     pub fn summary(&self) -> InterceptSummary {
         InterceptSummary {
             id: self.id,
@@ -390,6 +396,18 @@ pub struct ResponseInterceptRecord {
 }
 
 impl ResponseInterceptRecord {
+    /// As the event log names it.
+    pub(crate) fn named(&self) -> String {
+        let Self {
+            method,
+            host,
+            path,
+            response,
+            ..
+        } = self;
+        format!("{method} {host}{path} answered {}", response.status)
+    }
+
     pub fn summary(&self) -> ResponseInterceptSummary {
         ResponseInterceptSummary {
             id: self.id,

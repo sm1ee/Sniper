@@ -2067,7 +2067,10 @@ async fn log_oast_warning(session: &Arc<SessionContext>, title: &str, message: S
 }
 
 async fn log_oast(session: &Arc<SessionContext>, level: EventLevel, title: &str, message: String) {
-    session.event_log.push(level, "oast", title, message).await;
+    session
+        .event_log
+        .push_about(level, "oast", title, message, "oast")
+        .await;
     session.schedule_state_persist();
 }
 

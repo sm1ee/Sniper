@@ -72,6 +72,7 @@ impl SessionData {
                     "source": "fixture",
                     "title": format!("{label} event {index}"),
                     "message": "Synthetic saved event only.",
+                    "about": {"screen": "history", "id": Uuid::new_v4()},
                 })
             })
             .collect();
@@ -102,7 +103,18 @@ impl SessionData {
             "findings.list" => self.summaries(limit),
             "findings.get" => self.findings[0].clone(),
             "findings.count" => json!({"count": ROWS}),
-            "event_log.list" => Value::Array(self.events.iter().take(limit).cloned().collect()),
+            // Where the Logger's row leads is the window's: the printed shape is fixed.
+            "event_log.list" => Value::Array(
+                self.events
+                    .iter()
+                    .take(limit)
+                    .map(|event| {
+                        let mut printed = event.clone();
+                        printed.as_object_mut().unwrap().remove("about");
+                        printed
+                    })
+                    .collect(),
+            ),
             _ => panic!("unexpected fixture operation {operation}"),
         }
     }

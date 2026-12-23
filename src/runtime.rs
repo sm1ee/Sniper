@@ -197,9 +197,11 @@ impl Default for RuntimeSettingsSnapshot {
 }
 
 impl RuntimeSettingsSnapshot {
-    /// What differs from `previous`, in the words of the settings screen. Only
-    /// a switch's side and a list's length: the values can hold a password.
-    pub fn changes_from(&self, previous: &Self) -> String {
+    /// The event of a change from `previous`: whose setting it is, a title and
+    /// what differs, in the words of the settings screen. Only a switch's side
+    /// and a list's length: the values can hold a password. None where nothing
+    /// differs.
+    pub fn change_event(&self, previous: &Self) -> Option<(&'static str, &'static str, String)> {
         const SAID: [(&str, &str); 16] = [
             ("intercept_enabled", "Intercept requests"),
             ("intercept_scope_only", "Intercept in scope only"),
@@ -223,9 +225,26 @@ impl RuntimeSettingsSnapshot {
         ];
         let values = |runtime: &Self| serde_json::to_value(runtime).unwrap_or_default();
         let (old, new) = (values(previous), values(self));
-        let said: Vec<String> = SAID
+        let changed: Vec<_> = SAID
             .iter()
             .filter(|(field, _)| old[field] != new[field])
+            .collect();
+        if changed.is_empty() {
+            return None;
+        }
+        let all = |of: fn(&str) -> bool| changed.iter().all(|(field, _)| of(field));
+        if all(|field| field.starts_with("intercept_"))
+            && self.intercept_enabled != previous.intercept_enabled
+        {
+            let (title, does) = match (self.intercept_enabled, self.intercept_scope_only) {
+                (true, true) => ("Intercept turned on", "Holds what is in scope"),
+                (true, false) => ("Intercept turned on", "Holds all traffic"),
+                (false, _) => ("Intercept turned off", "Traffic passes"),
+            };
+            return Some(("intercept", title, does.to_string()));
+        }
+        let said: Vec<String> = changed
+            .iter()
             .map(|(field, name)| match &new[field] {
                 serde_json::Value::Bool(on) => {
                     format!("{name}: {}", if *on { "on" } else { "off" })
@@ -234,11 +253,17 @@ impl RuntimeSettingsSnapshot {
                 _ => format!("{name} changed"),
             })
             .collect();
-        if said.is_empty() {
-            "Nothing changed".to_string()
-        } else {
-            said.join(" · ")
-        }
+        let (source, title) =
+            if all(|field| field.contains("scope") && field != "intercept_scope_only") {
+                ("scope", "Scope changed")
+            } else if all(|field| field.starts_with("intercept_")) {
+                ("intercept", "Settings changed")
+            } else if all(|field| field.starts_with("oast_")) {
+                ("oast", "Settings changed")
+            } else {
+                ("settings", "Settings changed")
+            };
+        Some((source, title, said.join(" · ")))
     }
 
     pub fn redacted_for_read(mut self) -> Self {
@@ -718,12 +743,14 @@ mod tests {
     #[test]
     fn a_change_is_told_in_the_words_of_the_screen_and_without_its_values() {
         let before = RuntimeSettingsSnapshot::default();
-        assert_eq!(before.changes_from(&before), "Nothing changed");
+        assert_eq!(before.change_event(&before), None);
         let mut after = before.clone();
         after.intercept_enabled = !before.intercept_enabled;
         after.scope_patterns = vec!["app.example.com".into(), "api.example.com".into()];
         after.upstream_proxy.password = "hunter2".into();
-        let said = after.changes_from(&before);
+        let told = |after: &RuntimeSettingsSnapshot| after.change_event(&before).unwrap();
+        let (source, title, said) = told(&after);
+        assert_eq!((source, title), ("settings", "Settings changed"));
         assert_eq!(
             said,
             "Intercept requests: on · In scope: 2 listed · Proxy chain changed"
@@ -731,9 +758,32 @@ mod tests {
         let mut after = before.clone();
         after.oast_token = "hunter2".into();
         after.oast_polling_interval_secs += 1;
+        let (source, _, said) = told(&after);
+        assert_eq!(source, "oast");
+        assert_eq!(said, "OAST token changed · OAST polling interval changed");
+        // What one screen has is said there, and its switch is the title.
+        let mut after = before.clone();
+        after.block_out_of_scope = true;
+        assert_eq!(told(&after).0, "scope");
+        after.intercept_scope_only = false;
+        assert_eq!(told(&after).0, "settings");
+        after.block_out_of_scope = false;
         assert_eq!(
-            after.changes_from(&before),
-            "OAST token changed · OAST polling interval changed"
+            told(&after),
+            (
+                "intercept",
+                "Settings changed",
+                "Intercept in scope only: off".to_string()
+            )
+        );
+        after.intercept_enabled = true;
+        assert_eq!(
+            told(&after),
+            (
+                "intercept",
+                "Intercept turned on",
+                "Holds all traffic".to_string()
+            )
         );
     }
 

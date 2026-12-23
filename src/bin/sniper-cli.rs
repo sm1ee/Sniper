@@ -16619,7 +16619,12 @@ async fn handle_event_log(api: ApiClient, command: EventLogCommand) -> Result<()
     let EventLogCommand::List(args) = command;
     let session_id = pinned_read_session_id(&api, args.session_id).await?;
     let path = session_read_list_path("/api/event-log", Some(session_id), args.limit);
-    let entries: Vec<EventLogEntry> = api.get_json(&path).await?;
+    let mut entries: Vec<EventLogEntry> = api.get_json(&path).await?;
+    for entry in &mut entries {
+        // Where the Logger's row leads is the window's: `output-schema` fixes
+        // what is printed here.
+        entry.about = None;
+    }
     print_session_read_json(&entries, session_id)
 }
 

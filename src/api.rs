@@ -4848,15 +4848,16 @@ async fn update_runtime_settings(
     if scope(&previous) != scope(&snapshot) {
         session.listed_refusals.forget();
     }
-    session
-        .event_log
-        .push(
-            EventLevel::Info,
-            "runtime",
-            "Runtime settings updated",
-            snapshot.changes_from(&previous),
-        )
-        .await;
+    if let Some((source, title, message)) = snapshot.change_event(&previous) {
+        let screen = match source {
+            "settings" => "capture-settings",
+            screen => screen,
+        };
+        session
+            .event_log
+            .push_about(EventLevel::Info, source, title, message, screen)
+            .await;
+    }
     // Sync OAST config when runtime settings change
     session
         .oast
@@ -4898,17 +4899,19 @@ async fn update_runtime_settings(
         let requests = session.intercepts.forward_all().await;
         let responses = session.response_intercepts.forward_all().await;
         if requests + responses > 0 {
+            let went: Vec<_> = [(requests, "request"), (responses, "response")]
+                .into_iter()
+                .filter(|(count, _)| *count > 0)
+                .map(|(count, what)| count_of(count, what))
+                .collect();
             session
                 .event_log
-                .push(
+                .push_about(
                     EventLevel::Info,
                     "intercept",
                     "Held traffic forwarded",
-                    format!(
-                        "Intercept turned off: {} and {} forwarded",
-                        count_of(requests, "request"),
-                        count_of(responses, "response")
-                    ),
+                    went.join(" and "),
+                    "intercept",
                 )
                 .await;
             persist_nonrollbackable_event_log_mutation(
@@ -5092,7 +5095,7 @@ async fn update_startup_settings(
                         .await;
                     event_session
                         .event_log
-                        .push(level, "config", title, message)
+                        .push_about(level, "config", title, message, "capture-settings")
                         .await;
                     if let Err(error) = state
                         .persist_session_state_mutation_locked(&event_session)
@@ -6208,7 +6211,7 @@ async fn update_match_replace_rules(
     let rules = session.match_replace.replace_all(payload.rules).await;
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Info,
             "match_replace",
             "Rules updated",
@@ -6217,6 +6220,7 @@ async fn update_match_replace_rules(
                 count_of(rules.len(), "rule"),
                 rules.iter().filter(|rule| rule.is_enabled()).count()
             ),
+            "replace",
         )
         .await;
     if let Err(response) = persist_session_mutation_locked_or_response(&state, &session).await {
@@ -8009,29 +8013,30 @@ async fn drop_intercept_queue_item(
     let payload_session_id = payload.and_then(|Json(p)| p.session_id);
     let (session, require_active) =
         resolve_write_session(&state, &query, payload_session_id).await?;
-    let exists = match kind {
-        InterceptQueueKind::Request => session.intercepts.get(id).await.is_some(),
-        InterceptQueueKind::Response => session.response_intercepts.get(id).await.is_some(),
+    let held = match kind {
+        InterceptQueueKind::Request => session.intercepts.get(id).await.map(|it| it.named()),
+        InterceptQueueKind::Response => session
+            .response_intercepts
+            .get(id)
+            .await
+            .map(|it| it.named()),
     };
-    if !exists {
+    let Some(dropped) = held else {
         return Ok(StatusCode::NOT_FOUND.into_response());
-    }
+    };
     let _operation_guard = guard_session_write_operation(&state, &session, require_active).await?;
     let _mutation_guard = session.mutation_guard().await;
     let previous_events = session
         .event_log
         .snapshot(Some(state.config.max_entries))
         .await;
-    let (title, detail, action_label) = match kind {
+    // Info: what the person chose to do is no problem.
+    let (title, about, action_label) = match kind {
         InterceptQueueKind::Request => {
             if let Err(error) = session.intercepts.drop_request(id).await {
                 return Ok(intercept_action_error_status(&error).into_response());
             }
-            (
-                "Request dropped",
-                format!("Intercept item {id} dropped"),
-                "request intercept drop",
-            )
+            ("Request dropped", None, "request intercept drop")
         }
         InterceptQueueKind::Response => {
             if let Err(error) = session.response_intercepts.drop_response(id).await {
@@ -8039,14 +8044,14 @@ async fn drop_intercept_queue_item(
             }
             (
                 "Response dropped",
-                format!("Response intercept item {id} dropped"),
+                Some(("history", id).into()),
                 "response intercept drop",
             )
         }
     };
     session
         .event_log
-        .push(EventLevel::Warn, "intercept", title, detail)
+        .push_with_evicted(EventLevel::Info, "intercept", title, dropped, about)
         .await;
     persist_nonrollbackable_event_log_mutation(&state, &session, previous_events, action_label)
         .await;
@@ -8073,7 +8078,7 @@ async fn forward_all_intercept_queue(
             (
                 count,
                 "All requests forwarded",
-                format!("{} forwarded", count_of(count, "intercepted request")),
+                count_of(count, "request"),
                 "request intercept forward all",
             )
         }
@@ -8082,7 +8087,7 @@ async fn forward_all_intercept_queue(
             (
                 count,
                 "All responses forwarded",
-                format!("{} forwarded", count_of(count, "intercepted response")),
+                count_of(count, "response"),
                 "response intercept forward all",
             )
         }
@@ -8090,7 +8095,7 @@ async fn forward_all_intercept_queue(
     if count > 0 {
         session
             .event_log
-            .push(EventLevel::Info, "intercept", title, detail)
+            .push_about(EventLevel::Info, "intercept", title, detail, "intercept")
             .await;
         persist_nonrollbackable_event_log_mutation(&state, &session, previous_events, action_label)
             .await;
@@ -8150,6 +8155,7 @@ async fn forward_intercept(
         // path; avoid rejecting non-editable headers/framing on unedited forwards.
         intercept_record.request
     };
+    let forwarded = format!("{} {}{}", request.method, request.host, request.path);
     let _operation_guard =
         ok_or_return!(guard_session_write_operation(&state, &session, require_active).await);
     let _mutation_guard = session.mutation_guard().await;
@@ -8170,7 +8176,7 @@ async fn forward_intercept(
             EventLevel::Info,
             "intercept",
             "Request forwarded",
-            format!("Intercept item {id} forwarded"),
+            forwarded,
         )
         .await;
     persist_nonrollbackable_event_log_mutation(
@@ -8341,11 +8347,12 @@ async fn clear_transactions(
             .await;
         session
             .event_log
-            .push(
+            .push_about(
                 EventLevel::Info,
                 "capture",
                 "History cleared",
                 format!("{} removed", count_of(removed, "captured request")),
+                "history",
             )
             .await;
 
@@ -8573,23 +8580,22 @@ async fn forward_response_intercept(
     let id = ok_or_return!(parse_uuid_param(&id));
     let (session, require_active) =
         ok_or_return!(resolve_write_session(&state, &query, payload.session_id).await);
-    let Some(intercept_record) = session.response_intercepts.get(id).await else {
+    let Some(mut intercept_record) = session.response_intercepts.get(id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let payload_edited = payload
         .edited
         .unwrap_or_else(|| payload.response != intercept_record.response);
-    let response_payload = if payload_edited {
-        ok_or_return!(canonicalize_intercept_forward_response(
+    if payload_edited {
+        intercept_record.response = ok_or_return!(canonicalize_intercept_forward_response(
             payload.response,
             &intercept_record.method
         )
-        .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()))
-    } else {
-        // Forwarding untouched uses the original raw response bytes on the
-        // proxy path (PassThrough), so bypass editable canonicalization.
-        intercept_record.response
-    };
+        .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()));
+    }
+    // Forwarding untouched uses the original raw response bytes on the proxy
+    // path (PassThrough), so it bypasses editable canonicalization.
+    let forwarded = intercept_record.named();
     let _operation_guard =
         ok_or_return!(guard_session_write_operation(&state, &session, require_active).await);
     let _mutation_guard = session.mutation_guard().await;
@@ -8599,18 +8605,19 @@ async fn forward_response_intercept(
         .await;
     if let Err(error) = session
         .response_intercepts
-        .forward(id, response_payload, payload_edited)
+        .forward(id, intercept_record.response, payload_edited)
         .await
     {
         return intercept_action_error_status(&error).into_response();
     }
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Info,
             "intercept",
             "Response forwarded",
-            format!("Response intercept item {id} forwarded"),
+            forwarded,
+            ("history", id),
         )
         .await;
     persist_nonrollbackable_event_log_mutation(
@@ -18834,6 +18841,8 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(queue.list().await.is_empty());
+        let logged = &original.event_log.list(Some(1)).await[0];
+        assert_eq!(logged.message, "GET example.test/forwarded");
         match task.await.unwrap() {
             InterceptResolution::Forward { request, .. } => assert_eq!(request.path, "/forwarded"),
             other => panic!("expected forward resolution, got {other:?}"),
@@ -19008,6 +19017,11 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(queue.list().await.is_empty());
+        let logged = serde_json::to_value(&original.event_log.list(Some(1)).await[0]).unwrap();
+        assert_eq!(logged["message"], "GET example.test/queued answered 204");
+        // A held answer has the id of its row in History.
+        let row = serde_json::json!({ "screen": "history", "id": record_id });
+        assert_eq!(logged["about"], row);
         match task.await.unwrap() {
             ResponseInterceptResolution::Forward { response, .. } => {
                 assert_eq!(response.status, 204)
@@ -19196,6 +19210,10 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(queue.list().await.is_empty());
+        let logged = serde_json::to_value(&original.event_log.list(Some(1)).await[0]).unwrap();
+        assert_eq!(logged["message"], "GET example.test/queued");
+        // What the person chose to do is no problem.
+        assert_eq!(logged["level"], "info");
         assert!(matches!(task.await.unwrap(), InterceptResolution::Drop(_)));
     }
 
@@ -19247,6 +19265,8 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(queue.list().await.is_empty());
+        let logged = &original.event_log.list(Some(1)).await[0];
+        assert_eq!(logged.message, "GET example.test/queued answered 200");
         assert!(matches!(
             task.await.unwrap(),
             ResponseInterceptResolution::Drop
@@ -19790,6 +19810,32 @@ mod tests {
             response_task.await.unwrap(),
             ResponseInterceptResolution::Forward { edited: false, .. }
         ));
+        let log = session.event_log.list(None).await;
+        let said: Vec<_> = log
+            .iter()
+            .rev()
+            .map(|entry| {
+                let entry = serde_json::to_value(entry).unwrap();
+                ["source", "title", "message"]
+                    .map(|field| entry[field].as_str().unwrap().to_string())
+                    .into_iter()
+                    .chain([entry["about"]["screen"].to_string()])
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                r#"intercept | Intercept turned on | Holds what is in scope | "intercept""#,
+                r#"scope | Scope changed | In scope: 1 listed | "scope""#,
+                r#"intercept | Intercept turned off | Traffic passes | "intercept""#,
+                r#"intercept | Held traffic forwarded | 1 request and 1 response | "intercept""#,
+            ]
+        );
+        // Saving a setting as it is changes nothing.
+        assert_eq!(set(Some(false), None).await.status(), StatusCode::OK);
+        assert_eq!(session.event_log.len().await, log.len());
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
@@ -23525,7 +23571,7 @@ mod tests {
         assert_eq!(inactive_events.len(), 2);
         assert!(inactive_events
             .iter()
-            .any(|entry| entry.title == "Runtime settings updated"));
+            .any(|entry| entry.title == "Settings changed"));
         assert!(inactive_events
             .iter()
             .any(|entry| entry.title == "Inactive event"));

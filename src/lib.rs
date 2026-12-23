@@ -115,10 +115,7 @@ pub async fn run_with_config(config: AppConfig) -> Result<()> {
                 .log_info(
                     "runtime",
                     "Sniper started",
-                    format!(
-                        "Proxy listener {} and UI listener {} are starting",
-                        proxy_addr, config.ui_addr
-                    ),
+                    format!("Proxy at {}, UI at {}", proxy_addr, config.ui_addr),
                 )
                 .await;
 
@@ -157,6 +154,7 @@ pub async fn run_with_config(config: AppConfig) -> Result<()> {
                         "Could not bind proxy to {}: {}. The UI is available but proxy capture is offline.",
                         config.proxy_addr, bind_error
                     ),
+                    "capture-settings",
                 )
                 .await;
 

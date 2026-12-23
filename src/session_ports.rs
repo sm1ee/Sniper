@@ -1794,7 +1794,9 @@ mod tests {
             events
                 .iter()
                 .any(|event| event.title == "Session port number released"
-                    && event.message.contains(&port.to_string())),
+                    && event.message.contains(&port.to_string())
+                    // By its name: nobody knows a session by its id.
+                    && !event.message.contains(&session.to_string())),
             "{events:?}"
         );
         // It is not given again, to this session or another.

@@ -577,10 +577,12 @@ async fn response_intercept_drop_records_synthetic_response_version() {
         String::from_utf8(buffer).unwrap()
     });
 
+    let mut held = None;
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let pending = session.response_intercepts.list().await;
             if let Some(item) = pending.first() {
+                held = Some(item.id);
                 session
                     .response_intercepts
                     .drop_response(item.id)
@@ -596,6 +598,10 @@ async fn response_intercept_drop_records_synthetic_response_version() {
 
     let response = client.await.unwrap();
     assert!(response.contains("502 Bad Gateway"));
+    let queued = logged(&session, "Response queued").await;
+    let place = format!("{upstream_addr}/drop-response-version");
+    assert_eq!(queued["message"], format!("GET {place} answered 200"));
+    assert_eq!(queued["about"]["id"], held.unwrap().to_string());
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -604,6 +610,8 @@ async fn response_intercept_drop_records_synthetic_response_version() {
                 .iter()
                 .find(|record| record.path == "/drop-response-version")
             {
+                // So the log's row leads to it held and let go.
+                assert_eq!(Some(record.id), held);
                 assert_eq!(record.status, Some(502));
                 assert_eq!(record.http_version.as_deref(), Some("HTTP/1.1"));
                 assert_eq!(record.response_http_version.as_deref(), Some("HTTP/1.1"));
@@ -1185,6 +1193,72 @@ async fn start_proxy(
     (state, address, handle)
 }
 
+/// The newest event with this title, as the API gives it.
+async fn logged(session: &sniper::session::SessionContext, title: &str) -> serde_json::Value {
+    for _ in 0..100 {
+        let events = session.event_log.list(None).await;
+        if let Some(event) = events.iter().find(|event| event.title == title) {
+            return serde_json::to_value(event).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no event \"{title}\"");
+}
+
+// An error in the log said that a request failed and not which row of History
+// has it.
+#[tokio::test]
+async fn an_event_of_a_failed_request_leads_to_its_row() {
+    let (state, proxy, handle) = start_proxy("event-leads-to-row").await;
+    let session = state.session().await;
+    // A server that promises more than it sends, and an address without one.
+    let cut = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cut_addr = cut.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = cut.accept().await {
+            let _ = socket.read(&mut [0_u8; 1024]).await;
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nend";
+            let _ = socket.write_all(answer).await;
+        }
+    });
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+
+    for (through_proxy, addr, title) in [
+        (true, closed_addr, "Upstream request failed"),
+        (false, closed_addr, "Upstream request failed"),
+        (false, cut_addr, "Response read failed"),
+    ] {
+        session.event_log.clear().await;
+        if through_proxy {
+            let mut stream = send_through(proxy, plain_get(addr, "/gone")).await;
+            read_until(&mut stream, "502").await;
+        } else {
+            let request = serde_json::from_value(serde_json::json!({
+                "scheme": "http", "host": addr.to_string(), "method": "GET", "path": "/gone",
+                "headers": [{ "name": "host", "value": addr.to_string() }], "body": "",
+            }))
+            .unwrap();
+            let _ =
+                sniper::proxy::send_replay_request(state.clone(), request, None, None, None).await;
+        }
+        let about = logged(&session, title).await["about"].clone();
+        assert_eq!(about["screen"], "history", "{title}");
+        let id = about["id"].as_str().expect("a row").parse().unwrap();
+        let mut row = None;
+        for _ in 0..100 {
+            row = session.store.get(id).await;
+            if row.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(row.expect("the row is in History").host, addr.to_string());
+    }
+    handle.abort();
+}
+
 /// A loopback server that says `greeting` on accept, then echoes.
 async fn echo_server(greeting: &'static [u8]) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1755,6 +1829,12 @@ async fn a_websocket_does_not_rewrite_the_saved_traffic() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(closed, "the relay records its end");
+    let id = session.websockets.list(None).await[0].id.to_string();
+    for title in ["Session opened", "Session closed"] {
+        let about = logged(&session, title).await["about"].clone();
+        let here = serde_json::json!({ "screen": "websockets", "id": id });
+        assert_eq!(about, here, "{title}");
+    }
     // Runs any full save that was asked for.
     let flushed = flush_pending_session_persists(state.as_ref()).await;
 

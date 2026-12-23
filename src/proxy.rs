@@ -890,7 +890,13 @@ pub async fn try_send_replay_request_for_session(
     if let Some((source, message)) = line {
         session
             .event_log
-            .push(EventLevel::Info, source, "Request sent", message)
+            .push_about(
+                EventLevel::Info,
+                source,
+                "Request sent",
+                message,
+                ("history", record.id),
+            )
             .await;
     }
     Ok(record)
@@ -1552,7 +1558,12 @@ fn describe_upstream_error(error: reqwest::Error, url: &str) -> String {
 
 /// Logs that a request got no answer, and gives the text for its row and for
 /// whoever sent it. The log leaves out what the query holds.
-async fn log_unanswered(session: &SessionContext, error: reqwest::Error, url: &Uri) -> String {
+async fn log_unanswered(
+    session: &SessionContext,
+    error: reqwest::Error,
+    url: &Uri,
+    record_id: Uuid,
+) -> String {
     let url = url.to_string();
     let message = format!(
         "Upstream request failed: {}",
@@ -1564,7 +1575,13 @@ async fn log_unanswered(session: &SessionContext, error: reqwest::Error, url: &U
     };
     session
         .event_log
-        .push(EventLevel::Warn, "proxy", "Upstream request failed", logged)
+        .push_about(
+            EventLevel::Warn,
+            "proxy",
+            "Upstream request failed",
+            logged,
+            ("history", record_id),
+        )
         .await;
     message
 }
@@ -3432,7 +3449,13 @@ async fn log_blocked_tunnel(
     if session.listed_refusals.first_host(&message, "tunnel") {
         session
             .event_log
-            .push(EventLevel::Warn, "proxy", "Blocked out of scope", message)
+            .push_about(
+                EventLevel::Warn,
+                "proxy",
+                "Blocked out of scope",
+                message,
+                "scope",
+            )
             .await;
     }
 }
@@ -5358,11 +5381,12 @@ async fn forward_websocket_request(
     if applied_response.traffic_changed {
         session
             .event_log
-            .push(
+            .push_about(
                 EventLevel::Info,
                 "match_replace",
                 "Rules applied",
                 applied_response.notes.join(" | "),
+                "replace",
             )
             .await;
     }
@@ -5407,6 +5431,12 @@ async fn forward_websocket_request(
         Version::HTTP_11,
         None,
     );
+    let id = Uuid::new_v4();
+    let about = if capture_enabled {
+        ("websockets", id)
+    } else {
+        ("history", http_record.id)
+    };
     insert_and_persist_quiet(
         &state,
         &session,
@@ -5416,16 +5446,16 @@ async fn forward_websocket_request(
     .await;
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Info,
             "websocket",
             "Session opened",
             format!("{}{}", forwarded_request.host, request_path),
+            about,
         )
         .await;
 
     let recorder = capture_enabled.then(|| {
-        let id = Uuid::new_v4();
         let recorder = WebSocketRecorder::start(&state, &session, id, started);
         recorder.open(WebSocketSessionRecord {
             id,
@@ -5481,7 +5511,13 @@ async fn forward_websocket_request(
                     recorder.close(close_note.clone()).await;
                     session
                         .event_log
-                        .push(EventLevel::Info, "websocket", "Session closed", close_note)
+                        .push_about(
+                            EventLevel::Info,
+                            "websocket",
+                            "Session closed",
+                            format!("{}{request_path}: {close_note}", forwarded_request.host),
+                            about,
+                        )
                         .await;
                     persist_session_state_quiet(&session);
                 }
@@ -5532,23 +5568,26 @@ async fn maybe_intercept_request(
         });
     }
 
+    let id = Uuid::new_v4();
+    let mut message = format!("{} {}{}", request.method, request.host, request.path);
+    if !peer_addr.ip().is_loopback() {
+        message += &format!(" from {}", peer_addr.ip());
+    }
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Info,
             "intercept",
             "Request queued",
-            format!(
-                "{} {}{} from {}",
-                request.method, request.host, request.path, peer_addr
-            ),
+            message,
+            ("intercept", id),
         )
         .await;
 
     let resolution = run_abortable_intercept_wait(
         session.id(),
         session.intercepts.enqueue(InterceptRecord {
-            id: Uuid::new_v4(),
+            id,
             started_at: Utc::now(),
             peer_addr: peer_addr.to_string(),
             request,
@@ -5599,11 +5638,12 @@ async fn say_let_go(session: &Arc<SessionContext>, count: usize, what: &str) {
     );
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Warn,
             "intercept",
             "Intercept queue full",
             message,
+            "intercept",
         )
         .await;
     persist_session_state_quiet(session);
@@ -5641,18 +5681,18 @@ async fn maybe_intercept_response(
 
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Info,
             "intercept",
             "Response queued",
             format!(
-                "{} {} {}{} → {}",
+                "{} {}{} answered {}",
                 record.method,
-                status.as_u16(),
                 record.host,
                 record.path,
-                record.id
+                status.as_u16()
             ),
+            ("history", record.id),
         )
         .await;
 
@@ -5669,7 +5709,9 @@ async fn maybe_intercept_response(
         session
             .response_intercepts
             .enqueue(ResponseInterceptRecord {
-                id: Uuid::new_v4(),
+                // The row it gets in History, so that one id finds it held
+                // and let go.
+                id: record.id,
                 started_at: Utc::now(),
                 scheme: record.scheme.clone(),
                 host: record.host.clone(),
@@ -6070,6 +6112,8 @@ async fn insert_and_persist_quiet(
 }
 
 struct ExchangeMeta {
+    /// The record's, so that an event that comes before it can name it.
+    id: Uuid,
     started_at: chrono::DateTime<Utc>,
     started: Instant,
     method: String,
@@ -6092,6 +6136,7 @@ impl ExchangeMeta {
         request_http_version: Option<Version>,
     ) -> Self {
         Self {
+            id: Uuid::new_v4(),
             started_at,
             started,
             method: request.method.clone(),
@@ -6113,7 +6158,7 @@ impl ExchangeMeta {
         response_http_version: Version,
         observed_socket_peer: Option<ObservedSocketPeer>,
     ) -> TransactionRecord {
-        with_record_http_versions(
+        let mut record = with_record_http_versions(
             TransactionRecord::http(
                 self.started_at,
                 self.method,
@@ -6131,7 +6176,9 @@ impl ExchangeMeta {
             self.request_http_version,
             Some(response_http_version),
         )
-        .with_observed_socket_peer(observed_socket_peer)
+        .with_observed_socket_peer(observed_socket_peer);
+        record.id = self.id;
+        record
     }
 
     fn into_synthetic_error(
@@ -6512,6 +6559,8 @@ async fn execute_streaming_http_exchange(
         };
     }
 
+    // Known ahead for the event of a failure, which comes before its row.
+    let record_id = Uuid::new_v4();
     match send_result {
         Ok(response) => {
             let observed_socket_peer = peer_capture.observe_response(&response);
@@ -6525,11 +6574,12 @@ async fn execute_streaming_http_exchange(
                 notes.push(message.clone());
                 session
                     .event_log
-                    .push(
+                    .push_about(
                         EventLevel::Warn,
                         "proxy",
                         "Unsupported upstream response transfer encoding",
                         message.clone(),
+                        ("history", record_id),
                     )
                     .await;
                 let (response, response_capture) = synthetic_error_response_for_method(
@@ -6538,7 +6588,7 @@ async fn execute_streaming_http_exchange(
                     &state,
                     method.as_str(),
                 );
-                let record = with_record_http_versions(
+                let mut record = with_record_http_versions(
                     TransactionRecord::http(
                         started_at,
                         method.to_string(),
@@ -6557,6 +6607,7 @@ async fn execute_streaming_http_exchange(
                     Some(Version::HTTP_11),
                 )
                 .with_observed_socket_peer(observed_socket_peer);
+                record.id = record_id;
                 store_record_and_scan(
                     &state,
                     &session,
@@ -6572,11 +6623,12 @@ async fn execute_streaming_http_exchange(
             if applied.traffic_changed {
                 session
                     .event_log
-                    .push(
+                    .push_about(
                         EventLevel::Info,
                         "match_replace",
                         "Rules applied",
                         applied.notes.join(" | "),
+                        "replace",
                     )
                     .await;
             }
@@ -6642,7 +6694,7 @@ async fn execute_streaming_http_exchange(
             )
         }
         Err(error) => {
-            let message = log_unanswered(&session, error, &absolute_uri).await;
+            let message = log_unanswered(&session, error, &absolute_uri, record_id).await;
             notes.push(message.clone());
             let (response, response_capture) = synthetic_error_response_for_method(
                 StatusCode::BAD_GATEWAY,
@@ -6650,7 +6702,7 @@ async fn execute_streaming_http_exchange(
                 &state,
                 method.as_str(),
             );
-            let record = with_record_http_versions(
+            let mut record = with_record_http_versions(
                 TransactionRecord::http(
                     started_at,
                     method.to_string(),
@@ -6668,6 +6720,7 @@ async fn execute_streaming_http_exchange(
                 request_http_version,
                 Some(Version::HTTP_11),
             );
+            record.id = record_id;
             store_record_and_scan(
                 &state,
                 &session,
@@ -7395,6 +7448,7 @@ async fn finish_buffered_http_exchange(
     response_rules: Vec<MatchReplaceRule>,
 ) -> ExecutedExchange {
     let meta = ExchangeMeta {
+        id: Uuid::new_v4(),
         started_at,
         started,
         method: method.to_string(),
@@ -7417,11 +7471,12 @@ async fn finish_buffered_http_exchange(
                 notes.push(message.clone());
                 session
                     .event_log
-                    .push(
+                    .push_about(
                         EventLevel::Warn,
                         "proxy",
                         "Unsupported upstream response transfer encoding",
                         message.clone(),
+                        ("history", meta.id),
                     )
                     .await;
                 return meta.into_error_exchange(
@@ -7452,11 +7507,12 @@ async fn finish_buffered_http_exchange(
                     if applied_response.traffic_changed {
                         session
                             .event_log
-                            .push(
+                            .push_about(
                                 EventLevel::Info,
                                 "match_replace",
                                 "Rules applied",
                                 applied_response.notes.join(" | "),
+                                "replace",
                             )
                             .await;
                     }
@@ -7492,11 +7548,12 @@ async fn finish_buffered_http_exchange(
                     notes.push(message.clone());
                     session
                         .event_log
-                        .push(
+                        .push_about(
                             EventLevel::Warn,
                             "proxy",
                             "Response read failed",
                             message.clone(),
+                            ("history", meta.id),
                         )
                         .await;
                     meta.into_error_exchange(
@@ -7510,7 +7567,7 @@ async fn finish_buffered_http_exchange(
             }
         }
         Err(error) => {
-            let message = log_unanswered(&session, error, &absolute_uri).await;
+            let message = log_unanswered(&session, error, &absolute_uri, meta.id).await;
             notes.push(message.clone());
             meta.into_error_exchange(&state, StatusCode::BAD_GATEWAY, message, notes, None)
         }
@@ -7550,11 +7607,12 @@ async fn apply_request_match_replace(
     if applied_request.traffic_changed {
         session
             .event_log
-            .push(
+            .push_about(
                 EventLevel::Info,
                 "match_replace",
                 "Rules applied",
                 applied_request.notes.join(" | "),
+                "replace",
             )
             .await;
     }
@@ -13291,6 +13349,43 @@ mod tests {
         );
         drop(original);
         drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The port of the client is noise, and so is an address when it is this
+    // machine's: the line names another device alone.
+    #[tokio::test]
+    async fn a_held_request_is_named_in_the_log_and_leads_to_the_queue() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-held-request-event");
+        let session = state.session().await;
+        let settings = serde_json::json!({
+            "intercept_enabled": true, "intercept_scope_only": false
+        });
+        let settings = serde_json::from_value(settings).unwrap();
+        session.runtime.update(settings).await.unwrap();
+        for (peer, said) in [
+            ("127.0.0.1:5000", "GET example.com/"),
+            ("192.0.2.7:5000", "GET example.com/ from 192.0.2.7"),
+        ] {
+            let held = tokio::spawn(maybe_intercept_request(
+                session.clone(),
+                peer.parse().unwrap(),
+                editable_request("example.com"),
+                false,
+            ));
+            while session.intercepts.list().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let id = session.intercepts.list().await[0].id;
+            let queued = &session.event_log.list(Some(1)).await[0];
+            let queued = serde_json::to_value(queued).unwrap();
+            assert_eq!(queued["message"], said);
+            let here = serde_json::json!({ "screen": "intercept", "id": id });
+            assert_eq!(queued["about"], here);
+            session.intercepts.drop_all().await;
+            assert!(held.await.unwrap().is_ok());
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
