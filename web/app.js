@@ -35391,6 +35391,23 @@ document.querySelectorAll("kbd[data-shortcut]").forEach((kbd) => {
   kbd.textContent = formatShortcut(kbd.dataset.shortcut);
 });
 
+// ↑/↓ walk the menu that is open; the list behind it took them before. The
+// menus a button opens have keys of their own.
+function onOpenMenuKeydown(event) {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+  if (!step || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || isSelectableTextTarget(event.target)) return;
+  const drawn = (element) => element.getClientRects().length > 0;
+  const menu = Array.from(document.querySelectorAll(".context-menu:not(.choice-menu, .browser-menu)")).find(drawn);
+  if (!menu) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const items = Array.from(menu.querySelectorAll(".context-menu-item:not(:disabled)")).filter(drawn);
+  const at = items.indexOf(document.activeElement);
+  const next = at < 0 ? (step > 0 ? 0 : items.length - 1) : (at + step + items.length) % items.length;
+  items[next]?.focus();
+}
+document.addEventListener("keydown", onOpenMenuKeydown, true);
+
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !els.contextMenu.classList.contains("hidden")) {
     closeContextMenu();
