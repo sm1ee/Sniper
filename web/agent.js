@@ -243,9 +243,6 @@
       copy.setAttribute("aria-label", "Copy");
       return copy;
     }
-    // Below the answer a turn ended with: the text as the agent wrote it, and
-    // how long the person waited for it.
-    const doneLine = (item) => make("div", "agent-done", [copyButton(item.text), make("span", "", duration(item.took))]);
     const answers = {
       number: (part) => button("agent-number", part, () => app.openNumber(Number(part.slice(1))).catch(app.fail)),
       code: (text) => make("div", "agent-code", [make("pre", "", text), copyButton(text)]),
@@ -258,12 +255,41 @@
       if (["ask", "allow"].includes(item.kind)) return drawCard(entry);
       node.className = "agent-" + item.kind;
       if (item.kind === "agent") {
-        node.replaceChildren(...prose(item.text, make, answers), ...(item.took === undefined ? [] : [doneLine(item)]));
+        // The answer a turn ended with can be copied as the agent wrote it.
+        const done = item.took === undefined ? [] : [make("div", "agent-done", [copyButton(item.text)])];
+        node.replaceChildren(...prose(item.text, make, answers), ...done);
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
         node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
       } else {
         node.replaceChildren(...written(item));
       }
+    }
+
+    // The steps of a turn that is over go into one line, where the first one
+    // was, which opens on them.
+    function foldTurn(turn) {
+      const steps = turn.filter(({ item }) => item.kind === "step" && !item.stays);
+      const took = turn.find(({ item }) => item.took !== undefined)?.item.took;
+      // Without a time one line would only take the place of another.
+      if (steps.length < (took === undefined ? 2 : 1)) return;
+      const [first] = steps;
+      if (!first.fold) {
+        first.fold = make("details", "agent-fold");
+        first.fold.addEventListener("toggle", drawEnd);
+        log.insertBefore(first.fold, first.node);
+      }
+      if (first.fold.children.length > steps.length) return;
+      const says = took === undefined ? steps.length + " steps" : "Worked for " + duration(took);
+      first.fold.replaceChildren(make("summary", "", says), ...steps.map(({ node }) => node));
+    }
+    function foldTurns() {
+      let turn = [];
+      for (const entry of items.values()) {
+        if (entry.item.kind !== "you") { turn.push(entry); continue; }
+        foldTurn(turn);
+        turn = [];
+      }
+      if (!busy) foldTurn(turn);
     }
 
     function drawUnread(now = []) {
@@ -323,7 +349,10 @@
     }
 
     function clear() {
-      for (const { node } of items.values()) node.remove();
+      for (const { node, fold } of items.values()) {
+        node.remove();
+        fold?.remove();
+      }
       items.clear();
       drawUnread();
     }
@@ -348,6 +377,8 @@
         entry.item = item;
         draw(entry);
       }
+      // Not under who has scrolled up to read them.
+      if (follow || !live) foldTurns();
       drawUnread(changes.unread);
       render();
       if (follow) toEnd();
@@ -582,6 +613,7 @@
     log.addEventListener("scroll", drawEnd);
     end.addEventListener("click", () => {
       const card = waitingCard();
+      foldTurns();
       if (card) toCard(card); else toEnd();
       // It goes out of sight, and the keys that answer the card are the field's.
       text.focus({ preventScroll: true });

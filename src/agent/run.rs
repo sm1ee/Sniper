@@ -609,8 +609,8 @@ enum Heard {
     Text(String),
     /// What comes next is another answer.
     TextEnds,
-    /// For the person, and not from the model.
-    Note(String),
+    /// For the person, and not from the model. `stays` is the step's.
+    Note { text: String, stays: bool },
     /// It has come to these messages.
     Read(Vec<Uuid>),
     /// The end of a turn, and why it failed if it did.
@@ -909,7 +909,8 @@ impl Dialect for Claude {
                         why => why,
                     };
                     let why = why.replace('_', " ");
-                    return vec![Heard::Note(format!("Answered at standard speed: {why}"))];
+                    let text = format!("Answered at standard speed: {why}");
+                    return vec![Heard::Note { text, stays: true }];
                 }
                 Vec::new()
             }
@@ -945,7 +946,8 @@ impl Dialect for Claude {
                         _ if of_a_helper => {}
                         "tool_use" if !text_of(part, "/name").starts_with(CLAUDE_TOOLS) => {
                             let work = text_of(part, "/input/description");
-                            heard.push(Heard::Note(format!("Helper: {work}")));
+                            let text = format!("Helper: {work}");
+                            heard.push(Heard::Note { text, stays: false });
                         }
                         "text" if whole => {
                             self.answered = true;
@@ -2120,10 +2122,11 @@ async fn run(
                 Heard::Say(line) => talk.say(line),
                 Heard::Text(text) => writing = agents.write(&token, writing, text),
                 Heard::TextEnds => writing = None,
-                Heard::Note(text) => agents.step(
+                Heard::Note { text, stays } => agents.step(
                     &token,
                     Step {
                         text,
+                        stays,
                         ..Step::default()
                     },
                 ),
@@ -2351,6 +2354,7 @@ mod tests {
     fn stopped() -> What {
         What::Step(Step {
             text: "Stopped".to_string(),
+            stays: true,
             ..Step::default()
         })
     }
@@ -3023,7 +3027,7 @@ mod tests {
         let items = it.answer().await;
         assert!(
             matches!(&items[1], What::Step(step)
-                if step.text == "Answered at standard speed: extra usage disabled"),
+                if step.stays && step.text == "Answered at standard speed: extra usage disabled"),
             "{items:?}"
         );
         assert_eq!(items[2], agent("opus-5 medium"));

@@ -1520,7 +1520,7 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   color: var(--toggle-warn);
 }
 
-.agent-panel button:focus-visible {
+.agent-panel :is(button, summary):focus-visible {
   outline: 2px solid var(--point-border);
   outline-offset: 1px;
 }
@@ -1582,7 +1582,7 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 }
 
 /* What it did reads as one list, whatever number of lines it is. */
-.agent-log > .agent-step + .agent-step,
+.agent-log > :is(.agent-step, .agent-fold) + .agent-step,
 .agent-log > .agent-step + .hidden + .agent-step {
   margin-top: -12px;
 }
@@ -1601,6 +1601,24 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   color: var(--text);
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+/* The steps of a turn that is over. */
+.agent-fold {
+  color: var(--text-dim);
+}
+
+.agent-fold > summary {
+  width: fit-content;
+  border-radius: 4px;
+}
+
+.agent-fold > summary:hover {
+  color: var(--text);
+}
+
+.agent-fold > .agent-step {
+  margin: 4px 0 0 16px;
 }
 
 .agent-error {
@@ -1705,13 +1723,7 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 }
 
 .agent-done {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   color: var(--text-dim);
-  font-size: var(--font-xs);
-  user-select: none;
-  -webkit-user-select: none;
 }
 
 .agent-copy {

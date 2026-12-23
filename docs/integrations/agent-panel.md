@@ -26,7 +26,10 @@ You can write while the agent works. It reads that at its next step, and the
 message is dim until then. OMP and OpenCode cannot take a message in between, so
 they stop what they are at and go on with yours. A card that waits is skipped.
 Esc in the field, or the square button, stops the agent. Under a finished answer
-is a button that copies it and the time it took.
+is a button that copies it.
+
+When the agent is done, the lines of what it did are one line, **Worked for 2m 10s**.
+Click it to see them.
 
 While a card waits and nothing is typed, Enter presses its main button and Esc
 skips it. When you have scrolled up, **Waiting for you** above the field goes to

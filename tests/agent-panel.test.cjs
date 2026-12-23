@@ -24,7 +24,7 @@ class Node {
   }
   set textContent(text) { this.children = []; this.own = text; }
   get textContent() { return this.own + this.children.map((child) => child.textContent).join(""); }
-  append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+  append(...nodes) { for (const node of nodes) { node.parent?.children.includes(node) && node.remove(); node.parent = this; this.children.push(node); } }
   insertBefore(node, before) { node.parent = this; this.children.splice(this.children.indexOf(before), 0, node); }
   replaceChildren(...nodes) { this.own = ""; this.children = []; this.append(...nodes); }
   remove() { this.parent.children = this.parent.children.filter((child) => child !== this); }
@@ -728,15 +728,53 @@ test("Fast is offered where the model has it, and is on only when the person cho
   assert.equal(label(own), "Medium · Fast");
 });
 
-test("the answer that ends a turn can be copied, and says how long the turn took", async () => {
+test("the steps of a turn that is over are one line that says how long it took, and opens on them", async () => {
+  const you = (id) => ({ id, kind: "you", text: "Look " + id });
+  const step = (id, more) => ({ id, kind: "step", text: "Step " + id, record_id: "r" + id, ...more });
+  const answer = (id, took) => ({ id, kind: "agent", text: "Answer " + id, took });
+  for (const [took, label] of [[0, "<1s"], [49, "49s"], [130, "2m 10s"], [3870, "1h 4m"]]) {
+    const f = fixture();
+    f.say([you(1), step(2), answer(3), step(4)]);
+    assert.deepEqual(f.shown().slice(0, 4), ["Look 1", "Step 2", "Answer 3", "Step 4"], "as they come while it works");
+    f.say([card("skipped", { id: 5 }), answer(6, took)], { working: false });
+    assert.deepEqual(f.shown(), ["Look 1", `Worked for ${label}Step 2Step 4`, "Answer 3", "Skipped GET http://example.com/a", "Answer 6"]);
+    const fold = f.get("agentLog").children[1];
+    assert.deepEqual([fold.tag, fold.children[0].tag, !!fold.open], ["details", "summary", false]);
+    f.press("Step 4");
+    assert.deepEqual(f.calls, ["record r4"]);
+    // The next turn is another, and one that ran on after its answer is not lost.
+    f.say([step(7), you(8), step(9)]);
+    assert.deepEqual(f.shown().slice(1), [`Worked for ${label}Step 2Step 4Step 7`, "Answer 3", "Skipped GET http://example.com/a", "Answer 6", "Look 8", "Step 9", ""]);
+    f.say([you(1), step(2), answer(3), step(4)]);
+    assert.equal(f.get("agentLog").children[1], fold, "also when the stream starts again");
+    f.say([], { conversation: "c2", working: false });
+    assert.deepEqual(f.shown(), []);
+  }
+
+  // One that has no time: it was stopped, or something else was written.
+  const f = fixture();
+  f.say([you(1), step(2), step(3), you(4), step(5), step(6), step(7, { text: "Stopped", record_id: undefined, stays: true }), you(8), step(9), { id: 10, kind: "error", text: "Not logged in" }], { working: false });
+  assert.deepEqual(f.shown(), ["Look 1", "2 stepsStep 2Step 3", "Look 4", "2 stepsStep 5Step 6", "Stopped", "Look 8", "Step 9", "Not logged in"]);
+});
+
+test("steps are not folded under who is reading them", () => {
+  const f = fixture(), log = f.get("agentLog");
+  const steps = [2, 3].map((id) => ({ id, kind: "step", text: "Step " + id }));
+  f.say([{ id: 1, kind: "you", text: "Look" }, ...steps]);
+  Object.assign(log, { scrollHeight: 1000, scrollTop: 100 });
+  f.say([{ id: 4, kind: "agent", text: "Done", took: 12 }], { working: false });
+  assert.deepEqual(f.shown(), ["Look", "Step 2", "Step 3", "Done"]);
+  f.get("agentEnd").fire("click");
+  assert.deepEqual(f.shown(), ["Look", "Worked for 12sStep 2Step 3", "Done"]);
+});
+
+test("the answer that ends a turn can be copied", async () => {
   const f = fixture();
   const done = () => f.get("agentLog").all((node) => node.className === "agent-done");
   f.say([{ id: 1, kind: "you", text: "Look" }, { id: 2, kind: "agent", text: "Looking" }, { id: 3, kind: "agent", text: "It is **open**" }]);
   assert.equal(done().length, 0, "not while it works");
-  for (const [took, label] of [[0, "<1s"], [49, "49s"], [192, "3m 12s"], [3870, "1h 4m"]]) {
-    f.say([{ id: 3, kind: "agent", text: "It is **open**", took }], { working: false });
-    assert.deepEqual(done().map((node) => node.textContent), [label]);
-  }
+  f.say([{ id: 3, kind: "agent", text: "It is **open**", took: 49 }], { working: false });
+  assert.deepEqual(done().map((node) => node.textContent), [""]);
   const [copy] = done()[0].children;
   assert.equal(copy.attributes["aria-label"], "Copy");
   copy.fire("click");

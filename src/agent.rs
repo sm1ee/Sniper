@@ -311,6 +311,10 @@ pub struct Step {
     /// The person asked to see it, so the window goes there by itself.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub show: bool,
+    /// For the person to read, and no part of the work: the panel leaves it in
+    /// view when it folds a turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stays: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -927,6 +931,7 @@ impl Agents {
                 if conversation.working {
                     let stopped = Step {
                         text: "Stopped".to_string(),
+                        stays: true,
                         ..Step::default()
                     };
                     conversation.push(What::Step(stopped), revision);
