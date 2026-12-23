@@ -83,7 +83,7 @@ pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<O
             Ok(page) => page,
             // What was done stays done, so it is told.
             Err(why) if outcome.done > 0 || outcome.failed.is_some() => {
-                Page::not_shown(&why, Vec::new())
+                Page::not_shown(&why, driver.listed().await.unwrap_or_default())
             }
             Err(why) => return Err(why),
         }),
@@ -766,11 +766,20 @@ impl Driver<'_> {
         if !self.drive.own.contains(&id) {
             return Err(NOT_THEIRS.to_string());
         }
-        // A page can ask before it is left. The end of the connection says that
-        // the tab is closed.
-        let wire = self.wire().await?;
-        wire.send("Page.close", json!({})).await?;
-        let _ = wire.pause(Duration::from_secs(1)).await;
+        match self.wire().await {
+            // A page can ask before it is left. The end of the connection says that
+            // the tab is closed.
+            Ok(wire) => {
+                wire.send("Page.close", json!({})).await?;
+                let _ = wire.pause(Duration::from_secs(1)).await;
+            }
+            // A dialog holds the page up, and not the browser.
+            Err(_) => {
+                let close = format!("/json/close/{id}");
+                self.browser.ask(reqwest::Method::GET, &close).await?;
+                sleep(Duration::from_millis(300)).await;
+            }
+        }
         self.take_notes();
         self.wire = None;
         self.drive.own.remove(&id);
@@ -795,7 +804,8 @@ impl Driver<'_> {
             };
             let mut wire = self.browser.attach(id).await?;
             (wire.acted, wire.own) = (self.acted, self.drive.own.contains(id));
-            // A dialog that is open already is answered here, or holds this up.
+            // A dialog that came up with nobody connected holds this up, and Chrome
+            // does not tell of it.
             wire.call_within(CALL / 3, "Page.enable", json!({})).await?;
             let tree = wire.call("Page.getFrameTree", json!({})).await?;
             let main = tree["frameTree"]["frame"]["id"].as_str();
@@ -950,9 +960,9 @@ impl Driver<'_> {
             let other = || own.or(tabs.first()).map(|tab| tab.id.clone());
             self.drive.tab = before.or_else(other);
         }
-        let Some(id) = self.drive.tab.clone() else {
+        if self.drive.tab.is_none() {
             return Ok(Page::not_shown(NO_TAB, Vec::new()));
-        };
+        }
         let mut page = self.page().await;
         for _ in 0..2 {
             // A page that is on its way elsewhere is read where it arrives.
@@ -967,23 +977,28 @@ impl Driver<'_> {
             page = self.page().await;
         }
         let page = page?.ok_or("The page keeps changing. Wait, then read it again.")?;
-        let tabs = self.browser.tabs().await?;
-        let title = tabs.iter().find(|tab| tab.id == id);
+        let tabs = self.listed().await?;
+        let title = tabs.iter().find(|tab| tab.current);
         Ok(Page {
-            title: title.map_or(String::new(), |tab| tree::folded(&tab.title)),
-            tabs: tabs
-                .iter()
-                .enumerate()
-                .map(|(at, tab)| Tab {
-                    number: at + 1,
-                    title: tree::folded(&tab.title),
-                    url: tab.url.clone(),
-                    current: tab.id == id,
-                    id: tab.id.clone(),
-                })
-                .collect(),
+            title: title.map_or(String::new(), |tab| tab.title.clone()),
+            tabs,
             ..page
         })
+    }
+
+    /// The tabs as an answer lists them.
+    async fn listed(&self) -> Result<Vec<Tab>, String> {
+        let tabs = self.browser.tabs().await?.into_iter().enumerate();
+        let current = self.drive.tab.as_ref();
+        Ok(tabs
+            .map(|(at, tab)| Tab {
+                number: at + 1,
+                title: tree::folded(&tab.title),
+                current: current == Some(&tab.id),
+                url: tab.url,
+                id: tab.id,
+            })
+            .collect())
     }
 
     /// The page as text. None when it was left for another one meanwhile.
@@ -1067,11 +1082,13 @@ fn has_another_frame(node: &Value, own: &[String]) -> bool {
         || inside.any(|node| has_another_frame(node, own))
 }
 
-/// Waits until the page has loaded, asks for nothing and stays as it is.
+/// Waits until the page has loaded, asks for nothing and stays as it is. One that
+/// has opened a tab is not waited for: a dialog that comes up there before the
+/// connection does can be answered by nobody but the person.
 async fn quiet(wire: &mut Wire) -> Result<(), String> {
     let until = Instant::now() + QUIET;
     wire.pause(Duration::from_millis(150)).await?;
-    while Instant::now() < until {
+    while Instant::now() < until && !wire.opened_tab {
         let left = until - Instant::now();
         match wire.evaluate(left, STILL).await {
             Ok(still) if still["value"] == true && wire.loading.is_empty() => break,
@@ -1916,6 +1933,17 @@ mod tests {
         assert_eq!((outcome.done, outcome.failed), (1, None));
         assert_eq!(outcome.notes, [NOT_KEPT]);
         assert_eq!(drive.page.unwrap().url, SHOP);
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_a_dialog_holds_up_can_be_closed() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[goto(SHOP)]).await.unwrap();
+        shop.with(|browser| browser.held_up = Some("T2"));
+        let outcome = round(&shop, &mut drive, &[Step::Close]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(shop.with(|browser| browser.tabs.len()), 1);
+        assert!(drive.page.unwrap().text.contains("Sign in"));
     }
 
     #[tokio::test]

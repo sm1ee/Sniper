@@ -57,8 +57,11 @@ pub struct Browser {
     /// once the mouse does.
     pub frame_at: Option<&'static str>,
     pub comes_up: Option<&'static str>,
-    /// The kind of a dialog that is open before anybody connects.
+    /// The kind of a dialog that comes up as soon as somebody connects.
     pub open: Option<&'static str>,
+    /// The tab with one that was there before. Chrome says nothing of it, and the
+    /// page answers nothing.
+    pub held_up: Option<&'static str>,
     /// How often a new tab still says that its page has not come.
     pub on_its_way: usize,
     /// Whether the page asks before it is left.
@@ -140,6 +143,9 @@ impl Devtools {
                 browser.add("about:blank");
                 return tab(&browser.tabs[0]);
             }
+            if let Some(id) = path.strip_prefix("/json/close/") {
+                browser.tabs.retain(|(tab, _)| tab != id);
+            }
             let mut list: Vec<Value> = browser.tabs.iter().map(tab).collect();
             list.push(json!({ "id": "worker", "type": "service_worker", "url": "" }));
             Value::from(list)
@@ -158,6 +164,9 @@ impl Devtools {
         // What the page answers once its dialog is closed.
         let mut held = None;
         while let Some(Ok(Message::Text(call))) = socket.next().await {
+            if self.with(|browser| browser.held_up == Some(&tab)) {
+                continue;
+            }
             let call: Value = serde_json::from_str(&call).unwrap();
             let method = call["method"].as_str().unwrap();
             if call["params"].get("promptText") == Some(&Value::Null) {
