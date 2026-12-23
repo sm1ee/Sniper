@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     future::Future,
     net::{IpAddr, SocketAddr},
@@ -23,8 +23,9 @@ use futures_util::{
 use http::{
     header::{
         HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST,
-        SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
-        SEC_WEBSOCKET_VERSION, TRANSFER_ENCODING, UPGRADE,
+        PROXY_AUTHENTICATE, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_KEY,
+        SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, TRANSFER_ENCODING, UPGRADE,
+        WWW_AUTHENTICATE,
     },
     request::Parts,
     uri::Authority,
@@ -193,11 +194,19 @@ impl FrozenSocketPeerCapture {
     }
 }
 
+/// A connection that a client made to the proxy.
+struct ClientConnection {
+    /// For the records its requests make.
+    address: IpAddr,
+    /// Its own connections to hosts that sign one in. They end with it.
+    clients: Mutex<HashMap<ProxyClientCacheKey, ProxyClient>>,
+}
+
 tokio::task_local! {
-    /// The address of the client whose connection this task serves, for the
-    /// records it makes. Set once per accepted connection, and carried into
-    /// the tunnel, MITM and WebSocket work that connection starts.
-    static CLIENT_ADDRESS: IpAddr;
+    /// The client connection this task serves. Set once per accepted
+    /// connection, and carried into the tunnel, MITM and WebSocket work that
+    /// connection starts.
+    static CLIENT_CONNECTION: Arc<ClientConnection>;
     /// How long the scan whose request this task sends waits for the answer.
     static SCAN_WAIT: Arc<ScanWait>;
 }
@@ -209,7 +218,7 @@ struct ScanWait {
 }
 
 fn current_client_address() -> Option<IpAddr> {
-    CLIENT_ADDRESS.try_with(|address| *address).ok()
+    CLIENT_CONNECTION.try_with(|client| client.address).ok()
 }
 
 /// Gives a record the address of the client this task serves, unless it
@@ -604,10 +613,14 @@ async fn serve_listener(
         tokio::spawn(async move {
             let _connection = ForgetsConnection(connection_id);
             let (log_state, log_session) = (state.clone(), bound.clone());
-            let service = service_fn(move |request| {
+            let client = Arc::new(ClientConnection {
                 // A dual-stack `[::]` listener sees IPv4 clients as `::ffff:a.b.c.d`.
-                CLIENT_ADDRESS.scope(
-                    peer_addr.ip().to_canonical(),
+                address: peer_addr.ip().to_canonical(),
+                clients: Mutex::default(),
+            });
+            let service = service_fn(move |request| {
+                CLIENT_CONNECTION.scope(
+                    client.clone(),
                     handle_request(request, state.clone(), peer_addr, bound.clone()),
                 )
             });
@@ -994,22 +1007,29 @@ fn build_client(
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
 ) -> Result<ProxyClient> {
-    build_client_to(session, upstream_insecure, proxy, None)
+    build_client_to(session, upstream_insecure, proxy, None, false)
 }
 
-/// `build_client`, with every connection made to `dialed` where one is given.
+/// `build_client`, with every connection made to `dialed` where one is given,
+/// and shared with no other client connection where it is to be its `own`.
 fn build_client_to(
     session: Uuid,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     dialed: Option<&str>,
+    own: bool,
 ) -> Result<ProxyClient> {
+    let connection = CLIENT_CONNECTION.try_with(Arc::clone).ok();
+    let clients = match connection.as_ref().filter(|_| own) {
+        Some(connection) => &connection.clients,
+        None => &*PROXY_CLIENT_CACHE,
+    };
     // Re-check dynamic own-listener rules before serving a cached pool so a
     // session port opened after the client was cached is still refused.
     proxy.check_ready()?;
     let mut key = ProxyClientCacheKey::from_config(session, upstream_insecure, proxy);
     key.dialed = dialed.map(str::to_string);
-    if let Some(client) = PROXY_CLIENT_CACHE
+    if let Some(client) = clients
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&key)
@@ -1027,14 +1047,52 @@ fn build_client_to(
     let client = builder
         .build()
         .context("failed to build upstream HTTP client")?;
-    let mut cache = PROXY_CLIENT_CACHE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut cache = clients.lock().unwrap_or_else(|error| error.into_inner());
     if cache.len() >= MAX_CACHED_PROXY_CLIENTS {
         cache.clear();
     }
     cache.insert(key, client.clone());
     Ok(client)
+}
+
+/// The hosts of each session that sign in a connection and not a request, as
+/// NTLM does. Whatever comes on such a connection next is answered as that
+/// person, so a client connection shares none of them with another.
+static CONNECTION_SIGN_INS: LazyLock<Mutex<HashSet<(Uuid, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Whether a value asks for a sign-in of the connection, or is one.
+fn signs_in_the_connection(value: &str) -> bool {
+    value.split(',').any(|part| {
+        let scheme = part.trim_start().split(' ').next().unwrap_or_default();
+        scheme.eq_ignore_ascii_case("ntlm") || scheme.eq_ignore_ascii_case("negotiate")
+    })
+}
+
+fn remember_connection_sign_in(session: Uuid, host: &str, answer: &HeaderMap) {
+    let asks = [WWW_AUTHENTICATE, PROXY_AUTHENTICATE].iter().any(|name| {
+        let mut values = answer.get_all(name).iter();
+        values.any(|value| value.to_str().is_ok_and(signs_in_the_connection))
+    });
+    if asks {
+        CONNECTION_SIGN_INS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((session, host.to_ascii_lowercase()));
+    }
+}
+
+/// Whether the request goes to such a host, or signs in unasked, as `curl
+/// --ntlm` does.
+fn needs_its_own_connection(session: Uuid, request: &EditableRequest) -> bool {
+    let signs_in = request.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("authorization") && signs_in_the_connection(&header.value)
+    });
+    signs_in
+        || CONNECTION_SIGN_INS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&(session, request.host.to_ascii_lowercase()))
 }
 
 /// Leads every name to one host.
@@ -1102,6 +1160,7 @@ fn forward_route(
     request: &EditableRequest,
     asked: Option<&AskedName>,
 ) -> Result<ForwardRoute> {
+    let own = needs_its_own_connection(session, request);
     // Plain HTTP says the name in `Host`, which is sent as it is.
     if let Some(AskedName(name)) = asked.filter(|_| request.scheme == "https") {
         let target = parse_request_authority(&request.host, &request.scheme)?;
@@ -1110,14 +1169,20 @@ fn forward_route(
                 .port
                 .unwrap_or(default_port_for_scheme(&request.scheme)?);
             return Ok(ForwardRoute {
-                client: build_client_to(session, upstream_insecure, proxy, Some(&target.host))?,
+                client: build_client_to(
+                    session,
+                    upstream_insecure,
+                    proxy,
+                    Some(&target.host),
+                    own,
+                )?,
                 named: Some(format!("{name}:{port}")),
                 peer: crate::upstream_proxy::UpstreamProxy::default().route_snapshot(),
             });
         }
     }
     Ok(ForwardRoute {
-        client: build_client(session, upstream_insecure, proxy)?,
+        client: build_client_to(session, upstream_insecure, proxy, None, own)?,
         named: None,
         peer: proxy.route_snapshot(),
     })
@@ -6758,6 +6823,7 @@ async fn execute_streaming_http_exchange(
             let reason = response.extensions().get::<ReasonPhrase>().cloned();
             let response_version = response.version();
             let response_headers = response.headers().clone();
+            remember_connection_sign_in(session.id(), &request.host, &response_headers);
             let method_text = method.to_string();
             if let Err(error) = validate_supported_transfer_encoding(&response_headers) {
                 let message = format!("Unsupported upstream response transfer encoding: {error}");
@@ -7726,6 +7792,7 @@ async fn finish_buffered_http_exchange(
             let reason = response.extensions().get::<ReasonPhrase>().cloned();
             let resp_version = response.version();
             let response_headers = response.headers().clone();
+            remember_connection_sign_in(session.id(), &meta.host, &response_headers);
             if let Err(error) = validate_supported_transfer_encoding(&response_headers) {
                 let message = format!("Unsupported upstream response transfer encoding: {error}");
                 notes.push(message.clone());
@@ -9588,7 +9655,7 @@ where
         abort.clone(),
     );
     remember_session_task(session_id, connection_id, reason, abort);
-    let client = current_client_address();
+    let client = CLIENT_CONNECTION.try_with(Arc::clone).ok();
     tokio::spawn(async move {
         let _session_owner = session_owner;
         let _connection = ForgetsConnection(connection_id);
@@ -9598,7 +9665,7 @@ where
         };
         let work = Abortable::new(future, registration);
         let _ = match client {
-            Some(address) => CLIENT_ADDRESS.scope(address, work).await,
+            Some(client) => CLIENT_CONNECTION.scope(client, work).await,
             None => work.await,
         };
     });
