@@ -2016,6 +2016,9 @@ impl Agents {
         self.change_run(token, |conversation, revision| {
             conversation.working = !conversation.unread.is_empty();
             conversation.revision = revision;
+            if !conversation.working {
+                self.calls.send_replace(());
+            }
             if let Some(text) = error {
                 conversation.push(What::Error { text }, revision);
                 return conversation.working;
@@ -2041,6 +2044,7 @@ impl Agents {
             conversation.read(|_| true, revision);
             if conversation.working {
                 conversation.push(What::Error { text: error }, revision);
+                self.calls.send_replace(());
             }
             conversation.stop(revision);
         });
@@ -2635,6 +2639,26 @@ mod tests {
         with.agent = Kind::Codex;
         with.helpers = Some(true);
         assert_eq!(it.agents.choose(it.session, with).helpers, None);
+    }
+
+    #[tokio::test]
+    async fn the_person_is_called_when_an_agent_is_done_and_not_when_they_stopped_it() {
+        let it = Fixture::new();
+        let mut calls = it.agents.calls();
+        // One that answers, one that fails in its run, and one whose run ends.
+        for words in ["Hello", "fail", "die"] {
+            it.write(Kind::Claude, words);
+            assert!(!calls.has_changed().unwrap(), "{words}: not as it begins");
+            it.answer().await;
+            assert!(calls.has_changed().unwrap(), "{words}");
+            calls.mark_unchanged();
+        }
+        it.write(Kind::Claude, "wait");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.agents.stop(it.session);
+        it.logged(|line| line == "left").await;
+        assert!(!calls.has_changed().unwrap());
     }
 
     #[tokio::test]

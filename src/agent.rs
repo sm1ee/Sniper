@@ -574,6 +574,8 @@ pub struct Agents {
     sessions: Mutex<HashMap<Uuid, Conversation>>,
     /// Counts the changes of every conversation, and wakes who shows one.
     revision: watch::Sender<u64>,
+    /// Told when somebody who is elsewhere should come back.
+    calls: watch::Sender<()>,
     programs: run::Programs,
     /// Where the sessions keep their files. Nothing keeps nothing.
     folder: Option<PathBuf>,
@@ -586,6 +588,7 @@ impl Default for Agents {
         Self {
             sessions: Mutex::default(),
             revision: watch::channel(0).0,
+            calls: watch::channel(()).0,
             programs: run::Programs::default(),
             folder: None,
             saving: tokio::sync::Mutex::default(),
@@ -627,6 +630,12 @@ impl Agents {
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()
+    }
+
+    /// Wakes when a card begins to wait or an agent is done, in any session. Not
+    /// when the person stops one.
+    pub fn calls(&self) -> watch::Receiver<()> {
+        self.calls.subscribe()
     }
 
     /// What changed in a session's conversation after `seen`, and the revision
@@ -788,6 +797,7 @@ impl Agents {
                     about,
                     answer,
                 });
+                self.calls.send_replace(());
                 Ok(Asked::Waits(item, answered))
             }
         });
@@ -1275,7 +1285,9 @@ mod tests {
         let unset = scope(&[], &[]);
         let get = outgoing("GET", "shop.example.com");
 
+        let calls = agents.calls();
         let (task, card) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
+        assert!(calls.has_changed().unwrap(), "the person is called to it");
         assert!(!agents.answer(session, card + 1, Answer::Send));
         assert!(agents.answer(session, card, Answer::Send));
         let grant = task.await.unwrap().unwrap();

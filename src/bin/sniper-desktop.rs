@@ -19,7 +19,7 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
-    window::WindowBuilder,
+    window::{UserAttentionType, WindowBuilder},
 };
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
@@ -43,6 +43,8 @@ enum DesktopUserEvent {
     /// the result, so the menu only hands the click to the event loop.
     #[cfg(target_os = "macos")]
     CheckForUpdates,
+    /// A card of an agent began to wait, or an agent is done.
+    AgentCalls,
     WebviewCloseFlushFinished {
         generation: u64,
         ok: bool,
@@ -408,6 +410,21 @@ fn run_desktop() -> Result<()> {
             })
             .is_ok()
     }));
+    // Not by way of the page: it shows one session, and is slowed down while its
+    // window is covered.
+    let mut agent_calls = state.agents.calls();
+    let agent_event_proxy = event_loop.create_proxy();
+    runtime.spawn(async move {
+        while agent_calls.changed().await.is_ok() {
+            // The window is gone.
+            if agent_event_proxy
+                .send_event(DesktopUserEvent::AgentCalls)
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
     install_platform_app_menu(event_loop.create_proxy());
     #[cfg(target_os = "macos")]
     ask_before_terminate();
@@ -680,6 +697,12 @@ fn run_desktop() -> Result<()> {
                 let _ = webview.evaluate_script(
                     "window.__sniperCheckForUpdates && window.__sniperCheckForUpdates()",
                 );
+            }
+            Event::UserEvent(DesktopUserEvent::AgentCalls) => {
+                // One bounce in the Dock. Windows lights the taskbar button.
+                if !window.is_focused() {
+                    window.request_user_attention(Some(UserAttentionType::Informational));
+                }
             }
             Event::UserEvent(DesktopUserEvent::WebviewCloseFlushFinished {
                 generation,

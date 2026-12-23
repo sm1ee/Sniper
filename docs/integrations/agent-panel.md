@@ -40,7 +40,8 @@ skips it. When you have scrolled up, **Waiting for you** above the field goes to
 the card. Enter goes there too, and answers the card once you see it.
 
 Agents work in several sessions at the same time. The list of sessions shows where
-one works, where one is done, and with a number where one waits for you.
+one works, where one is done, and with a number where one waits for you. When that
+happens while you are in another app, Sniper's Dock icon bounces once.
 
 The model and the effort are under the field. The model's button lists the
 programs with their models, and typing searches them all. The lists come from the
