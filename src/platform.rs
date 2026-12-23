@@ -131,7 +131,35 @@ pub(crate) fn open_private_append_file(path: &Path, sync_new_parent: bool) -> io
     Ok(file)
 }
 
+/// Directories whose files are copied each time one of them is about to be
+/// replaced, and where the copies go: what a crash at that moment leaves.
+#[cfg(test)]
+pub(crate) static CRASHES_DURING: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn copy_for_a_crash(to: &Path) {
+    for (dir, copies) in CRASHES_DURING.lock().unwrap().iter() {
+        if to.parent() != Some(dir) {
+            continue;
+        }
+        let number = fs::read_dir(copies).map_or(0, |made| made.count());
+        let copy = copies.join(format!(
+            "{number}-{}",
+            to.file_name().unwrap().to_string_lossy()
+        ));
+        fs::create_dir_all(&copy).unwrap();
+        for file in fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            if file.file_type().unwrap().is_file() {
+                fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+            }
+        }
+    }
+}
+
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    #[cfg(test)]
+    copy_for_a_crash(to.as_ref());
     #[cfg(not(windows))]
     {
         fs::rename(from, to)

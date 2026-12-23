@@ -4168,6 +4168,15 @@ fn write_transactions_meta(
     Ok(())
 }
 
+/// The length of the transactions file that the metadata file was written for.
+fn transactions_meta_source_len(storage_dir: &Path) -> Option<u64> {
+    let file = fs::File::open(transactions_meta_path(storage_dir)).ok()?;
+    let mut line = String::new();
+    BufReader::new(file).read_line(&mut line).ok()?;
+    let header: TransactionsMetaHeader = serde_json::from_str(&line).ok()?;
+    Some(header.source_len)
+}
+
 /// Reads the metadata file, or `None` when it is absent or does not describe the
 /// transactions file that is actually there.
 fn read_transactions_meta(storage_dir: &Path) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
@@ -4637,11 +4646,20 @@ fn write_transactions_file_streaming(
     entries: &[(TransactionRecord, Option<BodyLocator>)],
 ) -> Result<HashMap<Uuid, BodyLocator>> {
     let mut prepared = prepare_transactions_file_streaming(path, source, entries)?;
-    if let Some(storage_dir) = path.parent() {
+    let storage_dir = path
+        .parent()
+        .context("the transactions file has no directory")?;
+    // Until the new file is in place, the old metadata may be all that is left
+    // of a row that the old file lost. It goes first only where its length would
+    // let it pass for the new file's.
+    if transactions_meta_source_len(storage_dir) == Some(prepared.bytes) {
         invalidate_transactions_meta(storage_dir)?;
     }
     prepared.rename_into_place(path)?;
     prepared.finalize(path)?;
+    if transactions_meta_source_len(storage_dir) != Some(prepared.bytes) {
+        invalidate_transactions_meta(storage_dir)?;
+    }
     Ok(prepared.locators)
 }
 
@@ -12966,6 +12984,51 @@ mod tests {
             let noted = opened.store.get(rows[0].id).await.unwrap();
             assert_eq!(noted.user_note.as_deref(), Some("after the insert"));
             assert!(!super::bodies_are_lost(&noted));
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // The repair removed the metadata first, which was all that was left of the
+    // lost rows, and said what it did last.
+    #[tokio::test]
+    async fn a_crash_during_the_repair_of_a_history_loses_nothing_more() {
+        for whole_lines in [false, true] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            // Neither may a row come back that the journal deletes.
+            session.store.delete_ids(&ids[5..]).await.unwrap();
+            session.store.settle_journal().await.unwrap();
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            drop(session);
+            cut_history_file(&dir, 5);
+            if whole_lines {
+                let path = super::transactions_path(&dir);
+                let left = std::fs::read(&path).unwrap();
+                let end = left.iter().rposition(|byte| *byte == b'\n').unwrap() + 1;
+                std::fs::write(&path, &left[..end]).unwrap();
+            }
+            let copies_dir = data_dir.join("crashes");
+            let watched = (dir.clone(), copies_dir.clone());
+            let watch = || crate::platform::CRASHES_DURING.lock().unwrap();
+            watch().push(watched.clone());
+            let (_, whole, ..) = opened_history(&registry, id).await;
+            watch().retain(|other| *other != watched);
+
+            let mut crashes: Vec<_> = std::fs::read_dir(&copies_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            crashes.sort();
+            assert!(crashes.len() >= 4, "{crashes:?}");
+            for crash in crashes {
+                let at = crash.file_name().unwrap().to_string_lossy().into_owned();
+                std::fs::remove_dir_all(&dir).unwrap();
+                crate::platform::rename(&crash, &dir).unwrap();
+                for _ in 0..2 {
+                    let (rows, bodies, _events, _copies) = opened_history(&registry, id).await;
+                    assert_eq!(rows, ids[..5], "a crash before {at}");
+                    assert_eq!(bodies, whole, "a crash before {at}");
+                }
+            }
             let _ = std::fs::remove_dir_all(data_dir);
         }
     }
