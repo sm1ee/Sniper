@@ -424,6 +424,27 @@ async fn a_replay_is_judged_by_where_it_connects() {
         assert_eq!(status, 400, "{body}");
         assert!(body.to_string().contains("pay.example.com is out of scope"));
     }
+    // A request goes out as it is written, and a server reads these as Host too.
+    for (path, name) in [
+        ("http://pay.example.com/a", "Host"),
+        ("/", "Host "),
+        ("/", "host\t"),
+    ] {
+        let host = if path == "/" {
+            "pay.example.com"
+        } else {
+            "localhost"
+        };
+        let request = json!({
+            "method": "GET", "scheme": "http", "host": format!("localhost:{port}"), "path": path,
+            "headers": [{"name": "Host", "value": "localhost"}, {"name": name, "value": host}],
+            "body": "", "body_encoding": "utf8", "preview_truncated": false,
+        });
+        let payload = json!({"session_id": bench.session_id, "request": request});
+        let (status, body) = bench.post("/api/replay/send", payload).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.to_string().contains("pay.example.com is out of scope"));
+    }
     assert_eq!(bench.connections(), 1);
 }
 

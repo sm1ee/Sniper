@@ -258,18 +258,27 @@ impl EditableRequest {
         body.starts_with(b"[") || body.starts_with(b"{") && !body.starts_with(b"{{")
     }
 
-    pub fn normalize_content_length(&mut self) {
-        if !self
+    /// Each host a request names to the server: in `Host`, which some servers
+    /// read with a space before the colon too, and in a target that is a URL.
+    pub(crate) fn named_hosts(&self) -> impl Iterator<Item = &str> {
+        let in_headers = self
             .headers
             .iter()
-            .any(|header| header.name.eq_ignore_ascii_case("content-length"))
-        {
-            return;
+            .filter(|header| header.name.trim().eq_ignore_ascii_case("host"))
+            .map(|header| header.value.trim());
+        let target = self.path.trim_start();
+        let in_target = target
+            .split_once("://")
+            .filter(|_| !target.starts_with('/'))
+            .and_then(|(_, rest)| rest.split(['/', '\\', '?', '#']).next())
+            .and_then(|authority| authority.rsplit('@').next());
+        in_headers.chain(in_target)
+    }
+
+    pub fn normalize_content_length(&mut self) {
+        if let Ok(body) = self.try_body_bytes() {
+            normalize_content_length_records(&mut self.headers, body.len());
         }
-        let Ok(body) = self.try_body_bytes() else {
-            return;
-        };
-        normalize_content_length_records(&mut self.headers, body.len());
     }
 }
 
@@ -286,21 +295,19 @@ pub(crate) fn percent_encode(text: &str, keep: impl Fn(u8) -> bool) -> String {
     encoded
 }
 
-fn normalize_content_length_records(headers: &mut Vec<HeaderRecord>, body_len: usize) {
-    let mut had_content_length = false;
-    headers.retain(|header| {
+/// A URL whose target is as it is written. One that is no path stands apart.
+pub(crate) fn url_as_written(server: &str, target: &str) -> String {
+    let apart = if target.starts_with('/') { "" } else { " " };
+    format!("{server}{apart}{target}")
+}
+
+/// Sets each length where it stands: the order and the case of the headers are
+/// part of what a tester writes.
+pub(crate) fn normalize_content_length_records(headers: &mut [HeaderRecord], body_len: usize) {
+    for header in headers {
         if header.name.eq_ignore_ascii_case("content-length") {
-            had_content_length = true;
-            false
-        } else {
-            true
+            header.value = body_len.to_string();
         }
-    });
-    if had_content_length {
-        headers.push(HeaderRecord {
-            name: "Content-Length".to_string(),
-            value: body_len.to_string(),
-        });
     }
 }
 

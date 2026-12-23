@@ -882,6 +882,7 @@ pub async fn start_attack(
         )
         .await;
     let (cancel, cancelled) = watch::channel(false);
+    let sets_length = state.ui_settings.snapshot().await.auto_content_length;
     let run = Arc::new(AttackRun {
         state,
         session: Arc::clone(&session),
@@ -892,6 +893,7 @@ pub async fn start_attack(
         http_version,
         target,
         url_encode: options.url_encode,
+        sets_length,
         delay: options.delay,
         next_start: AsyncMutex::new(Instant::now()),
         stop_matcher,
@@ -947,6 +949,7 @@ struct AttackRun {
     http_version: Option<String>,
     target: Option<RequestTargetOverride>,
     url_encode: bool,
+    sets_length: bool,
     delay: Option<FuzzerDelay>,
     /// When the next request may start, under `delay`.
     next_start: AsyncMutex<Instant>,
@@ -1108,15 +1111,21 @@ impl AttackRun {
             position,
             matched: false,
         };
-        let request = match build_request(&self.template, payload_text, position, self.url_encode)
-            .map_err(|error| error.to_string())
-            .and_then(|request| sendable(&request, self.target.as_ref()).map(|()| request))
-            .and_then(
-                |request| match self.by_agent && self.goes_elsewhere(&request) {
-                    true => Err("the payload makes it go to another host".to_string()),
-                    false => Ok(request),
-                },
-            ) {
+        let request = match build_request_with(
+            &self.template,
+            payload_text,
+            position,
+            self.url_encode,
+            self.sets_length,
+        )
+        .map_err(|error| error.to_string())
+        .and_then(|request| sendable(&request, self.target.as_ref()).map(|()| request))
+        .and_then(
+            |request| match self.by_agent && self.goes_elsewhere(&request) {
+                true => Err("the payload makes it go to another host".to_string()),
+                false => Ok(request),
+            },
+        ) {
             Ok(request) => request,
             Err(error) => {
                 result.note = Some(format!("Not sent: {error}"));
@@ -1389,6 +1398,17 @@ pub(crate) fn build_request(
     position: Option<usize>,
     url_encode: bool,
 ) -> Result<EditableRequest> {
+    build_request_with(template, payload, position, url_encode, true)
+}
+
+/// `sets_length`: whether Content-Length follows the body, as in the editors.
+fn build_request_with(
+    template: &EditableRequest,
+    payload: &str,
+    position: Option<usize>,
+    url_encode: bool,
+    sets_length: bool,
+) -> Result<EditableRequest> {
     let (mut in_url, mut in_body) = (Cow::from(payload), Cow::from(payload));
     if url_encode {
         in_url = encode_url_payload(payload).into();
@@ -1447,11 +1467,23 @@ pub(crate) fn build_request(
         .headers
         .iter()
         .find(|header| header.name.eq_ignore_ascii_case("host"))
-        .map(|header| header.value.clone())
+        .map(|header| header.value.trim().to_string())
     {
-        request.host = host;
+        // A `Host` that names no server is what the payload tests, and goes
+        // where the template does.
+        request.host = if crate::api::names_a_server(&host) {
+            host
+        } else {
+            MARKER_REGEX.replace_all(&template.host, "$1").into_owned()
+        };
     }
-    request.normalize_content_length();
+    // A length that is a position is the payload's.
+    let length_is_position = template.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("content-length") && MARKER_REGEX.is_match(&header.value)
+    });
+    if sets_length && !length_is_position {
+        request.normalize_content_length();
+    }
     // Count the UTF-8 model fields, including encoded body text, not decoded
     // body or wire bytes. Match and Replace runs later in the proxy.
     let request_bytes = rendered_request_size(&request);
@@ -2490,7 +2522,11 @@ mod tests {
             state,
             Arc::clone(&session),
             local_template(addr, "/$payload$"),
-            vec!["ok".to_string(), "bad path".to_string(), "fine".to_string()],
+            vec![
+                "ok".to_string(),
+                "bad\nbreak".to_string(),
+                "fine".to_string(),
+            ],
             None,
             None,
             None,
@@ -2554,7 +2590,7 @@ mod tests {
             ),
             (
                 addr,
-                ["a", "b c"],
+                ["a", "b\nc"],
                 "failed",
                 "Attack failed",
                 "1 of 2 requests sent, 1 failed",
@@ -3581,6 +3617,7 @@ mod tests {
             http_version: None,
             target: None,
             url_encode: false,
+            sets_length: true,
             delay: None,
             next_start: AsyncMutex::new(Instant::now()),
             stop_matcher: None,

@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::{
-    model::{EditableRequest, RequestTargetOverride},
+    model::{url_as_written, EditableRequest, RequestTargetOverride},
     scope::{is_host_in_scope, normalize_host_for_matching},
 };
 
@@ -203,12 +203,10 @@ impl Changes {
 impl Outgoing {
     pub fn new(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> Self {
         let mut hosts = vec![normalize_host_for_matching(&request.host)];
-        let named = request
-            .headers
-            .iter()
-            .filter(|header| header.name.eq_ignore_ascii_case("host"))
-            .map(|header| header.value.as_str());
-        for host in named.chain(target.map(|target| target.host.as_str())) {
+        for host in request
+            .named_hosts()
+            .chain(target.map(|target| target.host.as_str()))
+        {
             let host = normalize_host_for_matching(host);
             if !host.is_empty() && !hosts.contains(&host) {
                 hosts.push(host);
@@ -216,7 +214,7 @@ impl Outgoing {
         }
         Self {
             method: request.method.clone(),
-            url: format!("{}{}", acts::origin(request, target), request.path),
+            url: url_as_written(&acts::origin(request, target), &request.path),
             hosts,
         }
     }
@@ -1229,6 +1227,26 @@ mod tests {
             };
             assert_eq!(decision, expected, "{mode:?} {scope:?} {host}");
         }
+    }
+
+    // The request goes out as it is written, so each place a server may read a
+    // host from is one that it reaches.
+    #[test]
+    fn a_host_that_only_the_written_request_names_counts() {
+        let set = scope(&["shop.example.com"], &[]);
+        let reaches = |path: &str, name: &str, value: &str| {
+            let mut request = request("GET", "shop.example.com");
+            request.path = path.to_string();
+            request.headers.push(HeaderRecord {
+                name: name.to_string(),
+                value: value.to_string(),
+            });
+            Outgoing::new(&request, None).reach(&set)
+        };
+        let other = "other.example.com";
+        assert!(reaches("/", "Host", "shop.example.com") == Reach::Inside);
+        assert!(reaches("/", "Host ", other) == Reach::Outside);
+        assert!(reaches("https://other.example.com/a", "X-A", "") == Reach::Outside);
     }
 
     #[test]

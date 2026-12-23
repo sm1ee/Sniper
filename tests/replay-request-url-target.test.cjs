@@ -40,6 +40,12 @@ test("a whole URL is the target once Host agrees with it, not while it is typed"
   assert.equal(f.goesTo(), "http://127.0.0.1:10");
 });
 
+test("a whole URL beside a Host that names another server leaves the target", () => {
+  const f = setup();
+  f.type(whole.replace(`http://${HOST}/a`, "http://internal.example.com/a"));
+  assert.equal(f.goesTo(), "http://127.0.0.1:9");
+});
+
 test("a path or a Host alone leaves the target", () => {
   const f = setup();
   f.type(origin.replace("/a", "/b"));

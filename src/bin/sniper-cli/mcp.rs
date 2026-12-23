@@ -2035,7 +2035,7 @@ fn change(
             }
             request.scheme = to.scheme;
             request.host = to.host;
-            request.path = to.path;
+            request.path = path_of_url(&to.path);
         } else if url.starts_with('/') {
             request.path = url;
         } else {

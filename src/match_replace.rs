@@ -13,7 +13,10 @@ use serde::{ser::SerializeStruct, Deserialize, Serialize, Serializer};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::model::{decode_content_encoding, BodyEncoding, EditableRequest, HeaderRecord};
+use crate::model::{
+    decode_content_encoding, normalize_content_length_records, BodyEncoding, EditableRequest,
+    HeaderRecord,
+};
 
 pub const MAX_MATCH_REPLACE_RULES: usize = 500;
 pub const MAX_MATCH_REPLACE_FIELD_BYTES: usize = 256 * 1024;
@@ -470,7 +473,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
     let mut request = request;
     let mut notes = Vec::new();
     let mut body_changed = false;
-    let mut headers_changed = false;
+    let mut length_changed = false;
     let needs_request_body = rules.iter().any(|rule| {
         rule.is_enabled()
             && (rule.replacement_enabled() || (rule.has_annotation() && !rule.search.is_empty()))
@@ -554,8 +557,8 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderName
         ) {
             if let Some(header) = rule.new_header(&request.headers) {
+                length_changed |= is_content_length(&header.name);
                 request.headers.push(header);
-                headers_changed = true;
                 matched = true;
             }
             for header in &mut request.headers {
@@ -568,8 +571,8 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
                         {
                             body_annotation_eligible = false;
                         }
+                        length_changed |= is_content_length(&value);
                         header.name = value;
-                        headers_changed = true;
                         matched = true;
                     }
                 }
@@ -596,7 +599,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
                         if header.name.eq_ignore_ascii_case("host") {
                             request.host = header.value.clone();
                         }
-                        headers_changed = true;
+                        length_changed |= is_content_length(&header.name);
                         matched = true;
                     }
                 }
@@ -652,7 +655,9 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
         }
     }
 
-    if body_changed || headers_changed {
+    // A rule that leaves the body and its length alone leaves them as written:
+    // a wrong length may be what the request is about.
+    if body_changed || length_changed {
         if let Ok(body) = request.try_body_bytes() {
             normalize_content_length_records(&mut request.headers, body.len());
         }
@@ -897,51 +902,21 @@ fn strip_content_encoding_records_with_raw(
     raw_values.truncate(write);
 }
 
-fn normalize_content_length_records(headers: &mut Vec<HeaderRecord>, body_len: usize) {
-    let mut had_content_length = false;
-    headers.retain(|header| {
-        if header.name.eq_ignore_ascii_case("content-length") {
-            had_content_length = true;
-            false
-        } else {
-            true
+fn normalize_content_length_records_with_raw(
+    headers: &mut [HeaderRecord],
+    raw_values: &mut [Option<http::header::HeaderValue>],
+    body_len: usize,
+) {
+    normalize_content_length_records(headers, body_len);
+    for (header, raw) in headers.iter().zip(raw_values) {
+        if is_content_length(&header.name) {
+            *raw = None;
         }
-    });
-    if had_content_length {
-        headers.push(HeaderRecord {
-            name: "Content-Length".to_string(),
-            value: body_len.to_string(),
-        });
     }
 }
 
-fn normalize_content_length_records_with_raw(
-    headers: &mut Vec<HeaderRecord>,
-    raw_values: &mut Vec<Option<http::header::HeaderValue>>,
-    body_len: usize,
-) {
-    let mut had_content_length = false;
-    let mut write = 0;
-    for read in 0..headers.len() {
-        if headers[read].name.eq_ignore_ascii_case("content-length") {
-            had_content_length = true;
-        } else {
-            if write != read {
-                headers.swap(write, read);
-                raw_values.swap(write, read);
-            }
-            write += 1;
-        }
-    }
-    headers.truncate(write);
-    raw_values.truncate(write);
-    if had_content_length {
-        headers.push(HeaderRecord {
-            name: "Content-Length".to_string(),
-            value: body_len.to_string(),
-        });
-        raw_values.push(None);
-    }
+fn is_content_length(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length")
 }
 
 fn valid_header_name(value: &str) -> bool {

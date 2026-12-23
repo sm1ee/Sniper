@@ -17354,7 +17354,9 @@ const RENDER_RESOURCE_REFERENCE = /<img\b|<link\b[^>]*stylesheet|url\(|<video\b[
 function recordPageUrl(record) {
   if (!record?.host) return null;
   try {
-    return new URL(`${record.scheme || "https"}://${record.host}${record.path || "/"}`).href;
+    // A target such as `*` or a whole URL is no path on the server that answered.
+    const path = record.path?.startsWith("/") ? record.path : "/";
+    return new URL(`${record.scheme || "https"}://${record.host}${path}`).href;
   } catch (_error) {
     return null;
   }
@@ -19585,11 +19587,13 @@ function syncReplayRequestTextFromEditor(shownText, validatedCandidate = null) {
   scheduleWorkspaceStateSave();
 }
 
-// The place that a whole URL in the request line names, once it can be sent.
+// The place that a whole URL in the request line names, once Host does not name
+// another: that is a test of the server the request goes to.
 function requestUrlTarget(baseRequest, text) {
   if (!/^\s*\S+\s+https?:\/\//i.test(text || "")) return null;
   try {
     const request = parseEditableRawRequest(text, baseRequest || createDefaultEditableRequest());
+    if (!httpRequestAuthoritiesEquivalent(new URL(request.path).host, request.host, request.scheme)) return null;
     return normalizeRepeaterTargetInput(request.host, "", request.scheme);
   } catch (_error) {
     return null;
@@ -22655,18 +22659,14 @@ function parseFuzzerRequestTemplate(text, fallback = state.fuzzerBaseRequest || 
     }
   }
   const headEnd = boundary ? boundary.index : raw.length;
-  // The engine always recalculates Content-Length after expansion. Normalize
-  // only this derived field before using the shared parser, independent of the
-  // Replay editor preference. Other framing validation remains unchanged.
+  // While the setting is on, the engine sets Content-Length again after each
+  // payload, except where the length is a position itself.
   const originalHead = raw.slice(0, headEnd);
-  const lengths = [...originalHead.matchAll(/^[ \t]*content-length[ \t]*:[ \t]*([^\r\n]*)/gmi)].map((match) => match[1].trim());
-  if (lengths.some((value) => !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
-    || lengths.some((value) => Number(value) !== Number(lengths[0]))) {
-    throw new Error("Invalid or conflicting Content-Length headers in the request template.");
-  }
-  const head = originalHead.replace(/^([ \t]*content-length[ \t]*:[ \t]*)[^\r\n]*/gmi, (_line, prefix) => `${prefix}${bodyLength}`);
+  const head = state.autoContentLength === false ? originalHead
+    : originalHead.replace(/^([ \t]*content-length[ \t]*:[ \t]*)([^\r\n]*)/gmi,
+      (line, prefix, value) => (/§|\$payload\$/.test(value) ? line : `${prefix}${bodyLength}`));
   const bodyStart = boundary ? boundary.index + boundary[0].length : raw.length;
-  const request = parseEditableRawRequest(head + raw.slice(headEnd, bodyStart) + checkedBody, fallback);
+  const request = parseEditableRawRequest(head + raw.slice(headEnd, bodyStart) + checkedBody, fallback, false, { autoContentLength: false });
   if (binaryPositions) request.body = body;
   return request;
 }
@@ -25716,6 +25716,8 @@ function interceptForwardPayload(queue, record, { text, bytes, edited }) {
     return { response: parseEditableRawResponse(text, held, record.method, { bytes }), edited };
   }
   const request = parseEditableRawRequest(text, held, true, { bytes });
+  // It goes on through an HTTP client, which puts right what Replay sends as written.
+  validateRawHttpBodyFraming(request.headers, editableRequestBodyLength(request.body, request.body_encoding));
   if (record.is_websocket && request.body) throw new Error("WebSocket upgrade requests must not include a request body.");
   return { request, edited };
 }
@@ -32141,69 +32143,45 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     : "/";
   const requestLineWasSynthesized = lines.length === 0;
   const [startLine = `${fallback?.method || "GET"} ${fallbackPath}`, ...headerLines] = lines;
-  const match = startLine.match(/^([A-Za-z0-9!#$%&'*+.^_`|~-]+)\s+(\S+)(?:\s+(HTTP\/[0-9.]+))?$/);
+  // Replay sends the line as it is written: what stands between the method and
+  // the version is the target, with its spaces. Words that no version ends are
+  // no request.
+  const match = startLine.match(/^([A-Za-z0-9!#$%&'*+.^_`|~-]+) (?:(.*) (HTTP\/[0-9.]+)|(\S+))$/);
+  const method = match?.[1], target = match?.[2] || match?.[4], httpVersionToken = match?.[3];
 
-  if (!match) {
+  if (!target) {
     throw new Error("Invalid request line in editor");
   }
 
-  let [, method, target, httpVersionToken] = match;
   const httpVersion = requestLineWasSynthesized ? undefined : parseReplayHttpVersionToken(httpVersionToken);
   let scheme = fallback?.scheme || "https";
   let host = fallback?.host || "";
-  let path = target;
-  let absoluteAuthority = "";
-  const headers = headerLines
-    .map((line) => {
-      const index = line.indexOf(":");
-      if (index === -1) {
-        throw new Error(`Invalid header line: ${line}`);
-      }
-      return {
-        name: line.slice(0, index).trim(),
-        value: line.slice(index + 1).trim(),
-      };
-    })
-    .filter(Boolean);
+  // Written back as `name: value`: the one space after the colon is not the value's.
+  const headers = headerLines.map((line) => {
+    const index = line.indexOf(":");
+    if (index < 1) {
+      throw new Error(`Invalid header line: ${line}`);
+    }
+    return { name: line.slice(0, index), value: line.slice(index + 1).replace(/^ /, "") };
+  });
 
+  // A whole URL in the request line goes out in it. It says where to connect
+  // unless Host names another server.
+  let absolute = null;
   if (/^https?:\/\//i.test(target)) {
-    const absolute = new URL(target);
-    if (absolute.username || absolute.password || /^https?:\/\/[^/?#]*@/i.test(target)) {
-      throw new Error("Absolute request target must not include credentials");
-    }
-    if (target.includes("#")) {
-      throw new Error("Absolute request target must not include a fragment");
-    }
-    // URL validates the authority, but its path serialization removes dot
-    // segments and an empty query delimiter. Replay must retain the raw target.
-    const rawTarget = target.match(/^https?:\/\/[^/?#\\]+([/?][^#]*)?$/i);
-    if (!rawTarget || /[\u0000-\u0020\u007f]/.test(target)) {
-      throw new Error("Invalid absolute request target");
-    }
-    scheme = absolute.protocol.replace(":", "");
-    host = absolute.host;
-    absoluteAuthority = absolute.host;
-    path = rawTarget[1] || "/";
-    if (path.startsWith("?")) path = `/${path}`;
+    try { absolute = new URL(target); } catch (_error) { /* Sent all the same, to the Host. */ }
   }
-
-  const hostHeader = headerValue(headers, "host");
-  if (hostHeader) {
-    if (absoluteAuthority) {
-      if (!httpRequestAuthoritiesEquivalent(absoluteAuthority, hostHeader, scheme)) {
-        throw new Error("Absolute-form request target does not match Host header");
-      }
-    } else {
-      host = hostHeader;
-    }
+  const hostHeader = String(headerValue(headers, "host") || "").trim();
+  const absoluteScheme = absolute?.protocol.replace(":", "");
+  if (absolute && (!hostHeader || httpRequestAuthoritiesEquivalent(absolute.host, hostHeader, absoluteScheme))) {
+    scheme = absoluteScheme;
+    host = absolute.host;
+  } else if (hostHeader && (!host || namesARequestHost(hostHeader))) {
+    host = hostHeader;
   }
 
   if (method.toUpperCase() === "CONNECT") {
     throw new Error("CONNECT authority-form requests are not supported by Replay");
-  }
-
-  if (path !== "*" && !path.startsWith("/")) {
-    path = `/${path}`;
   }
 
   if (!host) {
@@ -32214,8 +32192,13 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     headerNameEquals(h, "content-type") && /^application\/(?:(?:x-)?(?:protobuf|msgpack)|cbor|octet-stream|grpc(?:\+proto|\+json|-web(?:\+proto|\+json)?)?)(?:\s*;|\s*$)/i.test(String(h.value || "").trim()));
   const bodyEncoding = fallback?.body_encoding === "base64" || legacyBinary ? "base64" : "utf8";
   if (bytes && bodyEncoding === "base64") body = binaryBodyBase64(body, bodyCharset(fallback));
+  // Chunks end in CRLF, and Enter in the editor makes a bare LF. A text that
+  // came in with a CR keeps each of its breaks.
+  if (bodyEncoding === "utf8" && !String(text).includes("\r")
+    && headers.some((header) => header.name.trim().toLowerCase() === "transfer-encoding")) {
+    body = body.replace(/\n/g, "\r\n");
+  }
   const bodyLength = editableRequestBodyLength(body, bodyEncoding);
-  const acceptedBodyLengths = [bodyLength];
   let contentLengthChanged = false;
 
   // Auto-update Content-Length if enabled
@@ -32233,7 +32216,6 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
       }
     }
   }
-  validateRawHttpBodyFraming(headers, bodyLength, acceptedBodyLengths);
 
   let fallbackBody = String(fallback?.body ?? fallback?.body_preview ?? "");
   if (legacyBinary && fallback?.body_encoding !== "base64") {
@@ -32250,7 +32232,7 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     scheme,
     host,
     method,
-    path,
+    path: target,
     http_version: httpVersion,
     headers,
     body,
@@ -32264,6 +32246,15 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     });
   }
   return request;
+}
+
+// Whether a request can go to what its Host says. One that names no server is a
+// test of the Host, and goes where the request went before. The Fuzzer and
+// Sequence fill in a mark first.
+function namesARequestHost(host) {
+  if (/§|\$payload\$|\{\{/.test(host)) return true;
+  if (/[\s@/?#\\]/.test(host)) return false;
+  try { return Boolean(new URL(`http://${host}`).host); } catch (_error) { return false; }
 }
 
 // Update only Content-Length value(s) in the raw head slice so duplicate

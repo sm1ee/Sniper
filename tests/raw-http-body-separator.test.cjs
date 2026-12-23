@@ -46,8 +46,12 @@ for (const [style, separator] of [
     assert.throws(() => c.parseEditableRawRequest(`invalid${separator}body\r\n\r\n`), /Invalid request line/);
     assert.throws(() => c.parseEditableRawRequest(`POST / HTTP/1.1\nMalformed${separator}body\r\n\r\n`), /Invalid header line/);
     assert.throws(() => c.parseEditableRawResponse(`HTTP/1.1 200\nMalformed${separator}body\r\n\r\n`), /Invalid response header/);
-    assert.throws(() => c.parseEditableRawRequest(`POST / HTTP/1.1\nHost: example.com\nContent-Length: 0${separator}body\r\n\r\n`), /does not match raw body length/);
-    assert.throws(() => c.parseEditableRawRequest(`POST / HTTP/1.1\nHost: example.com\nTransfer-Encoding: chunked${separator}0\r\n\r\n`), /chunked is not supported/);
+    // A length that is wrong and hand-made chunks are what a test is made of.
+    for (const framing of ["Content-Length: 0", "Transfer-Encoding: chunked"]) {
+      const request = c.parseEditableRawRequest(`POST / HTTP/1.1\nHost: example.com\n${framing}${separator}0\r\n\r\n`);
+      assert.equal(request.body, "0\r\n\r\n");
+      assert.equal(`${request.headers[1].name}: ${request.headers[1].value}`, framing);
+    }
   });
 }
 

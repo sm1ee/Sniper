@@ -19,8 +19,13 @@ Changing escaping is not an equivalent fix.
 
 ## Local changes
 
-Only `src/async_impl/request.rs` and `src/async_impl/client.rs` differ from the
-published source. `RequestBuilder::raw_path_and_query` accepts a typed
+Four files differ from the published source, `src/as_written.rs` is added, and
+each place is marked with `Sniper`: `src/async_impl/request.rs`,
+`src/async_impl/client.rs`, `src/connect.rs` and `src/lib.rs`.
+
+### The target
+
+`RequestBuilder::raw_path_and_query` accepts a typed
 `http::uri::PathAndQuery` whose path must start with `/`. It stores a private,
 cloneable extension together with the URL at configuration time. At execution,
 the URL must still match; changing URL/query afterwards fails before dialing.
@@ -34,23 +39,39 @@ connection pooling, timeout and response handling are unchanged. Response URL
 metadata remains normalized; Sniper's history retains its own raw target.
 Existing path validation still rejects controls, whitespace and fragments
 before constructing the URI. `//` is a valid origin path and cannot change the
-URI authority here. CONNECT handling is separate; unsupported `*` Replay
-requests remain rejected before reaching the hook.
+URI authority here. CONNECT handling is separate.
 
 Sniper opts in only in the two shared streaming/buffered HTTP send paths.
 Unrelated reqwest clients keep upstream behavior.
+
+### The whole request
+
+`ClientBuilder::http1_as_written(request, answer)` is for a client that sends
+one request a person wrote. hyper writes a request out of a map of valid names
+and values, and corrects its framing; a test of a server is often about what is
+not valid. So the connector wraps an HTTP/1 connection in `AsWrittenConn`
+(`src/as_written.rs`), which drops the bytes hyper writes and sends `request`
+in their place. Everything before and after stays reqwest's: DNS overrides,
+proxies and their CONNECT, TLS, timeouts, and reading the answer. `answer` gets
+the first 256 bytes that come back, for an answer hyper refuses to read. A
+connection that ALPN made HTTP/2 is not wrapped. A write that fails is no
+error, so that an answer sent before the end of the request is still read.
+
+Only Replay, the Fuzzer and Sequence set it, on a client they make for that one
+request.
 
 ## Updating
 
 1. Check upstream security advisories and whether an equivalent supported API
    removes the need for this patch. Never remove the override without wire tests.
 2. Verify the new registry archive checksum, retain its licenses, and replace the
-   source from that archive. Reapply only these two documented changes (or adopt
+   source from that archive. Reapply only the documented changes (or adopt
    the upstream API). Do not modify URL internals or encode the user's target.
 3. Update the exact version in the root manifest and lockfile. Avoid unrelated
    dependency changes. Update this provenance and review the complete upstream
    source diff, including redirect/retry ordering.
-4. Run `cargo test --release --test raw_request_target_transport`, the normal
+4. Run `cargo test --release --test raw_request_target_transport --test
+   request_as_written`, the normal
    release suite, and `python tests/raw_request_target_smoke.py target/release`
    against rebuilt binaries. The latter covers running-instance HTTP, HTTPS
    MITM, Replay, capture/wire equality, request bodies/headers, redirects and

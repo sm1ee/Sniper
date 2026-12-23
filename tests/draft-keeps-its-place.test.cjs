@@ -114,7 +114,7 @@ test("a Host that is a position alone is tried on the same server", () => {
   assert.equal(d.type(raw("other.example.com")), SHOP);
   assert.equal(d.type(raw("")), SHOP);
   assert.equal(d.reload(), SHOP);
-  assert.equal(d.type(raw("not a host")), null, "and nothing is sent to a Host that is none");
+  assert.equal(d.type(raw("not a host")), SHOP, "and so is a Host that is none");
   assert.equal(d.type(raw("other.example.com")), SHOP);
 });
 

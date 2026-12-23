@@ -71,7 +71,8 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
             .find_map(|line| line.strip_prefix(name))
             .map(|value| value.trim().to_string())
     };
-    if header("transfer-encoding:").is_some_and(|value| value.ends_with("chunked")) {
+    let coding = header("transfer-encoding:");
+    if coding.is_some_and(|value| value.split(", ").last() == Some("chunked")) {
         while !request.ends_with(b"0\r\n\r\n") {
             if stream.read(&mut byte).await.unwrap_or(0) == 0 {
                 break;
@@ -450,14 +451,11 @@ async fn a_held_request_goes_out_with_the_host_the_client_wrote() {
     client.await.unwrap();
 }
 
-// A request that names a Transfer-Encoding does not go out as it is written.
-// The HTTP client frames such a body itself: `xchunked` becomes
-// `xchunked, chunked` over a chunked body, and the Content-Length is gone. The
-// row kept the header as it was written, with no word that the origin had
-// received something else, which is the one thing a test of how two servers
-// read a request has to be able to trust.
+// The HTTP client made `xchunked` into `xchunked, chunked` over a chunked body,
+// without the Content-Length. How two servers read such a request is what the
+// test is about, so it goes out as it is written, and the row has no note.
 #[tokio::test]
-async fn a_transfer_encoding_that_goes_out_changed_is_said_on_the_row() {
+async fn a_transfer_encoding_goes_out_as_it_is_written() {
     let origin = origin().await;
     let (state, _proxy) = start_proxy("wire-te-replay").await;
     let target = origin.addr.to_string();
@@ -475,34 +473,15 @@ async fn a_transfer_encoding_that_goes_out_changed_is_said_on_the_row() {
     let record = send_replay_request(state.clone(), request, None, None, None)
         .await
         .unwrap();
-    // What the client library does. If this changes, the note must too.
-    let received = origin.request("/te").await.to_ascii_lowercase();
+    let received = origin.request("/te").await;
     assert!(
-        received.contains("transfer-encoding: xchunked, chunked"),
+        received.contains("\r\nTransfer-Encoding: xchunked\r\nContent-Length: 4\r\n"),
         "{received}"
     );
-    assert!(!received.contains("content-length"), "{received}");
+    let notes = &record.notes;
     assert!(
-        record
-            .notes
-            .iter()
-            .any(|note| note.contains("xchunked, chunked")),
-        "{:?}",
-        record.notes
-    );
-
-    // A request that names none carries no such note.
-    let plain = editable(&origin, "GET", "/plain", &[("Host", &target)]);
-    let record = send_replay_request(state.clone(), plain, None, None, None)
-        .await
-        .unwrap();
-    assert!(
-        !record
-            .notes
-            .iter()
-            .any(|note| note.contains("Transfer-Encoding")),
-        "{:?}",
-        record.notes
+        !notes.iter().any(|note| note.contains("Transfer-Encoding")),
+        "{notes:?}"
     );
 }
 

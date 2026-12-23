@@ -1706,63 +1706,87 @@ fn validate_since(input: &str) -> Option<()> {
     crate::store::parse_history_since(input).map(|_| ())
 }
 
+/// A request in Intercept: it goes on through an HTTP client, which holds only
+/// what is valid.
 pub(crate) fn validate_editable_request(
     request: &EditableRequest,
 ) -> std::result::Result<(), String> {
-    validate_editable_request_with(request, false)
-}
-
-pub(crate) fn validate_editable_request_draft(
-    request: &EditableRequest,
-) -> std::result::Result<(), String> {
-    validate_editable_request_with(request, true)
-}
-
-/// `stored_draft` means "this is being persisted, not sent". A draft is allowed
-/// to disagree with itself — the operator is mid-edit — and the strict checks run
-/// again at send time, where being wrong actually costs something.
-fn validate_editable_request_with(
-    request: &EditableRequest,
-    stored_draft: bool,
-) -> std::result::Result<(), String> {
     validate_http_scheme_field(&request.scheme, "request scheme")?;
-    validate_editable_request_host_with(&request.host, stored_draft)?;
-    validate_editable_request_path_with(&request.path, stored_draft)?;
+    validate_editable_request_host_with(&request.host, false)?;
+    validate_editable_request_path(&request.path)?;
     validate_http_method(&request.method)?;
     for header in &request.headers {
         validate_editable_header(header)?;
     }
-    if !stored_draft {
-        validate_unique_host_header(&request.headers)?;
-    }
-    // Still parsed unless a draft contains a template placeholder like {{var}}
-    // in a Base64 body that will only decode after variable substitution.
-    let body = match request.try_body_bytes() {
-        Ok(body) => body,
-        Err(_) if stored_draft && request.body.contains("{{") && request.body.contains("}}") => {
-            return Ok(());
-        }
-        Err(_) => return Err("request body is not valid base64".to_string()),
-    };
-    if stored_draft {
-        // Content-Length disagreeing with the body is the normal state of a draft:
-        // seeding a tab from a gzipped capture stores the decoded body beside the
-        // wire Content-Length, and editing a body with auto-update off does the
-        // same. Rejecting it here rejected the entire workspace save, so one such
-        // tab silently stopped every tab from being persisted at all.
-        return Ok(());
-    }
+    validate_unique_host_header(&request.headers)?;
+    let body = request
+        .try_body_bytes()
+        .map_err(|_| "request body is not valid base64".to_string())?;
     validate_editable_body_framing(&request.headers, body.len(), false)
+}
+
+/// A request that is kept, not sent: the operator is in the middle of an edit,
+/// and what is wrong with it costs nothing until it is sent.
+pub(crate) fn validate_editable_request_draft(
+    request: &EditableRequest,
+) -> std::result::Result<(), String> {
+    validate_request_as_written(request, true)
 }
 
 pub(crate) fn validate_runnable_editable_request(
     request: &EditableRequest,
 ) -> std::result::Result<(), String> {
-    validate_editable_request(request)?;
+    validate_request_as_written(request, false)?;
     if request.preview_truncated {
         return Err("request body preview is truncated and cannot be replayed safely".to_string());
     }
     Ok(())
+}
+
+/// What a request needs to be sent at all: a scheme, a place to connect to, and
+/// parts that stay in their lines. It goes out as it is written (`AsWritten`),
+/// so a wrong length, two `Host` or a name with a space is the operator's to
+/// send. HTTP/2 asks for more (`fits_http2`).
+fn validate_request_as_written(
+    request: &EditableRequest,
+    stored_draft: bool,
+) -> std::result::Result<(), String> {
+    validate_http_scheme_field(&request.scheme, "request scheme")?;
+    validate_editable_request_host_with(&request.host, stored_draft)?;
+    validate_http_method(&request.method)?;
+    if request.path.is_empty() {
+        return Err("request path is required".to_string());
+    }
+    // A break would start a line that no check of where a request goes has
+    // seen as a header.
+    let breaks = |text: &String| text.contains(['\r', '\n']);
+    if breaks(&request.path) {
+        return Err("request path must not have a line break".to_string());
+    }
+    for header in &request.headers {
+        if header.name.is_empty() {
+            return Err("request header name is required".to_string());
+        }
+        if breaks(&header.name) || header.name.contains(':') {
+            return Err(format!("invalid request header name: {}", header.name));
+        }
+        if breaks(&header.value) {
+            return Err(format!("invalid request header value for {}", header.name));
+        }
+    }
+    // A template placeholder like {{var}} in a Base64 body decodes only after
+    // variable substitution.
+    let decodes_later = stored_draft && request.body.contains("{{") && request.body.contains("}}");
+    if request.try_body_bytes().is_err() && !decodes_later {
+        return Err("request body is not valid base64".to_string());
+    }
+    Ok(())
+}
+
+/// Whether a request can go to what its `Host` says.
+pub fn names_a_server(host: &str) -> bool {
+    validate_editable_request_host_with(host, false).is_ok()
+        && reqwest::Url::parse(&format!("http://{host}")).is_ok()
 }
 
 fn validate_http_scheme_field(scheme: &str, label: &str) -> std::result::Result<(), String> {
@@ -1835,16 +1859,7 @@ fn validate_editable_request_host_with(
     Ok(())
 }
 
-/// `lenient` keeps every structural check but the URI parse. A persisted replay
-/// draft is work in progress, and what it holds may be no target yet. Requiring
-/// it to parse at *persist* time rejected the whole workspace over one unsent
-/// draft, which wedged every other tab and every later edit. The parse still runs
-/// at send time (`validate_runnable_editable_request`), where an unfinished path
-/// belongs as an error on that one action.
-fn validate_editable_request_path_with(
-    path: &str,
-    lenient: bool,
-) -> std::result::Result<(), String> {
+fn validate_editable_request_path(path: &str) -> std::result::Result<(), String> {
     if path.is_empty() {
         return Err("request path is required".to_string());
     }
@@ -1854,14 +1869,15 @@ fn validate_editable_request_path_with(
     if path.contains('#') {
         return Err("request path must not include a fragment".to_string());
     }
-    if path != "*" && !path.starts_with('/') {
+    if path == "*" {
+        return Ok(());
+    }
+    if !path.starts_with('/') {
         return Err("request path must start with '/'".to_string());
     }
-    if !lenient && path != "*" {
-        path.parse::<PathAndQuery>()
-            .map_err(|_| format!("invalid request path: {path}"))?;
-    }
-    Ok(())
+    path.parse::<PathAndQuery>()
+        .map(|_| ())
+        .map_err(|_| format!("invalid request path: {path}"))
 }
 
 fn validate_http_method(method: &str) -> std::result::Result<(), String> {
@@ -1954,6 +1970,26 @@ fn canonicalize_intercept_forward_request(
         .try_body_bytes()
         .map_err(|_| "request body is not valid base64".to_string())?;
     canonicalize_plain_chunked_transfer_encoding(&mut request.headers, body.len(), false)?;
+    // The relay sends a path. The editors keep a target as it is written.
+    let target = request.path.as_str();
+    let origin = target.parse::<Uri>().ok().filter(|uri| {
+        uri.scheme().is_some()
+            && !target.contains('#')
+            && uri
+                .authority()
+                .is_some_and(|host| !host.as_str().contains('@'))
+    });
+    if let Some(origin) = origin {
+        request.path = origin
+            .path_and_query()
+            .map_or("/", |path| path.as_str())
+            .to_string();
+        if !request.path.starts_with('/') {
+            request.path.insert(0, '/');
+        }
+    } else if !target.is_empty() && target != "*" && !target.starts_with('/') {
+        request.path.insert(0, '/');
+    }
     validate_editable_request(&request)?;
     Ok(request)
 }
@@ -2062,9 +2098,8 @@ fn validate_editable_body_framing(
     }
     // Any other coding is let through: a tester writes `xchunked` or
     // `identity` on purpose, to see which of two servers reads it as chunked.
-    // It does not go out as written. The HTTP client frames such a body
-    // itself, so `xchunked` reaches the origin as `xchunked, chunked` over a
-    // chunked body, and the row says so (`note_transfer_encoding_as_sent`).
+    // From Intercept it is not sent on, and the row says so
+    // (`note_transfer_encoding_as_sent`).
 
     let mut content_length: Option<usize> = None;
     for header in headers
@@ -13059,8 +13094,12 @@ mod tests {
             name: "Host".to_string(),
             value: "$payload$".to_string(),
         });
+        // A proxy on the way would go to what the target names.
+        let mut through = template.clone();
+        through.path = format!("{}/orders/§1002§", it.base);
         for (template, why) in [
             (&own, "Sniper itself"),
+            (&through, "Sniper itself"),
             (&any, "choose the host"),
             (&named, "choose the host"),
         ] {
@@ -14897,10 +14936,10 @@ mod tests {
     // A replay tab is a draft: an operator seeds it from a capture and edits the
     // path, and persisting what is not a target yet must not reject the whole
     // workspace — one such tab used to wedge every other tab and every later save.
-    // The strict parse still runs at send time.
+    // Whether it can be sent is asked at send time.
     #[test]
     fn a_draft_replay_path_that_is_no_target_persists_but_will_not_send() {
-        let mut request = test_editable_request("/user/info_v2.json?id=VICTIM ID");
+        let mut request = test_editable_request("");
         request.host = "app.example.com".to_string();
 
         // Persisted as a draft: allowed.
@@ -14912,11 +14951,13 @@ mod tests {
         // Sent for real: rejected, with the path named.
         let send_error = super::validate_runnable_editable_request(&request)
             .expect_err("an unfinished path must not be sendable");
-        assert!(send_error.contains("invalid request path"), "{send_error}");
+        assert_eq!(send_error, "request path is required");
 
-        // `<` and `"` are what a test for script injection is made of.
-        request.path = "/user/info_v2.json?id=\"<b>".to_string();
-        assert_eq!(super::validate_runnable_editable_request(&request), Ok(()));
+        // What only looks unfinished is a test, and goes out as it is.
+        for path in ["/info?id=VICTIM ID", "/info?id=\"<b>", "/a#b", "a", "*"] {
+            request.path = path.to_string();
+            assert_eq!(super::validate_runnable_editable_request(&request), Ok(()));
+        }
     }
 
     // The same lesson as the placeholder path above, for the body. Seeding a
@@ -14926,7 +14967,7 @@ mod tests {
     // which meant a single such tab stopped every tab from being persisted — the
     // operator's only clue was a toast, and quitting lost the lot.
     #[test]
-    fn a_draft_whose_content_length_disagrees_persists_but_will_not_send() {
+    fn a_draft_whose_content_length_disagrees_persists_and_will_send() {
         let mut request = test_editable_request("/log");
         request.host = "app.example.com".to_string();
         request.method = "POST".to_string();
@@ -14941,11 +14982,13 @@ mod tests {
             "a draft whose Content-Length disagrees with its body must still persist"
         );
 
-        let send_error = super::validate_runnable_editable_request(&request)
-            .expect_err("a mismatched Content-Length must not be sendable");
+        // A person may mean it: the row says that the two disagree. Intercept
+        // sends through a client that would put it right without a word.
+        assert_eq!(super::validate_runnable_editable_request(&request), Ok(()));
+        let held_error = super::validate_editable_request(&request).unwrap_err();
         assert!(
-            send_error.contains("does not match body length"),
-            "{send_error}"
+            held_error.contains("does not match body length"),
+            "{held_error}"
         );
 
         // A body that cannot be decoded is still refused: that breaks loading, not
@@ -18311,14 +18354,11 @@ mod tests {
             name: name.to_string(),
             value: value.to_string(),
         };
-        let mut two_hosts = test_editable_request("/");
-        two_hosts.headers = vec![
-            header("Host", "a.example.com"),
-            header("Host", "b.example.com"),
-        ];
-        let mut odd_header = test_editable_request("/");
-        odd_header.headers = vec![header("X A", "b"), header("X-B", "\u{7}")];
-        let mut refused = vec![two_hosts, odd_header];
+        let mut no_method = test_editable_request("/");
+        no_method.method = "GET /".to_string();
+        let mut colon_in_name = test_editable_request("/");
+        colon_in_name.headers = vec![header("X:A", "b")];
+        let mut refused = vec![no_method, colon_in_name];
         for host in [
             "",
             "a.example.com:99999",
@@ -18330,9 +18370,7 @@ mod tests {
             request.host = host.to_string();
             refused.push(request);
         }
-        for path in ["/a#b", "/user\u{7}/info", "a"] {
-            refused.push(test_editable_request(path));
-        }
+        refused.push(test_editable_request(""));
         let mut snapshot = WorkspaceStateSnapshot::default();
         for (index, request) in refused.into_iter().enumerate() {
             assert!(super::validate_runnable_editable_request(&request).is_err());
@@ -28348,7 +28386,7 @@ mod tests {
                     body_encoding: BodyEncoding::Utf8,
                     preview_truncated: false,
                 },
-                payloads: vec!["bad path".to_string()],
+                payloads: vec!["bad\nbreak".to_string()],
                 source_transaction_id: None,
                 http_version: None,
                 target: None,

@@ -50,9 +50,16 @@ test('Fuzzer normalizes derived Content-Length without changing raw source, dupl
   assert.equal(expanded.headers.find(h => h.name === 'Content-Length').value, String(Buffer.byteLength('a=문 😀')));
 });
 for (const headers of ['Content-Length: nope', 'Content-Length: 3\r\nContent-Length: 4', 'Content-Length: 3\r\nTransfer-Encoding: chunked']) {
-  test(`framing guard remains for ${headers.replaceAll('\r\n', ' / ')}`, () => {
-    const f = fixture();
-    assert.throws(() => f.c.parseFuzzerRequestTemplate(raw.replace('Content-Length: 3', headers)));
+  test(`framing is the person's while the length setting is off: ${headers.replaceAll('\r\n', ' / ')}`, () => {
+    const f = fixture(), text = raw.replace('Content-Length: 3', headers);
+    f.state.autoContentLength = false;
+    const lines = request => request.headers.filter(h => /^(content-length|transfer-encoding)$/i.test(h.name)).map(h => `${h.name}: ${h.value}`);
+    assert.deepEqual([...lines(f.c.parseFuzzerRequestTemplate(text))], headers.split('\r\n'));
+    f.state.autoContentLength = true;
+    assert.deepEqual([...lines(f.c.parseFuzzerRequestTemplate(text))], headers.replace(/(Content-Length: ).*/g, '$13').split('\r\n'));
+    // A length that is a position is the payload's.
+    const position = f.c.parseFuzzerRequestTemplate(raw.replace('Content-Length: 3', 'Content-Length: §3§'));
+    assert.deepEqual([...lines(position)], ['Content-Length: §3§']);
   });
 }
 test('unchanged CodeMirror line normalization retains source CRLF bytes and maps selection offsets exactly', () => {
@@ -273,9 +280,7 @@ test('base64 guidance does not tighten decoding or replace unrelated parser erro
   const valid = raw.replace('a=1', 'YQ==');
   for (const [text, message] of [
     [valid.replace('POST /items?id=one&id=two%2Fthree HTTP/1.0', 'not-a-request'), 'Invalid request line in editor'],
-    [valid.replace('/items?id=one&id=two%2Fthree', 'https://other.example.com/items'), 'Absolute-form request target does not match Host header'],
-    [valid.replace('Content-Length: 3', 'Transfer-Encoding: chunked'), 'Raw HTTP input with Transfer-Encoding: chunked is not supported'],
-    [valid.replace('Content-Length: 3', 'Content-Length: nope'), 'Invalid or conflicting Content-Length headers in the request template.'],
+    [valid.replace('Content-Length: 3', 'Content-Length'), 'Invalid header line: Content-Length'],
   ]) assert.throws(() => f.c.parseFuzzerRequestTemplate(text), { message });
 });
 

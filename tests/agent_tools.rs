@@ -596,9 +596,9 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
         .unwrap();
     for part in [
         "GET /me HTTP/1.1".to_string(),
-        format!("cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]"),
-        format!("authorization: Bearer {HIDDEN} 3]"),
-        format!("x-api-key: {HIDDEN} 4]"),
+        format!("Cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]"),
+        format!("Authorization: Bearer {HIDDEN} 3]"),
+        format!("X-Api-Key: {HIDDEN} 4]"),
         format!("set-cookie: session={HIDDEN} 5]; Path=/; HttpOnly"),
         "200".to_string(),
         r#""user":"alice""#.to_string(),
@@ -609,7 +609,7 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
     let other = tools.call("request_read", json!({ "request": 2 })).await;
     assert!(other
         .unwrap()
-        .contains(&format!("cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]")));
+        .contains(&format!("Cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]")));
     // The shop repeats the cookie in its body.
     let found = tools
         .call("history_search", json!({ "contains": "session" }))
@@ -1115,8 +1115,8 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
         text.starts_with("GET /orders/1002?full=1 HTTP/1.1\n"),
         "{text}"
     );
-    assert!(text.contains(&format!("cookie: session={SESSION}; theme=dark")));
-    assert!(text.contains(&format!("authorization: Bearer {TOKEN}")));
+    assert!(text.contains(&format!("Cookie: session={SESSION}; theme=dark")));
+    assert!(text.contains(&format!("Authorization: Bearer {TOKEN}")));
     assert_eq!(tab["custom_label"], "Another order");
     assert_eq!(tab["opened_by"], "Claude");
     // The person stays on the tab they are on.
@@ -1142,8 +1142,8 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
         text.starts_with("POST /orders/1002?full=1 HTTP/1.1\n"),
         "{text}"
     );
-    assert!(text.contains(&format!("cookie: session={SESSION}; theme=light")));
-    assert!(!text.contains("authorization"), "{text}");
+    assert!(text.contains(&format!("Cookie: session={SESSION}; theme=light")));
+    assert!(!text.contains("Authorization"), "{text}");
     assert!(
         text.contains("\nContent-Type: application/json\n"),
         "{text}"
@@ -1325,7 +1325,7 @@ async fn a_saved_value_goes_to_no_other_host_in_any_part_of_a_request() {
             "{what}: {told}"
         );
     };
-    for position in ["§cookie§", "§session§="] {
+    for position in ["§Cookie§", "§session§="] {
         let run = json!({ "tab": 1, "positions": [position], "payloads": ["X-Note"] });
         refused(position, tools.call("fuzzer_run", run).await);
     }

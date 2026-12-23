@@ -586,6 +586,7 @@ fn apply_variables_to_request(
     request: &EditableRequest,
     variables: &HashMap<String, String>,
     url_encoded: &HashSet<String>,
+    sets_length: bool,
 ) -> Result<EditableRequest> {
     let in_charset = request.text_in_charset();
     let request = in_charset.as_ref().map_or(request, |(text, _)| text);
@@ -646,14 +647,17 @@ fn apply_variables_to_request(
         .headers
         .iter()
         .find(|header| header.name.eq_ignore_ascii_case("host"))
-        .map(|header| header.value.clone())
+        .map(|header| header.value.trim())
+        .filter(|host| crate::api::names_a_server(host))
     {
-        applied.host = host;
+        applied.host = host.to_string();
     }
     if let Some((_, charset)) = in_charset {
         applied.put_in_charset(charset);
     }
-    applied.normalize_content_length();
+    if sets_length {
+        applied.normalize_content_length();
+    }
     Ok(applied)
 }
 
@@ -937,6 +941,7 @@ pub async fn run_sequence(
     let mut url_encoded = HashSet::new();
     let mut step_results = Vec::with_capacity(definition.steps.len());
     let mut failed = false;
+    let sets_length = state.ui_settings.snapshot().await.auto_content_length;
 
     let (started_event, started_evicted_events) = session
         .event_log
@@ -999,7 +1004,12 @@ pub async fn run_sequence(
             })
             .await;
         session.schedule_state_persist();
-        let request = match apply_variables_to_request(&step.request, &variables, &url_encoded) {
+        let request = match apply_variables_to_request(
+            &step.request,
+            &variables,
+            &url_encoded,
+            sets_length,
+        ) {
             Ok(request) => request,
             Err(error) => {
                 let message = format!("Sequence step {} {error}", step.label);
@@ -1016,7 +1026,14 @@ pub async fn run_sequence(
                 break;
             }
         };
-        if let Err(error) = crate::api::validate_runnable_editable_request(&request) {
+        // The person let the agent send to the hosts that the step names. A value
+        // can make its target a URL, which names another.
+        let elsewhere = agent.is_some() && request.named_hosts().ne(step.request.named_hosts());
+        let checked = match elsewhere {
+            true => Err("a value makes it go to another host".to_string()),
+            false => crate::api::validate_runnable_editable_request(&request),
+        };
+        if let Err(error) = checked {
             let message = format!(
                 "Sequence step {} produced an invalid request after variable substitution: {error}",
                 step.label
@@ -1465,7 +1482,7 @@ mod tests {
             "x".repeat((MAX_SEQUENCE_EXPANDED_REQUEST_BYTES / 2) + 1),
         )]);
 
-        let error = apply_variables_to_request(&request, &variables, &HashSet::new())
+        let error = apply_variables_to_request(&request, &variables, &HashSet::new(), true)
             .and_then(|applied| validate_sequence_expanded_request_budget("send", &applied))
             .unwrap_err();
 
@@ -1489,7 +1506,7 @@ mod tests {
             "big".to_string(),
             "a".repeat(MAX_SEQUENCE_EXPANDED_REQUEST_BYTES / 2),
         )]);
-        let error = apply_variables_to_request(&request, &variables, &HashSet::new())
+        let error = apply_variables_to_request(&request, &variables, &HashSet::new(), true)
             .expect_err("bounded substitution must fail as soon as budget is exceeded");
         assert!(error.to_string().contains("expanded request"));
     }
@@ -1525,7 +1542,8 @@ mod tests {
         };
         let variables = HashMap::from([("host".to_string(), "new.example".to_string())]);
 
-        let applied = apply_variables_to_request(&request, &variables, &HashSet::new()).unwrap();
+        let applied =
+            apply_variables_to_request(&request, &variables, &HashSet::new(), true).unwrap();
 
         assert_eq!(applied.host, "new.example");
         assert_eq!(
@@ -1592,7 +1610,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             preview_truncated: false,
         };
-        let sent = apply_variables_to_request(&request, &variables, &url_encoded).unwrap();
+        let sent = apply_variables_to_request(&request, &variables, &url_encoded, true).unwrap();
         crate::api::validate_runnable_editable_request(&sent).unwrap();
         sent
     }
@@ -1611,7 +1629,7 @@ mod tests {
         assert_eq!(super::variables_used(&step), ["name", "7*7"]);
         let filled = |value: &str, step: &EditableRequest| {
             let variables = HashMap::from([("name".to_string(), value.to_string())]);
-            apply_variables_to_request(step, &variables, &HashSet::new()).unwrap()
+            apply_variables_to_request(step, &variables, &HashSet::new(), true).unwrap()
         };
         let sent = filled("한글", &step);
         assert_eq!(sent.body_bytes(), korean("이름=한글&{{7*7}}"));
@@ -1780,7 +1798,8 @@ mod tests {
         };
         let variables = HashMap::from([("token".to_string(), "abcd".to_string())]);
 
-        let applied = apply_variables_to_request(&request, &variables, &HashSet::new()).unwrap();
+        let applied =
+            apply_variables_to_request(&request, &variables, &HashSet::new(), true).unwrap();
 
         assert_eq!(applied.body, "q=abcd");
         assert_eq!(
@@ -2231,6 +2250,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_value_does_not_send_an_agents_step_to_another_host() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = upstream.accept().await.unwrap();
+                let _ = stream.read(&mut [0u8; 1024]).await;
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 28\r\nConnection: close\r\n\r\nto=http://other.example.com/a";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        let data_dir = std::env::temp_dir().join(format!("sniper-sequence-to-{}", Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 32,
+                max_transaction_entries: 32,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let session = state.session().await;
+        let step = |path: &str, extractions: serde_json::Value| {
+            serde_json::json!({
+                "id": Uuid::new_v4(), "label": path, "extractions": extractions,
+                "request": {
+                    "scheme": "http", "host": address, "method": "GET", "path": path, "body": "",
+                    "headers": [{"name": "Host", "value": address}],
+                    "body_encoding": "utf8", "preview_truncated": false,
+                },
+            })
+        };
+        let takes = serde_json::json!([{
+            "variable_name": "to", "source": "response_body", "pattern": "to=(.+)", "group": 1,
+        }]);
+        let definition: SequenceDefinition = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "name": "Follow",
+            "steps": [step("/", takes), step("{{to}}", serde_json::json!([]))],
+        }))
+        .unwrap();
+        let (token, _turns) = state.agents.begin(session.id(), crate::agent::Kind::Claude);
+        // The person may.
+        for (agent, sent) in [(Some(&*token), 1), (None, 3)] {
+            let run = run_sequence(
+                state.clone(),
+                session.clone(),
+                definition.clone(),
+                agent,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                session.store.snapshot(Some(10)).await.len(),
+                sent,
+                "{run:?}"
+            );
+            let error = run.step_results[1].error.as_deref().unwrap_or_default();
+            assert_eq!(
+                error.contains("to another host"),
+                agent.is_some(),
+                "{error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn a_variable_can_make_the_host_an_address_the_target_is_not() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
@@ -2331,7 +2420,7 @@ mod tests {
         assert_eq!(session.store.snapshot(Some(10)).await.len(), 2);
 
         let received = upstream_handle.await.unwrap();
-        assert!(received.contains("\r\nhost: 192.0.2.1\r\n"), "{received}");
+        assert!(received.contains("\r\nHost: 192.0.2.1\r\n"), "{received}");
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

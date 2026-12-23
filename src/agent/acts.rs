@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{hidden, Outgoing};
 use crate::{
-    api::keep_held_destination,
+    api::{keep_held_destination, names_a_server},
     browser::{
         drive::{self, Drive, Found, Page},
         BrowserKind, Driver,
@@ -23,7 +23,10 @@ use crate::{
     fuzzer::{plan_attack, FuzzerAttackOptions, FuzzerAttackPayload},
     intercept::{InterceptRule, InterceptScope},
     match_replace::MatchReplaceRule,
-    model::{BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, RequestTargetOverride},
+    model::{
+        url_as_written, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
+        RequestTargetOverride,
+    },
     proxy::goes_to,
     recon::StartRecon,
     runtime::RuntimeSettingsSnapshot,
@@ -119,14 +122,10 @@ impl Destination {
         Self::new("http", &format!("{host}:{port}"), None)
     }
 
-    /// Every place `request` names: a Host header can lead elsewhere than the
-    /// address does.
+    /// Every place `request` names: a Host header, or a target that is a URL,
+    /// can lead elsewhere than the address does.
     fn all(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> Vec<Self> {
-        let named = request
-            .headers
-            .iter()
-            .filter(|header| header.name.eq_ignore_ascii_case("host"))
-            .map(|header| header.value.trim());
+        let named = request.named_hosts();
         let mut hosts = vec![request.host.trim()];
         hosts.extend(named.filter(|host| !host.eq_ignore_ascii_case(request.host.trim())));
         let to = |host| {
@@ -561,7 +560,7 @@ fn other_host(request: &EditableRequest, target: Option<&RequestTargetOverride>)
     let named = request
         .headers
         .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("host"))
+        .filter(|header| header.name.trim().eq_ignore_ascii_case("host"))
         .map(|header| header.value.trim())
         .filter(|host| origin(&Destination::new(scheme, host, None).request, None) != place);
     let named = named.collect::<Vec<_>>().join(", ");
@@ -572,15 +571,18 @@ fn other_host(request: &EditableRequest, target: Option<&RequestTargetOverride>)
 fn line(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
     let place = origin(request, target);
     let host = other_host(request, target).map_or(String::new(), |host| format!(" ({host})"));
-    format!("{} {place}{}{host}", request.method, request.path)
+    let url = url_as_written(&place, &request.path);
+    format!("{} {url}{host}", request.method)
 }
 
-/// An attack and a sequence read the address of a request from its `Host`.
+/// An attack and a sequence read the address of a request from its `Host`, if
+/// that names a server.
 fn as_run(request: &EditableRequest) -> EditableRequest {
     let mut request = request.clone();
     let mut headers = request.headers.iter();
-    if let Some(host) = headers.find(|header| header.name.eq_ignore_ascii_case("host")) {
-        request.host = host.value.clone();
+    let host = headers.find(|header| header.name.eq_ignore_ascii_case("host"));
+    if let Some(host) = host.filter(|host| names_a_server(host.value.trim())) {
+        request.host = host.value.trim().to_string();
     }
     request
 }

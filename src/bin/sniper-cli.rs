@@ -14324,8 +14324,9 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                     tab.base_request.as_ref(),
                 )?;
                 if !request_text.trim().is_empty() {
-                    // A whole URL names the place to go to. A `Host` does not.
-                    if names_whole_url(&request_text) {
+                    // A whole URL names the place to go to, unless `Host` names
+                    // another: that is a test of the server the tab goes to.
+                    if is_at_its_whole_url(&parsed_request.request) {
                         let named = normalize_target_inputs(
                             None,
                             None,
@@ -18861,13 +18862,6 @@ fn build_editable_raw_request_with_version(
             },
         );
     }
-    if !request.body.is_empty() {
-        let body_len = request
-            .try_body_bytes()
-            .map(|body| body.len())
-            .unwrap_or_else(|_| request.body.len());
-        normalize_content_length_for_raw_editor(&mut headers, body_len);
-    }
 
     let mut lines = Vec::with_capacity(headers.len() + 2);
     let path = if request.path.trim().is_empty() {
@@ -18893,22 +18887,6 @@ fn build_editable_raw_request_with_version(
     } else {
         format!("{}\n\n{}", head, request.body)
     }
-}
-
-fn normalize_content_length_for_raw_editor(headers: &mut Vec<HeaderRecord>, body_len: usize) {
-    let mut updated = Vec::with_capacity(headers.len());
-    let mut saw_content_length = false;
-    for mut header in headers.drain(..) {
-        if header.name.eq_ignore_ascii_case("content-length") {
-            if saw_content_length {
-                continue;
-            }
-            header.value = body_len.to_string();
-            saw_content_length = true;
-        }
-        updated.push(header);
-    }
-    *headers = updated;
 }
 
 #[derive(Debug)]
@@ -18952,9 +18930,8 @@ fn parse_editable_raw_request_with_version(
 }
 
 /// The Fuzzer's request with its positions, read as the Fuzzer editor reads it.
-/// Content-Length is set to the length the parser checks, since the server
-/// works it out again after each payload; a binary body keeps its positions
-/// between Base64 pieces and is checked with every position at its original.
+/// A binary body keeps its positions between Base64 pieces and is checked with
+/// every position at its original.
 fn parse_fuzzer_template(
     text: &str,
     base: Option<&EditableRequest>,
@@ -18962,47 +18939,20 @@ fn parse_fuzzer_template(
     let (head, body) = split_raw_http_message(text);
     let binary = base.is_some_and(|request| request.body_encoding == BodyEncoding::Base64);
     let positions = binary && (body.contains('\u{a7}') || body.contains("$payload$"));
-    let (checked, length) = if positions {
-        let originals = sniper::fuzzer::base64_body_originals(&body)?;
-        (STANDARD.encode(&originals), Some(originals.len()))
-    } else if binary {
-        // The parser says what is wrong with a body that is not Base64.
-        let length = STANDARD.decode(&body).ok().map(|bytes| bytes.len());
-        (body.clone(), length)
+    let checked = if positions {
+        STANDARD.encode(sniper::fuzzer::base64_body_originals(&body)?)
     } else {
-        (body.clone(), Some(body.len()))
-    };
-    let head = match length {
-        Some(length) => with_content_length(&head, length)?,
-        None => head,
+        body.clone()
     };
     let mut parsed = parse_editable_raw_request_parts(head, RawRequestBody::Text(checked), base)?;
+    if !binary {
+        // Its Content-Length tells nothing about the text: payloads change it.
+        parsed.request.body_encoding = BodyEncoding::Utf8;
+    }
     if positions {
         parsed.request.body = body;
     }
     Ok(parsed)
-}
-
-/// `head` with every Content-Length set to `length`, which must agree first.
-fn with_content_length(head: &str, length: usize) -> Result<String> {
-    let mut declared = Vec::new();
-    let lines: Vec<String> = head
-        .lines()
-        .map(|line| match line.split_once(':') {
-            Some((name, value)) if name.trim().eq_ignore_ascii_case("content-length") => {
-                declared.push(value.trim().parse::<u64>().ok());
-                format!("{name}: {length}")
-            }
-            _ => line.to_string(),
-        })
-        .collect();
-    if declared
-        .iter()
-        .any(|value| value.is_none() || *value != declared[0])
-    {
-        bail!("Invalid or conflicting Content-Length headers in the request template.");
-    }
-    Ok(lines.join("\n"))
 }
 
 /// Marks byte ranges of the request body as positions, so a binary body is
@@ -19077,43 +19027,28 @@ fn parse_editable_raw_request_bytes_with_version(
     parse_editable_raw_request_parts(head, RawRequestBody::Bytes(body), fallback)
 }
 
+/// The request as it is written, since that is how it is sent: the target with
+/// its spaces, the headers in their order and case, lengths that are wrong.
 fn parse_editable_raw_request_parts(
     head: String,
     raw_body: RawRequestBody,
     fallback: Option<&EditableRequest>,
 ) -> Result<ParsedEditableRequest> {
     let mut lines = head.lines();
-    let fallback_start_line = fallback.map(|request| {
-        format!(
-            "{} {}",
-            request.method,
-            if request.path.trim().is_empty() {
-                "/"
-            } else {
-                request.path.as_str()
-            }
-        )
-    });
-    let start_line = lines
-        .next()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .or(fallback_start_line)
-        .unwrap_or_else(|| "GET / HTTP/1.1".to_string());
-
-    let mut start_parts = start_line.split_whitespace();
-    let method = start_parts
-        .next()
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| "GET".to_string());
-    if !is_http_method_token(&method) {
+    let (method, target, raw_http_version) = match lines.next().filter(|line| !line.is_empty()) {
+        Some(line) => {
+            split_request_line(line).ok_or_else(|| anyhow!("invalid request line: {line}"))?
+        }
+        None => fallback.map_or(("GET", "/", None), |request| {
+            let path = match request.path.trim() {
+                "" => "/",
+                _ => &request.path,
+            };
+            (request.method.as_str(), path, None)
+        }),
+    };
+    if !is_http_method_token(method) {
         bail!("invalid HTTP method: {method}");
-    }
-    let target = start_parts.next().unwrap_or("/");
-    let raw_http_version = start_parts.next();
-    if start_parts.next().is_some() {
-        bail!("invalid request line: too many fields");
     }
     let http_version = match raw_http_version {
         Some(value) => Some(
@@ -19124,89 +19059,57 @@ fn parse_editable_raw_request_parts(
         None => None,
     };
 
-    let mut scheme = fallback
-        .map(|request| request.scheme.clone())
-        .unwrap_or_else(|| "https".to_string());
-    let mut host = fallback
-        .map(|request| request.host.clone())
-        .unwrap_or_default();
-    let mut absolute_target_authority: Option<String> = None;
-    let mut path;
-    let mut absolute_form = false;
-
-    if is_absolute_http_url(target) {
-        if target.bytes().any(|byte| byte.is_ascii_control()) {
-            bail!("absolute request target must not include control characters");
-        }
-        let authority_and_path = target.split_once("://").unwrap().1;
-        let authority_end = authority_and_path
-            .find(['/', '?', '#'])
-            .unwrap_or(authority_and_path.len());
-        let raw_authority = &authority_and_path[..authority_end];
-        if raw_authority.is_empty() || raw_authority.contains('\\') {
-            bail!("absolute request target has an invalid authority");
-        }
-        if raw_authority.contains('@') {
-            bail!("absolute request target must not include credentials");
-        }
-        let parsed = Url::parse(target)
-            .with_context(|| format!("request target is not a valid URL: {target}"))?;
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            bail!("absolute request target must not include credentials");
-        }
-        if parsed.fragment().is_some() {
-            bail!("absolute request target must not include a fragment");
-        }
-        absolute_form = true;
-        scheme = parsed.scheme().to_ascii_lowercase();
-        let parsed_host = parsed
-            .host_str()
-            .ok_or_else(|| anyhow!("request target is missing a host"))?
-            .to_string();
-        let parsed_port = parsed.port();
-        host = format_request_authority(&parsed_host, parsed_port);
-        absolute_target_authority = Some(host.clone());
-        // URL parsing validates the destination but normalizes dot segments.
-        // Keep the original request-target bytes, including an empty query.
-        let raw_path_and_query = &authority_and_path[authority_end..];
-        path = if raw_path_and_query.starts_with('/') {
-            raw_path_and_query.to_string()
-        } else {
-            format!("/{raw_path_and_query}")
-        };
-    } else {
-        path = target.to_string();
-    }
-
     let headers: Vec<HeaderRecord> = lines
+        .filter(|line| !line.is_empty())
         .map(|line| {
-            let line = line.trim_end();
-            if line.is_empty() {
-                return Ok(None);
-            }
             let (name, value) = line
                 .split_once(':')
+                .filter(|(name, _)| !name.is_empty())
                 .ok_or_else(|| anyhow!("invalid request header line: {line}"))?;
-            Ok(Some(HeaderRecord {
-                name: name.trim().to_string(),
-                value: value.trim().to_string(),
-            }))
+            // Written back as `name: value`: the one space is not the value's.
+            Ok(HeaderRecord {
+                name: name.to_string(),
+                value: value.strip_prefix(' ').unwrap_or(value).to_string(),
+            })
         })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
-    validate_raw_request_host_headers(&headers)?;
+        .collect::<Result<_>>()?;
+
+    let mut scheme = fallback.map_or("https".to_string(), |request| request.scheme.clone());
+    let mut host = fallback.map_or_else(String::new, |request| request.host.clone());
+    // A whole URL says where to connect unless Host names another server.
+    let host_header = headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("host"))
+        .map(|header| header.value.trim());
+    match (server_of_url(target), host_header) {
+        (Some((its_scheme, its_host)), header)
+            if header.is_none_or(|header| {
+                request_authorities_equivalent(&its_host, header, &its_scheme)
+            }) =>
+        {
+            (scheme, host) = (its_scheme, its_host);
+        }
+        // One that names no server is a test of the Host, and goes where the
+        // request went before. The Fuzzer and Sequence fill in a mark first.
+        (_, Some(header))
+            if host.is_empty()
+                || ["\u{a7}", "$payload$", "{{"]
+                    .iter()
+                    .any(|mark| header.contains(mark))
+                || sniper::api::names_a_server(header) =>
+        {
+            host = header.to_string();
+        }
+        _ => {}
+    }
     let inferred_text_encoding = match &raw_body {
         RawRequestBody::Text(body) => infer_text_body_encoding(
             &headers,
             body,
             fallback.map(|request| &request.body_encoding),
-        )?,
+        ),
         RawRequestBody::Bytes(_) => None,
     };
-    let body_len = raw_body.wire_len(inferred_text_encoding.as_ref(), "request")?;
-    validate_raw_http_body_framing(&headers, body_len, false)?;
 
     let (body, body_encoding) = match raw_body {
         RawRequestBody::Text(body) => (body, inferred_text_encoding.unwrap_or(BodyEncoding::Utf8)),
@@ -19219,23 +19122,6 @@ fn parse_editable_raw_request_parts(
         }
     };
 
-    if let Some(host_header) = headers
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("host"))
-    {
-        if absolute_form {
-            let target_host = absolute_target_authority.as_deref().unwrap_or(host.trim());
-            let header_host = host_header.value.trim();
-            if !request_authorities_equivalent(target_host, header_host, &scheme) {
-                bail!(
-                    "absolute request target host {target_host} does not match Host header {header_host}"
-                );
-            }
-        } else {
-            host = host_header.value.clone();
-        }
-    }
-
     if host.trim().is_empty() {
         bail!("request is missing a Host header");
     }
@@ -19244,18 +19130,14 @@ fn parse_editable_raw_request_parts(
         bail!("CONNECT authority-form requests are not supported by Replay");
     }
 
-    if path != "*" && !path.starts_with('/') {
-        path = format!("/{path}");
-    }
-
     let preview_truncated = fallback.is_some_and(|request| {
         request.preview_truncated && request.body == body && request.body_encoding == body_encoding
     });
     let request = EditableRequest {
         scheme,
         host,
-        method,
-        path,
+        method: method.to_string(),
+        path: target.to_string(),
         headers,
         body,
         body_encoding,
@@ -19268,6 +19150,35 @@ fn parse_editable_raw_request_parts(
         request,
         http_version,
     })
+}
+
+/// The method, the target and the version. What stands between the first and
+/// the last is the target; words that no version ends are no request.
+fn split_request_line(line: &str) -> Option<(&str, &str, Option<&str>)> {
+    let Some((method, rest)) = line.split_once(' ') else {
+        return Some((line, "/", None));
+    };
+    let versioned = rest.rsplit_once(' ').filter(|(_, version)| {
+        version
+            .get(..5)
+            .is_some_and(|start| start.eq_ignore_ascii_case("HTTP/"))
+    });
+    match versioned {
+        Some((target, version)) => Some((method, target, Some(version))),
+        None => Some((method, rest, None)).filter(|_| !rest.contains(char::is_whitespace)),
+    }
+    .filter(|(_, target, _)| !target.is_empty())
+}
+
+/// The path of a target that is a whole URL, as it is written.
+fn path_of_url(url: &str) -> String {
+    let after = url.split_once("://").map_or(url, |(_, after)| after);
+    let path = after.find(['/', '?', '#']).map_or("", |at| &after[at..]);
+    let path = path.split('#').next().unwrap_or_default();
+    match path.starts_with('/') {
+        true => path.to_string(),
+        false => format!("/{path}"),
+    }
 }
 
 fn is_http_method_token(method: &str) -> bool {
@@ -19295,9 +19206,16 @@ fn is_http_token_byte(byte: u8) -> bool {
         )
 }
 
-fn names_whole_url(request_text: &str) -> bool {
-    let target = request_text.split_whitespace().nth(1);
-    target.is_some_and(is_absolute_http_url)
+fn is_at_its_whole_url(request: &EditableRequest) -> bool {
+    server_of_url(&request.path)
+        .is_some_and(|(scheme, host)| request_authorities_equivalent(&host, &request.host, &scheme))
+}
+
+/// The scheme and the host of a target that is a whole URL.
+fn server_of_url(target: &str) -> Option<(String, String)> {
+    let url = Url::parse(target).ok()?;
+    let host = format_request_authority(url.host_str()?, url.port());
+    is_absolute_http_url(target).then(|| (url.scheme().to_string(), host))
 }
 
 fn is_absolute_http_url(value: &str) -> bool {
@@ -19310,40 +19228,17 @@ fn is_absolute_http_url(value: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
-fn validate_raw_request_host_headers(headers: &[HeaderRecord]) -> Result<()> {
-    let host_count = headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("host"))
-        .count();
-    if host_count > 1 {
-        bail!("raw request must not include multiple Host headers");
-    }
-    Ok(())
-}
-
 fn infer_text_body_encoding(
     headers: &[HeaderRecord],
     body: &str,
     fallback_encoding: Option<&BodyEncoding>,
-) -> Result<Option<BodyEncoding>> {
-    if matches!(fallback_encoding, Some(BodyEncoding::Base64)) {
-        return Ok(Some(BodyEncoding::Base64));
+) -> Option<BodyEncoding> {
+    if fallback_encoding.is_some() {
+        return fallback_encoding.cloned();
     }
-
-    let Some(expected_len) = declared_content_length(headers)? else {
-        return Ok(fallback_encoding.cloned());
-    };
-    if expected_len == body.len() {
-        return Ok(fallback_encoding.cloned());
-    }
-    if fallback_encoding.is_none() {
-        if let Ok(decoded) = STANDARD.decode(body) {
-            if decoded.len() == expected_len {
-                return Ok(Some(BodyEncoding::Base64));
-            }
-        }
-    }
-    Ok(fallback_encoding.cloned())
+    let expected_len = declared_content_length(headers).ok().flatten()?;
+    let decoded = STANDARD.decode(body).ok()?;
+    (expected_len != body.len() && decoded.len() == expected_len).then_some(BodyEncoding::Base64)
 }
 
 fn validate_raw_http_body_framing(
@@ -20923,7 +20818,7 @@ fn parse_editable_raw_response_parts(
             &headers,
             body,
             fallback.map(|response| &response.body_encoding),
-        )?,
+        ),
         RawRequestBody::Bytes(_) => None,
     };
     let body_len = raw_body.wire_len(inferred_text_encoding.as_ref(), "response")?;
@@ -22073,16 +21968,49 @@ mod tests {
     }
 
     #[test]
-    fn raw_request_parser_preserves_absolute_form_authority() {
-        let request = parse_editable_raw_request(
-            "GET http://target.example:8080/admin HTTP/1.1\nHost: target.example:8080\n\n",
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(request.scheme, "http");
-        assert_eq!(request.host, "target.example:8080");
-        assert_eq!(request.path, "/admin");
+    fn a_request_line_that_holds_a_whole_url_keeps_it_and_goes_to_it() {
+        for (target, host_header, scheme, host) in [
+            (
+                "http://example.com:8080/a",
+                "example.com:8080",
+                "http",
+                "example.com:8080",
+            ),
+            (
+                "HtTpS://example.com/a",
+                "example.com",
+                "https",
+                "example.com",
+            ),
+            (
+                "http://example.com/a",
+                "example.com:80",
+                "http",
+                "example.com",
+            ),
+            ("http://[::1]:8080/a", "[::1]:8080", "http", "[::1]:8080"),
+            (
+                "http://user:pass@example.com/a#b",
+                "example.com",
+                "http",
+                "example.com",
+            ),
+            // Host decides where it goes when the two differ.
+            (
+                "http://example.com/a",
+                "other.example.com",
+                "https",
+                "other.example.com",
+            ),
+        ] {
+            let raw = format!("GET {target} HTTP/1.1\nHost: {host_header}\n\n");
+            let request = parse_editable_raw_request(&raw, None).unwrap();
+            assert_eq!(request.path, target);
+            assert_eq!(
+                (request.scheme.as_str(), request.host.as_str()),
+                (scheme, host)
+            );
+        }
     }
 
     #[test]
@@ -22107,12 +22035,14 @@ mod tests {
                 "GET HtTp://example.com:8080{suffix} HTTP/1.1\r\nHost: example.com:8080\r\n\r\n"
             );
             let parsed = parse_editable_raw_request_with_version(&raw, None).unwrap();
-            let expected = if suffix.starts_with('/') {
-                suffix.to_string()
-            } else {
-                format!("/{suffix}")
+            let target = format!("HtTp://example.com:8080{suffix}");
+            assert_eq!(parsed.request.path, target);
+            // The agent's `url` names the server apart, and is sent as a path.
+            let expected = match suffix.starts_with('/') {
+                true => suffix.to_string(),
+                false => format!("/{suffix}"),
             };
-            assert_eq!(parsed.request.path, expected, "target suffix: {suffix:?}");
+            assert_eq!(super::path_of_url(&target), expected);
             assert_eq!(parsed.request.scheme, "http");
             assert_eq!(parsed.request.host, "example.com:8080");
             assert_eq!(parsed.http_version.as_deref(), Some("HTTP/1.1"));
@@ -22121,7 +22051,17 @@ mod tests {
 
     #[test]
     fn raw_request_parser_preserves_origin_target_bytes() {
-        for target in ["/a/../b", "/a/.%2e/b", "//a//b?", "/a/%2f%2F?x=%2e"] {
+        for target in [
+            "/a/../b",
+            "/a/.%2e/b",
+            "//a//b?",
+            "/a/%2f%2F?x=%2e",
+            "/a b  c",
+            " /a ",
+            "a",
+            "@b",
+            "/a#b",
+        ] {
             let raw = format!("GET {target} HTTP/1.1\r\nHost: example.com\r\n\r\n");
             let request = parse_editable_raw_request(&raw, None).unwrap();
             assert_eq!(request.path, target);
@@ -22130,122 +22070,51 @@ mod tests {
     }
 
     #[test]
-    fn raw_request_parser_rejects_malformed_absolute_target() {
-        for target in [
-            "http:///example.com/a",
-            "http://?q",
-            "http://example.com:bad/a",
-            "http://[::1/a",
-            "http://example.com\\other/a",
-            "http://example.com/a\0b",
-            "http://@example.com/a",
-            "http://user:pass@example.com/a",
-            "http://example.com/a#",
-            "http://example.com/a#fragment",
+    fn a_host_that_names_no_server_is_kept_and_the_request_goes_where_it_went() {
+        let base =
+            parse_editable_raw_request("GET / HTTP/1.1\nHost: example.com\n\n", None).unwrap();
+        for host in [
+            "a b",
+            "example.com@other.example.com",
+            "example.com:99999",
+            "\"<b>",
         ] {
-            let raw = format!("GET {target} HTTP/1.1\r\nHost: example.com\r\n\r\n");
-            assert!(
-                parse_editable_raw_request(&raw, None).is_err(),
-                "accepted {target:?}"
-            );
+            let raw = format!("GET http://example.com:bad/a HTTP/1.1\nHost: {host}\n\n");
+            let request = parse_editable_raw_request(&raw, Some(&base)).unwrap();
+            assert_eq!(request.host, "example.com");
+            assert_eq!(request.headers[0].value, host);
+        }
+        for host in [
+            "\u{a7}example.com\u{a7}",
+            "$payload$",
+            "{{host}}.example.com",
+        ] {
+            let raw = format!("GET /a HTTP/1.1\nHost: {host}\n\n");
+            let request = parse_editable_raw_request(&raw, Some(&base)).unwrap();
+            assert_eq!(request.host, host);
         }
     }
 
     #[test]
-    fn raw_request_parser_accepts_mixed_case_absolute_form_url() {
-        let request = parse_editable_raw_request(
-            "GET HtTpS://target.example/admin HTTP/1.1\nHost: target.example\n\n",
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(request.scheme, "https");
-        assert_eq!(request.host, "target.example");
-        assert_eq!(request.path, "/admin");
-    }
-
-    #[test]
-    fn raw_request_parser_accepts_absolute_form_default_port_equivalence() {
-        let request = parse_editable_raw_request(
-            "GET http://target.example/admin HTTP/1.1\nHost: target.example:80\n\n",
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(request.scheme, "http");
-        assert_eq!(request.host, "target.example");
-        assert_eq!(request.path, "/admin");
-    }
-
-    #[test]
-    fn raw_request_parser_preserves_ipv6_absolute_form_authority() {
-        let request = parse_editable_raw_request(
-            "GET http://[::1]:8080/admin HTTP/1.1\nHost: [::1]:8080\n\n",
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(request.scheme, "http");
-        assert_eq!(request.host, "[::1]:8080");
-        assert_eq!(request.path, "/admin");
-    }
-
-    #[test]
-    fn raw_request_parser_rejects_conflicting_absolute_form_host() {
-        let error = parse_editable_raw_request(
-            "GET http://target.example:8080/admin HTTP/1.1\nHost: attacker.example\n\n",
-            None,
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("does not match Host header"));
-    }
-
-    #[test]
-    fn raw_request_parser_rejects_duplicate_host_headers() {
-        let error = parse_editable_raw_request(
-            "GET /dup HTTP/1.1\nHost: first.example\nHost: second.example\n\n",
-            None,
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("multiple Host headers"));
-    }
-
-    #[test]
-    fn raw_request_parser_rejects_absolute_form_credentials_and_fragments() {
-        let credentials = parse_editable_raw_request(
-            "GET http://user:pass@target.example/admin HTTP/1.1\nHost: target.example\n\n",
-            None,
-        )
-        .unwrap_err();
-        assert!(credentials.to_string().contains("credentials"));
-
-        let fragment = parse_editable_raw_request(
-            "GET http://target.example/admin#frag HTTP/1.1\nHost: target.example\n\n",
-            None,
-        )
-        .unwrap_err();
-        assert!(fragment.to_string().contains("fragment"));
+    fn the_head_of_a_request_reads_back_as_it_was_written() {
+        let text = "POST /a  b HTTP/1.1\nx-b: 1\nHOST: example.com\nHost: other.example.com\nX-Name : 2\nX-Empty: \nX-Spaced:   a  \nContent-Length: 3\ncontent-length: +9\nTransfer-Encoding: xchunked\n\nhello";
+        let request = parse_editable_raw_request(text, None).unwrap();
+        assert_eq!(request.host, "example.com");
+        assert_eq!(request.body, "hello");
+        assert_eq!(build_editable_raw_request(&request), text);
     }
 
     #[test]
     fn raw_http_parser_rejects_unsupported_framing() {
-        let chunked = parse_editable_raw_request(
-            "POST /upload HTTP/1.1\nHost: example.com\nTransfer-Encoding: chunked\n\n4\nbody\n0\n\n",
-            None,
-        )
-        .unwrap_err();
-        assert!(chunked.to_string().contains("Transfer-Encoding: chunked"));
-
-        let bad_length = parse_editable_raw_request(
-            "POST /upload HTTP/1.1\nHost: example.com\nContent-Length: 2\n\nbody",
-            None,
-        )
-        .unwrap_err();
-        assert!(bad_length
-            .to_string()
-            .contains("does not match raw body length"));
+        // A request goes out as written: its framing is the person's.
+        for framing in ["Transfer-Encoding: chunked", "Content-Length: 2"] {
+            let text = format!(
+                "POST /upload HTTP/1.1\nHost: example.com\n{framing}\n\n4\r\nbody\r\n0\r\n\r\n"
+            );
+            let request = parse_editable_raw_request(&text, None).unwrap();
+            assert_eq!(request.body, "4\r\nbody\r\n0\r\n\r\n");
+            assert_eq!(build_editable_raw_request(&request), text);
+        }
 
         let chunked_response = parse_editable_raw_response(
             "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n4\nbody\n0\n\n",
@@ -22503,12 +22372,15 @@ mod tests {
     }
 
     #[test]
-    fn raw_request_parser_rejects_extra_request_line_tokens() {
-        let error =
-            parse_editable_raw_request("GET / HTTP/1.1 trailing\nHost: example.com\n\n", None)
-                .unwrap_err();
-
-        assert!(error.to_string().contains("too many fields"));
+    fn raw_request_parser_rejects_a_line_that_is_no_request_line() {
+        for line in ["GET / HTTP/1.1 trailing", "not a request", "GET  HTTP/1.1"] {
+            let raw = format!("{line}\nHost: example.com\n\n");
+            let error = parse_editable_raw_request(&raw, None).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid request line"),
+                "{line}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -22552,7 +22424,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_raw_request_rebuild_updates_content_length_for_editor_body() {
+    fn binary_raw_request_rebuild_keeps_the_body_s_encoding() {
         let parsed = parse_editable_raw_request_bytes_with_version(
             b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/octet-stream\r\nContent-Length: 2\r\n\r\n\xff\x00",
             None,
@@ -22572,7 +22444,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_raw_request_parser_rejects_encoded_content_length() {
+    fn binary_raw_request_parser_keeps_a_length_that_is_not_the_body_s() {
         let fallback = EditableRequest {
             scheme: "https".to_string(),
             host: "example.com".to_string(),
@@ -22583,16 +22455,13 @@ mod tests {
             body_encoding: BodyEncoding::Base64,
             preview_truncated: false,
         };
-
-        let error = parse_editable_raw_request_with_version(
+        let parsed = parse_editable_raw_request_with_version(
             "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\n/wA=",
             Some(&fallback),
         )
-        .unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("does not match raw body length 2"));
+        .unwrap();
+        assert_eq!(parsed.request.try_body_bytes().unwrap(), vec![0xff, 0x00]);
+        assert_eq!(content_length(&parsed.request), "4");
     }
 
     #[test]
@@ -23494,7 +23363,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fuzzer_template_keeps_its_positions_and_sets_content_length_as_the_editor_does() {
+    fn the_fuzzer_template_keeps_its_positions_and_its_lengths() {
         let binary = fuzzer_base(&STANDARD.encode(b"\x89\xa7AB"), BodyEncoding::Base64);
         let body = format!(
             "{}\u{a7}{}\u{a7}",
@@ -23507,9 +23376,9 @@ mod tests {
         let parsed = parse_fuzzer_template(&text, Some(&binary)).unwrap();
         assert_eq!(parsed.request.body, body);
         assert_eq!(parsed.request.body_encoding, BodyEncoding::Base64);
-        assert_eq!(content_length(&parsed.request), "4");
+        // The server works the length out after each payload, if it is to.
+        assert_eq!(content_length(&parsed.request), "99");
 
-        // The editor leaves Content-Length as it was when it marks a text body.
         let form = fuzzer_base("a=1", BodyEncoding::Utf8);
         let parsed = parse_fuzzer_template(
             "POST /upload HTTP/1.1\nHost: example.com\nContent-Length: 3\n\na=\u{a7}1\u{a7}",
@@ -23528,16 +23397,11 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.request.body, multipart);
 
-        for (text, base) in [
-            (format!("POST /upload HTTP/1.1\nHost: example.com\n\nQUJ\u{a7}QQ==\u{a7}"), &binary),
-            (
-                "POST /upload HTTP/1.1\nHost: example.com\nContent-Length: 3\nContent-Length: 4\n\na=\u{a7}1\u{a7}"
-                    .to_string(),
-                &form,
-            ),
-        ] {
-            assert!(parse_fuzzer_template(&text, Some(base)).is_err(), "{text}");
-        }
+        let text = "POST /upload HTTP/1.1\nHost: example.com\n\nQUJ\u{a7}QQ==\u{a7}";
+        assert!(parse_fuzzer_template(text, Some(&binary)).is_err());
+        let text = "POST /upload HTTP/1.1\nHost: example.com\nContent-Length: \u{a7}3\u{a7}\nContent-Length: 4\n\na=1";
+        let parsed = parse_fuzzer_template(text, Some(&form)).unwrap();
+        assert_eq!(content_length(&parsed.request), "\u{a7}3\u{a7}");
     }
 
     #[test]

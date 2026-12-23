@@ -93,7 +93,7 @@ where {
         let mut base_service = ConnectorService {
             inner: self.inner,
             proxies: self.proxies,
-            verbose: self.verbose,
+            verbose: self.verbose.clone(),
             #[cfg(feature = "__tls")]
             nodelay: self.nodelay,
             #[cfg(feature = "__tls")]
@@ -416,6 +416,11 @@ where {
 
     pub(crate) fn set_verbose(&mut self, enabled: bool) {
         self.verbose.0 = enabled;
+    }
+
+    // Sniper
+    pub(crate) fn set_as_written(&mut self, sent: Option<crate::as_written::AsWritten>) {
+        self.verbose.1 = sent;
     }
 
     pub(crate) fn set_keepalive(&mut self, dur: Option<Duration>) {
@@ -967,7 +972,7 @@ impl Service<Uri> for ConnectorService {
 }
 
 #[cfg(feature = "__tls")]
-trait TlsInfoFactory {
+pub(crate) trait TlsInfoFactory {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo>;
 }
 
@@ -1963,13 +1968,25 @@ mod verbose {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    pub(super) const OFF: Wrapper = Wrapper(false);
+    pub(super) const OFF: Wrapper = Wrapper(false, None);
 
-    #[derive(Clone, Copy)]
-    pub(super) struct Wrapper(pub(super) bool);
+    // Sniper: the second is what an HTTP/1 connection carries, whichever way
+    // it was made: every one passes here.
+    #[derive(Clone)]
+    pub(super) struct Wrapper(
+        pub(super) bool,
+        pub(super) Option<crate::as_written::AsWritten>,
+    );
 
     impl Wrapper {
         pub(super) fn wrap<T: super::AsyncConnWithInfo>(&self, conn: T) -> super::BoxConn {
+            if let Some(sent) = self.1.as_ref().filter(|_| !conn.connected().is_negotiated_h2()) {
+                return Box::new(crate::as_written::AsWrittenConn {
+                    inner: conn,
+                    sent: sent.clone(),
+                    started: false,
+                });
+            }
             if self.0 && log::log_enabled!(log::Level::Trace) {
                 Box::new(Verbose {
                     // truncate is fine

@@ -601,4 +601,12 @@ async fn what_is_said_of_a_failed_request_names_the_target_as_written() {
             assert!(text.contains("(os error"), "log: {text}");
         }
     }
+
+    // A target that is a whole URL can name a user: the log does not.
+    let target = format!("http://user:secret@{host}/a@b?t=1");
+    let sent = send_replay_request(state.clone(), get(&host, &target), None, None, None).await;
+    assert!(sent.unwrap_err().to_string().contains(&target));
+    let text = &session.event_log.list(Some(1)).await[0].message;
+    assert!(text.contains("(os error") && text.contains("b?…"), "{text}");
+    assert!(!text.contains("user") && !text.contains("secret"), "{text}");
 }

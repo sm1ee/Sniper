@@ -169,6 +169,7 @@ struct Config {
     tls_sni: bool,
     connect_timeout: Option<Duration>,
     connection_verbose: bool,
+    as_written: Option<crate::as_written::AsWritten>,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
     tcp_keepalive: Option<Duration>,
@@ -298,6 +299,7 @@ impl ClientBuilder {
                 tls_sni: true,
                 connect_timeout: None,
                 connection_verbose: false,
+                as_written: None,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
                 pool_max_idle_per_host: usize::MAX,
                 tcp_keepalive: Some(Duration::from_secs(15)),
@@ -916,6 +918,7 @@ impl ClientBuilder {
 
         connector_builder.set_timeout(config.connect_timeout);
         connector_builder.set_verbose(config.connection_verbose);
+        connector_builder.set_as_written(config.as_written);
         connector_builder.set_keepalive(config.tcp_keepalive);
         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
@@ -1487,6 +1490,19 @@ impl ClientBuilder {
     /// [log]: https://crates.io/crates/log
     pub fn connection_verbose(mut self, verbose: bool) -> ClientBuilder {
         self.config.connection_verbose = verbose;
+        self
+    }
+
+    /// Sniper: every HTTP/1 connection carries `request`, whatever request the
+    /// client is given. That one must have the same method, by which the
+    /// answer is read. `answer` gets the first bytes that come back. A
+    /// connection over HTTP/2 carries the client's request as always.
+    pub fn http1_as_written(
+        mut self,
+        request: bytes::Bytes,
+        answer: Arc<std::sync::Mutex<Vec<u8>>>,
+    ) -> ClientBuilder {
+        self.config.as_written = Some(crate::as_written::AsWritten { request, answer });
         self
     }
 

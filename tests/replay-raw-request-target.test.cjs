@@ -3,7 +3,7 @@ const test = require('node:test');
 const { loadFunctions } = require('./frontend-test-helpers.cjs');
 
 const context = loadFunctions([
-  'parseEditableRawRequest', 'splitRawHttpMessage', 'parseReplayHttpVersionToken',
+  'parseEditableRawRequest', 'buildEditableRawRequest', 'splitRawHttpMessage', 'parseReplayHttpVersionToken',
   'normalizeReplayHttpVersion', 'headerValue', 'headerNameEquals', 'normalizedHeaders',
   'editableRequestBodyLength', 'validateRawHttpBodyFraming',
   'httpRequestAuthoritiesEquivalent', 'normalizeHttpRequestAuthority',
@@ -19,59 +19,76 @@ function parse(target, host = '', method = 'GET') {
 
 for (const path of [
   '/a/../b', '/a/./b', '/a/%2e%2e/b', '/a/%2E./b', '/a/.%2e/b', '/%2e/a',
-  '//other.example.com/a/../b', '/a///b//', '/?', '/a/../b?',
-  '/%2f/%2F/%41/%7e?q=%2f&next=../x&empty=', '/a?x=/../b&x=2', '/a@b?q=user@example.com',
+  '//other.example.com/a/../b', '/a///b//', '/?', '/a/../b?', '/a#b', '/a b  c', ' /a', '/a ',
+  '/%2f/%2F/%41/%7e?q=%2f&next=../x&empty=', '/a?x=/../b&x=2', '/a@b?q=user@example.com', 'a', '@b',
 ]) {
-  test(`absolute-form preserves raw target ${path}`, () => {
-    assert.equal(parse(`https://example.com${path}`).path, path);
-  });
-  test(`origin-form remains unchanged ${path}`, () => {
-    assert.equal(parse(path, 'example.com').path, path);
+  test(`a target is kept as written ${path}`, () => {
+    const origin = parse(path, 'example.com');
+    assert.equal(origin.path, path);
+    assert.equal(origin.host, 'example.com');
   });
 }
 
-for (const [target, scheme, host, path] of [
-  ['http://EXAMPLE.com:80', 'http', 'example.com', '/'],
-  ['HTTPS://EXAMPLE.COM:443?', 'https', 'example.com', '/?'],
-  ['http://example.com:8080?x=1', 'http', 'example.com:8080', '/?x=1'],
-  ['https://[::1]:8443/a/../b', 'https', '[::1]:8443', '/a/../b'],
+// A whole URL goes out in the request line, and says where to connect.
+for (const [target, scheme, host] of [
+  ['http://EXAMPLE.com:80', 'http', 'example.com'],
+  ['HTTPS://EXAMPLE.COM:443?', 'https', 'example.com'],
+  ['http://example.com:8080?x=1', 'http', 'example.com:8080'],
+  ['https://[::1]:8443/a/../b', 'https', '[::1]:8443'],
+  ['http://user:pass@example.com/a/%2e%2e/b#c', 'http', 'example.com'],
 ]) {
-  test(`absolute authority and scheme stay validated: ${target}`, () => {
+  test(`a whole URL is kept and gives scheme and host: ${target}`, () => {
     const result = parse(target);
-    assert.equal(result.scheme, scheme);
-    assert.equal(result.host, host);
-    assert.equal(result.path, path);
+    assert.deepEqual([result.path, result.scheme, result.host], [target, scheme, host]);
   });
 }
 
-test('absolute-form retains Host equivalence checks', () => {
-  assert.equal(parse('http://EXAMPLE.com:80/a/../b', 'example.com').path, '/a/../b');
-  assert.equal(parse('https://example.com/a', 'EXAMPLE.COM:443').path, '/a');
-  assert.throws(() => parse('https://example.com/a', 'other.example.com'), /does not match Host/);
-  assert.throws(() => parse('https://example.com/a', 'example.com:8443'), /does not match Host/);
+test('Host says where to connect when it names another server than the URL', () => {
+  for (const host of ['other.example.com', 'example.com:8443']) {
+    const result = parse('http://example.com/a', host);
+    assert.deepEqual([result.path, result.scheme, result.host], ['http://example.com/a', 'https', host]);
+  }
+  const same = parse('http://EXAMPLE.com:80/a/../b', 'example.com');
+  assert.deepEqual([same.path, same.scheme, same.host], ['http://EXAMPLE.com:80/a/../b', 'http', 'example.com']);
 });
 
-for (const target of ['https://user@example.com/a', 'https://user:pass@example.com/a', 'http://@example.com/a', 'https://:@example.com/a']) {
-  test(`credentials remain rejected: ${target}`, () => {
-    assert.throws(() => parse(target), /must not include credentials/);
-  });
-}
-for (const target of ['https://example.com/a#fragment', 'https://example.com/a#']) {
-  test(`fragments are rejected: ${target}`, () => {
-    assert.throws(() => parse(target), /must not include a fragment/);
-  });
-}
-for (const target of [
-  'https://', 'https://?x=1', 'https://example.com:abc/a', 'https://example.com:65536/a',
-  'https://[::1/a', 'https:///example.com/a', 'https://example.com\\other/a',
-  'https://example.com/a\u0000', 'https://example.com/a\u007f', 'https://example.com/a b',
-]) {
-  test(`malformed absolute target is rejected: ${JSON.stringify(target)}`, () => {
-    assert.throws(() => parse(target));
+for (const target of ['https://', 'https://?x=1', 'https://example.com:abc/a', 'https://[::1/a']) {
+  test(`a URL that names no server goes where the request went before: ${target}`, () => {
+    const result = parse(target);
+    assert.deepEqual([result.path, result.host], [target, 'fallback.example.com']);
   });
 }
 
-test('asterisk and CONNECT behavior remains unchanged', () => {
+test('a Host that names no server is sent, and the request goes where it went before', () => {
+  for (const host of ['example.com@other.example.com', 'a b', 'example.com:99999', 'example.com/x', '"<b>']) {
+    const result = parse('/a', host);
+    assert.equal(result.host, 'fallback.example.com', host);
+    assert.equal(result.headers[0].value, host);
+  }
+  for (const host of ['§example.com§', '$payload$', '{{host}}.example.com']) assert.equal(parse('/a', host).host, host);
+});
+
+test('the head reads back as it was written', () => {
+  const text = [
+    'POST /a  b HTTP/1.1', 'x-b: 1', 'HOST: example.com', 'Host: other.example.com', 'X-Name : 2',
+    'X-Empty: ', 'X-Spaced:   a  ', 'Content-Length: 3', 'content-length: +9',
+    'Transfer-Encoding: xchunked', '', 'hello',
+  ].join('\r\n');
+  const request = context.parseEditableRawRequest(text, null);
+  assert.equal(request.host, 'example.com');
+  assert.equal(context.buildEditableRawRequest(request).replace(/\n/g, '\r\n'), text);
+  assert.throws(() => context.parseEditableRawRequest('GET / HTTP/1.1\nHost: example.com\n: a', null), /Invalid header line/);
+});
+
+test('chunks typed in the editor end in CRLF, and those that came in keep their breaks', () => {
+  const parseBody = (head, body) => context.parseEditableRawRequest(`POST /a HTTP/1.1\nHost: example.com\n${head}\n\n${body}`, null).body;
+  assert.equal(parseBody('Transfer-Encoding: chunked', '5\nhello\n0\n\n'), '5\r\nhello\r\n0\r\n\r\n');
+  assert.equal(parseBody('Transfer-Encoding : chunked', '0\n\nG'), '0\r\n\r\nG');
+  assert.equal(parseBody('Transfer-Encoding: chunked', '5\r\nhel\no\r\n0\r\n\r\n'), '5\r\nhel\no\r\n0\r\n\r\n');
+  assert.equal(parseBody('X-A: 1', 'a\nb'), 'a\nb');
+});
+
+test('* is a target, and CONNECT is none for Replay', () => {
   assert.equal(parse('*', 'example.com', 'OPTIONS').path, '*');
   assert.throws(() => parse('example.com:443', 'example.com', 'CONNECT'), /not supported by Replay/);
 });
