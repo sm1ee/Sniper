@@ -51,7 +51,7 @@ function fixture(rowIds = ["e2", "e3"]) {
 }
 
 const invalidInputs = [
-  "!!!!", "A!A!", "SGVsbG8-", "SGVsbG8_", "SGVsbG8$", "\0AAA", "SGV\u200bsbG8=",
+  "!!!!", "A!A!", "SGVsbG8$", "\0AAA", "SGV\u200bsbG8=",
   "Zg==\u0085",
   "A", "AAAAA", "SGVsbG8AA",
   "=", "==", "===", "====", "A=", "A==", "A===", "Zg=", "Zg===", "Zm8==",
@@ -66,6 +66,21 @@ for (const element of ["e2", "e3"]) {
     }
   });
 }
+
+test("base64url, as in tokens and cookies, decodes like the standard alphabet", () => {
+  const { elements } = fixture();
+  for (const input of ["Pz8/Pj4+7ZWc6riA", "Pz8_Pj4-7ZWc6riA"]) {
+    assert.equal(elements.e2.calculate(input), "???>>>한글", input);
+    assert.equal(elements.e3.calculate(input), "3f3f3f3e3e3eed959ceab880", input);
+  }
+});
+
+test("numeric entities decode in one pass, and what is no character stays", () => {
+  const decode = (text) => fixture().elements.e9.calculate(text);
+  assert.equal(decode("&#39;x&#x27;&#039;&quot;&#xD55C;&#128512;&#X41;"), "'x''\"한😀A");
+  assert.equal(decode("&amp;#39; &#38;lt;"), "&#39; &lt;");
+  for (const kept of ["&#;", "&#x;", "&#xZZ;", "&#1114112;", "&#xD800;", "&#39", "&nbsp;"]) assert.equal(decode(kept), kept);
+});
 
 test("Base64 text and hex decoding preserve padded, unpadded and supported whitespace input", () => {
   const { elements } = fixture();

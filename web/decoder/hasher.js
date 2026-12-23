@@ -79,7 +79,8 @@ function safeUriTransformResult(transform, input) {
 function parseDecoderBase64(input) {
   // CryptoJS accepts invalid characters and ignores everything after '='.
   // Validate only these Tools inputs; other CryptoJS consumers keep their behavior.
-  var normalized = input.replace(/\s/g, "");
+  // Tokens and cookies write + and / as - and _ (base64url).
+  var normalized = input.replace(/\s/g, "").replace(/-/g, "+").replace(/_/g, "/");
   var parts = /^([A-Za-z0-9+/]*)(={0,2})$/.exec(normalized);
   if (!parts || parts[0] !== normalized || parts[1].length % 4 === 1 ||
       (parts[2].length > 0 && normalized.length % 4 !== 0)) {
@@ -313,9 +314,14 @@ function buildDecoderElements() {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
   }, okResult("e8"));
   add("e9", tabs.encode, "htmlspecialchars-d", "HTML special chars decode", function (s) {
-    var entities = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#039;": "'" };
+    var entities = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"' };
     // A decoded ampersand must not start a second decode in the same pass.
-    return s.replace(/&(?:amp|lt|gt|quot|#039);/g, function (entity) { return entities[entity]; });
+    return s.replace(/&(?:amp|lt|gt|quot|#(\d+)|#x([\da-f]+));/gi, function (entity, decimal, hex) {
+      var code = decimal ? parseInt(decimal, 10) : parseInt(hex, 16);
+      // A number that is no character stays as it was written.
+      if (decimal || hex) return code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) ? entity : String.fromCodePoint(code);
+      return entities[entity] || entity;
+    });
   }, okResult("e9"));
   add("e10", tabs.encode, "unicode-encode", "convertToUnicode()", function (s) { return convertToUnicode(s); });
   add("e11", tabs.encode, "unicode-decode", "convertFromUnicode()", function (s) { return convertFromUnicode(s); }, okResult("e11"));
