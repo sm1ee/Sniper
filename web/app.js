@@ -12289,6 +12289,7 @@ function bindAgentPanel() {
     pick: showModelPicker,
     pointed: agentPointedAt,
     hasTraffic: agentHasTraffic,
+    language: navigator.language,
     openRecord: jumpToTransaction,
     openNumber: openRequestNumber,
     openTab: openAgentTab,

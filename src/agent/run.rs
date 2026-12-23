@@ -1925,12 +1925,14 @@ impl Agents {
     }
 
     /// Gives the agent what the person wrote, also while it works: it reads
-    /// that next. `last` is the choice of a conversation that has none yet.
+    /// that next. `language` is the person's, where the words are a button's,
+    /// and `last` the choice of a conversation that has none yet.
     pub fn message(
         self: &Arc<Self>,
         session: Uuid,
         text: String,
         about: Option<About>,
+        language: Option<String>,
         last: Choice,
         place: Place,
     ) {
@@ -1946,6 +1948,13 @@ impl Agents {
                 said += &format!(
                     "\n\n({} is on the person's screen. Read it only if this is about it.)",
                     about.what()
+                );
+            }
+            if let Some(language) = &language {
+                said += &format!(
+                    "\n\n(These words, or a part of them, are a button's. Answer in the language \
+                     of the person's own words, here or before; a URL or a name is none. If \
+                     there are none, answer in {language}.)"
                 );
             }
             let mut turn = self.programs.turn(&choice, said);
@@ -2244,14 +2253,19 @@ mod tests {
         }
 
         fn write(&self, kind: Kind, text: &str) {
+            self.write_in(kind, text, None);
+        }
+
+        fn write_in(&self, kind: Kind, text: &str, language: Option<&str>) {
             let last = choice(kind, None, None);
             let place = Place {
                 api: "127.0.0.1:1".to_string(),
                 cli: PathBuf::from("/opt/sniper/sniper-cli"),
                 folder: self.dir.join("folder"),
             };
+            let (text, language) = (text.to_string(), language.map(str::to_string));
             self.agents
-                .message(self.session, text.to_string(), None, last, place);
+                .message(self.session, text, None, language, last, place);
         }
 
         fn choose(&self, kind: Kind, model: &str, effort: Option<&str>) -> Choice {
@@ -2818,6 +2832,23 @@ mod tests {
                 assert_eq!(unread(), [""; 0]);
                 assert_eq!(it.starts(), 1);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_in_a_button_s_words_says_which_language_to_answer_in() {
+        for kind in Kind::ALL {
+            let it = Fixture::new();
+            it.write_in(kind, "Explain this request", Some("ko-KR"));
+            let items = it.answer().await;
+            assert_eq!(items[0], you("Explain this request"), "{kind:?}");
+            let told = json!(it.log()).to_string();
+            assert!(told.contains("answer in ko-KR"), "{kind:?}: {told}");
+            // The person's own words need no such line.
+            it.write(kind, "Hello");
+            it.answer().await;
+            let told = json!(it.log()).to_string();
+            assert_eq!(told.matches("ko-KR").count(), 1, "{kind:?}: {told}");
         }
     }
 

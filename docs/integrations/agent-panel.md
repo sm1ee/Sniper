@@ -17,7 +17,8 @@ there is no button.
 ## Asking
 
 An empty conversation lists things to ask for that fit what is on screen. A press
-writes one in the field; add to it, and Enter sends it.
+writes one in the field; add to it, and Enter sends it. The answer comes in the
+language you have typed in, or in your system's if you have typed nothing yet.
 
 The request on screen goes with your message; **×** leaves it out. **Ask agent** in
 the menu of a request or a Replay tab opens the panel beside it. Enter sends,

@@ -8982,6 +8982,8 @@ struct AgentMessagePayload {
     session_id: Uuid,
     text: String,
     about: Option<About>,
+    /// The language of the page, for a message in the words of a button.
+    language: Option<String>,
 }
 
 async fn message_agent(
@@ -9015,9 +9017,12 @@ async fn message_agent(
         session_id,
         text,
         about,
+        language,
     } = payload;
     state.agents.open(session_id).await;
-    state.agents.message(session_id, text, about, last, place);
+    state
+        .agents
+        .message(session_id, text, about, language, last, place);
     StatusCode::NO_CONTENT.into_response()
 }
 

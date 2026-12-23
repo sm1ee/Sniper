@@ -1070,6 +1070,25 @@ test("an Enter that is held down on a line does not send it", async () => {
   assert.equal(f.posts()[0][1].text, "Open a browser");
 });
 
+test("a message in a button's words says which language the person has", async () => {
+  const f = fixture(), text = f.get("agentText");
+  f.app.language = "ko-KR";
+  const send = async (words) => { text.value = words; f.get("agentForm").fire("submit"); await settle(); };
+  f.get("agentToggle").fire("click");
+  start(f, "Set the Scope to");
+  await send(text.value + "example.com");
+  await send("Hello");
+  const sent = { id: 2, kind: "step", text: "Sent GET /a 200", record_id: "r1", tab_id: "t1" };
+  f.say([{ id: 1, kind: "you", text: "Hello" }, sent], { working: false });
+  f.press("Check other endpoints");
+  await settle();
+  f.say([{ id: 3, kind: "you", text: "Open a browser" }, { id: 4, kind: "error", text: "Overloaded" }], { working: false });
+  f.press("Try again");
+  await settle();
+  assert.deepEqual(f.posts().map(([, { text, language }]) => [text, language]), [
+    ["Set the Scope to example.com", "ko-KR"], ["Hello", undefined], ["Check other endpoints", "ko-KR"], ["Open a browser", "ko-KR"]]);
+});
+
 test("whether a session has traffic is read from History, or from the list of sessions before that", () => {
   const agentHasTraffic = (historyPaging, request_count) =>
     loadFunctions(["agentHasTraffic"], { state: { historyPaging, activeSession: { request_count } } }).agentHasTraffic();

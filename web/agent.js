@@ -33,6 +33,7 @@
     ],
   };
   const plain = (line) => line.replace("…", "");
+  const BUTTONS = [...NEXT, ...Object.values(STARTS).flat().map(([, line]) => plain(line))];
   // Characters of a request in its card; the Replay tab has the rest.
   const CARD_TEXT = 6000;
   // An Enter sooner than this after a card came was meant for something else.
@@ -652,6 +653,8 @@
         await post(owner, "message", {
           text: words,
           about: at ? { label: at.label, request: at.request, tab: at.tab } : undefined,
+          // The words of a button are English, whatever the person speaks.
+          language: BUTTONS.some((each) => words.includes(each)) ? app.language : undefined,
         });
         if (owner === session) {
           if (text.value === words) { text.value = ""; fit(); }
