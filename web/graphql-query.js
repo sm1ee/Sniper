@@ -68,8 +68,9 @@
   }
 
   function title({ query, name }) {
-    const named = [...query.matchAll(/^[\s,]*(query|mutation|subscription)\b\s*([_A-Za-z]\w*)?/gm)];
-    const [, type = "query", own = ""] = /^\s*\{/.test(query) ? [] : named.find((match) => match[2] === name) || named[0] || [];
+    // `^` stands at every line: with line breaks among its blanks, the pattern would read the rest of them again from each.
+    const named = [...query.matchAll(/^[ \t,]*(query|mutation|subscription)\b\s*([_A-Za-z]\w*)?/gm)];
+    const [, type = "query", own = ""] = /^\s*\{/.test(query) ? [] : (typeof name === "string" && named.find((match) => match[2] === name)) || named[0] || [];
     return `${type} ${own || (typeof name === "string" ? name : "")}`.trim();
   }
 

@@ -28,6 +28,25 @@ test("a body, a batch and a URL say what they ask, operation by operation", () =
   assert.equal(shown(post('{"operationName":"B","query":"query A { a }\\nmutation B { b }"}'))[0][0], "mutation B");
 });
 
+test("an operation is named by its own line, not by a field that is called query", () => {
+  const body = { query: "mutation Pay($id: ID!) {\n  pay(id: $id) {\n    query {\n      me { id }\n    }\n  }\n}" };
+  for (const operationName of [undefined, null, "Pay"]) {
+    assert.equal(shown(post(JSON.stringify({ ...body, operationName })))[0][0], "mutation Pay");
+  }
+  assert.equal(shown(post(JSON.stringify({ query: "\n\n  query\n  Me { me }" })))[0][0], "query Me");
+});
+
+// Each redraw of Replay asks for the name, also with the view closed.
+test("a query with many blank lines is read in no time", () => {
+  for (const blank of ["\n", "    \n", ",\n"]) {
+    const body = JSON.stringify({ query: `query A { a }${blank.repeat(100000)}x` });
+    const started = performance.now();
+    assert.equal(shown(post(body))[0][0], "query A");
+    const took = performance.now() - started;
+    assert.ok(took < 1000, `${JSON.stringify(blank)}: ${Math.round(took)} ms`);
+  }
+});
+
 test("a search that is called query, and anything else, is not GraphQL", () => {
   for (const request of [
     post('{"query":"shoes"}'), post('{"query":{"match_all":{}}}'), post('{"query":"{ a }"'), post("[]"), post("null"), post(""),
