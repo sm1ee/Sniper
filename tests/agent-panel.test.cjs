@@ -11,6 +11,8 @@ const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
 const every = globalThis.setInterval;
 globalThis.setInterval = (...args) => every(...args).unref();
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+// Each frame at once, unless a test keeps them.
+globalThis.requestAnimationFrame = (run) => run();
 
 // As much of a DOM as the panel uses.
 class Node {
@@ -342,6 +344,24 @@ test("a picture of History is shown by its number, and one at any other address 
   assert.deepEqual(f.calls, ["show The *logo* /api/agent/captured/12?session_id=s1"]);
   f.say([{ id: 1, kind: "agent", text: text + " more" }]);
   assert.deepEqual(seen(f, "img"), [first], "and with the words that follow");
+});
+
+test("however many images are read in a frame, the log is laid out once for them", (t) => {
+  const f = fixture(), log = f.get("agentLog"), frames = [];
+  t.mock.method(globalThis, "requestAnimationFrame", (run) => frames.push(run));
+  f.say([{ id: 1, kind: "agent", text: "![a](#1) ![b](#2) ![c](#3)" }]);
+  let read = 0;
+  Object.defineProperty(log, "scrollHeight", { get: () => { read += 1; return 1000; } });
+  log.scrollTop = 600;
+  const images = log.all((node) => node.tag === "img");
+  for (const image of images) image.fire("load");
+  assert.deepEqual([frames.length, read, seen(f, "img").length], [1, 0, 0]);
+  frames.shift()();
+  assert.deepEqual(seen(f, "img"), images);
+  assert.ok(read <= 4, `${read} times`);
+  // One that comes later has a frame of its own.
+  images[0].fire("load");
+  assert.equal(frames.length, 1);
 });
 
 test("a card shows the tab as it is now, and Send saves it first", async () => {

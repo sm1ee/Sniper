@@ -393,18 +393,26 @@
       return make("div", "", [shows(codeBlock(text), "agent-shown is-drawing", source, "Drawing", text)]);
     }
 
+    // The images that were loaded since the last frame. One by one, each would have
+    // the whole log laid out again: a thousand held the window for seconds.
+    let loaded = [];
+    function showLoaded() {
+      const follow = atEnd();
+      for (const [text, shown] of loaded) {
+        text.classList.toggle("hidden", true);
+        shown.classList.toggle("hidden", false);
+      }
+      loaded = [];
+      if (follow) toEnd();
+    }
+
     // An image in the place of `text` once it is read. What is none stays text.
     function shows(text, className, source, ...name) {
       const image = make("img"), shown = button(className + " hidden", "", () => app.showImage(source, ...name));
       shown.setAttribute("aria-label", name[0]);
       shown.append(image);
       image.alt = "";
-      image.addEventListener("load", () => {
-        const follow = atEnd();
-        text.classList.toggle("hidden", true);
-        shown.classList.toggle("hidden", false);
-        if (follow) toEnd();
-      });
+      image.addEventListener("load", () => { if (loaded.push([text, shown]) === 1) root.requestAnimationFrame(showLoaded); });
       image.src = source;
       return make("span", "", [text, shown]);
     }
