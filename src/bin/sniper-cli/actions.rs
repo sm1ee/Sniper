@@ -9,6 +9,7 @@ use std::process::Stdio;
 use sniper::{
     agent::acts,
     sequence::{ExtractionRule, ExtractionSource, SequenceStep},
+    session::SessionListing,
 };
 
 use super::*;
@@ -81,6 +82,12 @@ const CONTENT: &[(&str, &str)] = &[
         "The whole response as raw HTTP, to pass it on changed. Without it the response goes on as it is.",
     ),
 ];
+
+/// Operations that print all they have, a tab with the bodies it holds. The
+/// agent reads them as rows, and `from` goes on.
+const LISTS: &[&str] = &["session.list", "replay.list"];
+/// Rows of a list in one answer.
+const LIST_ROWS: usize = 100;
 
 /// Words of the command line in what an operation says of itself, and what the
 /// agent reads instead.
@@ -374,6 +381,7 @@ fn fields(spec: &CliOperationSpec) -> Vec<String> {
                 || ["tab_id", "label", "group"].contains(&name.as_str())
         })
         .cloned()
+        .chain(LISTS.contains(&spec.operation).then(|| "from".to_string()))
         .collect()
 }
 
@@ -419,6 +427,10 @@ fn help_text(spec: &CliOperationSpec) -> String {
     let required = schema["required"].as_array();
     let mut text = format!("{}\n\nFields:\n", spec.description);
     for name in fields(spec) {
+        if name == "from" && LISTS.contains(&spec.operation) {
+            text += "- from: The row to read on from, as the last line of an answer says.\n";
+            continue;
+        }
         let property = &schema["properties"][&name];
         let own = property["description"].as_str().unwrap_or_default();
         // Most schemas name the field and say no more.
@@ -925,9 +937,13 @@ impl Tools {
             }
             None => None,
         };
-        let mut data = self
-            .operate(operation, &Value::Object(input), content)
-            .await?;
+        let mut data = match LISTS.contains(&operation) {
+            true => json!(self.list(operation, input.get("from")).await?),
+            false => {
+                self.operate(operation, &Value::Object(input), content)
+                    .await?
+            }
+        };
         self.mask_all(&mut data);
         // The server says what a write did.
         if !writes {
@@ -942,6 +958,50 @@ impl Tools {
             Value::Null => "Done.".to_string(),
             Value::String(text) => text,
             data => data.to_string(),
+        })
+    }
+
+    /// The Replay tabs or the sessions, one line each.
+    async fn list(&self, operation: &str, from: Option<&Value>) -> Result<String> {
+        let from = match from {
+            Some(from) => from.as_u64().context("`from` is a number")? as usize,
+            None => 0,
+        };
+        let rows: Vec<String> = if operation == "session.list" {
+            let mut sessions: Vec<SessionListing> = self.get("/api/sessions").await?;
+            let doing: Vec<Value> = self.get("/api/sessions/activity").await?;
+            // What captured last, as the list in the window sorts by use.
+            sessions.sort_by_key(|session| {
+                Reverse((
+                    session.overview.last_captured_at,
+                    session.summary.created_at,
+                ))
+            });
+            let row = |session: &SessionListing| {
+                let id = json!(session.summary.id);
+                let doing = doing.iter().find(|doing| doing["id"] == id);
+                session_text(session, doing.unwrap_or(&Value::Null), self.session)
+            };
+            sessions.iter().map(row).collect()
+        } else {
+            let mut tabs = load_workspace_state(&self.api, Some(self.session))
+                .await?
+                .replay
+                .tabs;
+            tabs.sort_by_key(|tab| Reverse(tab.sequence));
+            tabs.iter().map(tab_text).collect()
+        };
+        let total = rows.len();
+        let shown: Vec<_> = rows.into_iter().skip(from).take(LIST_ROWS).collect();
+        let end = from + shown.len();
+        Ok(match (total, shown.len()) {
+            (0, _) => "There is none.".to_string(),
+            (_, 0) => format!("There are {total}."),
+            _ if end < total => format!(
+                "{}\n{end} of {total}. `from`: {end} reads on.",
+                shown.join("\n")
+            ),
+            _ => shown.join("\n"),
         })
     }
 
@@ -1132,6 +1192,107 @@ impl Tools {
         });
         lines.collect::<Vec<_>>().join("\n")
     }
+}
+
+/// A Replay tab in a list: what it sends, what came back, and whose it is.
+fn tab_text(tab: &ReplayTabState) -> String {
+    let mut text = tab.sequence.to_string();
+    if !tab.custom_label.trim().is_empty() {
+        text += &format!(" “{}”", cut(tab.custom_label.trim(), 80));
+    }
+    if let Some(group) = tab.group.as_deref().filter(|group| !group.is_empty()) {
+        text += &format!(" [{group}]");
+    }
+    if tab.tab_type == "websocket" {
+        let port = tab.ws_port.to_string();
+        let port = match port.trim_matches('"') {
+            "" | "null" => String::new(),
+            port => format!(":{port}"),
+        };
+        let authority = format!("{}{port}", tab.ws_host.trim());
+        let origin = origin_text(&tab.ws_scheme, &authority);
+        text += &format!(" WS {origin}{}", cut(&tab.ws_path, 200));
+    } else {
+        let mut line = tab.request_text.split_whitespace();
+        let (method, target) = (line.next().unwrap_or("-"), line.next().unwrap_or_default());
+        let origin = match target.contains("://") {
+            true => String::new(),
+            false => origin_text(&tab.target_scheme, &replay_tab_authority(tab)),
+        };
+        text += &format!(" {} {origin}{}", cut(method, 20), cut(target, 200));
+        text += &match &tab.response_record {
+            None => ", not sent".to_string(),
+            Some(record) => match record.status {
+                Some(status) => format!(" → {status}"),
+                None => " → no response".to_string(),
+            },
+        };
+    }
+    for (did, who) in [("opened", &tab.opened_by), ("changed", &tab.changed_by)] {
+        if let Some(who) = who {
+            text += &format!(", {did} by {who}");
+        }
+    }
+    if tab.pinned {
+        text += ", pinned";
+    }
+    text
+}
+
+/// An origin as History writes it, with no default port.
+fn origin_text(scheme: &str, authority: &str) -> String {
+    let default = match scheme {
+        "http" | "ws" => ":80",
+        _ => ":443",
+    };
+    let authority = authority.strip_suffix(default).unwrap_or(authority);
+    match scheme {
+        "" => authority.to_string(),
+        scheme => format!("{scheme}://{authority}"),
+    }
+}
+
+/// A session in a list, with what the list in the window shows of it.
+fn session_text(session: &SessionListing, doing: &Value, this: Uuid) -> String {
+    let of = &session.summary;
+    let mut text = format!("“{}”", cut(&of.name, 80));
+    if let Some(group) = &session.group {
+        text += &format!(" [{group}]");
+    }
+    let mut facts = Vec::new();
+    if of.id == this {
+        facts.push("this session".to_string());
+    }
+    let port = doing["proxy_port"].as_u64();
+    let port = port.filter(|_| doing["proxy_port_open"] == true);
+    if of.active {
+        facts.push("active".to_string());
+    }
+    if let Some(port) = port {
+        facts.push(format!("receives on port {port}"));
+    }
+    if !of.active && port.is_none() {
+        facts.push("not receiving".to_string());
+    }
+    let running = doing["running"].as_array().into_iter().flatten();
+    facts.extend(
+        running
+            .flat_map(Value::as_str)
+            .map(|job| format!("{job} runs")),
+    );
+    facts.push(match of.request_count {
+        1 => "1 request".to_string(),
+        count => format!("{count} requests"),
+    });
+    let time = |time: chrono::DateTime<chrono::Utc>| time.format("%Y-%m-%d %H:%M UTC").to_string();
+    facts.push(match session.overview.last_captured_at {
+        Some(last) => format!("last captured {}", time(last)),
+        None => format!("made {}", time(of.created_at)),
+    });
+    if let Some(who) = &session.created_by {
+        facts.push(format!("made by {who}"));
+    }
+    format!("{text}: {}, id {}", facts.join(", "), of.id)
 }
 
 /// What a custom rule shows of its match, and what a check shows of a token.

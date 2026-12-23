@@ -1498,6 +1498,102 @@ async fn every_operation_the_agent_is_offered_is_one_it_may_ask_for() {
     assert!(tried > 40, "{tried}");
 }
 
+// The tabs came with the bodies of their responses, and were cut in the middle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tabs_and_the_sessions_are_read_as_a_list() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1?full=1").await;
+    let rows = fixture.get("/api/transactions").await;
+    let id = rows[0]["id"].as_str().unwrap();
+    let record = fixture.get(&format!("/api/transactions/{id}")).await;
+    let body = record["response"]["body_preview"].as_str().unwrap();
+    assert_eq!(body, "order 1");
+    fixture
+        .save_as_the_window(|workspace| {
+            let request = "GET /orders/1?full=1 HTTP/1.1\nHost: example.com";
+            let mut tabs: Vec<_> = (1..=103)
+                .map(|number| {
+                    json!({
+                        "id": format!("t{number}"), "type": "http", "sequence": number,
+                        "request_text": request, "target_scheme": "https",
+                        "target_host": "example.com", "target_port": "443",
+                    })
+                })
+                .collect();
+            tabs[0]["response_record"] = record.clone();
+            tabs[0]["custom_label"] = json!("An order");
+            tabs[0]["group"] = json!("orders");
+            tabs[0]["opened_by"] = json!("Claude");
+            tabs[0]["changed_by"] = json!("Codex");
+            tabs[0]["pinned"] = json!(true);
+            tabs[1]["target_port"] = json!("8443");
+            tabs[2] = json!({
+                "id": Uuid::new_v4(), "type": "websocket", "sequence": 3, "ws_scheme": "wss",
+                "ws_host": "example.com", "ws_port": 443, "ws_path": "/feed",
+            });
+            workspace["replay"]["tabs"] = json!(tabs);
+            workspace["replay"]["tab_sequence"] = json!(103);
+            workspace["replay"]["active_tab_id"] = json!("t103");
+        })
+        .await;
+    let (tools, _messages) = fixture.agent();
+    let list = |operation: &str, input: Value| {
+        let call = json!({ "operation": operation, "input": input });
+        let tools = tools.clone();
+        async move { tools.call("action", call).await }
+    };
+    let tabs = list("replay.list", json!({})).await.unwrap();
+    let lines: Vec<_> = tabs.lines().collect();
+    assert_eq!(
+        lines[0],
+        "103 GET https://example.com/orders/1?full=1, not sent"
+    );
+    assert_eq!(lines.len(), 101, "{tabs}");
+    assert_eq!(lines[100], "100 of 103. `from`: 100 reads on.");
+    let rest = list("replay.list", json!({ "from": 100 })).await.unwrap();
+    let rest: Vec<_> = rest.lines().collect();
+    assert_eq!(
+        rest,
+        [
+            "3 WS wss://example.com/feed",
+            "2 GET https://example.com:8443/orders/1?full=1, not sent",
+            "1 “An order” [orders] GET https://example.com/orders/1?full=1 → 200, \
+             opened by Claude, changed by Codex, pinned",
+        ]
+    );
+    let past = list("replay.list", json!({ "from": 103 })).await.unwrap();
+    assert_eq!(past, "There are 103.");
+
+    for (name, group) in [("Shop", json!("acme")), ("Older", Value::Null)] {
+        let session = json!({ "name": name, "group": group, "activate": false });
+        assert!(fixture
+            .post("/api/sessions", &session)
+            .await
+            .status()
+            .is_success());
+    }
+    let sessions = list("session.list", json!({})).await.unwrap();
+    let lines: Vec<_> = sessions.lines().collect();
+    assert_eq!(lines.len(), 3, "{sessions}");
+    // What captured last is first, then what was made last.
+    assert!(lines[0].contains(": this session, active, 1 request, last captured 20"));
+    assert!(
+        lines[0].ends_with(&format!("id {}", fixture.session)),
+        "{sessions}"
+    );
+    assert!(lines[1].starts_with("“Older”: not receiving, 0 requests, made 20"));
+    assert!(lines[2].starts_with("“Shop” [acme]: not receiving, 0 requests, made 20"));
+    for left_out in ["storage_path", "overview", "{"] {
+        assert!(!sessions.contains(left_out), "{sessions}");
+    }
+
+    let help = json!({ "operation": "replay.list" });
+    let help = tools.call("action_help", help).await.unwrap();
+    assert!(help.contains("- from: "), "{help}");
+    let wrong = list("replay.list", json!({ "from": "t3" })).await;
+    assert!(wrong.unwrap_err().contains("`from` is a number"));
+}
+
 // What an example has can be in a header of the session, as an id of a trace is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_in_the_help_of_an_operation_is_hidden() {
