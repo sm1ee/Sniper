@@ -12,15 +12,17 @@ const names = ["parseFuzzerRequestTemplate", "parseEditableRawRequest", "splitRa
   "defaultHttpPortForScheme", "normalizeRepeaterTargetInput", "targetStatesEquivalent", "joinAuthority",
   "normalizeFuzzerTargetOverride", "fuzzerRequestAuthorityFromText", "fuzzerAuthorityFromSavedValue",
   "activeFuzzerTargetForRequest", "fuzzerTargetAuthorityFromRequestText", "fuzzerTargetAuthorityFromEditableRequest",
+  "normalizeFuzzerTargetAuthority", "readFuzzerWorkspace", "snapshotFuzzerWorkspace", "cloneEditableRequest",
   "markFuzzerDraftChanged", "clearFuzzerTarget", "updateFuzzerRequestText", "syncSequenceStepFromDom"];
 const raw = (host, url = "/") => `GET ${url} HTTP/1.1\nHost: ${host}\n\n`;
 const request = (host) => ({ scheme: "https", host, method: "GET", path: "/", headers: [{ name: "Host", value: host }], body: "" });
 const elsewhere = { scheme: "https", host: "192.0.2.10", port: "443" };
 const place = (target) => target && `${target.scheme}://${target.host}:${target.port}`;
 
-function load(state, cards = []) {
-  return loadFunctions(names, {
-    state, URL, TextEncoder, atob, workspaceLoaded: true,
+function load(state, cards = [], extra = []) {
+  return loadFunctions([...names, ...extra], {
+    state, URL, TextEncoder, atob, workspaceLoaded: true, els: {}, getCMView: () => null,
+    normalizeFuzzerAttackRecord: (value) => value, fuzzerWorkspaceAttackRecordId: () => null,
     document: { getElementById: () => ({ querySelectorAll: () => cards }) },
     renderSequenceStepNotes() {}, scheduleWorkspaceStateSave() {}, renderFuzzer() {}, scheduleFuzzerSetupRender() {},
   });
@@ -57,28 +59,87 @@ test("a whole URL that is typed is where a step goes", () => {
   }
 });
 
-function draft(source, target = null) {
-  const state = {
-    fuzzerBaseRequest: request("shop.example.com"), fuzzerSourceTransactionId: source, fuzzerTarget: target,
-    fuzzerTargetRequestText: target && "https://shop.example.com", fuzzerRequestText: raw("shop.example.com"),
+// A draft as a workspace has it, opened and then edited.
+function draft(saved = {}, extra = []) {
+  const state = {};
+  const c = load(state, [], extra);
+  const open = (fuzzer) => Object.assign(state, c.readFuzzerWorkspace(JSON.parse(JSON.stringify(fuzzer))));
+  open({ base_request: request("shop.example.com"), source_transaction_id: "row", request_text: raw("shop.example.com"), ...saved });
+  return {
+    c, state,
+    goes: () => place(c.activeFuzzerTargetForRequest(state.fuzzerRequestText)),
+    type(text) { c.updateFuzzerRequestText(text, { userEdit: true }); return this.goes(); },
+    // What the server is given, by its own rule, and what comes back from it.
+    reload() {
+      const kept = c.snapshotFuzzerWorkspace(state);
+      if (kept.target_request_authority) assert.equal(kept.target_request_authority, `${kept.base_request.scheme}://${kept.base_request.host}`);
+      open(kept);
+      return this.goes();
+    },
   };
-  const c = load(state);
-  return { c, state, type(text) { c.updateFuzzerRequestText(text, { userEdit: true }); return place(c.activeFuzzerTargetForRequest(text)); } };
 }
+const transport = ["setFuzzerTransport", "fuzzerTransportState", "renderFuzzerTransport", "fuzzerSetupNode", "fuzzerRequestTextForAction"];
+const chosen = { target: elsewhere, target_request_authority: "https://shop.example.com" };
+const SHOP = "https://shop.example.com:443", ELSEWHERE = "https://192.0.2.10:443";
 
-test("marks in Host try names on the server the captured request went to", () => {
-  const d = draft("row");
+test("a Fuzzer draft of a captured request goes where that went, under any Host", () => {
+  const d = draft();
   assert.equal(d.type(raw("shop.example.com", "/§1§")), null, "its Host still says it");
-  assert.equal(d.type(raw("§shop§.example.com")), "https://shop.example.com:443");
-  // The other way is there: the target can be taken off, and stays off.
+  for (const host of ["shop.example.co", "", "other.example.com", "§other§.example.com", "§shop§.example.com"]) d.type(raw(host));
+  assert.equal(d.goes(), SHOP);
+  assert.equal(d.type(raw("§other§.example.com")), SHOP);
+  assert.equal(d.reload(), SHOP);
+  assert.equal(d.type(raw("third.example.com")), SHOP);
+  assert.equal(d.type(raw("shop.example.com")), null, "and its Host says it again");
+  assert.equal(d.type(raw("other.example.com")), SHOP);
+  assert.equal(draft(chosen).type(raw("other.example.com")), ELSEWHERE);
+});
+
+test("a target that was let go stays off", () => {
+  const d = draft({}, transport);
+  d.type(raw("other.example.com"));
   d.c.clearFuzzerTarget();
-  assert.equal(d.type(raw("§shop§.example.com", "/2")), null);
-  assert.equal(draft("row", elsewhere).type(raw("§shop§.example.com")), "https://192.0.2.10:443");
-  assert.equal(draft(null).type(raw("§shop§.example.com")), null, "written by hand");
+  assert.equal(d.goes(), null);
+  assert.equal(d.reload(), null);
+  assert.equal(d.type(raw("§third§.example.com")), null, "also after the workspace was read again");
+  assert.equal(d.c.setFuzzerTransport("http"), true);
+  assert.equal(d.reload(), null);
+  assert.equal(d.type(raw("fourth.example.com")), null);
+});
+
+test("a Host that is a position alone is tried on the same server", () => {
+  const d = draft();
+  assert.equal(d.type(raw("§§")), SHOP);
+  assert.equal(d.reload(), SHOP);
+  assert.equal(d.type(raw("other.example.com")), SHOP);
+  assert.equal(d.type(raw("")), SHOP);
+  assert.equal(d.reload(), SHOP);
+  assert.equal(d.type(raw("not a host")), null, "and nothing is sent to a Host that is none");
+  assert.equal(d.type(raw("other.example.com")), SHOP);
+});
+
+test("a Fuzzer draft that is written by hand goes to its Host", () => {
+  const d = draft({ source_transaction_id: null });
+  assert.equal(d.type(raw("other.example.com")), null);
+  assert.equal(d.type(raw("§other§.example.com")), null);
+});
+
+test("a saved target that does not fit the saved text is let go", () => {
+  const d = draft({ ...chosen, request_text: raw("other.example.com") });
+  assert.equal(d.goes(), null);
+  assert.equal(d.type(raw("shop.example.com")), null, "an edit does not bring it back");
 });
 
 test("a whole URL that is typed is where a Fuzzer draft goes", () => {
-  const d = draft("row", elsewhere);
-  assert.equal(d.type(raw("shop.example.com", "/§1§")), "https://192.0.2.10:443");
+  const d = draft(chosen);
+  assert.equal(d.type(raw("shop.example.com", "/§1§")), ELSEWHERE);
   assert.equal(d.type(raw("shop.example.com", "https://shop.example.com/§1§")), null);
+  assert.equal(d.type(raw("other.example.com", "https://other.example.com/§1§")), null);
+});
+
+test("another transport keeps the server, on its own port", () => {
+  const d = draft({}, transport);
+  assert.equal(d.c.setFuzzerTransport("http"), true);
+  assert.equal(d.goes(), null);
+  assert.equal(d.type(raw("other.example.com")), "http://shop.example.com:80");
 });

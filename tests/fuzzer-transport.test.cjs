@@ -126,16 +126,36 @@ test('an override for an old host is also retired rather than carried into a new
   assert.equal(f.model().effectiveTarget, 'http://other.example.com:8080');
 });
 
+test('an override stays, and is shown with its ×, when another Host is typed', () => {
+  const f = fixture(['updateFuzzerRequestText']);
+  // The server of a captured request, which its Host names too.
+  f.override({ scheme: 'https', host: 'example.com', port: '8080' }); f.c.renderFuzzerTransport();
+  const hidden = () => f.nodes.fuzzerClearTargetButton.classList.contains('hidden');
+  assert.equal(hidden(), true);
+  f.c.updateFuzzerRequestText(f.state.fuzzerRequestText.replace('Host: example.com', 'Host: other.example.com'), { userEdit: true });
+  f.c.renderFuzzerTransport();
+  assert.equal(hidden(), false);
+  assert.equal(f.model().effectiveTarget, 'https://example.com:8080');
+  f.override(); f.c.setFuzzerTransport('http');
+  assert.deepEqual(plain(f.state.fuzzerTarget), { scheme: 'http', host: '127.0.0.1', port: '8443' });
+  assert.equal(f.state.fuzzerTargetRequestText, 'https://other.example.com:8080');
+  assert.equal(f.model().effectiveTarget, 'http://127.0.0.1:8443');
+});
+
 test('marking the Host value keeps the connection target chosen in Replay', () => {
-  const f = fixture(); f.override();
+  const f = fixture(['updateFuzzerRequestText']); f.override();
   const chosen = plain(f.c.activeFuzzerTargetForRequest(f.state.fuzzerRequestText));
   assert.ok(chosen);
   const marked = f.state.fuzzerRequestText.replace(/Host: ([^\r\n]+)/, 'Host: §$1§');
   assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(marked)), chosen);
   // What a run saves beside the target is the host itself, marks or not.
   assert.equal(f.c.fuzzerTargetAuthorityFromRequestText(marked), f.c.fuzzerTargetAuthorityFromRequestText(f.state.fuzzerRequestText));
-  // Another host is still another host.
-  assert.equal(f.c.activeFuzzerTargetForRequest(marked.replace('example.com', 'other.example.com')), null);
+  // Another Host that is typed is asked of the same server. One that comes with
+  // a loaded draft is still another host.
+  const other = marked.replace('example.com', 'other.example.com');
+  assert.equal(f.c.activeFuzzerTargetForRequest(other), null);
+  f.c.updateFuzzerRequestText(other, { userEdit: true });
+  assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(other)), chosen);
 });
 
 for (const condition of ['loading', 'empty', 'invalid', 'oversized', 'invalid-choice']) test(`${condition} guards both displayed transport and direct handler`, () => {
