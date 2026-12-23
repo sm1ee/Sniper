@@ -290,7 +290,8 @@ async fn bind_proxy_listener_again(addr: SocketAddr) -> std::io::Result<TcpListe
 
 /// Try to rebind the proxy listener to a new address at runtime.
 /// On success: aborts old proxy task, spawns new one, updates active_proxy_addr.
-/// On failure: attempts to restore the old listener; returns the error message.
+/// On failure: the old listener goes on, or is restored where it had to stop
+/// first; returns the error message.
 pub async fn rebind_proxy(
     state: Arc<AppState>,
     new_addr: std::net::SocketAddr,
@@ -327,6 +328,19 @@ pub async fn rebind_proxy_locked(
     // meanwhile, the drain would cut that port's tunnels.
     let _activation_guard = state.hold_session_activation().await;
     let default_session = state.sessions.active_session_id();
+    // The guards know the new address before anything listens there, as for
+    // a session port: a connection the old listener accepted lives until the
+    // drain below, and must not reach the new one through it as a local
+    // client. Kept until the address is the main listener's.
+    let announced = state.own_listeners().announce(new_addr);
+    // Another port is bound while the old listener runs, so one that somebody
+    // else has costs no connection.
+    let bound = if new_addr.port() == current.port() {
+        None
+    } else {
+        let bound = bind_proxy_listener_again(new_addr).await;
+        Some(bound.map_err(|error| format!("Could not bind to {new_addr} ({error})"))?)
+    };
     close_session_websocket_relays(
         state.as_ref(),
         default_session,
@@ -335,20 +349,19 @@ pub async fn rebind_proxy_locked(
     .await
     .map_err(|error| error.to_string())?;
 
-    // Always stop the old listener first.  When the host changes on the same
-    // port (e.g. 127.0.0.1:8080 → 0.0.0.0:8080) the old socket would block
-    // the new bind because 0.0.0.0 encompasses 127.0.0.1.
+    // Stop the old listener before a bind of its own port.  When the host
+    // changes on the same port (e.g. 127.0.0.1:8080 → 0.0.0.0:8080) the old
+    // socket would block the new bind because 0.0.0.0 encompasses 127.0.0.1.
     // `abort_proxy_task` awaits the task so the TcpListener is fully dropped.
     state.abort_proxy_task().await;
     state.set_proxy_online(false);
     persist_proxy_runtime_state(&state, current, false, "after stopping proxy for rebind").await;
-    // The guards know the new address before anything listens there, as for
-    // a session port: a connection the old listener accepted lives until the
-    // drain below, and must not reach the new one through it as a local
-    // client. Kept until the address is the main listener's.
-    let announced = state.own_listeners().announce(new_addr);
 
-    let listener = match bind_proxy_listener_again(new_addr).await {
+    let bound = match bound {
+        Some(listener) => Ok(listener),
+        None => bind_proxy_listener_again(new_addr).await,
+    };
+    let listener = match bound {
         Ok(l) => l,
         Err(bind_err) => {
             // New bind failed — try to restore the old listener
@@ -12623,6 +12636,50 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    // A port that another program has costs nothing: what the listener carries
+    // is closed only once the new port is had.
+    #[tokio::test]
+    async fn a_move_to_a_taken_port_closes_no_websocket() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-move-to-taken");
+        let (mut socket, proxy) = relayed_websocket(&state).await;
+        let main = socket.get_ref().peer_addr().unwrap();
+        state.set_active_proxy_addr(main).await;
+        state.mark_proxy_listener_online();
+        state.set_proxy_task(proxy).await;
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let error = rebind_proxy(state.clone(), taken.local_addr().unwrap())
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("Could not bind"), "{error}");
+        let text = WebSocketMessage::text("still here");
+        socket.send(text.clone()).await.unwrap();
+        let within = Duration::from_secs(5);
+        let echo = tokio::time::timeout(within, socket.next()).await.unwrap();
+        assert_eq!(echo.unwrap().unwrap(), text);
+        assert!(state.is_proxy_online());
+        assert_eq!(state.get_active_proxy_addr().await, main);
+        assert!(tokio::net::TcpStream::connect(main).await.is_ok());
+
+        // A move that works closes it, as before.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let moved_to = free.local_addr().unwrap();
+        drop(free);
+        rebind_proxy(state.clone(), moved_to).await.unwrap();
+        assert!(closed_websocket(&*state.session().await)
+            .await
+            .notes
+            .iter()
+            .any(|note| note.contains("rebind")));
+        assert_eq!(state.get_active_proxy_addr().await, moved_to);
+        assert!(tokio::net::TcpStream::connect(main).await.is_err());
+        assert!(tokio::net::TcpStream::connect(moved_to).await.is_ok());
+        state.abort_proxy_task().await;
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
