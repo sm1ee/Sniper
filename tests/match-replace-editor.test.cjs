@@ -147,6 +147,47 @@ test("a saved rule that adds a header reads as one", () => {
   assert.match(f.els.matchReplaceTableBody.innerHTML, />new_header</);
 });
 
+// What the HTML standard does to a value: a one-line input drops its line breaks,
+// a textarea gives each of them back as a line feed.
+function readsAs(input, clean) {
+  let value = input.value;
+  Object.defineProperty(input, "value", { get: () => value, set: (next) => { value = clean(String(next)); } });
+}
+
+test("reading the editor back leaves a rule as it is where nobody edited it", () => {
+  const kept = rule("a", { description: "from the CLI", search: "a\nb", replace: "c\r\nd", annotation_note: "x\r\ny" });
+  const f = fixture([kept]);
+  readsAs(f.els.matchReplaceSearch, (text) => text.replace(/[\r\n]/g, ""));
+  readsAs(f.els.matchReplaceReplace, (text) => text.replace(/[\r\n]/g, ""));
+  readsAs(f.els.matchReplaceAnnotationNote, (text) => text.replace(/\r\n?/g, "\n"));
+  f.c.renderMatchReplaceRules();
+  assert.equal(f.els.matchReplaceSearch.value, "ab");
+  f.c.syncMatchReplaceEditor();
+  assert.deepEqual({ ...f.state.matchReplaceRules[0] }, kept);
+  assert.equal(f.state.matchReplaceDirty, false);
+
+  // An edit of one field leaves the others alone.
+  f.edit("matchReplaceReplace", "new");
+  const [edited] = f.c.matchReplaceRulesPayload(f.state.matchReplaceRules);
+  assert.deepEqual({ ...edited }, { ...kept, replace: "new" });
+  assert.equal(f.state.matchReplaceDirty, true);
+  // A line break is an edit in the note, which can hold one.
+  f.edit("matchReplaceAnnotationNote", "x\n\ny");
+  assert.equal(f.state.matchReplaceRules[0].annotation_note, "x\n\ny");
+});
+
+test("a rule that adds a header keeps what the editor does not show of it", () => {
+  const kept = rule("a", { target: "header_name", search: "", replace: "X-A: b", regex: true, case_sensitive: true,
+    annotation_note: "note", annotation_color: "red" });
+  const f = fixture([kept]);
+  f.c.renderMatchReplaceRules();
+  assert.equal(f.els.matchReplaceTarget.value, "new_header");
+  f.c.syncMatchReplaceEditor();
+  assert.deepEqual({ ...f.state.matchReplaceRules[0] }, kept);
+  f.edit("matchReplaceReplace", "X-A: c");
+  assert.deepEqual({ ...f.c.matchReplaceRulesPayload(f.state.matchReplaceRules)[0] }, { ...kept, replace: "X-A: c" });
+});
+
 test("only a new rule with nothing typed in it counts as untouched", () => {
   const f = fixture([rule("a")]);
   assert.equal(f.c.untouchedNewMatchReplaceRule(), null, "a saved rule is never dropped");

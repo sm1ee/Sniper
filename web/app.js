@@ -20527,34 +20527,36 @@ function syncMatchReplaceEditor() {
     return;
   }
 
-  // The fields New header hides keep what is in them, for the way back.
+  // A field that still shows the rule's value was not edited, and the rule keeps
+  // the value itself: a one-line field shows no line breaks.
+  const oneLine = (text) => text.replace(/[\r\n]/g, "");
+  const read = (field, value, shown = oneLine) => (field.value === shown(value ?? "") ? value : field.value);
   const addsHeader = els.matchReplaceTarget.value === "new_header";
   const replaceEnabled = addsHeader || els.matchReplaceReplaceEnabled.checked;
   const activity = matchReplaceRuleActivity(rule);
   const next = {
     enabled: replaceEnabled ? activity : false,
     annotation_only_enabled: replaceEnabled ? null : activity,
-    annotation_note: (!addsHeader && els.matchReplaceAnnotationNote.value) || null,
-    annotation_color: (!addsHeader && els.matchReplaceAnnotationColor.value) || null,
-    description: "",
     scope: els.matchReplaceScope.value,
     target: addsHeader ? "header_name" : els.matchReplaceTarget.value,
-    search: addsHeader ? "" : els.matchReplaceSearch.value,
-    replace: els.matchReplaceReplace.value,
-    regex: !addsHeader && els.matchReplaceRegex.checked,
-    case_sensitive: !addsHeader && els.matchReplaceCaseSensitive.checked,
+    replace: read(els.matchReplaceReplace, rule.replace),
   };
-  const changed = rule.enabled !== next.enabled
-    || (rule.annotation_only_enabled ?? null) !== next.annotation_only_enabled
-    || (rule.annotation_note || null) !== next.annotation_note
-    || (rule.annotation_color || null) !== next.annotation_color
-    || rule.description !== next.description
-    || rule.scope !== next.scope
-    || rule.target !== next.target
-    || rule.search !== next.search
-    || rule.replace !== next.replace
-    || Boolean(rule.regex) !== next.regex
-    || Boolean(rule.case_sensitive) !== next.case_sensitive;
+  if (!addsHeader) {
+    Object.assign(next, {
+      annotation_note: read(els.matchReplaceAnnotationNote, rule.annotation_note, (text) => text.replace(/\r\n?/g, "\n")) || null,
+      annotation_color: els.matchReplaceAnnotationColor.value || null,
+      search: read(els.matchReplaceSearch, rule.search),
+      regex: els.matchReplaceRegex.checked,
+      case_sensitive: els.matchReplaceCaseSensitive.checked,
+    });
+  } else if (!matchReplaceRuleAddsHeader(rule)) {
+    // The fields New header hides keep what is in them, for the way back.
+    Object.assign(next, { annotation_note: null, annotation_color: null, search: "", regex: false, case_sensitive: false });
+  }
+  // An absent mode is not the mode that is off; every other field reads empty.
+  const same = (field) => (field === "annotation_only_enabled"
+    ? (rule[field] ?? null) === next[field] : (rule[field] || null) === (next[field] || null));
+  const changed = !Object.keys(next).every(same);
   els.matchReplaceReplace.disabled = !replaceEnabled;
   if (!replaceEnabled) els.matchReplaceAnnotation.open = true;
   if (changed) {
