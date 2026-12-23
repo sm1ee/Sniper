@@ -2193,6 +2193,18 @@ function bindEvents() {
         });
       }
     }
+    // So does a row of results, for the request it sent: what follows a good
+    // result is to try it again in Replay.
+    for (const rows of [els.fuzzerResultsBody, document.getElementById("sequenceRunResultsBody")]) {
+      rows?.addEventListener("contextmenu", (e) => {
+        const row = e.target.closest("tr");
+        const recordId = row?.dataset.transactionId;
+        if (!recordId) return;
+        e.preventDefault();
+        if (rows === els.fuzzerResultsBody) selectFuzzerRow(row);
+        paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()));
+      });
+    }
     document.addEventListener("click", () => {
       paneCtx.classList.add("hidden");
       paneContextMenuTarget = null;
