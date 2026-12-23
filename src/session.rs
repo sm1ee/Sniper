@@ -2442,33 +2442,14 @@ impl SessionRegistry {
             .filter(|id| registry.sessions.iter().any(|session| session.id == *id))
             .unwrap_or(registry.active_session_id);
         for session in &mut registry.sessions {
-            let storage_dir = session_dir(&root_dir, session.id);
-            let journals = journal_bytes(&storage_dir);
-            if session.id == first_id || journals == 0 || session.counted_journals == Some(journals)
-            {
-                continue;
-            }
-            match load_session_snapshot_read_only(
-                &storage_dir,
-                max_entries,
-                max_transaction_entries,
-            ) {
-                Ok(snapshot) => {
-                    update_metadata_counts_from_snapshot(
-                        session,
-                        &snapshot,
-                        max_entries,
-                        max_transaction_entries,
-                    );
-                    session.counted_journals = Some(journals);
-                    repair_registry = true;
-                }
-                Err(error) => warn!(
-                    ?error,
-                    session_id = %session.id,
-                    "could not count what a session took in after its last save"
-                ),
-            }
+            // The one that is opened below says its counts itself.
+            repair_registry |= session.id != first_id
+                && count_journaled_traffic(
+                    &root_dir,
+                    session,
+                    max_entries,
+                    max_transaction_entries,
+                );
         }
 
         if repair_registry {
@@ -2530,6 +2511,16 @@ impl SessionRegistry {
                 }
                 Err(error) => {
                     warn!(?error, session_id = %id, "a session did not open at the start");
+                    // The registry is written with the session that opens.
+                    let mut registry = this.inner.write().expect("session registry lock poisoned");
+                    if let Some(session) = registry.sessions.iter_mut().find(|it| it.id == id) {
+                        count_journaled_traffic(
+                            &this.root_dir,
+                            session,
+                            max_entries,
+                            max_transaction_entries,
+                        );
+                    }
                     refused.get_or_insert((id, name, error));
                 }
             }
@@ -5109,6 +5100,41 @@ fn load_session_snapshot_with_mode(
     snapshot.compactable_websocket_journal = websocket_replay_result.can_compact;
     snapshot.unresolved_websocket_journal = websocket_replay_result.has_unresolved_delta;
     Ok(snapshot)
+}
+
+/// Counts a session whose journals have more than its counts include, and says
+/// whether it did. The session's files stay as they are.
+fn count_journaled_traffic(
+    root_dir: &Path,
+    session: &mut SessionMetadata,
+    max_entries: usize,
+    max_transaction_entries: usize,
+) -> bool {
+    let storage_dir = session_dir(root_dir, session.id);
+    let journals = journal_bytes(&storage_dir);
+    if journals == 0 || session.counted_journals == Some(journals) {
+        return false;
+    }
+    match load_session_snapshot_read_only(&storage_dir, max_entries, max_transaction_entries) {
+        Ok(snapshot) => {
+            update_metadata_counts_from_snapshot(
+                session,
+                &snapshot,
+                max_entries,
+                max_transaction_entries,
+            );
+            session.counted_journals = Some(journals);
+            true
+        }
+        Err(error) => {
+            warn!(
+                ?error,
+                session_id = %session.id,
+                "could not count what a session took in after its last save"
+            );
+            false
+        }
+    }
 }
 
 fn journal_bytes(storage_dir: &Path) -> u64 {
@@ -9408,6 +9434,8 @@ mod tests {
             let (registry, active) = start();
             assert_eq!(active.id(), other.id);
             assert_eq!(registry.active_session_id(), other.id);
+            // Its requests are there: the list must not say that it has none.
+            assert_eq!(registry.summary(refused_id).unwrap().request_count, 1);
             let told = registry.refused_at_start().unwrap();
             let event = &active.event_log.list(None).await[0];
             let (name, reason) = event.message.split_once(": ").unwrap();
