@@ -76,6 +76,9 @@ type Saved = BTreeMap<Uuid, Vec<SignIn>>;
 pub struct SignIns {
     folder: PathBuf,
     saved: Arc<Mutex<Saved>>,
+    /// The sessions whose file is there and could not be read. It may be whole,
+    /// so nothing is written over it.
+    unread: HashSet<Uuid>,
     /// Held while a file is written, so that what is in memory is what the
     /// file has.
     saving: Arc<AsyncMutex<()>>,
@@ -84,19 +87,21 @@ pub struct SignIns {
 impl SignIns {
     /// `folder` has a folder for each session, named by its id.
     pub fn load(folder: PathBuf, sessions: impl IntoIterator<Item = Uuid>) -> Self {
-        let read = |id: Uuid| {
-            let bytes = std::fs::read(folder.join(id.to_string()).join(FILE)).ok()?;
-            // The error of a parser can quote the text, so it is not told.
-            let saved = serde_json::from_slice::<Vec<SignIn>>(&bytes).ok();
-            if saved.is_none() {
-                tracing::warn!(session_id = %id, "failed to read the saved sign-ins of a session");
+        let (mut saved, mut unread) = (Saved::new(), HashSet::new());
+        for id in sessions {
+            let path = folder.join(id.to_string()).join(FILE);
+            match read(&path) {
+                Ok(sign_ins) => saved.extend(sign_ins.map(|it| (id, it))),
+                Err(error) => {
+                    tracing::warn!(session_id = %id, ?error, "failed to read saved sign-ins");
+                    unread.insert(id);
+                }
             }
-            Some((id, saved?))
-        };
-        let saved = sessions.into_iter().filter_map(read).collect();
+        }
         Self {
             folder,
             saved: Arc::new(Mutex::new(saved)),
+            unread,
             saving: Arc::default(),
         }
     }
@@ -335,6 +340,10 @@ impl SignIns {
         session: Uuid,
         to: impl FnOnce(&Saved) -> Answer<Vec<SignIn>>,
     ) -> Answer<()> {
+        if self.unread.contains(&session) {
+            let why = "The sign-ins of this session could not be read. Start Sniper again.";
+            return Err(why.to_string());
+        }
         let saving = Arc::clone(&self.saving).lock_owned().await;
         let changed = to(&self.saved())?;
         let path = self.folder.join(session.to_string()).join(FILE);
@@ -356,6 +365,22 @@ impl SignIns {
         let written = tokio::task::spawn_blocking(write).await;
         written.unwrap_or_else(|_| Err("The sign-in could not be saved.".to_string()))
     }
+}
+
+/// None when there is no file. One that is no list of sign-ins is moved aside:
+/// the next save would write over the only copy.
+fn read(path: &Path) -> anyhow::Result<Option<Vec<SignIn>>> {
+    let bytes = match std::fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        bytes => bytes?,
+    };
+    let sign_ins = serde_json::from_slice(&bytes).ok();
+    if sign_ins.is_none() {
+        // The error of a parser can quote the text, so it is not told.
+        tracing::warn!(path = %path.display(), "ignoring saved sign-ins that are no list of them");
+        crate::session::move_corrupt_session_file_aside(path, "sign-ins")?;
+    }
+    Ok(sign_ins)
 }
 
 impl SignIn {

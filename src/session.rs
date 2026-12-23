@@ -4619,7 +4619,7 @@ fn load_session_snapshot_with_mode(
     Ok(snapshot)
 }
 
-fn move_corrupt_session_file_aside(path: &Path, label: &str) -> Result<()> {
+pub(crate) fn move_corrupt_session_file_aside(path: &Path, label: &str) -> Result<()> {
     let parent = path
         .parent()
         .context("session file has no parent directory")?;

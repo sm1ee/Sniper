@@ -430,6 +430,55 @@ async fn sign_ins_are_there_after_a_restart() {
         .is_ok());
 }
 
+// It is the only copy of what other names of the session have.
+#[tokio::test]
+async fn a_file_that_cannot_be_read_is_not_written_over() {
+    let mut app = App::new();
+    let session = app.session("a").await;
+    let id = session.id();
+    let shop = "https://shop.example.com/";
+    let with = |cookie: &str| row(shop, &[("Cookie", cookie)], 200, &[]);
+    app.save(&session, "user A", with(A)).await.unwrap();
+    drop(session);
+    let file = app.file(id);
+    let folder = file.parent().unwrap().to_path_buf();
+    let kept = std::fs::read_to_string(&file).unwrap();
+
+    // One that a later Sniper wrote.
+    let newer = format!("{{\"version\":2,\"sign_ins\":{kept}}}");
+    std::fs::write(&file, &newer).unwrap();
+    app.start_again();
+    assert!(app.state.sign_ins.list().is_empty());
+    let session = app.state.writable_session_context(Some(id)).await.unwrap();
+    app.save(&session, "user B", with(B)).await.unwrap();
+    let aside = std::fs::read_dir(&folder).unwrap().filter_map(|it| {
+        let path = it.unwrap().path();
+        let name = path.file_name()?.to_str()?;
+        name.starts_with(".sign-ins.corrupt-").then_some(path)
+    });
+    let aside: Vec<_> = aside.collect();
+    assert_eq!(aside.len(), 1, "{folder:?}");
+    assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), newer);
+    drop(session);
+
+    // One that could not be read may be whole.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let allow = |mode| std::fs::set_permissions(&file, PermissionsExt::from_mode(mode));
+        allow(0o000).unwrap();
+        app.start_again();
+        let session = app.state.writable_session_context(Some(id)).await.unwrap();
+        let why = app.save(&session, "user C", with(NEWER_B)).await;
+        assert_eq!(
+            why.err().unwrap(),
+            "The sign-ins of this session could not be read. Start Sniper again."
+        );
+        allow(0o600).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("user B"));
+    }
+}
+
 #[tokio::test]
 async fn a_deleted_session_takes_its_sign_ins() {
     let app = App::new();
