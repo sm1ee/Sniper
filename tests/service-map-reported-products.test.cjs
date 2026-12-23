@@ -389,7 +389,7 @@ test('product and API controls use scoped theme colors, sizing, placeholders and
   assert.match(css, /select:not\(\[multiple\]\) \{[^}]*background-image: url\("data:image\/svg\+xml/);
   assert.doesNotMatch(controls, /(?:^|;)\s*background\s*:|background-image\s*:/);
   assert.match(css, /service-map-product-filter-controls select:focus-visible[^}]+outline: 2px solid var\(--point\)/);
-  assert.match(css, /service-map-endpoint-filter-controls input::placeholder \{ color: var\(--text-dim\)/);
+  assert.match(css, /\n::placeholder \{\s*color: var\(--text-dim\)/);
 });
 
 test('a hidden catalog anchor is replaced only when its exact loaded endpoint disappears', async () => {

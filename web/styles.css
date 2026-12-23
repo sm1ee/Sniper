@@ -196,6 +196,13 @@ input[type="number"]::-webkit-inner-spin-button {
   margin: 0;
 }
 
+/* The browser's own grey is near the colour of typed text here, so an example
+   in an empty field read as a value. */
+::placeholder {
+  color: var(--text-dim);
+  opacity: 1;
+}
+
 ::selection {
   background: var(--selection);
   color: var(--selection-text);
@@ -1405,10 +1412,6 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   background: transparent;
   color: var(--text);
   font-size: inherit;
-}
-
-.model-picker-search::placeholder {
-  color: var(--text-dim);
 }
 
 .model-picker-refresh {
@@ -3471,10 +3474,6 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   background: var(--panel-code);
   color: var(--text);
   font-size: var(--font-xs);
-}
-
-.search-box input::placeholder {
-  color: var(--text-dim);
 }
 
 .search-box input:focus,
@@ -8746,10 +8745,6 @@ button.utility-button.replay-tab-add {
   line-height: 1.5;
 }
 
-.curl-import-textarea::placeholder {
-  color: var(--text-dim);
-}
-
 .modal-footer {
   display: flex;
   gap: 10px;
@@ -9222,9 +9217,6 @@ button.utility-button.replay-tab-add {
 }
 .oast-payload-input:focus {
   border-color: var(--accent);
-}
-.oast-payload-input::placeholder {
-  color: var(--text-soft);
 }
 
 .oast-status-text {
@@ -10765,7 +10757,6 @@ button.utility-button.replay-tab-add {
 .service-map-endpoint-filter-controls input, .service-map-endpoint-filter-controls select { width: 100%; min-width: 0; max-width: 100%; margin: 0; font: inherit; text-overflow: ellipsis; }
 .service-map-product-filter-controls select, .service-map-endpoint-filter-controls input, .service-map-endpoint-filter-controls select { box-sizing: border-box; min-height: var(--control-h); padding: 6px 8px; color: var(--text); background-color: var(--panel-code); border: 1px solid var(--line-strong); border-radius: 5px; font: inherit; }
 .service-map-product-filter-controls select:focus-visible, .service-map-endpoint-filter-controls input:focus-visible, .service-map-endpoint-filter-controls select:focus-visible { outline: 2px solid var(--point); outline-offset: 1px; border-color: var(--point-border); }
-.service-map-endpoint-filter-controls input::placeholder { color: var(--text-dim); }
 .service-map-endpoint-filters > p { margin: 6px 0 0; }
 .service-map-filter-notice { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--point-border); border-radius: 6px; color: var(--text-soft); font-size: var(--font-xs); line-height: 1.5; overflow-wrap: anywhere; }
 .service-map-endpoint-counts { font-variant-numeric: tabular-nums; }
@@ -10861,7 +10852,6 @@ button.utility-button.replay-tab-add {
 .service-map-card.referenced { border-style: dashed; background: var(--panel); box-shadow: none; }
 .service-map-card.referenced .service-map-card-symbol { border-style: dashed; }
 .service-map-search { background: var(--panel-code); border: 1px solid var(--line-strong); border-radius: 7px; color: var(--text); font: inherit; padding: 6px 10px; min-height: var(--control-h); }
-.service-map-search::placeholder { color: var(--text-dim); }
 .service-map-search:focus { outline: 1px solid var(--point); border-color: var(--point-border); }
 .service-map-relation strong { display: block; font: 600 var(--font-xs) var(--sans); color: var(--text); margin-bottom: 4px; }
 /* Keep long retained identities readable without consuming the inspector. Full
@@ -11382,7 +11372,7 @@ button.utility-button.replay-tab-add {
 .fuzzer-preview-disclosure { margin-top: 0; }
 .fuzzer-options { border-bottom: 0; }
 .fuzzer-preflight > details[open] { flex-basis: 100%; }
-.fuzzer-preflight > #fuzzerPreflightNotice { align-self: center; }
+.fuzzer-preflight > #fuzzerPreflightNotice { margin: 0; padding: 4px 0; min-height: 24px; box-sizing: border-box; }
 .fuzzer-preflight > details > summary { padding: 4px 0; min-height: 24px; }
 .fuzzer-value-tools .fuzzer-quick-controls { padding: 0; border: 0; }
 /* Local setup helpers share the card scroll instead of nesting another scrollbar. */
