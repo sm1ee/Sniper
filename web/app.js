@@ -12752,6 +12752,7 @@ function bindAgentPanel() {
     openTab: openAgentTab,
     openScreen: openAgentScreen,
     changed: (screen) => reloadForAgent(screen).catch((error) => console.error(error)),
+    signedInAs: async (id) => window.SniperSignIns.controller.nameOf(replayTabById(id)),
     tab(id) {
       const tab = replayTabById(id);
       if (!tab) return null;

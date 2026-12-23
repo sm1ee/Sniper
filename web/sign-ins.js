@@ -164,7 +164,10 @@
     }
     button.addEventListener("click", update);
 
-    return { drawMenu, save, signIn, sync };
+    // The name that the request of a tab goes out as.
+    const nameOf = async (tab) => (await call("/api/sign-ins/for", app.draft(tab))).carries;
+
+    return { drawMenu, nameOf, save, signIn, sync };
   }
 
   const api = { ago, createController };

@@ -13,6 +13,8 @@ globalThis.setInterval = (...args) => every(...args).unref();
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 // Each frame at once, unless a test keeps them.
 globalThis.requestAnimationFrame = (run) => run();
+// Until what was typed is asked about.
+const pause = () => new Promise((resolve) => setTimeout(resolve, 320));
 
 // As much of a DOM as the panel uses.
 class Node {
@@ -123,6 +125,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     openScreen: (name, sequence) => calls.push(["screen", name, sequence].filter(Boolean).join(" ")),
     changed: (screen) => calls.push("changed " + screen),
     tab: (id) => app.tabs[id] || null,
+    signedInAs: async (id) => app.tabs[id].carries,
   });
   const controller = createController(app);
   controller.show("s1");
@@ -154,14 +157,59 @@ test("the stream of a session starts again without lines twice", () => {
   assert.equal(f.shown().length, 3);
 });
 
-test("a card says as whom the request goes, until the person edits it", () => {
+const title = (f) => f.shown()[0].match(/^Send this request to [^?]*\?/)[0];
+
+test("a card says as whom the request on it goes, and not another one", async () => {
   const f = fixture();
-  f.app.tabs.t1 = { text: "GET /a HTTP/1.1\nCookie: s=1", origin: "http://example.com" };
-  f.say([card("waiting", { sign_in: "user B" })]);
-  assert.match(f.shown()[0], /^Send this request to http:\/\/example\.com as user B\?/);
-  f.app.tabs.t1.text = "GET /a HTTP/1.1";
+  const tab = (text, carries) => { f.app.tabs.t1 = { text, carries, origin: "http://example.com" }; };
+  const ask = () => f.say([card("waiting", { sign_in: "user B" })]);
+  tab("GET /a HTTP/1.1\nCookie: s=B", "user B");
+  ask();
+  // Nothing that is not known yet.
+  assert.equal(title(f), "Send this request to http://example.com?");
+  await settle();
+  assert.equal(title(f), "Send this request to http://example.com as user B?");
+  // The person signs it in as somebody else, and looks at another session.
+  tab("GET /a HTTP/1.1\nCookie: s=A", "user A");
   f.controller.tabsChanged();
-  assert.match(f.shown()[0], /^Send this request to http:\/\/example\.com\?/);
+  assert.equal(title(f), "Send this request to http://example.com?");
+  await pause();
+  assert.equal(title(f), "Send this request to http://example.com as user A?");
+  f.controller.show("s2");
+  f.controller.show("s1");
+  ask();
+  await settle();
+  assert.equal(title(f), "Send this request to http://example.com as user A?");
+  // Nobody is known, or the text is no request.
+  tab("GET /a HTTP/1.1");
+  f.controller.tabsChanged();
+  await pause();
+  assert.equal(title(f), "Send this request to http://example.com?");
+  f.app.signedInAs = async () => { throw new Error("no request"); };
+  tab("");
+  f.controller.tabsChanged();
+  await pause();
+  assert.equal(title(f), "Send this request to http://example.com?");
+  // A window that has not got the tab shows the address that was asked about.
+  const other = fixture();
+  other.say([card("waiting", { sign_in: "user B" })]);
+  assert.equal(title(other), "Send this request to http://example.com as user B?");
+});
+
+test("a card asks once for a text, and takes no answer for the one before", async () => {
+  const f = fixture(), asked = [];
+  f.app.signedInAs = (id) => new Promise((answer) => asked.push([f.app.tabs[id].text, answer]));
+  const type = (text) => { f.app.tabs.t1 = { text, origin: "http://example.com" }; f.controller.tabsChanged(); };
+  f.app.tabs.t1 = { text: "1", origin: "http://example.com" };
+  f.say([card("waiting", { sign_in: "user B" })]);
+  await settle();
+  for (const text of ["12", "123", "1234", "1234"]) type(text);
+  await pause();
+  assert.deepEqual(asked.map(([text]) => text), ["1", "1234"]);
+  asked[1][1]("user A");
+  asked[0][1]("user B");
+  await settle();
+  assert.equal(title(f), "Send this request to http://example.com as user A?");
 });
 
 const make = (tag, className, content) => {

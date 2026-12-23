@@ -60,6 +60,8 @@
   };
   // An Enter sooner than this after a card came was meant for something else.
   const CARD_SEEN_MS = 500;
+  // How long the keys rest before a card asks as whom an edited request goes.
+  const NAME_REST_MS = 250;
 
   const duration = (seconds) => {
     if (seconds < 1) return "<1s";
@@ -290,13 +292,33 @@
       };
     }
 
-    function askCard(entry) {
+    // As whom the request on a card goes. It is the tab's here, which the person
+    // edits and which can be another one than the agent asked about: so it is
+    // asked for each text, once the keys rest, and no name stands meanwhile.
+    function asWhom(entry) {
       const { item } = entry, tab = app.tab(item.tab_id);
+      if (!tab) return item.sign_in;
+      const now = tab.origin + "\n" + tab.text;
+      if (entry.asked !== now) {
+        const wait = entry.asked === undefined ? 0 : NAME_REST_MS;
+        entry.asked = now;
+        entry.whom = null;
+        root.clearTimeout(entry.asks);
+        entry.asks = root.setTimeout(async () => {
+          // One that is half typed has none.
+          const name = await app.signedInAs(item.tab_id).catch(() => null);
+          if (entry.asked !== now) return;
+          entry.whom = name;
+          drawCard(entry);
+        }, wait);
+      }
+      return entry.whom;
+    }
+
+    function askCard(entry) {
+      const { item } = entry, name = asWhom(entry);
       const { origin, text: shown } = cardRequest(item);
-      // As whom is known of the request that was asked about, not of an edited one.
-      const now = tab && tab.origin + tab.text;
-      if (now) entry.asked ??= now;
-      const whom = item.sign_in && (!now || now === entry.asked) ? " as " + item.sign_in : "";
+      const whom = name ? " as " + name : "";
       const again = ["GET", "HEAD"].includes(item.method) && "Don't ask again for GET to " + item.host;
       return { title: "Send this request to " + origin + whom + "?", text: shown, button: "Send", again };
     }
