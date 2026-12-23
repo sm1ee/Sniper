@@ -1241,7 +1241,18 @@ async fn what_the_agent_sends_stays_where_it_may_go() {
         let refused = send(tab, url).await.unwrap_err();
         assert!(refused.contains("Sniper itself"), "{host}: {refused}");
     }
-    let sent = send(4, format!("http://{}/orders/1", fixture.shop)).await;
+    // A `Host` that may be asked for does not hide where a request goes.
+    for (tab, url, why) in [
+        (4, format!("http://127.0.0.1:{port}/"), "Sniper itself"),
+        (5, "http://192.0.2.10/".to_string(), "Out of scope"),
+    ] {
+        let open = json!({ "label": "Order", "url": url, "headers": { "Host": "localhost" } });
+        tools.call("replay_open", open).await.unwrap();
+        let refused = tools.call("replay_send", json!({ "tab": tab })).await;
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(why), "{url}: {refused}");
+    }
+    let sent = send(6, format!("http://{}/orders/1", fixture.shop)).await;
     assert!(sent.unwrap().contains("order 1"));
 
     // A rule may change what is sent, and not where it goes.
@@ -1254,7 +1265,7 @@ async fn what_the_agent_sends_stays_where_it_may_go() {
     .unwrap();
     let session = fixture.state.session().await;
     session.match_replace.replace_all(vec![rule]).await;
-    let refused = send(5, format!("http://{}/orders/2", fixture.shop)).await;
+    let refused = send(7, format!("http://{}/orders/2", fixture.shop)).await;
     let refused = refused.unwrap_err();
     assert!(refused.contains("Match & Replace"), "{refused}");
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
@@ -1488,6 +1499,94 @@ async fn the_agent_is_told_of_a_variable_that_no_step_sets() {
     let save = json!({ "name": "Two", "steps": [login, profile] });
     let saved = tools.call("sequence_save", save).await.unwrap();
     assert!(!saved.contains("no earlier step"), "{saved}");
+}
+
+/// What goes to one server under the name of another says so to the agent, and
+/// on every card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_names_the_place_and_the_host_it_is_asked_for_there() {
+    let fixture = Fixture::start().await;
+    let named = json!([{ "name": "Host", "value": "shop.example.com" }]);
+    fixture.capture_with("/orders/1", named).await;
+    let (tools, _messages) = fixture.agent();
+    let place = format!("http://{}", fixture.shop);
+
+    let row = tools.call("request_read", json!({ "request": 1 })).await;
+    let row = row.unwrap();
+    assert!(row.starts_with(&format!("#1 {place}, ")), "{row}");
+    let open = json!({ "from": 1, "url": "/orders/2" });
+    tools.call("replay_open", open).await.unwrap();
+    let tab = tools.call("request_read", json!({ "tab": 1 })).await;
+    let tab = tab.unwrap();
+    assert!(tab.starts_with(&format!("Target: {place}")), "{tab}");
+    let send = json!({ "tab": 1 });
+    let (card, _) = fixture
+        .asked(&tools, "replay_send", send, Answer::Skip)
+        .await;
+    let What::Ask { url, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(url, format!("{place}/orders/2"));
+
+    let run = json!({ "request": 1, "positions": ["/orders/§1§"], "payloads": ["2"] });
+    let (card, _) = fixture.asked(&tools, "fuzzer_run", run, Answer::Skip).await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(title, format!("Send 1 Fuzzer request to {place}?"));
+    assert!(detail.contains("\nHost: shop.example.com\n"), "{detail}");
+
+    let save = json!({ "name": "Orders", "steps": [{ "request": 1 }] });
+    let saved = tools.call("sequence_save", save).await.unwrap();
+    let id = saved.split("id is ").nth(1).unwrap()[..36].to_string();
+    let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+    let (card, _) = fixture.asked(&tools, "action", run, Answer::Skip).await;
+    let What::Allow { detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    let step = format!("1. GET {place}/orders/1 (Host: shop.example.com)\n");
+    assert_eq!(detail, step);
+    // Nothing but what was captured has reached the shop.
+    assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+}
+
+/// The target of a step can be a port alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_reads_a_target_that_names_a_port_alone() {
+    let fixture = Fixture::start().await;
+    let id = Uuid::new_v4();
+    let port = fixture.shop.rsplit(':').next().unwrap();
+    let sequence = json!({
+        "session_id": fixture.session, "id": id, "name": "Orders",
+        "steps": [{
+            "id": Uuid::new_v4(), "label": "", "source_transaction_id": null, "extractions": [],
+            "request": {
+                "scheme": "http", "host": "127.0.0.1:9", "method": "GET", "path": "/orders/1",
+                "headers": [{ "name": "Host", "value": "127.0.0.1:9" }],
+                "body": "", "body_encoding": "utf8", "preview_truncated": false,
+            },
+            "target": { "scheme": "http", "host": "", "port": port },
+        }],
+    });
+    let saved = fixture.post("/api/sequences", &sequence).await;
+    assert!(
+        saved.status().is_success(),
+        "{}",
+        saved.text().await.unwrap()
+    );
+    let (tools, _messages) = fixture.agent();
+    let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+    let (card, told) = fixture.asked(&tools, "action", run, Answer::Send).await;
+    let What::Allow { detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    let step = format!(
+        "1. GET http://{}/orders/1 (Host: 127.0.0.1:9)\n",
+        fixture.shop
+    );
+    assert_eq!(detail, step);
+    told.unwrap();
+    assert_eq!(fixture.seen.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

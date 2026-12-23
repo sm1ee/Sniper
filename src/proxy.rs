@@ -1241,17 +1241,12 @@ pub(crate) fn destination(request: &EditableRequest) -> Vec<String> {
         .collect()
 }
 
-/// Keeps the agent from Sniper itself, whatever Scope says: the API takes a
-/// request from this machine as the person's, and the port a browser is driven
-/// through hands over its sign-ins. Scope looks at no port, so a person who
-/// tests an app on this machine lets the agent reach every port of it. A name
-/// is looked up when `looked_up_by` gives the session that sends.
-pub(crate) async fn check_agent_target(
-    state: &AppState,
-    looked_up_by: Option<&SessionContext>,
+/// Where a request connects to: the scheme, the host and the port of its
+/// target, or its own where it has none.
+fn connects_to(
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
-) -> Result<()> {
+) -> Result<(String, String, u16)> {
     let request = build_replay_exchange_request(request, target)?;
     let (host, port) = match replay_dial_target(&request, target)? {
         Some(dialed) => dialed,
@@ -1263,8 +1258,36 @@ pub(crate) async fn check_agent_target(
             (authority.host, port)
         }
     };
+    Ok((request.scheme, host, port))
+}
+
+/// The same as `scheme://host`, with a port that is not the scheme's own.
+pub(crate) fn goes_to(
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Result<String> {
+    let (scheme, host, port) = connects_to(request, target)?;
+    let place = format!("{scheme}://{}", build_authority_without_port(&host));
+    if port == default_port_for_scheme(&scheme)? {
+        return Ok(place);
+    }
+    Ok(format!("{place}:{port}"))
+}
+
+/// Keeps the agent from Sniper itself, whatever Scope says: the API takes a
+/// request from this machine as the person's, and the port a browser is driven
+/// through hands over its sign-ins. Scope looks at no port, so a person who
+/// tests an app on this machine lets the agent reach every port of it. A name
+/// is looked up when `looked_up_by` gives the session that sends.
+pub(crate) async fn check_agent_target(
+    state: &AppState,
+    looked_up_by: Option<&SessionContext>,
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Result<()> {
+    let (scheme, host, port) = connects_to(request, target)?;
     let uri = Uri::builder()
-        .scheme(request.scheme.as_str())
+        .scheme(scheme.as_str())
         .authority(format!("{}:{port}", build_authority_without_port(&host)))
         .path_and_query("/")
         .build()

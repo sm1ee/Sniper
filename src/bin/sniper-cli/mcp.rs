@@ -669,14 +669,20 @@ impl Tools {
                     .tab(|tab| tab.sequence == number)
                     .await?
                     .with_context(|| format!("there is no Replay tab {number}"))?;
-                let request = outgoing(&tab)?.request;
+                let going = outgoing(&tab)?;
+                let request = going.request;
                 self.step(
                     &format!("Read Replay tab {}", replay_tab_label(&tab)),
                     None,
                     Some(&tab.id),
                 )
                 .await;
-                let mut text = self
+                let mut text = String::new();
+                if let Some(to) = going.target {
+                    text += &format!("Target: {}://{}:{}", to.scheme, to.host, to.port);
+                    text += ", whatever the Host header says.\n\n";
+                }
+                text += &self
                     .request_text(&request, from_request.unwrap_or(0))
                     .await?;
                 if let Some(record) = &tab.response_record {
@@ -698,8 +704,9 @@ impl Tools {
         let response = self.response_text(&record, 0).await?;
         Ok(match (from_request, from_response) {
             (None, None) => format!(
-                "#{number} {}, {}, {} ms\n\nRequest\n{whole}\n\n{response}",
+                "#{number} {}://{}, {}, {} ms\n\nRequest\n{whole}\n\n{response}",
                 record.scheme,
+                record.host,
                 record.started_at.format("%Y-%m-%d %H:%M:%S UTC"),
                 record.duration_ms,
             ),

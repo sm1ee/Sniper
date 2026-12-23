@@ -214,7 +214,7 @@ impl Outgoing {
         }
         Self {
             method: request.method.clone(),
-            url: format!("{}://{}{}", request.scheme, request.host, request.path),
+            url: format!("{}{}", acts::origin(request, target), request.path),
             hosts,
         }
     }

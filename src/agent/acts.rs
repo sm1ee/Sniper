@@ -17,6 +17,7 @@ use crate::{
     intercept::{InterceptRule, InterceptScope},
     match_replace::MatchReplaceRule,
     model::{BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, RequestTargetOverride},
+    proxy::goes_to,
     recon::StartRecon,
     runtime::RuntimeSettingsSnapshot,
     sequence::{SequenceDefinition, SequenceStep},
@@ -477,13 +478,33 @@ fn marked(request: &EditableRequest) -> String {
         .collect()
 }
 
-fn origin(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
-    match target {
-        Some(target) if !target.host.is_empty() => {
-            format!("{}://{}:{}", target.scheme, target.host, target.port)
-        }
-        _ => format!("{}://{}", request.scheme, request.host),
-    }
+/// Where a request goes. Its `Host` can name another place.
+pub(super) fn origin(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
+    let to = Destination::new(&request.scheme, request.host.trim(), target.cloned());
+    // One that has no address is not sent.
+    goes_to(&to.request, to.target.as_ref())
+        .unwrap_or_else(|_| format!("{}://{}", request.scheme, request.host))
+}
+
+/// The `Host` a request is sent with, where that is not the place it goes to.
+fn other_host(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> Option<String> {
+    let place = origin(request, target);
+    let scheme = place.split("://").next().unwrap_or_default();
+    let named = request
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("host"))
+        .map(|header| header.value.trim())
+        .filter(|host| origin(&Destination::new(scheme, host, None).request, None) != place);
+    let named = named.collect::<Vec<_>>().join(", ");
+    (!named.is_empty()).then(|| format!("Host: {}", cut(&named, 200)))
+}
+
+/// A request in one line.
+fn line(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
+    let place = origin(request, target);
+    let host = other_host(request, target).map_or(String::new(), |host| format!(" ({host})"));
+    format!("{} {place}{}{host}", request.method, request.path)
 }
 
 fn attack(body: &Value) -> Result<Act, String> {
@@ -507,9 +528,10 @@ fn attack(body: &Value) -> Result<Act, String> {
     let requests = if count == 1 { "request" } else { "requests" };
     let payloads: Vec<_> = plan.payloads.iter().map(|value| cut(value, 60)).collect();
     let detail = format!(
-        "{} {}\n{}\nPayloads ({}): {}\n{} at a time",
+        "{} {}\n{}{}\nPayloads ({}): {}\n{} at a time",
         request.method,
         cut(&request.path, VALUE),
+        other_host(request, target).map_or(String::new(), |host| format!("{host}\n")),
         marked(request),
         payloads.len(),
         cut(&payloads.join(", "), VALUE),
@@ -526,13 +548,7 @@ fn attack(body: &Value) -> Result<Act, String> {
 }
 
 fn step_line(at: usize, step: &SequenceStep) -> String {
-    format!(
-        "{}. {} {}{}",
-        at + 1,
-        step.request.method,
-        origin(&step.request, step.target.as_ref()),
-        step.request.path
-    )
+    format!("{}. {}", at + 1, line(&step.request, step.target.as_ref()))
 }
 
 /// What is different in a sequence, step by step.
@@ -856,10 +872,8 @@ async fn of_a_held(
                 let now = session.intercepts.get(held_id(id)?).await;
                 let now = now.map_or(Vec::new(), |held| held.request.headers);
                 let detail = format!(
-                    "{} {}{}\n{}\n{}",
-                    request.method,
-                    origin(&request, None),
-                    request.path,
+                    "{}\n{}\n{}",
+                    line(&request, None),
                     changed_headers(&now, &request.headers),
                     request.body
                 );
