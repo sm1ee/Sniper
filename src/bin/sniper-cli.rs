@@ -319,7 +319,7 @@ enum Command {
         command: VulndataCommand,
     },
     /// The TCP and UDP relay: listeners, recorded connections, intercept and
-    /// replay. CONNECT tunnels that are neither TLS nor HTTP land here too.
+    /// replay. CONNECT tunnels that carry no HTTP land here too.
     Tcp {
         #[command(subcommand)]
         command: TcpCommand,

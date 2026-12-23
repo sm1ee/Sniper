@@ -793,6 +793,15 @@ pub async fn try_send_replay_request_for_session(
         Some((host, _)) => (&**host, Some(own_host)),
         None => (own_host, None),
     };
+    // History and the Service Map show where it went. The name in the request
+    // may be another one, and is in its `Host` header.
+    let sent_to = match &dialled {
+        Some((host, port)) if default_port_for_scheme(&request.scheme).ok() == Some(*port) => {
+            Some(build_authority_without_port(host))
+        }
+        Some((host, port)) => Some(format!("{}:{port}", build_authority_without_port(host))),
+        None => None,
+    };
     check_scope(&upstream_proxy, connects_to, asked, &request)
         .map_err(|refusal| ReplaySendError::without_record(refusal.into()))?;
     let requested_http_version = parse_replay_http_version(http_version.as_deref())
@@ -839,6 +848,9 @@ pub async fn try_send_replay_request_for_session(
     .await;
 
     let mut record = exchange.record.clone();
+    if let Some(sent_to) = sent_to {
+        record.host = sent_to;
+    }
     if let Err(error) = &exchange.response {
         let message = if requested_http_version == Some(Version::HTTP_2)
             && !error.message.contains("HTTP/2")
@@ -14820,7 +14832,10 @@ mod tests {
                 super::send_replay_request(state.clone(), request, Some(target), None, None)
                     .await
                     .unwrap();
-            assert_eq!((record.status, record.host.as_str()), (Some(200), host));
+            assert_eq!(
+                (record.status, record.host),
+                (Some(200), format!("localhost:{port}"))
+            );
         }
         let received = received.await.unwrap();
         assert!(

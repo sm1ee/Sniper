@@ -9,8 +9,9 @@ Traffic gets in two ways:
 - **A listener.** Sniper listens on a local port and relays every connection to
   one target. Point the app at the local port.
 - **The HTTP proxy.** A client that tunnels with `CONNECT` and then speaks
-  neither TLS nor HTTP is relayed and recorded too, as is every tunnel to a
-  passthrough host. Nothing needs setting up.
+  something other than HTTP is relayed and recorded too, decrypted where it is
+  in TLS. A tunnel to a passthrough host is recorded undecrypted. Nothing needs
+  setting up.
 
 ## Listeners
 

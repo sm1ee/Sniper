@@ -561,7 +561,9 @@ async fn replay_target_override_uses_override_port_with_explicit_logical_port() 
         .await
         .unwrap();
     let response_body = record.response.as_ref().expect("response should exist");
-    assert_eq!(record.host, logical_host);
+    // Where it went, as in Burp. The `Host` it carried is in the request.
+    assert_eq!(record.host, upstream_addr.to_string());
+    assert_eq!(record.request.headers[0].value, logical_host);
     assert_eq!(
         response_body.body_preview,
         format!("upstream:{logical_host}")

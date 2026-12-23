@@ -79,8 +79,8 @@ works.
 - `src/tcp_capture.rs`, `web/tcp-capture.js`: the TCP and UDP relay. Each
   session's listeners relay to one target each, on loopback or, for listed
   devices, every interface; they can decrypt TLS with Sniper's CA. The proxy
-  hands it CONNECT tunnels that carry neither TLS nor HTTP, and passthrough
-  tunnels (`serve_connect_tunnel` in `src/proxy.rs`). It records each
+  hands it CONNECT tunnels that carry no HTTP, decrypted where they are in TLS,
+  and passthrough tunnels (`serve_connect_tunnel` in `src/proxy.rs`). It records each
   direction's reads with bounded previews, holds read ranges for Intercept,
   replays a conversation, and keeps one record per connection under the
   session's `tcp-history/`.
