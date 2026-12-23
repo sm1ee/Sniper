@@ -1061,11 +1061,14 @@ impl AttackRun {
                 .response
                 .as_ref()
                 .map_or(0, |response| response.body_size);
-            result.matched = self
-                .stop_matcher
-                .as_ref()
-                .zip(record.response.as_ref())
-                .is_some_and(|(matcher, response)| matcher.matches(response));
+            // The record of a request that got no answer holds Sniper's own
+            // words, such as "Upstream request failed", as its response.
+            result.matched = sent.is_ok()
+                && self
+                    .stop_matcher
+                    .as_ref()
+                    .zip(record.response.as_ref())
+                    .is_some_and(|(matcher, response)| matcher.matches(response));
         }
         Some(result)
     }
@@ -2613,6 +2616,42 @@ mod tests {
         assert!(!attack.stopped);
         assert_eq!(attack.results.len(), 20);
         assert!(matched(&attack).is_empty());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_got_no_answer_does_not_stop_the_attack() {
+        // Nothing listens there any more.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (state, session, data_dir) = scratch_state("stop-no-answer").await;
+        let started = start_attack(
+            state,
+            Arc::clone(&session),
+            local_template(addr, "/$payload$"),
+            vec!["a".into(), "b".into(), "c".into()],
+            None,
+            None,
+            None,
+            options_with(
+                1,
+                None,
+                Some(FuzzerStopMatch {
+                    text: "failed".into(),
+                    regex: false,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        let attack = wait_for_end(&session, started.id).await;
+        assert!(!attack.stopped);
+        assert_eq!(attack.results.len(), 3);
+        assert!(attack
+            .results
+            .iter()
+            .all(|result| !result.matched && result.note.is_some()));
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
