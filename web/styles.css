@@ -3686,7 +3686,8 @@ input.switch-input:focus-visible {
 }
 
 .history-table .col-index {
-  width: var(--history-col-index, 48px);
+  /* Room for five digits at any text size. */
+  width: max(var(--history-col-index, 48px), calc(5ch + 12px));
 }
 
 .history-table .col-host {
@@ -9986,8 +9987,8 @@ button.utility-button.replay-tab-add {
 /* A 3px edge alone was easy to miss when scanning; tint the whole row too.
    Painted on the cells so it layers under the selection colour rather than
    being hidden by it. */
-.history-row[class*="tagged-"] {
-  border-left: 3px solid var(--row-tag);
+.history-row[class*="tagged-"] > td:first-child {
+  box-shadow: inset 3px 0 0 var(--row-tag);
 }
 
 .history-row[class*="tagged-"] > td {
