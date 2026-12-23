@@ -985,7 +985,7 @@ for (const id of `
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
   proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr
-  historyMeta historyUnread historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
+  historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsOutputNote replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
@@ -1930,6 +1930,10 @@ function bindEvents() {
   });
 
   els.openFilterSettingsButton.addEventListener("click", openFilterModal);
+  els.historyFirst?.addEventListener("click", () => {
+    const first = historyBodySearch()?.first;
+    if (first) jumpToTransaction(first.id);
+  });
   els.historySinceClear.addEventListener("click", () => {
     if (document.activeElement === els.historySinceClear) els.trafficRegion.focus({ preventScroll: true });
     setHistorySince("");
@@ -6944,15 +6948,54 @@ async function searchHistoryBodies() {
   params.set("context", "0");
   params.set("max_matches", "10000");
   params.set("byte_budget", String(8 * 1024 ** 3));
-  const response = await fetch(`/api/transactions-search?${params}`);
-  await requireOkResponse(response, "Failed to search the bodies.");
-  const { transactions, complete, stopped_by: stoppedBy } = await response.json();
+  const search = state.historyBodySearch = { asked: JSON.stringify(asked), hits: new Set(), running: true };
+  renderHistoryFirst();
+  let outcome;
+  try {
+    const response = await fetch(`/api/transactions-search?${params}`);
+    await requireOkResponse(response, "Failed to search the bodies.");
+    outcome = await response.json();
+  } catch (error) {
+    if (state.historyBodySearch === search) state.historyBodySearch = null;
+    renderHistory();
+    throw error;
+  }
+  const { transactions, complete, stopped_by: stoppedBy } = outcome;
   // The newest of them: the list is asked for them by number, in its address.
   const hits = transactions.map((hit) => hit.sequence).slice(-HISTORY_BODY_HITS_MAX);
-  state.historyBodySearch = { asked: JSON.stringify(asked), hits: new Set(hits), numbers: hits.join(","), complete };
+  Object.assign(search, { hits: new Set(hits), numbers: hits.join(","), complete, running: false });
   if (stoppedBy || hits.length < transactions.length) showToast("Too many matches. Some in older requests are not listed.");
   if (hits.length) scheduleRefresh({ resetScroll: true });
   else renderHistory();
+  renderHistoryFirst();
+  if (!complete || hits.length < transactions.length) return;
+  // A host, a path or a header brings rows as well: the list says which is first.
+  const rows = await fetch(buildTransactionsPageUrl({
+    limit: 1, queryState: { ...asked, bodyHits: search.numbers, sortKey: "index", sortDirection: "asc" },
+  }));
+  if (rows.ok) search.first = (await rows.json()).items?.[0];
+  renderHistoryFirst();
+}
+
+// Beside the count: that the bodies are being searched, then where the text was
+// first. A search that left something out cannot tell that.
+function renderHistoryFirst() {
+  const { running, first } = (state.query && historyBodySearch()) || {};
+  const shown = running || (first && state._historyEntries?.length > 0);
+  els.historyFirst.classList.toggle("hidden", !shown);
+  els.historyFirst.disabled = !!running;
+  els.historyFirst.textContent = running ? "Searching bodies…" : shown ? `First in #${first.sequence}` : "";
+  els.historyFirst.title = !running && shown ? `${first.method} ${first.host}${first.path}` : "";
+}
+
+// The text a person selected in a message, in every request that has it.
+async function findInHistory(text) {
+  state.query = els.searchInput.value = text;
+  scheduleUiSettingsSave();
+  clearHttpHistorySelectionPreview();
+  openAgentScreen("history");
+  scheduleRefresh({ resetScroll: true });
+  await searchHistoryBodies();
 }
 
 function historyQuerySignature(queryState = createHistoryQueryState()) {
@@ -9804,6 +9847,7 @@ function applyConfirmedHistoryRemoval(ids, sessionId = currentSessionId(), cause
   }
   pendingHistoryNoteRead?.cancel();
   if (deleted.has(contextMenuTargetId)) closeContextMenu();
+  if (deleted.has(state.historyBodySearch?.first?.id)) state.historyBodySearch.first = null;
   _pendingTransactionSummaries.length = 0;
   clearHistoryBackfill();
   state.historyPaging.generation = ++_historyPagingGeneration;
@@ -16138,6 +16182,7 @@ function renderHistory(options = {}) {
 
   // Store entries for virtual scroll
   state._historyEntries = visibleEntries;
+  renderHistoryFirst();
 
   // A save acknowledgement can arrive while an IME still owns the input.
   // Keep that node attached until editing ends; metadata and summaries above
@@ -16304,6 +16349,7 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
   const hidden = hiddenExtensionOfSearch();
   if (hidden) return `The filter hides ${hidden}.`;
   const searched = state.query && historyBodySearch();
+  if (searched?.running) return "Searching bodies…";
   if (searched) {
     return searched.complete ? "Not found in hosts, paths, headers and bodies."
       : "Not found in hosts, paths and headers, nor in the bodies that could be read.";
@@ -16803,10 +16849,16 @@ function offerMenuEdits(menu, target) {
   const text = key ? getSelectedCMText(key)
     || (_cmViews[key].view.dom.contains(selection?.anchorNode) ? selection.toString() : "") : "";
   const editable = !!key && !!_cmViews[key]._editable;
-  const offered = { cut: editable && !!text, copy: !!text, paste: editable && !!navigator.clipboard?.readText };
+  const sought = text.trim();
+  const offered = {
+    cut: editable && !!text, copy: !!text, paste: editable && !!navigator.clipboard?.readText,
+    // A shorter text is everywhere, a longer one is no value.
+    find: sought.length >= 4 && sought.length <= 200 && !/[\r\n]/.test(sought),
+  };
   menuEdit = { key, text };
   let any = false;
   for (const button of menu.querySelectorAll?.("[data-edit-action]") || []) {
+    if (button.dataset.editAction === "find") button.textContent = `Find "${sought.length > 24 ? `${sought.slice(0, 24)}…` : sought}"`;
     button.classList.toggle("hidden", !offered[button.dataset.editAction]);
     any ||= offered[button.dataset.editAction];
   }
@@ -16815,6 +16867,7 @@ function offerMenuEdits(menu, target) {
 
 async function runMenuEdit(action) {
   const { key, text } = menuEdit || {};
+  if (action === "find") return findInHistory(text.trim()).catch(handleWorkspaceActionError);
   const view = getCMView(key)?.view;
   if (!view) return;
   try {

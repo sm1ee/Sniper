@@ -1,14 +1,14 @@
 // Synthetic paging and filter fixtures only: no app startup, capture, or network.
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const { loadFunctions, toggleButton } = require("./frontend-test-helpers.cjs");
 
 const http = { id: "http", method: "GET", host: "http.example.com", path: "/", scheme: "https", status: 200, has_response: true };
 const tunnel = { id: "tunnel", method: "CONNECT", host: "tunnel.example.com:443", path: "tunnel.example.com:443", scheme: "https", status: 200, has_response: true };
 
 function fixture(rows = [http, tunnel], query = "") {
   const state = { query, method: "", items: [], historyListError: "", historyColumnOrder: ["method"], sortKey: "index", sortDirection: "desc" };
-  const els = { historyMeta: {}, historyTableBody: {} };
+  const els = { historyMeta: {}, historyFirst: toggleButton(), historyTableBody: {} };
   let visibleRows = [], browserLaunchers = 0;
   const c = loadFunctions([
     "createDefaultFilterSettings", "summaryMatchesActiveHistoryFilters", "summaryMatchesStatusFilter",
@@ -19,7 +19,7 @@ function fixture(rows = [http, tunnel], query = "") {
     "foldHeaderSearchText", "isKnownCount", "countHiddenConnectItems", "renderHistory",
     "describeHttpFilters", "isSessionEmpty", "emptySessionMessage", "historyEmptyMessage", "escapeHtml",
     "createHistoryQueryState", "historyQuerySignature", "isCurrentHistoryQuerySignature",
-    "buildTransactionsPageUrl", "searchHistoryBodies", "hiddenExtensionOfSearch", "showHiddenExtension",
+    "buildTransactionsPageUrl", "searchHistoryBodies", "renderHistoryFirst", "hiddenExtensionOfSearch", "showHiddenExtension",
   ], {
     state, els, formatTimestamp: () => "", isInScopeHost: () => true,
     SERVICE_MAP_FILTER_MIME_LABELS: { html: "HTML", script: "script", json: "JSON", css: "CSS", image: "images", websocket: "WebSocket", other: "other types" },
@@ -213,7 +213,7 @@ function bodySearchFixture(outcome) {
   const calls = [], refreshes = [], toasts = [];
   Object.assign(f.c, {
     URLSearchParams, HTTP_HISTORY_PAGE_SIZE: 100,
-    fetch: async url => { calls.push(new URL(url, "http://127.0.0.1")); return { json: async () => outcome }; },
+    fetch: async url => { calls.push(new URL(url, "http://127.0.0.1")); return { ok: true, json: async () => outcome }; },
     requireOkResponse: async () => {}, scheduleRefresh: options => refreshes.push(options),
     showToast: (...args) => toasts.push(args),
   });
@@ -260,4 +260,40 @@ test("a search of the bodies that stops early says so", async () => {
   const f = bodySearchFixture({ transactions: [{ sequence: 7 }], complete: false, stopped_by: "max_matches" });
   await f.c.searchHistoryBodies();
   assert.match(f.toasts[0][0], /older requests/i);
+  assert.equal(f.calls.length, 1, "what was left out can be the first");
+});
+
+test("the line above the list says that the bodies are searched, then where the text was first", async () => {
+  const items = [{ id: "four", sequence: 4, method: "POST", host: "example.com", path: "/login" }];
+  for (const [outcome, line] of [
+    [{ transactions: [{ sequence: 7 }], complete: true, items }, "First in #4"],
+    [{ transactions: [], complete: true, items }, "First in #4"],
+    [{ transactions: [], complete: true, items: [] }, ""],
+    [{ transactions: [{ sequence: 7 }], complete: false, items }, ""],
+  ]) {
+    const f = bodySearchFixture(outcome), first = f.els.historyFirst;
+    f.c.getVisibleEntries = () => [{ item: http }];
+    f.render();
+    const done = f.c.searchHistoryBodies();
+    assert.deepEqual([first.textContent, first.disabled], ["Searching bodies…", true]);
+    assert.equal(f.message(), "Searching bodies…");
+    await done;
+    assert.deepEqual([first.textContent, first.disabled, first.classList.contains("hidden")], [line, false, !line]);
+    if (outcome.complete) {
+      const asked = Object.fromEntries(f.calls[1].searchParams);
+      assert.deepEqual([asked.q, asked.sort_key, asked.sort_direction, asked.limit], ["access_token", "index", "asc", "1"]);
+      assert.equal(asked.body_hits, outcome.transactions.length ? "7" : undefined, "the rows of the list, and no others");
+    }
+    f.state.query = "another";
+    f.c.renderHistoryFirst();
+    assert.equal(first.textContent, "");
+  }
+});
+
+test("a search of the bodies that fails leaves the list as it was", async () => {
+  const f = bodySearchFixture({});
+  f.c.requireOkResponse = async () => { throw new Error("no"); };
+  await assert.rejects(f.c.searchHistoryBodies());
+  assert.equal(f.state.historyBodySearch, null);
+  assert.match(f.els.historyTableBody.innerHTML, /data-search-bodies/);
 });

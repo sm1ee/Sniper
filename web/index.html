@@ -186,6 +186,7 @@
 
           <section class="filter-bar" id="filterBar">
             <div class="filter-summary" id="historyMeta">Loading requests…</div>
+            <button class="tcp-listener-link hidden" id="historyFirst" type="button"></button>
             <button class="tcp-listener-link hidden" id="historyUnread" type="button" aria-haspopup="dialog"></button>
             <span class="agent-chip hidden" id="historySince">
               <span id="historySinceLabel"></span>
@@ -2372,6 +2373,7 @@
           <button class="context-menu-item" data-edit-action="cut" data-shortcut="mod+x" type="button">Cut</button>
           <button class="context-menu-item" data-edit-action="copy" data-shortcut="mod+c" type="button">Copy</button>
           <button class="context-menu-item" data-edit-action="paste" data-shortcut="mod+v" type="button">Paste</button>
+          <button class="context-menu-item" data-edit-action="find" type="button">Find</button>
         </div>
         <div class="context-menu-divider"></div>
       </div>
@@ -2473,6 +2475,7 @@
       <div class="context-menu-edits hidden">
         <div class="context-menu-section">
           <button class="context-menu-item" data-edit-action="copy" data-shortcut="mod+c" type="button">Copy</button>
+          <button class="context-menu-item" data-edit-action="find" type="button">Find</button>
         </div>
         <div class="context-menu-divider"></div>
       </div>

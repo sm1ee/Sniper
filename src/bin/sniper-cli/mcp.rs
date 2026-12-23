@@ -168,7 +168,7 @@ fn tool_list() -> Vec<Value> {
             true,
             "Requests captured in this session, newest first: number, method, URL, status, type and size.",
             json!({
-                "contains": text("Text to find in URLs, headers and bodies. Shows where it is."),
+                "contains": text("Text to find in URLs, headers and bodies. Shows where it is, and which request had it first."),
                 "query": text("Text to find in the method, host, path, status or type, or the beginning of a URL."),
                 "method": text("Such as POST."),
                 "host": text("Part of the host."),
@@ -1827,19 +1827,25 @@ fn matches_text(found: &Value, limit: usize) -> String {
             "{partly} {requests} searched in part only: a body is cut or cannot be read.\n"
         );
     }
-    if !found["stopped_by"].is_null() {
+    let stopped = !found["stopped_by"].is_null();
+    if stopped {
         let (read, all) = (&found["records_scanned"], &found["records_considered"]);
         text += &format!("Searched {read} of {all} requests, the newest first.");
     } else if hits.len() > limit {
         text += &format!("{} requests have it.", hits.len());
-    } else {
-        return text;
     }
-    text += " Narrow it with `host`, `method` or `mime`";
-    if let Some(last) = shown().last() {
-        text += &format!(", or go on with `before`: {}", last["sequence"]);
+    if stopped || hits.len() > limit {
+        text += " Narrow it with `host`, `method` or `mime`";
+        if let Some(last) = shown().last() {
+            text += &format!(", or go on with `before`: {}", last["sequence"]);
+        }
+        text += ".\n";
     }
-    text + ".\n"
+    // Of what this agent may see: the search left out what is hidden from it.
+    match hits.first().filter(|_| found["complete"] == true) {
+        Some(first) => text + &format!("First: #{}\n", first["sequence"]),
+        None => text,
+    }
 }
 
 fn finding_text(finding: &FindingSummary) -> String {
@@ -2187,8 +2193,8 @@ mod tests {
                 "matches": [] })
         };
         let found = json!({ "complete": true, "transactions": [hit(3), hit(5), hit(9)] });
-        assert!(matches_text(&found, 2).ends_with("or go on with `before`: 5.\n"));
-        assert!(matches_text(&found, 3).ends_with("#3 GET example.com/\n"));
+        assert!(matches_text(&found, 2).ends_with("or go on with `before`: 5.\nFirst: #3\n"));
+        assert!(matches_text(&found, 3).ends_with("#3 GET example.com/\nFirst: #3\n"));
         let none = json!({ "complete": false, "transactions": [], "stopped_by": "byte_budget",
             "records_scanned": 1, "records_considered": 9 });
         assert!(matches_text(&none, 3).ends_with("`method` or `mime`.\n"));

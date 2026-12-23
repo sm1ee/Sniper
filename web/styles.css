@@ -3659,6 +3659,7 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
    search beside it takes the width instead. */
 .filter-bar > div.filter-summary {
   flex: 0 1 auto;
+  align-content: center;
   padding: 4px;
   border: 0;
   background: none;
@@ -12049,6 +12050,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .tcp-status-failed::before, .tcp-status-interrupted::before { background: var(--danger); }
 .tcp-listener-link { border: 0; background: none; color: var(--text-dim); font: inherit; font-size: var(--font-sm); white-space: nowrap; cursor: pointer; }
 .tcp-listener-link:hover { color: var(--text); text-decoration: underline; }
+.tcp-listener-link:disabled { color: var(--text-dim); text-decoration: none; cursor: default; }
 .tcp-intercept-control { display: inline-flex; align-items: center; gap: 8px; color: var(--text-soft); font-size: var(--font-sm); }
 #tcpInterceptStatus { color: var(--warning); font-size: var(--font-sm); white-space: nowrap; }
 #tcpInterceptStatus:empty { display: none; }

@@ -621,6 +621,10 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
         .unwrap();
     let newest = found.find("#2 GET").expect("the second request");
     assert!(newest < found.find("#1 GET").unwrap(), "{found}");
+    assert!(found.ends_with("\nFirst: #1\n"), "{found}");
+    let hidden = json!({ "contains": SESSION });
+    let hidden = tools.call("history_search", hidden).await.unwrap();
+    assert_eq!(hidden, "No request has it.\n");
     let first = json!({ "contains": "session", "limit": 1 });
     let first = tools.call("history_search", first).await.unwrap();
     assert!(

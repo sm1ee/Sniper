@@ -343,6 +343,12 @@ transactions whose bodies could not be read, and `partly_searched` those with a
 body that was cut at the capture limit or is still compressed. The `url` side is
 the whole URL, with scheme and host.
 
+In the UI, select a value of 4 to 200 characters in a request or a response and
+choose **Find "…"** from the right-click menu. It lists every request that has the
+value, bodies included, among those your filters let through. **First in #4**
+beside the count goes to the oldest of them, which tells you where the value came
+from. It is missing when some bodies could not be searched.
+
 ## Reading one transaction
 
 Click a row in the UI to open the detail panel. From the CLI:
