@@ -10953,7 +10953,9 @@ fn capture_websocket_frame(
                 kind: WebSocketFrameKind::Close,
                 body_preview: preview,
                 body_encoding: BodyEncoding::Utf8,
-                body_size: 0,
+                // What was on the wire, not the words above: the code and the
+                // reason, or nothing.
+                body_size: frame.as_ref().map_or(0, |frame| 2 + frame.reason.len()),
                 preview_truncated: false,
             })
         }
@@ -15638,6 +15640,54 @@ mod tests {
 
         assert_eq!(frame.body_preview, "é");
         assert!(frame.preview_truncated);
+    }
+
+    // A close frame showed 0 bytes until a restart, and then the length of the
+    // words the list has for it.
+    #[tokio::test]
+    async fn a_close_frame_keeps_its_size_over_a_restart() {
+        let close = |frame| {
+            capture_websocket_frame(
+                0,
+                WebSocketFrameDirection::ClientToServer,
+                &WebSocketMessage::Close(frame),
+                usize::MAX,
+            )
+            .expect("close frame should capture")
+        };
+        let frames = vec![
+            close(None),
+            close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: 1000.into(),
+                reason: "bye".into(),
+            })),
+        ];
+        let sizes = |frames: &[WebSocketFrameRecord]| -> Vec<usize> {
+            frames.iter().map(|frame| frame.body_size).collect()
+        };
+        assert_eq!(sizes(&frames), [0, 5]);
+
+        let id = Uuid::new_v4();
+        let restored = crate::websocket::WebSocketStore::from_sessions(
+            4,
+            16,
+            vec![WebSocketSessionRecord {
+                id,
+                sequence: 0,
+                started_at: Utc::now(),
+                closed_at: Some(Utc::now()),
+                duration_ms: Some(1),
+                scheme: "ws".to_string(),
+                host: "example.com".to_string(),
+                path: "/".to_string(),
+                status: Some(101),
+                request: MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 1024),
+                response: None,
+                frames,
+                notes: Vec::new(),
+            }],
+        );
+        assert_eq!(sizes(&restored.get(id).await.unwrap().frames), [0, 5]);
     }
 
     #[test]

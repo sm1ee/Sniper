@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::agent::hidden::Unseen;
 use crate::model::{
-    websocket_total_frame_count, MessageRecord, WebSocketFrameRecord, WebSocketSessionRecord,
-    WebSocketSessionSummary,
+    websocket_total_frame_count, MessageRecord, WebSocketFrameKind, WebSocketFrameRecord,
+    WebSocketSessionRecord, WebSocketSessionSummary,
 };
 
 const MAX_WEBSOCKET_BROADCAST_CAPACITY: usize = 4096;
@@ -526,7 +526,9 @@ fn normalize_restored_frame_previews(frames: &mut [WebSocketFrameRecord]) {
 
 fn normalize_restored_utf8_frame(frame: &mut WebSocketFrameRecord) {
     let preview_len = frame.body_preview.len();
-    if frame.body_size < preview_len {
+    // The preview of a close frame is words for it, not its bytes.
+    let shows_bytes = !matches!(frame.kind, WebSocketFrameKind::Close);
+    if shows_bytes && frame.body_size < preview_len {
         frame.body_size = preview_len;
     }
     if preview_len <= WEBSOCKET_CAPTURE_PREVIEW_BYTES {
