@@ -988,7 +988,6 @@ impl Tools {
             };
             (nothing, None)
         };
-        let place = (request.scheme.clone(), request.host.clone());
         change(&mut request, &open, sign_in.as_ref(), &self.secrets)?;
         if request.host.is_empty() {
             bail!("give an absolute `url`, or a request to start from");
@@ -996,7 +995,10 @@ impl Tools {
         tab.request_text = build_editable_raw_request_with_version(&request, version.as_deref());
         // As the send will read it, so what does not parse is said now.
         let parsed = parse_editable_raw_request_with_version(&tab.request_text, Some(&request))?;
-        if tab.target_host.is_empty() || (&request.scheme, &request.host) != (&place.0, &place.1) {
+        // Nothing but a whole URL moves the request, also one that names the
+        // `Host` of a tab that goes elsewhere.
+        let whole = open.url.as_deref().map(str::trim);
+        if tab.target_host.is_empty() || whole.is_some_and(is_absolute_http_url) {
             let target = normalize_target_inputs(None, None, None, Some(&request))?;
             tab.target_scheme = target.scheme;
             tab.target_host = target.host;

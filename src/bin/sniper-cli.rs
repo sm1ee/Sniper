@@ -13826,6 +13826,18 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                     tab.base_request.as_ref(),
                 )?;
                 if !request_text.trim().is_empty() {
+                    // A whole URL names the place to go to. A `Host` does not.
+                    if names_whole_url(&request_text) {
+                        let named = normalize_target_inputs(
+                            None,
+                            None,
+                            None,
+                            Some(&parsed_request.request),
+                        )?;
+                        tab.target_scheme = named.scheme;
+                        tab.target_host = named.host;
+                        tab.target_port = named.port;
+                    }
                     tab.request_text = request_text;
                     tab.base_request = Some(parsed_request.request.clone());
                     tab.http_version_mode = parsed_request.http_version.unwrap_or_default();
@@ -18730,6 +18742,11 @@ fn is_http_token_byte(byte: u8) -> bool {
                 | b'|'
                 | b'~'
         )
+}
+
+fn names_whole_url(request_text: &str) -> bool {
+    let target = request_text.split_whitespace().nth(1);
+    target.is_some_and(is_absolute_http_url)
 }
 
 fn is_absolute_http_url(value: &str) -> bool {

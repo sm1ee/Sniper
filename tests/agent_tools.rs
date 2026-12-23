@@ -730,6 +730,43 @@ async fn a_header_can_be_there_more_than_once() {
     assert!(wrong.contains("a text, a list of texts or null"), "{wrong}");
 }
 
+/// A tab goes to its target, whatever its `Host` says. A whole URL is a place
+/// to go to also where that `Host` names it already; a `Host` alone is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_url_sets_where_a_tab_goes() {
+    let fixture = Fixture::start().await;
+    fixture
+        .save_as_the_window(|workspace| {
+            workspace["replay"]["tabs"] = json!([{
+                "id": "mine", "type": "http", "sequence": 1,
+                "base_request": {
+                    "scheme": "http", "host": "127.0.0.1:9", "method": "GET", "path": "/mine",
+                    "headers": [{ "name": "Host", "value": "127.0.0.1:10" }],
+                    "body": "", "body_encoding": "utf8", "preview_truncated": false,
+                },
+                "request_text": "GET /mine HTTP/1.1\nHost: 127.0.0.1:10",
+                "target_scheme": "http", "target_host": "127.0.0.1", "target_port": "9",
+            }]);
+            workspace["replay"]["tab_sequence"] = json!(1);
+            workspace["replay"]["active_tab_id"] = json!("mine");
+        })
+        .await;
+    let (tools, _messages) = fixture.agent();
+    for (change, port) in [
+        (json!({ "url": "http://127.0.0.1:10/mine" }), "10"),
+        (json!({ "url": "/other" }), "9"),
+        (json!({ "headers": { "Host": "example.com" } }), "9"),
+    ] {
+        let mut open = change.clone();
+        open["from_tab"] = json!(1);
+        let opened = tools.call("replay_open", open).await.unwrap();
+        assert!(
+            opened.contains(&format!("It goes to http://127.0.0.1:{port}.")),
+            "{change}: {opened}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_leaves_when_the_person_lets_it() {
     let fixture = Fixture::start().await;
