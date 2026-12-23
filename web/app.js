@@ -647,6 +647,7 @@ const state = {
   matchReplaceEditorSessionId: null,
   targetSiteMap: [],
   oastCallbacks: [],
+  oastSort: { key: "received_at", direction: "desc" },
   selectedOastId: null,
   sequenceDefinitions: [],
   selectedSequenceId: null,
@@ -2649,19 +2650,7 @@ function bindEvents() {
       }
     });
   }
-  if (els.oastTableBody) {
-    els.oastTableBody.addEventListener("click", (event) => {
-      const row = event.target.closest("tr[data-oast-id]");
-      if (!row) return;
-      const id = row.dataset.oastId;
-      if (state.selectedOastId !== id) {
-        renderOastDetailLoading();
-      }
-      state.selectedOastId = id;
-      loadOastDetail(id).catch(handleOastActionError);
-      renderOastCallbacks();
-    });
-  }
+  bindOastTable();
   els.replaySchemeSelect.addEventListener("change", () => {
     applyReplayTargetFields().catch((error) => console.error(error));
   });
@@ -14296,10 +14285,73 @@ function oastStatusLine(status, runtime) {
   return { text: `${provider} · ${host}`, registered: false };
 }
 
+function bindOastTable() {
+  if (!els.oastTableBody) return;
+  els.oastTableBody.addEventListener("click", (event) => {
+    const row = event.target.closest("tr[data-oast-id]");
+    if (!row) return;
+    selectOastCallback(row.dataset.oastId);
+  });
+  document.querySelectorAll("[data-oast-sort]").forEach((button) => {
+    button.addEventListener("click", () => toggleOastSort(button.dataset.oastSort));
+  });
+  document.addEventListener("keydown", (event) => {
+    if (state.activeTool !== "proxy" || state.activeProxyTab !== "oast") return;
+    const step = tableArrowStep(event);
+    if (!step) return;
+    event.preventDefault();
+    moveOastSelection(step);
+  });
+}
+
+function sortedOastCallbacks() {
+  const { key, direction } = state.oastSort;
+  const value = (cb) => key === "received_at" ? Date.parse(cb.received_at) : cb[key];
+  const compare = (a, b) => key === "received_at" ? a - b : String(a).localeCompare(String(b), undefined, { numeric: true });
+  const sorted = state.oastCallbacks
+    .map((cb, index) => ({ cb, index }))
+    .sort((a, b) => compare(value(a.cb), value(b.cb)) || a.index - b.index)
+    .map(({ cb }) => cb);
+  return direction === "desc" ? sorted.reverse() : sorted;
+}
+
+function toggleOastSort(key) {
+  const same = state.oastSort.key === key;
+  const direction = same
+    ? (state.oastSort.direction === "asc" ? "desc" : "asc")
+    : key === "received_at" ? "desc" : "asc";
+  state.oastSort = { key, direction };
+  renderOastCallbacks();
+}
+
+function selectOastCallback(id) {
+  if (state.selectedOastId !== id) renderOastDetailLoading();
+  state.selectedOastId = id;
+  loadOastDetail(id).catch(handleOastActionError);
+  renderOastCallbacks();
+}
+
+function moveOastSelection(step) {
+  const list = sortedOastCallbacks();
+  if (!list.length) return;
+  const at = list.findIndex((cb) => cb.id === state.selectedOastId);
+  const next = list[at < 0 ? 0 : clamp(at + step, 0, list.length - 1)];
+  if (next.id === state.selectedOastId) return;
+  selectOastCallback(next.id);
+  els.oastTableBody.querySelector("tr.selected")?.scrollIntoView({ block: "nearest" });
+}
+
 function renderOastCallbacks() {
   if (!els.oastTableBody) return;
+  document.querySelectorAll("[data-oast-sort]").forEach((button) => {
+    const active = button.dataset.oastSort === state.oastSort.key;
+    const up = state.oastSort.direction === "asc";
+    button.classList.toggle("active", active);
+    button.querySelector(".sort-indicator").textContent = active ? (up ? "↑" : "↓") : "↕";
+    button.closest("th").setAttribute("aria-sort", active ? (up ? "ascending" : "descending") : "none");
+  });
   writeRows(els.oastTableBody, state.oastCallbacks.length
-    ? state.oastCallbacks.map((cb) => {
+    ? sortedOastCallbacks().map((cb) => {
         const selected = cb.id === state.selectedOastId ? "selected" : "";
         return `<tr class="history-row ${selected}" data-oast-id="${cb.id}">
           <td>${escapeHtml(formatTimestamp(cb.received_at))}</td>

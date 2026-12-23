@@ -104,7 +104,7 @@ for (const value of ["", "synthetic.example.com"]) {
       showToast: text => notices.push(text), fetch: forbidden, generateOastPayload: forbidden,
       navigator: { clipboard: { writeText: forbidden } } });
     const start = appSource.indexOf("  if (els.oastCopyPayloadButton) {");
-    const end = appSource.indexOf("  if (els.oastTableBody) {", start);
+    const end = appSource.indexOf("  bindOastTable();", start);
     assert.ok(start >= 0 && end > start);
     vm.runInContext(appSource.slice(start, end), context);
     assert.deepEqual([...handlers.keys()], ["click"]);
@@ -210,7 +210,7 @@ function oastCopyFixture(options = {}) {
   f.context.els = { oastCopyPayloadButton: button, oastPayloadText: { value: "synthetic.example.com" } };
   f.context.showToast = (...args) => toasts.push(args);
   const start = appSource.indexOf("  if (els.oastCopyPayloadButton) {");
-  const end = appSource.indexOf("  if (els.oastTableBody) {", start);
+  const end = appSource.indexOf("  bindOastTable();", start);
   assert.ok(start > 0 && end > start);
   vm.runInContext(appSource.slice(start, end), f.context);
   return { ...f, button, toasts, click, payload: f.context.els.oastPayloadText };
