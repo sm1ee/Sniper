@@ -19742,7 +19742,9 @@ function replayChangesHost() {
       renderReplayViewContent("response");
     },
     async compare(...records) {
-      const [before, after] = records.map(({ status, response }) => ({ status, response: readableMessage(response) }));
+      const [before, after] = records.map(({ status, response, response_trailers }) => (
+        { status, response: readableMessage(response), response_trailers }
+      ));
       const answer = await fetch("/api/replay/compare", {
         method: "POST",
         headers: { "content-type": "application/json" },

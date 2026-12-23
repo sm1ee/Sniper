@@ -8,10 +8,7 @@
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
-use sniper::{
-    model::MessageRecord,
-    response_changes::{compare, is_random, text, Answer, Change, Part},
-};
+use sniper::response_changes::{compare, is_random, text, Change, Part};
 
 use super::*;
 
@@ -62,11 +59,7 @@ impl Tools {
         )
         .await;
         let (old, new) = (self.shown(before).await?, self.shown(after).await?);
-        let answer = |record: &TransactionRecord, response| Answer {
-            status: record.status,
-            response,
-        };
-        let comparison = compare(answer(before, old.as_ref()), answer(after, new.as_ref()));
+        let comparison = compare((&old).into(), (&new).into());
 
         let name = |record: &TransactionRecord| {
             let path = cut(&record.path, 300);
@@ -100,12 +93,17 @@ impl Tools {
             .into_owned())
     }
 
-    /// The response of a record without its sign-in values.
-    async fn shown(&self, record: &TransactionRecord) -> Result<Option<MessageRecord>> {
-        let Some(mut response) = record.response.clone() else {
-            return Ok(None);
+    /// A record whose response has no sign-in values.
+    async fn shown(&self, record: &TransactionRecord) -> Result<TransactionRecord> {
+        let mut shown = record.clone();
+        let Some(response) = &mut shown.response else {
+            return Ok(shown);
         };
-        for header in &mut response.headers {
+        for header in response
+            .headers
+            .iter_mut()
+            .chain(&mut shown.response_trailers)
+        {
             header.value = mask(&header.name, &header.value, &|value| self.stand_in(value));
         }
         if let Some(body) = text(record.response.as_ref()) {
@@ -121,11 +119,15 @@ impl Tools {
             (response.body_preview, response.body_encoding) = (body, BodyEncoding::Utf8);
         }
         let secrets = self.secrets.lock().unwrap();
-        for header in &mut response.headers {
+        for header in response
+            .headers
+            .iter_mut()
+            .chain(&mut shown.response_trailers)
+        {
             header.value = secrets.as_words(&header.value);
         }
         response.body_preview = secrets.as_words(&response.body_preview);
-        Ok(Some(response))
+        Ok(shown)
     }
 }
 

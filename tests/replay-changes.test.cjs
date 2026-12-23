@@ -119,6 +119,26 @@ test("a value of more lines is marked without its indent", () => {
   assert.deepEqual(marked(pretty, placeChanges(added, pretty, body)), ["{", '"sku": "hat"', "}"]);
 });
 
+test("a trailer is marked behind the body, and one that is gone is told there", async () => {
+  const body = '{"id":1}';
+  const text = `HTTP/2 200\ngrpc-status: 5\n\n${body}\n\ngrpc-status: 5\nx-took: 7`;
+  const changes = [change("trailer", "grpc-status", "0", "5"), change("trailer", "x-took", "6", "7", null, true), change("trailer", "x-old", "a", null)];
+  const placed = placeChanges(changes, text, body);
+  assert.deepEqual(marked(text, placed), ["5", "7"]);
+  assert.equal(placed.ranges[0].from, text.lastIndexOf("grpc-status: 5") + "grpc-status: ".length);
+  assert.deepEqual(placed.notes.map(({ at, text, line }) => [at, text, line]), [[text.length, "x-old: a", true]]);
+
+  const sent = [];
+  const { replayChangesHost } = loadFunctions(["replayChangesHost", "readableMessage", "base64ToBytes"], {
+    CM: null, SniperReplayChanges: { changesField: () => ({}) }, document: { getElementById: () => null },
+    showChoiceMenu: null, getActiveReplayTab: null, requireOkResponse: async () => {},
+    fetch: async (_url, options) => { sent.push(JSON.parse(options.body)); return { json: async () => ({}) }; },
+  });
+  const trailers = [{ name: "grpc-status", value: "5" }];
+  await replayChangesHost().compare(record("1"), { ...record("2"), response_trailers: trailers });
+  assert.deepEqual([sent[0].before.response_trailers, sent[0].after.response_trailers], [undefined, trailers]);
+});
+
 test("a value that is gone is told where it stood, and a header that is gone below the others", () => {
   const body = '{"id":1,"total":5}';
   const at = '{"id":1'.length;

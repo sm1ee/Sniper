@@ -2439,7 +2439,8 @@ enum HistoryCommand {
     List(HistoryListArgs),
     Get(SessionItemIdArgs),
     /// Tell what differs between the responses of two records: the status, the
-    /// headers by name, and the body by field, by word or by size.
+    /// headers by name, the body by field, by word or by size, and the headers
+    /// that came after it.
     Compare(HistoryCompareArgs),
     /// Find a literal value in URLs, headers and bodies. Says what it scanned,
     /// so an empty result can be told apart from a search that stopped early.

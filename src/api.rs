@@ -9290,6 +9290,8 @@ struct ReplayComparePayload {
 struct ReplayAnswer {
     status: Option<u16>,
     response: Option<MessageRecord>,
+    #[serde(default)]
+    response_trailers: Vec<HeaderRecord>,
 }
 
 #[derive(Serialize)]
@@ -9306,6 +9308,7 @@ async fn compare_replay_responses(Json(payload): Json<ReplayComparePayload>) -> 
         response_changes::Answer {
             status: of.status,
             response: of.response.as_ref(),
+            trailers: &of.response_trailers,
         }
     }
     let compared = tokio::task::spawn_blocking(move || {
@@ -11788,6 +11791,12 @@ mod tests {
         assert!(
             cut["note"].as_str().unwrap().contains("only the beginning"),
             "{cut}"
+        );
+        let mut failed = answer(200, r#"{"id":1002,"owner":"alice"}"#, 1024);
+        failed["response_trailers"] = serde_json::json!([{ "name": "grpc-status", "value": "5" }]);
+        assert_eq!(
+            compared(failed).await["changes"],
+            serde_json::json!([{ "part": "trailer", "at": "grpc-status", "new": "5", "noise": false }])
         );
     }
 

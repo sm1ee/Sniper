@@ -49,12 +49,15 @@
     const blank = text.indexOf("\n\n");
     const head = blank === -1 ? text : text.slice(0, blank);
     const bodyAt = blank === -1 ? text.length : blank + 2;
-    const lines = [];
-    let at = 0;
-    for (const line of head.split("\n")) {
-      lines.push({ line, at });
+    const linesFrom = (at, part) => part.split("\n").map((line) => {
+      const place = { line, at };
       at += line.length + 1;
-    }
+      return place;
+    });
+    const lines = linesFrom(0, head).slice(1);
+    // The trailers are the last lines, behind the blank one that ends the body.
+    const tailAt = text.lastIndexOf("\n\n") + 2;
+    const tail = linesFrom(tailAt, text.slice(tailAt));
     const mark = (from, to, change) => {
       if (from >= to) return;
       const was = change.old === undefined ? "New" : `Was ${cut(change.old, LONGEST_TITLE)}`;
@@ -73,15 +76,16 @@
       if (change.part === "status") {
         const status = /^\S+ (\d+)/.exec(head);
         if (change.new !== undefined && status) mark(status[0].length - status[1].length, status[0].length, change);
-      } else if (change.part === "header") {
+      } else if (change.part === "header" || change.part === "trailer") {
+        const [among, end] = change.part === "header" ? [lines, head.length] : [tail, text.length];
         if (change.new === undefined) {
-          note(head.length, `${change.at}: ${change.old}`, change, true);
+          note(end, `${change.at}: ${change.old}`, change, true);
           continue;
         }
-        const found = lines.findIndex(({ line }, index) => index && line === `${change.at}: ${change.new}`);
+        const found = among.findIndex(({ line }) => line === `${change.at}: ${change.new}`);
         if (found === -1) continue;
         // Each header has a line of its own, also one that is there twice.
-        const [{ line, at: start }] = lines.splice(found, 1);
+        const [{ line, at: start }] = among.splice(found, 1);
         mark(start + change.at.length + 2, start + line.length, change);
       } else if (!change.range) {
         note(head.length, `${change.old} → ${change.new}`, change, true);

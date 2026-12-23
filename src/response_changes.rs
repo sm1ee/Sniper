@@ -1,5 +1,5 @@
-//! What differs between two responses: the status, the headers by name, and the
-//! body by field, by word or by size. Replay's Changes button, sniper-cli and the
+//! What differs between two responses: the status, the headers by name, the
+//! body by field, by word or by size, and the trailers by name. Replay's Changes button, sniper-cli and the
 //! agent all ask `compare`, so they say the same.
 
 use std::{
@@ -31,6 +31,8 @@ const DEEPEST: usize = 64;
 pub struct Answer<'a> {
     pub status: Option<u16>,
     pub response: Option<&'a MessageRecord>,
+    /// The headers that came after the body.
+    pub trailers: &'a [HeaderRecord],
 }
 
 impl<'a> From<&'a TransactionRecord> for Answer<'a> {
@@ -38,6 +40,7 @@ impl<'a> From<&'a TransactionRecord> for Answer<'a> {
         Self {
             status: record.status,
             response: record.response.as_ref(),
+            trailers: &record.response_trailers,
         }
     }
 }
@@ -81,12 +84,13 @@ pub enum Part {
     Status,
     Header,
     Body,
+    Trailer,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Change {
     pub part: Part,
-    /// The name of the header, the path of the field (`orders[2].owner`) or the
+    /// The name of the header or trailer, the path of the field (`orders[2].owner`) or the
     /// line (`line 12`). Empty for the status and for a body as a whole.
     pub at: String,
     /// As it is written: a JSON text keeps its quotes, so `1` is not `"1"`.
@@ -118,6 +122,7 @@ pub fn compare(before: Answer, after: Answer) -> Comparison {
         None => Vec::new(),
     };
     compare_headers(
+        Part::Header,
         &headers(before),
         &headers(after),
         !body.changes.is_empty(),
@@ -126,6 +131,13 @@ pub fn compare(before: Answer, after: Answer) -> Comparison {
     for change in body.changes {
         found.push(change);
     }
+    compare_headers(
+        Part::Trailer,
+        before.trailers,
+        after.trailers,
+        false,
+        &mut found,
+    );
     let noise = found.changes.iter().filter(|change| change.noise).count();
     Comparison {
         real: found.changes.len() - noise,
@@ -178,6 +190,7 @@ impl Found {
 
 /// By name, whatever the order and the spelling of the names.
 fn compare_headers(
+    part: Part,
     before: &[HeaderRecord],
     after: &[HeaderRecord],
     body_differs: bool,
@@ -219,14 +232,14 @@ fn compare_headers(
                 || changes_by_itself(old, &header.value)
         });
         let new = Some(header.value.clone());
-        found.add(Part::Header, &header.name, old, new, noise, None);
+        found.add(part, &header.name, old, new, noise, None);
     }
     for header in before {
         let olds = had.entry(key(header)).or_default();
         if let Some(at) = olds.iter().position(|old| std::ptr::eq(*old, header)) {
             olds.remove(at);
             let old = Some(header.value.clone());
-            found.add(Part::Header, &header.name, old, None, false, None);
+            found.add(part, &header.name, old, None, false, None);
         }
     }
 }
@@ -999,6 +1012,7 @@ mod tests {
         let answer = |response| Answer {
             status: Some(200),
             response: Some(response),
+            trailers: &[],
         };
         compare(answer(old), answer(new))
     }
@@ -1026,6 +1040,48 @@ mod tests {
 
     fn in_text(old: &str, new: &str) -> Vec<String> {
         told(&response("text/html", old), &response("text/html", new))
+    }
+
+    /// A gRPC call says there how it went, under a status of 200.
+    #[test]
+    fn the_headers_behind_the_body_are_compared_too() {
+        let call = |trailers: &[(&'static str, &str)]| {
+            let trailers = trailers.iter().map(|(name, value)| {
+                let name = http::HeaderName::from_static(name);
+                (name, value.parse().unwrap())
+            });
+            TransactionRecord::http(
+                chrono::Utc::now(),
+                "POST".into(),
+                "http".into(),
+                "example.com".into(),
+                "/shop.Users/Get".into(),
+                Some(200),
+                1,
+                json(""),
+                Some(response("application/grpc", [0u8; 5])),
+                vec![],
+                None,
+                None,
+            )
+            .with_response_trailers(&http::HeaderMap::from_iter(trailers))
+        };
+        let old = call(&[("grpc-status", "0"), ("x-request-id", "a1"), ("x-old", "v")]);
+        let new = call(&[("grpc-status", "5"), ("x-request-id", "b2"), ("x-new", "w")]);
+        let comparison = compare((&old).into(), (&new).into());
+        assert_eq!(
+            lines(&comparison),
+            [
+                "grpc-status: 0 > 5",
+                "~x-request-id: a1 > b2",
+                "x-new: + > w",
+                "x-old: v > -"
+            ]
+        );
+        assert_eq!((comparison.real, comparison.noise), (3, 1));
+        let told = serde_json::to_value(&comparison.changes[0]).unwrap();
+        assert_eq!(told["part"], "trailer");
+        assert_eq!(compare((&new).into(), (&new).into()).changes, []);
     }
 
     #[test]
@@ -1359,6 +1415,7 @@ mod tests {
         let answer = |status, response| Answer {
             status: Some(status),
             response: Some(response),
+            trailers: &[],
         };
         let comparison = compare(answer(200, &old), answer(403, &new));
         assert_eq!(

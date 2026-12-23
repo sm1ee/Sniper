@@ -2076,8 +2076,18 @@ async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {
     let record = record.with_response_trailers(&HeaderMap::from_iter(trailers));
     let session = fixture.state.session().await;
     session.store.insert(record).await;
+    fixture.answer(200, &[], "{}").await;
 
     let (tools, _messages) = fixture.agent();
+    // What is behind the body is hidden where it is compared too.
+    let compared = json!({ "request": 1, "compared_to": 2 });
+    let compared = tools.call("request_read", compared).await.unwrap();
+    for part in [
+        "\ngrpc-status: (none) -> 5",
+        "\nx-example-session: (none) -> [hidden",
+    ] {
+        assert!(compared.contains(part), "{part}: {compared}");
+    }
     let finding = json!({
         "request": 1, "title": format!("Key {id} {aws}"), "severity": "high",
         "detail": format!("https://example.com/cb?access_token={url}"),
@@ -2108,7 +2118,7 @@ async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {
     let listed = tools.call("findings_read", json!({})).await.unwrap();
     let start = listed.lines().find(|line| line.contains(" high Key "));
     let start = start.unwrap().split(' ').next().unwrap();
-    let mut answers = vec![rows, read, listed.clone()];
+    let mut answers = vec![rows, read, listed.clone(), compared];
     for (tool, arguments) in [
         ("findings_read", json!({ "id": start })),
         ("history_search", json!({ "contains": "expires" })),

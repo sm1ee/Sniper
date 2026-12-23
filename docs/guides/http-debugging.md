@@ -373,7 +373,8 @@ one first:
 
 `changes` lists the status, the headers by name, and the body: by field when both
 are JSON (`orders[2].owner`), by word when they are text, and by size when they
-are bytes. `old` or `new` is absent when a value came or went. `real` counts the
+are bytes. The headers that came after the body, such as `grpc-status`, are in it
+as `trailer`. `old` or `new` is absent when a value came or went. `real` counts the
 changes. A value that changes by itself, such as a moment, a UUID, a long random
 value or a `Date` header, is in the list with `"noise": true` and is not counted.
 `stopped` says why there may be more: `cut_body`, `long_body` or `many_changes`.
