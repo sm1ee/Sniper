@@ -1149,7 +1149,7 @@ async fn launch_at(
                     first_run_done,
                 );
                 // Chromium deletes the cookies that end with the browser when it
-                // starts, unless it restores the last session. `copy_sign_ins`
+                // starts, unless it restores the last session. `forget_tabs`
                 // cleared the tabs that would come back with them.
                 if sign_ins_copied {
                     driver_args.push("--restore-last-session".to_string());
@@ -1623,7 +1623,8 @@ fn signed_in_profiles(profiles_root: &Path, kind: BrowserKind) -> Vec<PathBuf> {
 
 /// Gives a browser about to start on `profile` the cookies of every one of
 /// `from`, as `signed_in_profiles` lists them. Where they cannot be merged it
-/// gets those of the first alone. Whether it got any.
+/// gets those of the first alone. Whether it shares any now, and so has to
+/// keep them all when it starts.
 fn share_sign_ins(from: &[PathBuf], profile: &Path) -> io::Result<bool> {
     if from.iter().all(|from| from == profile) {
         return Ok(false);
@@ -1631,7 +1632,7 @@ fn share_sign_ins(from: &[PathBuf], profile: &Path) -> io::Result<bool> {
     merge_sign_ins(from, profile).or_else(|error| {
         warn!(%error, "could not merge the browsers' cookies; taking the newest store alone");
         if from[0] == profile {
-            return Ok(false);
+            return forget_tabs(profile).map(|_| true);
         }
         copy_sign_ins(&from[0], profile)
     })
@@ -1650,7 +1651,7 @@ fn merge_sign_ins(from: &[PathBuf], profile: &Path) -> io::Result<bool> {
     let work = profile.join("sniper-sign-ins");
     let merged = merge_cookies(from, &work).and_then(|added| {
         if added == 0 && from[0] == profile {
-            return Ok(false);
+            return forget_tabs(profile).map(|_| true);
         }
         copy_sign_ins(&work.join("0"), profile)
     });
@@ -1751,14 +1752,19 @@ fn copy_sign_ins(from: &Path, profile: &Path) -> io::Result<bool> {
         }
     }
     copy_cookie_key(from, profile)?;
-    // The browser is started to restore its last session, which keeps the
-    // cookies; the tabs that session left would come back with them.
+    forget_tabs(profile)?;
+    Ok(true)
+}
+
+/// The browser is started to restore its last session, which keeps the
+/// cookies; the tabs that session left would come back with them.
+fn forget_tabs(profile: &Path) -> io::Result<()> {
     if !brings_tabs_back(profile) {
         for tabs in ["Sessions", "Sessions_Encrypted"] {
             ignore_missing(fs::remove_dir_all(profile.join("Default").join(tabs)))?;
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Whether the person set the browser to continue where it left off.
@@ -4733,7 +4739,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_browser_that_has_every_cookie_already_starts_as_it_was_left() {
+    fn a_browser_that_has_every_cookie_already_keeps_them() {
         let root = std::env::temp_dir().join(format!("sniper-sign-ins-{}", Uuid::new_v4()));
         let (own, other) = (root.join("a"), root.join("b"));
         if !signed_in(&own, 0, &[("login", "new", 20), ("mine", "kept", 5)]) {
@@ -4743,10 +4749,16 @@ mod tests {
         let tabs = own.join("Default").join("Sessions");
         fs::create_dir_all(&tabs).unwrap();
 
-        assert!(!share_sign_ins(&[own.clone(), other], &own).unwrap());
+        // The only one starts as it would without Sniper.
+        assert!(!share_sign_ins(&[own.clone()], &own).unwrap());
+        assert!(tabs.exists());
+
+        // Else it would lose those that end with the browser, which the
+        // others were given.
+        assert!(share_sign_ins(&[own.clone(), other], &own).unwrap());
 
         assert_eq!(cookies_of(&own), "login=new mine=kept");
-        assert!(tabs.exists());
+        assert!(!tabs.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
