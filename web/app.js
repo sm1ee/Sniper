@@ -6701,7 +6701,7 @@ async function loadTransactions(preserveSelection = true, options = {}) {
     const queryChanged = Boolean(previousQuerySignature) && previousQuerySignature !== querySignature;
     // A reload of a list that is scrolled down reads the rows it holds again,
     // and not the first page: that put the reader, and the selection, at the top.
-    const held = preserveSelection && !queryChanged && !options.resetScroll && state.items.length
+    let held = preserveSelection && !queryChanged && !options.resetScroll && state.items.length
       && (state.historyPaging.trimmedHeadCount > 0 || state.items.length > state.historyPaging.pageSize)
       ? { count: state.items.length, head: state.historyPaging.trimmedHeadCount, newest: state.items[0].sequence }
       : null;
@@ -6733,6 +6733,12 @@ async function loadTransactions(preserveSelection = true, options = {}) {
         ) {
           return;
         }
+        // None of the held rows is left, as after a Scope change: start over at
+        // the newest. An empty list has nothing to scroll up to them from.
+        if (held?.head && !jsonArray(page.items).length) {
+          held = null;
+          continue;
+        }
         // A completed annotation save is no longer in the pending overlay. Read
         // again so its values, filter membership, order, and counts stay current.
         if (annotationGeneration === (state.historyPaging.annotationMutationGeneration || 0)) break;
@@ -6759,7 +6765,7 @@ async function loadTransactions(preserveSelection = true, options = {}) {
 
     // Preserve in-flight annotation changes (optimistic updates)
     applyPendingAnnotationsToItems(freshItems);
-    if (held) holdHistoryScroll();
+    if (held) holdHistoryScroll({ live: !held.head });
     state.items = freshItems;
     state._itemsVersion += 1;
     state.historyListError = "";
@@ -9843,7 +9849,9 @@ function flushTransactionDeltas() {
     }
   }
   if (!_pendingTransactionSummaries.length) return;
-  if (_historyFullLoadInFlight) {
+  // A page being read was asked for by the rows listed now. Rows added or let go
+  // before it arrives would leave a gap beside it.
+  if (_historyFullLoadInFlight || state.historyPaging?.loading) {
     scheduleTransactionDeltaFlush();
     return;
   }

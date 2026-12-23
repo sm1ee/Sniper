@@ -88,6 +88,10 @@ function fixture({ total, sortKey = "index" }) {
       // Newer rows are the ones next to the cursor, not the newest of all.
       const items = afterSequence == null ? inRange.slice(offset, offset + limit) : inRange.slice(-limit);
       const reached = items.length + (afterSequence == null ? offset : 0);
+      // What happens while the answer is on its way.
+      const meanwhile = server.meanwhile;
+      server.meanwhile = null;
+      meanwhile?.();
       return { ok: true, json: async () => ({
         items: items.map((row) => ({ ...row })), total: all.length,
         filtered_total: beforeSequence == null && afterSequence == null && reached === all.length ? all.length : null,
@@ -138,6 +142,14 @@ function fixture({ total, sortKey = "index" }) {
     }
     await settle();
   };
+  const captureMeanwhile = () => {
+    server.meanwhile = () => {
+      const row = record(server.records[0].sequence + 1);
+      server.records.unshift(row);
+      c.applyTransactionDeltaEvent({ data: JSON.stringify(row), lastEventId: "" }, "session-a");
+      c.flushTransactionDeltas();
+    };
+  };
   const update = async (sequence, change) => {
     const row = server.records.find((item) => item.sequence === sequence);
     Object.assign(row, change);
@@ -151,7 +163,7 @@ function fixture({ total, sortKey = "index" }) {
     const gap = shown.findIndex((sequence, index) => sequence !== all[from + index]);
     assert.equal(gap, -1, `#${shown[gap]} stands directly under #${shown[gap - 1]}`);
   }
-  return { c, state, server, dom, settle, ids, top, scrollTo, scrollPastFirstPages, scrollToNewest, capture, update, assertNoGap };
+  return { c, state, server, dom, settle, ids, top, scrollTo, scrollPastFirstPages, scrollToNewest, capture, captureMeanwhile, update, assertNoGap };
 }
 
 test("the list keeps two pages, and the server gives that many in one answer", () => {
@@ -255,6 +267,56 @@ test("a reload keeps the place in the list", async () => {
   await f.c.loadTransactions(true, { resetScroll: true });
   await f.settle();
   assert.equal(f.top(), 2303);
+});
+
+test("a reload at the top of a long list shows the new requests, and goes on following", async () => {
+  const f = fixture({ total: 2300 });
+  await f.c.loadTransactions();
+  await f.scrollTo(f.dom.max());
+  assert.equal(f.state.items.length, CAP);
+  await f.scrollToNewest();
+  f.server.records.unshift(...[2303, 2302, 2301].map(record));
+  await f.c.loadTransactions(true, { resetScroll: false });
+  await f.settle();
+  assert.equal(f.top(), 2303);
+  await f.capture();
+  assert.equal(f.top(), 2304);
+  f.assertNoGap();
+});
+
+test("a request captured while the newest rows are read back is in the list", async () => {
+  const f = fixture({ total: 2300 });
+  await f.c.loadTransactions();
+  await f.scrollPastFirstPages();
+  f.captureMeanwhile();
+  await f.scrollToNewest();
+  assert.equal(f.top(), 2301);
+  f.assertNoGap();
+});
+
+test("a request captured while older rows are read leaves no gap", async () => {
+  const f = fixture({ total: 2300 });
+  await f.c.loadTransactions();
+  await f.scrollTo(f.dom.max());
+  assert.equal(f.state.items.length, CAP);
+  f.captureMeanwhile();
+  await f.scrollTo(f.dom.max());
+  assert.equal(f.server.meanwhile, null, "older rows were read");
+  f.assertNoGap();
+});
+
+test("a reload that finds none of the rows it held shows the newest ones", async () => {
+  const f = fixture({ total: 2300 });
+  await f.c.loadTransactions();
+  await f.scrollPastFirstPages();
+  // In scope is on, and Scope now holds a host whose requests are all newer.
+  f.server.records = Array.from({ length: 10 }, (_, index) => record(2310 - index));
+  await f.c.loadTransactions(true, { resetScroll: false });
+  await f.settle();
+  assert.equal(f.ids().length, 10);
+  assert.equal(f.state.historyPaging.trimmedHeadCount, 0);
+  await f.capture();
+  assert.equal(f.ids()[0], 2311);
 });
 
 test("a response that ends while somebody types in the search still shows its size", async () => {
