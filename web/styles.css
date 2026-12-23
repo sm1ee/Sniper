@@ -2672,16 +2672,12 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 .dashboard-tiles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 10px;
+  gap: 10px 20px;
   padding: 4px 18px 14px;
 }
 
 .dashboard-tile {
   min-width: 0;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--panel-code);
 }
 
 .dashboard-tile-value {
@@ -4860,17 +4856,13 @@ body.pane-resizing-y {
 
 .sequence-steps-container {
   overflow-y: auto;
-  padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
 }
 
 .sequence-step-card {
-  background: var(--panel-elevated);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  padding: 10px;
+  border-bottom: 1px solid var(--line);
+  padding: 12px 14px;
 }
 .sequence-step-card .step-header {
   display: flex;
@@ -5345,6 +5337,17 @@ body.pane-resizing-y {
 }
 
 /* The result whose response stopped the attack. */
+/* A count or a time is short; the payload and a failure's reason are not. */
+.fuzzer-results-table th:nth-child(1) { width: 64px; }
+.fuzzer-results-table th:nth-child(3) { width: 84px; }
+.fuzzer-results-table th:nth-child(4),
+.fuzzer-results-table th:nth-child(5) { width: 104px; }
+.fuzzer-results-table td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .fuzzer-result-matched > td:first-child {
   box-shadow: inset 3px 0 0 var(--point);
 }
@@ -5578,12 +5581,7 @@ body.pane-resizing-y {
 .target-tree {
   display: grid;
   align-content: start;
-  align-self: start;
   min-height: 0;
-  max-height: calc(100% - 16px);
-  margin: 0 16px 16px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
   overflow: auto;
 }
 
@@ -5624,8 +5622,8 @@ body.pane-resizing-y {
   overflow: visible;
 }
 
-.target-host-card + .target-host-card {
-  border-top: 1px solid var(--line);
+.target-host-card {
+  border-bottom: 1px solid var(--line);
 }
 
 .target-host-toggle {
@@ -6703,10 +6701,6 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-xs);
 }
 
-.replay-toolbar-copy {
-  display: none;
-}
-
 .replay-send-button {
   min-width: 52px;
 }
@@ -6787,7 +6781,7 @@ button.utility-button.replay-tab-add {
 
 /* Keep Message readable in narrow windows; the existing table shell scrolls. */
 .mini-table.event-log-table {
-  min-width: 672px;
+  min-width: 680px;
 }
 
 /* Runtime sources and messages can contain tokens with no word boundaries. */
@@ -6816,6 +6810,15 @@ button.utility-button.replay-tab-add {
 .session-table thead th:nth-child(8) { width: max(136px, calc(var(--font-xs) * 8.8 + 24px)); }
 .session-table thead th:nth-child(9) { width: max(120px, calc(var(--font-xs) * 8.8 + 24px)); }
 .session-table thead th:nth-child(10) { width: 156px; }
+
+/* What a narrow centre leaves out, the selected session's details below say. */
+@container workspace (max-width: 1100px) {
+  .history-table.session-table { min-width: 852px; }
+  .session-table thead th:nth-child(2) { width: 84px; }
+  .session-table thead th:nth-child(3) { width: 84px; }
+  .session-table .session-size-bar,
+  .session-table tr > :nth-child(n + 5):nth-child(-n + 7) { display: none; }
+}
 
 .session-table thead th[data-sort-key] {
   cursor: pointer;
@@ -6904,6 +6907,10 @@ button.utility-button.replay-tab-add {
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.session-table .session-select-button:not(:has(+ .session-sidebar-port)) {
+  max-width: 100%;
 }
 
 /* Renaming: the name becomes a field of the same size in the same place. */
@@ -7308,15 +7315,16 @@ button.utility-button.replay-tab-add {
 .findings-table {
   --fc-severity: 88px;
   --fc-category: 96px;
-  --fc-title: 200px;
+  --fc-title: 190px;
   --fc-host: 180px;
-  --fc-path: 260px;
-  --fc-time: 120px;
+  --fc-path: 120px;
+  --fc-time: 140px;
   --findings-selected-bg: color-mix(in srgb, var(--point) 18%, transparent);
   --findings-selected-bg-hover: color-mix(in srgb, var(--point) 24%, transparent);
   --findings-selected-border: var(--point);
   --findings-selected-ring: var(--point-border);
   table-layout: fixed;
+  min-width: 0;
   width: max(100%, var(--findings-table-width, 800px));
 }
 .findings-table td {
@@ -10926,7 +10934,7 @@ button.utility-button.replay-tab-add {
 .recon-table-scroll:focus-visible { outline: 2px solid var(--info); outline-offset: -2px; }
 .recon-table { width: 100%; table-layout: fixed; }
 .recon-table th[data-sort="method"] { width: 76px; }
-.recon-table th[data-sort="evidence"] { width: 110px; }
+.recon-table th[data-sort="evidence"] { width: 124px; }
 .recon-table th[data-sort="sources"] { width: 125px; }
 .recon-table tbody tr[data-endpoint-key], .recon-table tbody tr[data-template-id] { cursor: pointer; }
 .recon-table tbody tr:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
@@ -10977,6 +10985,9 @@ button.utility-button.replay-tab-add {
 .recon-source-group .recon-check { grid-column: 2; }
 .recon-start { justify-self: stretch; }
 .recon-setup .panel-toolbar { padding: 10px 14px; }
+:is(.recon-setup, .templates-side) .panel-toolbar :is(h2, .secondary-action) { white-space: nowrap; }
+.templates-side .panel-toolbar { flex-wrap: wrap; }
+.templates-side .panel-toolbar .toolbar-actions { flex-wrap: nowrap; margin-left: auto; }
 .recon-setup .recon-form { gap: 10px; }
 
 .recon-scan-options { display: grid; gap: 10px; padding: 10px; border: 1px solid var(--point-border); background: var(--point-soft); border-radius: 5px; }
@@ -11098,7 +11109,7 @@ button.utility-button.replay-tab-add {
   white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; user-select: text; -webkit-user-select: text;
 }
 .templates-exchange::first-line { color: var(--text); font-weight: 600; }
-.recon-detail > .secondary-action { margin: 2px 0 6px; }
+.recon-detail > .secondary-action { margin: 2px 6px 6px 0; }
 .templates-progress {
   width: 100%; height: 6px; border: 0; border-radius: 3px;
   -webkit-appearance: none; appearance: none; background: var(--panel-code); overflow: hidden;
@@ -11397,6 +11408,10 @@ button.utility-button.replay-tab-add {
 .fuzzer-shell { grid-template-rows: minmax(0, 1fr); }
 
 .fuzzer-payloads-card > .panel-toolbar { flex-wrap: wrap; justify-content: flex-start; }
+/* Two narrow controls stay on the heading's line in a narrow centre. */
+.fuzzer-payloads-card > .panel-toolbar .toolbar-actions { gap: 4px; }
+.fuzzer-payloads-card > .panel-toolbar :is(select, .secondary-action) { padding-left: 8px; }
+.fuzzer-payloads-card > .panel-toolbar .secondary-action { padding-right: 8px; }
 
 /* Keep single-line rule controls compact without fixing their height. */
 /* Reserve categorical text and its padding; only long content shares the remainder. */

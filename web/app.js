@@ -186,10 +186,11 @@ const WEBSOCKET_SORT_KEYS = new Set(Object.keys(WS_COLUMN_RULES));
 const FINDINGS_COL_RULES = {
   severity: { default: 88, min: 60, max: 150 },
   category: { default: 96, min: 60, max: 180 },
-  title:    { default: 200, min: 100, max: 600 },
+  title:    { default: 190, min: 100, max: 600 },
   host:     { default: 180, min: 80, max: 500 },
-  path:     { default: 260, min: 80, max: 700 },
-  time:     { default: 120, min: 80, max: 260 },
+  // Together they fit the centre between two open side panels.
+  path:     { default: 120, min: 80, max: 700 },
+  time:     { default: 140, min: 80, max: 260 },
 };
 let findingsColWidths = Object.fromEntries(
   Object.entries(FINDINGS_COL_RULES).map(([k, v]) => [k, v.default])
