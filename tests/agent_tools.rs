@@ -3465,7 +3465,20 @@ async fn the_browser_is_read_freely_and_used_once_the_person_lets_it() {
         "nodeId": "31", "childIds": [],
         "role": { "value": "StaticText" }, "name": { "value": "api_key=k3y-4711-ab" },
     }));
-    page.nodes[0]["childIds"] = json!(["21", "7", "30", "31"]);
+    // One that is cut in the name.
+    let long: String = (1..=75_u32)
+        .map(|at| format!("{:08x}", at.wrapping_mul(2_654_435_761)))
+        .collect();
+    page.nodes.push(json!({
+        "nodeId": "32", "backendDOMNodeId": 32, "childIds": [],
+        "role": { "value": "button" }, "name": { "value": format!("Copy {long}") },
+    }));
+    let headers = json!([
+        { "name": "Host", "value": fixture.shop },
+        { "name": "Cookie", "value": format!("long={long}") },
+    ]);
+    fixture.capture_with("/me", headers).await;
+    page.nodes[0]["childIds"] = json!(["21", "7", "30", "31", "32"]);
     let browser = devtools::Devtools::start(page).await;
     let proxy = fixture.state.get_active_proxy_addr().await;
     browser.runs_in(&fixture.dir, &proxy.to_string());
@@ -3509,21 +3522,23 @@ async fn the_browser_is_read_freely_and_used_once_the_person_lets_it() {
 
     // The next program is told the lines of the panel, and the words of a card
     // that was refused.
-    let copy = json!({ "steps": [{ "do": "click", "target": "@30" }] });
-    let (card, answer) = fixture
-        .asked(&tools, "browser_do", copy, Answer::Send)
-        .await;
-    let What::Allow { title, .. } = card else {
-        panic!("{card:?}")
-    };
-    assert_eq!(title, "Click the button on shop.example.com?");
-    let answer = answer.unwrap();
-    assert_hidden("browser_do", &answer);
-    assert!(answer.contains("api_key=[hidden by Sniper"), "{answer}");
-    assert_eq!(
-        fixture.last_step().text,
-        "Clicked the button on shop.example.com"
-    );
+    for target in ["@30", "@32"] {
+        let copy = json!({ "steps": [{ "do": "click", "target": target }] });
+        let (card, answer) = fixture
+            .asked(&tools, "browser_do", copy, Answer::Send)
+            .await;
+        let What::Allow { title, .. } = card else {
+            panic!("{card:?}")
+        };
+        assert_eq!(title, "Click the button on shop.example.com?");
+        let answer = answer.unwrap();
+        assert_hidden("browser_do", &answer);
+        assert!(answer.contains("api_key=[hidden by Sniper"), "{answer}");
+        assert_eq!(
+            fixture.last_step().text,
+            "Clicked the button on shop.example.com"
+        );
+    }
 
     // What the agent may not do needs no card to be refused.
     let value = "[hidden by Sniper: value 1]";

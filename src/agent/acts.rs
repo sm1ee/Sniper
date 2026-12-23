@@ -881,9 +881,10 @@ pub async fn in_the_browser(
     let text = hidden::Text::new(&names).map_err(|error| error.to_string())?;
     let is_there = |value: &str| !text.find(value).is_empty();
     let values = state.unseen(session, is_there).await.0;
-    let secret = |name: &str| {
-        !hidden::named(name).is_empty() || values.iter().any(|value| name.contains(value))
-    };
+    // A name can be cut in the middle of a value.
+    let has = |name: hidden::Text| values.iter().any(|value| !name.find(value).is_empty());
+    let secret =
+        |name: &str| !hidden::named(name).is_empty() || hidden::Text::new(name).map_or(true, has);
     Ok((round(steps, page, opens, secret)?, found))
 }
 
