@@ -16896,10 +16896,8 @@ async fn open_replay_tab(
         source_transaction_id,
         &normalized.scheme,
     );
-    let sequence = next_replay_tab_sequence(&workspace.replay)?;
-    let tab = ReplayTabState {
+    let mut tab = ReplayTabState {
         id: Uuid::new_v4().to_string(),
-        sequence,
         custom_label: label
             .as_deref()
             .map(normalize_replay_tab_label)
@@ -16917,9 +16915,23 @@ async fn open_replay_tab(
         history_index: None,
         ..Default::default()
     };
-    push_replay_tab(&mut workspace.replay, tab.clone())?;
-    workspace.replay.active_tab_id = Some(tab.id.clone());
-    let snapshot = post_workspace_state(api, &mut workspace, session_id).await?;
+    let mut tries = 0;
+    let snapshot = loop {
+        tab.sequence = next_replay_tab_sequence(&workspace.replay)?;
+        push_replay_tab(&mut workspace.replay, tab.clone())?;
+        workspace.replay.active_tab_id = Some(tab.id.clone());
+        match post_workspace_state(api, &mut workspace, session_id).await {
+            // Another tab opened, or the window saved. A new tab touches nothing
+            // of theirs. The request was read from this session, so it stays
+            // the one, also when another is the active one by now. Each try
+            // that fails is one of theirs that got through, so it ends.
+            Err(error) if tries < 20 && is_workspace_conflict(&error) => {
+                tries += 1;
+                workspace = load_workspace_state(api, workspace.session_id).await?;
+            }
+            saved => break saved?,
+        }
+    };
     let tab = find_replay_tab(&snapshot.replay, &tab.id)?;
     Ok((workspace.session_id, tab.clone()))
 }
