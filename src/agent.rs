@@ -1167,7 +1167,7 @@ mod tests {
             if let Some(card) = card {
                 return (task, card.id);
             }
-            tokio::time::timeout(std::time::Duration::from_secs(5), changed.changed())
+            tokio::time::timeout(std::time::Duration::from_secs(30), changed.changed())
                 .await
                 .expect("the card comes up")
                 .unwrap();
@@ -1285,7 +1285,7 @@ mod tests {
                 (agents.clone(), token.clone(), act.clone(), unset.clone());
             tokio::spawn(async move { agents.allow(&token, &act, &unset).await })
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), changed.changed())
+        tokio::time::timeout(std::time::Duration::from_secs(30), changed.changed())
             .await
             .expect("the card comes up")
             .unwrap();

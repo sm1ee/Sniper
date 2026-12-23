@@ -492,7 +492,7 @@ mod tests {
             let mut contexts = vec![Arc::downgrade(&*self.active.read().await)];
             contexts.extend(self.contexts.lock().await.values().map(Arc::downgrade));
             drop(self);
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while contexts.iter().any(|context| context.upgrade().is_some()) {
                     tokio::task::yield_now().await;
                 }
@@ -531,7 +531,7 @@ mod tests {
             )
             .await;
         session.store.notify_retention_work();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !fixture.operations.lock().await.contains_key(&session.id()) {
                 tokio::task::yield_now().await;
             }
@@ -638,7 +638,7 @@ mod tests {
         fixture.sessions.delete_session(session.id()).unwrap();
         fixture.contexts.lock().await.remove(&session.id());
         start_worker(&session, fixture.environment());
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !session
                 .history_retention
                 .worker

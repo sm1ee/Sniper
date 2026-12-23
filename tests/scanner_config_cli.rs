@@ -134,7 +134,7 @@ impl MockApi {
             pipe.write_all(input.as_bytes()).await.unwrap();
             pipe.shutdown().await.unwrap();
         }
-        let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
             .await
             .expect("synthetic CLI timed out")
             .unwrap();

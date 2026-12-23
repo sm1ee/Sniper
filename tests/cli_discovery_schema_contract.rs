@@ -709,7 +709,7 @@ mod history_fixture {
                 .env("USERPROFILE", self.unused_dir.join("home"))
                 .env_remove("SNIPER_API_ADDR")
                 .kill_on_drop(true);
-            let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+            let output = tokio::time::timeout(Duration::from_secs(30), command.output())
                 .await
                 .expect("synthetic CLI fixture timed out")
                 .unwrap();
@@ -1119,7 +1119,7 @@ mod history_fixture {
         if let Some(env_api) = env_api {
             command.env("SNIPER_API_ADDR", env_api);
         }
-        let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+        let output = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
             .unwrap()
             .unwrap();
@@ -6611,7 +6611,7 @@ mod history_fixture {
                 }
                 let args = ["scope", "service-map", "--session-id", &session];
                 let result = tokio::time::timeout(
-                    Duration::from_secs(5),
+                    Duration::from_secs(30),
                     mock.command_with_code(&args, if status < 500 { 5 } else { 6 }),
                 )
                 .await

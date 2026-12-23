@@ -132,7 +132,7 @@ impl Fixture {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request =
-                    tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream))
+                    tokio::time::timeout(Duration::from_secs(30), read_request(&mut stream))
                         .await
                         .unwrap();
                 recorded.lock().unwrap().push(request.clone());
@@ -226,7 +226,7 @@ impl Fixture {
             cmd.env("SystemRoot", root);
         }
         let output = tokio::time::timeout(
-            Duration::from_secs(8),
+            Duration::from_secs(30),
             cmd.spawn().unwrap().wait_with_output(),
         )
         .await

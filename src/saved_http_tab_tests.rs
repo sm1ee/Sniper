@@ -750,7 +750,7 @@ async fn saved_http_tab_rechecks_cas_after_operation_and_mutation_lock_waits() {
             let newer = session.workspace.replace_snapshot(newer).await;
             drop(mutation_guard);
             drop(operation_guard);
-            let (status, text) = tokio::time::timeout(Duration::from_secs(5), pending)
+            let (status, text) = tokio::time::timeout(Duration::from_secs(30), pending)
                 .await
                 .unwrap()
                 .unwrap();
@@ -804,7 +804,7 @@ async fn saved_http_tab_active_guard_is_checked_again_after_a_queued_session_swi
         );
         drop(guard);
         switching.await.unwrap();
-        let (status, text) = tokio::time::timeout(Duration::from_secs(5), pending)
+        let (status, text) = tokio::time::timeout(Duration::from_secs(30), pending)
             .await
             .unwrap()
             .unwrap();
@@ -836,7 +836,7 @@ async fn saved_http_tab_precommit_disk_failure_preserves_memory_revision_and_rea
     // there are, in either order: nothing and none here.
     let mut first = Vec::new();
     for _ in 0..2 {
-        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.chunk()).await;
+        let chunk = tokio::time::timeout(Duration::from_secs(30), stream.chunk()).await;
         first.extend(chunk.unwrap().unwrap().unwrap());
     }
     let first = String::from_utf8(first).unwrap();
@@ -888,7 +888,7 @@ async fn saved_http_tab_precommit_disk_failure_preserves_memory_revision_and_rea
         )
         .await;
     ack(status, &text);
-    let chunk = tokio::time::timeout(Duration::from_secs(5), stream.chunk())
+    let chunk = tokio::time::timeout(Duration::from_secs(30), stream.chunk())
         .await
         .unwrap()
         .unwrap()

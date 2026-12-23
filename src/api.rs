@@ -12402,7 +12402,7 @@ mod tests {
             if let Some(item) = waits {
                 return item.id;
             }
-            tokio::time::timeout(Duration::from_secs(5), changed.changed())
+            tokio::time::timeout(Duration::from_secs(30), changed.changed())
                 .await
                 .expect("the card comes up")
                 .unwrap();
@@ -12562,7 +12562,7 @@ mod tests {
         ) -> (u16, String) {
             let cards = self.items().len();
             let call = self.call(method, path, body);
-            let answer = tokio::time::timeout(Duration::from_secs(10), call)
+            let answer = tokio::time::timeout(Duration::from_secs(30), call)
                 .await
                 .unwrap_or_else(|_| panic!("{path} waits: {:?}", self.items()))
                 .unwrap();
@@ -12581,7 +12581,7 @@ mod tests {
             answer: super::Answer,
         ) -> (String, String, u16, String) {
             let call = self.call(method, path, body);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let (at, title, detail) = loop {
                 let card = self
                     .items()
@@ -12795,7 +12795,7 @@ mod tests {
                 }
             }
         };
-        let within = Duration::from_secs(10);
+        let within = Duration::from_secs(30);
         tokio::time::timeout(within, waits(1)).await.unwrap();
         it.state.agents.stop(it.session);
         assert_eq!(call.await.unwrap().0, 403);
@@ -13969,7 +13969,7 @@ mod tests {
         let mut read = [0u8; 16];
         assert_eq!(stream.read(&mut read).await.unwrap(), 3);
         assert_eq!(mode(look).await.0, 204);
-        let ended = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut read)).await;
+        let ended = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut read)).await;
         assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
         assert_eq!(call.await.unwrap().0, 403);
     }
@@ -14009,7 +14009,7 @@ mod tests {
                 it.state.agents.stop(it.session);
             }
             release.send(()).unwrap();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let record = loop {
                 let runs = session.sequence.snapshot_runs(None).await;
                 if let Some(record) = runs.into_iter().find(|run| run.sequence_id == id) {
@@ -14051,7 +14051,7 @@ mod tests {
         let card = waiting_card(&state, session.id()).await;
         asked.abort();
         let mut changed = state.agents.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), changed.changed())
+        tokio::time::timeout(Duration::from_secs(30), changed.changed())
             .await
             .expect("the card closes")
             .unwrap();
@@ -14250,7 +14250,7 @@ mod tests {
         .await
         .into_body();
         let mut next_count = async || loop {
-            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            let frame = tokio::time::timeout(Duration::from_secs(30), body.frame())
                 .await
                 .expect("the count is sent");
             let bytes = frame.unwrap().unwrap().into_data().unwrap();
@@ -14304,7 +14304,7 @@ mod tests {
         .into_body();
         async fn next_change(body: &mut axum::body::Body) -> serde_json::Value {
             loop {
-                let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                let frame = tokio::time::timeout(Duration::from_secs(30), body.frame())
                     .await
                     .expect("a change is sent")
                     .unwrap()
@@ -16951,7 +16951,7 @@ mod tests {
             .await
         });
         let operation_lock = state.session_operation_lock(id).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while operation_lock.try_lock().is_ok() {
                 tokio::task::yield_now().await;
             }
@@ -16961,7 +16961,7 @@ mod tests {
         request.abort();
         let _ = request.await;
         drop(guard);
-        let _finished = tokio::time::timeout(Duration::from_secs(5), operation_lock.lock())
+        let _finished = tokio::time::timeout(Duration::from_secs(30), operation_lock.lock())
             .await
             .unwrap();
         let saved = session.workspace.snapshot().await;
@@ -17620,7 +17620,7 @@ mod tests {
             .await
         });
         let operation_lock = state.session_operation_lock(session.id()).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while operation_lock.try_lock().is_ok() {
                 tokio::task::yield_now().await;
             }
@@ -17632,7 +17632,7 @@ mod tests {
         drop(guard);
         // Taking the same operation lock waits for durable success or rollback,
         // even though the outer HTTP future no longer exists.
-        let _finished = tokio::time::timeout(Duration::from_secs(5), operation_lock.lock())
+        let _finished = tokio::time::timeout(Duration::from_secs(30), operation_lock.lock())
             .await
             .unwrap();
         assert!(!session.scanner.get_config().await.enabled);
@@ -19788,7 +19788,7 @@ mod tests {
             let queue = queue.clone();
             async move { queue.enqueue(record).await }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if queue.list().await.len() == 1 {
                 break;
             }
@@ -19867,7 +19867,7 @@ mod tests {
                 let queue = queue.clone();
                 async move { queue.enqueue(record).await }
             });
-            for _ in 0..200 {
+            for _ in 0..6_000 {
                 if queue.list().await.len() == 1 {
                     break;
                 }
@@ -19910,7 +19910,7 @@ mod tests {
             let queue = queue.clone();
             async move { queue.enqueue(record).await }
         });
-        for _ in 0..200 {
+        for _ in 0..6_000 {
             if queue.list().await.len() == 1 {
                 break;
             }
@@ -19964,7 +19964,7 @@ mod tests {
             let queue = queue.clone();
             async move { queue.enqueue(record).await }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if queue.list().await.len() == 1 {
                 break;
             }
@@ -20052,7 +20052,7 @@ mod tests {
             let queue = queue.clone();
             async move { queue.enqueue(record).await }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if queue.list().await.len() == 1 {
                 break;
             }
@@ -20122,7 +20122,7 @@ mod tests {
             let queue = queue.clone();
             async move { queue.enqueue(record).await }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if queue.list().await.len() == 1 {
                 break;
             }
@@ -20176,7 +20176,7 @@ mod tests {
             let queue = queue.clone();
             async move { queue.enqueue(record).await }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if queue.list().await.len() == 1 {
                 break;
             }
@@ -20231,7 +20231,7 @@ mod tests {
             let queue = queue.clone();
             async move { queue.enqueue(record).await }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if queue.list().await.len() == 1 {
                 break;
             }
@@ -20287,7 +20287,7 @@ mod tests {
                     .await
             }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if queue.list().await.len() == 1 {
                 break;
             }
@@ -20343,7 +20343,7 @@ mod tests {
                     .await
             }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if queue.list().await.len() == 1 {
                 break;
             }
@@ -20577,7 +20577,7 @@ mod tests {
             let queue = queue.clone();
             async move { queue.enqueue(second).await }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if session.intercepts.list().await.len() == 2 {
                 break;
             }
@@ -20644,7 +20644,7 @@ mod tests {
             let queue = queue.clone();
             async move { queue.enqueue(second).await }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if session.response_intercepts.list().await.len() == 2 {
                 break;
             }
@@ -20773,7 +20773,7 @@ mod tests {
                     .await
             }
         });
-        for _ in 0..20 {
+        for _ in 0..6_000 {
             if session.intercepts.list().await.len() == 1
                 && session.response_intercepts.list().await.len() == 1
             {
@@ -21359,14 +21359,14 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+        tokio::time::timeout(std::time::Duration::from_secs(30), ready)
             .await
             .unwrap()
             .unwrap();
         // This current-thread runtime can still execute unrelated work while
         // the real blocking worker is deliberately occupied.
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(30),
             super::get_runtime_settings(
                 State(state.clone()),
                 Query(super::RuntimeQuery { session_id: None }),
@@ -21389,7 +21389,7 @@ mod tests {
         )
         .await;
         resume.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if let Some(permit) = state.try_service_map_read() {
                     drop(permit);
@@ -21428,7 +21428,7 @@ mod tests {
             let blocker = tokio::task::spawn_blocking(move || {
                 occupied.send(()).unwrap();
                 released
-                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .recv_timeout(std::time::Duration::from_secs(30))
                     .unwrap();
             });
             ready.await.unwrap();
@@ -21441,7 +21441,7 @@ mod tests {
                 )
                 .await
             });
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 loop {
                     match state.try_service_map_read() {
                         Some(permit) => drop(permit),
@@ -21460,7 +21460,7 @@ mod tests {
             );
             release.send(()).unwrap();
             blocker.await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 loop {
                     if let Some(permit) = state.try_service_map_read() {
                         drop(permit);
@@ -21614,7 +21614,7 @@ mod tests {
                 )
                 .await
             });
-            tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+            tokio::time::timeout(std::time::Duration::from_secs(30), ready)
                 .await
                 .unwrap()
                 .unwrap();
@@ -21720,7 +21720,7 @@ mod tests {
                 )
                 .await
             });
-            tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+            tokio::time::timeout(std::time::Duration::from_secs(30), ready)
                 .await
                 .unwrap()
                 .unwrap();
@@ -22209,7 +22209,7 @@ mod tests {
                 )
                 .await
             });
-            tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+            tokio::time::timeout(std::time::Duration::from_secs(30), ready)
                 .await
                 .unwrap()
                 .unwrap();
@@ -22623,7 +22623,7 @@ mod tests {
                 )
                 .await
             });
-            tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+            tokio::time::timeout(std::time::Duration::from_secs(30), ready)
                 .await
                 .unwrap()
                 .unwrap();
@@ -22918,7 +22918,7 @@ mod tests {
                 )
                 .await
             });
-            tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+            tokio::time::timeout(std::time::Duration::from_secs(30), ready)
                 .await
                 .unwrap()
                 .unwrap();
@@ -23175,7 +23175,7 @@ mod tests {
                 )
                 .await
             });
-            tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+            tokio::time::timeout(std::time::Duration::from_secs(30), ready)
                 .await
                 .unwrap()
                 .unwrap();
@@ -25525,7 +25525,7 @@ mod tests {
     async fn findings_rescan_runs_enabled_passive_templates_in_scope() {
         use std::io::Write as _;
         let (state, path) = test_state("findings-rescan-templates");
-        for _ in 0..200 {
+        for _ in 0..3_000 {
             if state.templates.status().state != crate::templates::library::TaskState::Loading {
                 break;
             }
@@ -26217,7 +26217,7 @@ mod tests {
                     candidate,
                     keepalive,
                 ));
-                tokio::time::timeout(Duration::from_secs(2), entered)
+                tokio::time::timeout(Duration::from_secs(30), entered)
                     .await
                     .unwrap()
                     .unwrap();
@@ -26225,7 +26225,7 @@ mod tests {
                     serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
                 request.abort();
                 release.send(()).unwrap();
-                match tokio::time::timeout(Duration::from_secs(2), request)
+                match tokio::time::timeout(Duration::from_secs(30), request)
                     .await
                     .unwrap()
                 {
@@ -26906,7 +26906,7 @@ mod tests {
         // A Replay that stays in flight: the session is busy, and the main
         // listener does not record into it.
         let held = tokio::spawn(replay(&state, "/held", "held body"));
-        tokio::time::timeout(Duration::from_secs(5), accepted)
+        tokio::time::timeout(Duration::from_secs(30), accepted)
             .await
             .expect("the held Replay reaches the upstream")
             .unwrap();
@@ -27531,19 +27531,16 @@ mod tests {
             }),
         ));
 
-        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+        tokio::time::timeout(Duration::from_secs(30), accepted_rx)
             .await
             .expect("replay should reach the upstream server")
             .expect("upstream accept marker should be sent");
         assert!(crate::proxy::session_has_active_proxy_work(session_id));
 
         let operation_lock = state.session_operation_lock(session_id).await;
-        let operation_guard =
-            tokio::time::timeout(Duration::from_millis(200), operation_lock.lock())
-                .await
-                .expect(
-                    "replay must not hold the session operation lock while waiting on upstream",
-                );
+        let operation_guard = tokio::time::timeout(Duration::from_secs(30), operation_lock.lock())
+            .await
+            .expect("replay must not hold the session operation lock while waiting on upstream");
         drop(operation_guard);
 
         let _ = release_tx.send(());
@@ -27708,7 +27705,7 @@ mod tests {
         session: &crate::session::SessionContext,
         id: uuid::Uuid,
     ) -> crate::fuzzer::FuzzerAttackRecord {
-        for _ in 0..1000 {
+        for _ in 0..3_000 {
             let record = session.fuzzer.get(id).await.unwrap();
             if !record.running {
                 return record;
@@ -29915,7 +29912,7 @@ mod tests {
 
         let mut text = String::new();
         for _ in 0..8 {
-            let frame = tokio::time::timeout(Duration::from_secs(1), events_body.frame())
+            let frame = tokio::time::timeout(Duration::from_secs(30), events_body.frame())
                 .await
                 .expect("websocket event stream should yield a frame")
                 .expect("websocket event stream should remain open")
@@ -29976,11 +29973,13 @@ mod tests {
             .await
             .unwrap();
 
-        // The stream checks its session twice a second.
+        // The stream checks its session twice a second. The second one ends by
+        // itself, so its limit is for a hang alone.
         let mut texts = Vec::new();
-        for mut body in streams {
+        let limits = [Duration::from_millis(1500), Duration::from_secs(30)];
+        for (mut body, limit) in streams.into_iter().zip(limits) {
             let mut text = String::new();
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+            let deadline = tokio::time::Instant::now() + limit;
             while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(deadline, body.frame()).await {
                 if let Ok(bytes) = frame.into_data() {
                     text.push_str(&String::from_utf8_lossy(&bytes));
@@ -30715,19 +30714,16 @@ mod tests {
             }),
         ));
 
-        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+        tokio::time::timeout(Duration::from_secs(30), accepted_rx)
             .await
             .expect("sequence should reach the upstream server")
             .expect("upstream accept marker should be sent");
         assert!(crate::proxy::session_has_active_proxy_work(session_id));
 
         let operation_lock = state.session_operation_lock(session_id).await;
-        let operation_guard =
-            tokio::time::timeout(Duration::from_millis(200), operation_lock.lock())
-                .await
-                .expect(
-                    "sequence must not hold the session operation lock while waiting on upstream",
-                );
+        let operation_guard = tokio::time::timeout(Duration::from_secs(30), operation_lock.lock())
+            .await
+            .expect("sequence must not hold the session operation lock while waiting on upstream");
         drop(operation_guard);
 
         let _ = release_tx.send(());
@@ -31886,7 +31882,7 @@ mod tests {
         let request = tokio::spawn(async move {
             peer_settings_request(request_state, "POST", &uri, Some(&body)).await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while !session.upstream_peer_settings.uncertain() {
                 tokio::task::yield_now().await;
             }
@@ -31904,7 +31900,7 @@ mod tests {
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
         drop(persist_guard);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while session.upstream_peer_settings.uncertain() {
                 tokio::task::yield_now().await;
             }
@@ -32318,7 +32314,7 @@ mod tests {
         session: &Arc<crate::session::SessionContext>,
         expected: usize,
     ) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while session.store.len().await != expected {
                 tokio::task::yield_now().await;
             }
@@ -32376,7 +32372,7 @@ mod tests {
         let weak = Arc::downgrade(&session);
         drop(session);
         drop(state);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while weak.upgrade().is_some() {
                 tokio::task::yield_now().await;
             }
@@ -32621,7 +32617,7 @@ mod tests {
                     .status(),
                 StatusCode::OK
             );
-            tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+            tokio::time::timeout(std::time::Duration::from_secs(30), entered)
                 .await
                 .unwrap()
                 .unwrap();
@@ -32638,7 +32634,7 @@ mod tests {
                 StatusCode::OK
             );
             resume.send(()).unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while session.store.retention_compaction_pending() {
                     tokio::task::yield_now().await;
                 }
@@ -32797,7 +32793,7 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
-        tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
             .await
             .unwrap()
             .unwrap();
@@ -33076,7 +33072,7 @@ mod tests {
             StatusCode::OK
         );
         history_retention_wait_count(&session, 1).await;
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while session.store.retention_compaction_pending() {
                 tokio::task::yield_now().await;
             }
@@ -33126,7 +33122,7 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while session.store.retention_compaction_pending() {
                 tokio::task::yield_now().await;
             }

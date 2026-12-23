@@ -2693,7 +2693,7 @@ mod tests {
             })
             .unwrap(),
         );
-        for _ in 0..200 {
+        for _ in 0..3_000 {
             if state.templates.status().state != super::super::library::TaskState::Loading {
                 break;
             }
@@ -2725,7 +2725,7 @@ mod tests {
     }
 
     async fn finished(state: &Arc<AppState>, id: Uuid) -> ScanJob {
-        for _ in 0..500 {
+        for _ in 0..1_500 {
             let job = state
                 .session()
                 .await
@@ -3253,7 +3253,7 @@ mod tests {
 
     /// The auto jobs once nothing waits or runs.
     async fn auto_settled(session: &SessionContext) -> Vec<ScanJob> {
-        for _ in 0..1_000 {
+        for _ in 0..3_000 {
             let snapshot = session.template_scans.snapshot();
             if snapshot.auto.queued.is_empty()
                 && snapshot.jobs.iter().all(|job| job.status != "running")
@@ -3266,7 +3266,7 @@ mod tests {
     }
 
     async fn wait_for(what: &str, check: impl Fn() -> bool) {
-        for _ in 0..1_000 {
+        for _ in 0..3_000 {
             if check() {
                 return;
             }
@@ -4125,7 +4125,7 @@ mod tests {
         .unwrap()
         .0;
         let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
-        let correlation = tokio::time::timeout(Duration::from_secs(2), async {
+        let correlation = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let answered = session
                     .template_scans
@@ -4165,7 +4165,7 @@ mod tests {
                 listing: None,
             })
             .await;
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if session.template_scans.stores_started.load(Ordering::SeqCst) > 0 {
                     break;
@@ -4658,7 +4658,7 @@ mod tests {
         let (_cancel, cancelled) = watch::channel(false);
         let worker = Arc::clone(&run);
         let task = tokio::spawn(async move { worker.template_on_target(0, 0, cancelled).await });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while run.sent.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -4675,7 +4675,7 @@ mod tests {
             .await
             .unwrap();
         drop(slot);
-        tokio::time::timeout(Duration::from_secs(2), task)
+        tokio::time::timeout(Duration::from_secs(30), task)
             .await
             .expect("the scoped-out request did not finish")
             .unwrap();
@@ -4749,7 +4749,7 @@ mod tests {
         let (_cancel, cancelled) = watch::channel(false);
         let worker = Arc::clone(&run);
         let task = tokio::spawn(async move { worker.template_on_target(0, 0, cancelled).await });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while run.sent.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -4772,7 +4772,7 @@ mod tests {
                 .unwrap();
         }
         drop(slot);
-        tokio::time::timeout(Duration::from_secs(2), task)
+        tokio::time::timeout(Duration::from_secs(30), task)
             .await
             .expect("the removed host request did not finish")
             .unwrap();
@@ -4849,7 +4849,7 @@ mod tests {
         };
         // Let the initial debounced checkpoint finish while the first
         // request is held, so it cannot incidentally save later progress.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if read().is_some_and(|saved| {
                     saved
@@ -4865,7 +4865,7 @@ mod tests {
         .await
         .expect("the initial job checkpoint was not written");
         first.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), at_second.wait_for(|seen| *seen))
+        tokio::time::timeout(Duration::from_secs(30), at_second.wait_for(|seen| *seen))
             .await
             .expect("the second local request did not arrive")
             .unwrap();
@@ -4883,7 +4883,7 @@ mod tests {
             0,
             "matched-only history must not incidentally persist the job"
         );
-        let saved = tokio::time::timeout(Duration::from_secs(3), async {
+        let saved = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(snapshot) = read() {
                     if snapshot
@@ -4946,7 +4946,7 @@ mod tests {
         .0;
         let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
         if oast {
-            let correlation = tokio::time::timeout(Duration::from_secs(2), async {
+            let correlation = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     if let Some(value) = log.lock().unwrap().iter().find_map(|seen| {
                         seen.header
@@ -4975,7 +4975,7 @@ mod tests {
                 })
                 .await;
         }
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while session.template_scans.stores_started.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -4990,7 +4990,7 @@ mod tests {
             .update(id, |job| job.warn("storage checkpoint boundary".into()));
         session.schedule_state_persist();
         let file = session.storage_dir().join("state.json");
-        let before_storage = tokio::time::timeout(Duration::from_secs(3), async {
+        let before_storage = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let saved = std::fs::read(&file)
                     .ok()
@@ -5157,7 +5157,7 @@ mod tests {
         .unwrap()
         .0;
         let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             if !log.lock().unwrap().is_empty() {
                 break;
             }

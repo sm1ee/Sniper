@@ -150,7 +150,7 @@ async fn mitm_connect_tls_failure_after_200_records_connect_success_status() {
     stream.shutdown().await.unwrap();
 
     let mut ignored = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut ignored)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut ignored)).await;
     let session = state.session().await;
     let record = wait_for_record(
         &session.store,
@@ -453,7 +453,7 @@ async fn tls_that_carries_no_http_is_relayed_to_its_server() {
         for (say, hear) in [(&b""[..], greeting), (words, words)] {
             tls.write_all(say).await.unwrap();
             let mut heard = vec![0; hear.len()];
-            tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut heard))
+            tokio::time::timeout(Duration::from_secs(30), tls.read_exact(&mut heard))
                 .await
                 .unwrap_or_else(|_| panic!("{what}: nothing came"))
                 .unwrap_or_else(|error| panic!("{what}: {error}"));
@@ -486,7 +486,7 @@ async fn wait_for_record(
 ) -> TransactionSummary {
     // Socket completion can precede the journal acknowledgement that publishes
     // a record. Wait for the observable record instead of assuming disk timing.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let records = store.list(&ListFilters::default()).await;
             if let Some(record) = records.into_iter().find(&predicate) {
@@ -656,7 +656,7 @@ async fn the_hosts_that_were_not_read_are_told_with_why() {
     let name = |host: &str| ServerName::try_from(host.to_string()).unwrap();
     // What the list says of a host, once it says `connections` of it.
     let told = async |host: &str, connections: usize| {
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             let list = session.store.unread_hosts(&[]).await.hosts;
             let found = list.into_iter().find(|row| row.host == host);
             if found.as_ref().map_or(0, |row| row.connections) == connections {

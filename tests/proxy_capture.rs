@@ -164,7 +164,8 @@ async fn proxy_streams_open_upstream_response_before_eof() {
             )
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Longer than any wait below: what comes, comes before the end.
+        tokio::time::sleep(Duration::from_secs(60)).await;
     });
 
     let config = AppConfig {
@@ -194,7 +195,7 @@ async fn proxy_streams_open_upstream_response_before_eof() {
 
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 128];
-    tokio::time::timeout(Duration::from_millis(500), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let read = stream.read(&mut chunk).await.unwrap();
             assert!(read > 0, "proxy closed before streaming body");
@@ -209,7 +210,7 @@ async fn proxy_streams_open_upstream_response_before_eof() {
 
     drop(stream);
     let session = state.session().await;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let records = session.store.snapshot(Some(10)).await;
             if let Some(record) = records.iter().find(|record| record.path == "/stream") {
@@ -297,7 +298,7 @@ async fn an_empty_response_is_not_listed_as_a_client_that_left() {
         assert!(received.to_ascii_lowercase().contains("content-length: 0"));
     }
     let session = state.session().await;
-    let notes = tokio::time::timeout(Duration::from_secs(5), async {
+    let notes = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let records = session.store.snapshot(Some(100)).await;
             let notes: Vec<_> = records.iter().flat_map(|record| &record.notes).collect();
@@ -383,7 +384,7 @@ async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
 
         let session = state.session().await;
         let mut entries = Vec::new();
-        for _ in 0..50 {
+        for _ in 0..1_500 {
             entries = session.event_log.list(None).await;
             entries.retain(|entry| entry.title == "Request not read");
             if entries.len() > usize::from(tunnel) {
@@ -422,7 +423,7 @@ async fn flush_pending_persists_waits_for_streaming_body_pump_store() {
             .unwrap();
         // Held open well past the read below: the flush has to find the body
         // still streaming, and a slow runner must not turn that into an EOF.
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
     });
 
     let config = AppConfig {
@@ -450,7 +451,7 @@ async fn flush_pending_persists_waits_for_streaming_body_pump_store() {
 
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 128];
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let read = stream.read(&mut chunk).await.unwrap();
             assert!(read > 0, "proxy closed before streaming body");
@@ -578,7 +579,7 @@ async fn response_intercept_drop_records_synthetic_response_version() {
     });
 
     let mut held = None;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let pending = session.response_intercepts.list().await;
             if let Some(item) = pending.first() {
@@ -603,7 +604,7 @@ async fn response_intercept_drop_records_synthetic_response_version() {
     assert_eq!(queued["message"], format!("GET {place} answered 200"));
     assert_eq!(queued["about"]["id"], held.unwrap().to_string());
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let records = session.store.snapshot(Some(10)).await;
             if let Some(record) = records
@@ -1195,7 +1196,7 @@ async fn start_proxy(
 
 /// The newest event with this title, as the API gives it.
 async fn logged(session: &sniper::session::SessionContext, title: &str) -> serde_json::Value {
-    for _ in 0..100 {
+    for _ in 0..1_500 {
         let events = session.event_log.list(None).await;
         if let Some(event) = events.iter().find(|event| event.title == title) {
             return serde_json::to_value(event).unwrap();
@@ -1247,7 +1248,7 @@ async fn an_event_of_a_failed_request_leads_to_its_row() {
         assert_eq!(about["screen"], "history", "{title}");
         let id = about["id"].as_str().expect("a row").parse().unwrap();
         let mut row = None;
-        for _ in 0..100 {
+        for _ in 0..1_500 {
             row = session.store.get(id).await;
             if row.is_some() {
                 break;
@@ -1327,7 +1328,7 @@ async fn a_client_gets_all_that_came_of_an_answer_that_was_cut_off() {
                 let mut stream = send_through(proxy, plain_get(address, "/broken")).await;
                 let mut answer = Vec::new();
                 let read = stream.read_to_end(&mut answer);
-                let _ = tokio::time::timeout(Duration::from_secs(10), read)
+                let _ = tokio::time::timeout(Duration::from_secs(30), read)
                     .await
                     .expect("the connection ends");
                 String::from_utf8_lossy(&answer).into_owned()
@@ -1387,7 +1388,7 @@ async fn open_tunnel(proxy: std::net::SocketAddr, target: std::net::SocketAddr) 
 
 async fn read_exactly(stream: &mut TcpStream, length: usize) -> Vec<u8> {
     let mut bytes = vec![0; length];
-    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut bytes))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut bytes))
         .await
         .expect("the reply arrives")
         .unwrap();
@@ -1399,7 +1400,7 @@ async fn ended_tcp_record(
     source: sniper::tcp_capture::TcpSource,
 ) -> sniper::tcp_capture::TcpConnection {
     let session = state.session().await;
-    for _ in 0..400 {
+    for _ in 0..1_200 {
         for record in session.tcp_capture.summaries().await {
             if record.source == source && record.ended_at.is_some() {
                 return session
@@ -1497,7 +1498,7 @@ async fn a_server_that_greets_late_through_connect_is_still_relayed() {
     let mut tunnel = open_tunnel(proxy, target).await;
 
     let mut greeting = vec![0; 28];
-    tokio::time::timeout(Duration::from_secs(9), tunnel.read_exact(&mut greeting))
+    tokio::time::timeout(Duration::from_secs(30), tunnel.read_exact(&mut greeting))
         .await
         .expect("the late greeting comes through")
         .unwrap();
@@ -1523,7 +1524,7 @@ async fn plain_http_through_connect_is_recorded_as_http() {
         .await
         .unwrap();
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), tunnel.read_to_end(&mut response))
+    tokio::time::timeout(Duration::from_secs(30), tunnel.read_to_end(&mut response))
         .await
         .unwrap()
         .unwrap();
@@ -1535,7 +1536,7 @@ async fn plain_http_through_connect_is_recorded_as_http() {
 
     let session = state.session().await;
     let mut found = None;
-    for _ in 0..200 {
+    for _ in 0..1_200 {
         found = session
             .store
             .snapshot(Some(10))
@@ -1659,7 +1660,7 @@ async fn read_head(stream: &mut TcpStream) -> String {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         head.push(
-            tokio::time::timeout(Duration::from_secs(5), stream.read_u8())
+            tokio::time::timeout(Duration::from_secs(30), stream.read_u8())
                 .await
                 .expect("the answer arrives")
                 .unwrap(),
@@ -1855,7 +1856,7 @@ async fn a_websocket_with_much_data_both_ways_does_not_hang() {
         }
     });
     for index in 0..5u8 {
-        let echo = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        let echo = tokio::time::timeout(Duration::from_secs(30), stream.next())
             .await
             .expect("the relay goes on")
             .unwrap()
@@ -1909,7 +1910,7 @@ async fn a_websocket_does_not_rewrite_the_saved_traffic() {
     );
     socket.close(None).await.unwrap();
     let mut closed = false;
-    for _ in 0..400 {
+    for _ in 0..1_200 {
         let list = session.websockets.list(None).await;
         closed = list.first().is_some_and(|item| item.closed_at.is_some());
         if closed {
@@ -1951,10 +1952,10 @@ async fn a_websocket_does_not_rewrite_the_saved_traffic() {
     handle.abort();
 }
 
-/// Reads until the response holds `text`, or five seconds.
+/// Reads until the response holds `text`, or 30 seconds.
 async fn read_until(stream: &mut TcpStream, text: &str) -> String {
     let mut read = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
         let mut buffer = [0; 4096];
         while !String::from_utf8_lossy(&read).contains(text) {
             match stream.read(&mut buffer).await {
@@ -1989,7 +1990,7 @@ fn replace_rule(scope: &str, target: &str, search: &str, replace: &str) -> serde
 async fn rows(state: &Arc<AppState>, count: usize) -> Vec<sniper::model::TransactionRecord> {
     let session = state.session().await;
     let mut listed = Vec::new();
-    for _ in 0..200 {
+    for _ in 0..1_500 {
         listed = session.store.list(&ListFilters::default()).await;
         if listed.len() >= count {
             break;
@@ -2023,7 +2024,7 @@ async fn a_replace_rule_leaves_event_streams_and_large_downloads_flowing() {
                 let answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nX-Policy: strict\r\n{head}\r\n\r\n{body}");
                 let _ = socket.write_all(answer.as_bytes()).await;
                 // The rest does not come: whoever waits for the end waits.
-                tokio::time::sleep(Duration::from_secs(20)).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
             });
         }
     });
@@ -2118,7 +2119,7 @@ async fn intercept_passes_on_what_it_cannot_hold_and_says_so() {
                     let _ = socket.shutdown().await;
                 }
                 // The rest does not come: whoever waits for the end waits.
-                tokio::time::sleep(Duration::from_secs(20)).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
             });
         }
     });

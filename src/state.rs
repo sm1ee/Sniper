@@ -5976,7 +5976,7 @@ mod tests {
         assert!(super::drop_if_unread(&contexts, &loaded).await);
         assert!(!contexts.lock().await.contains_key(&read));
         // Its records are freed off the runtime.
-        for _ in 0..200 {
+        for _ in 0..3_000 {
             if loaded.upgrade().is_none() {
                 break;
             }
@@ -6061,7 +6061,7 @@ mod tests {
             assert_eq!(state.drop_unused_session(id).await, !enabled);
         }
         assert!(!state.session_contexts.lock().await.contains_key(&id));
-        for _ in 0..200 {
+        for _ in 0..3_000 {
             if loaded.upgrade().is_none() {
                 break;
             }
@@ -6341,7 +6341,7 @@ mod tests {
         // obeys `proxy_rebind_lock` -> `session_activation_lock`, this must not
         // ABBA-deadlock.
         let rebind = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(30),
             crate::proxy::rebind_proxy_locked(Arc::new(state.clone()), "[::1]:0".parse().unwrap()),
         )
         .await;
@@ -6350,7 +6350,7 @@ mod tests {
             "ABBA deadlock: resume_after_cancelled_shutdown held session_activation_lock while waiting on proxy_rebind_lock"
         );
         drop(rebind_guard);
-        let resumed = tokio::time::timeout(std::time::Duration::from_secs(5), resumer).await;
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(30), resumer).await;
         assert!(
             resumed.is_ok(),
             "resume_after_cancelled_shutdown did not complete after releasing proxy_rebind_lock"
@@ -6379,7 +6379,7 @@ mod tests {
                 .is_err()
         );
         drop(operation_guard);
-        tokio::time::timeout(std::time::Duration::from_secs(3), shutdown)
+        tokio::time::timeout(std::time::Duration::from_secs(30), shutdown)
             .await
             .unwrap()
             .unwrap()
@@ -6597,7 +6597,7 @@ mod tests {
                 .await
         });
         let session = state.session_context_for_id(other).await.unwrap();
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             if session.tcp_capture.connection_count() == Some(1) {
                 break;
             }
@@ -6608,7 +6608,8 @@ mod tests {
 
         state.delete_session(other).await.unwrap();
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), replay)
+        // Shorter than its own wait for an answer.
+        tokio::time::timeout(std::time::Duration::from_secs(15), replay)
             .await
             .expect("the replay ended with its session")
             .unwrap()

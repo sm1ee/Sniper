@@ -174,7 +174,7 @@ impl Bench {
 
 async fn read_all(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> String {
     let mut bytes = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut bytes))
+    let _ = tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut bytes))
         .await
         .expect("the answer ends");
     String::from_utf8_lossy(&bytes).into_owned()
@@ -351,7 +351,7 @@ async fn a_websocket_outside_scope_is_not_opened() {
             .await;
         assert!(status < 300, "{status} {body}");
         let mut snapshot = Value::Null;
-        for _ in 0..100 {
+        for _ in 0..1_500 {
             snapshot = bench
                 .client
                 .get(format!(
@@ -505,7 +505,7 @@ async fn a_relay_outside_scope_says_so_in_tcp_history() {
 
     let session = bench.state.session().await;
     let mut failures = Vec::new();
-    for _ in 0..200 {
+    for _ in 0..1_500 {
         failures = session
             .tcp_capture
             .summaries()

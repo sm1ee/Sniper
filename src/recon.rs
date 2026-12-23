@@ -1755,7 +1755,7 @@ mod tests {
             task,
         });
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), store.stop(Some(id)))
+            tokio::time::timeout(Duration::from_secs(30), store.stop(Some(id)))
                 .await
                 .unwrap()
         );
@@ -1813,7 +1813,7 @@ mod tests {
         ));
         *session.recon.running.lock().unwrap() = Some(RunningJob { id, cancel, task });
         let source_status = || session.recon.snapshot().jobs[0].sources[0].status.clone();
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             if source_status() == "running" {
                 break;
             }
@@ -1822,7 +1822,7 @@ mod tests {
         assert_eq!(source_status(), "running");
         // Polled once: the worker is cut off, and the stop is left waiting.
         assert!(session.recon.stop(Some(id)).now_or_never().is_none());
-        for _ in 0..100 {
+        for _ in 0..3_000 {
             if !session.recon.is_running() {
                 break;
             }
@@ -1974,7 +1974,7 @@ mod tests {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(30))
             .build()
             .unwrap();
         let report = crawl(
@@ -2258,7 +2258,7 @@ mod tests {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(30))
             .build()
             .unwrap();
         let report = crawl(
@@ -2288,7 +2288,7 @@ mod tests {
     fn decode_test_control() -> ReconDecodeControl {
         ReconDecodeControl {
             cancelled: Arc::new(AtomicBool::new(false)),
-            deadline: Instant::now() + Duration::from_secs(5),
+            deadline: Instant::now() + Duration::from_secs(30),
         }
     }
 
@@ -2440,23 +2440,24 @@ mod tests {
             let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
             let published = Arc::new(AtomicBool::new(false));
             let late_publication = published.clone();
+            // Only one of the two is to see the worker's own limit run out.
+            let limit = Duration::from_secs(if timed_out { 2 } else { 30 });
             let task = tokio::spawn(async move {
-                let result =
-                    dispatch_recon_decode(worker_permits, Duration::from_secs(2), move |control| {
-                        ready_tx.send(()).unwrap();
-                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                        let checked = control.check();
-                        observed_tx.send(checked).unwrap();
-                        checked?;
-                        Ok(vec![1])
-                    })
-                    .await;
+                let result = dispatch_recon_decode(worker_permits, limit, move |control| {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                    let checked = control.check();
+                    observed_tx.send(checked).unwrap();
+                    checked?;
+                    Ok(vec![1])
+                })
+                .await;
                 if result.is_ok() {
                     late_publication.store(true, Ordering::Release);
                 }
                 result
             });
-            tokio::time::timeout(Duration::from_secs(1), ready_rx)
+            tokio::time::timeout(Duration::from_secs(30), ready_rx)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2471,7 +2472,7 @@ mod tests {
             release_tx.send(()).unwrap();
             assert_eq!(observed_rx.await.unwrap(), Err(ReconDecodeError::Cancelled));
             let permit =
-                tokio::time::timeout(Duration::from_secs(2), permits.clone().acquire_owned())
+                tokio::time::timeout(Duration::from_secs(30), permits.clone().acquire_owned())
                     .await
                     .unwrap()
                     .unwrap();
@@ -2493,7 +2494,7 @@ mod tests {
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let occupied = tokio::task::spawn_blocking(move || {
                 ready_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             });
             ready_rx.await.unwrap();
             let permits = Arc::new(tokio::sync::Semaphore::new(1));
@@ -2501,13 +2502,13 @@ mod tests {
             let observed = started.clone();
             let task = tokio::spawn(dispatch_recon_decode(
                 permits.clone(),
-                Duration::from_secs(2),
+                Duration::from_secs(30),
                 move |_| {
                     observed.store(true, Ordering::Release);
                     Ok(vec![])
                 },
             ));
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while permits.available_permits() != 0 {
                     tokio::task::yield_now().await;
                 }
@@ -2519,7 +2520,7 @@ mod tests {
             release_tx.send(()).unwrap();
             occupied.await.unwrap();
             let permit =
-                tokio::time::timeout(Duration::from_secs(2), permits.clone().acquire_owned())
+                tokio::time::timeout(Duration::from_secs(30), permits.clone().acquire_owned())
                     .await
                     .unwrap()
                     .unwrap();
@@ -2562,7 +2563,7 @@ mod tests {
         let response = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(30))
             .build()
             .unwrap()
             .get(format!("http://{address}/"))
@@ -2608,7 +2609,7 @@ mod tests {
             });
             let response = reqwest::Client::builder()
                 .no_proxy()
-                .timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(30))
                 .build()
                 .unwrap()
                 .get(format!("http://{address}/"))
@@ -2617,8 +2618,7 @@ mod tests {
                 .unwrap();
             // Headers are received. A 205 additionally has one byte available,
             // proving it is nonempty, while the remaining body stays held.
-            let result =
-                tokio::time::timeout(Duration::from_millis(300), read_body(response)).await;
+            let result = tokio::time::timeout(Duration::from_secs(30), read_body(response)).await;
             release_tx.send(()).unwrap();
             server.await.unwrap();
             assert_eq!(
@@ -2867,7 +2867,7 @@ mod tests {
         let scope = validate(&request).unwrap();
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(30))
             .build()
             .unwrap();
         let report = crawl(
@@ -3057,7 +3057,7 @@ mod tests {
         let switch_state = state.clone();
         let switching = tokio::spawn(async move { switch_state.activate_session(second.id).await });
         drop(held);
-        let job = tokio::time::timeout(Duration::from_secs(5), starting)
+        let job = tokio::time::timeout(Duration::from_secs(30), starting)
             .await
             .unwrap()
             .unwrap()
@@ -3072,14 +3072,14 @@ mod tests {
             }),
         );
         // Whether it was still running is a race; only finishing matters here.
-        let stop_result = tokio::time::timeout(Duration::from_secs(5), stopping)
+        let stop_result = tokio::time::timeout(Duration::from_secs(30), stopping)
             .await
             .unwrap();
         assert!(
             stop_result.is_ok() || matches!(stop_result, Err((StatusCode::NOT_FOUND, _))),
             "unexpected stop result: {stop_result:?}"
         );
-        tokio::time::timeout(Duration::from_secs(5), switching)
+        tokio::time::timeout(Duration::from_secs(30), switching)
             .await
             .unwrap()
             .unwrap()

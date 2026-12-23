@@ -757,7 +757,7 @@ mod tests {
 
     /// The paths a session recorded, once it holds `count` of them.
     async fn recorded(session: &SessionContext, count: usize) -> Vec<String> {
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             let list = session.store.list(&ListFilters::default()).await;
             if list.len() >= count {
                 let mut paths: Vec<_> = list.into_iter().map(|record| record.path).collect();
@@ -805,7 +805,7 @@ mod tests {
             return false;
         }
         let mut back = vec![0; bytes.len()];
-        let read = tokio::time::timeout(Duration::from_secs(5), tunnel.read_exact(&mut back));
+        let read = tokio::time::timeout(Duration::from_secs(30), tunnel.read_exact(&mut back));
         matches!(read.await, Ok(Ok(_))) && back == bytes
     }
 
@@ -1443,7 +1443,7 @@ mod tests {
             let _ = stream.read_to_end(&mut answer).await;
             answer
         });
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             if session.intercepts.held().await == 1 {
                 break;
             }
@@ -1494,7 +1494,7 @@ mod tests {
             let mut answer = Vec::new();
             let _ = stream.read_to_end(&mut answer).await;
         });
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             if session.intercepts.held().await == 1 {
                 break;
             }
@@ -1514,7 +1514,7 @@ mod tests {
         // A delete waits for the close to finish, and then goes through.
         state.delete_session(agent).await.unwrap();
         assert_eq!(session.intercepts.held().await, 0);
-        tokio::time::timeout(Duration::from_secs(5), client)
+        tokio::time::timeout(Duration::from_secs(30), client)
             .await
             .expect("the held request's connection was cut")
             .unwrap();
@@ -1584,8 +1584,19 @@ mod tests {
         assert!(state.is_proxy_online());
         assert_eq!(recorded(&held, 1).await, ["/port"]);
 
-        // A port whose session was deleted meanwhile stays closed.
+        // A port whose session was deleted meanwhile stays closed. The work of
+        // a request ends a moment after its answer, and a delete refuses until
+        // then.
         state.stop_proxy_listeners().await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while crate::proxy::session_has_active_proxy_work(agent)
+                || crate::proxy::session_has_pending_persist(agent)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the request's work ends");
         state.delete_session(agent).await.unwrap();
         state.resume_after_cancelled_shutdown().await;
         assert!(TcpStream::connect(port).await.is_err());
@@ -2043,7 +2054,7 @@ mod tests {
         let mut client = TcpStream::connect(loopback(port)).await.unwrap();
         client.write_all(b"\x00held").await.unwrap();
         let mut held = None;
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             if let Some(connection) = session.tcp_capture.summaries().await.first() {
                 if let Some(item) = session
                     .tcp_capture
@@ -2083,7 +2094,7 @@ mod tests {
             .await
             .unwrap();
         let mut back = [0; 5];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut back))
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut back))
             .await
             .unwrap()
             .unwrap();
@@ -2307,7 +2318,7 @@ mod tests {
         tokio::task::yield_now().await;
         giving.abort();
         let _ = giving.await;
-        for _ in 0..200 {
+        for _ in 0..3_000 {
             if dir.join(NUMBERS_FILE).exists() {
                 break;
             }

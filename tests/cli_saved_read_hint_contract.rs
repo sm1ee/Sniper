@@ -55,7 +55,7 @@ impl Fixture {
         if let Some(root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", root);
         }
-        let output = tokio::time::timeout(Duration::from_secs(5), command.output())
+        let output = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
             .expect("metadata CLI timed out")
             .unwrap();

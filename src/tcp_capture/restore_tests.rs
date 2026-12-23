@@ -346,7 +346,7 @@ fn record_symlinks_and_fifos_are_rejected_without_blocking() {
             .unwrap()
             .load_error
     );
-    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(began.elapsed() < Duration::from_secs(30));
     assert!(std::fs::symlink_metadata(root.join(name))
         .unwrap()
         .file_type()

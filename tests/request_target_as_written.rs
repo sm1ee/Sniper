@@ -333,7 +333,7 @@ async fn an_attack_sends_its_payload_as_written() {
     )
     .await
     .unwrap();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         if seen.lock().unwrap().len() == TARGETS.len() {
             break;
         }
@@ -387,7 +387,7 @@ async fn through_proxy(proxy: SocketAddr, request: String) -> String {
     let mut stream = TcpStream::connect(proxy).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut answer = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut answer)).await;
     String::from_utf8_lossy(&answer).into_owned()
 }
 
@@ -425,7 +425,7 @@ async fn the_proxy_relays_the_target_as_written() {
             .unwrap();
         let mut answer = Vec::new();
         let _ =
-            tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
+            tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut answer)).await;
         let answer = String::from_utf8_lossy(&answer).into_owned();
         assert!(answer.starts_with("HTTP/1.1 200"), "{target}: {answer}");
     }
@@ -454,7 +454,7 @@ async fn an_edited_intercept_sends_the_target_as_written() {
             format!("GET http://{addr}/held HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
         ));
         let mut held = Vec::new();
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             held = session.intercepts.list().await;
             if !held.is_empty() {
                 break;
@@ -469,7 +469,7 @@ async fn an_edited_intercept_sends_the_target_as_written() {
             .forward(held.id, request, true)
             .await
             .unwrap();
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             let answers = session.response_intercepts.list().await;
             if let Some(answer) = answers.first() {
                 let held = session.response_intercepts.get(answer.id).await.unwrap();

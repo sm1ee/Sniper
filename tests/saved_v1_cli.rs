@@ -413,7 +413,7 @@ async fn saved_v1_cli_transport_loss_reports_unknown_without_retry() {
     });
     let operation_id = Uuid::new_v4();
     let (ok, result) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
         call(
             &dir,
             &api,

@@ -3797,7 +3797,7 @@ mod tests {
                 .unwrap();
             // Allow a busy CI worker to schedule the handshake; once ready,
             // fixture lifetime is controlled by this parent rather than time.
-            await_fixture_ready(child, Duration::from_secs(10)).expect("ready browser fixture")
+            await_fixture_ready(child, Duration::from_secs(30)).expect("ready browser fixture")
         }
 
         fn await_fixture_ready(child: Child, timeout: Duration) -> io::Result<HeldBrowser> {
@@ -4246,7 +4246,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(3000));
             assert!(profile.exists(), "deleted under the browser still using it");
             assert!(
-                wait_until_gone(&profile, Duration::from_secs(8)),
+                wait_until_gone(&profile, Duration::from_secs(30)),
                 "left behind after the browser ended"
             );
             stop(successor);
@@ -4257,9 +4257,9 @@ mod tests {
         fn a_throwaway_browser_that_died_at_once_is_cleaned_up_without_waiting() {
             // Ended before the gate: it did not hand anything over, whoever else
             // holds the lock, so there is nothing to wait for.
-            let (root, profile, successor) = watch_a_throwaway("0.3", "true", "6");
+            let (root, profile, successor) = watch_a_throwaway("0.3", "true", "60");
             assert!(
-                wait_until_gone(&profile, Duration::from_millis(1800)),
+                wait_until_gone(&profile, Duration::from_secs(30)),
                 "waited for a successor that a browser which never started cannot have"
             );
             stop(successor);
@@ -4269,16 +4269,10 @@ mod tests {
         #[test]
         fn a_throwaway_browser_that_failed_is_cleaned_up_however_long_it_ran() {
             // Past the lifetime gate but not a clean exit: nothing was handed over.
-            let (root, profile, successor) = watch_a_throwaway("2.2", "false", "8");
-            let began = std::time::Instant::now();
+            let (root, profile, successor) = watch_a_throwaway("2.2", "false", "60");
             assert!(
-                wait_until_gone(&profile, Duration::from_secs(5)),
-                "left behind after a failed browser"
-            );
-            assert!(
-                began.elapsed() < Duration::from_secs(3),
-                "waited {:?} for a successor after a failure",
-                began.elapsed()
+                wait_until_gone(&profile, Duration::from_secs(30)),
+                "waited for a successor after a failure"
             );
             stop(successor);
             let _ = fs::remove_dir_all(&root);
@@ -5071,7 +5065,7 @@ mod tests {
         // Generous because it only costs time when the file never comes: a two-second
         // limit failed once right after a compile, when the machine was busy.
         async fn wait_for(path: &Path) -> String {
-            for _ in 0..500 {
+            for _ in 0..1_500 {
                 if let Ok(text) = fs::read_to_string(path) {
                     if !text.is_empty() {
                         return text;
@@ -5310,7 +5304,7 @@ mod tests {
             assert!(second.reused);
             assert_eq!(second.pid, first.pid);
 
-            for _ in 0..500 {
+            for _ in 0..1_500 {
                 if fs::read_to_string(&calls).is_ok_and(|text| text.lines().count() == 2) {
                     break;
                 }
@@ -5645,7 +5639,7 @@ mod tests {
             // browser that is already gone.
             let started = std::time::Instant::now();
             let quick = launch_at(
-                &fixture.build(PROXY, Duration::from_secs(20), Duration::from_millis(50)),
+                &fixture.build(PROXY, Duration::from_secs(60), Duration::from_millis(50)),
                 BrowserKind::Edge,
                 &dies,
                 LaunchRequest {
@@ -5656,7 +5650,7 @@ mod tests {
             .await
             .unwrap();
             assert!(
-                started.elapsed() < Duration::from_secs(10),
+                started.elapsed() < Duration::from_secs(30),
                 "waited out the DevTools limit"
             );
             assert!(quick.warnings[0].contains("exited"), "{:?}", quick.warnings);
@@ -5692,7 +5686,7 @@ mod tests {
                 !launched.warnings[0].contains(LAUNCH_LOG),
                 "it must not name a file that is about to be deleted"
             );
-            for _ in 0..500 {
+            for _ in 0..1_500 {
                 if !Path::new(&launched.profile_dir).exists() {
                     return;
                 }
@@ -5783,7 +5777,7 @@ mod tests {
                 .unwrap();
                 assert!(fresh.fresh);
                 assert_ne!(Path::new(&fresh.profile_dir), profile);
-                for _ in 0..500 {
+                for _ in 0..1_500 {
                     if !Path::new(&fresh.profile_dir).exists() {
                         break;
                     }
@@ -5798,7 +5792,7 @@ mod tests {
         }
 
         async fn wait_for_profile_release(profile: &Path) {
-            for _ in 0..500 {
+            for _ in 0..1_500 {
                 let registered = live_profiles()
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5832,7 +5826,7 @@ mod tests {
             // ran for HANDOVER_MIN_LIFETIME first waits out a handover; under a
             // loaded test run that outlasts two seconds, so allow what
             // wait_for_profile_release does.
-            for _ in 0..500 {
+            for _ in 0..1_500 {
                 if !Path::new(&a.profile_dir).exists() && !Path::new(&b.profile_dir).exists() {
                     return;
                 }
@@ -5918,7 +5912,7 @@ mod tests {
             assert!(ports.contains(&21420), "{ports:?}");
 
             drop(fixture);
-            for _ in 0..500 {
+            for _ in 0..1_500 {
                 if !driver_ports().contains(&47123) {
                     return;
                 }

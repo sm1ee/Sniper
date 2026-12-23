@@ -61,7 +61,7 @@ impl MockApi {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 while !request.ends_with(b"\r\n\r\n") {
-                    let byte = tokio::time::timeout(Duration::from_secs(2), stream.read_u8())
+                    let byte = tokio::time::timeout(Duration::from_secs(30), stream.read_u8())
                         .await
                         .unwrap()
                         .unwrap();
@@ -164,7 +164,7 @@ impl MockApi {
         if let Some(system_root) = std::env::var_os("SystemRoot") {
             cli.env("SystemRoot", system_root);
         }
-        let output = tokio::time::timeout(Duration::from_secs(5), cli.output())
+        let output = tokio::time::timeout(Duration::from_secs(30), cli.output())
             .await
             .expect("metadata CLI timed out")
             .unwrap();
@@ -281,7 +281,7 @@ async fn local_discovery_failures_have_path_independent_recovery_guidance() {
         let (data, state) = mock.blocked_discovery_data(name);
         for call in [None, Some("session.list")] {
             let output = tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(30),
                 mock.discovery_command(&data, call, false).output(),
             )
             .await
@@ -318,7 +318,7 @@ async fn explicit_api_bypasses_local_discovery_failure_without_changing_state() 
     let (data, state) = mock.blocked_discovery_data("invalid");
     for call in [None, Some("session.list")] {
         let output = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             mock.discovery_command(&data, call, true).output(),
         )
         .await
@@ -351,7 +351,7 @@ async fn saved_reads_keep_their_existing_local_discovery_error_contract() {
     for name in ["plain", "invalid"] {
         let (data, state) = mock.blocked_discovery_data(name);
         let output = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             mock.discovery_command(&data, Some("saved.v1.session.list"), false)
                 .output(),
         )
@@ -399,7 +399,7 @@ async fn local_discovery_output_failure_does_not_reveal_source_paths() {
         ))
         .stderr(std::process::Stdio::piped());
         let output = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             cli.spawn().unwrap().wait_with_output(),
         )
         .await

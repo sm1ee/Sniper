@@ -203,7 +203,7 @@ impl MockApi {
             .args(["--output", "compact", "--api", &self.api])
             .args(args)
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+        let output = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
             .expect("fixture CLI timed out")
             .unwrap();

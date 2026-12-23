@@ -177,7 +177,7 @@ impl MockApi {
             .unwrap();
         // Keeping this writer open proves WebSocket rejection does not read stdin.
         let held_stdin = child.stdin.take();
-        let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
             .await
             .expect("metadata-only CLI waited for unavailable input")
             .unwrap();

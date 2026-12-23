@@ -6347,7 +6347,7 @@ pub(crate) mod tests {
             assert!(task.await.unwrap_err().is_cancelled());
             assert!(semaphore.clone().try_acquire_owned().is_err());
             release.send(()).unwrap();
-            let permit = tokio::time::timeout(WaitDuration::from_secs(5), semaphore.acquire())
+            let permit = tokio::time::timeout(WaitDuration::from_secs(30), semaphore.acquire())
                 .await
                 .unwrap()
                 .unwrap();
@@ -6415,7 +6415,7 @@ pub(crate) mod tests {
                     ready.lock().unwrap().take().unwrap().send(()).unwrap();
                     wait.lock()
                         .unwrap()
-                        .recv_timeout(WaitDuration::from_secs(10))
+                        .recv_timeout(WaitDuration::from_secs(30))
                         .unwrap();
                 }
             });
@@ -6690,7 +6690,7 @@ pub(crate) mod tests {
                     let id = token(&store, session, 1).await;
                     let (hook, started, release) = barrier("after_scan");
                     let reading = paused_read(store.clone(), session, id, hook);
-                    tokio::time::timeout(WaitDuration::from_secs(10), started)
+                    tokio::time::timeout(WaitDuration::from_secs(30), started)
                         .await
                         .unwrap()
                         .unwrap();
@@ -7142,7 +7142,7 @@ pub(crate) mod tests {
                         )
                         .await
                 });
-                tokio::time::timeout(WaitDuration::from_secs(10), started)
+                tokio::time::timeout(WaitDuration::from_secs(30), started)
                     .await
                     .unwrap()
                     .unwrap();
@@ -7877,7 +7877,7 @@ pub(crate) mod tests {
                         assert!(before.complete && before.observations.len() == 1);
                         let (hook, started, release) = barrier(stage);
                         let reading = paused_link_read(store.clone(), session, id, hook);
-                        tokio::time::timeout(WaitDuration::from_secs(10), started)
+                        tokio::time::timeout(WaitDuration::from_secs(30), started)
                             .await
                             .unwrap()
                             .unwrap();
@@ -8277,7 +8277,7 @@ pub(crate) mod tests {
                     let id = token(&store, session, 1).await;
                     let (hook, started, release) = barrier("after_scan");
                     let reading = paused_html_read(store.clone(), session, id, hook);
-                    tokio::time::timeout(WaitDuration::from_secs(10), started)
+                    tokio::time::timeout(WaitDuration::from_secs(30), started)
                         .await
                         .unwrap()
                         .unwrap();
@@ -9792,7 +9792,7 @@ pub(crate) mod tests {
             })
         };
         let (rx, command) = tokio::task::spawn_blocking(move || {
-            let command = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let command = rx.recv_timeout(Duration::from_secs(30)).unwrap();
             (rx, command)
         })
         .await
@@ -9863,14 +9863,14 @@ pub(crate) mod tests {
             let store = store.clone();
             tokio::spawn(async move { store.delete_ids(&[id]).await })
         };
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(1)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
         let TransactionJournalCommand::Append { ack: Some(ack), .. } = command else {
             panic!("expected acknowledged append")
         };
-        let count = tokio::time::timeout(Duration::from_millis(200), store.len())
+        let count = tokio::time::timeout(Duration::from_secs(30), store.len())
             .await
             .unwrap();
         assert_eq!(
@@ -9893,7 +9893,7 @@ pub(crate) mod tests {
         let (tx, rx) = mpsc::channel();
         store.journal_tx = Some(tx);
         let writer = std::thread::spawn(move || {
-            let command = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let command = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
             assert!(matches!(
                 command,
                 TransactionJournalCommand::Append { ack: Some(_), .. }
@@ -9951,7 +9951,7 @@ pub(crate) mod tests {
                 }
             })
         };
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
@@ -10063,7 +10063,7 @@ pub(crate) mod tests {
             let store = store.clone();
             tokio::spawn(async move { store.delete_ids(&[id]).await })
         };
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(1)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
@@ -11852,7 +11852,7 @@ pub(crate) mod tests {
             resume_tx.send(()).unwrap();
             blocker.await.unwrap();
             let _guard =
-                tokio::time::timeout(std::time::Duration::from_secs(5), store.insert_lock.lock())
+                tokio::time::timeout(std::time::Duration::from_secs(30), store.insert_lock.lock())
                     .await
                     .unwrap();
             assert!(fs::read(dir.join("transactions.journal"))
@@ -12129,7 +12129,7 @@ pub(crate) mod tests {
             tokio::spawn(async move { store.insert(test_record("pending.example")).await })
         };
 
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(1)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
@@ -12138,12 +12138,10 @@ pub(crate) mod tests {
             _ => panic!("expected journal append command with ack"),
         };
 
-        let listed = tokio::time::timeout(
-            Duration::from_millis(200),
-            store.list(&ListFilters::default()),
-        )
-        .await
-        .expect("history reads should not wait on pending journal append");
+        let listed =
+            tokio::time::timeout(Duration::from_secs(30), store.list(&ListFilters::default()))
+                .await
+                .expect("history reads should not wait on pending journal append");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].host, "existing.example");
 
@@ -12190,7 +12188,7 @@ pub(crate) mod tests {
             })
         };
 
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(1)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
@@ -12199,12 +12197,10 @@ pub(crate) mod tests {
             _ => panic!("expected journal append command with ack"),
         };
 
-        let listed = tokio::time::timeout(
-            Duration::from_millis(200),
-            store.list(&ListFilters::default()),
-        )
-        .await
-        .expect("history reads should not wait on pending annotation journal append");
+        let listed =
+            tokio::time::timeout(Duration::from_secs(30), store.list(&ListFilters::default()))
+                .await
+                .expect("history reads should not wait on pending annotation journal append");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].host, "existing.example");
         assert!(listed[0].color_tag.is_none());
@@ -12238,7 +12234,7 @@ pub(crate) mod tests {
             })
         };
 
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(1)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();

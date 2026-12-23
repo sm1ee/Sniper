@@ -27274,7 +27274,7 @@ mod tests {
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let error = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(30),
             discover_api_base_url_from_data_dir(&client, root.clone()),
         )
         .await

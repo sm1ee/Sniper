@@ -1987,7 +1987,7 @@ mod tests {
         session: &crate::session::SessionContext,
         id: Uuid,
     ) -> FuzzerAttackRecord {
-        for _ in 0..1000 {
+        for _ in 0..3_000 {
             let record = session.fuzzer.get(id).await.unwrap();
             if !record.running {
                 return record;
@@ -2225,12 +2225,12 @@ mod tests {
         )
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), second_waiting)
+        tokio::time::timeout(Duration::from_secs(30), second_waiting)
             .await
             .unwrap()
             .unwrap();
         let state_path = session.storage_dir().join("state.json");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Ok(bytes) = std::fs::read(&state_path) {
                     let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -2563,7 +2563,7 @@ mod tests {
             assert_eq!(listed["failed_count"], failed);
             // The event comes just after the record has ended.
             let mut ended = None;
-            for _ in 0..200 {
+            for _ in 0..3_000 {
                 ended = session
                     .event_log
                     .snapshot(None)
@@ -3136,7 +3136,7 @@ mod tests {
         assert_eq!(session.fuzzer.list(None).await[0].host, addr.to_string());
         let place = format!("{addr}/api/orders/$payload$");
         let mut said = Vec::new();
-        for _ in 0..100 {
+        for _ in 0..3_000 {
             said = session.event_log.snapshot(None).await;
             said.retain(|entry| entry.source == "fuzzer");
             if said.len() == 2 {
@@ -3567,7 +3567,7 @@ mod tests {
             by_agent: false,
         };
         let result = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             run.send(0, None, 0, &mut cancellation),
         )
         .await
@@ -3597,7 +3597,7 @@ mod tests {
                 .unwrap();
         });
         let result = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             run.send(1, None, 0, &mut cancellation),
         )
         .await
@@ -3658,7 +3658,7 @@ mod tests {
         let store = FuzzerStore::new(8);
         let (cancel_tx, _cancel_rx) = watch::channel(false);
         let task = tokio::spawn(async {});
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !task.is_finished() && Instant::now() < deadline {
             tokio::task::yield_now().await;
         }

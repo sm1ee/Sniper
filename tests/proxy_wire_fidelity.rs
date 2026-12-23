@@ -38,7 +38,7 @@ struct Origin {
 impl Origin {
     /// The kept request whose first line holds `marker`, once it has come.
     async fn request(&self, marker: &str) -> String {
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             let found = self.seen.lock().unwrap().iter().find_map(|request| {
                 let text = String::from_utf8_lossy(request).into_owned();
                 text.lines()
@@ -164,14 +164,14 @@ async fn through_proxy(proxy: SocketAddr, request: String) -> String {
     let mut stream = TcpStream::connect(proxy).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut answer = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut answer)).await;
     String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// The record of the request for `path`, once the history has it.
 async fn record_for(state: &AppState, path: &str) -> TransactionRecord {
     let session = state.session().await;
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         let found = session
             .store
             .list(&ListFilters::default())
@@ -384,7 +384,7 @@ async fn a_held_request_goes_out_with_the_host_the_client_wrote() {
             .unwrap();
             let mut answer = Vec::new();
             let _ =
-                tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut answer)).await;
+                tokio::time::timeout(Duration::from_secs(30), tls.read_to_end(&mut answer)).await;
         }
     };
 
@@ -407,7 +407,7 @@ async fn a_held_request_goes_out_with_the_host_the_client_wrote() {
         .unwrap();
     let client = tokio::spawn(send("/held"));
     let mut held = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         held = session.intercepts.list().await;
         if !held.is_empty() {
             break;
@@ -428,7 +428,7 @@ async fn a_held_request_goes_out_with_the_host_the_client_wrote() {
     );
     // Intercept holds the answer too; let it go so that the client ends.
     let mut answers = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         answers = session.response_intercepts.list().await;
         if !answers.is_empty() {
             break;
@@ -579,7 +579,7 @@ async fn a_transfer_encoding_added_to_a_held_request_is_said_not_to_be_sent() {
         ),
     ));
     let mut held = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         held = session.intercepts.list().await;
         if !held.is_empty() {
             break;
@@ -602,7 +602,7 @@ async fn a_transfer_encoding_added_to_a_held_request_is_said_not_to_be_sent() {
     assert!(received.contains("content-length: 4"), "{received}");
 
     let mut answers = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         answers = session.response_intercepts.list().await;
         if !answers.is_empty() {
             break;
@@ -658,7 +658,7 @@ async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() 
         ),
     ));
     let mut held = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         held = session.intercepts.list().await;
         if !held.is_empty() {
             break;
@@ -673,7 +673,7 @@ async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() 
         .await
         .unwrap();
     let mut answers = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         answers = session.response_intercepts.list().await;
         if !answers.is_empty() {
             break;
@@ -731,7 +731,7 @@ async fn a_request_whose_client_leaves_while_its_answer_is_held_keeps_its_row() 
         .await
         .unwrap();
     let mut held = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         held = session.intercepts.list().await;
         if !held.is_empty() {
             break;
@@ -746,7 +746,7 @@ async fn a_request_whose_client_leaves_while_its_answer_is_held_keeps_its_row() 
         .await
         .unwrap();
     let mut answers = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         answers = session.response_intercepts.list().await;
         if !answers.is_empty() {
             break;
@@ -799,7 +799,7 @@ async fn a_held_request_whose_client_leaves_keeps_its_row() {
             )
             .await
             .unwrap();
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             if session.intercepts.held().await == 1 {
                 break;
             }
@@ -858,7 +858,7 @@ async fn a_held_compressed_request_is_read_decoded_and_forwarded_as_it_came() {
             stream.write_all(&request).await.unwrap();
             let _ = stream.read_to_end(&mut Vec::new()).await;
         });
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             if session.intercepts.held().await == 1 {
                 break;
             }
@@ -953,7 +953,7 @@ async fn a_request_whose_client_leaves_before_the_answer_keeps_its_row() {
             .unwrap();
         if intercept {
             let mut held = Vec::new();
-            for _ in 0..500 {
+            for _ in 0..3_000 {
                 held = session.intercepts.list().await;
                 if !held.is_empty() {
                     break;
@@ -968,7 +968,7 @@ async fn a_request_whose_client_leaves_before_the_answer_keeps_its_row() {
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(5), has_request.recv())
+        tokio::time::timeout(Duration::from_secs(30), has_request.recv())
             .await
             .expect("the origin has the request");
 
@@ -1028,7 +1028,7 @@ async fn a_replay_send_that_is_cancelled_before_the_answer_keeps_its_row() {
         let mut request = editable(&origin, method, "/cancelled", &[]);
         request.body = body.into();
         let send = replay_in_a_task(&state, request);
-        tokio::time::timeout(Duration::from_secs(5), has_request.recv())
+        tokio::time::timeout(Duration::from_secs(30), has_request.recv())
             .await
             .expect("the origin has the request");
 
@@ -1076,7 +1076,7 @@ async fn a_request_of_a_stopped_attack_keeps_its_row() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), has_request.recv())
+    tokio::time::timeout(Duration::from_secs(30), has_request.recv())
         .await
         .expect("the origin has the request");
 

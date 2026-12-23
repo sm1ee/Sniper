@@ -3261,7 +3261,7 @@ mod tests {
             let mut requests = Vec::new();
             for body in bodies {
                 let (mut connection, _) =
-                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    tokio::time::timeout(Duration::from_secs(30), listener.accept())
                         .await
                         .unwrap()
                         .unwrap();
@@ -3356,9 +3356,10 @@ mod tests {
                 waiting.send(()).unwrap();
                 // Aborting local work must close this request, not discard the
                 // two complete documents that were already delivered.
-                let _ = tokio::time::timeout(Duration::from_secs(5), connection.read(&mut request))
-                    .await
-                    .unwrap();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(30), connection.read(&mut request))
+                        .await
+                        .unwrap();
             });
             let checkpoints = Arc::new(Mutex::new(Vec::new()));
             let retained = checkpoints.clone();
@@ -3405,7 +3406,7 @@ mod tests {
                     .await
                 }
             });
-            tokio::time::timeout(Duration::from_secs(5), next_request)
+            tokio::time::timeout(Duration::from_secs(30), next_request)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3459,9 +3460,10 @@ mod tests {
                 let (mut connection, _) = listener.accept().await.unwrap();
                 connection.read(&mut request).await.unwrap();
                 waiting.send(()).unwrap();
-                let _ = tokio::time::timeout(Duration::from_secs(5), connection.read(&mut request))
-                    .await
-                    .unwrap();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(30), connection.read(&mut request))
+                        .await
+                        .unwrap();
             });
             let retained = Arc::new(Mutex::new((
                 Vec::<String>::new(),
@@ -3497,7 +3499,7 @@ mod tests {
                 .await
             });
             if budget == 0 {
-                tokio::time::timeout(Duration::from_secs(5), detail_started)
+                tokio::time::timeout(Duration::from_secs(30), detail_started)
                     .await
                     .unwrap()
                     .unwrap();
@@ -3506,7 +3508,7 @@ mod tests {
                 assert!(reader.await.unwrap_err().is_cancelled());
                 fixture.await.unwrap();
             } else {
-                let (found, report) = tokio::time::timeout(Duration::from_secs(5), reader)
+                let (found, report) = tokio::time::timeout(Duration::from_secs(30), reader)
                     .await
                     .unwrap()
                     .unwrap();
@@ -3558,7 +3560,7 @@ mod tests {
             let (mut connection, _) = listener.accept().await.unwrap();
             connection.read(&mut request).await.unwrap();
             waiting.send(()).unwrap();
-            let _ = tokio::time::timeout(Duration::from_secs(5), connection.read(&mut request))
+            let _ = tokio::time::timeout(Duration::from_secs(30), connection.read(&mut request))
                 .await
                 .unwrap();
         });
@@ -3583,7 +3585,7 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(5), detail_started)
+        tokio::time::timeout(Duration::from_secs(30), detail_started)
             .await
             .unwrap()
             .unwrap();
@@ -3735,7 +3737,7 @@ mod tests {
             started.send(()).unwrap();
             // Leave the body open until cancellation closes the client socket.
             let mut byte = [0u8; 1];
-            let _ = tokio::time::timeout(Duration::from_secs(5), connection.read(&mut byte))
+            let _ = tokio::time::timeout(Duration::from_secs(30), connection.read(&mut byte))
                 .await
                 .unwrap();
         });
@@ -3756,7 +3758,7 @@ mod tests {
             ready.await.unwrap();
             cancel.store(true, Ordering::Relaxed);
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(fetched, stop)
         })
         .await
@@ -3829,7 +3831,8 @@ mod tests {
             .unwrap();
         let mut report = SourceReport::default();
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            // Shorter than the wait that is cancelled.
+            Duration::from_secs(8),
             fetch_text(
                 client.get(format!("http://{address}/fixture")),
                 &cancel,

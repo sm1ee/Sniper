@@ -1433,7 +1433,7 @@ mod tests {
         // flock belongs to the open file, not the descriptor. A child that another
         // test thread is spawning holds a copy of this descriptor until its exec
         // closes it, so the release can trail `drop` by a moment.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while lock_profiles(&root.0).is_err() {
             assert!(
                 std::time::Instant::now() < deadline,

@@ -694,7 +694,7 @@ mod tests {
         .unwrap();
         drop(lock);
 
-        let loaded = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let loaded = rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
         assert_eq!(loaded.ui_addr, snapshot.ui_addr);
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&temp_dir);

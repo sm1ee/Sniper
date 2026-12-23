@@ -618,7 +618,7 @@ async fn replay_traffic_is_passively_scanned() {
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let findings = session.scanner.list(None).await;
             if findings.iter().any(|finding| {
@@ -688,7 +688,7 @@ async fn intercept_forward_keeps_client_request_alive() {
     );
     stream.write_all(request.as_bytes()).await.unwrap();
 
-    let intercept_id = tokio::time::timeout(Duration::from_secs(2), async {
+    let intercept_id = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let intercepts = session.intercepts.list().await;
             if let Some(intercept) = intercepts.first() {
@@ -713,7 +713,7 @@ async fn intercept_forward_keeps_client_request_alive() {
 
     // An empty rule list intercepts both directions, so the response is held too
     // and the client stays blocked until that leg is forwarded as well.
-    let response_intercept_id = tokio::time::timeout(Duration::from_secs(5), async {
+    let response_intercept_id = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let intercepts = session.response_intercepts.list().await;
             if let Some(intercept) = intercepts.first() {
@@ -737,7 +737,7 @@ async fn intercept_forward_keeps_client_request_alive() {
         .expect("forward should resume the waiting client response");
 
     let mut buffer = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buffer))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut buffer))
         .await
         .expect("client should receive a response after forward")
         .unwrap();

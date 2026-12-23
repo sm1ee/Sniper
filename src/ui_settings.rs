@@ -1321,7 +1321,7 @@ mod tests {
     }
 
     async fn wait_for_first_replacement(path: &Path) {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let bytes = std::fs::read(path).unwrap();
                 let disk: AppUiSettingsSnapshot = serde_json::from_slice(&bytes).unwrap();

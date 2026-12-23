@@ -110,7 +110,7 @@ impl Fixture {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request =
-                    tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream))
+                    tokio::time::timeout(Duration::from_secs(30), read_request(&mut stream))
                         .await
                         .expect("CLI left an incomplete synthetic request");
                 recorded.lock().unwrap().push(request.clone());
@@ -230,7 +230,7 @@ impl Fixture {
             cli.env("SystemRoot", system_root);
         }
         let child = cli.spawn().unwrap();
-        let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
             .await
             .expect("metadata CLI did not finish")
             .unwrap();

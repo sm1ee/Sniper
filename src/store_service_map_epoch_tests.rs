@@ -306,7 +306,7 @@ async fn service_map_epoch_invalidates_after_unlock_before_event_sequence_advanc
     *store.before_transaction_event_hook.lock().unwrap() = Some(Box::new(move || {
         ready.send(()).unwrap();
         resume
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
     }));
     let writer = Arc::clone(&store);

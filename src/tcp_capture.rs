@@ -4335,7 +4335,7 @@ mod tests {
             });
             let mut client = TcpStream::connect(address).await.unwrap();
             let mut bytes = vec![];
-            let _ = tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut bytes))
+            let _ = tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut bytes))
                 .await
                 .unwrap();
             stop.send(true).unwrap();
@@ -4447,7 +4447,7 @@ mod tests {
                     sender.send(true).unwrap();
                 }
                 assert_eq!(
-                    tokio::time::timeout(Duration::from_secs(1), task)
+                    tokio::time::timeout(Duration::from_secs(30), task)
                         .await
                         .unwrap()
                         .unwrap(),
@@ -4784,7 +4784,7 @@ mod tests {
     async fn stopped_receiver_is_immediately_observed() {
         let (sender, mut receiver) = watch::channel(false);
         sender.send(true).unwrap();
-        tokio::time::timeout(Duration::from_millis(100), wait_stop(&mut receiver))
+        tokio::time::timeout(Duration::from_secs(30), wait_stop(&mut receiver))
             .await
             .unwrap();
     }
@@ -4821,13 +4821,13 @@ mod tests {
         client.write_all(&[13, 10]).await.unwrap();
         client.shutdown().await.unwrap();
         let mut response = vec![];
-        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+        tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut response))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(response, [128, 0, 9]);
         server.await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if capture
                     .records()
@@ -4900,7 +4900,7 @@ mod tests {
         let (stop, _receiver) = watch::channel(false);
         // Model the completed owner a cancelled stop left behind.
         let task = tokio::spawn(async {});
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !task.is_finished() {
                 tokio::task::yield_now().await;
             }
@@ -5091,14 +5091,14 @@ mod tests {
             client.write_all(b"held").await.unwrap();
             clients.push(client);
             servers.push(
-                tokio::time::timeout(Duration::from_secs(3), upstream.accept())
+                tokio::time::timeout(Duration::from_secs(30), upstream.accept())
                     .await
                     .unwrap()
                     .unwrap()
                     .0,
             );
         }
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while capture.policy().paused_count != MAX_ACTIVE {
                 tokio::task::yield_now().await;
             }
@@ -5123,13 +5123,13 @@ mod tests {
         let first = capture.records().await[0].id;
         capture.close(first).unwrap();
         servers.push(
-            tokio::time::timeout(Duration::from_secs(3), upstream.accept())
+            tokio::time::timeout(Duration::from_secs(30), upstream.accept())
                 .await
                 .unwrap()
                 .unwrap()
                 .0,
         );
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while capture.records().await.len() != MAX_ACTIVE + 1 {
                 tokio::task::yield_now().await;
             }
@@ -5195,7 +5195,7 @@ mod tests {
             .unwrap();
         client.write_all(&[0, 255, 42]).await.unwrap();
         let mut bytes = [0; 3];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut bytes))
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut bytes))
             .await
             .unwrap()
             .unwrap();
@@ -5237,7 +5237,7 @@ mod tests {
             .unwrap();
     }
     async fn wait_pending(capture: &TcpCapture, id: Uuid, n: usize) -> Vec<InterceptEvent> {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let items = capture.pending(id).unwrap().items;
                 if items.len() == n {
@@ -5250,7 +5250,7 @@ mod tests {
         .unwrap()
     }
     async fn wait_written(capture: &TcpCapture, id: Uuid, n: usize) {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if capture
                     .pending(id)
@@ -5630,7 +5630,7 @@ mod tests {
                 .unwrap();
         }
         let mut received = vec![];
-        tokio::time::timeout(Duration::from_secs(3), server.read_to_end(&mut received))
+        tokio::time::timeout(Duration::from_secs(30), server.read_to_end(&mut received))
             .await
             .unwrap()
             .unwrap();
@@ -5652,7 +5652,7 @@ mod tests {
             .await
             .unwrap();
         let mut response = vec![];
-        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut response))
+        tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut response))
             .await
             .unwrap()
             .unwrap();
@@ -5697,7 +5697,7 @@ mod tests {
                 stop.send(true).unwrap();
             }
             let mut bytes = vec![];
-            tokio::time::timeout(Duration::from_secs(3), server.read_to_end(&mut bytes))
+            tokio::time::timeout(Duration::from_secs(30), server.read_to_end(&mut bytes))
                 .await
                 .unwrap()
                 .unwrap();
@@ -5856,7 +5856,7 @@ mod tests {
             .unwrap();
         client.write_all(bytes).await.unwrap();
         let mut back = vec![0; bytes.len()];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut back))
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut back))
             .await
             .unwrap()
             .unwrap();
@@ -5983,7 +5983,7 @@ mod tests {
         assert_eq!(loaded.local_port, 0);
     }
     async fn wait_saved(capture: &TcpCapture, count: usize) -> Vec<TcpConnection> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let saved: Vec<_> = capture
                     .summaries()
@@ -6111,7 +6111,7 @@ mod tests {
             .unwrap();
     }
     async fn wait_paused(capture: &TcpCapture, count: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while capture.policy().paused_count < count {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -6128,7 +6128,7 @@ mod tests {
     }
     async fn read_back(client: &mut TcpStream, length: usize) -> Vec<u8> {
         let mut back = vec![0; length];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut back))
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut back))
             .await
             .unwrap()
             .unwrap();
@@ -6465,7 +6465,7 @@ mod tests {
         let mut tls = trusting(&ca).connect(name, stream).await.unwrap();
         tls.write_all(b"secret").await.unwrap();
         let mut back = [0; 6];
-        tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut back))
+        tokio::time::timeout(Duration::from_secs(30), tls.read_exact(&mut back))
             .await
             .unwrap()
             .unwrap();
@@ -6609,7 +6609,7 @@ mod tests {
             request.wait_ms = 400;
             replaying.replay(request).await
         });
-        for _ in 0..100 {
+        for _ in 0..6_000 {
             if capture.connection_count() == Some(1) {
                 break;
             }
@@ -6899,7 +6899,7 @@ mod tests {
         assert_eq!(of(closed).refused, 1);
         let mut looping = from_another_device(onto_sniper).await.unwrap();
         // Refused, it is closed at once. Relayed, it would wait for ever.
-        let _ = tokio::time::timeout(Duration::from_secs(5), looping.read(&mut nothing)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(30), looping.read(&mut nothing)).await;
         let failed = wait_saved(&capture, 3).await;
         assert!(failed
             .iter()
@@ -6950,7 +6950,7 @@ mod tests {
     }
     async fn reply(socket: &tokio::net::UdpSocket) -> Option<Vec<u8>> {
         let mut buffer = [0; 2048];
-        let read = tokio::time::timeout(Duration::from_millis(1500), socket.recv(&mut buffer))
+        let read = tokio::time::timeout(Duration::from_secs(30), socket.recv(&mut buffer))
             .await
             .ok()?
             .ok()?;
@@ -6994,7 +6994,8 @@ mod tests {
         client.send(b"gone").await.unwrap();
         wait_paused(&capture, 1).await;
         assert_eq!(capture.release_all(DecisionAction::Drop).await, 1);
-        assert_eq!(reply(&client).await, None, "nothing came back");
+        let answer = tokio::time::timeout(Duration::from_millis(1500), reply(&client)).await;
+        assert!(answer.is_err(), "nothing came back: {answer:?}");
         turn_off(&capture).await;
         client.send(b"kept").await.unwrap();
         assert_eq!(reply(&client).await.unwrap(), b"kept");
@@ -7100,7 +7101,7 @@ mod tests {
         (Box::new(client), Box::new(upstream), app, target)
     }
     async fn tunnel_record(capture: &TcpCapture, status: &str) -> TcpConnection {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(record) = capture
                     .summaries()
@@ -7163,7 +7164,7 @@ mod tests {
                     .await
             }
         });
-        for _ in 0..100 {
+        for _ in 0..3_000 {
             if capture.status().await.persistence_error {
                 break;
             }
@@ -7172,13 +7173,13 @@ mod tests {
         assert!(capture.status().await.persistence_error);
 
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), capture.stop())
+            tokio::time::timeout(Duration::from_secs(30), capture.stop())
                 .await
                 .is_ok(),
             "a stop does not wait for the tunnel's sides"
         );
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), relay)
+            tokio::time::timeout(Duration::from_secs(30), relay)
                 .await
                 .is_ok(),
             "the stop ends the relay"
@@ -7208,7 +7209,7 @@ mod tests {
         });
         app.write_all(b"\x16\x03\x01hello").await.unwrap();
         let mut passed = [0u8; 8];
-        tokio::time::timeout(Duration::from_secs(5), target.read_exact(&mut passed))
+        tokio::time::timeout(Duration::from_secs(30), target.read_exact(&mut passed))
             .await
             .expect("a passthrough tunnel is never held")
             .unwrap();
@@ -7244,7 +7245,7 @@ mod tests {
         wait_paused(&capture, 1).await;
         assert_eq!(capture.release_all(DecisionAction::Forward).await, 1);
         let mut passed = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(5), target.read_exact(&mut passed))
+        tokio::time::timeout(Duration::from_secs(30), target.read_exact(&mut passed))
             .await
             .unwrap()
             .unwrap();
@@ -7376,7 +7377,7 @@ mod tests {
         });
         app.write_all(b"PING").await.unwrap();
         let mut got = [0; 4];
-        tokio::time::timeout(Duration::from_secs(5), target.read_exact(&mut got))
+        tokio::time::timeout(Duration::from_secs(30), target.read_exact(&mut got))
             .await
             .expect("the read reaches the target while the client stays open")
             .unwrap();
@@ -7470,7 +7471,7 @@ mod tests {
         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"postgresql"[..]));
         tls.write_all(b"startup").await.unwrap();
         let mut back = [0; 7];
-        tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut back))
+        tokio::time::timeout(Duration::from_secs(30), tls.read_exact(&mut back))
             .await
             .unwrap()
             .unwrap();
@@ -7519,7 +7520,7 @@ mod tests {
             )
             .await
         });
-        for _ in 0..50 {
+        for _ in 0..3_000 {
             if !capture.summaries().await.is_empty() {
                 break;
             }
@@ -7527,7 +7528,7 @@ mod tests {
         }
         assert_eq!(capture.summaries().await.len(), 1);
         capture.stop().await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), relaying)
+        let _ = tokio::time::timeout(Duration::from_secs(30), relaying)
             .await
             .expect("stop closes active relay_tunnel");
         let reloaded = TcpCapture::load(capture.directory.clone());

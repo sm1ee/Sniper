@@ -416,7 +416,7 @@ async fn a_websocket_text_that_is_not_utf_8_ends_the_socket_with_its_reason() {
     ];
     client.write_all(&sent.concat()).await.unwrap();
 
-    let ended = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut client)).await;
+    let ended = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut client)).await;
     let (kind, reason) = ended.unwrap().expect("a close frame");
     assert_eq!((kind, &reason[..2]), (0x88, &1007_u16.to_be_bytes()[..]));
     assert_eq!(heard.recv().await.unwrap(), (0x81, b"ok".to_vec()));
@@ -425,7 +425,7 @@ async fn a_websocket_text_that_is_not_utf_8_ends_the_socket_with_its_reason() {
 
     let session = proxy.state.session().await;
     let mut row: Option<WebSocketSessionRecord> = None;
-    for _ in 0..250 {
+    for _ in 0..1_500 {
         let listed = session.websockets.list(None).await;
         if let Some(listed) = listed.first() {
             row = session.websockets.get(listed.id).await;

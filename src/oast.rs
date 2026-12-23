@@ -3514,12 +3514,13 @@ mod tests {
             .unwrap();
         let poller = start_oast_poller_for_state(state.clone());
 
-        tokio::time::timeout(Duration::from_secs(20), register_started_rx)
+        tokio::time::timeout(Duration::from_secs(30), register_started_rx)
             .await
             .expect("registration request should start")
             .expect("registration signal should be delivered");
         let operation_lock = state.session_operation_lock(session.id()).await;
-        let guard = tokio::time::timeout(Duration::from_millis(100), operation_lock.lock())
+        // Shorter than the 10 s after which the held request itself gives up.
+        let guard = tokio::time::timeout(Duration::from_secs(5), operation_lock.lock())
             .await
             .expect("OAST registration must not hold the session operation lock");
         drop(guard);
@@ -3609,7 +3610,7 @@ mod tests {
             .unwrap();
         let poller = start_oast_poller_for_state(state.clone());
 
-        tokio::time::timeout(Duration::from_secs(20), register_started_rx)
+        tokio::time::timeout(Duration::from_secs(30), register_started_rx)
             .await
             .expect("registration request should start")
             .expect("registration signal should be delivered");
@@ -3623,7 +3624,7 @@ mod tests {
             .unwrap();
         let _ = release_register_tx.send(());
 
-        tokio::time::timeout(Duration::from_secs(5), deregister_seen_rx)
+        tokio::time::timeout(Duration::from_secs(30), deregister_seen_rx)
             .await
             .expect("stale registration should be deregistered")
             .expect("deregistration signal should be delivered");
@@ -3720,7 +3721,7 @@ mod tests {
             .await;
         let poller = start_oast_poller_for_state(state.clone());
 
-        tokio::time::timeout(Duration::from_secs(5), poll_seen_rx)
+        tokio::time::timeout(Duration::from_secs(30), poll_seen_rx)
             .await
             .expect("persisted registration should be polled")
             .expect("poll signal should be delivered");
@@ -3732,13 +3733,14 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), deregister_started_rx)
+        tokio::time::timeout(Duration::from_secs(30), deregister_started_rx)
             .await
             .expect("deregistration request should start")
             .expect("deregistration signal should be delivered");
 
         let operation_lock = state.session_operation_lock(session.id()).await;
-        let guard = tokio::time::timeout(Duration::from_millis(100), operation_lock.lock())
+        // Shorter than the 10 s after which the held request itself gives up.
+        let guard = tokio::time::timeout(Duration::from_secs(5), operation_lock.lock())
             .await
             .expect("OAST deregistration must not hold the session operation lock");
         drop(guard);
@@ -3887,14 +3889,14 @@ mod tests {
             .unwrap();
         let poller = start_oast_poller_for_state(state.clone());
         tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(30),
             next_request(&mut requests, "GET /poll"),
         )
         .await
         .expect("the session with OAST on should be polled");
 
         state.activate_session(old.id()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while old.oast.get_config().await.polling_interval_secs != 7 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

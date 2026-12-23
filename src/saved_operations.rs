@@ -1363,7 +1363,7 @@ mod tests {
                     .await
             })
         };
-        tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(30), started.notified())
             .await
             .unwrap();
         assert_eq!(

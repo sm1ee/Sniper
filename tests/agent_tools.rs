@@ -308,7 +308,7 @@ impl Fixture {
             if let Some((id, _)) = waits {
                 return id;
             }
-            let change = tokio::time::timeout(Duration::from_secs(10), changed.changed());
+            let change = tokio::time::timeout(Duration::from_secs(30), changed.changed());
             change.await.expect("a card comes up").unwrap();
         }
     }
@@ -419,7 +419,7 @@ impl Tools {
         self.waiting.lock().unwrap().insert(id, answer);
         self.write(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await;
-        let answered = tokio::time::timeout(Duration::from_secs(20), answered);
+        let answered = tokio::time::timeout(Duration::from_secs(30), answered);
         answered.await.expect("an answer in time").unwrap()
     }
 
@@ -484,7 +484,7 @@ async fn the_agent_gets_its_tools_only_from_the_panel() {
     // Without a run there is nobody to ask, and a run that ended is none.
     for token in [None, Some("ended")] {
         let output = tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(30),
             command(&fixture, token).stdin(Stdio::null()).output(),
         );
         assert!(

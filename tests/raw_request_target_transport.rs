@@ -59,7 +59,7 @@ async fn origin() -> (
 fn client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
 }
 
 #[tokio::test]

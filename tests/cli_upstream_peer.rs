@@ -102,7 +102,7 @@ impl Fixture {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request =
-                    tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream))
+                    tokio::time::timeout(Duration::from_secs(30), read_request(&mut stream))
                         .await
                         .unwrap();
                 recorded.lock().unwrap().push(request.clone());
@@ -249,7 +249,7 @@ async fn command_with_discovery(
     if let Some(root) = std::env::var_os("SystemRoot") {
         cmd.env("SystemRoot", root);
     }
-    let output = tokio::time::timeout(Duration::from_secs(8), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
         .await
         .expect("settings command stalled")
         .unwrap();
@@ -441,7 +441,7 @@ async fn settings_parse_redaction_preserves_help_and_version_output() {
         if let Some(root) = std::env::var_os("SystemRoot") {
             cmd.env("SystemRoot", root);
         }
-        let output = tokio::time::timeout(Duration::from_secs(8), cmd.output())
+        let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
             .await
             .expect("offline help/version stalled")
             .unwrap();

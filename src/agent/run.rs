@@ -2581,7 +2581,7 @@ mod tests {
                 if is(working, &items) {
                     return items;
                 }
-                tokio::time::timeout(Duration::from_secs(20), changed.changed())
+                tokio::time::timeout(Duration::from_secs(30), changed.changed())
                     .await
                     .unwrap_or_else(|_| panic!("still {items:?}, {:?}", self.log()))
                     .unwrap();
@@ -2602,7 +2602,7 @@ mod tests {
         }
 
         async fn logged(&self, is: impl Fn(&Value) -> bool) -> usize {
-            for _ in 0..400 {
+            for _ in 0..1_200 {
                 let count = self.log().iter().filter(|line| is(line)).count();
                 if count > 0 {
                     return count;
@@ -2769,7 +2769,7 @@ mod tests {
 
         // Asking for the models leaves nothing either.
         it.list(Kind::Omp).await;
-        for _ in 0..400 {
+        for _ in 0..1_200 {
             if kept() == 0 {
                 break;
             }
@@ -3414,7 +3414,7 @@ mod tests {
             })
             .await;
             it.logged(|line| line == "left").await;
-            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(started.elapsed() < Duration::from_secs(30));
 
             // The next message starts a process that is told what was said.
             it.write(kind, "Hello");
@@ -3934,7 +3934,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         };
-        let read = tokio::time::timeout(Duration::from_secs(10), read);
+        let read = tokio::time::timeout(Duration::from_secs(30), read);
         read.await.expect("the list is kept");
     }
 

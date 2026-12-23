@@ -53,7 +53,7 @@ impl Fixture {
                 let mut request = Vec::new();
                 while !request.ends_with(b"\r\n\r\n") {
                     request.push(
-                        tokio::time::timeout(Duration::from_secs(2), stream.read_u8())
+                        tokio::time::timeout(Duration::from_secs(30), stream.read_u8())
                             .await
                             .unwrap()
                             .unwrap(),
@@ -140,7 +140,7 @@ impl Fixture {
         if let Some(system_root) = std::env::var_os("SystemRoot") {
             cli.env("SystemRoot", system_root);
         }
-        let output = tokio::time::timeout(Duration::from_secs(5), cli.output())
+        let output = tokio::time::timeout(Duration::from_secs(30), cli.output())
             .await
             .expect("synthetic CLI read timed out")
             .unwrap();

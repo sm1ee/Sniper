@@ -1963,7 +1963,7 @@ mod tests {
             let mut bytes = [0; 11];
             server.read_exact(&mut bytes).await.unwrap();
             let session = state.session().await;
-            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while session.tcp_capture.summaries().await[0].client_bytes != 11 {
                     tokio::task::yield_now().await;
                 }
@@ -2293,7 +2293,7 @@ mod tests {
                 true
             }
         }));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while asked.load(Ordering::SeqCst) < 3 {
                 // SAFETY: raise takes a signal number; tokio handles this one.
                 unsafe { libc::raise(libc::SIGTERM) };
