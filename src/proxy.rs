@@ -6851,6 +6851,7 @@ async fn execute_streaming_http_exchange(
     let mut outbound_headers = request_headers.clone();
     strip_hop_by_hop_headers(&mut outbound_headers);
     let preserve_zero_content_length = request_body.is_empty()
+        && live.is_none()
         && request_headers
             .get_all(CONTENT_LENGTH)
             .iter()
@@ -6859,6 +6860,13 @@ async fn execute_streaming_http_exchange(
     outbound_headers.remove(CONTENT_LENGTH);
     if preserve_zero_content_length {
         outbound_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    }
+    // hyper sends a GET without a body whose size it does not know, unless told.
+    if live
+        .as_ref()
+        .is_some_and(|live| hyper::body::Body::size_hint(&live.body).exact().is_none())
+    {
+        outbound_headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     }
 
     let build_outbound = |client: &ProxyClient| {

@@ -57,6 +57,17 @@ impl Proxy {
         session.runtime.update(update).await.unwrap();
     }
 
+    async fn rule(&self, scope: &str, target: &str, search: &str, replace: &str) {
+        let rule = serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "enabled": true, "description": "",
+            "scope": scope, "target": target, "search": search, "replace": replace,
+            "regex": false, "case_sensitive": true,
+        });
+        let session = self.state.session().await;
+        let rules = vec![serde_json::from_value(rule).unwrap()];
+        session.match_replace.replace_all(rules).await;
+    }
+
     /// The row of a request, once it is as `finished` wants it.
     async fn row(
         &self,
@@ -476,7 +487,7 @@ async fn takes_uploads() -> SocketAddr {
                 if let Some(length) = &length {
                     body.resize(length.parse().unwrap(), 0);
                     socket.read_exact(&mut body).await.unwrap();
-                } else {
+                } else if chunked.is_some() {
                     loop {
                         let mut size = String::new();
                         socket.read_line(&mut size).await.unwrap();
@@ -536,19 +547,11 @@ async fn send_upload(proxy: &Proxy, line: &str, framing: &str, body: &[u8]) -> T
 // The answer was a 413 of Sniper's own: the site never heard of the upload.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upload_over_the_limit_goes_to_the_site_as_it_comes() {
-    const SIZE: usize = (64 << 20) + 100_000;
+    const SIZE: usize = OVER_THE_LIMIT;
     let proxy = Proxy::start("large-upload").await;
     let site = takes_uploads().await;
     let session = proxy.state.session().await;
-    session
-        .match_replace
-        .replace_all(vec![serde_json::from_value(serde_json::json!({
-            "id": uuid::Uuid::new_v4(), "enabled": true, "description": "",
-            "scope": "request", "target": "body", "search": "ABC", "replace": "changed",
-            "regex": false, "case_sensitive": true,
-        }))
-        .unwrap()])
-        .await;
+    proxy.rule("request", "body", "ABC", "changed").await;
     // Nobody is there to let a held request go. An answer is held as any other.
     proxy
         .update(RuntimeSettingsUpdate {
@@ -558,44 +561,34 @@ async fn an_upload_over_the_limit_goes_to_the_site_as_it_comes() {
         })
         .await;
     let body = upload(SIZE);
-    for chunked in [false, true] {
-        let mut client = TcpStream::connect(proxy.address).await.unwrap();
-        let framing = match chunked {
-            true => "Transfer-Encoding: chunked".to_string(),
-            false => format!("Content-Length: {SIZE}"),
-        };
-        let head =
-            format!("POST http://{site}/{chunked} HTTP/1.1\r\nHost: {site}\r\n{framing}\r\n\r\n");
-        client.write_all(head.as_bytes()).await.unwrap();
-        for part in body.chunks(1 << 20) {
-            if chunked {
-                let size = format!("{:x}\r\n", part.len());
-                client.write_all(size.as_bytes()).await.unwrap();
-            }
-            client.write_all(part).await.unwrap();
-            if chunked {
-                client.write_all(b"\r\n").await.unwrap();
-            }
-        }
-        if chunked {
-            client.write_all(b"0\r\n\r\n").await.unwrap();
-        }
+    let length = format!("Content-Length: {SIZE}");
+    for (at, (method, framing)) in [
+        ("POST", length.as_str()),
+        ("POST", "Transfer-Encoding: chunked"),
+        // hyper gives these no body unless it is told of one.
+        ("GET", "Transfer-Encoding: chunked"),
+        ("POST", "Content-Length: 0\r\nTransfer-Encoding: chunked"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let line = format!("{method} http://{site}/{at}");
+        let mut client = send_upload(&proxy, &line, framing, &body).await;
         while session.response_intercepts.forward_all().await == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let head = read_head(&mut client).await;
-        assert!(head.starts_with("HTTP/1.1 200"), "{chunked}: {head}");
+        assert!(head.starts_with("HTTP/1.1 200"), "{framing}: {head}");
         let mut told = vec![0; header(&head, "content-length").unwrap().parse().unwrap()];
         client.read_exact(&mut told).await.unwrap();
-        let as_it_came = match chunked {
+        let as_it_came = match framing.contains("chunked") {
             true => format!("None Some(\"chunked\") {SIZE} true"),
             false => format!("Some(\"{SIZE}\") None {SIZE} true"),
         };
-        assert_eq!(String::from_utf8(told).unwrap(), as_it_came);
+        let told = String::from_utf8(told).unwrap();
+        assert_eq!(told, as_it_came, "{method} {framing}");
 
-        let rows = session.store.snapshot(None).await;
-        let row = rows.iter().find(|row| row.path == format!("/{chunked}"));
-        let row = row.expect("a row");
+        let row = proxy.row(&format!("/{at}"), |_| true).await;
         assert_eq!(row.request.body_size, SIZE);
         assert!(row.request.preview_truncated);
         let says = |note: &String| note.starts_with("The request body is over 64 MiB");
