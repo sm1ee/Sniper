@@ -3925,7 +3925,7 @@ impl ApiClient {
             })?;
         let status = response.status();
         if !status.is_success() {
-            return Err(ReadHttpStatusError { status }.into());
+            return Err(ReadHttpStatusError::of(response).await.into());
         }
         let bytes = response.bytes().await.map_err(|error| {
             api_request_error(error, &Method::GET, format!("failed to read {path}"))
@@ -3996,9 +3996,7 @@ impl ApiClient {
         let status = response.status();
         if !status.is_success() {
             if method == Method::GET {
-                // Classify by headers alone: diagnostics can contain arbitrary
-                // prose or sensitive data, and an error body can be incomplete.
-                return Err(ReadHttpStatusError { status }.into());
+                return Err(ReadHttpStatusError::of(response).await.into());
             }
             if self.session_metadata_write_errors {
                 // A sent mutation's status cannot be reclassified by untrusted
@@ -19294,11 +19292,56 @@ impl std::error::Error for LocalRuntimeStateReadError {}
 #[derive(Debug)]
 struct ReadHttpStatusError {
     status: StatusCode,
+    /// The sentence a route refused the read with. It is for the person alone:
+    /// the headers decide what kind of error this is.
+    refusal: Option<String>,
+}
+
+impl ReadHttpStatusError {
+    async fn of(response: reqwest::Response) -> Self {
+        Self {
+            status: response.status(),
+            refusal: read_refusal(response).await,
+        }
+    }
+}
+
+/// The body of an error can hold arbitrary prose or sensitive data, and can be
+/// incomplete. Only a refusal in one short line of plain text is passed on,
+/// which is how Sniper's routes say what is wrong with a request.
+async fn read_refusal(mut response: reqwest::Response) -> Option<String> {
+    const LONGEST: usize = 500;
+    let plain = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"text/plain"));
+    if !plain || !response.status().is_client_error() {
+        return None;
+    }
+    let mut body = Vec::new();
+    let read = async {
+        while let Some(chunk) = response.chunk().await.ok()? {
+            body.extend_from_slice(&chunk);
+            if body.len() > LONGEST {
+                return None;
+            }
+        }
+        Some(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), read)
+        .await
+        .ok()??;
+    let refusal = String::from_utf8(body).ok()?.trim().to_string();
+    (!refusal.is_empty() && !refusal.contains(char::is_control)).then_some(refusal)
 }
 
 impl fmt::Display for ReadHttpStatusError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "API read failed ({})", self.status)
+        write!(formatter, "API read failed ({})", self.status)?;
+        match &self.refusal {
+            Some(refusal) => write!(formatter, ": {refusal}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -25607,6 +25650,7 @@ mod tests {
     fn read_http_status_errors_keep_write_retry_guards_and_safe_messages() {
         let typed = anyhow::Error::new(super::ReadHttpStatusError {
             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            refusal: None,
         })
         .context("synthetic diagnostic requires --dry-run or --yes");
         let read = cli_error_payload("session.list", &typed);

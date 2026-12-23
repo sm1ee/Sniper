@@ -14,6 +14,7 @@ const PRIVATE_MARKER: &str = "synthetic-private-diagnostic";
 #[derive(Clone)]
 struct Reply {
     status: u16,
+    content_type: &'static str,
     body: String,
     incomplete: bool,
     hold_open: bool,
@@ -45,6 +46,7 @@ impl MockApi {
         .to_string();
         let reply = Arc::new(Mutex::new(Reply {
             status: 503,
+            content_type: "application/json",
             body: String::new(),
             incomplete: false,
             hold_open: false,
@@ -78,6 +80,7 @@ impl MockApi {
                 let reply = if path == "/api/settings" {
                     Reply {
                         status: 200,
+                        content_type: "application/json",
                         body: settings.clone(),
                         incomplete: false,
                         hold_open: false,
@@ -92,8 +95,8 @@ impl MockApi {
                 let status = reqwest::StatusCode::from_u16(reply.status).unwrap();
                 let len = reply.body.len() + usize::from(reply.incomplete) * 100;
                 let response = format!(
-                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{}",
-                    status, reply.body
+                    "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{}",
+                    status, reply.content_type, reply.body
                 );
                 // The CLI may close an HTTP-error response without consuming it.
                 let _ = stream.write_all(response.as_bytes()).await;
@@ -116,10 +119,17 @@ impl MockApi {
     fn respond(&self, status: u16, body: String, incomplete: bool) {
         *self.reply.lock().unwrap() = Reply {
             status,
+            content_type: "application/json",
             body,
             incomplete,
             hold_open: false,
         };
+    }
+
+    /// As Sniper's own routes answer a request they refuse.
+    fn refuse(&self, status: u16, body: &str) {
+        self.respond(status, body.to_string(), false);
+        self.reply.lock().unwrap().content_type = "text/plain; charset=utf-8";
     }
 
     async fn command(&self, operation: &str, call: bool) -> (i32, Value) {
@@ -494,6 +504,50 @@ async fn incomplete_error_bodies_still_use_received_http_status() {
         let called = mock.command("session.list", true).await;
         assert_http_error(status, "session.list", &direct);
         assert_eq!(direct, called);
+    }
+}
+
+// "API read failed (400 Bad Request)" named no field, though the server had
+// said which one was wrong and what it takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_read_says_the_sentence_the_server_wrote_and_no_other_body() {
+    let mock = MockApi::new().await;
+    let refusal = "invalid status_range filter: 40O (expected a class such as 4xx)";
+    for reason in [
+        refusal,
+        "workspace state revision conflict: unknown operation",
+    ] {
+        mock.refuse(400, reason);
+        let direct = mock.command("session.list", false).await;
+        let called = mock.command("session.list", true).await;
+        assert_eq!(direct, called);
+        assert_eq!(direct.0, 5);
+        let error = &direct.1["error"];
+        assert_eq!(error["code"], "HTTP_STATUS_ERROR");
+        assert_eq!(error["details"], json!({"status":400}));
+        let message = format!("API read failed (400 Bad Request): {reason}");
+        assert_eq!(error["message"], message);
+    }
+
+    // A failure of the server can quote anything, and what is long or has
+    // lines is no sentence of a route.
+    for (status, body) in [
+        (503, PRIVATE_MARKER.to_string()),
+        (400, format!("GET / HTTP/1.1\nCookie: {PRIVATE_MARKER}")),
+        (400, format!("{PRIVATE_MARKER} ").repeat(100)),
+        (400, " ".to_string()),
+    ] {
+        mock.refuse(status, &body);
+        let result = mock.command("session.list", false).await;
+        assert_http_error(status, "session.list", &result);
+    }
+    for hold_open in [false, true] {
+        mock.refuse(400, PRIVATE_MARKER);
+        mock.reply.lock().unwrap().incomplete = true;
+        mock.reply.lock().unwrap().hold_open = hold_open;
+        let result = mock.command("session.list", false).await;
+        mock.body_release.notify_one();
+        assert_http_error(400, "session.list", &result);
     }
 }
 
