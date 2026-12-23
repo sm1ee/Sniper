@@ -77,7 +77,7 @@ works.
 - `src/intercept.rs`, `src/match_replace.rs`: the request intercept queue and
   the match & replace rules.
 - `src/fuzzer.rs`, `src/websocket.rs`: the payload fuzzer engine and WebSocket
-  capture.
+  capture. `src/fuzzer/odd.rs` finds the results that answered unlike the others.
 - `src/response_changes.rs`, `web/replay-changes.js`: what differs between two
   responses. Replay's Changes button, `sniper-cli` and the agent ask the same
   function; the window only finds the place of each change in the text it shows.

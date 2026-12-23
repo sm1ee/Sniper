@@ -201,7 +201,7 @@ test('a started attack is followed to its end with the chosen options, then show
   });
   const job = f.c.runFuzzerAttack(); f.pending.resolve(7); await job;
   assert.deepEqual([f.requests[0].body.attack_type, f.requests[0].body.url_encode, f.requests[0].body.concurrency], ['sniper', true, 4]);
-  assert.deepEqual(reads, [0, 1].map(after => `/api/fuzzer/attacks/run-a?after=${after}&session_id=session-a`));
+  assert.deepEqual(reads, [0, 1].map(after => `/api/fuzzer/attacks/run-a?odd=true&after=${after}&session_id=session-a`));
   assert.equal(f.state.fuzzerAttackRecord.results.length, 2);
   assert.equal(f.state.fuzzerRunning, false);
   assert.equal(f.state.fuzzerRunningAttackId, null);

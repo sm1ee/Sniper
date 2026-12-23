@@ -269,7 +269,7 @@ test('restored-run transport edit retains the real poll and Stop ownership until
   const token = f.state.fuzzerRunToken; f.c.setFuzzerTransport('http');
   assert.equal(f.state.fuzzerRunToken, token); assert.equal(f.state.fuzzerRunningAttackId, 'restored-run');
   timers.shift()(); await tick();
-  const poll = requests.shift(); assert.match(poll.url, /\/restored-run\?after=0&session_id=session-a$/);
+  const poll = requests.shift(); assert.match(poll.url, /\/restored-run\?odd=true&after=0&session_id=session-a$/);
   const stop = f.c.stopFuzzerAttack(), stopRequest = requests.shift();
   assert.match(stopRequest.url, /\/restored-run\/stop$/); assert.equal(stopRequest.options.method, 'POST');
   stopRequest.resolve({ ok: true, status: 200 }); await stop;

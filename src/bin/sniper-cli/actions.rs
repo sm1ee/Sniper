@@ -869,7 +869,18 @@ impl Tools {
 
     async fn attack_text(&self, record: &FuzzerAttackRecord, from: usize) -> Result<String> {
         let total = record.results.len();
-        let shown = &record.results[from.min(total)..(from + RESULTS).min(total)];
+        // More than one answer holds begins with those that matter. Not while it
+        // runs: each result that comes in would put `from` elsewhere.
+        let mut odd = None;
+        if total > RESULTS && !record.running {
+            let path = format!("/api/fuzzer/attacks/{}?odd=true", record.id);
+            let path = session_query_path(&path, Some(self.session));
+            odd = Some(self.get::<FuzzerAttackView>(&path).await?);
+        }
+        let odd = odd.as_ref().and_then(FuzzerAttackView::oddest_first);
+        let is_sorted = odd.is_some();
+        let results = odd.unwrap_or_else(|| record.results.iter().map(|it| (0, it)).collect());
+        let shown = &results[from.min(total)..(from + RESULTS).min(total)];
         let args = HistoryListArgs {
             limit: Some((total + 500).min(5_000)),
             page: true,
@@ -879,12 +890,17 @@ impl Tools {
         let numbers: HashMap<_, _> = rows.iter().map(|row| (row.id, row.sequence)).collect();
         let state = fuzzer_attack_state(record);
         let mut text = format!(
-            "Attack {}: {}, {}.\n",
+            "Attack {}: {}, {}{}.\n",
             record.id,
             state.as_str().unwrap_or_default(),
-            record.requests_sent()
+            record.requests_sent(),
+            if is_sorted {
+                ", those that answered unlike the others first"
+            } else {
+                ""
+            }
         );
-        for result in shown {
+        for (odd, result) in shown {
             // Its number is known only among the newest requests; request_read
             // takes the id as well.
             let request = result.transaction_id.map(|id| match numbers.get(&id) {
@@ -893,7 +909,7 @@ impl Tools {
             });
             let status = result.status.map(|status| status.to_string());
             text += &format!(
-                "{} {} → {} {} B {} ms{}{}\n",
+                "{} {} → {} {} B {} ms{}{}{}\n",
                 request.as_deref().unwrap_or("-"),
                 match result.position {
                     Some(at) => format!("position {}: {}", at + 1, cut(&result.payload, 200)),
@@ -902,6 +918,10 @@ impl Tools {
                 status.as_deref().unwrap_or("no response"),
                 result.response_bytes,
                 result.duration_ms.unwrap_or_default(),
+                match odd {
+                    0 => String::new(),
+                    odd => format!(" odd {odd}"),
+                },
                 if result.matched {
                     " (stopped here)"
                 } else {
@@ -915,7 +935,11 @@ impl Tools {
         }
         let end = from + shown.len();
         if record.running || end < total {
-            text += &format!("`attack` with `from`: {end} reads on.\n");
+            text += &format!("`attack` with `from`: {end} reads on.");
+            if record.running && record.planned > RESULTS {
+                text += " Once it ends, read it from the start: the odd ones are first then.";
+            }
+            text += "\n";
         }
         Ok(text)
     }

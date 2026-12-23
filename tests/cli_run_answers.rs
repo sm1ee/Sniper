@@ -80,6 +80,26 @@ impl Fixture {
         assert_eq!(exit, 0, "{answer}");
         (id, answer)
     }
+
+    /// Makes a template with one position, sent to `target`, and its payloads.
+    async fn prepare_attack(&self, target: axum::Router, payloads: &[&str]) {
+        let file = self.dir.join("template.txt");
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = upstream.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(upstream, target).await });
+        let template = format!("GET /$payload$ HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        std::fs::write(&file, template).unwrap();
+        let file = file.to_str().unwrap();
+        let set = ["fuzzer", "set-template", "--scheme", "http", "--yes"];
+        let (exit, answer) = self
+            .command(&[&set[..], &["--request-file", file]].concat())
+            .await;
+        assert_eq!(exit, 0, "{answer}");
+        let set = ["fuzzer", "set-payloads", "--yes"];
+        let payloads: Vec<_> = payloads.iter().flat_map(|it| ["--payload", it]).collect();
+        let (exit, answer) = self.command(&[&set[..], &payloads].concat()).await;
+        assert_eq!(exit, 0, "{answer}");
+    }
 }
 
 impl Drop for Fixture {
@@ -126,22 +146,9 @@ async fn a_failed_run_says_which_step_of_how_many_failed_and_why() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_attack_tells_what_was_sent_from_what_was_not() {
     let fixture = Fixture::start().await;
-    let file = fixture.dir.join("template.txt");
-    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let host = upstream.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(upstream, axum::Router::new()).await });
-    let template = format!("GET /$payload$ HTTP/1.1\r\nHost: {host}\r\n\r\n");
-    std::fs::write(&file, template).unwrap();
-    let file = file.to_str().unwrap();
-    let set = ["fuzzer", "set-template", "--scheme", "http", "--yes"];
-    let (exit, answer) = fixture
-        .command(&[&set[..], &["--request-file", file]].concat())
+    fixture
+        .prepare_attack(axum::Router::new(), &["a", "b c"])
         .await;
-    assert_eq!(exit, 0, "{answer}");
-    let set = ["fuzzer", "set-payloads", "--yes"];
-    let payloads = ["--payload", "a", "--payload", "b c"];
-    let (exit, answer) = fixture.command(&[&set[..], &payloads].concat()).await;
-    assert_eq!(exit, 0, "{answer}");
 
     let run = ["fuzzer", "run", "--raw-payloads", "--yes"];
     let (exit, failed) = fixture.command(&run).await;
@@ -156,6 +163,45 @@ async fn a_failed_attack_tells_what_was_sent_from_what_was_not() {
     for attack in [&status, &list[0]] {
         assert_eq!(attack["result_count"], 2, "{attack}");
         assert_eq!(attack["failed_count"], 1, "{attack}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_results_of_an_attack_begin_with_the_odd_one_when_asked() {
+    let fixture = Fixture::start().await;
+    let target = axum::Router::new().route("/c", axum::routing::get(|| async { "found" }));
+    fixture
+        .prepare_attack(target, &["a", "b", "c", "d", "e", "f"])
+        .await;
+    let (exit, run) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_eq!(exit, 0, "{run}");
+    let id = run["id"].as_str().unwrap();
+    let payloads = |answer: &Value| -> String {
+        let results = answer["results"].as_array().unwrap();
+        let payloads = results.iter().map(|it| it["payload"].as_str().unwrap());
+        payloads.collect()
+    };
+
+    let results = ["fuzzer", "results", "--id", id];
+    let (exit, plain) = fixture.command(&results).await;
+    assert_eq!(exit, 0, "{plain}");
+    assert_eq!(payloads(&plain), "abcdef");
+    assert_eq!(plain.get("odd"), None);
+    assert_eq!(plain["results"][0].get("odd"), None);
+
+    let sorted = [&results[..], &["--sort", "odd"]].concat();
+    let input = json!({ "id": id, "sort": "odd" }).to_string();
+    let called = ["call", "fuzzer.results", "--input", &input];
+    for command in [&sorted[..], &called] {
+        let (exit, answer) = fixture.command(command).await;
+        assert_eq!(exit, 0, "{answer}");
+        let odd = answer.get("data").unwrap_or(&answer);
+        // A busy machine makes the time of another far from the rest as well.
+        assert_eq!(payloads(odd)[..1], *"c", "{odd}");
+        let numbers = odd["results"].as_array().unwrap().iter();
+        let numbers: Vec<_> = numbers.map(|it| it["odd"].as_u64().unwrap()).collect();
+        assert!(numbers[0] > 2 * numbers[1], "{numbers:?}");
+        assert_eq!(numbers.len(), 6);
     }
 }
 

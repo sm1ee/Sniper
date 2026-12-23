@@ -42,7 +42,7 @@ function fixture({ shown = true } = {}) {
   const fetch = c.fetch;
   c.fetch = (url, options) => {
     assert.equal(options, undefined, 'Only synthetic read-only requests are allowed.');
-    assert.match(url, /^\/api\/(?:workspace-state|fuzzer\/attacks\/[^?]+)\?session_id=/);
+    assert.match(url, /^\/api\/(?:workspace-state|fuzzer\/attacks\/[^?]+)\?(?:odd=true&)?session_id=/);
     return fetch(url, options);
   };
   f.seed([]);

@@ -68,7 +68,7 @@ function fixture() {
     requestAnimationFrame: callback => { callback(); return 1; },
     fetch(url, options) {
       assert.equal(options, undefined, 'This workflow must not start a run or use mutating requests.');
-      assert.match(url, /^\/api\/(?:fuzzer\/attacks(?:\/[^?]+)?|transactions\/[^?]+)\?(?:after=\d+&)?session_id=/);
+      assert.match(url, /^\/api\/(?:fuzzer\/attacks(?:\/[^?]+)?|transactions\/[^?]+)\?(?:odd=true&)?(?:after=\d+&)?session_id=/);
       const request = { url, ...deferred() }; requests.push(request); return request.promise;
     },
   });
@@ -266,7 +266,7 @@ for (const [sort, values] of [['status', [200, 404]], ['bytes', [10, 20]], ['dur
 }
 // The results table's headers, as the markup gives them: one per sortable column.
 function sortHeaders(f) {
-  const headers = ['index', 'payload', 'status', 'duration', 'bytes'].map(key => {
+  const headers = ['index', 'payload', 'status', 'duration', 'bytes', 'odd'].map(key => {
     const header = node(`head-${key}`), indicator = { textContent: '↕' };
     header.dataset = { sort: key };
     header.indicator = indicator;
@@ -300,6 +300,41 @@ test('a header sorts the results by its column, a second click reverses it, and 
   f.setFilter('fuzzerResultSort', 'duration');
   assert.equal(headers.duration.attributes['aria-sort'], 'descending');
   assert.equal(headers.status.attributes['aria-sort'], 'none');
+});
+test('Odd puts first what answered unlike the others, one read or many', async () => {
+  const f = fixture(), headers = sortHeaders(f);
+  f.c.setFuzzerAttackRecord({ ...run('run-a', [result(0), result(1), result(2), result(3)]), odd: [0, 9, 0, 21] }); f.c.renderFuzzer();
+  assert.deepEqual(indexes(f), [0, 1, 2, 3], 'the order of the attack stays until it is asked for');
+  assert.match(f.els.fuzzerResultsBody.innerHTML, /<td class="cell-odd">21<\/td>/);
+  assert.match(f.els.fuzzerResultsBody.innerHTML, /<td class="cell-odd is-none">0<\/td>/);
+  f.els.fuzzerResultsHead.dispatch('click', { target: headers.odd });
+  assert.deepEqual(indexes(f), [3, 1, 0, 2]);
+  assert.equal(headers.odd.attributes['aria-sort'], 'descending');
+  f.els.fuzzerResultsHead.dispatch('click', { target: headers.odd });
+  assert.deepEqual(indexes(f), [0, 2, 1, 3]);
+  f.setFilter('fuzzerResultSort', 'index');
+  f.setFilter('fuzzerResultSort', 'odd');
+  assert.deepEqual(indexes(f), [3, 1, 0, 2], 'Sort by starts it with the oddest too');
+  // A run read while it goes on: its numbers are for all that came, not only for the new ones.
+  f.state.fuzzerAttackRecord.running = true;
+  const following = f.c.followRestoredFuzzerAttack(f.state.fuzzerAttackRecord, 'session-a', () => true);
+  f.timers.shift()(); await tick();
+  assert.match(f.requests.at(-1).url, /\?odd=true&after=0&/);
+  f.requests.at(-1).resolve(response({ ...run('run-a', [result(0), result(1)]), running: true, odd: [0, 4] })); await tick();
+  assert.deepEqual(indexes(f), [1, 0]);
+  f.timers.shift()(); await tick();
+  f.requests.at(-1).resolve(response({ ...run('run-a', [result(2)]), running: true, odd: [3, 0, 8] })); await tick();
+  assert.deepEqual(indexes(f), [2, 0, 1]);
+  f.timers.shift()(); await tick();
+  f.requests.at(-1).resolve(response({ ...run('run-a', [result(0), result(1), result(2)]), odd: [0, 0, 7] })); await following;
+  assert.deepEqual(indexes(f), [2, 0, 1]);
+});
+test('a result whose number is not known yet is last and says so', () => {
+  const f = fixture();
+  f.c.setFuzzerAttackRecord({ ...run('run-a', [result(0), result(1)]), odd: [0] });
+  f.setFilter('fuzzerResultSort', 'odd');
+  assert.deepEqual(indexes(f), [0, 1]);
+  assert.match(f.els.fuzzerResultsBody.innerHTML, /<td class="cell-odd is-none">-<\/td>/);
 });
 test('payloads sort in natural order', () => {
   const f = fixture(), rows = [result(0), result(1), result(2)];

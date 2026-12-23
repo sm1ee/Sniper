@@ -2337,6 +2337,47 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
     }
 }
 
+// It holds 200 results at a time: the one that matters is not to be on page two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_reads_a_long_attack_from_its_odd_results_on() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    let (tools, _messages) = fixture.agent();
+    let mut payloads: Vec<String> = (1..=230).map(|number| number.to_string()).collect();
+    // No such route in the shop.
+    payloads[220] = "7/x".into();
+    let run = json!({
+        "request": 1, "positions": ["/orders/§1002§"], "payloads": payloads,
+        "url_encode": false,
+    });
+    let (_, told) = fixture.asked(&tools, "fuzzer_run", run, Answer::Send).await;
+    let mut told = told.unwrap();
+    let attack = told.split(&[' ', ':']).nth(1).unwrap().to_string();
+    while told.contains(": running") {
+        told = tools
+            .call("fuzzer_run", json!({ "attack": attack }))
+            .await
+            .unwrap();
+    }
+    let lines: Vec<_> = told.lines().collect();
+    assert!(
+        lines[0]
+            .ends_with("230 of 230 requests sent, those that answered unlike the others first."),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[1].contains(" 7/x → 404 "), "{}", lines[1]);
+    assert!(lines[1].contains(" odd "), "{}", lines[1]);
+    assert!(lines[2].contains(" 1 → 200 "), "{}", lines[2]);
+    assert!(!lines[2].contains(" odd "), "{}", lines[2]);
+
+    let rest = tools
+        .call("fuzzer_run", json!({ "attack": attack, "from": 200 }))
+        .await
+        .unwrap();
+    assert_eq!(rest.matches(" → 200 ").count(), 30, "{rest}");
+}
+
 // One that is offered and always refused sends the agent round in circles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_operation_the_agent_is_offered_is_one_it_may_ask_for() {

@@ -41,6 +41,8 @@ const MAX_FUZZER_STOP_MATCH_BYTES: usize = 1024;
 static MARKER_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$payload\$|§([^§]*)§").expect("valid marker regex"));
 
+mod odd;
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::{
@@ -48,6 +50,7 @@ use crate::{
     model::{BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
     proxy,
     state::AppState,
+    store::TransactionStore,
 };
 
 /// Part of a body that is not text: its bytes, or a position's original.
@@ -282,6 +285,29 @@ pub struct FuzzerAttackRecord {
     pub stopped: bool,
 }
 
+/// An attack as it is read, with what is not saved of it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FuzzerAttackView {
+    #[serde(flatten)]
+    pub record: FuzzerAttackRecord,
+    /// How odd each result is, when that was asked for: one number for each
+    /// from the first on, also those the reader has already, since every result
+    /// that comes in changes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub odd: Option<Vec<u32>>,
+}
+
+impl FuzzerAttackView {
+    /// The results with their numbers, the oddest first and like ones in the
+    /// attack's order. None from a Sniper that does not know the question.
+    pub fn oddest_first(&self) -> Option<Vec<(u32, &FuzzerAttackResult)>> {
+        let odd = self.odd.as_ref()?.iter().copied();
+        let mut results: Vec<_> = odd.zip(&self.record.results).collect();
+        results.sort_by_key(|(odd, _)| std::cmp::Reverse(*odd));
+        Some(results)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FuzzerAttackSummary {
     pub id: Uuid,
@@ -451,16 +477,6 @@ impl FuzzerStore {
             .cloned()
     }
 
-    /// The attack, and of a running one only the results after the first
-    /// `after`, for who has those. An ended one gives them all: ending sorts them.
-    pub async fn get_after(&self, id: Uuid, after: usize) -> Option<FuzzerAttackRecord> {
-        let mut attack = self.get(id).await?;
-        if attack.running {
-            attack.results.drain(..after.min(attack.results.len()));
-        }
-        Some(attack)
-    }
-
     /// Checkpoint running attacks without changing the live worker. Restoring
     /// this snapshot keeps completed results but never resumes the requests.
     pub async fn snapshot(&self, limit: Option<usize>) -> Vec<FuzzerAttackRecord> {
@@ -613,6 +629,30 @@ impl FuzzerAttackRecord {
     pub fn failed_count(&self) -> usize {
         let failed = self.results.iter().filter(|result| result.note.is_some());
         failed.count()
+    }
+
+    /// Of a running attack only the results after the first `after`, for who has
+    /// those. An ended one keeps them all: ending sorts them.
+    pub fn keep_after(&mut self, after: usize) {
+        if self.running {
+            self.results.drain(..after.min(self.results.len()));
+        }
+    }
+
+    /// How odd each result is among the others, in their order. Read from the
+    /// responses in History each time and never saved: the next result that
+    /// comes in changes it, and so does a request that is deleted there.
+    pub async fn odd(&self, store: &TransactionStore) -> Vec<u32> {
+        let ids: Vec<_> = self.results.iter().map(|it| it.transaction_id).collect();
+        let heads = store
+            .read_without_bodies(&ids, |record| {
+                record.response.as_ref().map(odd::ResponseHead::of)
+            })
+            .await;
+        let results = self.results.clone();
+        tokio::task::spawn_blocking(move || odd::oddness(&results, &heads))
+            .await
+            .unwrap_or_default()
     }
 
     /// "8 of 11 requests sent, 3 failed": a request that failed has a result
@@ -2236,13 +2276,14 @@ mod tests {
             let record = record(running);
             let id = record.id;
             store.insert(record).await;
-            let found = store.get_after(id, after).await.unwrap();
+            let mut found = store.get(id).await.unwrap();
+            found.keep_after(after);
             let indexes: Vec<_> = found.results.iter().map(|result| result.index).collect();
             assert_eq!(indexes, given, "running {running}, after {after}");
             assert_eq!(found.planned, 9);
             assert_eq!(store.get(id).await.unwrap().results.len(), 3);
         }
-        assert!(store.get_after(Uuid::new_v4(), 0).await.is_none());
+        assert!(store.get(Uuid::new_v4()).await.is_none());
     }
 
     #[tokio::test]

@@ -258,6 +258,7 @@ sniper-cli fuzzer set-template --transaction-id <uuid> --body-position 120:128 -
 sniper-cli fuzzer set-payloads --file payloads.txt --dry-run
 sniper-cli fuzzer run --attack-type sniper --dry-run
 sniper-cli fuzzer run --delay 200-800 --stop-on-match 'Welcome' --dry-run
+sniper-cli --output compact fuzzer results --id <uuid> --sort odd
 sniper-cli fuzzer stop --id <uuid> --dry-run
 sniper-cli capture intercept on --dry-run
 sniper-cli capture intercept list

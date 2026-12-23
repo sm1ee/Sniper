@@ -150,6 +150,9 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["showSessionViewMenu", "toggleSessionRowDetail"].includes(name))) {
     names = [...new Set([...names, "sessionRowDetailChoices"])];
   }
+  if (names.some(name => ["visibleFuzzerResults", "renderFuzzerResultsVirtual"].includes(name))) {
+    names = [...new Set([...names, ...["fuzzerResultOdd", "fuzzerResultMetric"].filter(name => !(name in globals))])];
+  }
   // Whatever asks HTTP history's filter asks since when it shows rows.
   if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "renderHistory", "historyEmptyMessage",
     "hydrateFilterForm", "applyFilterSettings"].includes(name))) {

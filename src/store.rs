@@ -3603,6 +3603,25 @@ impl TransactionStore {
         Some(self.rehydrate(record, &inner))
     }
 
+    /// What `read` makes of each of these records that is still here. It sees
+    /// them without the bodies that are on disk alone.
+    pub async fn read_without_bodies<T>(
+        &self,
+        ids: &[Option<Uuid>],
+        read: impl Fn(&TransactionRecord) -> Option<T>,
+    ) -> Vec<Option<T>> {
+        let mut made = Vec::with_capacity(ids.len());
+        // A capture waits for the lock, so it is not held for all of them.
+        for ids in ids.chunks(1_000) {
+            let inner = self.inner.read().await;
+            made.extend(ids.iter().map(|id| {
+                let index = inner.index_of(id.as_ref()?)?;
+                read(inner.entries.get(index)?)
+            }));
+        }
+        made
+    }
+
     /// Calls `visit` with every retained record and its bodies, oldest first.
     /// Reading every body back is file I/O far too long to hold a runtime worker
     /// that proxy tasks share, so it runs on a blocking thread. Also returns how

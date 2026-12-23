@@ -16,7 +16,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sniper::{
     event_log::EventLogEntry,
-    fuzzer::{FuzzerAttackRecord, FuzzerDelay, FuzzerStopMatch},
+    fuzzer::{FuzzerAttackRecord, FuzzerAttackView, FuzzerDelay, FuzzerStopMatch},
     history_retention::{history_retention_config_token, HistoryRetentionPolicy},
     history_selection::HistorySelection,
     intercept::{
@@ -3129,9 +3129,28 @@ enum FuzzerCommand {
     /// Stop the session's running fuzzer attack by ID
     Stop(SessionItemIdArgs),
     /// Show fuzzer attack results by ID
-    Results(SessionItemIdArgs),
+    Results(FuzzerResultsArgs),
     /// List past fuzzer attacks
     List(SessionLimitArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct FuzzerResultsArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    item: SessionItemIdArgs,
+    /// `odd` puts first the results that answered unlike the others, each with
+    /// a number `odd`: 0 when most of the attack answered as it did
+    #[arg(long, value_parser = ["odd"])]
+    sort: Option<String>,
+}
+
+impl FuzzerResultsArgs {
+    fn path(&self, session_id: Option<Uuid>) -> String {
+        let odd = if self.sort.is_some() { "?odd=true" } else { "" };
+        let path = format!("/api/fuzzer/attacks/{}{odd}", self.item.id);
+        session_query_path(&path, session_id)
+    }
 }
 
 #[derive(Args, Debug, Default)]
@@ -7098,6 +7117,12 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
         properties["file"]["description"] =
             json!(format!("Path of a JSON file; stdin takes the same. {held}"));
     }
+    if operation == "fuzzer.results" {
+        properties.insert("sort".into(), json!({
+            "type":["string","null"],"enum":["odd",null],
+            "description":"odd: the results that answered unlike the others first, each with a number `odd`, 0 when most of the attack answered as it did. Omitted or null keeps the order of the attack."
+        }));
+    }
     if operation == "examples" {
         properties.insert("operation".into(), json!({
             "type":["string","null"],
@@ -7533,7 +7558,8 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "stop_on_match",
             "stop_on_regex",
         ],
-        "fuzzer.status" | "fuzzer.results" | "fuzzer.stop" => &["id", "session_id"],
+        "fuzzer.status" | "fuzzer.stop" => &["id", "session_id"],
+        "fuzzer.results" => &["id", "session_id", "sort"],
         "fuzzer.list" => &["session_id", "limit"],
         "capture.intercept.on"
         | "capture.intercept.off"
@@ -7826,9 +7852,8 @@ fn fuzzer_input_preview(command: &FuzzerCommand) -> Value {
             "stop_on_match": args.stop_on_match,
             "stop_on_regex": args.stop_on_regex,
         }),
-        FuzzerCommand::Status(args) | FuzzerCommand::Stop(args) | FuzzerCommand::Results(args) => {
-            json_preview(args)
-        }
+        FuzzerCommand::Status(args) | FuzzerCommand::Stop(args) => json_preview(args),
+        FuzzerCommand::Results(args) => json_preview(args),
         FuzzerCommand::List(args) => json_preview(args),
     }
 }
@@ -8261,11 +8286,7 @@ fn fuzzer_api_preview(command: &FuzzerCommand) -> Value {
             None,
         ),
         // The attack record carries its results; there is no `/results` route.
-        FuzzerCommand::Results(args) => api_preview(
-            "GET",
-            session_query_path(&format!("/api/fuzzer/attacks/{}", args.id), args.session_id),
-            None,
-        ),
+        FuzzerCommand::Results(args) => api_preview("GET", args.path(args.item.session_id), None),
         FuzzerCommand::List(args) => {
             let mut params = Vec::new();
             if let Some(session_id) = args.session_id {
@@ -9838,7 +9859,10 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             command: FuzzerCommand::Status(call_session_item(operation, input)?),
         },
         "fuzzer.results" => Command::Fuzzer {
-            command: FuzzerCommand::Results(call_session_item(operation, input)?),
+            command: FuzzerCommand::Results(FuzzerResultsArgs {
+                item: call_session_item(operation, input)?,
+                sort: call_optional_enum_string(operation, input, "sort", &["odd"])?,
+            }),
         },
         "fuzzer.list" => Command::Fuzzer {
             command: FuzzerCommand::List(call_session_limit(operation, input)?),
@@ -14656,14 +14680,24 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             }))
         }
         FuzzerCommand::Results(args) => {
-            let session_id = resolve_session_id_arg(&api, args.session_id).await?;
-            let record: FuzzerAttackRecord = api
-                .get_json(&session_query_path(
-                    &format!("/api/fuzzer/attacks/{}", args.id),
-                    session_id,
-                ))
-                .await?;
-            print_json(&record)
+            let session_id = resolve_session_id_arg(&api, args.item.session_id).await?;
+            let view: FuzzerAttackView = api.get_json(&args.path(session_id)).await?;
+            if args.sort.is_none() {
+                return print_json(&view.record);
+            }
+            let results = view
+                .oddest_first()
+                .context("this Sniper is older and does not say how odd a result is")?
+                .into_iter()
+                .map(|(odd, result)| {
+                    let mut result = serde_json::to_value(result)?;
+                    result["odd"] = odd.into();
+                    Ok(result)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut shown = serde_json::to_value(&view.record)?;
+            shown["results"] = results.into();
+            print_json(&shown)
         }
         FuzzerCommand::List(args) => {
             let mut params = Vec::new();

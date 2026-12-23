@@ -5427,7 +5427,8 @@ body.pane-resizing-y {
 
 /* The result whose response stopped the attack. */
 /* A count or a time is short; the payload and a failure's reason are not. */
-.fuzzer-results-table th:nth-child(1) { width: 64px; }
+.fuzzer-results-table th:nth-child(1),
+.fuzzer-results-table th:nth-child(6) { width: 64px; }
 .fuzzer-results-table th:nth-child(3) { width: 84px; }
 .fuzzer-results-table th:nth-child(4),
 .fuzzer-results-table th:nth-child(5) { width: 104px; }
@@ -5435,6 +5436,14 @@ body.pane-resizing-y {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.fuzzer-results-table .cell-odd {
+  font-variant-numeric: tabular-nums;
+}
+
+.fuzzer-results-table .cell-odd.is-none {
+  color: var(--text-dim);
 }
 
 .fuzzer-result-matched > td:first-child {
@@ -11571,6 +11580,11 @@ button.utility-button.replay-tab-add {
   .fuzzer-results-card {
     flex-basis: 320px;
   }
+  /* The numbers leave the room to the payload, which says what was sent. */
+  .fuzzer-results-table th:nth-child(1) { width: 52px; }
+  .fuzzer-results-table th:nth-child(3) { width: 68px; }
+  .fuzzer-results-table th:nth-child(4),
+  .fuzzer-results-table th:nth-child(5) { width: 80px; }
   .fuzzer-options .fuzzer-disclosure-body { grid-template-columns: 1fr; }
   .fuzzer-shell.fuzzer-results-empty .fuzzer-top-row { flex: 0 0 auto; }
 }

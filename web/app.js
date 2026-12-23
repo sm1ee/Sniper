@@ -20606,6 +20606,12 @@ function fuzzerResultStatus(result) {
   return result.note ? null : fuzzerResultMetric(result.status);
 }
 
+// How unlike the others it answered. The server says it for the whole attack at
+// each read, as a result that comes in changes it for the earlier ones.
+function fuzzerResultOdd(sourceIndex) {
+  return fuzzerResultMetric(state.fuzzerAttackRecord?.odd?.[sourceIndex]);
+}
+
 function visibleFuzzerResults() {
   const view = fuzzerResultsWorkflowState();
   const rawResults = state.fuzzerAttackRecord?.results;
@@ -20656,6 +20662,7 @@ function visibleFuzzerResults() {
     if (view.sort === "status") return fuzzerResultStatus(result);
     if (view.sort === "bytes") return fuzzerResultMetric(result.response_bytes);
     if (view.sort === "duration") return fuzzerResultMetric(result.duration_ms);
+    if (view.sort === "odd") return fuzzerResultOdd(sourceIndex);
     return fuzzerResultMetric(result.index) ?? sourceIndex;
   };
   const payloadCollator = view.sort === "payload" ? new Intl.Collator(undefined, { numeric: true }) : null;
@@ -20697,6 +20704,7 @@ function initFuzzerResultsWorkflow() {
     input?.addEventListener(["status", "sort", "direction"].includes(field) ? "change" : "input", () => {
       const workflow = fuzzerResultsWorkflowState();
       workflow[field] = input.value;
+      if (field === "sort" && input.value === "odd") workflow.direction = "desc";
       workflow.invalidInputs ||= {};
       workflow.invalidInputs[field] = !!(input.validity?.badInput || input.validity?.stepMismatch);
       const shell = fuzzerResultsShell();
@@ -20706,13 +20714,16 @@ function initFuzzerResultsWorkflow() {
     });
   }
   els.fuzzerClearResultFiltersButton?.addEventListener("click", clearFuzzerResultFilters);
-  // A header sorts as Sort by does, and a second click reverses it.
+  // A header sorts as Sort by does, and a second click reverses it. Of the odd
+  // ones the oddest is wanted, so there the largest comes first.
   els.fuzzerResultsHead?.addEventListener("click", (event) => {
     if (event.target.closest(".table-col-resize")) return;
     const header = event.target.closest("[data-sort]");
     if (!header) return;
     const workflow = fuzzerResultsWorkflowState();
-    workflow.direction = workflow.sort === header.dataset.sort && workflow.direction === "asc" ? "desc" : "asc";
+    const reverse = { asc: "desc", desc: "asc" };
+    workflow.direction = workflow.sort === header.dataset.sort ? reverse[workflow.direction]
+      : header.dataset.sort === "odd" ? "desc" : "asc";
     workflow.sort = header.dataset.sort;
     const shell = fuzzerResultsShell();
     if (shell) shell.scrollTop = 0;
@@ -20939,7 +20950,7 @@ async function readFuzzerSavedRun(action) {
   workflow.notice = loadingNotice;
   renderFuzzerResultsWorkflow();
   try {
-    const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}`, workflow.sessionId));
+    const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?odd=true`, workflow.sessionId));
     if (!ownsSelection()) return;
     if (response.status === 404) {
       workflow.notice = "This saved run is no longer available. Refresh the retained-run list.";
@@ -21043,7 +21054,7 @@ function renderEmptyFuzzerResults(message, results) {
   if (els.fuzzerResultsBody) {
     const emptyMarkup = `
       <tr class="empty-row">
-        <td colspan="6">${escapeHtml(message || "No fuzzer results.")}</td>
+        <td colspan="7">${escapeHtml(message || "No fuzzer results.")}</td>
       </tr>
     `;
     els.fuzzerResultsBody.innerHTML = emptyMarkup;
@@ -21108,6 +21119,7 @@ function renderFuzzerResultsVirtual() {
     const selectionKey = fuzzerSelectionKeyForResult(result, sourceIndex);
     const selectedClass = state._selectedFuzzerResultKey === selectionKey ? " fuzzer-result-selected" : "";
     const matchedClass = result.matched ? " fuzzer-result-matched" : "";
+    const odd = fuzzerResultOdd(sourceIndex);
     rows.push(`
       <tr class="fuzzer-result-row${selectedClass}${matchedClass}" data-transaction-id="${escapeHtml(result.transaction_id || "")}" data-result-index="${resultIndex}" data-row-index="${rowIndex}" data-source-index="${sourceIndex}">
         <td>${resultIndex + 1}</td>
@@ -21115,15 +21127,16 @@ function renderFuzzerResultsVirtual() {
         <td>${result.note ? "Error" : escapeHtml(formatStatus(result.status))}</td>
         <td>${result.duration_ms == null ? "-" : `${result.duration_ms} ms`}</td>
         <td>${escapeHtml(formatSize(result.response_bytes))}</td>
+        <td class="cell-odd${odd ? "" : " is-none"}">${odd ?? "-"}</td>
         <td title="${escapeHtml(result.note || "")}">${escapeHtml(result.note || String(result.transaction_id || "-").slice(0, 8))}</td>
       </tr>
     `);
   }
 
   const fuzzerMarkup =
-    (topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="6" style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
+    (topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="7" style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
     rows.join("") +
-    (bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="6" style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : "");
+    (bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="7" style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : "");
   if (els.fuzzerResultsBody._rows !== fuzzerMarkup) {
     els.fuzzerResultsBody.innerHTML = fuzzerMarkup;
     els.fuzzerResultsBody._rows = fuzzerMarkup;
@@ -21288,7 +21301,7 @@ async function hydrateFuzzerAttackRecordById(recordId, sessionId) {
   const ownsLoad = () => generation === _fuzzerAttackLoadGeneration
     && state.fuzzerAttackRecordId === recordId && currentSessionId() === expectedSessionId;
   try {
-    const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}`, expectedSessionId));
+    const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?odd=true`, expectedSessionId));
     if (!ownsLoad()) {
       return;
     }
@@ -23324,7 +23337,7 @@ async function followFuzzerAttack(recordId, sessionId, owns, ownsView = owns) {
     await new Promise((resolve) => setTimeout(resolve, FUZZER_POLL_MS));
     if (!owns()) return null;
     try {
-      const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?after=${results.length}`, sessionId));
+      const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?odd=true&after=${results.length}`, sessionId));
       if (!owns()) return null;
       if (response.status === 404) {
         if (ownsView() && state.fuzzerAttackRecord?.id === recordId) {

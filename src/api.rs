@@ -3214,6 +3214,9 @@ struct FuzzerAttackQuery {
     session_id: Option<Uuid>,
     /// How many results of a running attack the caller has already.
     after: Option<usize>,
+    /// Asks how odd each result is among the others.
+    #[serde(default)]
+    odd: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -9408,10 +9411,15 @@ async fn get_fuzzer_attack(
     let id = ok_or_return!(parse_uuid_param(&id));
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    match session.fuzzer.get_after(id, query.after.unwrap_or(0)).await {
-        Some(record) => Json(record).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    let Some(mut record) = session.fuzzer.get(id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let odd = match query.odd {
+        true => Some(record.odd(&session.store).await),
+        false => None,
+    };
+    record.keep_after(query.after.unwrap_or(0));
+    Json(fuzzer::FuzzerAttackView { record, odd }).into_response()
 }
 
 async fn run_fuzzer_attack(
@@ -28294,6 +28302,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_attack_says_how_odd_each_result_is_when_asked() {
+        let (state, data_dir) = test_state("fuzzer-odd");
+        let session = state.session().await;
+        let now = chrono::Utc::now();
+        let mut results = Vec::new();
+        for index in 0..40 {
+            let id = Uuid::new_v4();
+            let side = |headers: serde_json::Value| {
+                serde_json::json!({
+                    "headers": headers, "body_preview": "same", "body_size": 4,
+                    "content_type": "text/html"
+                })
+            };
+            // One response has a header no other has, which only History knows.
+            let headers = match index {
+                9 => serde_json::json!([{ "name": "X-Debug", "value": "1" }]),
+                _ => serde_json::json!([]),
+            };
+            let record = serde_json::from_value(serde_json::json!({
+                "id": id, "sequence": 0, "started_at": now, "kind": "http", "method": "GET",
+                "scheme": "http", "host": "example.com", "path": format!("/{index}"),
+                "status": 200, "duration_ms": 5, "notes": [],
+                "request": side(serde_json::json!([])), "response": side(headers)
+            }));
+            session.store.insert(record.unwrap()).await;
+            results.push(serde_json::json!({
+                "index": index, "payload": index.to_string(), "transaction_id": id,
+                "status": 200, "duration_ms": 5, "response_bytes": 4, "note": null
+            }));
+        }
+        let id = Uuid::new_v4();
+        let attack: FuzzerAttackRecord = serde_json::from_value(serde_json::json!({
+            "id": id, "started_at": now, "completed_at": now, "status": "completed",
+            "running": true, "results": results,
+            "template": {
+                "scheme": "http", "host": "example.com", "method": "GET", "path": "/$payload$",
+                "headers": [], "body": "", "body_encoding": "utf8", "preview_truncated": false
+            }
+        }))
+        .unwrap();
+        session.fuzzer.insert(attack).await;
+        let read = async |after, odd| -> serde_json::Value {
+            let query = super::FuzzerAttackQuery {
+                session_id: None,
+                after,
+                odd,
+            };
+            let path = Path(id.to_string());
+            response_json(super::get_fuzzer_attack(State(state.clone()), path, Query(query)).await)
+                .await
+        };
+
+        assert_eq!(read(None, false).await.get("odd"), None);
+        // The numbers are for all results, also those the reader has.
+        let attack = read(Some(38), true).await;
+        assert_eq!(attack["results"].as_array().unwrap().len(), 2);
+        let mut odd = vec![0; 40];
+        odd[9] = 4;
+        assert_eq!(attack["odd"], serde_json::json!(odd));
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn fuzzer_and_websocket_read_paths_can_use_pinned_inactive_session() {
         let data_dir = std::env::temp_dir().join(format!(
             "sniper-test-fuzzer-websocket-pinned-session-{}",
@@ -28383,6 +28455,7 @@ mod tests {
             Query(super::FuzzerAttackQuery {
                 session_id: None,
                 after: None,
+                odd: false,
             }),
         )
         .await;
@@ -28401,6 +28474,7 @@ mod tests {
             Query(super::FuzzerAttackQuery {
                 session_id: Some(original_id),
                 after: None,
+                odd: false,
             }),
         )
         .await;
