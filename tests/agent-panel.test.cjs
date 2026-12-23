@@ -283,6 +283,31 @@ test("with nothing typed, Enter answers a card that waits and Escape skips it", 
   assert.deepEqual(answers().slice(2), ["stop"]);
 });
 
+test("one Escape skips the card or closes a list's details, by where the focus is", async () => {
+  const f = fixture(), text = f.get("agentText"), list = new Node();
+  let closed = 0;
+  const { onDetailEscape } = loadFunctions(["onDetailEscape", "isEditableTarget"], {
+    HTMLElement: Node, getActiveModalAction: () => null,
+    document: { querySelectorAll: (selector) => selector === "[data-detail-close]" ? [{ getClientRects: () => [{}], click: () => { closed += 1; } }] : [] },
+  });
+  assert.match(html, /<textarea [^>]*id="agentText"/);
+  Object.assign(text, { tagName: "TEXTAREA" });
+  Object.assign(list, { tagName: "DIV", closest: () => null });
+  // As the page has them: the document hears it first, then what has the focus.
+  const escape = async (target) => {
+    let prevented = false;
+    onDetailEscape({ key: "Escape", target, preventDefault() { prevented = true; } });
+    target.fire("keydown", { key: "Escape" });
+    await settle();
+    return prevented;
+  };
+  f.say([card()]);
+  assert.equal(await escape(list), true);
+  assert.deepEqual([closed, f.posts()], [1, []], "the card waits on");
+  assert.equal(await escape(text), false);
+  assert.deepEqual([closed, f.posts().map(([, body]) => body.answer)], [1, ["skip"]], "the details stay");
+});
+
 test("Enter answers a card as its button does, and with something typed the keys are the field's", async (t) => {
   t.mock.timers.enable({ apis: ["Date"] });
   const f = fixture(), text = f.get("agentText");
