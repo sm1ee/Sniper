@@ -10818,10 +10818,17 @@ async fn refuse_bad_text(
         code: CloseCode::Invalid,
         reason: "text is not UTF-8".into(),
     };
-    for ended in [
-        sender.send(WebSocketMessage::Close(Some(why))).await,
-        other.close().await,
-    ] {
+    // Both at once and not for ever: a side that does not read takes no close.
+    let closes = async {
+        tokio::join!(
+            sender.send(WebSocketMessage::Close(Some(why))),
+            other.close()
+        )
+    };
+    let Ok((first, second)) = tokio::time::timeout(Duration::from_secs(2), closes).await else {
+        return;
+    };
+    for ended in [first, second] {
         if let Err(error) = ended {
             warn!(?error, "failed to close a websocket after a bad text");
         }

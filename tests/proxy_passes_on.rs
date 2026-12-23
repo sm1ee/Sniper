@@ -506,6 +506,27 @@ async fn read_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
     Some((first, payload))
 }
 
+/// The row of the only WebSocket ends, and says why.
+async fn ends_for_its_bad_text(proxy: &Proxy) {
+    let session = proxy.state.session().await;
+    let mut row: Option<WebSocketSessionRecord> = None;
+    for _ in 0..1_500 {
+        let listed = session.websockets.list(None).await;
+        if let Some(listed) = listed.first() {
+            row = session.websockets.get(listed.id).await;
+        }
+        if row.as_ref().is_some_and(|row| row.closed_at.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let notes = row.unwrap().notes;
+    let told = notes.iter().any(|note| {
+        note == "Client websocket stream had text that is not UTF-8. It was not passed on, and Sniper ended the connection."
+    });
+    assert!(told, "{notes:?}");
+}
+
 // The client saw the connection die, and the row gave a word of the library.
 #[tokio::test]
 async fn a_websocket_text_that_is_not_utf_8_ends_the_socket_with_its_reason() {
@@ -542,23 +563,47 @@ async fn a_websocket_text_that_is_not_utf_8_ends_the_socket_with_its_reason() {
     let closed = heard.recv().await.map(|(kind, _)| kind);
     assert_eq!(closed, Some(0x88), "the site is told too");
 
-    let session = proxy.state.session().await;
-    let mut row: Option<WebSocketSessionRecord> = None;
-    for _ in 0..1_500 {
-        let listed = session.websockets.list(None).await;
-        if let Some(listed) = listed.first() {
-            row = session.websockets.get(listed.id).await;
+    ends_for_its_bad_text(&proxy).await;
+}
+
+// The close waited for a client that reads nothing, and the site was not told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_does_not_read_does_not_keep_a_bad_websocket_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = listener.local_addr().unwrap();
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (told, ended) = tokio::sync::oneshot::channel();
+    let counts = sent.clone();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let head = read_head(&mut socket).await;
+        let key = header(&head, "sec-websocket-key").unwrap();
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        let answer = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+        socket.write_all(answer.as_bytes()).await.unwrap();
+        let mut frame = vec![0x82, 126, 0x40, 0];
+        frame.resize(4 + 0x4000, 0);
+        while socket.write_all(&frame).await.is_ok() {
+            counts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if row.as_ref().is_some_and(|row| row.closed_at.is_some()) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let notes = row.unwrap().notes;
-    let told = notes.iter().any(|note| {
-        note == "Client websocket stream had text that is not UTF-8. It was not passed on, and Sniper ended the connection."
+        let _ = told.send(());
     });
-    assert!(told, "{notes:?}");
+    let proxy = Proxy::start("bad-text-full-socket").await;
+    let mut client = TcpStream::connect(proxy.address).await.unwrap();
+    let request = format!("GET http://{site}/chat HTTP/1.1\r\nHost: {site}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+    assert!(read_head(&mut client).await.contains(" 101 "));
+    // Until nothing more goes through.
+    let mut before = usize::MAX;
+    while before != sent.load(std::sync::atomic::Ordering::Relaxed) {
+        before = sent.load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let bad = [0x81, 0x82, 0, 0, 0, 0, 0xff, 0xfe];
+    client.write_all(&bad).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(30), ended).await;
+    assert!(ended.is_ok(), "the site still has its connection");
+    ends_for_its_bad_text(&proxy).await;
 }
 
 /// Tells of each upload how it was framed, its size, and whether it is what
