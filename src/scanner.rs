@@ -1999,6 +1999,50 @@ fn set_cookie_attribute_value<'a>(value: &'a str, name: &str) -> Option<&'a str>
 
 // ── Rule 4: Sensitive Data Exposure ──
 
+/// How many values of one kind of secret one response can list. A dump holds
+/// thousands, and twenty say what it is.
+const MAX_SECRETS_OF_A_KIND: usize = 20;
+
+/// Lists the secret at `span` of the response's body, unless its value is
+/// among those of its kind already, which begin at `listed`. Says whether the
+/// kind has room for another.
+fn list_secret(
+    record: &TransactionRecord,
+    findings: &mut Vec<ScannerFinding>,
+    listed: usize,
+    severity: &Severity,
+    title: &str,
+    detail: &str,
+    span: std::ops::Range<usize>,
+) -> bool {
+    let Some(response) = &record.response else {
+        return false;
+    };
+    let body = &response.body_preview;
+    let start = span.start;
+    let evidence = truncate_evidence(&body[span], 80);
+    if !findings[listed..]
+        .iter()
+        .any(|secret| secret.evidence == evidence)
+    {
+        let mut secret = make_finding(
+            record,
+            severity.clone(),
+            "disclosure",
+            title,
+            detail,
+            evidence,
+        );
+        // The same text may occur earlier, in a header or as a part of a longer
+        // value. Navigate to this accepted match.
+        let newlines = body[..start].bytes().filter(|byte| *byte == b'\n').count();
+        let line = response.headers.len() + 3 + newlines;
+        secret.location = Some(location_for_line(record, "response", line));
+        findings.push(secret);
+    }
+    findings.len() - listed < MAX_SECRETS_OF_A_KIND
+}
+
 fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     let response = match &record.response {
         Some(r) => r,
@@ -2568,9 +2612,11 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     let mut target_repetitions = None;
     let mut token_grant = None;
     // A connection string's password is reported with the string it opens.
-    let connection = (candidate[conn_idx] && body.as_bytes().contains(&b';'))
-        .then(|| connection_string_password_match(body))
-        .flatten();
+    let connections = if candidate[conn_idx] && body.as_bytes().contains(&b';') {
+        connection_string_password_matches(body)
+    } else {
+        Vec::new()
+    };
     for (idx, &is_cand) in candidate[..PATTERNS.len()].iter().enumerate() {
         if !is_cand {
             continue;
@@ -2580,25 +2626,16 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             continue;
         }
         if let Some(re) = &COMPILED[idx] {
+            let listed = findings.len();
+            let title = format!("{label} detected in response");
+            let detail = format!(
+                "{label} found in response body. This may expose sensitive information to clients."
+            );
             if label == "Password" {
-                let excluded = connection.as_ref().map(|(range, _)| range);
-                if let Some(span) = password_response_match(body, script, re, excluded) {
-                    let mut finding = make_finding(
-                        record,
-                        severity.clone(),
-                        "disclosure",
-                        format!("{label} detected in response"),
-                        format!("{label} found in response body. This may expose sensitive information to clients."),
-                        truncate_evidence(&body[span.clone()], 80),
-                    );
-                    let line = response.headers.len()
-                        + 3
-                        + body[..span.start]
-                            .bytes()
-                            .filter(|byte| *byte == b'\n')
-                            .count();
-                    finding.location = Some(location_for_line(record, "response", line));
-                    findings.push(finding);
+                for span in password_response_matches(body, script, re, &connections) {
+                    if !list_secret(record, findings, listed, severity, &title, &detail, span) {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -2679,40 +2716,34 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 if is_embedded_in_base64(body, &m) {
                     continue;
                 }
-                let mut finding = make_finding(
+                if !list_secret(
                     record,
-                    severity.clone(),
-                    "disclosure",
-                    format!("{label} detected in response"),
-                    format!("{label} found in response body. This may expose sensitive information to clients."),
-                    truncate_evidence(m.as_str(), 80),
-                );
-                if label == "Replicate API Token" {
-                    // The same value may occur earlier inside a rejected opaque
-                    // identifier or header. Navigate to this accepted body match.
-                    let line = response.headers.len()
-                        + 3
-                        + body[..m.start()]
-                            .bytes()
-                            .filter(|byte| *byte == b'\n')
-                            .count();
-                    finding.location = Some(location_for_line(record, "response", line));
+                    findings,
+                    listed,
+                    severity,
+                    &title,
+                    &detail,
+                    m.range(),
+                ) {
+                    break;
                 }
-                findings.push(finding);
-                break;
             }
         }
     }
 
-    if let Some((_, evidence)) = connection {
-        findings.push(make_finding(
+    let listed = findings.len();
+    for span in connections {
+        if !list_secret(
             record,
-            Severity::High,
-            "disclosure",
+            findings,
+            listed,
+            &Severity::High,
             "Connection string with password detected in response",
             "A database connection string with its password was found in the response body. Anyone who reads it can log in to the database it names.",
-            evidence,
-        ));
+            span,
+        ) {
+            break;
+        }
     }
     if candidate[ip_idx] {
         check_internal_ip_disclosure(record, body, findings);
@@ -2727,12 +2758,11 @@ const CONNECTION_STRING_PASSWORD_PATTERN: &str = r#"(?i)\b(?:data source|server|
 static CONNECTION_STRING_PASSWORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(CONNECTION_STRING_PASSWORD_PATTERN).unwrap());
 
-/// The first connection string in `body` with a real password: where it is,
-/// and its evidence.
-fn connection_string_password_match(body: &str) -> Option<(std::ops::Range<usize>, String)> {
+/// The connection strings in `body` with a real password.
+fn connection_string_password_matches(body: &str) -> Vec<std::ops::Range<usize>> {
     CONNECTION_STRING_PASSWORD
         .captures_iter(body)
-        .find(|captures| {
+        .filter(|captures| {
             // A key of a connection string is nothing's property. In a script
             // `t.host=e.host,…;…t.password=e.password` is a run of assignments.
             let of_an_object = |at: usize| body[..at].ends_with('.');
@@ -2753,10 +2783,8 @@ fn connection_string_password_match(body: &str) -> Option<(std::ops::Range<usize
                 && !secret_candidate_is_masked(value)
                 && !secret_candidate_is_placeholder(value)
         })
-        .map(|captures| {
-            let whole = captures.get(0).expect("whole match");
-            (whole.range(), truncate_evidence(whole.as_str(), 80))
-        })
+        .map(|captures| captures.get(0).expect("whole match").range())
+        .collect()
 }
 
 // A supported token can occur inside a longer URL-safe opaque identifier.
@@ -2784,19 +2812,22 @@ fn check_internal_ip_disclosure(
 ) {
     static INTERNAL_IP: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(INTERNAL_IP_PATTERN).unwrap());
+    let listed = findings.len();
     for m in INTERNAL_IP.find_iter(body) {
         if is_embedded_in_base64(body, &m) || !internal_ip_match_has_network_context(body, &m) {
             continue;
         }
-        findings.push(make_finding(
+        if !list_secret(
             record,
-            Severity::Low,
-            "disclosure",
+            findings,
+            listed,
+            &Severity::Low,
             "Internal IP address detected in response",
             "Internal IP address found in response body. This may expose sensitive information to clients.",
-            truncate_evidence(m.as_str(), 80),
-        ));
-        break;
+            m.range(),
+        ) {
+            break;
+        }
     }
 }
 
@@ -2903,17 +2934,20 @@ fn token_mixes_cases_and_digits(token: &str) -> bool {
 // Keep the old accepted candidates as a compatibility floor. Completing a
 // quoted prefix can expose a suffix rejected by existing heuristics; that must
 // improve evidence, not silently remove an already reported finding.
-fn password_response_match(
+fn password_response_matches(
     body: &str,
     script: bool,
     legacy: &Regex,
-    excluded: Option<&std::ops::Range<usize>>,
-) -> Option<std::ops::Range<usize>> {
+    excluded: &[std::ops::Range<usize>],
+) -> Vec<std::ops::Range<usize>> {
     // A key inside the connection string is the string's own. Where its
     // value ends says nothing: the string's password stops at a `;`, and
     // this pattern reads on through `;Encrypt=True`, past the string's end.
-    let is_excluded = |start: usize| excluded.is_some_and(|range| range.contains(&start));
-    let legacy_match = legacy.captures_iter(body).find_map(|captures| {
+    let is_excluded = |start: usize| {
+        let next = excluded.partition_point(|range| range.end <= start);
+        excluded.get(next).is_some_and(|range| range.start <= start)
+    };
+    let legacy_matches = legacy.captures_iter(body).filter_map(|captures| {
         let m = captures.get(0)?;
         if !password_candidate_looks_like_secret(&captures, script)
             || is_embedded_in_base64(body, &m)
@@ -2939,13 +2973,8 @@ fn password_response_match(
         Regex::new(r#"(?i)(?:\b|[_-])(?:password|passwd|pwd)\b\s*["']?\s*[:=]\s*["']"#)
             .expect("valid password key pattern")
     });
+    let mut spans: Vec<_> = legacy_matches.collect();
     for head in HEADS.find_iter(body) {
-        if legacy_match
-            .as_ref()
-            .is_some_and(|span| head.start() >= span.start)
-        {
-            break;
-        }
         if password_key_names_a_package(body, head.start()) {
             continue;
         }
@@ -2962,10 +2991,21 @@ fn password_response_match(
             && password_value_looks_like_secret(value, true, script)
             && !is_span_embedded_in_base64(body, head.start(), end)
         {
-            return Some(head.start()..end);
+            spans.push(head.start()..end);
         }
     }
-    legacy_match
+    // The sort is stable, so a legacy match goes before the literal at the same
+    // key. A key inside a value that is listed is a part of that value.
+    spans.sort_by_key(|span| span.start);
+    let mut listed_to = 0;
+    spans.retain(|span| {
+        let apart = span.start >= listed_to;
+        if apart {
+            listed_to = span.end;
+        }
+        apart
+    });
+    spans
 }
 
 // ASCII quote/backslash offsets are always UTF-8 boundaries. Each discovered
@@ -7590,6 +7630,86 @@ mod tests {
     }
 
     #[test]
+    fn every_secret_of_one_kind_is_listed_once_and_twenty_at_most() {
+        let key = |n: usize| format!("npm_{n:036}");
+        let secrets = |body: &str, title: &str| -> Vec<(String, Option<usize>)> {
+            let record = make_record(vec![], vec![("content-type", "text/plain")], body, 200);
+            scan_transaction(&record, &ScannerConfig::default())
+                .into_iter()
+                .filter(|finding| finding.title == title)
+                .map(|finding| {
+                    let line = finding.location.and_then(|location| location.line);
+                    (finding.evidence, line)
+                })
+                .collect()
+        };
+        let npm = "npm Access Token detected in response";
+        // One header, so the body begins on line 4.
+        assert_eq!(
+            secrets(&format!("{}\n{}\n{}", key(1), key(2), key(1)), npm),
+            [(key(1), Some(4)), (key(2), Some(5))]
+        );
+        let many = (0..25).map(key).collect::<Vec<_>>().join("\n");
+        let listed = secrets(&many, npm);
+        assert_eq!(listed.len(), 20);
+        assert_eq!(listed[19], (key(19), Some(23)));
+        // The second address is also the beginning of the first.
+        assert_eq!(
+            secrets(
+                "host: 10.0.0.12\nhost: 10.0.0.1\nhost: 10.0.0.12",
+                "Internal IP address detected in response"
+            ),
+            [
+                ("10.0.0.12".to_string(), Some(4)),
+                ("10.0.0.1".to_string(), Some(5))
+            ]
+        );
+        assert_eq!(
+            secrets(
+                "db.password=Xk29pLm7Qw\nx=1\nsmtp.password=\"Rt5\\\"8vBn2Zq\"\nftp.password=Xk29pLm7Qw",
+                "Password detected in response"
+            ),
+            [
+                ("password=Xk29pLm7Qw".to_string(), Some(4)),
+                ("password=\"Rt5\\\"8vBn2Zq\"".to_string(), Some(6))
+            ]
+        );
+        let connection = |db: &str| format!("Server={db};User ID=sa;Password=Xk29pLm7{db}");
+        let two = format!("{}\n{}", connection("one"), connection("two"));
+        assert_eq!(
+            secrets(&two, "Connection string with password detected in response"),
+            [(connection("one"), Some(4)), (connection("two"), Some(5))]
+        );
+        // The password of a string is reported with the string.
+        assert!(secrets(&two, "Password detected in response").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_secret_beside_a_listed_one_is_listed_live_and_by_a_rescan() {
+        let page =
+            |body: String| make_record(vec![], vec![("content-type", "text/plain")], &body, 200);
+        let key = |n: usize| format!("npm_{n:036}");
+        let records = [page(key(1)), page(format!("{} {}", key(1), key(2)))];
+        let config = ScannerConfig::default();
+        let store = ScannerStore::new(100);
+        let mut rescan = Rescan::new(config.clone());
+        for record in &records {
+            for finding in scan_transaction(record, &config) {
+                store.push(finding).await;
+            }
+            rescan.scan(record);
+        }
+        let keys = |findings: Vec<ScannerFinding>| -> HashSet<_> {
+            findings.iter().map(finding_dedup_key).collect()
+        };
+        let live = store.snapshot(None).await;
+        for key in [key(1), key(2)] {
+            assert!(live.iter().any(|finding| finding.evidence == key));
+        }
+        assert_eq!(keys(live), keys(rescan.finish().0));
+    }
+
+    #[test]
     fn sensitive_scanner_ignores_standalone_aws_access_key_id() {
         let body = r#"{"aws_access_key_id":"AKIA1234567890ABCDEF"}"#;
         let record = make_record(
@@ -11434,7 +11554,10 @@ mod tests {
     fn password_match_for_test(body: &str, script: bool, corrected: bool) -> Option<String> {
         let legacy = Regex::new(r#"(?i)(?:\b|[_-])(?:password|passwd|pwd)\b\s*["']?\s*[:=]\s*(?:"([^"]{4,})"|'([^']{4,})'|([^\s"'<>{}]{4,}))"#).unwrap();
         if corrected {
-            password_response_match(body, script, &legacy, None).map(|span| body[span].to_string())
+            password_response_matches(body, script, &legacy, &[])
+                .into_iter()
+                .next()
+                .map(|span| body[span].to_string())
         } else {
             legacy.captures_iter(body).find_map(|captures| {
                 let m = captures.get(0)?;
@@ -11681,7 +11804,8 @@ mod tests {
             .iter()
             .filter(|f| f.title == "Password detected in response")
             .collect();
-        assert_eq!(passwords.len(), 1);
+        assert_eq!(passwords.len(), 2);
+        assert_eq!(passwords[1].evidence, r#"password:"Ef56Gh78""#);
         assert_eq!(passwords[0].evidence, evidence);
         assert_eq!(passwords[0].severity, Severity::High);
         assert_eq!(passwords[0].category, "disclosure");
