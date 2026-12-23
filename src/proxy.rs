@@ -49,7 +49,10 @@ use tokio_tungstenite::{
             derive_accept_key,
             machine::TryParse,
         },
-        protocol::{Message as WebSocketMessage, Role},
+        protocol::{
+            frame::{coding::CloseCode, CloseFrame},
+            Message as WebSocketMessage, Role,
+        },
         Error as TungsteniteError,
     },
     MaybeTlsStream, WebSocketStream,
@@ -10487,7 +10490,12 @@ async fn relay_websocket_session(
             recorder.as_ref(),
         ) => {
             match ended.context("failed to relay client websocket frame upstream")? {
-                Some(end) => format!("Client websocket stream {end}"),
+                Some(end) => {
+                    if end == NOT_UTF8 {
+                        refuse_bad_text(&mut client_sink, &mut upstream_sink).await;
+                    }
+                    format!("Client websocket stream {end}")
+                }
                 None => {
                     if let Err(error) = client_sink.close().await {
                         warn!(?error, "failed to flush client websocket close reply");
@@ -10506,7 +10514,12 @@ async fn relay_websocket_session(
             recorder.as_ref(),
         ) => {
             match ended.context("failed to relay upstream websocket frame to client")? {
-                Some(end) => format!("Upstream websocket stream {end}"),
+                Some(end) => {
+                    if end == NOT_UTF8 {
+                        refuse_bad_text(&mut upstream_sink, &mut client_sink).await;
+                    }
+                    format!("Upstream websocket stream {end}")
+                }
                 None => {
                     if let Err(error) = upstream_sink.close().await {
                         warn!(?error, "failed to flush upstream websocket close reply");
@@ -10523,6 +10536,31 @@ async fn relay_websocket_session(
     Ok(close_note)
 }
 
+/// shortcut: the library that reads the frames gives no bytes of such a text;
+/// relay frames as they are if somebody has to send a server one.
+const NOT_UTF8: &str =
+    "had text that is not UTF-8. It was not passed on, and Sniper ended the connection.";
+
+/// Ends both sides of a relay as WebSocket has it for such a text. Without a
+/// close frame the client saw a connection that died.
+async fn refuse_bad_text(
+    sender: &mut (impl Sink<WebSocketMessage, Error = TungsteniteError> + Unpin),
+    other: &mut (impl Sink<WebSocketMessage, Error = TungsteniteError> + Unpin),
+) {
+    let why = CloseFrame {
+        code: CloseCode::Invalid,
+        reason: "text is not UTF-8".into(),
+    };
+    for ended in [
+        sender.send(WebSocketMessage::Close(Some(why))).await,
+        other.close().await,
+    ] {
+        if let Err(error) = ended {
+            warn!(?error, "failed to close a websocket after a bad text");
+        }
+    }
+}
+
 /// Carries one way of a relay to its end: `None` once a close frame is passed
 /// on, otherwise how the stream ended.
 async fn relay_websocket_frames(
@@ -10534,6 +10572,7 @@ async fn relay_websocket_frames(
     while let Some(message) = from.next().await {
         let message = match message {
             Ok(message) => message,
+            Err(TungsteniteError::Utf8) => return Ok(Some(NOT_UTF8.to_string())),
             Err(error) => return Ok(Some(format!("error: {error}"))),
         };
         if let Some(recorder) = recorder {

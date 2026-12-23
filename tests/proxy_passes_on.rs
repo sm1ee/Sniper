@@ -9,8 +9,12 @@ use rustls::{
     RootCertStore, ServerConfig,
 };
 use sniper::{
-    config::AppConfig, model::TransactionRecord, proxy::serve_proxy,
-    runtime::RuntimeSettingsUpdate, state::AppState, upstream_proxy::UpstreamProxy,
+    config::AppConfig,
+    model::{TransactionRecord, WebSocketSessionRecord},
+    proxy::serve_proxy,
+    runtime::RuntimeSettingsUpdate,
+    state::AppState,
+    upstream_proxy::UpstreamProxy,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -365,4 +369,75 @@ async fn an_upstream_proxy_that_is_down_is_named() {
         "{:?}",
         row.notes
     );
+}
+
+/// One frame of a WebSocket, unmasked: its first byte and its payload.
+async fn read_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let first = stream.read_u8().await.ok()?;
+    let second = stream.read_u8().await.ok()?;
+    let mut mask = [0; 4];
+    if second & 0x80 != 0 {
+        stream.read_exact(&mut mask).await.ok()?;
+    }
+    let mut payload = vec![0; (second & 0x7f) as usize];
+    stream.read_exact(&mut payload).await.ok()?;
+    for (at, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[at % 4];
+    }
+    Some((first, payload))
+}
+
+// The client saw the connection die, and the row gave a word of the library.
+#[tokio::test]
+async fn a_websocket_text_that_is_not_utf_8_ends_the_socket_with_its_reason() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = listener.local_addr().unwrap();
+    let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let head = read_head(&mut socket).await;
+        let key = header(&head, "sec-websocket-key").unwrap();
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        let answer = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+        socket.write_all(answer.as_bytes()).await.unwrap();
+        while let Some(frame) = read_frame(&mut socket).await {
+            let _ = told.send(frame);
+        }
+    });
+    let proxy = Proxy::start("bad-websocket-text").await;
+    let mut client = TcpStream::connect(proxy.address).await.unwrap();
+    let request = format!("GET http://{site}/chat HTTP/1.1\r\nHost: {site}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+    assert!(read_head(&mut client).await.contains(" 101 "));
+    // Masked with zeros: `ok`, then a text that is not UTF-8.
+    let sent = [
+        &[0x81, 0x82, 0, 0, 0, 0, b'o', b'k'][..],
+        &[0x81, 0x82, 0, 0, 0, 0, 0xff, 0xfe],
+    ];
+    client.write_all(&sent.concat()).await.unwrap();
+
+    let ended = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut client)).await;
+    let (kind, reason) = ended.unwrap().expect("a close frame");
+    assert_eq!((kind, &reason[..2]), (0x88, &1007_u16.to_be_bytes()[..]));
+    assert_eq!(heard.recv().await.unwrap(), (0x81, b"ok".to_vec()));
+    let closed = heard.recv().await.map(|(kind, _)| kind);
+    assert_eq!(closed, Some(0x88), "the site is told too");
+
+    let session = proxy.state.session().await;
+    let mut row: Option<WebSocketSessionRecord> = None;
+    for _ in 0..250 {
+        let listed = session.websockets.list(None).await;
+        if let Some(listed) = listed.first() {
+            row = session.websockets.get(listed.id).await;
+        }
+        if row.as_ref().is_some_and(|row| row.closed_at.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let notes = row.unwrap().notes;
+    let told = notes.iter().any(|note| {
+        note == "Client websocket stream had text that is not UTF-8. It was not passed on, and Sniper ended the connection."
+    });
+    assert!(told, "{notes:?}");
 }
