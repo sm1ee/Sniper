@@ -533,6 +533,7 @@ const KEYS: &[Key] = &[
 fn gone(target: u64, error: String) -> String {
     match error.as_str() {
         SLOW => error,
+        "Element is not focusable" => format!("@{target} takes no keys."),
         _ => format!("@{target} is no longer to be seen on the page. Read it again."),
     }
 }
@@ -1097,6 +1098,8 @@ const COVERED: &str = r#"function (x, y) {
     for (let at = inner; at; at = at.assignedSlot || at.parentNode || at.host) if (at === outer) return true;
     return false;
   };
+  const used = wanted.closest("label,a,button,input,select,textarea");
+  if ((used?.control || used)?.matches(":disabled")) return "is disabled";
   const elsewhere = "is not where a click can reach it: use press with Enter or Space instead";
   let hit;
   for (const element of chain) {
@@ -1187,7 +1190,9 @@ const SELECT: &str = r#"function (wanted) {
   const option =
     options.find((option) => option.value === wanted) ||
     options.find((option) => option.label.trim() === wanted.trim());
-  if (!option || option.disabled) return "does not have this choice";
+  if (!option) return "does not have this choice";
+  // Or the group that it is in.
+  if (option.matches(":disabled")) return "does not offer this choice now";
   option.selected = true;
   const view = this.ownerDocument.defaultView;
   for (const name of ["input", "change"]) this.dispatchEvent(new view.Event(name, { bubbles: true }));
@@ -1516,6 +1521,7 @@ mod tests {
                  getComputedStyle: (it) => ({{ pointerEvents: it.lets ? 'none' : 'auto' }}) }} }});
              const node = (tagName, more = {{}}) => ({{ nodeType: 1, tagName, id: '', innerText: '',
                getAttribute: () => null, getRootNode: () => ({{}}),
+               matches: () => false,
                closest(names) {{
                  for (let at = this; at; at = at.parentNode)
                    if (names.split(',').includes(at.tagName.toLowerCase())) return at;
@@ -1580,6 +1586,13 @@ mod tests {
                 "span",
                 "",
             ),
+            // The page hears nothing of it.
+            (
+                "const it = node('BUTTON', { matches: (names) => names === ':disabled' })"
+                    .to_string(),
+                "it",
+                "is disabled",
+            ),
             // A label has the click for its box.
             (
                 "const it = node('INPUT'); const label = node('LABEL', { control: it });
@@ -1590,7 +1603,7 @@ mod tests {
             ),
             // One on a link in the label is for the link.
             (
-                "const it = node('LABEL', { control: {} }); const a = node('A', { parentNode: it })"
+                "const it = node('LABEL', { control: node('INPUT') }); const a = node('A', { parentNode: it })"
                     .to_string(),
                 "a",
                 reach,
