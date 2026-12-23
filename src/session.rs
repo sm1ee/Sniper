@@ -3112,7 +3112,13 @@ impl SessionRegistry {
             // Before the rewrite below, which drops what could not be read. The
             // next load then finds a whole file, so this is said once.
             let copy = keep_damaged_transactions_file_aside(&transactions_path(&storage_dir));
-            snapshot.event_log.insert(0, damage.event(copy));
+            let event = damage.event(copy);
+            // A load that ended before the repaired file was in place said it
+            // already, with the name of a copy that this one replaced.
+            if (snapshot.event_log.first()).is_some_and(|last| last.title == event.title) {
+                snapshot.event_log.remove(0);
+            }
+            snapshot.event_log.insert(0, event);
         }
         if repaired_open_websockets
             || replayed_transaction_journal
@@ -3130,6 +3136,11 @@ impl SessionRegistry {
                     (record, locator)
                 })
                 .collect();
+            if damaged_history.is_some() {
+                // First, or an end after the rewrite would leave a whole file
+                // and nothing that says what is missing from it.
+                write_state_without_traffic(&storage_dir, &snapshot)?;
+            }
             let path = transactions_path(&storage_dir);
             // Journal deletion can leave metadata-only survivors. Copy their
             // existing body lines and adopt the new offsets before truncating
@@ -13024,9 +13035,12 @@ mod tests {
                 std::fs::remove_dir_all(&dir).unwrap();
                 crate::platform::rename(&crash, &dir).unwrap();
                 for _ in 0..2 {
-                    let (rows, bodies, _events, _copies) = opened_history(&registry, id).await;
+                    let (rows, bodies, events, copies) = opened_history(&registry, id).await;
                     assert_eq!(rows, ids[..5], "a crash before {at}");
                     assert_eq!(bodies, whole, "a crash before {at}");
+                    assert_eq!((events.len(), copies), (1, 1), "a crash before {at}");
+                    let lost = format!("{} of 5 requests", 5 - whole);
+                    assert!(events[0].starts_with(&lost), "{lost}: {}", events[0]);
                 }
             }
             let _ = std::fs::remove_dir_all(data_dir);
