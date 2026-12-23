@@ -161,6 +161,7 @@ const AREAS: &[(&str, &str, Option<&str>)] = &[
     ("capture.browser.", "the browsers", None),
     ("templates.", "Scan", Some("scan")),
     ("vulndata.", "the vulnerability data", None),
+    ("access.", "the checks of access", Some("access")),
     ("sign_in.", "the saved sign-ins", None),
     (
         "capture.http.unread",

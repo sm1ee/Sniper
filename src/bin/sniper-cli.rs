@@ -353,6 +353,12 @@ enum Command {
         #[command(subcommand)]
         command: SignInCommand,
     },
+    /// Send captured requests again as other accounts and signed out, and see
+    /// who is given what the first user is given.
+    Access {
+        #[command(subcommand)]
+        command: AccessCommand,
+    },
     /// The TCP and UDP relay: listeners, recorded connections, intercept and
     /// replay. CONNECT tunnels that carry no HTTP land here too.
     Tcp {
@@ -1054,6 +1060,146 @@ async fn handle_sign_in(api: ApiClient, command: SignInCommand) -> Result<()> {
         SignInCommand::Remove(args) => ("/api/sign-ins/remove", json_preview(args)),
     };
     print_json(&api.post_json::<_, Value>(path, &body).await?)
+}
+
+#[derive(Subcommand, Debug)]
+enum AccessCommand {
+    /// Start a check. With --dry-run, count what it would send.
+    Check(AccessCheckArgs),
+    /// The checks of a session, the newest first, without their endpoints.
+    List(SessionIdArgs),
+    /// One check, with a row for each endpoint: those that stand out first.
+    Show(SessionItemIdArgs),
+    /// Stop a check. What it has done stays.
+    Stop(SessionItemIdArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct AccessCheckArgs {
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// A captured request, by its ID or its number in HTTP history. Repeat it
+    /// or comma-separate; not with a filter.
+    #[arg(long = "request", value_name = "ID_OR_NUMBER", value_delimiter = ',')]
+    requests: Vec<String>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    filter: HistoryFilterArgs,
+    /// A saved sign-in to send them as (`sign-in list`); repeat for several.
+    #[arg(long = "as", value_name = "NAME")]
+    #[serde(rename = "as")]
+    accounts: Vec<String>,
+    /// Send them without a sign-in too.
+    #[arg(long)]
+    signed_out: bool,
+    /// Wait between requests, in milliseconds: `500`, or a random time in a
+    /// range such as `200-800`
+    #[arg(long, alias = "sleep", value_parser = parse_fuzzer_delay)]
+    delay: Option<FuzzerDelay>,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
+}
+
+impl AccessCheckArgs {
+    fn body(&self, session_id: Option<Uuid>, requests: &[String]) -> Value {
+        json!({
+            "session_id": session_id, "requests": requests, "as": self.accounts,
+            "signed_out": self.signed_out, "delay": self.delay, "preview": self.dry_run,
+        })
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.requests.is_empty() != self.filter.is_given() {
+            bail!("choose requests by --request or by a filter such as --host, one of the two");
+        }
+        if !self.dry_run && self.accounts.is_empty() && !self.signed_out {
+            bail!("name an account with --as, or use --signed-out");
+        }
+        Ok(())
+    }
+}
+
+impl AccessCommand {
+    fn operation_name(&self) -> &'static str {
+        match self {
+            Self::Check(_) => "access.check",
+            Self::List(_) => "access.list",
+            Self::Show(_) => "access.show",
+            Self::Stop(_) => "access.stop",
+        }
+    }
+
+    fn input_preview(&self) -> Value {
+        match self {
+            Self::Check(args) => json_preview(args),
+            Self::List(args) => json_preview(args),
+            Self::Show(args) | Self::Stop(args) => json_preview(args),
+        }
+    }
+
+    fn api_preview(&self) -> Value {
+        match self {
+            Self::Check(args) => {
+                let body = args.body(args.session_id, &args.requests);
+                api_preview("POST", ACCESS_CHECKS, Some(body))
+            }
+            Self::List(args) => {
+                let path = session_query_path(ACCESS_CHECKS, args.session_id);
+                api_preview("GET", path, None)
+            }
+            Self::Show(args) => {
+                let path = format!("{ACCESS_CHECKS}/{}", args.id);
+                api_preview("GET", session_query_path(&path, args.session_id), None)
+            }
+            Self::Stop(args) => {
+                let path = format!("{ACCESS_CHECKS}/{}/stop", args.id);
+                let body = json!({ "session_id": args.session_id });
+                api_preview("POST", path, Some(body))
+            }
+        }
+    }
+}
+
+const ACCESS_CHECKS: &str = "/api/access/checks";
+
+async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
+    let session_id = match &command {
+        AccessCommand::Check(args) => args.session_id,
+        AccessCommand::List(args) => args.session_id,
+        AccessCommand::Show(args) | AccessCommand::Stop(args) => args.session_id,
+    };
+    let session_id = resolve_session_id_arg(&api, session_id).await?;
+    let answer: Value = match command {
+        AccessCommand::Check(args) => {
+            args.check()?;
+            let mut requests = args.requests.clone();
+            if requests.is_empty() {
+                let session_id = session_id.context("there is no session")?;
+                let selection = args.filter.selection(session_id);
+                let path = "/api/transactions/select";
+                let selected: Value = api.post_json(path, &selection).await?;
+                requests = serde_json::from_value(selected["ids"].clone())
+                    .context("the selection of requests has no ids")?;
+            }
+            let body = args.body(session_id, &requests);
+            api.post_json(ACCESS_CHECKS, &body).await?
+        }
+        AccessCommand::List(_) => {
+            let path = session_query_path(ACCESS_CHECKS, session_id);
+            api.get_json(&path).await?
+        }
+        AccessCommand::Show(args) => {
+            let path = format!("{ACCESS_CHECKS}/{}", args.id);
+            api.get_json(&session_query_path(&path, session_id)).await?
+        }
+        AccessCommand::Stop(args) => {
+            let path = format!("{ACCESS_CHECKS}/{}/stop", args.id);
+            let body = json!({ "session_id": session_id });
+            api.post_json(&path, &body).await?
+        }
+    };
+    print_json(&answer)
 }
 
 /// Whom a request that a command makes or changes signs in as.
@@ -2549,6 +2695,26 @@ struct HistorySelectionArgs {
     /// Repeat --id or comma-separate UUIDs; cannot be combined with filters.
     #[arg(long = "id", value_delimiter = ',')]
     ids: Vec<Uuid>,
+    #[command(flatten)]
+    filter: HistoryFilterArgs,
+    /// Token returned by capture http select. Required for filtered deletion.
+    #[arg(long)]
+    selection_token: Option<String>,
+}
+
+impl HistorySelectionArgs {
+    fn payload(&self) -> HistorySelection {
+        HistorySelection {
+            ids: self.ids.clone(),
+            selection_token: self.selection_token.clone(),
+            ..self.filter.selection(self.session_id)
+        }
+    }
+}
+
+/// The requests of HTTP history that have all of these.
+#[derive(Args, Debug, Default, Serialize)]
+struct HistoryFilterArgs {
     #[arg(long)]
     query: Option<String>,
     #[arg(long)]
@@ -2565,16 +2731,13 @@ struct HistorySelectionArgs {
     since: Option<String>,
     #[arg(long)]
     mime: Option<String>,
-    /// Token returned by capture http select. Required for filtered deletion.
-    #[arg(long)]
-    selection_token: Option<String>,
 }
 
-impl HistorySelectionArgs {
-    fn payload(&self) -> HistorySelection {
+impl HistoryFilterArgs {
+    fn selection(&self, session_id: Uuid) -> HistorySelection {
         HistorySelection {
-            session_id: self.session_id,
-            ids: self.ids.clone(),
+            session_id,
+            ids: Vec::new(),
             query: self.query.clone(),
             method: self.method.clone(),
             host: self.host.clone(),
@@ -2582,10 +2745,26 @@ impl HistorySelectionArgs {
             status_range: self.status_range.clone(),
             since: self.since.clone(),
             mime: self.mime.clone(),
-            selection_token: self.selection_token.clone(),
+            selection_token: None,
             unseen: None,
         }
     }
+
+    fn is_given(&self) -> bool {
+        self.selection(Uuid::nil()).has_filters()
+    }
+}
+
+fn call_history_filter(operation: &str, input: &Value) -> Result<HistoryFilterArgs> {
+    Ok(HistoryFilterArgs {
+        query: call_optional(operation, input, "query")?,
+        method: call_optional(operation, input, "method")?,
+        host: call_optional(operation, input, "host")?,
+        status: call_optional_http_status(operation, input, "status")?,
+        status_range: call_optional(operation, input, "status_range")?,
+        since: call_optional(operation, input, "since")?,
+        mime: call_optional(operation, input, "mime")?,
+    })
 }
 
 const HISTORY_SORT_KEYS: [&str; 11] = [
@@ -4661,6 +4840,7 @@ impl Command {
             Command::Templates { command } => command.operation_name(),
             Command::Vulndata { command } => command.operation_name(),
             Command::SignIn { command } => command.operation_name(),
+            Command::Access { command } => command.operation_name(),
             Command::Tcp { command } => command.operation_name(),
             Command::Agent { command } => command.operation_name(),
             Command::EventLog { command } => command.operation_name(),
@@ -4952,6 +5132,10 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("sign_in.save", "sign-in save --request <id or number> --name <name>", "Save the cookies and sign-in headers of a captured request under a name, for the host the request was sent to. The same name saved from a request to another host adds that host. A name belongs to one session.", Write, false, &["request", "name"], vec![json!({"request":"128","name":"user B"})]);
         ("sign_in.update", "sign-in update <name>", "Take newer values of a sign-in from the session it was saved from: the newest request to each of its hosts that signs in and was not answered as signed out. Sends nothing.", Write, false, &["name"], vec![json!({"name":"user B"})]);
         ("sign_in.remove", "sign-in remove <name>", "Remove a saved sign-in from every host. Requests it was put on keep it.", Write, false, &["name"], vec![json!({"name":"user B"})]);
+        ("access.check", "access check --request <id or number> --as <name> --signed-out", "Send captured requests again as other accounts (saved sign-ins) and signed out, to see which endpoints give another user what they give the first. Only GET and HEAD go out, one request for each endpoint, and nothing that signs out, is static, carries no sign-in or is outside Scope; the answer counts what was left out. The captured request goes out twice as it is, which shows what changes by itself. Returns once the check starts; read it with access.show. dry_run gives the counts and sends nothing.", Write, true, &[], vec![json!({"requests":[128,131],"as":["user B"],"signed_out":true}), json!({"host":"app.example.com","signed_out":true,"dry_run":true})]);
+        ("access.list", "access list", "List the checks of access in a session, the newest first, without their endpoints.", Read, false, &[], vec![json!({})]);
+        ("access.show", "access show --id <uuid>", "Read one check: a row for each endpoint, those that stand out first, with an answer for each account and signed out. verdict is `same` (given what the first user is given), `different` (an answer of their own), `refused` or `unclear`. A row stands out where an account has `same` and signed out has not: a lead to look at, not a finding. `number` is the request in HTTP history.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("access.stop", "access stop --id <uuid>", "Stop a running check. What it has done stays.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("vulndata.status", "vulndata status", "Read the vulnerability data: for retire.js (Apache-2.0), CISA KEV (CC0) and FIRST EPSS, when each last loaded (fetched_at), from a download or an import (origin), its size and SHA-256 and the last error; whether the daily update is on and an update is running; and the revision of the loaded index, null until retire.js loaded once; KEV and EPSS only mark its advisories. verified is always false: no source signs its file, so TLS is the only check. Local; contacts nothing.", Read, false, &[], vec![json!({})]);
         ("vulndata.update", "vulndata update", "Fetch all three sources now, due or not and with the daily update off too: one request each to raw.githubusercontent.com, www.cisa.gov and epss.empiricalsecurity.com, through the environment's proxy. Nothing about any target is sent. A file over its limit or that does not parse keeps the previous one and shows in status as error. Waits until the update ends.", Write, true, &[], vec![json!({})]);
         ("vulndata.import", "vulndata import --file <path>", "Load a jsrepository-v4.json, known_exploited_vulnerabilities.json or EPSS .csv(.gz) file from this machine, at most 16 MiB, for networks that cannot reach the hosts. Sniper tells which source it is and checks it as a download; the next successful fetch replaces it.", Write, true, &["file"], vec![json!({"file":"known_exploited_vulnerabilities.json"})]);
@@ -6894,6 +7078,42 @@ fn sign_in_input_schema(operation: &str) -> Option<Value> {
     })
 }
 
+fn access_input_schema(operation: &str) -> Option<Value> {
+    let session = legacy_uuid_input_schema(
+        true,
+        "Session UUID. Omitted or null selects the active session.",
+    );
+    let mut properties = match operation {
+        "access.list" => json!({}),
+        "access.show" | "access.stop" => json!({
+            "id":{"type":"string","format":"uuid","description":"The id of the check, from access.check or access.list."}
+        }),
+        "access.check" => json!({
+            "requests":{"type":"array","items":{"type":["string","integer"]},"description":"Captured requests, each by its number in HTTP history or its ID. Not with a filter."},
+            "query":{"type":"string","minLength":1,"description":"With the other filters, chooses every request that has all of them, as in capture.http.select."},
+            "method":{"type":"string","minLength":1},
+            "host":{"type":"string","minLength":1,"description":"The whole host: `example.com` for any of its ports, `example.com:8443`, or `*.example.com` for it and its subdomains."},
+            "status":{"type":"integer","minimum":100,"maximum":599},
+            "status_range":{"type":"string","minLength":1},
+            "since":{"type":"string","minLength":1},
+            "mime":{"type":"string","minLength":1},
+            "as":{"type":"array","items":{"type":"string","minLength":1},"description":"Names of saved sign-ins to send them as, from sign_in.list. Each goes only to the hosts it was saved for."},
+            "signed_out":{"type":"boolean","description":"Send them without a sign-in too. Without it a row stands out by an account alone, also where everybody may read it."},
+            "delay":{"type":["integer","string","null"],"description":"Wait between requests in milliseconds, up to 60000: 500, or a random time in a range such as \"200-800\"."},
+            "dry_run":{"type":"boolean","description":"Give the counts, the hosts and the accounts that fit, and send nothing."}
+        }),
+        _ => return None,
+    };
+    properties["session_id"] = session;
+    let required = match operation {
+        "access.show" | "access.stop" => json!(["id"]),
+        _ => json!([]),
+    };
+    Some(
+        json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+    )
+}
+
 fn vulndata_input_schema(operation: &str) -> Option<Value> {
     Some(match operation {
         "vulndata.status" | "vulndata.update" => {
@@ -7367,6 +7587,9 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
     if let Some(schema) = vulndata_input_schema(operation) {
         return schema;
     }
+    if let Some(schema) = access_input_schema(operation) {
+        return schema;
+    }
     if let Some(schema) = sign_in_input_schema(operation) {
         return schema;
     }
@@ -7708,6 +7931,23 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
         "sign_in.list" => &[],
         "sign_in.save" => &["request", "name", "session_id"],
         "sign_in.update" | "sign_in.remove" => &["name"],
+        "access.check" => &[
+            "session_id",
+            "requests",
+            "query",
+            "method",
+            "host",
+            "status",
+            "status_range",
+            "since",
+            "mime",
+            "as",
+            "signed_out",
+            "delay",
+            "dry_run",
+        ],
+        "access.list" => &["session_id"],
+        "access.show" | "access.stop" => &["id", "session_id"],
         "vulndata.status" | "vulndata.update" => &[],
         "vulndata.import" => &["file"],
         "vulndata.set_auto_update" => &["enabled"],
@@ -8037,6 +8277,7 @@ fn command_input_preview(command: &Command) -> Value {
         Command::Templates { command } => templates_input_preview(command),
         Command::Vulndata { command } => command.input_preview(),
         Command::SignIn { command } => command.input_preview(),
+        Command::Access { command } => command.input_preview(),
         Command::Tcp { command } => command.input_preview(),
         Command::Agent { command } => command.input_preview(),
         Command::Findings { command } => match command {
@@ -8341,6 +8582,7 @@ fn command_api_preview(command: &Command) -> Result<Value> {
         Command::Templates { command } => templates_api_preview(command),
         Command::Vulndata { command } => command.api_preview(),
         Command::SignIn { command } => command.api_preview(),
+        Command::Access { command } => command.api_preview(),
         Command::Tcp { command } => command.api_preview(),
         Command::Agent { command } => command.api_preview(),
         Command::Findings { command } => findings_api_preview(command),
@@ -9352,13 +9594,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let args = HistorySelectionArgs {
                 session_id: call_required(operation, input, "session_id")?,
                 ids: call_optional(operation, input, "ids")?.unwrap_or_default(),
-                query: call_optional(operation, input, "query")?,
-                method: call_optional(operation, input, "method")?,
-                host: call_optional(operation, input, "host")?,
-                status: call_optional_http_status(operation, input, "status")?,
-                status_range: call_optional(operation, input, "status_range")?,
-                since: call_optional(operation, input, "since")?,
-                mime: call_optional(operation, input, "mime")?,
+                filter: call_history_filter(operation, input)?,
                 selection_token: call_optional(operation, input, "selection_token")?,
             };
             args.payload()
@@ -9597,6 +9833,30 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 name: call_required(operation, input, "name")?,
                 session_id: call_optional(operation, input, "session_id")?,
             }),
+        },
+        "access.check" => Command::Access {
+            command: AccessCommand::Check(AccessCheckArgs {
+                session_id: call_optional(operation, input, "session_id")?,
+                requests: call_optional::<Vec<Value>>(operation, input, "requests")?
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|it| it.as_str().map_or_else(|| it.to_string(), str::to_string))
+                    .collect(),
+                filter: call_history_filter(operation, input)?,
+                accounts: call_optional(operation, input, "as")?.unwrap_or_default(),
+                signed_out: call_bool(operation, input, "signed_out")?,
+                delay: call_delay(operation, input)?,
+                dry_run: call_bool(operation, input, "dry_run")?,
+            }),
+        },
+        "access.list" => Command::Access {
+            command: AccessCommand::List(call_session_id(operation, input)?),
+        },
+        "access.show" => Command::Access {
+            command: AccessCommand::Show(call_session_item(operation, input)?),
+        },
+        "access.stop" => Command::Access {
+            command: AccessCommand::Stop(call_session_item(operation, input)?),
         },
         "sign_in.update" | "sign_in.remove" => {
             let args = SignInNameArgs {
@@ -11026,11 +11286,21 @@ async fn run(cli: Cli) -> Result<()> {
 
     prepare_scanner_command(&mut command)?;
     validate_command_preflight(&command)?;
-    if dry_run {
+    // What a check of access would send only Sniper can count.
+    let counts = match &mut command {
+        Command::Access {
+            command: AccessCommand::Check(args),
+        } => {
+            args.dry_run |= dry_run;
+            args.dry_run
+        }
+        _ => false,
+    };
+    if dry_run && !counts {
         let plan = dry_run_command(&command)?;
         return print_json(&plan);
     }
-    if command.requires_confirmation() && !yes {
+    if command.requires_confirmation() && !yes && !counts {
         bail!(
             "operation `{}` requires --dry-run or --yes",
             command.operation_name()
@@ -11132,6 +11402,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Templates { command } => handle_templates(api, command).await,
                 Command::Vulndata { command } => handle_vulndata(api, command).await,
                 Command::SignIn { command } => handle_sign_in(api, command).await,
+                Command::Access { command } => handle_access(api, command).await,
                 Command::Tcp { command } => handle_tcp(api, command).await,
                 Command::Agent { command } => agent::handle(api, command).await,
                 Command::Findings { command } => handle_findings(api, command).await,

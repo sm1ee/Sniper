@@ -56,10 +56,14 @@ impl Fixture {
         headers.insert("cookie", format!("session={cookie}").parse().unwrap());
         headers.insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
         headers.insert("accept", "*/*".parse().unwrap());
+        let scheme = match host.starts_with("127.0.0.1") {
+            true => "http",
+            false => "https",
+        };
         let record = TransactionRecord::http(
             chrono::Utc::now(),
             "GET".into(),
-            "https".into(),
+            scheme.into(),
             host.into(),
             "/me".into(),
             Some(200),
@@ -83,7 +87,8 @@ impl Fixture {
     async fn command(&self, args: &[&str]) -> Result<Value, String> {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
             .env("SNIPER_DATA_DIR", &self.dir)
-            .args(["--output", "compact", "--yes", "--api", &self.api])
+            .args(["--output", "compact", "--api", &self.api])
+            .args((!args.contains(&"--dry-run")).then_some("--yes"))
             .args(args)
             .output()
             .await
@@ -270,4 +275,91 @@ async fn a_fuzzer_draft_is_signed_in_by_a_name_and_signed_out() {
     fixture.command(&set(&["--signed-out"])).await.unwrap();
     let draft = fixture.workspace().await["fuzzer"]["request_text"].clone();
     assert!(!draft.as_str().unwrap().contains("cookie"), "{draft}");
+}
+
+// The accounts are saved sign-ins, so the values stay in the server here too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_of_access_is_counted_started_and_read() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // Lets in whoever is signed in, and asks for no name.
+    let invoice = |headers: HeaderMap| async move {
+        match headers.contains_key("cookie") {
+            true => (axum::http::StatusCode::OK, "{\"invoice\":7001}"),
+            false => (axum::http::StatusCode::UNAUTHORIZED, ""),
+        }
+    };
+    let app = axum::Router::new().route("/me", axum::routing::get(invoice));
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    for (cookie, name, number) in [(COOKIE, "user A", "1"), (SECOND, "user B", "2")] {
+        fixture.capture(&host, cookie).await;
+        let save = ["sign-in", "save", "--request", number, "--name", name];
+        fixture.command(&save).await.unwrap();
+    }
+    let access = |args: &'static [&'static str]| {
+        let args = [&["access"], args].concat();
+        let fixture = &fixture;
+        async move { fixture.command(&args).await }
+    };
+
+    let counts = access(&["check", "--host", "127.0.0.1", "--signed-out", "--dry-run"]);
+    let counts = counts.await.unwrap();
+    let counts = data(&counts);
+    assert_eq!(counts["chosen"], 2, "{counts}");
+    assert_eq!(counts["left_out"], json!({ "duplicate": 1 }), "{counts}");
+    assert_eq!(
+        (&counts["endpoints"], &counts["planned"]),
+        (&json!(1), &json!(3))
+    );
+    assert_eq!(counts["accounts"], json!(["user A"]), "{counts}");
+    let list = access(&["list"]).await.unwrap();
+    assert_eq!(data(&list)["checks"], json!([]), "{list}");
+    for args in [
+        &["check", "--signed-out"][..],
+        &[
+            "check",
+            "--request",
+            "1",
+            "--host",
+            "127.0.0.1",
+            "--signed-out",
+        ],
+        &["check", "--request", "1"],
+        &["check", "--request", "1", "--as", "user C"],
+    ] {
+        assert!(access(args).await.is_err(), "{args:?}");
+    }
+
+    let check = ["check", "--request", "1", "--as", "user B", "--signed-out"];
+    let check = fixture
+        .command(&[&["access"], &check[..]].concat())
+        .await
+        .unwrap();
+    let id = data(&check)["id"].as_str().unwrap().to_string();
+    let show = ["access", "show", "--id", &id];
+    let shown = loop {
+        let shown = fixture.command(&show).await.unwrap();
+        if data(&shown)["running"] == false {
+            break data(&shown).clone();
+        }
+    };
+    let row = &shown["rows"][0];
+    assert_eq!(
+        (&row["number"], &row["owner"]),
+        (&json!(1), &json!("user A"))
+    );
+    assert_eq!(row["accounts"]["user B"]["verdict"], "same", "{shown}");
+    assert_eq!(row["signed_out"]["verdict"], "refused", "{shown}");
+    assert_eq!(
+        (&row["stands_out"], &shown["sent"]),
+        (&json!(true), &json!(4))
+    );
+    let list = access(&["list"]).await.unwrap();
+    assert_eq!(data(&list)["checks"][0]["id"], json!(id), "{list}");
+    let ended = fixture.command(&["access", "stop", "--id", &id]).await;
+    assert!(ended
+        .unwrap_err()
+        .contains("No check with that id is running."));
+    shop.abort();
 }
