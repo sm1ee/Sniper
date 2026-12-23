@@ -904,10 +904,10 @@ async fn a_request_of_a_stopped_attack_keeps_its_row() {
     assert_eq!((record.status, record.response.is_none()), (None, true));
 }
 
-// A send that is cancelled while its connection is still being made has sent
-// nothing, so there is nothing to keep.
+// So does a send that is cancelled while its connection is still being made,
+// like one whose connection fails.
 #[tokio::test]
-async fn a_replay_send_that_is_cancelled_before_it_went_out_leaves_no_row() {
+async fn a_replay_send_that_is_cancelled_while_it_connects_keeps_its_row() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = Origin {
         addr: listener.local_addr().unwrap(),
@@ -923,9 +923,7 @@ async fn a_replay_send_that_is_cancelled_before_it_went_out_leaves_no_row() {
     stream.read_exact(&mut [0; 5]).await.unwrap();
 
     send.abort();
-    let _ = send.await;
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let session = state.session().await;
-    assert!(session.store.list(&ListFilters::default()).await.is_empty());
+    let record = record_for(&state, "/not-sent").await;
+    assert_eq!((record.status, record.response.is_none()), (None, true));
 }
