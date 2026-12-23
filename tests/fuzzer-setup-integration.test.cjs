@@ -789,3 +789,9 @@ for (const action of ['file', 'preset', 'range']) for (const mode of ['append', 
     assert.equal(f.requests.length, 0);
   });
 }
+
+test('a length whose name has a blank is not the one that is set', () => {
+  const f = fixture(), text = raw.replace('Content-Length: 3', 'Content-Length: 5\r\nContent-Length : 99');
+  const lengths = f.c.parseFuzzerRequestTemplate(text).headers.filter(h => /^content-length/i.test(h.name));
+  assert.deepEqual(plain(lengths), [{ name: 'Content-Length', value: '3' }, { name: 'Content-Length ', value: '99' }]);
+});

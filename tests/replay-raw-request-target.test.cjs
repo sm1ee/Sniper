@@ -100,3 +100,9 @@ test('the version is read after any target', () => {
   }
   for (const line of ['GET /a b', 'GET /a', 'GET HTTP/1.1']) assert.equal(context.replayHttpVersionFromText(line), '', line);
 });
+
+test('a length whose name has a blank keeps its value when the other is set', () => {
+  const text = 'POST /a HTTP/1.1\nHost: example.com\nContent-Length: 3\nContent-Length : 99\n Content-Length: 98\n\nhello';
+  const kept = text.replace('Length: 3', 'Length: 5');
+  assert.equal(context.rawRequestWithContentLength(text, 5), kept);
+});

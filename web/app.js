@@ -22674,7 +22674,7 @@ function parseFuzzerRequestTemplate(text, fallback = state.fuzzerBaseRequest || 
   // payload, except where the length is a position itself.
   const originalHead = raw.slice(0, headEnd);
   const head = state.autoContentLength === false ? originalHead
-    : originalHead.replace(/^([ \t]*content-length[ \t]*:[ \t]*)([^\r\n]*)/gmi,
+    : originalHead.replace(/^(content-length:[ \t]*)([^\r\n]*)/gmi,
       (line, prefix, value) => (/§|\$payload\$/.test(value) ? line : `${prefix}${bodyLength}`));
   const bodyStart = boundary ? boundary.index + boundary[0].length : raw.length;
   const request = parseEditableRawRequest(head + raw.slice(headEnd, bodyStart) + checkedBody, fallback, false, { autoContentLength: false });
@@ -32281,7 +32281,7 @@ function rawRequestWithContentLength(text, bodyLength) {
   const rawHeadSlice = sepMatch ? rawText.slice(0, sepMatch.index) : rawText;
   const rawRest = sepMatch ? rawText.slice(sepMatch.index) : "";
   return rawHeadSlice.replace(
-    /^([ \t]*content-length[ \t]*:[ \t]*)[^\r\n]*/gmi,
+    /^(content-length:[ \t]*)[^\r\n]*/gmi,
     `$1${bodyLength}`,
   ) + rawRest;
 }
