@@ -5585,6 +5585,13 @@ async fn rescan_findings(
         .cloned()
         .collect();
     findings.extend(rescanned);
+    // A finding stays when its request is cleared, and nothing can find it
+    // again. Last, so that the same one in a request that is there comes first.
+    for finding in &previous {
+        if !session.store.contains(finding.record_id).await {
+            findings.push(finding.clone());
+        }
+    }
     session.scanner.replace_all(findings).await;
     if let Err(error) = session.persist_state_only().await {
         tracing::warn!(%error, session_id = %session.id(), "failed to persist rescanned findings");
@@ -24762,6 +24769,68 @@ mod tests {
         assert!(loaded.store.latest_sequence() <= 2);
         let (_, hosts) = hosts_after_a_start().await;
         assert_eq!(hosts.into_iter().collect::<Vec<_>>(), ["three.example.com"]);
+
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    // The request was cleared from History, and Rescan took its finding with it:
+    // nothing could find that again.
+    #[tokio::test]
+    async fn findings_rescan_keeps_what_was_found_in_cleared_traffic() {
+        let (state, path) = test_state("findings-rescan-cleared");
+        let session = state.session().await;
+        let mut config = session.scanner.get_config().await;
+        config.enabled = true;
+        session.scanner.update_config(config).await;
+        let page = |host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("server", "nginx/1.25.3".parse().unwrap());
+            let none = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096);
+            let page = MessageRecord::from_headers_and_body(&headers, b"<html></html>", 4096);
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".into(),
+                "https".into(),
+                host.into(),
+                "/".into(),
+                Some(200),
+                1,
+                none,
+                Some(page),
+                vec![],
+                None,
+                None,
+            )
+        };
+        let rescan = || async {
+            let query = Query(super::SessionWriteQuery {
+                session_id: None,
+                expected_active_session_id: None,
+            });
+            let response = super::rescan_findings(State(state.clone()), query).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let findings = session.scanner.list(None).await;
+            findings
+                .into_iter()
+                .filter(|finding| finding.category == "server")
+                .map(|finding| (finding.host, finding.record_id))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let (gone, again) = (page("gone.example.com"), page("again.example.com"));
+        let expected = gone.id;
+        session.store.insert(gone).await;
+        session.store.insert(again).await;
+        assert_eq!(rescan().await.len(), 2);
+
+        session.store.delete_all().await.unwrap();
+        let newer = page("again.example.com");
+        let there = newer.id;
+        session.store.insert(newer).await;
+        let hosts = rescan().await;
+        assert_eq!(hosts["gone.example.com"], expected);
+        // Found again, it points at the request that can be opened.
+        assert_eq!(hosts["again.example.com"], there);
+        assert_eq!(hosts.len(), 2);
 
         let _ = std::fs::remove_dir_all(path);
     }
