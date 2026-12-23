@@ -473,13 +473,18 @@ pub fn put_in_text(text: &str, sign_in: &[HeaderRecord]) -> String {
     text + &body.concat()
 }
 
-/// The text of a request with what signs it in hidden, to print it.
+/// A header's value with what signs in hidden, to print it.
+pub fn hidden(name: &str, value: &str) -> String {
+    mask(name, value, &|_| "<hidden>".to_string())
+}
+
+/// The same for the text of a request.
 pub fn hidden_in_text(text: &str) -> String {
     let head = text.lines().skip(1);
     let head = head.take_while(|line| !line.trim().is_empty());
     let mut sign_in = of(&head.filter_map(header_in).collect::<Vec<_>>());
     for header in &mut sign_in {
-        header.value = mask(&header.name, &header.value, &|_| "<hidden>".to_string());
+        header.value = hidden(&header.name, &header.value);
     }
     put_in_text(text, &sign_in)
 }

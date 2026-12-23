@@ -45,6 +45,9 @@ const NOT_OFFERED: &[&str] = &[
     "fuzzer.status",
     "fuzzer.results",
     "sequence.create",
+    "sign_in.save",
+    "sign_in.update",
+    "sign_in.remove",
     "target.service_map.get",
     "tcp.raw",
 ];
@@ -147,6 +150,7 @@ const AREAS: &[(&str, &str, Option<&str>)] = &[
     ("capture.browser.", "the browsers", None),
     ("templates.", "Scan", Some("scan")),
     ("vulndata.", "the vulnerability data", None),
+    ("sign_in.", "the saved sign-ins", None),
     (
         "capture.http.unread",
         "which hosts were not read",

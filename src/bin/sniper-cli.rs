@@ -163,6 +163,9 @@ struct HistoryTargetActionArgs {
     host: Option<String>,
     #[arg(long)]
     port: Option<String>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    sign_in: SignInArgs,
 }
 
 fn json_preview(value: &impl Serialize) -> Value {
@@ -329,6 +332,12 @@ enum Command {
     Vulndata {
         #[command(subcommand)]
         command: VulndataCommand,
+    },
+    /// Sign-ins with a name, taken from captured requests, for `--sign-in` of
+    /// the Replay and Fuzzer commands. No command prints their values.
+    SignIn {
+        #[command(subcommand)]
+        command: SignInCommand,
     },
     /// The TCP and UDP relay: listeners, recorded connections, intercept and
     /// replay. CONNECT tunnels that carry no HTTP land here too.
@@ -945,6 +954,190 @@ fn vulndata_lookup_path(args: &VulndataLookupArgs) -> String {
         ("version".to_string(), args.version.clone()),
     ];
     format!("/api/vulndata/lookup?{}", encode_query(params))
+}
+
+#[derive(Subcommand, Debug)]
+enum SignInCommand {
+    /// The sign-ins of every session: name, hosts and names of the headers.
+    List,
+    /// Save what signs a captured request in, for the host it was sent to.
+    Save(SignInSaveArgs),
+    /// Take newer values from the session a sign-in was saved from.
+    Update(SignInNameArgs),
+    /// Remove a sign-in from every host it was saved for.
+    Remove(SignInNameArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct SignInSaveArgs {
+    /// The captured request, by its ID or its number in HTTP history.
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    request: String,
+    /// One name serves many hosts: save it again from a request to another one.
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+impl SignInSaveArgs {
+    fn body(&self) -> Value {
+        json!({ "session_id": self.session_id, "request": self.request, "name": self.name })
+    }
+}
+
+#[derive(Args, Debug, Serialize)]
+struct SignInNameArgs {
+    name: String,
+}
+
+impl SignInCommand {
+    fn operation_name(&self) -> &'static str {
+        match self {
+            Self::List => "sign_in.list",
+            Self::Save(_) => "sign_in.save",
+            Self::Update(_) => "sign_in.update",
+            Self::Remove(_) => "sign_in.remove",
+        }
+    }
+
+    fn input_preview(&self) -> Value {
+        match self {
+            Self::List => json!({}),
+            Self::Save(args) => json_preview(args),
+            Self::Update(args) | Self::Remove(args) => json_preview(args),
+        }
+    }
+
+    fn api_preview(&self) -> Value {
+        match self {
+            Self::List => api_preview("GET", "/api/sign-ins", None),
+            Self::Save(args) => api_preview("POST", "/api/sign-ins", Some(args.body())),
+            Self::Update(args) => {
+                api_preview("POST", "/api/sign-ins/update", Some(json_preview(args)))
+            }
+            Self::Remove(args) => {
+                api_preview("POST", "/api/sign-ins/remove", Some(json_preview(args)))
+            }
+        }
+    }
+}
+
+async fn handle_sign_in(api: ApiClient, command: SignInCommand) -> Result<()> {
+    let (path, body) = match &command {
+        SignInCommand::List => {
+            return print_json(&api.get_json::<Value>("/api/sign-ins").await?);
+        }
+        SignInCommand::Save(args) => ("/api/sign-ins", args.body()),
+        SignInCommand::Update(args) => ("/api/sign-ins/update", json_preview(args)),
+        SignInCommand::Remove(args) => ("/api/sign-ins/remove", json_preview(args)),
+    };
+    print_json(&api.post_json::<_, Value>(path, &body).await?)
+}
+
+/// Whom a request that a command makes or changes signs in as.
+#[derive(Args, Debug, Default, Clone, Serialize)]
+struct SignInArgs {
+    /// Sign the request in as a saved name (`sign-in list`). The tab or draft
+    /// that is printed does not have the values
+    #[arg(long, value_name = "NAME", conflicts_with = "signed_out")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in: Option<String>,
+    /// Take the cookies and sign-in headers out of the request
+    #[arg(long)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    signed_out: bool,
+}
+
+impl SignInArgs {
+    fn is_given(&self) -> bool {
+        self.sign_in.is_some() || self.signed_out
+    }
+
+    /// The text of a request with its sign-in changed. The server has the
+    /// values, and gives them only for the host the request goes to.
+    async fn change(
+        &self,
+        api: &ApiClient,
+        request: &EditableRequest,
+        target: Option<RequestTargetOverride>,
+        text: &str,
+    ) -> Result<String> {
+        let changed: Value = api
+            .post_json(
+                "/api/sign-ins/put",
+                &json!({
+                    "request": EditableRequest {
+                        headers: Vec::new(),
+                        body: String::new(),
+                        body_encoding: BodyEncoding::Utf8,
+                        preview_truncated: false,
+                        ..request.clone()
+                    },
+                    "target": target,
+                    "name": self.sign_in,
+                    "text": text,
+                }),
+            )
+            .await?;
+        let text = changed["text"].as_str();
+        Ok(text.context("Sniper returned no request")?.to_string())
+    }
+
+    async fn change_tab(&self, api: &ApiClient, tab: &mut ReplayTabState) -> Result<()> {
+        if !self.is_given() {
+            return Ok(());
+        }
+        let parsed =
+            parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref())?;
+        let target = replay_send_target_for_tab(tab, &parsed.request)?;
+        tab.request_text = self
+            .change(api, &parsed.request, target, &tab.request_text)
+            .await?;
+        tab.response_record = None;
+        tab.notice.clear();
+        Ok(())
+    }
+
+    async fn change_draft(&self, api: &ApiClient, draft: &mut FuzzerWorkspaceState) -> Result<()> {
+        if !self.is_given() {
+            return Ok(());
+        }
+        let parsed = parse_fuzzer_template(&draft.request_text, draft.base_request.as_ref())?;
+        let target = fuzzer_active_target_for_request(draft, &parsed.request);
+        draft.request_text = self
+            .change(api, &parsed.request, target, &draft.request_text)
+            .await?;
+        Ok(())
+    }
+
+    /// A tab or a draft as it is printed. A saved value goes to no output,
+    /// and the tab can have it from an earlier send too.
+    fn shown(&self, made: &impl Serialize) -> Result<Value> {
+        let mut made = serde_json::to_value(made)?;
+        if self.is_given() {
+            hide_sign_ins(&mut made);
+        }
+        Ok(made)
+    }
+}
+
+fn hide_sign_ins(value: &mut Value) {
+    let fields = match value {
+        Value::Array(items) => return items.iter_mut().for_each(hide_sign_ins),
+        Value::Object(fields) => fields,
+        _ => return,
+    };
+    if let (Some(Value::String(name)), Some(Value::String(header))) =
+        (fields.get("name"), fields.get("value"))
+    {
+        let hidden = sniper::sign_ins::hidden(name, header);
+        fields.insert("value".to_string(), json!(hidden));
+    }
+    if let Some(Value::String(text)) = fields.get_mut("request_text") {
+        *text = sniper::sign_ins::hidden_in_text(text);
+    }
+    fields.values_mut().for_each(hide_sign_ins);
 }
 
 #[derive(Subcommand, Debug)]
@@ -3050,6 +3243,9 @@ struct ReplayOpenArgs {
     /// Group of tabs to open it in, by name; a new name starts a group
     #[arg(long)]
     group: Option<String>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    sign_in: SignInArgs,
 }
 
 #[derive(Args, Debug, Default, Serialize)]
@@ -3066,7 +3262,10 @@ struct ReplayOpenArgs {
     ),
     group(
         ArgGroup::new("update_input")
-            .args(["request_file", "stdin", "scheme", "host", "port", "label", "group"])
+            .args([
+                "request_file", "stdin", "scheme", "host", "port", "label", "group", "sign_in",
+                "signed_out",
+            ])
             .required(true)
             .multiple(true)
     )
@@ -3093,6 +3292,9 @@ struct ReplayUpdateArgs {
     /// Group of tabs to move it to, by name; an empty value takes it out
     #[arg(long)]
     group: Option<String>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    sign_in: SignInArgs,
 }
 
 #[derive(Args, Debug)]
@@ -3255,6 +3457,8 @@ struct FuzzerSetTemplateArgs {
     #[arg(long = "body-position", value_name = "START:END", action = ArgAction::Append,
         value_parser = parse_body_position)]
     body_positions: Vec<(usize, usize)>,
+    #[command(flatten)]
+    sign_in: SignInArgs,
 }
 
 #[derive(Args, Debug, Default, Serialize)]
@@ -4433,6 +4637,7 @@ impl Command {
             Command::Scanner { command } => command.operation_name(),
             Command::Templates { command } => command.operation_name(),
             Command::Vulndata { command } => command.operation_name(),
+            Command::SignIn { command } => command.operation_name(),
             Command::Tcp { command } => command.operation_name(),
             Command::EventLog { command } => command.operation_name(),
             Command::Scope { command } => command.operation_name(),
@@ -4718,6 +4923,10 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("templates.library.download", "templates library download [--main]", "Download the newest nuclei-templates release (MIT) from GitHub, verify it against the SHA-256 the release publishes, and install it for every session. With main, take main's newest commit instead: templates not released yet, with no checksum to verify. Waits until installed. Templates are data: code, javascript and headless templates are listed but never run.", Write, true, &[], vec![json!({}), json!({"main": true})]);
         ("templates.library.import", "templates library import --file <path>", "Install a nuclei-templates release .tar.gz from this machine, at most 64 MiB, for networks that cannot reach GitHub. Waits until installed. An imported archive is not checksum-verified.", Write, true, &["file"], vec![json!({"file":"nuclei-templates.tar.gz"})]);
         ("templates.library.set_auto_update", "templates library auto-update --enabled <true|false>", "Turn the daily update on or off; it starts on. While on, Sniper asks GitHub once a day for a newer nuclei-templates release, or main's newest commit when main is installed, and installs it the way download does; templates turned on stay on. A failed check keeps the installed library and shows in status as check_error. An imported archive is never updated.", Write, true, &["enabled"], vec![json!({"enabled":false}), json!({"enabled":true})]);
+        ("sign_in.list", "sign-in list", "List the saved sign-ins of every session: name, session, and per host the names of the headers, the request they came from and its time. No values.", Read, false, &[], vec![json!({})]);
+        ("sign_in.save", "sign-in save --request <id or number> --name <name>", "Save the cookies and sign-in headers of a captured request under a name, for the host the request was sent to. The same name saved from a request to another host adds that host. A name belongs to one session.", Write, false, &["request", "name"], vec![json!({"request":"128","name":"user B"})]);
+        ("sign_in.update", "sign-in update <name>", "Take newer values of a sign-in from the session it was saved from: the newest request to each of its hosts that signs in and was not answered as signed out. Sends nothing.", Write, false, &["name"], vec![json!({"name":"user B"})]);
+        ("sign_in.remove", "sign-in remove <name>", "Remove a saved sign-in from every host. Requests it was put on keep it.", Write, false, &["name"], vec![json!({"name":"user B"})]);
         ("vulndata.status", "vulndata status", "Read the vulnerability data: for retire.js (Apache-2.0), CISA KEV (CC0) and FIRST EPSS, when each last loaded (fetched_at), from a download or an import (origin), its size and SHA-256 and the last error; whether the daily update is on and an update is running; and the revision of the loaded index, null until retire.js loaded once; KEV and EPSS only mark its advisories. verified is always false: no source signs its file, so TLS is the only check. Local; contacts nothing.", Read, false, &[], vec![json!({})]);
         ("vulndata.update", "vulndata update", "Fetch all three sources now, due or not and with the daily update off too: one request each to raw.githubusercontent.com, www.cisa.gov and epss.empiricalsecurity.com, through the environment's proxy. Nothing about any target is sent. A file over its limit or that does not parse keeps the previous one and shows in status as error. Waits until the update ends.", Write, true, &[], vec![json!({})]);
         ("vulndata.import", "vulndata import --file <path>", "Load a jsrepository-v4.json, known_exploited_vulnerabilities.json or EPSS .csv(.gz) file from this machine, at most 16 MiB, for networks that cannot reach the hosts. Sniper tells which source it is and checks it as a download; the next successful fetch replaces it.", Write, true, &["file"], vec![json!({"file":"known_exploited_vulnerabilities.json"})]);
@@ -6636,6 +6845,28 @@ fn op(
     }
 }
 
+fn sign_in_input_schema(operation: &str) -> Option<Value> {
+    let name = json!({"type":"string","minLength":1,"maxLength":80,"description":"The name of the sign-in, such as user B."});
+    Some(match operation {
+        "sign_in.list" => {
+            json!({"type":"object","additionalProperties":false,"required":[],"properties":{}})
+        }
+        "sign_in.save" => json!({
+            "type":"object","additionalProperties":false,"required":["request","name"],
+            "properties":{
+                "request":{"type":"string","minLength":1,"description":"The captured request, by its ID or its number in HTTP history."},
+                "name":name,
+                "session_id":legacy_uuid_input_schema(true, "Session UUID. Omitted or null selects the active session.")
+            }
+        }),
+        "sign_in.update" | "sign_in.remove" => json!({
+            "type":"object","additionalProperties":false,"required":["name"],
+            "properties":{"name":name}
+        }),
+        _ => return None,
+    })
+}
+
 fn vulndata_input_schema(operation: &str) -> Option<Value> {
     Some(match operation {
         "vulndata.status" | "vulndata.update" => {
@@ -7105,6 +7336,9 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
     if let Some(schema) = vulndata_input_schema(operation) {
         return schema;
     }
+    if let Some(schema) = sign_in_input_schema(operation) {
+        return schema;
+    }
     if let Some(schema) = tcp_input_schema(operation, required_fields) {
         return schema;
     }
@@ -7221,6 +7455,17 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             "id".into(),
             legacy_uuid_input_schema(false, "Session UUID."),
         );
+    }
+    if properties.contains_key("sign_in") {
+        properties.insert("sign_in".into(), json!({
+            "type":["string","null"],
+            "description":"Sign the request in as this saved name, see sign_in.list. Its host has to be one the name was saved for. The output leaves the values out."
+        }));
+        properties.insert("signed_out".into(), json!({
+            "type":"boolean",
+            "default":false,
+            "description":"Take the cookies and sign-in headers out of the request. Not with sign_in."
+        }));
     }
     if operation == "replay.list" {
         properties.insert(
@@ -7404,6 +7649,9 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
         "templates.library.download" => &["main"],
         "templates.library.import" => &["file"],
         "templates.library.set_auto_update" => &["enabled"],
+        "sign_in.list" => &[],
+        "sign_in.save" => &["request", "name", "session_id"],
+        "sign_in.update" | "sign_in.remove" => &["name"],
         "vulndata.status" | "vulndata.update" => &[],
         "vulndata.import" => &["file"],
         "vulndata.set_auto_update" => &["enabled"],
@@ -7473,9 +7721,15 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "mime",
             "before_sequence",
         ],
-        "capture.http.replay" | "capture.http.fuzzer" => {
-            &["id", "session_id", "scheme", "host", "port"]
-        }
+        "capture.http.replay" | "capture.http.fuzzer" => &[
+            "id",
+            "session_id",
+            "scheme",
+            "host",
+            "port",
+            "sign_in",
+            "signed_out",
+        ],
         "capture.http.annotate" => &[
             "id",
             "session_id",
@@ -7540,6 +7794,8 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "port",
             "label",
             "group",
+            "sign_in",
+            "signed_out",
         ],
         "fuzzer.set_template" => &[
             "session_id",
@@ -7551,6 +7807,8 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "port",
             "body_positions",
             "body_position",
+            "sign_in",
+            "signed_out",
         ],
         "replay.update" => &[
             "tab_id",
@@ -7562,6 +7820,8 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "port",
             "label",
             "group",
+            "sign_in",
+            "signed_out",
         ],
         "replay.send" => &["tab_id", "session_id"],
         "fuzzer.set_payloads" => &["session_id", "payloads", "payload", "file", "stdin"],
@@ -7720,6 +7980,7 @@ fn command_input_preview(command: &Command) -> Value {
         Command::Scanner { command } => scanner_input_preview(command),
         Command::Templates { command } => templates_input_preview(command),
         Command::Vulndata { command } => command.input_preview(),
+        Command::SignIn { command } => command.input_preview(),
         Command::Tcp { command } => command.input_preview(),
         Command::Findings { command } => match command {
             FindingsCommand::List(args) => json_preview(args),
@@ -7858,6 +8119,8 @@ fn fuzzer_input_preview(command: &FuzzerCommand) -> Value {
             "port": args.port,
             "body_positions": args.body_positions.iter()
                 .map(|(start, end)| format!("{start}:{end}")).collect::<Vec<_>>(),
+            "sign_in": args.sign_in.sign_in,
+            "signed_out": args.sign_in.signed_out,
         }),
         FuzzerCommand::SetPayloads(args) => json_preview(args),
         FuzzerCommand::Run(args) => json!({
@@ -8019,6 +8282,7 @@ fn command_api_preview(command: &Command) -> Result<Value> {
         Command::Scanner { command } => scanner_api_preview(command),
         Command::Templates { command } => templates_api_preview(command),
         Command::Vulndata { command } => command.api_preview(),
+        Command::SignIn { command } => command.api_preview(),
         Command::Tcp { command } => command.api_preview(),
         Command::Findings { command } => findings_api_preview(command),
         Command::EventLog {
@@ -8884,6 +9148,20 @@ fn call_enabled(operation: &str, input: &Value) -> Result<EnabledArgs> {
     })
 }
 
+fn call_sign_in(operation: &str, input: &Value) -> Result<SignInArgs> {
+    let sign_in = call_optional(operation, input, "sign_in")?;
+    let signed_out = call_bool(operation, input, "signed_out")?;
+    validate_call_at_most_one(
+        operation,
+        "sign_in",
+        &[("sign_in", sign_in.is_some()), ("signed_out", signed_out)],
+    )?;
+    Ok(SignInArgs {
+        sign_in,
+        signed_out,
+    })
+}
+
 fn call_history_target_action(operation: &str, input: &Value) -> Result<HistoryTargetActionArgs> {
     Ok(HistoryTargetActionArgs {
         id: call_required(operation, input, "id")?,
@@ -8891,6 +9169,7 @@ fn call_history_target_action(operation: &str, input: &Value) -> Result<HistoryT
         scheme: call_optional(operation, input, "scheme")?,
         host: call_optional(operation, input, "host")?,
         port: call_optional(operation, input, "port")?,
+        sign_in: call_sign_in(operation, input)?,
     })
 }
 
@@ -9236,6 +9515,27 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 command: TemplatesLibraryCommand::AutoUpdate(call_enabled(operation, input)?),
             },
         },
+        "sign_in.list" => Command::SignIn {
+            command: SignInCommand::List,
+        },
+        "sign_in.save" => Command::SignIn {
+            command: SignInCommand::Save(SignInSaveArgs {
+                request: call_required(operation, input, "request")?,
+                name: call_required(operation, input, "name")?,
+                session_id: call_optional(operation, input, "session_id")?,
+            }),
+        },
+        "sign_in.update" | "sign_in.remove" => {
+            let args = SignInNameArgs {
+                name: call_required(operation, input, "name")?,
+            };
+            Command::SignIn {
+                command: match operation {
+                    "sign_in.update" => SignInCommand::Update(args),
+                    _ => SignInCommand::Remove(args),
+                },
+            }
+        }
         "vulndata.status" => Command::Vulndata {
             command: VulndataCommand::Status,
         },
@@ -9707,6 +10007,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     port: call_optional(operation, input, "port")?,
                     label: call_optional(operation, input, "label")?,
                     group: call_optional(operation, input, "group")?,
+                    sign_in: call_sign_in(operation, input)?,
                 }),
             }
         }
@@ -9718,6 +10019,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let port = call_optional(operation, input, "port")?;
             let label = call_optional(operation, input, "label")?;
             let group = call_optional(operation, input, "group")?;
+            let sign_in = call_sign_in(operation, input)?;
             validate_call_at_most_one(
                 operation,
                 "request_source",
@@ -9734,6 +10036,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     ("port", port.is_some()),
                     ("label", label.is_some()),
                     ("group", group.is_some()),
+                    ("sign_in", sign_in.is_given()),
                 ],
             )?;
             Command::Replay {
@@ -9747,6 +10050,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     port,
                     label,
                     group,
+                    sign_in,
                 }),
             }
         }
@@ -9809,6 +10113,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     .iter()
                     .map(|value| parse_body_position(value).map_err(|error| anyhow!(error)))
                     .collect::<Result<_>>()?,
+                    sign_in: call_sign_in(operation, input)?,
                 }),
             }
         }
@@ -10746,6 +11051,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Scanner { command } => handle_scanner(api, command).await,
                 Command::Templates { command } => handle_templates(api, command).await,
                 Command::Vulndata { command } => handle_vulndata(api, command).await,
+                Command::SignIn { command } => handle_sign_in(api, command).await,
                 Command::Tcp { command } => handle_tcp(api, command).await,
                 Command::Findings { command } => handle_findings(api, command).await,
                 Command::EventLog { command } => handle_event_log(api, command).await,
@@ -11909,6 +12215,7 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
                     port: args.port,
                     label: None,
                     group: None,
+                    sign_in: args.sign_in,
                 },
             )
             .await?;
@@ -11929,10 +12236,13 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
             workspace.fuzzer.target = target;
             workspace.fuzzer.target_request_authority = target_request_authority;
             workspace.fuzzer.request_text = request_text;
+            args.sign_in
+                .change_draft(&api, &mut workspace.fuzzer)
+                .await?;
             workspace.fuzzer.notice.clear();
             workspace.fuzzer.clear_attack_record_reference();
             let snapshot = post_workspace_state(&api, &mut workspace, args.session_id).await?;
-            print_json_with_session(&snapshot.fuzzer, workspace.session_id)
+            print_json_with_session(&args.sign_in.shown(&snapshot.fuzzer)?, workspace.session_id)
         }
         HistoryCommand::Annotate(args) => {
             let color_tag: Option<Option<String>> = if args.clear_color {
@@ -13876,6 +14186,7 @@ fn replay_update_is_label_only(args: &ReplayUpdateArgs) -> bool {
         && args.host.is_none()
         && args.port.is_none()
         && args.group.is_none()
+        && !args.sign_in.is_given()
 }
 
 fn saved_configuration_write_client() -> Result<reqwest::Client> {
@@ -13959,6 +14270,7 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                     port: args.port,
                     label: args.label,
                     group: args.group,
+                    sign_in: args.sign_in,
                 },
             )
             .await?;
@@ -14041,9 +14353,10 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 tab.source_transaction_id,
                 &tab.target_scheme,
             );
+            args.sign_in.change_tab(&api, tab).await?;
             let snapshot = post_workspace_state(&api, &mut workspace, args.session_id).await?;
             let tab = find_replay_tab(&snapshot.replay, &args.tab_id)?;
-            print_json_with_session(tab, workspace.session_id)
+            print_json_with_session(&args.sign_in.shown(tab)?, workspace.session_id)
         }
         ReplayCommand::Close(args) => {
             handle_saved_replay_tab(&api, args, SavedReplayTabAction::Close).await
@@ -14552,10 +14865,13 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             workspace.fuzzer.target = target;
             workspace.fuzzer.target_request_authority = target_request_authority;
             workspace.fuzzer.request_text = request_text;
+            args.sign_in
+                .change_draft(&api, &mut workspace.fuzzer)
+                .await?;
             workspace.fuzzer.notice.clear();
             workspace.fuzzer.clear_attack_record_reference();
             let snapshot = post_workspace_state(&api, &mut workspace, args.session_id).await?;
-            print_json_with_session(&snapshot.fuzzer, workspace.session_id)
+            print_json_with_session(&args.sign_in.shown(&snapshot.fuzzer)?, workspace.session_id)
         }
         FuzzerCommand::SetPayloads(args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
@@ -16959,6 +17275,7 @@ struct ReplayOpenInput {
     port: Option<String>,
     label: Option<String>,
     group: Option<String>,
+    sign_in: SignInArgs,
 }
 
 /// A request read from a file or stdin, or the placeholder `replay open` starts
@@ -16979,10 +17296,7 @@ fn adopt_target_scheme_for_uncaptured_request(
     }
 }
 
-async fn open_replay_tab(
-    api: &ApiClient,
-    input: ReplayOpenInput,
-) -> Result<(Option<Uuid>, ReplayTabState)> {
+async fn open_replay_tab(api: &ApiClient, input: ReplayOpenInput) -> Result<(Option<Uuid>, Value)> {
     let ReplayOpenInput {
         session_id,
         transaction_id,
@@ -16993,6 +17307,7 @@ async fn open_replay_tab(
         port,
         label,
         group,
+        sign_in,
     } = input;
     let mut workspace = load_workspace_state(api, session_id).await?;
     let (mut base_request, source_transaction_id, request_text) = resolve_request_source(
@@ -17028,6 +17343,7 @@ async fn open_replay_tab(
         history_index: None,
         ..Default::default()
     };
+    sign_in.change_tab(api, &mut tab).await?;
     let mut tries = 0;
     let snapshot = loop {
         tab.sequence = next_replay_tab_sequence(&workspace.replay)?;
@@ -17046,7 +17362,7 @@ async fn open_replay_tab(
         }
     };
     let tab = find_replay_tab(&snapshot.replay, &tab.id)?;
-    Ok((workspace.session_id, tab.clone()))
+    Ok((workspace.session_id, sign_in.shown(tab)?))
 }
 
 /// Refuses before pushing: past the cap the server rejects every

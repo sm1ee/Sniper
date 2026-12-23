@@ -1,0 +1,273 @@
+//! A saved sign-in as sniper-cli uses it: by its name. The values go into the
+//! tab or the draft, on the host they were saved for, and to no output.
+use std::{path::PathBuf, sync::Arc};
+
+use axum::http::HeaderMap;
+use serde_json::{json, Value};
+use sniper::{
+    config::AppConfig,
+    model::{MessageRecord, TransactionRecord},
+    state::AppState,
+};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+const COOKIE: &str = "4f1c9a7d2b8e60531122334455667788";
+const TOKEN: &str = "fixture-token-0123456789abcdef";
+const SECOND: &str = "99887766554433221100ffeeddccbbaa";
+
+struct Fixture {
+    dir: PathBuf,
+    api: String,
+    state: Arc<AppState>,
+    server: JoinHandle<()>,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let dir = std::env::temp_dir().join(format!("sniper-cli-sign-ins-{}", Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                data_dir: dir.clone(),
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 100,
+                max_transaction_entries: 100,
+                body_preview_bytes: 1024,
+            })
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let app = sniper::api::router(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            dir,
+            api,
+            state,
+            server,
+        }
+    }
+
+    /// A captured request to `host`, signed in with `cookie`.
+    async fn capture(&self, host: &str, cookie: &str) -> Uuid {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", host.parse().unwrap());
+        headers.insert("cookie", format!("session={cookie}").parse().unwrap());
+        headers.insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+        headers.insert("accept", "*/*".parse().unwrap());
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            host.into(),
+            "/me".into(),
+            Some(200),
+            1,
+            MessageRecord::from_headers_and_body(&headers, b"", 0),
+            Some(MessageRecord::from_headers_and_body(
+                &HeaderMap::new(),
+                b"",
+                0,
+            )),
+            vec![],
+            None,
+            None,
+        );
+        let id = record.id;
+        self.state.session().await.store.insert(record).await;
+        id
+    }
+
+    /// Runs sniper-cli. What it prints, errors included, has no value.
+    async fn command(&self, args: &[&str]) -> Result<Value, String> {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+            .env("SNIPER_DATA_DIR", &self.dir)
+            .args(["--output", "compact", "--yes", "--api", &self.api])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        let printed = String::from_utf8([output.stdout.clone(), output.stderr].concat()).unwrap();
+        for value in [COOKIE, TOKEN, SECOND] {
+            assert!(!printed.contains(value), "{args:?}: {printed}");
+        }
+        match output.status.success() {
+            true => Ok(serde_json::from_slice(&output.stdout).unwrap()),
+            false => Err(printed),
+        }
+    }
+
+    async fn workspace(&self) -> Value {
+        json!(self.state.session().await.workspace.snapshot().await)
+    }
+
+    async fn tab_text(&self, id: &str) -> String {
+        let workspace = self.workspace().await;
+        let tabs = workspace["replay"]["tabs"].as_array().unwrap();
+        let tab = tabs.iter().find(|tab| tab["id"] == id).unwrap();
+        tab["request_text"].as_str().unwrap().to_string()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn data(answer: &Value) -> &Value {
+    answer.get("data").unwrap_or(answer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_is_saved_listed_updated_and_removed_by_its_name() {
+    let fixture = Fixture::start().await;
+    fixture.capture("shop.example.com", COOKIE).await;
+    let saved = ["sign-in", "save", "--request", "1", "--name", "user B"];
+    fixture.command(&saved).await.unwrap();
+
+    let list = fixture.command(&["sign-in", "list"]).await.unwrap();
+    let text = data(&list).to_string();
+    for part in [
+        "user B",
+        "https://shop.example.com",
+        "cookie",
+        "\"request\":1",
+    ] {
+        assert!(text.contains(part), "{part} in {text}");
+    }
+
+    let newer = fixture.capture("shop.example.com", SECOND).await;
+    let update = ["sign-in", "update", "user B"];
+    let updated = fixture.command(&update).await.unwrap();
+    assert!(updated.to_string().contains("\"request\":2"), "{updated}");
+    // The other way to name the request, and the other way to call it.
+    let input = json!({ "request": newer, "name": "user C" }).to_string();
+    let save = ["call", "sign_in.save", "--input", &input];
+    let same = fixture.command(&save).await.unwrap_err();
+    assert!(
+        same.contains("This is the same sign-in as user B."),
+        "{same}"
+    );
+
+    let remove = ["sign-in", "remove", "user B"];
+    fixture.command(&remove).await.unwrap();
+    let gone = fixture.command(&remove).await.unwrap_err();
+    assert!(
+        gone.contains("There is no sign-in with the name user B."),
+        "{gone}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tab_is_signed_in_by_a_name_and_signed_out() {
+    let fixture = Fixture::start().await;
+    let captured = fixture.capture("shop.example.com", COOKIE).await;
+    let save = ["sign-in", "save", "--request", "1", "--name", "user B"];
+    fixture.command(&save).await.unwrap();
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    let file = fixture.dir.join("request.txt");
+    let mine = "GET /orders/1 HTTP/1.1\nHost: shop.example.com\nCookie: session=mine-0123456789\nAccept: a/b\n\n";
+    std::fs::write(&file, mine).unwrap();
+    let file = file.to_str().unwrap();
+
+    let open = |host: &'static str| {
+        [
+            "replay",
+            "open",
+            "--request-file",
+            file,
+            "--host",
+            host,
+            "--sign-in",
+            "user B",
+        ]
+    };
+    let opened = fixture.command(&open("shop.example.com")).await.unwrap();
+    let id = data(&opened)["id"].as_str().unwrap();
+    let printed = data(&opened)["request_text"].as_str().unwrap();
+    assert!(printed.contains("cookie: session=<hidden>"), "{printed}");
+    let text = fixture.tab_text(id).await;
+    let theirs = format!(
+        "GET /orders/1 HTTP/1.1\nHost: shop.example.com\ncookie: session={COOKIE}\n\
+         authorization: Bearer {TOKEN}\nAccept: a/b\n"
+    );
+    assert!(text.starts_with(&theirs), "{text}");
+
+    let update = ["replay", "update", "--tab-id", id, "--signed-out"];
+    fixture.command(&update).await.unwrap();
+    let text = fixture.tab_text(id).await;
+    let nobody = "GET /orders/1 HTTP/1.1\nHost: shop.example.com\nAccept: a/b\n";
+    assert!(text.starts_with(nobody), "{text}");
+
+    // A host it was not saved for gets nothing, and no tab is opened.
+    let refused = fixture
+        .command(&open("other.example.com"))
+        .await
+        .unwrap_err();
+    let why =
+        "user B was not saved for https://other.example.com, only for https://shop.example.com.";
+    assert!(refused.contains(why), "{refused}");
+    let input = json!({ "tab_id": id, "sign_in": "user B", "host": "other.example.com" });
+    let input = input.to_string();
+    let call = ["call", "replay.update", "--input", &input];
+    let refused = fixture.command(&call).await.unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+    let tabs = fixture.workspace().await["replay"]["tabs"].clone();
+    assert_eq!(tabs.as_array().unwrap().len(), 1);
+    assert_eq!(fixture.tab_text(id).await, text);
+
+    let id = captured.to_string();
+    let replay = ["capture", "http", "replay", "--id", &id, "--signed-out"];
+    let opened = fixture.command(&replay).await.unwrap();
+    let text = data(&opened)["request_text"].as_str().unwrap();
+    assert!(
+        text.contains("accept: */*") && !text.contains("cookie"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fuzzer_draft_is_signed_in_by_a_name_and_signed_out() {
+    let fixture = Fixture::start().await;
+    fixture.capture("shop.example.com", COOKIE).await;
+    let save = ["sign-in", "save", "--request", "1", "--name", "user B"];
+    fixture.command(&save).await.unwrap();
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    let file = fixture.dir.join("request.txt");
+    std::fs::write(
+        &file,
+        "GET /orders/§1§ HTTP/1.1\nHost: shop.example.com\n\n",
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    let set = |how: &[&'static str]| -> Vec<&str> {
+        let set = ["fuzzer", "set-template", "--request-file", file];
+        [&set[..], how].concat()
+    };
+
+    let made = fixture
+        .command(&set(&["--sign-in", "user B"]))
+        .await
+        .unwrap();
+    let printed = data(&made)["request_text"].as_str().unwrap();
+    assert!(printed.contains("cookie: session=<hidden>"), "{printed}");
+    let draft = fixture.workspace().await["fuzzer"]["request_text"].clone();
+    let draft = draft.as_str().unwrap();
+    let theirs = format!("Host: shop.example.com\ncookie: session={COOKIE}\n");
+    assert!(draft.contains(&theirs), "{draft}");
+    assert!(draft.starts_with("GET /orders/§1§ "), "{draft}");
+
+    let elsewhere = set(&["--sign-in", "user B", "--port", "8443"]);
+    let refused = fixture.command(&elsewhere).await.unwrap_err();
+    assert!(
+        refused.contains("user B was not saved for https://shop.example.com:8443"),
+        "{refused}"
+    );
+
+    fixture.command(&set(&["--signed-out"])).await.unwrap();
+    let draft = fixture.workspace().await["fuzzer"]["request_text"].clone();
+    assert!(!draft.as_str().unwrap().contains("cookie"), "{draft}");
+}
