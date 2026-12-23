@@ -226,7 +226,6 @@ fn fold_rows(rows: Vec<ServiceMapRow>) -> Vec<FlowPhase> {
 fn affects_flow(row: &ServiceMapRow, reason: &str) -> bool {
     match reason {
         "request_header_scan_limit"
-        | "request_header_value_limit"
         | "ambiguous_origin_header"
         | "ambiguous_referer_header"
         | "ambiguous_location_headers"
@@ -237,6 +236,7 @@ fn affects_flow(row: &ServiceMapRow, reason: &str) -> bool {
                     .status
                     .is_some_and(|status| matches!(status, 300 | 301 | 302 | 303 | 307 | 308))
         }
+        "request_header_value_limit" => row.header_link_omitted,
         "header_value_limit" => row.redirect_value_omitted,
         // Technology, content-type and unnamed-signal omissions do not change
         // Flow's lanes or arrows. An unrelated oversized response header says

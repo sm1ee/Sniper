@@ -473,6 +473,9 @@ pub struct ServiceMapRow {
     #[serde(skip)]
     pub(crate) redirect_value_omitted: bool,
     pub header_links: Vec<HeaderLinkSource>,
+    /// An Origin or Referer was too long to read, not an unrelated header.
+    #[serde(skip)]
+    pub(crate) header_link_omitted: bool,
     pub metadata_complete: bool,
     pub omitted: Vec<String>,
     /// Aggregated onto links only; exact evidence keeps its earlier shape.
@@ -895,6 +898,7 @@ pub(crate) fn project_record_for_catalog(
         redirect: None,
         redirect_value_omitted: false,
         header_links: vec![],
+        header_link_omitted: false,
         metadata_complete: true,
         omitted: vec![],
         request_kind: request_kind(record),
@@ -943,6 +947,10 @@ pub(crate) fn project_record_for_catalog(
     let mut connection_upgrade = false;
     let mut origin_values = Vec::new();
     let mut referer_values = Vec::new();
+    // As for a response below, a value too long to read hides only what its own
+    // header says: a long Cookie leaves the page a request came from proven.
+    let mut unread_origin = false;
+    let mut unread_referer = false;
     let (mut user_agent, mut brands, mut platform) = (None, None, None);
     for (index, header) in record.request.headers.iter().enumerate() {
         request_header_bytes = request_header_bytes
@@ -955,6 +963,8 @@ pub(crate) fn project_record_for_catalog(
         request_headers_scanned += 1;
         if header.value.len() > MAX_HEADER_VALUE_BYTES {
             row.omitted.push("request_header_value_limit".into());
+            unread_origin |= header.name.eq_ignore_ascii_case("origin");
+            unread_referer |= header.name.eq_ignore_ascii_case("referer");
             continue;
         }
         if header.name.eq_ignore_ascii_case("upgrade") {
@@ -989,17 +999,22 @@ pub(crate) fn project_record_for_catalog(
     row.client = Some(crate::service_map_clients::classify(
         user_agent, brands, platform,
     ));
-    row.initiated = !origin_values.is_empty() || !referer_values.is_empty();
+    row.header_link_omitted = unread_origin || unread_referer;
+    row.initiated =
+        !origin_values.is_empty() || !referer_values.is_empty() || row.header_link_omitted;
     row.auth = crate::service_map_auth::detect(record);
     if !row
         .omitted
         .iter()
-        .any(|reason| reason.starts_with("request_header_"))
+        .any(|reason| reason == "request_header_scan_limit")
     {
-        for (values, relationship) in [
-            (&origin_values, "origin_header"),
-            (&referer_values, "referer_header"),
+        for (values, unread, relationship) in [
+            (&origin_values, unread_origin, "origin_header"),
+            (&referer_values, unread_referer, "referer_header"),
         ] {
+            if unread {
+                continue;
+            }
             if values.len() > 1 {
                 row.omitted.push(format!("ambiguous_{relationship}"));
             } else if let Some(value) = values.first() {
