@@ -32209,7 +32209,7 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
   if (bytes && bodyEncoding === "base64") body = binaryBodyBase64(body, bodyCharset(fallback));
   // Chunks end in CRLF, and Enter in the editor makes a bare LF. A text that
   // came in with a CR keeps each of its breaks.
-  if (bodyEncoding === "utf8" && !String(text).includes("\r")
+  if (bodyEncoding === "utf8" && !String(text).includes("\r") && beginsWithAChunk(body)
     && headers.some((header) => header.name.trim().toLowerCase() === "transfer-encoding")) {
     body = body.replace(/\n/g, "\r\n");
   }
@@ -32270,6 +32270,11 @@ function namesARequestHost(host) {
   if (/§|\$payload\$|\{\{/.test(host)) return true;
   if (/[\s@/?#\\]/.test(host)) return false;
   try { return Boolean(new URL(`http://${host}`).host); } catch (_error) { return false; }
+}
+
+// Whether a body is chunks as they are on the wire: a size line comes first.
+function beginsWithAChunk(body) {
+  return /^[0-9a-f]+[ \t]*(?:;[^\n]*)?\r?\n/i.test(body);
 }
 
 // Update only Content-Length value(s) in the raw head slice so duplicate

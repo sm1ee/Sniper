@@ -67,7 +67,7 @@ function loadFunctions(names, globals = {}) {
   }
   // The parse and the Replay editor write a body's length into the request text.
   if (names.some(name => ["parseEditableRawRequest", "replayRequestEditCandidate"].includes(name))) {
-    names = [...new Set([...names, "rawRequestWithContentLength", "namesARequestHost"])];
+    names = [...new Set([...names, "rawRequestWithContentLength", "namesARequestHost", "beginsWithAChunk"])];
     context.URL ??= URL;
   }
   // The Replay editor shows a binary body as bytes and keeps the draft in Base64.

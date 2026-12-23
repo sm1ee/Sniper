@@ -86,6 +86,13 @@ test('chunks typed in the editor end in CRLF, and those that came in keep their 
   assert.equal(parseBody('Transfer-Encoding : chunked', '0\n\nG'), '0\r\n\r\nG');
   assert.equal(parseBody('Transfer-Encoding: chunked', '5\r\nhel\no\r\n0\r\n\r\n'), '5\r\nhel\no\r\n0\r\n\r\n');
   assert.equal(parseBody('X-A: 1', 'a\nb'), 'a\nb');
+  // In disguise, or with more behind them, they are chunks all the same.
+  assert.equal(parseBody('Transfer-Encoding: xchunked', '5;a=b\nhello\n0\n\n'), '5;a=b\r\nhello\r\n0\r\n\r\n');
+  assert.equal(parseBody('Transfer-Encoding: chunked', '0\n\nGET /x HTTP/1.1\n\n'), '0\r\n\r\nGET /x HTTP/1.1\r\n\r\n');
+  // What is none keeps its breaks, whatever the header says.
+  for (const value of ['xchunked', 'identity', 'chunked']) {
+    assert.equal(parseBody(`Transfer-Encoding: ${value}`, '{"a":1}\n{"b":2}\n'), '{"a":1}\n{"b":2}\n', value);
+  }
 });
 
 test('* is a target, and CONNECT is none for Replay', () => {
