@@ -1025,6 +1025,10 @@ async fn a_saved_value_is_found_wherever_a_request_has_it() {
             }),
         ),
         (
+            "percent-encoded",
+            body(sid.bytes().map(|it| format!("%{it:02x}")).collect()),
+        ),
+        (
             "a short one by its name",
             header("Cookie", "user=kim.example@mail.example.com"),
         ),
@@ -1047,10 +1051,6 @@ async fn a_saved_value_is_found_wherever_a_request_has_it() {
             body("to=kim.example@mail.example.com".to_string()),
         ),
         // As far as this looks, and no farther.
-        (
-            "percent-encoded",
-            body(sid.bytes().map(|it| format!("%{it:02x}")).collect()),
-        ),
         ("in Base64", body(encoded(sid.as_bytes()))),
         ("cut in two", body(format!("{}-{}", &sid[..9], &sid[9..]))),
     ] {
@@ -1077,6 +1077,59 @@ async fn a_saved_value_is_found_wherever_a_request_has_it() {
     sign_ins.check(&there, place, &session).await.unwrap();
     let other = header("X-Note", token);
     assert!(sign_ins.check(&other, place, &session).await.is_err());
+}
+
+#[tokio::test]
+async fn a_saved_value_is_found_however_often_it_was_encoded() {
+    let app = App::new();
+    let session = &app.session("One").await;
+    let (shop, place) = ("https://shop.example.com", "https://other.example.com");
+    let forms = ["5d2e8/0a1b3c+d6e7==", "5d2e8%2F0a1b3c%2Bd6e7%3D%3D"];
+    let again = "5d2e8%252F0a1b3c%252Bd6e7%253D%253D";
+    let sign_ins = &app.state.sign_ins;
+    let to = |place: &str, form: &str| row(&format!("{place}/c?x={form}"), &[], 200, &[]);
+    let check = |place, form: &str| {
+        let request = to(place, form).editable_request();
+        async move { sign_ins.check(&request, place, &session).await }
+    };
+    for (saved, sent) in [
+        (forms[0], &[forms[0], forms[1]][..]),
+        (
+            forms[1],
+            &[forms[0], forms[1], again, "5d2e8%2f0a1b3c%2bd6e7=="][..],
+        ),
+    ] {
+        let me = |place: &str, value: &str| {
+            row(
+                &format!("{place}/me"),
+                &[("Cookie", &format!("session={value}"))],
+                200,
+                &[],
+            )
+        };
+        app.save(&session, "user A", me(shop, saved)).await.unwrap();
+        for form in sent {
+            assert!(check(place, form).await.is_err(), "{saved} as {form}");
+            check(shop, form).await.unwrap();
+        }
+        for wrong in ["5d2e8%2F0a1b3c%2Bd6e8%3D%3D", "5d2e8"] {
+            check(place, wrong).await.expect(wrong);
+        }
+        // Saved for both places, in another form there.
+        app.save(&session, "user A", me(place, forms[0]))
+            .await
+            .unwrap();
+        session.store.delete_all().await.unwrap();
+        check(place, sent[1]).await.unwrap();
+        // A client of the session sends it so.
+        let third = "https://api.example.com";
+        assert!(check(third, saved).await.is_err());
+        let client = to(third, sent[1]);
+        session.store.insert(client).await;
+        check(third, saved).await.unwrap();
+        session.store.delete_all().await.unwrap();
+        sign_ins.remove("user A").await.unwrap();
+    }
 }
 
 // It has no row in History yet, and a client sends it there.

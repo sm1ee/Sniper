@@ -339,6 +339,11 @@ impl Fixture {
     /// signs in there.
     async fn save_another_sessions_sign_in(&self) -> &'static str {
         let theirs = "5d2e8f0a1b3c4d6e7f8091a2b3c4d5e6";
+        self.save_as_user_b(theirs).await;
+        theirs
+    }
+
+    async fn save_as_user_b(&self, theirs: &str) {
         let made = json!({ "name": "Other", "activate": false });
         let made = self.post("/api/sessions", &made).await;
         let made: Value = made.json().await.unwrap();
@@ -356,7 +361,6 @@ impl Fixture {
             let done = self.post(path, &body).await;
             assert!(done.status().is_success(), "{}", done.text().await.unwrap());
         }
-        theirs
     }
 
     /// The person has every Replay tab go to the shop by another name.
@@ -1357,6 +1361,87 @@ async fn a_saved_value_goes_to_no_other_host_in_any_part_of_a_request() {
     assert_eq!(fixture.seen.lock().unwrap().len(), seen);
     // At its own place it can stand anywhere.
     tools.call("action", forward(&fixture.shop)).await.unwrap();
+}
+
+// A step writes what it took in the form of its place, and nobody had to encode
+// anything: Base64 has a `+`, a `/` or a `=` nearly always.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_value_that_sniper_encoded_goes_to_no_other_host() {
+    let fixture = Fixture::start().await;
+    let (theirs, encoded) = (
+        "5d2e8/0a1b3c+d6e7f8091a==",
+        "5d2e8%2F0a1b3c%2Bd6e7f8091a%3D%3D",
+    );
+    fixture.save_as_user_b(theirs).await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let shop = format!("http://{}", fixture.shop);
+    let elsewhere = shop.replace("127.0.0.1", "localhost");
+    let refused = |what: &str, told: &str| {
+        let why = format!("user B was not saved for {elsewhere}");
+        assert!(told.contains(&why), "{what}: {told}");
+        assert!(
+            !told.contains(theirs) && !told.contains(encoded),
+            "{what}: {told}"
+        );
+    };
+    for open in [
+        json!({ "url": format!("{shop}/me"), "sign_in_from": "user B" }),
+        json!({ "url": format!("{shop}/orders/1") }),
+    ] {
+        tools.call("replay_open", open).await.unwrap();
+    }
+
+    let mut query = json!({ "tab": 2, "url": "/orders/1?x={{x}}" });
+    let mut form = json!({
+        "tab": 2, "url": "/search", "method": "POST", "body": "q={{x}}",
+        "headers": { "Content-Type": "application/x-www-form-urlencoded" },
+    });
+    let places = [("a query", &mut query), ("a form", &mut form)];
+    for (what, step) in places {
+        let path = step["url"].as_str().unwrap().to_string();
+        for host in [&shop, &elsewhere] {
+            step["url"] = json!(format!("{host}{path}"));
+            let extract = json!([{ "name": "x", "body": "session=([^\"]+)" }]);
+            let save = json!({ "name": what, "steps": [{ "tab": 1, "extract": extract }, step] });
+            let saved = tools.call("sequence_save", save).await.unwrap();
+            let id = &saved.split("id is ").nth(1).unwrap()[..36];
+            let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+            let told = tools.call("action", run).await.unwrap_or_else(|told| told);
+            match host == &shop {
+                true => assert!(told.contains("\"completed\""), "{what}: {told}"),
+                false => refused(what, &told),
+            }
+        }
+    }
+
+    // The Fuzzer starts from what went to the shop.
+    let rows = fixture.get("/api/transactions").await;
+    let mut numbers = Vec::new();
+    for path in [format!("/orders/1?x={encoded}"), "/search".to_string()] {
+        let mut rows = rows.as_array().unwrap().iter();
+        let row = rows.find(|row| row["path"] == path && row["host"] == fixture.shop);
+        numbers.push(row.unwrap_or_else(|| panic!("{path}"))["sequence"].clone());
+    }
+    for number in numbers {
+        tools
+            .call("replay_open", json!({ "from": number }))
+            .await
+            .unwrap();
+    }
+    fixture.move_tabs_to_localhost().await;
+    for (what, tab, position) in [("the query", 3, "/orders/§1§"), ("the form", 4, "§q§=")] {
+        let run = json!({ "tab": tab, "positions": [position], "payloads": ["2"] });
+        let told = tools
+            .call("fuzzer_run", run)
+            .await
+            .unwrap_or_else(|told| told);
+        refused(what, &told);
+    }
+    let hosts = fixture.get("/api/transactions").await;
+    let mut hosts = hosts.as_array().unwrap().iter();
+    assert!(!hosts
+        .any(|row| row["host"].as_str().unwrap().contains("localhost") && row["status"] == 200));
 }
 
 // This session has the value nowhere in a header that says what it is, so only

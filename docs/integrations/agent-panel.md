@@ -207,9 +207,10 @@ A sign-in you saved in Sniper the agent can put on a request by its name, for th
 hosts it was saved for. It cannot save, update, rename or remove one. A request of
 the agent that has a saved value anywhere in it, in its address, a header or its body,
 is refused for any other host, unless a client of the session sends the value there
-too. A value shorter than 16 characters is looked for under its own name only. One
-that is written another way is not found: percent-encoded, in Base64, or cut in two.
-What you send yourself is not checked.
+too. The value is found percent-encoded as well, as a sequence and the Fuzzer write it
+in a URL or a form. One shorter than 16 characters is looked for under its own name
+only. One that is written another way is not found: in Base64, cut in two, compressed
+or in UTF-16. What you send yourself is not checked.
 
 What a sequence or a scanner rule of its own takes out of a header is not shown to
 it either, because a part of a cookie does not look like one.

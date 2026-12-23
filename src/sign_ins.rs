@@ -22,6 +22,7 @@ use crate::{
         BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, RequestTargetOverride,
         TransactionRecord,
     },
+    scanner::percent_decode,
     service_map::request_kind,
     service_map_auth::{credentials, mask, names_a_session, signs_in},
     session::SessionContext,
@@ -152,8 +153,9 @@ impl SignIns {
             let here = each(&saved).flat_map(of).filter(|(_, it)| it.host == place);
             let here: Vec<_> = here.flat_map(|(_, it)| identity(&it.headers)).collect();
             let is_here = |pair: &Pair| {
+                let plain = |it: &Pair| alone(it).map(percent_decode);
                 let same =
-                    |it: &Pair| it == pair || alone(it).is_some_and(|it| Some(it) == alone(pair));
+                    |it: &Pair| it == pair || plain(it).is_some_and(|it| Some(it) == plain(pair));
                 here.iter().any(same)
             };
             let strays = |(it, host): (&SignIn, &Host)| {
@@ -771,24 +773,31 @@ impl Said {
 
     fn new(line: &[&str], headers: &[HeaderRecord], body: &str) -> Self {
         let headers_too = headers.iter().flat_map(|it| [&*it.name, &*it.value]);
-        let text: Vec<_> = line
+        let mut text: Vec<_> = line
             .iter()
             .copied()
             .chain(headers_too)
             .chain([body])
             .collect();
+        // A sequence and the Fuzzer encode what they put in a URL or a form.
+        let decoded = percent_decode(&text.join("\n"));
+        text.push(&decoded);
         Self {
             pairs: pairs(headers),
             text: text.join("\n"),
         }
     }
 
-    /// Whether it has a credential, by its name or in any other place.
-    // shortcut: as it is written. In another form (percent-encoded, in Base64,
-    // cut in two) it is not found; see docs/integrations/agent-panel.md.
+    /// Whether it has a credential, by its name or in any other place, as it is
+    /// or percent-encoded. A cookie's own value is often encoded already.
+    // shortcut: in another form (in Base64, cut in two, compressed, in UTF-16)
+    // it is not found; see docs/integrations/agent-panel.md.
     fn has(&self, pair: &Pair) -> bool {
-        self.pairs.iter().any(|(it, _)| it == pair)
-            || alone(pair).is_some_and(|value| self.text.contains(value))
+        let has = |value: &str| {
+            let plain = percent_decode(value);
+            self.text.contains(value) || plain.len() >= SHORTEST && self.text.contains(&plain)
+        };
+        self.pairs.iter().any(|(it, _)| it == pair) || alone(pair).is_some_and(has)
     }
 }
 
