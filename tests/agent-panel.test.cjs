@@ -765,7 +765,7 @@ test("Ask agent opens the panel beside what it is about", () => {
 test("every screen the agent can name is one of the window's", () => {
   const rust = fs.readFileSync(path.join(__dirname, "../src/bin/sniper-cli/actions.rs"), "utf8");
   const names = Array.from(rust.match(/const SCREENS[^]*?\];/)[0].matchAll(/\("([a-z-]+)", "/g), (found) => found[1]);
-  assert.equal(names.length, 18);
+  assert.equal(names.length, 19);
   const tab = (key, name, calls) => ({ dataset: { [key]: name }, click: () => calls.push(name) });
   const tabs = (key, attribute, calls) => Array.from(html.matchAll(new RegExp(`${attribute}="([a-z-]+)"`, "g")), (found) => tab(key, found[1], calls));
   for (const name of names) {

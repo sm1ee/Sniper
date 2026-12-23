@@ -48,9 +48,9 @@ test("Detection rules is a row of the ⋯ in Findings, and no icon is an emoji",
 
 test("every dialog closes with the same cross at the right of its head", () => {
   const closes = [...html.matchAll(/<header class="modal-header">([^]*?)<\/header>/g)].map(([, head]) => head.trim())
-    .filter((head) => !head.includes("curlImportTitle"));
+    .filter((head) => !/curlImportTitle|accessTitle/.test(head));
   assert.equal(closes.length, 4);
-  // Import cURL has Cancel beside Import.
+  // Import cURL has Cancel beside Import, and Check access beside Check.
   for (const head of closes) assert.match(head, /<button class="modal-close" id="\w+" type="button" aria-label="Close">&times;<\/button>$/);
   assert.doesNotMatch(html, />Close<\/button>/);
 });

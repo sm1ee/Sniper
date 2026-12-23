@@ -463,6 +463,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/agent.js", get(agent_js))
         .route("/replay-changes.js", get(replay_changes_js))
         .route("/sign-ins.js", get(sign_ins_js))
+        .route("/access.js", get(access_js))
         .route("/fuzzer-workflow.js", get(fuzzer_workflow_js))
         .route("/grpc-envelope.js", get(grpc_envelope_js))
         .route("/graphql-query.js", get(graphql_query_js))
@@ -11008,6 +11009,13 @@ async fn sign_ins_js() -> Response {
     asset_response(
         "application/javascript; charset=utf-8",
         include_str!("../web/sign-ins.js"),
+    )
+}
+
+async fn access_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../web/access.js"),
     )
 }
 

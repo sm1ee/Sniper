@@ -11510,6 +11510,43 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 /* Beside the detail the list is about 600px wide in a 1440px window; at the
    640px every table keeps elsewhere, its last column sat out of sight. */
 .scan-shell .mini-table { min-width: 520px; }
+/* Access: the endpoints over the two responses of the one that is open. */
+.access-shell { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.access-shell > .panel-toolbar { flex: 0 0 auto; flex-wrap: wrap; gap: 6px 12px; }
+.access-shell > .panel-toolbar .toolbar-actions { margin-left: auto; }
+.access-shell > .stack-panel { flex: 1 1 0; min-height: 0; }
+.access-list { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+.access-list:has(~ .access-detail:not([hidden])) { flex: 0 0 var(--stack-list-height, 45%); }
+.access-list > .recon-table-scroll { flex: 1 1 0; min-height: 0; }
+.access-left-out { flex: 0 0 auto; padding: 6px 12px; border-top: 1px solid var(--line); }
+.access-detail { position: relative; flex: 1 1 0; min-height: 0; }
+.access-detail[hidden], .stack-resizer:has(+ .access-detail[hidden]) { display: none; }
+.access-detail > .frame-detail-close { position: absolute; top: 4px; right: 6px; }
+.access-panes { height: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.access-panes > .message-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel-code); }
+.access-panes > .message-pane + .message-pane { border-left: 1px solid var(--line); }
+.access-panes .pane-header { flex: 0 0 auto; justify-content: flex-start; padding-right: 36px; }
+.access-panes .pane-header strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.access-panes .editor-shell { flex: 1 1 0; min-height: 0; }
+.access-panes.access-alone { grid-template-columns: minmax(0, 1fr); }
+.access-panes.access-alone > .message-pane + .message-pane { display: none; }
+.access-table th[data-access-sort="method"] { width: 72px; }
+.access-table th:nth-child(n + 3) { width: 116px; }
+.access-table tbody tr { cursor: pointer; }
+.access-table .access-ended { color: var(--warning); }
+.access-cell { white-space: nowrap; }
+.access-none { color: var(--text-dim); }
+.access-open { box-shadow: inset 0 0 0 1px var(--point-border); }
+.access-host { display: block; color: var(--text-dim); font-size: var(--font-xs); }
+.access-choices { display: grid; gap: 8px; }
+.access-choices:empty { display: none; }
+.access-form { width: min(460px, 100%); }
+.access-form .modal-body { display: grid; gap: 14px; }
+@container workspace (max-width: 700px) {
+  .access-panes { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); }
+  .access-panes > .message-pane + .message-pane { border-left: 0; border-top: 1px solid var(--line); }
+  .access-table th:nth-child(n + 3) { width: 92px; }
+}
 /* Templates reuses Recon's form, table and detail styles; only its layout is its own. */
 .templates-shell {
   height: 100%;
@@ -11549,8 +11586,8 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .templates-scan #templatesScanPlan:empty { display: none; }
 .templates-library #templatesStatus:empty { display: none; }
 .templates-shell .recon-field { gap: 4px; color: var(--text-dim); font-size: var(--font-xs); }
-.templates-shell .recon-check { align-items: center; }
-.templates-shell .recon-check input { margin: 0; }
+:is(.templates-shell, .access-form) .recon-check { align-items: center; }
+:is(.templates-shell, .access-form) .recon-check input { margin: 0; }
 .templates-shell .templates-actions select { flex: 1 1 110px; width: auto; }
 .templates-version { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .templates-version strong { font-family: var(--mono); font-weight: 600; }

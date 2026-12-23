@@ -155,13 +155,13 @@ const EVENT_LOG_LIMIT = 20_000;
 const EVENT_LOG_PAGE = 200;
 // A source by the name its place has in the app.
 const EVENT_LOG_PLACES = {
-  agent: "Agent", capture: "Capture", config: "Settings", fuzzer: "Fuzzer", intercept: "Intercept", match_replace: "Replace",
+  access: "Access", agent: "Agent", capture: "Capture", config: "Settings", fuzzer: "Fuzzer", intercept: "Intercept", match_replace: "Replace",
   oast: "OAST", proxy: "Proxy", replay: "Replay", runtime: "Sniper", scope: "Scope", sequence: "Sequence", settings: "Settings",
   templates: "Scan", websocket: "WebSocket",
 };
 // The screens an event can lead to, by their names in AGENT_SCREENS.
 const EVENT_LOG_LEADS = {
-  "capture-settings": "Settings", fuzzer: "Fuzzer", history: "HTTP", intercept: "Intercept", oast: "OAST", replace: "Replace",
+  access: "Access", "capture-settings": "Settings", fuzzer: "Fuzzer", history: "HTTP", intercept: "Intercept", oast: "OAST", replace: "Replace",
   scan: "Scan", scope: "Scope", sequence: "Sequence", websockets: "WebSocket",
 };
 const WS_REPLAY_MAX_LOADED_FRAMES = 10000;
@@ -232,7 +232,7 @@ const FUZZER_RESULT_BUFFER_ROWS = 30;
 const FINDINGS_ROW_HEIGHT = 27;
 let measuredFindingsRowHeight = FINDINGS_ROW_HEIGHT;
 const FINDINGS_BUFFER_ROWS = 20;
-const IMPLEMENTED_TOOLS = new Set(["dashboard", "target", "proxy", "map", "fuzzer", "sequence", "replay", "recon", "templates", "tools", "logger"]);
+const IMPLEMENTED_TOOLS = new Set(["dashboard", "target", "proxy", "map", "fuzzer", "sequence", "replay", "recon", "templates", "access", "tools", "logger"]);
 const IMPLEMENTED_PROXY_TABS = new Set(["intercept", "http-history", "websockets-history", "tcp-history", "replace", "findings", "oast", "proxy-settings"]);
 const DECODER_SCRIPT_SOURCES = [
   "/decoder/lib/jquery-1.7.2.min.js",
@@ -976,7 +976,7 @@ const els = {
   replayResponseView: document.getElementById("replayResponseView"), // legacy, may be null
 };
 for (const id of `
-  reconShell templatesShell dashboardShell
+  reconShell templatesShell accessShell dashboardShell
   dashboardTiles dashboardDetail
   sessionPageButton sessionOverviewPanel sessionAllPanel sessionOverviewName sessionOverviewStorage
   sessionOverviewPath sessionOverviewOpenStorageBtn sessionOverviewMoreButton sessionOverviewTiles
@@ -1044,7 +1044,7 @@ for (const id of `
   replaySchemeSelect replayHostInput replayPortInput replayHostError
   replayPortError replayRequestHighlight replayRequestEditor replayRequestSearchInput
   replayRequestSearchMeta replayResponseMeta replayResponseCM replayResponseSearchInput
-  curlImportModal compareModal replayResponseSearchMeta sendReplayButton
+  curlImportModal accessModal compareModal replayResponseSearchMeta sendReplayButton
   replayBackButton replayForwardButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
   clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
   matchReplaceForm matchReplaceDescription matchReplaceScope matchReplaceTarget
@@ -1083,6 +1083,7 @@ let tcpCaptureController = null;
 let agentController = null;
 let reconController = null;
 let templatesController = null;
+let accessController = null;
 let targetServiceMapController = null;
 let targetServiceMapEventStreamReady = () => false;
 let refreshTimer = null;
@@ -1417,6 +1418,8 @@ function bindEvents() {
       rawExchange: (record) => ({ request: buildRawRequest(record), response: buildRawResponse(record) }),
     });
   }
+  if (window.SniperAccess && els.accessModal) accessController = window.SniperAccess.createController(accessHost());
+  bindStackListResizer(document.getElementById("accessStackResizer"));
   document.querySelectorAll(".recon-table, .fuzzer-results-table, .tcp-table, .tcp-listener-table, .oast-table").forEach(bindTableColumnResizers);
   document.querySelectorAll(".list-detail-resizer").forEach(bindListDetailResizer);
   window.addEventListener("resize", resetLayoutTextareas);
@@ -3704,6 +3707,7 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
   if (previousActiveSessionId !== currentSessionId()) resetFindingsUiState();
   if (typeof reconController !== "undefined") reconController?.syncSession();
   if (typeof templatesController !== "undefined") templatesController?.syncSession();
+  if (typeof accessController !== "undefined") accessController?.syncSession();
   // Sync intercept scope pill with server state
   const interceptScopePill = document.getElementById("interceptInScopeToggle");
   if (interceptScopePill) {
@@ -4042,6 +4046,7 @@ async function loadSessions({ preserveWorkspaceOwner = false, isCurrent = () => 
   if (previousActiveSessionId !== currentSessionId()) resetFindingsUiState();
   if (typeof reconController !== "undefined") reconController?.syncSession();
   if (typeof templatesController !== "undefined") templatesController?.syncSession();
+  if (typeof accessController !== "undefined") accessController?.syncSession();
   renderDashboard();
 }
 
@@ -10922,8 +10927,8 @@ function renderToolPanels() {
   }
   state.activeTool = sanitizeActiveTool(state.activeTool);
 
-  // Recon and Active Scan are the Scan tab's own tabs.
-  const scanTool = ["recon", "templates"].includes(state.activeTool) ? state.activeTool : null;
+  // Recon, Active Scan and Access are the Scan tab's own tabs.
+  const scanTool = ["recon", "templates", "access"].includes(state.activeTool) ? state.activeTool : null;
   if (scanTool) state.scanTool = scanTool;
   mainTabs.forEach((tab) => {
     tab.classList.toggle("active", tab.dataset.tool === (scanTool ? "templates" : state.activeTool));
@@ -10958,6 +10963,8 @@ function renderToolPanels() {
   if (typeof reconController !== "undefined") reconController?.setVisible(reconVisible);
   els.templatesShell?.classList.toggle("hidden", !templatesVisible);
   if (typeof templatesController !== "undefined") templatesController?.setVisible(templatesVisible);
+  els.accessShell?.classList.toggle("hidden", scanTool !== "access");
+  if (typeof accessController !== "undefined") accessController?.setVisible(scanTool === "access");
 
   if (dashboardVisible) {
     renderDashboard();
@@ -11226,7 +11233,7 @@ function toggleSessionPage() {
   // As a click on that tool's tab, which also loads what the tool shows. With
   // none remembered the page was open when the window loaded.
   const tool = state.toolUnderSessionPage || "proxy";
-  const tabName = tool === "recon" || tool === "templates" ? "templates" : tool;
+  const tabName = ["recon", "templates", "access"].includes(tool) ? "templates" : tool;
   mainTabs.find((tab) => tab.dataset.tool === tabName)?.click();
 }
 
@@ -12804,6 +12811,7 @@ const AGENT_SCREENS = {
   intercept: ["proxy", "intercept"], history: ["proxy", "http-history"], websockets: ["proxy", "websockets-history"],
   tcp: ["proxy", "tcp-history"], replace: ["proxy", "replace"], findings: ["proxy", "findings"], oast: ["proxy", "oast"],
   "capture-settings": ["proxy", "proxy-settings"], scan: ["templates", "templates"], recon: ["templates", "recon"],
+  access: ["templates", "access"],
 };
 
 function openAgentScreen(name, itemId) {
@@ -12816,7 +12824,8 @@ function openAgentScreen(name, itemId) {
   // As clicks on the tabs, which also load what they show.
   mainTabs.find((tab) => tab.dataset.tool === tool)?.click();
   if (inside) (tool === "proxy" ? proxyTabs : els.scanTabs).find((tab) => (tab.dataset.proxyTab || tab.dataset.scanTool) === inside)?.click();
-  if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId).catch(handleSequenceActionError);
+  if (itemId && name === "access") accessController?.openCheck(itemId);
+  else if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId).catch(handleSequenceActionError);
 }
 
 // Its results, beside the request the person has there.
@@ -12850,6 +12859,7 @@ async function reloadForAgent(screen) {
   else if (screen === "sessions") await loadSessions();
   else if (screen === "fuzzer") await refreshFuzzerSavedRuns();
   else if (screen === "sequence") await refreshSequences();
+  else if (screen === "access") accessController?.refresh();
   else if (screen === "intercept") {
     await Promise.all([loadRuntimeSettings(), loadInterceptRules(),
       loadIntercepts(true, { autoSwitch: false }), loadResponseIntercepts(true, { autoSwitch: false })]);
@@ -19849,6 +19859,52 @@ async function compareResponses(...records) {
   return answer.json();
 }
 
+// A view made anew, as for Hex, has no field yet.
+function markChanges(view, field, set, changes) {
+  if (!view.state.field(field, false)) view.dispatch({ effects: CM.StateEffect.appendConfig.of(field) });
+  view.dispatch({ effects: set.of(changes) });
+}
+
+// What Check access needs of the app.
+function accessHost() {
+  const { changesField, countLabel, placeChanges } = SniperReplayChanges;
+  const { field, set } = changesField(CM);
+  return {
+    document,
+    request: (path, options) => fetch(path, options),
+    sessionId: currentSessionId,
+    arrowStep: tableArrowStep,
+    formatTime: formatTimestamp,
+    countLabel,
+    // The rows of HTTP history under its filters, as many as one answer has.
+    async shownRequests() {
+      const response = await fetch(buildTransactionsPageUrl({ limit: 10_000 }));
+      await requireOkResponse(response, "Failed to read HTTP history.");
+      const { items, has_more: more } = await response.json();
+      return { ids: items.map(({ id }) => id), more };
+    },
+    showScreen() {
+      setActiveTool("access");
+      renderToolPanels();
+    },
+    menu: (event, id) => openContextMenu(event.clientX, event.clientY, id),
+    restoreFocus: restoreModalFocus,
+    record: loadTransactionRecordById,
+    compare: compareResponses,
+    drawResponse(side, owner, record, why) {
+      const text = record?.response ? prettyFormat(buildRawResponse(record), record.response) : why || "No longer in HTTP history.";
+      updateCodePaneCM(`access-${side}`, document.querySelector(`[data-access-response="${side}"]`), text, { mode: "http", owner });
+    },
+    paint(changes, record) {
+      const { view } = getCMView("access-other");
+      const placed = placeChanges(changes.changes, view.state.doc.toString(), readableMessage(record.response).body_preview || "");
+      markChanges(view, field, set, placed);
+      const first = placed.ranges.find((range) => !range.noise)?.from ?? placed.notes[0]?.at;
+      if (first !== undefined) view.dispatch({ effects: CM.EditorView.scrollIntoView(first, { y: "nearest", yMargin: 40 }) });
+    },
+  };
+}
+
 // What the Changes button over a Replay response needs of the app.
 function replayChangesHost() {
   const { field, set } = SniperReplayChanges.changesField(CM);
@@ -19874,9 +19930,7 @@ function replayChangesHost() {
     paint(changes, first) {
       const view = _replayResponseCMView?.view;
       if (!view) return;
-      // The view is made anew for Hex.
-      if (!view.state.field(field, false)) view.dispatch({ effects: CM.StateEffect.appendConfig.of(field) });
-      view.dispatch({ effects: set.of(changes) });
+      markChanges(view, field, set, changes);
       // What a search found stays in sight.
       if (first !== undefined && !state.replayMessageSearch?.response) {
         view.dispatch({ effects: CM.EditorView.scrollIntoView(first, { y: "nearest", yMargin: 40 }) });
@@ -20482,7 +20536,7 @@ async function openEventLogEntry(entry) {
     else showToast("This request is no longer in History.", "info");
     return;
   }
-  openAgentScreen(screen, screen === "fuzzer" || screen === "sequence" ? id : undefined);
+  openAgentScreen(screen, ["access", "fuzzer", "sequence"].includes(screen) ? id : undefined);
   if (screen === "intercept" && id) {
     const queue = state.responseIntercepts.some((item) => item.id === id) ? "response" : "request";
     switchInterceptQueueTab(queue);
@@ -30115,6 +30169,8 @@ function getActiveModalAction() {
     };
   }
 
+  if (isModalVisible(els.accessModal)) return { modal: els.accessModal, close: () => accessController?.close(), apply: null };
+
   // Scanner lives inside Capture; its own class cannot reveal a hidden parent.
   if (isModalVisible(els.scannerSettingsBackdrop) && els.scannerSettingsBackdrop.getClientRects().length) {
     return {
@@ -37988,6 +38044,8 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
         });
     } else if (action === "ask-agent") {
       agentController?.ask();
+    } else if (action === "check-access") {
+      accessController?.ask(targetId);
     } else if (action === "save-sign-in") {
       const at = { clientX: contextMenuAnchor.x, clientY: contextMenuAnchor.y };
       globalThis.SniperSignIns?.controller?.save(at, targetId, targetSessionId);

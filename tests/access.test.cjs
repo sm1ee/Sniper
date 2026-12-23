@@ -1,0 +1,263 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const { cellOf, columnOf, countsLine, createController, leftOutLine, sortRows } = require("../web/access.js");
+
+const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+// As much of a page as the module asks for: a tag, one class or one data
+// attribute to find by, and events that go up.
+class Node {
+  constructor(tag = "div") {
+    Object.assign(this, { tag, children: [], own: "", parent: null, hidden: false, dataset: {}, attributes: {}, listeners: {}, classes: new Set() });
+    this.classList = {
+      add: (...names) => names.forEach((name) => this.classes.add(name)),
+      remove: (...names) => names.forEach((name) => this.classes.delete(name)),
+      contains: (name) => this.classes.has(name),
+      toggle: (name, on = !this.classes.has(name)) => { this.classes[on ? "add" : "delete"](name); },
+    };
+  }
+  set className(names) { this.classes = new Set(names.split(" ").filter(Boolean)); }
+  set textContent(text) { this.children = []; this.own = text; }
+  get textContent() { return this.own + this.children.map((child) => child.textContent).join(""); }
+  get firstChild() { return this.children[0]; }
+  take(nodes) { for (const node of nodes) node.parent = this; return nodes; }
+  append(...nodes) { this.children.push(...this.take(nodes)); }
+  prepend(...nodes) { this.children.unshift(...this.take(nodes)); }
+  replaceChildren(...nodes) { this.own = ""; this.children = this.take(nodes); }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  is(selector) {
+    if (selector.startsWith(".")) return this.classes.has(selector.slice(1));
+    if (!selector.startsWith("[data-")) return this.tag === selector;
+    return selector.slice(6, -1).replace(/-(.)/g, (_, letter) => letter.toUpperCase()) in this.dataset;
+  }
+  querySelectorAll(selector) {
+    return this.children.flatMap((child) => [...(child.is(selector) ? [child] : []), ...child.querySelectorAll(selector)]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  closest(selector) { return this.is(selector) ? this : this.parent?.closest(selector) || null; }
+  addEventListener(kind, run) { (this.listeners[kind] ||= []).push(run); }
+  send(kind, more = {}) {
+    const event = { target: this, preventDefault() { event.prevented = true; }, ...more };
+    for (let node = this; node; node = node.parent) for (const run of node.listeners[kind] || []) run(event);
+    return event;
+  }
+  focus() { Node.focused = this; }
+  scrollIntoView() {}
+}
+
+const answer = (verdict, number, status = 200) => ({ verdict, status, response_bytes: 10, request: `r${number}`, number });
+const row = (number, path, more = {}) => ({
+  method: "GET", host: "https://shop.example.com", path, request: `q${number}`, number, stands_out: false, owner: "ada",
+  owner_answer: answer(undefined, number + 100), accounts: {}, ...more,
+});
+const summary = (more = {}) => ({
+  id: "c1", started_at: "2026-01-01T10:00:00Z", running: false, stopped: false, accounts: ["bob"], signed_out: true, chosen: 5,
+  left_out: { duplicate: 2, signs_out: 1 }, endpoints: 2, planned: 8, sent: 8, stand_out: 1, ended: [], ...more,
+});
+const ROWS = [
+  row(7, "/invoices/7", { stands_out: true, accounts: { bob: answer("same", 201) }, signed_out: answer("refused", 202, 401) }),
+  row(3, "/me", { accounts: { bob: answer("different", 203) }, signed_out: answer("refused", 204, 401) }),
+];
+
+function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
+  const nodes = new Map(), sent = [], drawn = [], menus = [], painted = [];
+  const get = (id) => nodes.get(id) || nodes.set(id, Object.assign(new Node(), { id })).get(id);
+  const document = Object.assign(new Node("document"), { getElementById: get, createElement: (tag) => new Node(tag) });
+  for (const view of ["standing", "all"]) {
+    const tab = new Node("button");
+    tab.dataset.accessView = view;
+    get("accessViews").append(tab);
+  }
+  const cancel = new Node("button"), close = new Node("button");
+  cancel.dataset.close = close.dataset.detailClose = "";
+  get("accessForm").append(cancel);
+  get("accessModal").append(get("accessForm"));
+  get("accessModal").classList.add("hidden");
+  get("accessDetail").append(close);
+  const app = {
+    document, session: "s1", step: 0,
+    sessionId: () => app.session,
+    arrowStep: () => app.step,
+    formatTime: (time) => time,
+    countLabel: ({ real }) => `${real} changes`,
+    async request(url, options) {
+      const body = options && JSON.parse(options.body);
+      if (body) sent.push(body);
+      let said;
+      if (body?.preview) said = { chosen: body.requests.length, endpoints: 1, planned: 4, left_out: { duplicate: 1 }, hosts: [], accounts: ["bob"], ...preview };
+      else if (body) said = checks[checks.push({ ...summary({ id: "c9", running: false }), rows: [] }) - 1];
+      else if (/checks\?/.test(url)) said = { checks: checks.map(({ rows, ...rest }) => rest).reverse() };
+      else said = checks.find((check) => url.includes(check.id));
+      return { ok: true, json: async () => said };
+    },
+    async shownRequests() { return { ids: shown, more: false }; },
+    showScreen: () => { app.screens = (app.screens || 0) + 1; controller.setVisible(true); },
+    menu: (event, id) => menus.push(id),
+    restoreFocus: () => {},
+    record: async (id) => ({ id, status: 200, response: {} }),
+    compare: async (before, after) => ({ real: 1, noise: 0, changes: [], of: [before.id, after.id] }),
+    drawResponse: (side, id) => drawn.push([side, id]),
+    paint: (changes) => painted.push(changes.of),
+  };
+  const controller = createController(app);
+  const table = () => get("accessRows").children.map((line) => line.children.map((cell) => cell.textContent));
+  return { app, controller, document, drawn, get, menus, painted, sent, table };
+}
+
+test("the lines say how many requests there are and why the rest is left out", () => {
+  assert.equal(countsLine({ chosen: 143, endpoints: 61 }), "143 requests, 61 after duplicates, GET and HEAD only");
+  assert.equal(countsLine({ chosen: 1, endpoints: 0 }), "1 request, none to check");
+  assert.equal(leftOutLine({ static_file: 12, duplicate: 40, out_of_scope: 1 }), "40 duplicates, 12 static files, 1 outside Scope");
+  assert.equal(leftOutLine({ static_file: 1 }), "1 static file");
+  // The same words as the server's.
+  const plan = read("../src/access/plan.rs");
+  const snake = (name) => name.replace(/(?!^)([A-Z])/g, "_$1").toLowerCase();
+  const words = [...plan.matchAll(/Self::(\w+) => "([^"]+)"/g)];
+  assert.equal(words.length, 10);
+  for (const [, name, text] of words) assert.equal(leftOutLine({ [snake(name)]: 2 }), `2 ${text}`);
+});
+
+test("a cell says the verdict, and why nothing is said", () => {
+  const [invoice] = ROWS;
+  assert.equal(cellOf(invoice, "owner").text, "ada · 200");
+  assert.deepEqual(cellOf(invoice, "as:bob"), { text: "Same", verdict: "same", title: "Answered 200" });
+  assert.equal(cellOf(invoice, "as:ada").text, "Owner");
+  assert.equal(cellOf(invoice, "as:eve").text, "—");
+  const unread = row(1, "/slow", { not_judged: "No answer", owner: null, owner_answer: { response_bytes: 0 } });
+  assert.equal(cellOf(unread, "owner").text, "No answer");
+  assert.equal(columnOf(invoice, ["owner", "as:bob", "signed_out"]), "as:bob");
+  assert.equal(columnOf(ROWS[1], ["owner", "as:bob", "signed_out"]), "as:bob");
+  assert.equal(columnOf(unread, ["owner", "as:bob", "signed_out"]), "owner");
+});
+
+test("the rows keep the server's order until a head is pressed", () => {
+  const paths = (sort) => sortRows(ROWS, sort).map((it) => it.path);
+  assert.deepEqual(paths({ key: "" }), ["/invoices/7", "/me"]);
+  assert.deepEqual(paths({ key: "as:bob", direction: "asc" }), ["/me", "/invoices/7"]);
+  assert.deepEqual(paths({ key: "path", direction: "desc" }), ["/me", "/invoices/7"]);
+});
+
+test("the dialog counts, and sends nothing before Check is pressed", async () => {
+  const f = fixture();
+  f.app.showScreen();
+  await settle();
+  await f.controller.ask("q2");
+  const labels = (id) => f.get(id).querySelectorAll("input").map((box) => [box.value, box.checked]);
+  assert.equal(f.get("accessModal").classList.contains("hidden"), false);
+  assert.deepEqual(labels("accessWhich"), [["all", true], ["one", false]]);
+  assert.deepEqual(labels("accessWhom"), [["as:bob", false], ["signed_out", true]]);
+  assert.equal(f.get("accessCounts").textContent, "2 requests, 1 after duplicates, GET and HEAD only");
+  assert.deepEqual(f.sent, [{ session_id: "s1", requests: ["q1", "q2"], preview: true }]);
+
+  const [bob, nobody] = f.get("accessWhom").querySelectorAll("input");
+  nobody.checked = false;
+  nobody.send("change");
+  assert.equal(f.get("accessStart").disabled, true);
+  bob.checked = true;
+  bob.send("change");
+  const one = f.get("accessWhich").querySelectorAll("input")[1];
+  one.send("change");
+  await settle();
+  assert.deepEqual(f.sent.at(-1).requests, ["q2"]);
+  // What was chosen stays chosen.
+  assert.deepEqual(labels("accessWhom"), [["as:bob", true], ["signed_out", false]]);
+  assert.equal(f.get("accessForm").send("submit").prevented, true);
+  await settle();
+  assert.deepEqual(f.sent.at(-1), { session_id: "s1", requests: ["q2"], signed_out: false, as: ["bob"] });
+  assert.equal(f.get("accessModal").classList.contains("hidden"), true);
+  assert.equal(f.app.screens, 2);
+});
+
+test("a request with nothing to check cannot be sent", async () => {
+  const f = fixture({ preview: { endpoints: 0, accounts: [], left_out: { method: 1 } }, shown: ["q2"] });
+  await f.controller.ask("q2");
+  assert.equal(f.get("accessWhich").children.length, 0);
+  assert.equal(f.get("accessCounts").textContent, "1 request, none to check");
+  assert.equal(f.get("accessCounts").title, "1 not GET or HEAD");
+  assert.equal(f.get("accessStart").disabled, true);
+  f.get("accessForm").children[0].send("click");
+  assert.equal(f.get("accessModal").classList.contains("hidden"), true);
+});
+
+test("what stands out is alone until All is chosen, and a cell opens both answers", async () => {
+  const f = fixture({ checks: [{ ...summary(), rows: ROWS }] });
+  f.controller.setVisible(true);
+  await settle();
+  const heads = () => f.get("accessHead").children[0].children.map((head) => head.textContent.replace(/ .$/u, ""));
+  assert.deepEqual(heads(), ["Method", "Endpoint", "Owner", "bob", "Signed out"]);
+  assert.deepEqual(f.table(), [["GET", "/invoices/7", "ada · 200", "Same", "Refused"]]);
+  assert.equal(f.get("accessLeftOut").textContent, "Left out: 2 duplicates, 1 signing out");
+  assert.equal(f.get("accessViews").textContent, "Stands out 1All 2");
+  assert.ok(f.get("accessRows").querySelector(".warn"));
+  f.get("accessViews").children[1].send("click");
+  assert.equal(f.table().length, 2);
+
+  const [first, second] = f.get("accessRows").children;
+  first.children[4].send("click");
+  await settle();
+  assert.deepEqual(f.drawn, [["owner", "r107"], ["other", "r202"]]);
+  assert.deepEqual(f.painted, [["r107", "r202"]]);
+  assert.equal(f.get("accessOtherTitle").textContent, "Signed out · #202 · 401");
+  assert.equal(f.get("accessDetailCount").textContent, "1 changes");
+  // The arrow keys go on in the same column.
+  f.app.step = 1;
+  f.document.send("keydown");
+  await settle();
+  assert.deepEqual(f.painted.at(-1), ["r103", "r204"]);
+  // The menu is that of the answer under the pointer.
+  second.children[3].send("contextmenu");
+  second.children[1].send("contextmenu");
+  assert.deepEqual(f.menus, ["r203", "q3"]);
+
+  f.app.session = "s2";
+  f.controller.syncSession();
+  assert.equal(f.get("accessDetail").hidden, true);
+});
+
+test("with nobody signed in asked, all is shown from the start", async () => {
+  const rows = [row(4, "/news", { signed_out: answer("same", 300) })];
+  const f = fixture({ checks: [{ ...summary({ accounts: [], stand_out: 0, ended: [] }), rows }] });
+  f.controller.setVisible(true);
+  await settle();
+  assert.deepEqual(f.table(), [["GET", "/news", "ada · 200", "Same"]]);
+  assert.equal(f.get("accessRows").querySelector(".warn"), null);
+});
+
+test("a check that was stopped at once does not say that nothing stands out", async () => {
+  const said = async (more) => {
+    const f = fixture({ checks: [{ ...summary({ stand_out: 0, ...more }), rows: more.rows }] });
+    f.controller.setVisible(true);
+    await settle();
+    return [f.get("accessMeta").textContent, f.get("accessEmpty").textContent];
+  };
+  assert.deepEqual(await said({ stopped: true, rows: [] }), ["Stopped at 0 of 2 endpoints", ""]);
+  assert.deepEqual(await said({ rows: [ROWS[1]] }), ["", "Nothing stands out."]);
+});
+
+test("an event of a check and a step of the agent lead to that check", async () => {
+  const opened = [];
+  const { openEventLogEntry } = loadFunctions(["openEventLogEntry"], {
+    eventLogLead: (entry) => entry.about.screen,
+    openAgentScreen: (...where) => opened.push(where),
+  });
+  await openEventLogEntry({ about: { screen: "access", id: "c1" } });
+  assert.deepEqual(opened, [["access", "c1"]]);
+});
+
+test("the page has what the script draws in, and the server gives the script", () => {
+  const html = read("../web/index.html"), api = read("../src/api.rs"), app = read("../web/app.js"), script = read("../web/access.js");
+  const parts = script.match(/fromEntries\(\[([^\]]+)\]/)[1].match(/\w+/g);
+  for (const part of parts) assert.equal(html.split(`id="access${part}"`).length, 2, part);
+  assert.match(html, /data-action="check-access"[^>]*>Check access…</);
+  assert.ok(html.indexOf('src="/access.js"') > 0 && html.indexOf('src="/access.js"') < html.indexOf('src="/app.js"'));
+  assert.match(api, /include_str!\("\.\.\/web\/access\.js"\)/);
+  assert.match(app, /action === "check-access"/);
+  assert.match(app, /access: \["templates", "access"\]/);
+  assert.match(read("../src/bin/sniper-cli/actions.rs"), /\("access", "Access"\)/);
+  // What was captured is written as text.
+  assert.doesNotMatch(script, /innerHTML|insertAdjacentHTML/);
+});

@@ -44,6 +44,7 @@ const ACTIVE_TOOL_OPTIONS: &[&str] = &[
     "sequence",
     "recon",
     "templates",
+    "access",
     "replay",
     "tools",
     "logger",

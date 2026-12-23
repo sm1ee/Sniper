@@ -1743,6 +1743,7 @@
           <nav class="sub-tabs" aria-label="Scan tools">
             <button class="sub-tab" data-scan-tool="recon" type="button">Recon</button>
             <button class="sub-tab" data-scan-tool="templates" type="button">Active scan</button>
+            <button class="sub-tab" data-scan-tool="access" type="button">Access</button>
           </nav>
         <section class="recon-shell hidden" id="reconShell" aria-labelledby="reconTitle">
           <section class="panel-card recon-setup">
@@ -1819,6 +1820,43 @@
               <div class="toolbar-actions"><button class="secondary-action" id="reconPrevious" type="button" disabled>Previous</button><button class="secondary-action" id="reconNext" type="button" disabled>Next</button></div>
             </footer>
           </section>
+        </section>
+
+        <section class="access-shell hidden" id="accessShell" aria-label="Access">
+          <header class="panel-toolbar">
+            <div class="templates-views hidden" id="accessViews" role="tablist" aria-label="Endpoints">
+              <button class="sub-tab" type="button" role="tab" data-access-view="standing">Stands out</button>
+              <button class="sub-tab" type="button" role="tab" data-access-view="all">All</button>
+            </div>
+            <span class="recon-help" id="accessMeta" role="status"></span>
+            <div class="toolbar-actions">
+              <label class="select-box hidden" id="accessChecksBox"><select id="accessChecks" aria-label="Check"></select></label>
+              <button class="secondary-action hidden" id="accessStop" type="button">Stop</button>
+            </div>
+          </header>
+          <div class="stack-panel">
+            <div class="access-list">
+              <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints">
+                <table class="mini-table recon-table access-table"><thead id="accessHead"></thead><tbody id="accessRows"></tbody></table>
+                <p class="recon-empty" id="accessEmpty"></p>
+              </div>
+              <p class="recon-help access-left-out" id="accessLeftOut" hidden></p>
+            </div>
+            <div class="stack-resizer" id="accessStackResizer" role="separator" aria-orientation="horizontal" aria-label="Resize endpoints and responses"></div>
+            <section class="access-detail" id="accessDetail" aria-label="Responses" hidden>
+              <div class="access-panes" id="accessPanes">
+                <section class="message-pane">
+                  <header class="pane-header"><strong id="accessOwnerTitle"></strong></header>
+                  <div class="editor-shell"><div class="cm-container" data-access-response="owner" data-editor-label="Response the owner got"></div></div>
+                </section>
+                <section class="message-pane">
+                  <header class="pane-header"><strong id="accessOtherTitle"></strong><span class="recon-help" id="accessDetailCount" role="status"></span></header>
+                  <div class="editor-shell"><div class="cm-container" data-access-response="other" data-editor-label="Response the account got"></div></div>
+                </section>
+              </div>
+              <button class="frame-detail-close" type="button" data-detail-close title="Close (Esc)" aria-label="Close responses">&times;</button>
+            </section>
+          </div>
         </section>
 
         <section class="templates-shell hidden" id="templatesShell" aria-label="Active scan">
@@ -2296,6 +2334,23 @@
 
     <div class="modal-backdrop hidden" id="serviceMapApiDocs"></div>
 
+    <div class="modal-backdrop hidden" id="accessModal">
+      <form class="modal-card access-form" id="accessForm" role="dialog" aria-modal="true" aria-labelledby="accessTitle">
+        <header class="modal-header">
+          <h2 id="accessTitle">Check access</h2>
+        </header>
+        <div class="modal-body">
+          <div class="access-choices" id="accessWhich" role="radiogroup" aria-label="Requests"></div>
+          <div class="access-choices" id="accessWhom" role="group" aria-label="Send as"></div>
+          <p class="recon-help" id="accessCounts" role="status"></p>
+        </div>
+        <footer class="modal-footer">
+          <button class="secondary-action" data-close type="button">Cancel</button>
+          <button class="primary-action" id="accessStart" type="submit" disabled>Check</button>
+        </footer>
+      </form>
+    </div>
+
     <div class="modal-backdrop hidden" id="curlImportModal">
       <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="curlImportTitle">
         <header class="modal-header">
@@ -2361,6 +2416,7 @@
         <button class="context-menu-item" data-action="send-to-sequence" type="button">Send to Sequence</button>
         <button class="context-menu-item hidden" id="askAgentButton" data-action="ask-agent" type="button">Ask agent</button>
         <button class="context-menu-item" data-action="save-sign-in" type="button">Save sign-in…</button>
+        <button class="context-menu-item" data-action="check-access" type="button">Check access…</button>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
@@ -2472,6 +2528,7 @@
     <script src="/agent.js" defer></script>
     <script src="/replay-changes.js" defer></script>
     <script src="/sign-ins.js" defer></script>
+    <script src="/access.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

@@ -145,6 +145,7 @@ const SCREENS: &[(&str, &str)] = &[
     ("map", "Map"),
     ("scan", "Scan"),
     ("recon", "Recon"),
+    ("access", "Access"),
     ("replay", "Replay"),
     ("fuzzer", "Fuzzer"),
     ("sequence", "Sequence"),
