@@ -2471,6 +2471,7 @@ function bindEvents() {
   document.getElementById("runSequenceButton").addEventListener("click", () => {
     runCurrentSequence().catch(handleSequenceActionError);
   });
+  document.addEventListener("keydown", onSequenceListKeydown);
   document.getElementById("sequenceRunResultsBody").addEventListener("click", (event) => {
     const id = event.target.closest("tr")?.dataset.transactionId;
     if (id) jumpToTransaction(id);
@@ -23058,6 +23059,25 @@ function renderSequenceList() {
     const controls = Array.from(listBody.querySelectorAll(selector));
     controls.find((control) => (control.dataset.seqSelect || control.dataset.seqDelete) === restoreListFocus.id)?.focus();
   }
+}
+
+// ↑/↓ walk the sequences, from the list or with nothing in focus: a step has
+// keys of its own.
+function onSequenceListKeydown(event) {
+  const list = document.getElementById("sequenceListBody");
+  if (state.activeTool !== "sequence" || (event.target !== document.body && !list.contains(event.target))) return;
+  // Not tableArrowStep: it leaves a button alone, and each name here is one.
+  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+  if (!step || event.defaultPrevented || getActiveModalAction()
+    || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  event.preventDefault();
+  const rows = Array.from(list.querySelectorAll(".history-row"));
+  const next = rows[rows.findIndex((row) => row.dataset.seqId === state.selectedSequenceId) + step];
+  if (!next) return;
+  if (list.contains(document.activeElement)) next.querySelector(".seq-select").focus();
+  selectSequence(next.dataset.seqId)
+    .then(() => list.querySelector(".selected")?.scrollIntoView({ block: "nearest" }))
+    .catch(handleSequenceActionError);
 }
 
 function renderSequencePanel({ focusExtractionStepId = null } = {}) {
