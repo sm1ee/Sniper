@@ -75,12 +75,12 @@ test('sort state is announced, arrows decorative, and repeated renders preserve 
     for (const [index, header] of f.headers.entries()) {
       assert.equal(header.attributes['aria-sort'], index === 0 ? 'ascending' : 'none');
       if (index === 0) {
-        assert.equal(header.button.arrow.textContent, '▲');
+        assert.equal(header.button.arrow.textContent, '↑');
         assert.equal(header.button.arrow.attributes['aria-hidden'], 'true');
       } else assert.equal(header.button.arrow, undefined);
     }
   }
   f.headers[0].listeners.click({ target: f.headers[0].button });
   assert.equal(f.headers[0].attributes['aria-sort'], 'descending');
-  assert.equal(f.headers[0].button.arrow.textContent, '▼');
+  assert.equal(f.headers[0].button.arrow.textContent, '↓');
 });

@@ -161,9 +161,9 @@ for (const [controller, run] of Object.entries(controllers)) {
       f.tab.responseRecord = null;
       f.tab.notice = notice;
       run(f);
-      assert.equal(f.shown(), notice || "Send a request from Replay to capture the response here.");
+      assert.equal(f.shown(), notice || "No response yet.");
       assert.equal(f.searched(), f.shown());
-      assert.equal(f.els.replayResponseMeta.textContent, notice || "No response yet.");
+      assert.equal(f.els.replayResponseMeta.textContent, notice || "");
       assert.deepEqual(dumpBytes(f.shown()), []);
     });
   }
@@ -202,9 +202,9 @@ test("the full Replay renderer keeps the no-tab prompt as text in Hex mode", () 
   const f = fixture();
   f.c.ensureRepeaterTab = () => null;
   f.c.renderReplay();
-  assert.equal(f.shown(), "Send a request from Replay to capture the response here.");
+  assert.equal(f.shown(), "No response yet.");
   assert.equal(f.searched(), f.shown());
-  assert.equal(f.els.replayResponseMeta.textContent, "No response yet.");
+  assert.equal(f.els.replayResponseMeta.textContent, "", "the pane says it once");
   assert.equal(f.els.sendReplayButton.disabled, true);
   for (const input of [f.els.replayHostInput, f.els.replayPortInput]) {
     assert.equal(input.validationMessage, "");

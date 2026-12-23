@@ -507,7 +507,7 @@ test("Save shows only while the scope has unsaved edits", () => {
 test("hiding Scope's Save moves nothing on the Scope screen", () => {
   const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8");
   assert.match(css, /#saveTargetScopeButton\.hidden \{[^}]*display: inline-block !important;[^}]*visibility: hidden;/);
-  assert.match(css, /\.target-shell \.panel-toolbar \{[^}]*min-height: 50px;/);
+  assert.match(css, /\.target-shell \.panel-toolbar \{[^}]*min-height: calc\(var\(--control-h\) \+ 24px\);/);
 });
 
 // Explicit user policy: show both scope classifications without changing matching.

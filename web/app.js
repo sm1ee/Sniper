@@ -10792,7 +10792,7 @@ function renderDashboard({ selectedRow = null } = {}) {
         const arrow = document.createElement("span");
         arrow.className = "sort-arrow";
         arrow.setAttribute("aria-hidden", "true");
-        arrow.textContent = state.sessionSortDir === "asc" ? "\u25B2" : "\u25BC";
+        arrow.textContent = state.sessionSortDir === "asc" ? "↑" : "↓";
         th.querySelector(".session-sort-button").appendChild(arrow);
       }
     });
@@ -17991,10 +17991,10 @@ function renderReplay(options = {}) {
     els.replayPortInput.value = "";
     els.replaySchemeSelect.value = "https";
     setReplayTargetInputValidity({ hostError: "", portError: "" });
-    els.replayResponseMeta.textContent = "No response yet.";
-    renderReplayResponseView("Send a request from Replay to capture the response here.");
+    els.replayResponseMeta.textContent = "";
+    renderReplayResponseView("No response yet.");
     updateReplaySearchPane("request", "");
-    updateReplaySearchPane("response", "Send a request from Replay to capture the response here.");
+    updateReplaySearchPane("response", "No response yet.");
     els.sendReplayButton.disabled = true;
     els.cancelReplayButton.disabled = true;
     els.replayBackButton.disabled = true;
@@ -18412,8 +18412,8 @@ function syncReplayResponsePreview(placeholder) {
 }
 
 function renderReplayEmptyResponse(tab) {
-  const notice = tab?.notice || "Send a request from Replay to capture the response here.";
-  els.replayResponseMeta.textContent = tab?.notice || "No response yet.";
+  const notice = tab?.notice || "No response yet.";
+  els.replayResponseMeta.textContent = tab?.notice || "";
   renderReplayResponseView(notice);
   updateReplaySearchPane("response", notice);
   els.replayFollowRedirectButton.classList.add("hidden");
@@ -18867,7 +18867,7 @@ function renderEventLog() {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="5">No runtime events have been recorded yet.</td>
+          <td colspan="5">No events yet.</td>
         </tr>
       `;
   if (els.eventLogTableBody._rows !== markup) {
@@ -18899,7 +18899,7 @@ function renderMatchReplaceRules() {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="7">No replace rules are configured.</td>
+          <td colspan="7">No rules yet.</td>
         </tr>
       `;
 
@@ -25214,7 +25214,7 @@ function renderReplayTabs(options = {}) {
     const pinBtnState = tab.pinned ? "on" : (!isActive ? "idle" : "");
     const pinHiddenAttrs = pinBtnState === "idle" ? 'tabindex="-1"' : "";
     const pinLabel = tab.pinned ? "Unpin tab" : "Pin tab";
-    const pinBtn = `<button class="replay-tab-pin-btn ${pinBtnState}" type="button" aria-label="${pinLabel}" title="${pinLabel}" aria-pressed="${tab.pinned ? "true" : "false"}" ${pinHiddenAttrs}>\uD83D\uDCCC</button>`;
+    const pinBtn = `<button class="replay-tab-pin-btn ${pinBtnState}" type="button" aria-label="${pinLabel}" title="${pinLabel}" aria-pressed="${tab.pinned ? "true" : "false"}" ${pinHiddenAttrs}></button>`;
     const autoLabel = replayTabAutoLabel(tab);
     const label = replayTabLabel(tab);
     const title = replayTabTooltipLabel(tab, label, autoLabel);
@@ -27104,15 +27104,15 @@ function cliPathCanInstall() {
 
 function cliPathDescription() {
   if (cliPathState.status?.platform === "macos") {
-    return "Optionally add this app's bundled sniper-cli to your shell PATH. This updates your zsh profile (ZDOTDIR/.zshrc or ~/.zshrc) and existing ~/.bash_profile and ~/.bashrc. Open a new terminal afterwards.";
+    return "Adds this app's sniper-cli to PATH in your shell's startup files (.zshrc, .bash_profile, .bashrc).";
   }
   if (cliPathState.status?.platform === "windows") {
-    return "Optionally add this app's bundled sniper-cli to your user PATH. This changes only your account's PATH. Open a new terminal afterwards; you may need to restart your terminal app.";
+    return "Adds this app's sniper-cli to your user PATH. A terminal app that is open may need a restart.";
   }
   if (cliPathState.status?.platform === "linux") {
-    return "CLI availability is checked against the running app's PATH, which may differ from your terminal's. Use the Debian package or the portable archive's bin/sniper-cli. Sniper does not edit shell profiles on Linux.";
+    return "Checked against the running app's PATH, which may differ from your terminal's. The Debian package adds sniper-cli; the portable archive has it in bin.";
   }
-  return "Make this app's bundled sniper-cli available in a terminal. PATH setup is optional; availability depends on the platform and app package.";
+  return "Makes this app's sniper-cli available in a terminal.";
 }
 
 function renderCliPathUi() {
@@ -27129,7 +27129,7 @@ function renderCliPathUi() {
   }
   const directory = document.getElementById("cliPathDirectory");
   if (directory) {
-    directory.textContent = cliPathState.status?.directory ? `Bundled command directory: ${cliPathState.status.directory}` : "";
+    directory.textContent = cliPathState.status?.directory ? cliPathState.status.directory : "";
     directory.classList.toggle("hidden", !directory.textContent);
   }
   const button = document.getElementById("installCliPathButton");

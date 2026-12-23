@@ -249,21 +249,17 @@ test("search options wrap without imposing fixed widths", () => {
 });
 
 
-test("compact rule controls target only five single-line fields and retain horizontal padding", () => {
+test("the rule editor has five single-line fields, as tall as every other control", () => {
   const fs = require("node:fs");
   const path = require("node:path");
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
-  const selector = '#matchReplaceForm .settings-field > :is(input[type="text"], select)';
-  assert.equal(css.split(selector).length - 1, 1);
-  const block = css.slice(css.indexOf(selector)).match(/\{([^}]+)\}/)[1];
-  assert.deepEqual(block.trim().split("\n").map(line => line.trim()), ["min-height: var(--control-h);", "padding-block: 4px;"]);
   const form = html.slice(html.indexOf('id="matchReplaceForm"'), html.indexOf('<section class="proxy-panel hidden" id="findingsPanel"'));
   const fields = [...form.matchAll(/<(input|select)\b([^>]+)>/g)]
     .filter(([, tag, attrs]) => tag === "select" || /type="text"/.test(attrs))
     .map(([, , attrs]) => attrs.match(/id="([^"]+)"/)[1]);
   assert.deepEqual(fields, ["matchReplaceScope", "matchReplaceTarget", "matchReplaceSearch", "matchReplaceReplace", "matchReplaceAnnotationColor"]);
-  assert.match(css, /\.settings-field select \{[^}]*padding: 10px 12px;/);
+  assert.match(css, /\.settings-field select \{[^}]*min-height: var\(--control-h\);\s*padding: 4px 10px;/);
   assert.match(css, /--control-h: max\(22px, calc\(var\(--ui-root-size\) \+ 14px\)\);/);
 });
 
@@ -276,7 +272,7 @@ test("Replace categorical columns scale with text while long-content columns sha
   const columns = [...table.matchAll(/<col(?: class="([^"]+)")? \/>/g)].map(match => match[1] || "auto");
   assert.deepEqual(columns, ["match-replace-col-on", "match-replace-col-scope", "match-replace-col-target", "auto", "auto", "match-replace-col-flag", "match-replace-col-flag"]);
   assert.doesNotMatch(table, /<th style=/);
-  assert.deepEqual([...table.matchAll(/<th>([^<]+)<\/th>/g)].map(match => match[1]), ["On", "Scope", "Target", "Search", "Actions", "Re", "Cs"]);
+  assert.deepEqual([...table.matchAll(/<th(?: title="[^"]+")?>([^<]+)<\/th>/g)].map(match => match[1]), ["On", "Scope", "Target", "Search", "Actions", "Re", "Cs"]);
   assert.match(css, /#matchReplacePanel \.match-replace-rules-table \{\s*min-width: calc\(200px \+ 42ch\);\s*\}/);
   for (const [name, width] of [["on", "56px"], ["scope", "calc(10ch + 24px)"], ["target", "calc(13ch + 24px)"], ["flag", "calc(2.5ch + 24px)"]]) {
     assert.ok(css.includes(`#matchReplacePanel .match-replace-col-${name} { width: ${width}; }`));

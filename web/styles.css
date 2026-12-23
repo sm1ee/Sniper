@@ -148,6 +148,16 @@ textarea {
   font: inherit;
 }
 
+/* What the system draws follows the theme: an empty checkbox was white on every
+   dark one. */
+body {
+  color-scheme: dark;
+}
+
+body:is([data-theme="white"], [data-theme="paper"], [data-theme="snow"], [data-theme="ivory"], [data-theme="frost"]) {
+  color-scheme: light;
+}
+
 /* One checked colour everywhere; left unset, a box drew the system blue. */
 input[type="checkbox"],
 input[type="radio"] {
@@ -164,12 +174,14 @@ select::-ms-expand {
   display: none;
 }
 
+/* Important, as the padding is: a panel that set the background of its fields
+   took the arrow off its selects, and they read as text boxes. */
 select:not([multiple]) {
   padding-right: 34px !important;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23bcc5cf' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 12px center;
-  background-size: 10px 6px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23bcc5cf' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") !important;
+  background-repeat: no-repeat !important;
+  background-position: right 12px center !important;
+  background-size: 10px 6px !important;
 }
 
 input[type="number"] {
@@ -1076,6 +1088,40 @@ code {
 button:not(:disabled),
 summary {
   cursor: pointer;
+}
+
+/* One mark for a part that folds. The browsers draw their own, each another,
+   and WebKit's is the largest thing on the line. */
+summary {
+  list-style: none;
+}
+
+summary::-webkit-details-marker {
+  display: none;
+}
+
+details:not(.more-menu, .service-map-api-op) > summary::before {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  background: currentColor;
+  opacity: 0.7;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M3 1l4 4-4 4' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 10px 10px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M3 1l4 4-4 4' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 10px 10px no-repeat;
+  transition: transform var(--motion);
+}
+
+details[open]:not(.more-menu, .service-map-api-op) > summary::before {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  details > summary::before {
+    transition: none !important;
+  }
 }
 
 .status-pill {
@@ -2542,15 +2588,15 @@ summary {
 
 /* Scope's Save shows only with unsaved edits. Appearing, it grew the header
    and pushed the host lists down; saving pulled them back up. Hidden, it now
-   keeps its place, and both Scope headers keep the height a 26px button gives
-   them (16px and 8px of padding), so the Site map's header lines up. */
+   keeps its place, and both Scope headers keep the height a button gives them
+   (16px and 8px of padding), so the Site map's header lines up. */
 #saveTargetScopeButton.hidden {
   display: inline-block !important;
   visibility: hidden;
 }
 
 .target-shell .panel-toolbar {
-  min-height: 50px;
+  min-height: calc(var(--control-h) + 24px);
 }
 
 :is(.dashboard-shell, .target-shell) .panel-toolbar h2 {
@@ -2770,8 +2816,9 @@ summary {
 }
 
 /* Tools has no view strip either: its one workbench fills the shell, however
-   short the outputs are. */
-.tools-shell {
+   short the outputs are. Nor has Logger. */
+.tools-shell,
+.logger-shell {
   grid-template-rows: minmax(0, 1fr);
   padding: 12px;
 }
@@ -3716,7 +3763,9 @@ input.switch-input:focus-visible {
   outline-offset: -2px;
 }
 
-.history-column-resize-help {
+/* Read out, not shown. */
+.history-column-resize-help,
+#fuzzerResultKeyboardHelp {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -3896,9 +3945,14 @@ input.switch-input:focus-visible {
   color: var(--text-dim);
 }
 
+/* Nothing to show reads the same in every list: one quiet line where the
+   first row would be. */
 .empty-row td {
+  color: var(--text-dim);
+}
+
+.empty-row:has(.empty-row-action) td {
   padding: 24px 16px;
-  color: var(--text-soft);
 }
 
 .lower-workbench {
@@ -4149,7 +4203,7 @@ input.switch-input:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 38px;
+  min-height: calc(var(--control-h) + 8px);
   padding: 0 14px;
   border-top: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.02);
@@ -4167,10 +4221,10 @@ input.switch-input:focus-visible {
 .pane-search input {
   width: 100%;
   min-width: 0;
-  min-height: var(--control-h);
-  padding: 6px 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
+  min-height: calc(var(--control-h) - 4px);
+  padding: 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
   background: var(--panel-code);
   color: var(--text);
 }
@@ -4594,7 +4648,7 @@ body.pane-resizing-y {
 .empty-copy,
 #notesCard p {
   margin: 0;
-  color: var(--text-soft);
+  color: var(--text-dim);
   line-height: 1.6;
 }
 
@@ -5183,12 +5237,6 @@ body.pane-resizing-y {
   font-size: var(--font-2xs);
 }
 
-.fuzzer-shell .mini-table th,
-.fuzzer-shell .mini-table td {
-  padding-top: 8px;
-  padding-bottom: 8px;
-}
-
 /* Keep setup helpers collapsed by default so the request and results stay central. */
 .fuzzer-layout > .fuzzer-workflow-header {
   display: flex;
@@ -5538,7 +5586,7 @@ body.pane-resizing-y {
   flex-direction: column;
   justify-content: flex-start;
   min-height: 0;
-  padding: 14px 16px 16px;
+  padding: 6px 18px 18px;
   overflow: auto;
 }
 
@@ -5928,6 +5976,14 @@ body.pane-resizing-y {
   flex: 0 0 6px;
 }
 
+#oastPanel .stack-panel {
+  gap: 12px;
+}
+
+#oastPanel .panel-card {
+  flex: 1 1 50%;
+}
+
 .stack-panel > .websocket-workbench {
   flex: 1 1 75%;
   min-height: 220px;
@@ -6106,14 +6162,12 @@ body.pane-resizing-y {
   border: none;
   background: transparent;
   cursor: pointer;
-  opacity: 0.35;
   border-bottom: 2px solid transparent;
   color: var(--text-dim);
 }
 .ws-handshake-tabs .ws-tab.active {
-  opacity: 1;
-  border-bottom-color: var(--accent);
-  color: var(--text);
+  border-bottom-color: var(--point);
+  color: var(--tab-active, var(--point));
 }
 
 .panel-toolbar p,
@@ -6439,15 +6493,26 @@ body.pane-resizing-y {
 /* The pin sits before the name as the name of who opened a tab does: as far
    from the tab's edge, and with no line after it. */
 .replay-tab-pin-btn {
+  display: inline-flex;
+  align-items: center;
   height: 22px;
   padding: 0 0 0 8px;
   border: none;
   background: transparent;
+  color: inherit;
   cursor: pointer;
-  font-size: var(--font-sm);
-  line-height: 1;
-  opacity: 0.3;
+  opacity: 0.4;
   transition: opacity 0.15s;
+}
+
+/* Drawn, not an emoji: it takes the colour and the size of the name. */
+.replay-tab-pin-btn::before {
+  content: "";
+  width: 12px;
+  height: 12px;
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23000' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 1.5h4M4.7 1.5v3.2L3 6.8h6L7.3 4.7V1.5M6 6.8v3.7'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23000' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 1.5h4M4.7 1.5v3.2L3 6.8h6L7.3 4.7V1.5M6 6.8v3.7'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
 }
 
 .replay-tab-pin-btn:hover {
@@ -6462,11 +6527,6 @@ body.pane-resizing-y {
    name as empty space. Select it to pin it, or drag it to the pinned row. */
 .replay-tab-pin-btn.idle {
   display: none;
-}
-
-.replay-tab-pin-icon {
-  margin-right: 4px;
-  font-size: var(--font-xs);
 }
 
 .replay-tab.pinned {
@@ -6741,8 +6801,9 @@ button.utility-button.replay-tab-add {
 .session-table thead th:nth-child(5) { width: 96px; }
 .session-table thead th:nth-child(6) { width: 64px; }
 .session-table thead th:nth-child(7) { width: 80px; }
-.session-table thead th:nth-child(8) { width: 136px; }
-.session-table thead th:nth-child(9) { width: 120px; }
+/* A time grows with the text size: cut, it said the hour alone. */
+.session-table thead th:nth-child(8) { width: max(136px, calc(var(--font-xs) * 8.8 + 24px)); }
+.session-table thead th:nth-child(9) { width: max(120px, calc(var(--font-xs) * 8.8 + 24px)); }
 .session-table thead th:nth-child(10) { width: 156px; }
 
 .session-table thead th[data-sort-key] {
@@ -6776,8 +6837,10 @@ button.utility-button.replay-tab-add {
 
 .session-table thead th .sort-arrow {
   margin-left: 4px;
-  font-size: var(--font-xs);
-  opacity: 0.6;
+}
+
+.session-table thead th:is([aria-sort="ascending"], [aria-sort="descending"]) .session-sort-button {
+  color: var(--point);
 }
 
 .session-table .history-row {
@@ -7945,7 +8008,7 @@ button.utility-button.replay-tab-add {
 }
 
 .settings-field span {
-  color: var(--text-dim);
+  color: var(--text-soft);
   font-size: var(--font-xs);
 }
 
@@ -7954,12 +8017,16 @@ button.utility-button.replay-tab-add {
 .settings-field input:where(:not([type="checkbox"], [type="radio"])),
 .settings-field select {
   width: 100%;
-  min-height: 40px;
-  padding: 10px 12px;
+  min-height: var(--control-h);
+  padding: 4px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--panel-code);
   color: var(--text);
+}
+
+.settings-field textarea {
+  padding: 8px 12px;
 }
 
 .settings-inline-control {
@@ -7973,26 +8040,17 @@ button.utility-button.replay-tab-add {
 }
 
 .settings-inline-control .secondary-action {
-  min-height: 40px;
+  min-height: var(--control-h);
   flex: 0 0 auto;
 }
 
-.settings-field small {
-  color: var(--text-soft);
+:is(.settings-field, .filter-group) small {
+  color: var(--text-dim);
   line-height: 1.5;
 }
 
 .settings-field small:empty {
   display: none;
-}
-
-.select-box select,
-.compact-field select,
-.settings-field select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23bcc5cf' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 12px center;
-  background-size: 10px 6px;
 }
 
 .runtime-list {
@@ -8007,10 +8065,55 @@ button.utility-button.replay-tab-add {
   width: min(1080px, 100%);
 }
 
+/* One column of parts with a line between them, as Capture ▸ Settings reads:
+   boxes side by side left holes beside the short ones. */
 .display-settings-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.display-settings-grid > .filter-group {
+  grid-column: 1;
+  padding: 18px 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
+.display-settings-grid > .filter-group:first-child {
+  padding-top: 4px;
+}
+
+.display-settings-grid > .filter-group + .filter-group {
+  border-top: 1px solid var(--line);
+}
+
+.display-settings-grid .modal-copy {
+  margin: 0;
+  color: var(--text-dim);
+  line-height: 1.5;
+}
+
+.settings-panel-plain > .filter-group {
+  padding: 4px 0;
+  border: 0;
+  background: none;
+}
+
+/* The name of a setting beside its control. */
+.display-settings-grid .settings-field {
+  grid-template-columns: minmax(0, 1fr) 260px;
+  align-items: center;
+  gap: 4px 12px;
+}
+
+.display-settings-grid .settings-field > span {
+  color: var(--text);
+  font-size: var(--font-sm);
+}
+
+.display-settings-grid .settings-field small {
+  grid-column: 2;
 }
 
 .modal-list-compact {
@@ -8154,11 +8257,26 @@ button.utility-button.replay-tab-add {
 
 .modal-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 18px 18px 14px;
+  padding: 12px 18px;
   border-bottom: 1px solid var(--line);
+}
+
+.modal-header h2 {
+  margin: 0;
+  font-size: var(--font-md);
+  font-weight: 600;
+}
+
+/* The buttons of a window are as tall as those of a panel. */
+.modal-header .modal-close,
+:is(.modal-actions, .modal-footer) :is(.primary-action, .secondary-action) {
+  min-height: var(--control-h);
+  padding: 4px 14px;
+  border-radius: 6px;
+  font-size: var(--font-xs);
 }
 
 .modal-close,
@@ -8383,9 +8501,8 @@ button.utility-button.replay-tab-add {
   gap: 10px;
   align-items: center;
   justify-content: flex-end;
-  padding: 14px 18px 18px;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.015) 0%, transparent 100%);
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
 }
 
 .intercept-left-panel {
@@ -8444,8 +8561,8 @@ button.utility-button.replay-tab-add {
   color: var(--text);
 }
 .intercept-queue-tab.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
+  color: var(--tab-active, var(--point));
+  border-bottom-color: var(--point);
 }
 
 .mini-table.intercept-queue-table {
@@ -8716,12 +8833,6 @@ button.utility-button.replay-tab-add {
   .replay-workbench {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(0, 0.9fr) minmax(0, 1.1fr);
-  }
-}
-
-@media (max-width: 760px) {
-  .display-settings-grid {
-    grid-template-columns: 1fr;
   }
 }
 
@@ -9278,8 +9389,6 @@ button.utility-button.replay-tab-add {
 
 /* "⋯": a button that drops a menu below it. What is seldom needed waits here. */
 .more-menu { position: relative; }
-.more-menu > summary { list-style: none; cursor: pointer; }
-.more-menu > summary::-webkit-details-marker { display: none; }
 .more-menu .more-menu-list { position: absolute; top: calc(100% + 4px); right: 0; width: max-content; min-width: 210px; padding: 6px; }
 /* Chromium lets an absolutely placed child out of a closed <details>. */
 .more-menu:not([open]) .more-menu-list { display: none; }
@@ -10201,12 +10310,12 @@ button.utility-button.replay-tab-add {
    columns are minmax(0, 1fr) contributes zero, which collapsed the whole modal
    to its border. It also gives the operator the fixed width they asked for. */
 #displaySettingsModal .modal-card {
-  width: min(840px, calc(100vw - 32px));
+  width: min(720px, calc(100vw - 32px));
 }
 
+/* Its room goes to the list above it: the window stays as tall as it was. */
 #displaySettingsModal .modal-actions.settings-actions-off {
-  visibility: hidden;
-  pointer-events: none;
+  display: none;
 }
 
 .settings-panels > [data-settings-panel] {
@@ -10578,7 +10687,7 @@ button.utility-button.replay-tab-add {
 .service-map-card.pinned .service-map-card-symbol { box-shadow: 0 0 0 2px var(--point-soft); color: var(--point); }
 .service-map-favicon { display: block; width: 16px; height: 16px; object-fit: contain; }
 .service-map-mark { display: grid; place-items: center; width: 100%; height: 100%; border-radius: 50%; font: 600 11px/1 var(--sans); letter-spacing: 0; }
-.service-map-origin-actions { padding: 0 18px; }
+.service-map-origin-actions { padding: 2px 16px 8px; }
 .service-map-parameters { list-style: none; margin: 6px 0; padding: 0; font-size: var(--font-xs); }
 .service-map-parameters li { padding: 6px 0; border-bottom: 1px solid var(--line); }
 .service-map-parameters li > div:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
@@ -10662,8 +10771,7 @@ button.utility-button.replay-tab-add {
 .service-map-api-docs h2 { overflow-wrap: anywhere; }
 .service-map-api-docs h4 { margin: 8px 0 0; }
 .service-map-api-op { border: 1px solid var(--line); border-radius: 8px; background: var(--panel-soft); }
-.service-map-api-op > summary { display: flex; align-items: center; gap: 10px; padding: 8px 10px; cursor: pointer; list-style: none; }
-.service-map-api-op > summary::-webkit-details-marker { display: none; }
+.service-map-api-op > summary { display: flex; align-items: center; gap: 10px; padding: 8px 10px; cursor: pointer; }
 .service-map-api-op > summary code { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .service-map-api-op[open] > summary { border-bottom: 1px solid var(--line); }
 .service-map-api-op-body { display: grid; gap: 6px; padding: 8px 12px 12px; }
@@ -10854,8 +10962,8 @@ button.utility-button.replay-tab-add {
 .recon-field { display: grid; gap: 4px; color: var(--text-soft); }
 .recon-shell input:not([type="checkbox"]), .recon-shell select {
   min-width: 0; width: 100%; min-height: var(--control-h);
-  border: 1px solid var(--line-strong); border-radius: 5px;
-  background: var(--panel-code); color: var(--text); padding: 6px 8px;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel-code); color: var(--text); padding: 4px 10px;
 }
 .recon-shell input:focus-visible, .recon-shell select:focus-visible, .recon-shell button:focus-visible, .recon-shell summary:focus-visible {
   outline: 2px solid var(--info); outline-offset: 2px;
@@ -10907,6 +11015,7 @@ button.utility-button.replay-tab-add {
 .recon-method { font-family: var(--mono); }
 .recon-url-cell { font-family: var(--mono); }
 .recon-empty { padding: 14px; margin: 0; color: var(--text-dim); }
+.recon-detail > .recon-empty { padding: 0; }
 .recon-detail { overflow: auto; border-left: 1px solid var(--line); padding: 12px; background: var(--panel-code-alt); user-select: text; -webkit-user-select: text; }
 .recon-detail h3 { margin: 0 0 12px; font-size: var(--font-md); }
 .recon-detail h4 { margin: 16px 0 8px; font-size: var(--font-sm); color: var(--text-soft); }
@@ -10985,8 +11094,8 @@ button.utility-button.replay-tab-add {
 .templates-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .templates-shell input:not([type="checkbox"]):not([type="file"]), .templates-shell select, .templates-shell textarea {
   min-width: 0; width: 100%; min-height: var(--control-h);
-  border: 1px solid var(--line-strong); border-radius: 5px;
-  background: var(--panel-code); color: var(--text); padding: 6px 8px;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel-code); color: var(--text); padding: 4px 10px;
 }
 .templates-shell textarea { resize: vertical; font-family: var(--mono); }
 /* The list's filters keep their own width beside the search box: sized to the
@@ -11361,7 +11470,7 @@ button.utility-button.replay-tab-add {
 .fuzzer-request-target .fuzzer-target-summary { flex: 1 1 160px; }
 .fuzzer-request-target .fuzzer-transport-help { flex-basis: 100%; }
 .fuzzer-template-card > #fuzzerRequestHelp { padding-block: 4px; }
-.fuzzer-payload-input-bar { justify-content: space-between; padding-left: 10px; }
+.fuzzer-payload-input-bar { justify-content: space-between; padding: 6px 10px; }
 .fuzzer-payload-input-bar > .toolbar-actions { margin-left: 0; }
 .fuzzer-shell.fuzzer-results-empty .fuzzer-results-card { margin-top: 0; }
 
@@ -11374,11 +11483,6 @@ button.utility-button.replay-tab-add {
 .fuzzer-payloads-card > .panel-toolbar > .fuzzer-import-mode { flex: 0 0 auto; }
 
 /* Keep single-line rule controls compact without fixing their height. */
-#matchReplaceForm .settings-field > :is(input[type="text"], select) {
-  min-height: var(--control-h);
-  padding-block: 4px;
-}
-
 /* Reserve categorical text and its padding; only long content shares the remainder. */
 #matchReplacePanel .match-replace-rules-table {
   min-width: calc(200px + 42ch);
@@ -11451,7 +11555,7 @@ button.utility-button.replay-tab-add {
 .tcp-table td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #tcpHistoryRows tr { cursor: default; }
 #tcpHistoryRows tr.selected { background: var(--selection); }
-#tcpHistoryRows .tcp-empty { color: var(--text-dim); text-align: center; padding: 18px; }
+.tcp-empty { color: var(--text-dim); }
 .tcp-status::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 8px; border-radius: 50%; background: var(--line-strong); vertical-align: 1px; }
 .tcp-status-open::before, .tcp-status-connecting::before { background: var(--toggle-run); }
 .tcp-status-failed::before, .tcp-status-interrupted::before { background: var(--danger); }

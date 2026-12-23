@@ -654,8 +654,8 @@
                         <th>Target</th>
                         <th>Search</th>
                         <th>Actions</th>
-                        <th>Re</th>
-                        <th>Cs</th>
+                        <th title="Regex">Re</th>
+                        <th title="Case sensitive">Cs</th>
                       </tr>
                     </thead>
                     <tbody id="matchReplaceTableBody"></tbody>
@@ -670,7 +670,7 @@
                     <button class="primary-action" id="saveMatchReplaceRuleButton" type="button" disabled>Save</button>
                   </div>
                 </header>
-                <p class="panel-empty" id="matchReplaceEmpty">No rules yet.</p>
+                <p class="panel-empty" id="matchReplaceEmpty">Select a rule.</p>
                 <div class="settings-form hidden" id="matchReplaceForm">
                   <label class="settings-field">
                     <span>Scope</span>
@@ -795,7 +795,7 @@
             <div class="findings-detail-resizer" id="findingsDetailResizer"></div>
             <div class="findings-detail-panel" id="findingsDetailPanel">
               <div class="findings-detail-placeholder" id="findingsDetailPlaceholder">
-                <span class="text-muted">Select a finding</span>
+                <span class="text-muted">Select a finding.</span>
               </div>
               <div class="findings-detail-content hidden" id="findingsDetailContent">
                 <div class="findings-detail-header">
@@ -902,7 +902,6 @@
                   </table>
                 </div>
               </section>
-              <div class="stack-resizer" aria-hidden="true"></div>
               <section class="panel-card">
                 <header class="panel-toolbar">
                   <h2 id="oastDetailTitle">No callback selected</h2>
@@ -1228,7 +1227,7 @@
             <section class="panel-card">
               <header class="panel-toolbar replay-panel-toolbar">
                 <h2>Response</h2>
-                <p class="inline-copy replay-response-copy" id="replayResponseMeta">No response yet.</p>
+                <p class="inline-copy replay-response-copy" id="replayResponseMeta"></p>
                 <div class="view-tabs">
                   <button class="replay-view-tab active" data-replay-target="response" data-replay-view="pretty">Pretty</button>
                   <button class="replay-view-tab" data-replay-target="response" data-replay-view="raw">Raw</button>
@@ -2103,9 +2102,9 @@
             <div class="history-table-shell">
               <table class="mini-table event-log-table">
                 <colgroup>
-                  <col style="width: 140px" />
+                  <col style="width: max(140px, calc(var(--font-xs) * 8.8 + 24px))" />
                   <col style="width: 60px" />
-                  <col style="width: 112px" />
+                  <col style="width: max(112px, calc(var(--font-xs) * 7.4 + 24px))" />
                   <col style="width: 160px" />
                   <col />
                 </colgroup>

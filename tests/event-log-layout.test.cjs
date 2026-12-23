@@ -44,7 +44,7 @@ test("Logger keeps a usable Message budget and scrolls in its existing wrapper",
   assert.match(rule(".mini-table"), /table-layout:\s*fixed;/);
   assert.match(rule(".history-table-shell"), /overflow:\s*auto;/);
   const table = html.match(/<div class="history-table-shell">\s*(<table class="mini-table event-log-table">[\s\S]*?<\/table>)/)[1];
-  const columns = [...table.matchAll(/<col(?: style="width: (\d+)px")?\s*\/>/g)];
+  const columns = [...table.matchAll(/<col(?: style="width: (?:max\()?(\d+)px[^"]*")?\s*\/>/g)];
   assert.deepEqual(columns.map(match => Number(match[1]) || null), [140, 60, 112, 160, null]);
   const fixedBudget = columns.slice(0, 4).reduce((sum, match) => sum + Number(match[1]), 0);
   for (const container of [320, 400, 488, 640, 1184]) {
@@ -112,7 +112,7 @@ test("main Logger and footer Event log navigate to the same rendered table", asy
 test("Logger retains empty and short rows with accurate footer counts", () => {
   const f = fixture();
   f.context.renderEventLog();
-  assert.match(f.els.eventLogTableBody.innerHTML, /<td colspan="5">No runtime events have been recorded yet\.<\/td>/);
+  assert.match(f.els.eventLogTableBody.innerHTML, /<td colspan="5">No events yet\.<\/td>/);
   assert.equal(f.els.eventLogStatus.textContent, "0 entries");
   const entry = { captured_at: "fixture-time", level: "info", source: "fixture", title: "Short", message: "Saved event" };
   f.state.eventLog = [entry, { ...entry, title: "Second" }];
