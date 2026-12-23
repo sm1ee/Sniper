@@ -126,6 +126,22 @@ for (const [closed_at, duration_ms, expected] of [
   });
 }
 
+test("drawing the WebSocket list again leaves the space just typed in its search", () => {
+  const els = { websocketSearchInput: node(), websocketMeta: node(), websocketTableBody: node() };
+  els.websocketSearchInput.value = "chat ";
+  const state = { websocketQuery: "chat", websocketSessions: [] };
+  const c = fixture(["renderWebsocketSessionTable"], {
+    els, state, websocketFilterIsActive: () => true,
+    websocketRenderedSessionWindow: entries => ({ renderedEntries: entries, topPadding: 0, bottomPadding: 0 }),
+    scheduleWebsocketQueryBackfill() {}, buildWebsocketFilterSummary: () => "", updateWebsocketSortIndicators() {},
+  });
+  c.renderWebsocketSessionTable([]);
+  assert.equal(els.websocketSearchInput.value, "chat ");
+  state.websocketQuery = "other";
+  c.renderWebsocketSessionTable([]);
+  assert.equal(els.websocketSearchInput.value, "other");
+});
+
 for (const duration_ms of [null, 0, 1250]) {
   test(`saved result table renders nullable duration ${duration_ms} and status without starting work`, () => {
     const result = Object.freeze({ index: 0, payload: "synthetic", transaction_id: null,

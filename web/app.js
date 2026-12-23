@@ -2294,7 +2294,7 @@ function bindEvents() {
     syncMatchReplaceEditor();
     return saveMatchReplaceRules()
       .then((saved) => { if (saved !== false) showToast("Rule saved"); })
-      .catch((error) => { console.error(error); showToast("Failed to save rule", "error"); });
+      .catch((error) => { console.error(error); showToast(error?.message || "Failed to save rule", "error"); });
   }, updateMatchReplaceSaveState);
   els.addMatchReplaceRuleButton.addEventListener("click", () => {
     syncMatchReplaceEditor();
@@ -16786,7 +16786,8 @@ function renderIntercepts() {
 function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()) {
   const windowed = websocketRenderedSessionWindow(sortedEntries);
   scheduleWebsocketQueryBackfill(sortedEntries.length);
-  if (els.websocketSearchInput.value !== state.websocketQuery) {
+  // The state holds the search without the space just typed after a word.
+  if (els.websocketSearchInput.value?.trim() !== state.websocketQuery) {
     els.websocketSearchInput.value = state.websocketQuery;
   }
   els.websocketMeta.textContent = buildWebsocketFilterSummary(
@@ -20731,9 +20732,7 @@ async function saveTargetScope(options = {}) {
     scope_patterns: scopePatterns,
     excluded_scope_patterns: excludedScopePatterns,
   });
-  if (!response.ok) {
-    throw new Error(`saveTargetScope failed: ${response.status}`);
-  }
+  await requireOkResponse(response, "Failed to save scope.");
   const runtime = await response.json();
   // Even a save superseded by a newer editor changed server-side scope. Fence
   // map reads from before that acknowledgement without touching the newer draft.
@@ -28257,10 +28256,11 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   state.websocketStackHeight = sanitizeWebsocketStackHeight(snapshot?.websocket_stack_height);
   state.wsReplayLeftWidth = sanitizeWsReplayLeftWidth(snapshot?.ws_replay_left_width);
   state.wsReplayFrameDetailHeight = sanitizeWsReplayFrameDetailHeight(snapshot?.ws_replay_frame_detail_height);
-  if (els.websocketSearchInput) {
+  // The state holds a search without the space just typed after a word.
+  if (els.websocketSearchInput && els.websocketSearchInput.value?.trim() !== state.websocketQuery) {
     els.websocketSearchInput.value = state.websocketQuery;
   }
-  if (els.searchInput) {
+  if (els.searchInput && els.searchInput.value?.trim() !== state.query) {
     els.searchInput.value = state.query;
   }
   if (els.methodFilter) {
@@ -28389,6 +28389,8 @@ function mergeWindowPreferences(saved) {
   const base = uiSettingsBaseline;
   if (!displaySettingsReady || !base || saved.server_revision <= (base.saved.server_revision ?? 0)) return null;
 
+  // The last key of a search reaches the state a moment after it is typed.
+  if (els.searchInput) state.query = els.searchInput.value.trim();
   const local = snapshotUiSettings();
   const preferences = Object.keys(local).filter((key) => key.startsWith("session_"));
   preferences.push("active_tool", "active_proxy_tab");
@@ -28421,7 +28423,15 @@ function mergeWindowPreferences(saved) {
       edits.display_settings[key] = value;
     }
   }
-  return edits;
+  // Searches, filters, sorting and sizes are what this window shows. Another
+  // window's never replace them, not even in a search being typed.
+  const view = {};
+  for (const key of Object.keys(local)) {
+    if (preferences.includes(key) || ["client_id", "client_version", "server_revision", "display_settings"].includes(key)) continue;
+    view[key] = local[key];
+    if (key in before && JSON.stringify(local[key]) !== JSON.stringify(before[key])) edits[key] = local[key];
+  }
+  return { view, edits };
 }
 
 async function persistUiSettings() {
@@ -28489,8 +28499,9 @@ async function persistUiSettings() {
           continue;
         }
 
-        const edits = mergeWindowPreferences(savedSnapshot);
-        const merged = edits ? { ...savedSnapshot, ...edits } : savedSnapshot;
+        const own = mergeWindowPreferences(savedSnapshot);
+        const edits = own?.edits;
+        const merged = own ? { ...savedSnapshot, ...own.view, ...edits } : savedSnapshot;
         uiSettingsBaseline = { saved: savedSnapshot };
         applyUiSettingsSnapshot(merged, { restoreView: false });
         pendingDisplaySettingsApply = edits?.display_settings && pendingDisplaySettingsApply

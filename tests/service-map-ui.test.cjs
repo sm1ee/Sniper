@@ -468,7 +468,7 @@ for (const hidden of [false, true]) test(`a scope-rule save fences old map data 
   const ctx = loadFunctions(['saveTargetScope', 'postRuntimeSettings', 'formatScopePatternsText'], {
     state: appState, els: { targetScopeEditor: { value: 'api.example.com' }, targetScopeExcludeEditor: { value: '' } },
     currentSessionId: () => 'session-one', workspaceStateGeneration: 1, targetServiceMapController: f.controller,
-    expectedActiveSessionIdForWrite: id => id, fetch: () => runtime.promise, showToast() {}, renderInterceptStatus() {}, renderProxySettings() {}, invalidateVisibleEntriesCache() {}, scheduleRefresh() {},
+    expectedActiveSessionIdForWrite: id => id, fetch: () => runtime.promise, requireOkResponse: async () => {}, showToast() {}, renderInterceptStatus() {}, renderProxySettings() {}, invalidateVisibleEntriesCache() {}, scheduleRefresh() {},
   });
   const save = ctx.saveTargetScope({ skipReload: true });
   runtime.resolve(response({ scope_patterns: ['api.example.com'], excluded_scope_patterns: [] }));
