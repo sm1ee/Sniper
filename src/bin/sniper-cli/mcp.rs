@@ -709,6 +709,7 @@ impl Tools {
         if let Some(number) = read.compared_to {
             return self.compared(&self.record(number).await?, &record).await;
         }
+        let record = as_text(record);
         let number = record.sequence;
         self.step(
             &format!("Read {} {}", record.method, record.path),
@@ -1306,6 +1307,7 @@ impl Tools {
                 self.request_text(&going.request, 0).await?
             );
         }
+        let record = as_text(record);
         answer += &format!("{}\n", self.done_text(&record).await?);
         Ok(answer + &self.response_text(&record, 0).await?)
     }
@@ -1388,6 +1390,26 @@ fn row_text(row: &TransactionSummary) -> String {
             cut(&header_line(note), 120)
         ))
     )
+}
+
+/// A record with each body that is text and no UTF-8, such as a page in EUC-KR,
+/// as the window shows it.
+fn as_text(mut record: TransactionRecord) -> TransactionRecord {
+    for message in [
+        Some(&mut record.request),
+        record.response.as_mut(),
+        record.original_request.as_mut(),
+        record.original_response.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(text) = message.text().map(|text| text.into_owned()) {
+            message.body_preview = text;
+            message.body_encoding = BodyEncoding::Utf8;
+        }
+    }
+    record
 }
 
 /// The part of a text that another one does not have, with some of what is

@@ -194,13 +194,18 @@ impl Fixture {
     }
 
     /// Puts a response in History that no server gave.
-    async fn answer(&self, status: u16, headers: &[(&'static str, &str)], body: &str) -> Uuid {
+    async fn answer(
+        &self,
+        status: u16,
+        headers: &[(&'static str, &str)],
+        body: impl AsRef<[u8]>,
+    ) -> Uuid {
         let headers = headers
             .iter()
             .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
             .collect();
-        let message = |headers: &HeaderMap, body: &str| {
-            MessageRecord::from_headers_and_body(headers, body.as_bytes(), usize::MAX)
+        let message = |headers: &HeaderMap, body: &[u8]| {
+            MessageRecord::from_headers_and_body(headers, body, usize::MAX)
         };
         let record = TransactionRecord::http(
             chrono::Utc::now(),
@@ -210,8 +215,8 @@ impl Fixture {
             "/orders".into(),
             Some(status),
             1,
-            message(&HeaderMap::new(), ""),
-            Some(message(&headers, body)),
+            message(&HeaderMap::new(), b""),
+            Some(message(&headers, body.as_ref())),
             vec![],
             None,
             None,
@@ -1307,6 +1312,28 @@ async fn a_request_leaves_with_its_body() {
 }
 
 // Two hundred of them stood where the requests of the session should have been.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_in_another_charset_reads_as_the_window_shows_it() {
+    let fixture = Fixture::start().await;
+    let kind = [("content-type", "text/html; charset=euc-kr")];
+    let page = format!("<p>로그인 실패</p>{}끝", "가".repeat(12_000));
+    let (page, _, _) = encoding_rs::EUC_KR.encode(&page);
+    fixture.answer(200, &kind, &page).await;
+    let (tools, _messages) = fixture.agent();
+    let read = tools.call("request_read", json!({ "request": 1 })).await;
+    let read = read.unwrap();
+    assert!(read.contains("<p>로그인 실패</p>가가"), "{read}");
+    assert!(!read.contains("binary"), "{read}");
+    let rest = json!({ "request": 1, "response_body_from": 12_000 });
+    let rest = tools.call("request_read", rest).await.unwrap();
+    assert!(rest.contains("가가끝"), "{rest}");
+    let found = tools
+        .call("history_search", json!({ "contains": "로그인 실패" }))
+        .await
+        .unwrap();
+    assert!(found.contains("#1 GET"), "{found}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_search_leaves_out_the_tunnels_and_says_how_many() {
     let fixture = Fixture::start().await;

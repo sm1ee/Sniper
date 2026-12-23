@@ -1016,7 +1016,7 @@ pub async fn run_sequence(
                 let response_body = record
                     .response
                     .as_ref()
-                    .map(|r| String::from_utf8_lossy(&r.body_bytes()).into_owned())
+                    .map(|r| r.text_or_bytes().into_owned())
                     .unwrap_or_default();
                 let response_headers = record
                     .response
@@ -1863,6 +1863,69 @@ mod tests {
         assert!(error.to_string().contains("did not match"), "{error}");
         // What the header holds stays out of the error, which the log keeps.
         assert!(!error.to_string().contains("abc"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_value_is_taken_from_a_page_in_another_charset() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = upstream.accept().await.unwrap();
+            let _ = stream.read(&mut [0u8; 1024]).await.unwrap();
+            let (page, _, _) = encoding_rs::EUC_KR.encode("<b>주문번호: 가-1002</b>");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=euc-kr\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                page.len()
+            );
+            let response = [head.as_bytes(), &page].concat();
+            stream.write_all(&response).await.unwrap();
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-sequence-charset-{}", Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 32,
+                max_transaction_entries: 32,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let session = state.session().await;
+        let definition: SequenceDefinition = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(),
+            "name": "Charset",
+            "steps": [{
+                "id": Uuid::new_v4(),
+                "label": "extract",
+                "request": {
+                    "scheme": "http",
+                    "host": upstream_addr.to_string(),
+                    "method": "GET",
+                    "path": "/",
+                    "headers": [],
+                    "body": "",
+                    "body_encoding": "utf8",
+                },
+                "extractions": [{
+                    "variable_name": "order",
+                    "source": "response_body",
+                    "pattern": "주문번호: ([^<]+)",
+                    "group": 1,
+                }],
+            }],
+        }))
+        .unwrap();
+
+        let run = run_sequence(state, session, definition, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(run.status, SequenceRunStatus::Completed, "{run:?}");
+        assert_eq!(run.step_results[0].extracted["order"], "가-1002");
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]

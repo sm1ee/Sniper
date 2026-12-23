@@ -241,7 +241,7 @@ impl StopMatcher {
             text.push_str("\r\n");
         }
         text.push_str("\r\n");
-        text.push_str(&String::from_utf8_lossy(&response.body_bytes()));
+        text.push_str(&response.text_or_bytes());
         match self {
             Self::Text(needle) => text.to_lowercase().contains(needle.as_str()),
             Self::Regex(regex) => regex.is_match(&text),
@@ -2744,6 +2744,22 @@ mod tests {
             max_ms: 500,
         };
         assert_eq!(fixed.sample(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_page_in_another_charset_is_read_for_the_text_to_stop_at() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("content-type", "text/html; charset=euc-kr".parse().unwrap());
+        let (page, _, _) = encoding_rs::EUC_KR.encode("<p>로그인 실패: 비밀번호</p>");
+        let response = MessageRecord::from_headers_and_body(&headers, &page, 1024);
+        let stops_at = |text: &str, regex: bool| {
+            let text = text.to_string();
+            let matcher = StopMatcher::new(&FuzzerStopMatch { text, regex }).unwrap();
+            matcher.matches(&response)
+        };
+        assert!(stops_at("로그인 실패", false));
+        assert!(stops_at("실패: .+번호", true));
+        assert!(!stops_at("로그인 성공", false));
     }
 
     #[tokio::test]

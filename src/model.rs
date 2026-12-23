@@ -1,11 +1,14 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use http::HeaderMap;
+use regex::{bytes, Regex};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io::Read,
     net::{IpAddr, SocketAddr},
+    sync::LazyLock,
 };
 use uuid::Uuid;
 
@@ -373,6 +376,48 @@ impl MessageRecord {
                 .decode(self.body_preview.as_bytes())
                 .unwrap_or_default(),
         }
+    }
+
+    /// The body as text, in the charset that `readableMessage` in web/app.js
+    /// shows it in: the one its type names, or else the page itself, or else
+    /// UTF-8 with the bad bytes marked. None for what is no text by its type,
+    /// what has a NUL, and what is still compressed.
+    pub fn text(&self) -> Option<Cow<'_, str>> {
+        if self.body_encoding == BodyEncoding::Utf8 {
+            return Some(Cow::Borrowed(&self.body_preview));
+        }
+        static TEXT: LazyLock<Regex> = LazyLock::new(|| {
+            let kinds = r"json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded";
+            let text = format!(r"(?i)^\s*(?:text/|application/(?:[\w.-]+\+)?(?:{kinds})\b)");
+            Regex::new(&text).expect("a valid pattern")
+        });
+        let kind = self.content_type.as_deref().unwrap_or_default();
+        if self.is_still_compressed()
+            || is_binary_body_content_type(Some(kind))
+            || !TEXT.is_match(kind)
+        {
+            return None;
+        }
+        let bytes = self.body_bytes();
+        let (text, _) = charset_of(kind, &bytes).decode_with_bom_removal(&bytes);
+        (!text.contains('\0')).then(|| Cow::Owned(text.into_owned()))
+    }
+
+    /// The body to look for a text in. What is no text is read as UTF-8 as far
+    /// as it is that.
+    pub(crate) fn text_or_bytes(&self) -> Cow<'_, str> {
+        self.text()
+            .unwrap_or_else(|| Cow::Owned(String::from_utf8_lossy(&self.body_bytes()).into_owned()))
+    }
+
+    /// Whether the body is kept as it came because it could not be inflated.
+    pub(crate) fn is_still_compressed(&self) -> bool {
+        self.body_encoding == BodyEncoding::Base64
+            && !self.content_decoded
+            && self.headers.iter().any(|header| {
+                header.name.eq_ignore_ascii_case("content-encoding")
+                    && !header.value.trim().eq_ignore_ascii_case("identity")
+            })
     }
 
     pub fn header_value(&self, name: &str) -> Option<&str> {
@@ -1119,6 +1164,29 @@ impl std::io::Write for LimitedVecWriter {
     }
 }
 
+/// The charset that a type names, or that an HTML or XML text names of itself
+/// at its start.
+fn charset_of(content_type: &str, body: &[u8]) -> &'static encoding_rs::Encoding {
+    static NAMED: LazyLock<bytes::Regex> = LazyLock::new(|| {
+        bytes::Regex::new(r#"(?i-u)charset\s*=\s*["']?([\w.:-]+)"#).expect("a valid pattern")
+    });
+    static XML: LazyLock<bytes::Regex> = LazyLock::new(|| {
+        bytes::Regex::new(r#"(?i-u)^<\?xml[^>]*\sencoding\s*=\s*["']([\w.:-]+)"#)
+            .expect("a valid pattern")
+    });
+    let kind = content_type.to_ascii_lowercase();
+    let head = match kind.contains("html") || kind.contains("xml") {
+        true => &body[..body.len().min(1024)],
+        false => &[],
+    };
+    NAMED
+        .captures(content_type.as_bytes())
+        .or_else(|| NAMED.captures(head))
+        .or_else(|| XML.captures(head))
+        .and_then(|named| encoding_rs::Encoding::for_label(&named[1]))
+        .unwrap_or(encoding_rs::UTF_8)
+}
+
 /// Formats whose small messages are often valid UTF-8 yet never text. Not
 /// `application/octet-stream`: nginx's default type, it is how a `.env`, a
 /// `.git/config` or a dump comes back, and only a text body is scanned. The
@@ -1184,6 +1252,68 @@ fn utf8_preview_len(sample: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_read_in_the_charset_that_its_type_or_the_page_names() {
+        let korean = encoding_rs::EUC_KR.encode("한글").0;
+        let read = |headers: &[(&'static str, &str)], body: &[u8]| {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
+                .collect();
+            let message = MessageRecord::from_headers_and_body(&headers, body, 1 << 20);
+            message.text().map(Cow::into_owned)
+        };
+        let lossy = String::from_utf8_lossy(&korean);
+        for (kind, before, text) in [
+            ("text/html; charset=euc-kr", "", "한글"),
+            ("text/html;charset=\"KS_C_5601-1987\"", "", "한글"),
+            (
+                "application/x-www-form-urlencoded; charset=EUC-KR",
+                "q=",
+                "한글",
+            ),
+            ("text/html", "<meta charset='euc-kr'>", "한글"),
+            (
+                "text/html",
+                "<meta http-equiv=content-type content=\"text/html; charset=euc-kr\">",
+                "한글",
+            ),
+            (
+                "text/xml",
+                "<?xml version=\"1.0\" encoding=\"euc-kr\"?>",
+                "한글",
+            ),
+            // One that names none, a name that is none, and a script that only
+            // speaks of one.
+            ("text/plain", "", &lossy),
+            ("text/html; charset=none", "", &lossy),
+            ("text/javascript", "// charset=euc-kr ", &lossy),
+        ] {
+            let body = [before.as_bytes(), &korean].concat();
+            assert_eq!(
+                read(&[("content-type", kind)], &body),
+                Some(format!("{before}{text}")),
+                "{kind}"
+            );
+        }
+        let utf16: Vec<u8> = "한글".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(
+            read(&[("content-type", "text/plain; charset=utf-16")], &utf16).as_deref(),
+            Some("한글")
+        );
+        let html = ("content-type", "text/html; charset=euc-kr");
+        for headers in [
+            &[("content-type", "image/png")][..],
+            &[("content-type", "application/grpc-web+json")],
+            &[],
+            &[html, ("content-encoding", "gzip")],
+        ] {
+            assert_eq!(read(headers, &korean), None, "{headers:?}");
+        }
+        assert_eq!(read(&[html], &[&korean[..], b"\0"].concat()), None);
+    }
+
     #[test]
     fn binary_mime_never_uses_text_even_for_valid_utf8() {
         for mime in [

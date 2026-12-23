@@ -17,6 +17,9 @@ brotli = "8.0.2"
 bytes = "1.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
+# Reads a page in EUC-KR or Shift_JIS as text; already in the tree through
+# serde-saphyr.
+encoding_rs = "0.8"
 flate2 = "1.1.9"
 futures-core = "0.3"
 futures-util = "0.3"

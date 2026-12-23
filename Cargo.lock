@@ -3214,6 +3214,7 @@ dependencies = [
  "clap",
  "cocoa",
  "embed-resource",
+ "encoding_rs",
  "flate2",
  "futures-core",
  "futures-util",

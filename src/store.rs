@@ -20,8 +20,8 @@ use uuid::Uuid;
 use regex::{Regex, RegexBuilder};
 
 use crate::model::{
-    compact_annotation_client_versions_for_insert, BodyEncoding, MessageRecord, TrafficKind,
-    TransactionRecord, TransactionSummary,
+    compact_annotation_client_versions_for_insert, MessageRecord, TrafficKind, TransactionRecord,
+    TransactionSummary,
 };
 use crate::unread::{UnreadHosts, UnreadIndex};
 
@@ -5128,32 +5128,11 @@ fn parse_since_with_minimum(
     None
 }
 
-/// Pull the searchable text out of one message. A Base64 body is decoded first:
-/// searching the Base64 itself would match nothing a person ever sent.
-fn searchable_body(message: &MessageRecord) -> Option<String> {
-    match message.body_encoding {
-        BodyEncoding::Utf8 => Some(message.body_preview.clone()),
-        BodyEncoding::Base64 => {
-            use base64::Engine as _;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(message.body_preview.as_bytes())
-                .ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        }
-    }
-}
-
 /// Whether a body search sees all of the body that was sent. A compressed body
 /// that could not be inflated, because it was cut or is too large, is searched
 /// as compressed bytes, which hold no text.
 fn body_is_all_there(message: &MessageRecord) -> bool {
-    let still_compressed = message.body_encoding == BodyEncoding::Base64
-        && !message.content_decoded
-        && message.headers.iter().any(|header| {
-            header.name.eq_ignore_ascii_case("content-encoding")
-                && !header.value.trim().eq_ignore_ascii_case("identity")
-        });
-    !message.preview_truncated && !still_compressed
+    !message.preview_truncated && !message.is_still_compressed()
 }
 
 fn header_block(message: &MessageRecord) -> String {
@@ -5230,13 +5209,11 @@ fn collect_record_matches(
         }
     }
     if request.sides.request_body {
-        if let Some(body) = searchable_body(&record.request) {
-            search(&body, "request-body");
-        }
+        search(&record.request.text_or_bytes(), "request-body");
     }
     if request.sides.response_body {
-        if let Some(body) = record.response.as_ref().and_then(searchable_body) {
-            search(&body, "response-body");
+        if let Some(response) = record.response.as_ref() {
+            search(&response.text_or_bytes(), "response-body");
         }
     }
     let sides = request.sides;
@@ -10675,6 +10652,41 @@ pub(crate) mod tests {
         );
         record.sequence = 1;
         record
+    }
+
+    #[tokio::test]
+    async fn a_body_in_another_charset_is_searched_as_it_reads() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        let mut record = record_with_bodies("orders.example", "", "");
+        let message = |content_type: &str, text: &str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            let (body, _, _) = encoding_rs::EUC_KR.encode(text);
+            MessageRecord::from_headers_and_body(&headers, &body, 1024)
+        };
+        record.request = message(
+            "application/x-www-form-urlencoded; charset=euc-kr",
+            "name=홍길동",
+        );
+        // The page alone says its charset.
+        record.response = Some(message(
+            "text/html",
+            "<meta charset=\"euc-kr\"><p>주문 완료: 홍길동</p>",
+        ));
+        store.insert(record).await;
+        let found = |value: &'static str| {
+            let store = &store;
+            async move {
+                let request = search_request(value);
+                let found = store.search_bodies(&ListFilters::default(), &request).await;
+                assert!(found.complete);
+                let hits = found.transactions.into_iter().flat_map(|it| it.matches);
+                hits.map(|hit| hit.side).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(found("홍길동").await, ["request-body", "response-body"]);
+        assert_eq!(found("주문 완료").await, ["response-body"]);
+        assert!(found("주문 취소").await.is_empty());
     }
 
     // The gap this closes: the metadata haystack has no bodies in it, so a value

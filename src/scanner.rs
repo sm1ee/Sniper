@@ -823,28 +823,19 @@ pub(crate) fn is_text_mime(essence: &str) -> bool {
 }
 
 /// A text answer that is kept as Base64 because it is not UTF-8, such as a
-/// page in EUC-KR, as text: its bytes read lossily, as the Service Map reads
-/// them. Every rule looks for ASCII, which those encodings keep. None for a
-/// body that is UTF-8 already, for one whose type is not text (an image, a
-/// download, an Office file, gRPC's framed JSON), and for one that is still
-/// compressed.
+/// page in EUC-KR, as text in its charset, or read lossily when it has a NUL.
+/// None for a body that is UTF-8 already, for one whose type is not text (an
+/// image, a download, an Office file, gRPC's framed JSON), and for one that is
+/// still compressed.
 fn non_utf8_text_response(response: &MessageRecord) -> Option<MessageRecord> {
     if response.body_encoding != BodyEncoding::Base64 {
         return None;
     }
-    let essence = response_mime_essence(response);
-    let compressed = !response.content_decoded
-        && response
-            .header_value("content-encoding")
-            .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"));
-    if compressed || !is_text_mime(&essence) {
+    if response.is_still_compressed() || !is_text_mime(&response_mime_essence(response)) {
         return None;
     }
     let mut text = response.clone();
-    text.body_preview = crate::service_map_libraries::scan_text(
-        std::mem::take(&mut text.body_preview),
-        BodyEncoding::Base64,
-    )?;
+    text.body_preview = response.text_or_bytes().into_owned();
     text.body_encoding = BodyEncoding::Utf8;
     Some(text)
 }
@@ -14199,6 +14190,20 @@ mod tests {
                 "{content_type}: {found:?}"
             );
         }
+        // A person's own rule is in the language of the page.
+        let mut headers = http::HeaderMap::new();
+        headers.insert("content-type", "text/html; charset=euc-kr".parse().unwrap());
+        let (page, _, _) = encoding_rs::EUC_KR.encode("<p>주민등록번호 900101</p>");
+        let mut record = make_record(vec![], vec![], "", 200);
+        record.response = Some(MessageRecord::from_headers_and_body(&headers, &page, 1024));
+        let mut rule = custom_rule("korean".to_string());
+        rule.pattern = r"주민등록번호 \d+".to_string();
+        let config = ScannerConfig {
+            custom_rules: vec![rule],
+            ..Default::default()
+        };
+        let found = scan_transaction(&record, &config);
+        assert!(found.iter().any(|it| it.category == "custom"), "{found:?}");
         // The same bytes as an image, a download, an Office file or a gRPC
         // frame are not text, and neither is a body that is still compressed.
         for (content_type, coding) in [

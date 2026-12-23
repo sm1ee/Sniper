@@ -14,9 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
 
-use crate::model::{
-    is_binary_body_content_type, BodyEncoding, HeaderRecord, MessageRecord, TransactionRecord,
-};
+use crate::model::{HeaderRecord, MessageRecord, TransactionRecord};
 
 /// A longer body is told by its size alone.
 const LONGEST_BODY: usize = 32 * 1024 * 1024;
@@ -302,30 +300,9 @@ fn bodies(before: Option<&MessageRecord>, after: Option<&MessageRecord>) -> Foun
     found
 }
 
-/// A body as text, decoded as the viewer does it. One that is no UTF-8 but text
-/// by its type gives one character for each byte: what differs still differs.
+/// A body as text, decoded as the viewer does it.
 pub fn text(message: Option<&MessageRecord>) -> Option<Cow<'_, str>> {
-    let Some(message) = message else {
-        return Some(Cow::Borrowed(""));
-    };
-    if message.body_encoding == BodyEncoding::Utf8 {
-        return Some(Cow::Borrowed(&message.body_preview));
-    }
-    static TEXT: LazyLock<Regex> = LazyLock::new(|| {
-        let kinds = r"json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded";
-        let text = format!(r"(?i)^\s*(?:text/|application/(?:[\w.-]+\+)?(?:{kinds})\b)");
-        Regex::new(&text).expect("a valid pattern")
-    });
-    let kind = message.content_type.as_deref();
-    let packed = !message.content_decoded
-        && message
-            .header_value("content-encoding")
-            .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"));
-    if packed || is_binary_body_content_type(kind) || !TEXT.is_match(kind.unwrap_or_default()) {
-        return None;
-    }
-    let bytes = message.body_bytes();
-    (!bytes.contains(&0)).then(|| Cow::Owned(bytes.into_iter().map(char::from).collect()))
+    message.map_or(Some(Cow::Borrowed("")), MessageRecord::text)
 }
 
 /// The ranges come in bytes and in order.
@@ -1432,7 +1409,7 @@ mod tests {
             response("text/html; charset=euc-kr", body)
         };
         let (old, new) = (page(b"\xb0\xa1"), page(b"\xb3\xaa"));
-        assert_eq!(old.body_encoding, BodyEncoding::Base64);
+        assert_eq!(old.body_encoding, crate::model::BodyEncoding::Base64);
         assert_eq!(told(&old, &new).len(), 1);
         assert!(told(&old, &old).is_empty());
         let image = |body: &[u8]| response("image/png", body);
