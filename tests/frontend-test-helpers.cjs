@@ -69,7 +69,7 @@ function loadFunctions(names, globals = {}) {
       "fuzzerMarkerDraft", "fuzzerBaseRequestFor"])];
   }
   // What draws rows again lets them slide. The rows of a fixture do not move.
-  const moving = ["renderSessionSidebar", "renderReplayTabs", "animateReplayTabStrip", "showToast"];
+  const moving = ["renderSessionSidebar", "renderInterceptRules", "renderSequencePanel", "renderReplayTabs", "animateReplayTabStrip", "showToast"];
   if (names.some(name => moving.includes(name))) {
     names = [...new Set([...names, ...["trackMoves", "slideIn", "prefersReducedMotion"].filter(name => !(name in globals))])];
   }

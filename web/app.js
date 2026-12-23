@@ -7395,6 +7395,7 @@ function renderInterceptRules() {
   const container = document.getElementById("interceptRulesList");
   if (!container) return;
   const rules = listedInterceptRules();
+  const play = trackMoves(container, ".intercept-rule-row", (row) => row.dataset.ruleId);
   if (!rules.length) {
     container.innerHTML = `<div class="intercept-rules-empty">No rules, so both requests and responses are held.</div>`;
     return;
@@ -7427,6 +7428,7 @@ function renderInterceptRules() {
     container.querySelector(`[data-rule-id="${row.dataset.ruleId}"]`)?.replaceWith(row);
     if (row.contains(focused)) focused.focus();
   }
+  play();
 }
 
 // The session's rules, and the one being added. That one is only here until it
@@ -23049,6 +23051,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   if (nameInput.value !== nameValue) nameInput.value = nameValue;
 
   if (hasSequence) {
+    const play = trackMoves(stepsContainer, ".sequence-step-card", (card) => card.dataset.stepId);
     stepsContainer.innerHTML = editing.steps.map((step, idx) => {
       // Migrate legacy binary drafts before textarea newline normalization.
       // Body template substitution operates on text: do not silently encode it.
@@ -23131,6 +23134,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
       </div>`;
     }).join("") || '<p class="empty-copy">No steps yet.</p>';
     renderSequenceStepNotes();
+    play();
 
     if (!stepsContainer._sequenceDraftSyncWired) {
       stepsContainer._sequenceDraftSyncWired = true;
