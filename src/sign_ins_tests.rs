@@ -660,6 +660,8 @@ async fn a_request_carries_the_sign_in_whose_values_it_has() {
     app.save(&session, "user B", row(shop, &sent, 200, &[]))
         .await
         .unwrap();
+    let by_cookie = row(shop, &[key, ("Cookie", B)], 200, &[]);
+    app.save(&session, "user C", by_cookie).await.unwrap();
     // Nothing in it is random, so all of it counts.
     let toy = [("Cookie", "role=admin; user=1")];
     app.save(&session, "toy", row(shop, &toy, 200, &[]))
@@ -685,11 +687,53 @@ async fn a_request_carries_the_sign_in_whose_values_it_has() {
         carried(&[("Cookie", "user=1"), ("Cookie", "role=admin; lang=ko")]),
         who("toy")
     );
+    // Nothing tells which of the two it goes out as.
+    assert_eq!(carried(&[key, ("Authorization", &a), ("Cookie", B)]), None);
     // The key of the app is in both.
     assert_eq!(carried(&[key]), None);
     assert_eq!(carried(&[key, ("Authorization", "Bearer other")]), None);
     assert_eq!(carried(&[("Cookie", "role=admin; user=2")]), None);
     assert_eq!(carried(&[]), None);
+}
+
+#[tokio::test]
+async fn two_accounts_behind_one_credential_are_two_sign_ins() {
+    let place = "https://shop.example.com";
+    let basic = ("Authorization", "Basic c2hhcmVkOnBhc3N3b3Jk");
+    let key = ("X-Api-Key", "the-key-of-the-app");
+    let device = "device=3f9a8b7c6d5e4f3a2b1c";
+    let signed = |user: &str| format!("user=\"2|1:0|10:1760000000|4:user|8:{user}==|3f9a8b7c\"");
+    for (shared, alice, bob) in [
+        (basic, "user=alice".to_string(), "user=bob".to_string()),
+        (key, "user_id=17".to_string(), "user_id=18".to_string()),
+        (basic, signed("YWxpY2U"), signed("Ym9i")),
+        (
+            ("Accept", "*/*"),
+            format!("{device}; user=alice"),
+            format!("{device}; user=bob"),
+        ),
+    ] {
+        let app = App::new();
+        let (first, second) = (app.session("first").await, app.session("second").await);
+        let sent = |cookie: &str| {
+            let lines = [shared, ("Cookie", cookie)];
+            row(&format!("{place}/me"), &lines, 200, &[])
+        };
+        let sign_ins = &app.state.sign_ins;
+        let carried =
+            |cookie: &str| sign_ins.carried(&headers(&[shared, ("Cookie", cookie)]), place);
+        app.save(&first, "user A", sent(&alice)).await.unwrap();
+        assert_eq!(carried(&bob), None, "{bob}");
+        // What both of them have tells of neither.
+        assert_eq!(carried(device), None, "{alice}");
+        app.save(&second, "user B", sent(&bob)).await.unwrap();
+        for (cookie, name) in [(alice, "user A"), (bob, "user B")] {
+            assert_eq!(carried(&cookie).as_deref(), Some(name));
+            // What changes from page to page tells nothing.
+            let later = format!("consent=1760000001; {cookie}");
+            assert_eq!(carried(&later).as_deref(), Some(name));
+        }
+    }
 }
 
 #[tokio::test]

@@ -170,10 +170,10 @@ impl SignIns {
     }
 
     /// The saved sign-in that a request to a place carries: the one with the
-    /// most values, all of which the request has.
+    /// most values, all of which the request has. None when two have as many.
     pub fn carried(&self, headers: &[HeaderRecord], place: &str) -> Option<String> {
         let request = pairs(headers);
-        let has = |it: &(String, String)| request.iter().any(|(pair, _)| pair == it);
+        let has = |it: &Pair| request.iter().any(|(pair, _)| pair == it);
         let saved = self.saved();
         let of = |sign_in: &SignIn| {
             let host = sign_in.hosts.iter().find(|host| host.host == place)?;
@@ -181,8 +181,13 @@ impl SignIns {
             let all = values.iter().all(has);
             all.then(|| (values.len(), sign_in.name.clone()))
         };
-        let (_, name) = saved.values().flatten().filter_map(of).max()?;
-        Some(name)
+        let mut found: Vec<_> = saved.values().flatten().filter_map(of).collect();
+        found.sort();
+        let (most, name) = found.pop()?;
+        found
+            .last()
+            .is_none_or(|(it, _)| *it < most)
+            .then_some(name)
     }
 
     /// Saves what signs `record` in, for the place it was sent to.
@@ -436,7 +441,7 @@ impl Host {
     /// cookie that no name tells of can come and go.
     fn is_like(&self, headers: &[HeaderRecord]) -> bool {
         let new = pairs(headers);
-        let has = |(name, _): &(String, String)| new.iter().any(|((it, _), _)| it == name);
+        let has = |(name, _): &Pair| new.iter().any(|((it, _), _)| it == name);
         let old = identity(&self.headers);
         let mut named = old.iter().filter(|(name, value)| {
             let cookie = name.strip_prefix(COOKIE);
@@ -667,8 +672,13 @@ const NOT_WHO: [&str; 17] = [
 /// In front of the name of a cookie, which a header can have too.
 const COOKIE: &str = "cookie ";
 
-/// Every credential of a request by its name, and whether it says who sent it.
-fn pairs(headers: &[HeaderRecord]) -> Vec<((String, String), bool)> {
+/// A credential: its name and its value.
+type Pair = (String, String);
+
+/// Every credential of a request, and whether it says who sent it.
+// shortcut: a cookie whose name and value both say nothing (`u=17`) does not
+// count beside a credential that two accounts share. Add its name when one does.
+fn pairs(headers: &[HeaderRecord]) -> Vec<(Pair, bool)> {
     let mut found = Vec::new();
     for header in of(headers) {
         let name = header.name.to_ascii_lowercase();
@@ -684,16 +694,27 @@ fn pairs(headers: &[HeaderRecord]) -> Vec<((String, String), bool)> {
                 && !NOT_WHO.iter().any(|start| lower.starts_with(start))
                 && !lower.contains("csrf")
                 && !lower.contains("xsrf")
-                && (names_a_session(name, value) || looks_random(value));
+                && (is_secret(name, value) || names_a_user(&lower));
             found.push(((format!("{COOKIE}{name}"), value.to_string()), who));
         }
     }
     found
 }
 
+/// Whether a cookie has what signs in, and not only a word about the person.
+fn is_secret(name: &str, value: &str) -> bool {
+    names_a_session(name, value) || looks_random(value.trim_matches('"'))
+}
+
+/// The name of a cookie, in lower case.
+fn names_a_user(name: &str) -> bool {
+    let mut parts = name.split(|letter: char| !letter.is_ascii_alphanumeric());
+    parts.any(|part| matches!(part, "user" | "userid" | "username" | "uid" | "account"))
+}
+
 /// What tells a sign-in from another one: the credentials that say who it is,
 /// or all there are when none does.
-fn identity(headers: &[HeaderRecord]) -> BTreeSet<(String, String)> {
+fn identity(headers: &[HeaderRecord]) -> BTreeSet<Pair> {
     let pairs = pairs(headers);
     let none = !pairs.iter().any(|(_, who)| *who);
     let these = pairs.into_iter().filter(|(_, who)| *who || none);
