@@ -394,6 +394,8 @@ enum Asked {
 struct Run {
     kind: Kind,
     helpers: bool,
+    /// Whether it was given any.
+    pictures: bool,
     /// Names the run on every call it makes. Dropped with it, so what is left
     /// of a stopped run can do nothing.
     token: String,
@@ -586,6 +588,7 @@ impl Conversation {
         self.run = Some(Run {
             kind,
             helpers,
+            pictures: false,
             token: token.clone(),
             messages,
             refused: HashMap::new(),

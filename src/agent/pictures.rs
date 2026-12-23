@@ -7,9 +7,10 @@ use std::{
     sync::Arc,
 };
 
+use base64::Engine as _;
 use uuid::Uuid;
 
-use super::{Agents, Choice, Message, Place, Said, What};
+use super::{Agents, Choice, Kind, Message, Place, Read, Said, What};
 
 /// Beside `agent.json`, whose lines name the files in it.
 const FOLDER: &str = "agent-pictures";
@@ -89,6 +90,13 @@ pub fn check(bytes: &[u8]) -> Result<&'static str, String> {
     }
 }
 
+/// One as the programs are given it: what it is, and its bytes in base64.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Picture {
+    pub kind: &'static str,
+    pub data: String,
+}
+
 impl Said {
     fn pictures(&self) -> impl Iterator<Item = Uuid> + '_ {
         let named = self.items.iter().map(|item| match item {
@@ -148,8 +156,15 @@ impl Agents {
         place: Place,
     ) -> Result<(), String> {
         if pictures.is_empty() {
-            self.message(session, message, last, place);
-            return Ok(());
+            return self.message(session, message, last, place);
+        }
+        let agent = match self.sessions().get(&session) {
+            Some(it) => it.choice.as_ref().unwrap_or(&last).agent,
+            None => last.agent,
+        };
+        // These two say which models take pictures, once they were asked.
+        if matches!(agent, Kind::Codex | Kind::Omp) && !self.programs.has_listed(agent) {
+            self.installed(Read::Old, &place.folder).await;
         }
         let folder = self
             .pictures_of(session)
@@ -160,6 +175,7 @@ impl Agents {
             .iter()
             .map(|id| folder.join(id.to_string()));
         let files: Vec<_> = paths.zip(pictures).collect();
+        let written: Vec<_> = files.iter().map(|(path, _)| path.clone()).collect();
         // Held until the message names them: what nothing names is swept away
         // when a conversation is written.
         let _saving = self.saving.lock().await;
@@ -168,8 +184,16 @@ impl Agents {
             .map_err(anyhow::Error::from)
             .and_then(|written| written)
             .map_err(|error| format!("The picture was not kept: {error}"))?;
-        self.message(session, message, last, place);
-        Ok(())
+        let said = self.message(session, message, last, place);
+        if said.is_err() {
+            let remove = move || {
+                for path in written {
+                    let _ = std::fs::remove_file(path);
+                }
+            };
+            let _ = tokio::task::spawn_blocking(remove).await;
+        }
+        said
     }
 
     /// A picture that went with a message, by its name.
@@ -177,6 +201,19 @@ impl Agents {
         let path = self.pictures_of(session)?.join(id.to_string());
         let read = tokio::task::spawn_blocking(move || std::fs::read(path)).await;
         read.ok()?.ok()
+    }
+
+    /// Those that go with a message, for its program.
+    pub(super) async fn read_pictures(&self, session: Uuid, names: &[Uuid]) -> Vec<Picture> {
+        let mut pictures = Vec::new();
+        for id in names {
+            let bytes = self.picture(session, *id).await.unwrap_or_default();
+            pictures.extend(kind(&bytes).map(|kind| {
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                Picture { kind, data }
+            }));
+        }
+        pictures
     }
 }
 

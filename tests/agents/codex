@@ -6,6 +6,8 @@ import sys
 
 LOG = os.environ["STAND_IN_LOG"]
 MODELS = {"gpt-new": ("low", ["low", "high"]), "gpt-old": ("medium", ["medium", "max"]), "gpt-hidden": ("low", ["low"])}
+# What the models take. The program leaves it out for one that takes pictures.
+INPUT = {"gpt-new": ["text", "image"], "gpt-hidden": ["text"]}
 OWN = os.path.join(os.path.dirname(LOG), "own")
 own = json.load(open(OWN)) if os.path.exists(OWN) else {}
 model, effort, turn, running = "gpt-old", "max", 0, False
@@ -48,6 +50,8 @@ def listed(cursor):
     row["supportedReasoningEfforts"] = [{"reasoningEffort": level, "description": ""} for level in levels]
     if DAYBREAK:
         row["availableAccessPrograms"] = {"cyber": ["standard", "daybreakBlue"] if name == "gpt-old" else ["standard"]}
+    if name in INPUT:
+        row["inputModalities"] = INPUT[name]
     row["serviceTiers"] = [{"id": "priority", "name": "Fast", "description": ""}] if name == "gpt-new" else []
     return {"data": [row], "nextCursor": str(min(at + 1, len(MODELS) - 1))}
 
@@ -77,7 +81,7 @@ for line in sys.stdin:
         ends("interrupted")
         running = False
     elif method == "turn/steer":
-        if "after" in params["input"][0]["text"] and running:
+        if "after" in params["input"][-1]["text"] and running:
             running = False
             ends("completed")
         if not running or params["expectedTurnId"] != f"turn{turn}":
@@ -92,7 +96,7 @@ for line in sys.stdin:
         reply(error={"message": "turn/start.cyberAccessProgram requires experimentalApi capability"})
     elif method == "turn/start":
         turn += 1
-        text = params["input"][0]["text"].splitlines()[-1]
+        text = params["input"][-1]["text"].splitlines()[-1]
         model, effort = params.get("model") or model, params.get("effort") or effort
         # It stays for the turns after.
         tier = params.get("serviceTier") or tier

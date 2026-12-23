@@ -24,7 +24,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{About, Agents, AskState, Choice, Conversation, Kind, Mode, Step, Unread, What};
+use super::{
+    pictures::{self, Picture},
+    About, Agents, AskState, Choice, Conversation, Kind, Mode, Run, Step, Unread, What,
+};
 use crate::platform::user_home_dir;
 
 /// What the agent is told before anything else. One line: a Windows batch
@@ -132,6 +135,9 @@ pub struct Model {
     /// cannot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
+    /// Whether it takes pictures. Nothing where the program does not say.
+    #[serde(skip)]
+    pub pictures: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -194,6 +200,9 @@ pub struct Turn {
     access: Option<String>,
     /// Nothing leaves it as the program has it.
     fast: Option<bool>,
+    /// The names of the pictures that go with it, and what `run` read of them.
+    names: Vec<Uuid>,
+    pictures: Vec<Picture>,
 }
 
 /// Which lists of models to read before saying what is installed. To read one
@@ -362,6 +371,10 @@ impl Programs {
             .unwrap_or_default()
     }
 
+    pub(super) fn has_listed(&self, kind: Kind) -> bool {
+        !self.list(kind).models.is_empty()
+    }
+
     /// The programs that are installed, with the models known so far. A list
     /// that cannot be read leaves the last one.
     pub(super) async fn installed(&self, read: Read, folder: &Path) -> Vec<Installed> {
@@ -476,8 +489,47 @@ impl Programs {
             effort: effort.or(own_effort),
             access,
             fast,
+            names: Vec::new(),
+            pictures: Vec::new(),
         }
     }
+
+    /// Why the model that would answer is not given pictures.
+    fn refuses_pictures(&self, choice: &Choice) -> Option<String> {
+        let list = self.list(choice.agent);
+        let id = choice.model.as_ref().or(list.model.as_ref());
+        let model = list.models.iter().find(|model| Some(&model.id) == id);
+        let name = model.map_or("this model", |model| &model.name);
+        match (model.and_then(|model| model.pictures), choice.agent) {
+            (Some(true), _) => None,
+            (Some(false), _) => Some(format!("{name} takes no pictures.")),
+            // For a model that takes none it has a second one describe them,
+            // of any provider, and tells nobody.
+            (None, Kind::Omp) => Some(format!(
+                "OMP does not say whether {name} takes pictures, so none is sent."
+            )),
+            // Its model is given a line instead, and tells the person.
+            (None, _) => None,
+        }
+    }
+}
+
+fn command(program: &Path, environment: &Environment, folder: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .current_dir(folder)
+        .env_clear()
+        .envs(&environment.vars);
+    for name in NOT_THEIRS {
+        command.env_remove(name);
+    }
+    // A group of its own, so that ending it takes along what it started.
+    #[cfg(unix)]
+    command.process_group(0);
+    // No console window beside the app.
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    command
 }
 
 /// A program that takes and gives one JSON value a line.
@@ -500,27 +552,14 @@ impl Talk {
         let failed =
             |error: std::io::Error| format!("{} did not start: {error}", program.display());
         std::fs::create_dir_all(folder).map_err(failed)?;
-        let mut command = Command::new(program);
-        command
+        let mut child = command(program, environment, folder)
             .args(dialect.args())
-            .current_dir(folder)
-            .env_clear()
-            .envs(&environment.vars);
-        for name in NOT_THEIRS {
-            command.env_remove(name);
-        }
-        command
             .envs(dialect.vars())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // A group of its own, so that ending it takes along what it started.
-        #[cfg(unix)]
-        command.process_group(0);
-        // No console window beside the app.
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        let mut child = command.spawn().map_err(failed)?;
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(failed)?;
 
         let mut stdin = child.stdin.take().expect("piped");
         let (input, mut lines) = mpsc::unbounded_channel::<Value>();
@@ -846,12 +885,22 @@ impl Dialect for Claude {
             let request = json!({ "subtype": "apply_flag_settings", "settings": settings });
             lines.push(self.control(request));
         }
+        let pictures = turn.pictures.iter().map(|Picture { kind, data }| {
+            let source = json!({ "type": "base64", "media_type": kind, "data": data });
+            json!({ "type": "image", "source": source })
+        });
+        let content = match turn.pictures.is_empty() {
+            true => json!(turn.text),
+            false => pictures
+                .chain([json!({ "type": "text", "text": turn.text })])
+                .collect(),
+        };
         let message = json!({
             "type": "user",
             "uuid": turn.id,
             // It is read as soon as the tool that runs is done.
             "priority": "next",
-            "message": { "role": "user", "content": turn.text },
+            "message": { "role": "user", "content": content },
         });
         match (lines.last(), &mut self.held) {
             (Some(last), held) => {
@@ -1069,12 +1118,18 @@ impl Codex {
         })
     }
 
+    fn input(turn: &Turn) -> Value {
+        let pictures = turn.pictures.iter().map(|Picture { kind, data }| {
+            json!({ "type": "image", "url": format!("data:{kind};base64,{data}") })
+        });
+        pictures
+            .chain([json!({ "type": "text", "text": turn.text })])
+            .collect()
+    }
+
     fn turn_start(&mut self, turn: Turn) -> Value {
         self.requests += 1;
-        let mut params = json!({
-            "threadId": self.thread,
-            "input": [{ "type": "text", "text": turn.text }],
-        });
+        let mut params = json!({ "threadId": self.thread, "input": Self::input(&turn) });
         if let Some(model) = turn.model {
             params["model"] = json!(model);
         }
@@ -1114,7 +1169,7 @@ impl Codex {
                 "params": {
                     "threadId": self.thread,
                     "expectedTurnId": self.turn,
-                    "input": [{ "type": "text", "text": turn.text }],
+                    "input": Self::input(&turn),
                 },
             })));
             self.steers.insert(id, turn);
@@ -1297,6 +1352,7 @@ struct Acp {
 struct Held {
     ids: Vec<Uuid>,
     text: String,
+    pictures: Vec<Picture>,
     settings: VecDeque<(&'static str, String)>,
 }
 
@@ -1394,8 +1450,11 @@ impl Acp {
         let Some(held) = self.held.take() else {
             return Vec::new();
         };
-        let params = json!({ "prompt": [{ "type": "text", "text": held.text }] });
-        let line = self.next_request("session/prompt", params);
+        let mut prompt = vec![json!({ "type": "text", "text": held.text })];
+        prompt.extend(held.pictures.iter().map(
+            |Picture { kind, data }| json!({ "type": "image", "mimeType": kind, "data": data }),
+        ));
+        let line = self.next_request("session/prompt", json!({ "prompt": prompt }));
         self.prompt = self.requests;
         self.busy = true;
         vec![Heard::TextEnds, Heard::Read(held.ids), Heard::Say(line)]
@@ -1531,12 +1590,14 @@ impl Dialect for Acp {
         if let Some(held) = &mut self.held {
             held.ids.push(turn.id);
             held.text += &format!("\n\n{text}");
+            held.pictures.extend(turn.pictures);
             held.settings = settings;
             return Vec::new();
         }
         self.held = Some(Held {
             ids: vec![turn.id],
             text,
+            pictures: turn.pictures,
             settings,
         });
         // The protocol has no way into a turn that runs, so that one ends. The
@@ -1640,14 +1701,72 @@ async fn read_list(
 ) -> Result<List, String> {
     let mut dialect = dialect(kind, None, folder);
     let mut talk = Talk::start(program, environment, folder, &*dialect)?;
-    let list = tokio::time::timeout(LISTS_WITHIN, dialect.list(&mut talk)).await;
+    let list = tokio::time::timeout(LISTS_WITHIN, dialect.list(&mut talk));
+    let pictures = async {
+        match kind {
+            Kind::Omp => omp_pictures(program, environment, folder).await,
+            _ => HashMap::new(),
+        }
+    };
+    let (list, pictures) = tokio::join!(list, pictures);
     let list = match list {
-        Ok(Some(list)) => Ok(list),
+        Ok(Some(mut list)) => {
+            for model in &mut list.models {
+                model.pictures = model.pictures.or(pictures.get(&model.id).copied());
+            }
+            Ok(list)
+        }
         Ok(None) => Err(talk.last_words(kind.name()).await),
         Err(_) => Err(format!("{} did not list its models in time.", kind.name())),
     };
     tokio::spawn(part(talk, dialect));
     list
+}
+
+/// Which models OMP sends a picture to. Neither what it gives over the
+/// protocol says it, nor `--json`, which has what a model is declared to take:
+/// the `images` column of its table has what OMP really sends.
+async fn omp_pictures(
+    program: &Path,
+    environment: &Environment,
+    folder: &Path,
+) -> HashMap<String, bool> {
+    let output = command(program, environment, folder)
+        .args(["models", "--no-extensions"])
+        .env("FORCE_COLOR", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(LISTS_WITHIN, output).await;
+    match output {
+        Ok(Ok(output)) => omp_table(&String::from_utf8_lossy(&output.stdout)),
+        _ => HashMap::new(),
+    }
+}
+
+/// A provider's name and how many models it has, and their table under it:
+/// `openai (2)`, `│ model │ … │ images │`, `│ gpt-5 │ … │ yes │`.
+fn omp_table(table: &str) -> HashMap<String, bool> {
+    let (mut provider, mut column, mut models) = ("", None, HashMap::new());
+    for line in table.lines() {
+        let cells: Vec<&str> = line.split('│').map(str::trim).collect();
+        match cells[..] {
+            [line] => {
+                if let Some((name, _)) = line.split_once(" (") {
+                    (provider, column) = (name, None);
+                }
+            }
+            [_, "model", ..] => column = cells.iter().position(|cell| *cell == "images"),
+            [_, model, ..] => {
+                if let Some(says @ ("yes" | "no")) = column.map(|at: usize| cells[at]) {
+                    models.insert(format!("{provider}/{model}"), says == "yes");
+                }
+            }
+            [] => {}
+        }
+    }
+    models
 }
 
 /// Asks, and gives what the program answers. Nothing once it is gone.
@@ -1726,6 +1845,7 @@ async fn claude_list(talk: &mut Talk) -> Option<List> {
                 id,
                 access: None,
                 fast: (opens && row["supportsFastMode"] == true).then_some(fast),
+                pictures: None,
             }
         })
         .collect();
@@ -1790,6 +1910,9 @@ async fn codex_list(talk: &mut Talk, folder: &Path) -> Option<List> {
             .collect();
         let mut tiers = row["serviceTiers"].as_array().into_iter().flatten();
         let has_fast = tiers.any(|tier| tier["id"] == CODEX_FAST);
+        // Left out, it takes them.
+        let input = row["inputModalities"].as_array();
+        let pictures = input.is_none_or(|input| input.iter().any(|kind| kind == "image"));
         let own = text_of(row, "/defaultReasoningEffort");
         let effort = [set_effort, own]
             .into_iter()
@@ -1802,6 +1925,7 @@ async fn codex_list(talk: &mut Talk, folder: &Path) -> Option<List> {
             id,
             access: access(row),
             fast: (opens && has_fast).then_some(fast),
+            pictures: Some(pictures),
         });
     }
     Some(List { models, model })
@@ -1834,6 +1958,7 @@ async fn acp_list(dialect: &mut Acp, talk: &mut Talk) -> Option<List> {
             effort: None,
             access: None,
             fast: None,
+            pictures: None,
         });
     }
     // The levels are given for the model that is set and no other, so each is
@@ -1871,13 +1996,29 @@ async fn acp_list(dialect: &mut Acp, talk: &mut Talk) -> Option<List> {
 }
 
 impl Conversation {
-    /// What a new process has to know of what was said before.
-    fn recap(&self) -> String {
+    /// What a new process has to know of what was said before, and the last
+    /// `most` pictures of it, which `[picture]` stands for.
+    fn recap(&self, most: usize) -> (String, Vec<Uuid>) {
         let mut lines: Vec<String> = Vec::new();
         let mut length = 0;
+        let mut names = Vec::new();
         for item in self.items.iter().rev() {
+            let so_far = names.len();
             let line = match &item.what {
-                What::You { text, .. } => format!("Person: {text}"),
+                What::You { text, pictures, .. } => {
+                    let mut line = text.clone();
+                    for id in pictures.iter().rev() {
+                        let given = names.len() < most;
+                        names.extend(given.then_some(*id));
+                        let mark = if given {
+                            "picture"
+                        } else {
+                            "picture not given to you"
+                        };
+                        line = format!("[{mark}] {line}");
+                    }
+                    format!("Person: {line}")
+                }
                 What::Agent { text, .. } => format!("You: {text}"),
                 What::Step(step) => format!("({})", step.text),
                 What::Ask {
@@ -1894,20 +2035,23 @@ impl Conversation {
             };
             length += line.len();
             if length > RECAP {
+                names.truncate(so_far);
                 lines.push("(What was said before this is left out.)".to_string());
                 break;
             }
             lines.push(line);
         }
         if lines.is_empty() {
-            return String::new();
+            return (String::new(), names);
         }
         lines.reverse();
-        format!(
+        names.reverse();
+        let recap = format!(
             "This conversation began before you were started, and hidden values have other \
              numbers now. So far:\n\n{}\n\nThe person now writes:\n\n",
             lines.join("\n\n")
-        )
+        );
+        (recap, names)
     }
 }
 
@@ -1937,13 +2081,14 @@ impl Agents {
 
     /// Gives the agent what the person wrote, also while it works: it reads
     /// that next. `last` is the choice of a conversation that has none yet.
+    /// The error is for the person: nothing was sent then, nor changed.
     pub(super) fn message(
         self: &Arc<Self>,
         session: Uuid,
         message: Message,
         last: Choice,
         place: Place,
-    ) {
+    ) -> Result<(), String> {
         let Message {
             text,
             about,
@@ -1955,9 +2100,17 @@ impl Agents {
                 .entry(session)
                 .or_insert_with(|| Conversation::new(Mode::default(), revision));
             let choice = conversation.choice.get_or_insert(last).clone();
+            let refuses = self.programs.refuses_pictures(&choice);
+            if let Some(why) = refuses.as_ref().filter(|_| !pictures.is_empty()) {
+                return Err(why.clone());
+            }
             // The agent would come to this only once they are answered.
             conversation.skip_cards(revision);
-            let mut said = text.clone();
+            let has_words = !text.trim().is_empty();
+            let mut said = match has_words {
+                true => text.clone(),
+                false => "(The person sent this without words.)".to_string(),
+            };
             if let Some(about) = &about {
                 said += &format!(
                     "\n\n({} is on the person's screen. Read it only if this is about it.)",
@@ -1965,13 +2118,17 @@ impl Agents {
                 );
             }
             if let Some(language) = &language {
+                let whose = match has_words {
+                    true => "These words, or a part of them, are a button's. ",
+                    false => "",
+                };
                 said += &format!(
-                    "\n\n(These words, or a part of them, are a button's. Answer in the language \
-                     of the person's own words, here or before; a URL or a name is none. If \
-                     there are none, answer in {language}.)"
+                    "\n\n({whose}Answer in the language of the person's own words, here or \
+                     before; a URL or a name is none. If there are none, answer in {language}.)"
                 );
             }
             let mut turn = self.programs.turn(&choice, said);
+            turn.names = pictures.clone();
             let id = turn.id;
             let unread = Unread {
                 id,
@@ -1979,10 +2136,17 @@ impl Agents {
                 about: about.map(|about| about.label),
                 pictures,
             };
-            let run = conversation.run.as_ref();
+            let run = conversation.run.as_mut();
             let helpers = choice.agent.has_helpers() && choice.helpers == Some(true);
-            if let Some(run) = run.filter(|run| run.kind == choice.agent && run.helpers == helpers)
-            {
+            // What a program was given stays with it. A model that takes no
+            // pictures starts without them.
+            let goes_on = |run: &&mut Run| {
+                run.kind == choice.agent
+                    && run.helpers == helpers
+                    && !(run.pictures && refuses.is_some())
+            };
+            if let Some(run) = run.filter(goes_on) {
+                run.pictures |= !turn.names.is_empty();
                 match run.messages.send(turn) {
                     Ok(()) => {
                         conversation.unread.push(unread);
@@ -1990,18 +2154,31 @@ impl Agents {
                             conversation.read(|it| it == id, revision);
                         }
                         conversation.revision = revision;
-                        return None;
+                        return Ok(None);
                     }
                     Err(back) => turn = back.0,
                 }
             }
             let (token, turns) = conversation.begin(choice.agent, helpers, revision);
-            turn.text = conversation.recap() + &turn.text;
+            let own = turn.names.len();
+            let most = pictures::MOST.saturating_sub(own);
+            let (recap, mut names) = conversation.recap(match refuses {
+                Some(_) => 0,
+                None => most,
+            });
+            // Its own are told from those of before.
+            let marks = if names.is_empty() { 0 } else { own };
+            turn.text = recap + &"[picture] ".repeat(marks) + &turn.text;
+            names.append(&mut turn.names);
+            turn.names = names;
+            if let Some(run) = &mut conversation.run {
+                run.pictures = !turn.names.is_empty();
+            }
             conversation.unread.push(unread);
             conversation.read(|_| true, revision);
             conversation.working = true;
-            Some((choice.agent, helpers, token, turn, turns))
-        });
+            Ok(Some((choice.agent, helpers, token, turn, turns)))
+        })?;
         if let Some((kind, helpers, token, first, turns)) = start {
             let bridge = Bridge {
                 place,
@@ -2012,6 +2189,7 @@ impl Agents {
             };
             tokio::spawn(run(self.clone(), kind, bridge, first, turns));
         }
+        Ok(())
     }
 
     /// For a Sniper that ends: waits until the runs that were stopped have had
@@ -2107,10 +2285,10 @@ async fn run(
     agents: Arc<Agents>,
     kind: Kind,
     bridge: Bridge,
-    first: Turn,
+    mut first: Turn,
     mut turns: mpsc::UnboundedReceiver<Turn>,
 ) {
-    let token = bridge.token.clone();
+    let (token, session) = (bridge.token.clone(), bridge.session);
     let folder = bridge.place.folder.clone();
     let _keeping = matches!(kind, Kind::Omp | Kind::Opencode).then(|| Keeping::new(&agents));
     let environment = agents.programs.environment().await;
@@ -2133,6 +2311,7 @@ async fn run(
     for line in dialect.open() {
         talk.say(line);
     }
+    first.pictures = agents.read_pictures(session, &first.names).await;
     let mut heard = dialect.turn(first);
     let mut writing = None;
     let mut working = true;
@@ -2177,13 +2356,14 @@ async fn run(
         }
         tokio::select! {
             turn = turns.recv() => {
-                let Some(turn) = turn else {
+                let Some(mut turn) = turn else {
                     for line in working.then(|| dialect.interrupt()).into_iter().flatten() {
                         talk.say(line);
                     }
                     break;
                 };
                 working = true;
+                turn.pictures = agents.read_pictures(session, &turn.names).await;
                 heard = dialect.turn(turn);
             }
             line = talk.hear() => {
@@ -2279,7 +2459,9 @@ mod tests {
                 language: language.map(str::to_string),
                 ..Message::default()
             };
-            self.agents.message(self.session, message, last, place);
+            self.agents
+                .message(self.session, message, last, place)
+                .unwrap();
         }
 
         async fn show(&self, kind: Kind, text: &str, pictures: Vec<Vec<u8>>) -> Result<(), String> {
@@ -2756,6 +2938,207 @@ mod tests {
         assert!(!folder.exists() && it.pictures().is_empty());
     }
 
+    /// The messages the stand-ins were given: the words of each, and the
+    /// pictures as (type, base64), in the way of its protocol.
+    fn given(log: &[Value]) -> Vec<(String, Vec<(String, String)>)> {
+        let given = log.iter().filter_map(|line| {
+            let content = ["/message/content", "/params/input", "/params/prompt"];
+            let content = content.iter().find_map(|path| line.pointer(path))?;
+            let Some(blocks) = content.as_array() else {
+                return Some((content.as_str()?.to_string(), Vec::new()));
+            };
+            let of = |block: &Value, path: &str| text_of(block, path).to_string();
+            let mut words = blocks.iter().filter(|block| block["type"] == "text");
+            let words = of(words.next()?, "/text");
+            let pictures = blocks.iter().filter(|block| block["type"] == "image");
+            let pictures = pictures.map(|block| {
+                if let Some(url) = block["url"].as_str() {
+                    // Codex: a data: URL, and no `detail`.
+                    assert_eq!(block.as_object().unwrap().len(), 2, "{block}");
+                    let (kind, data) = url.split_once(";base64,").unwrap();
+                    let kind = kind.strip_prefix("data:").unwrap();
+                    return (kind.to_string(), data.to_string());
+                }
+                if block["source"]["type"] == "base64" {
+                    return (of(block, "/source/media_type"), of(block, "/source/data"));
+                }
+                (of(block, "/mimeType"), of(block, "/data"))
+            });
+            Some((words, pictures.collect()))
+        });
+        given.collect()
+    }
+
+    /// A picture, and how a program is given it.
+    fn picture(side: u32) -> (Vec<u8>, (String, String)) {
+        use base64::Engine as _;
+        let bytes = png(side, side);
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        (bytes, ("image/png".to_string(), data))
+    }
+
+    #[tokio::test]
+    async fn a_picture_goes_to_each_program_in_its_own_way() {
+        let ((one, first), (two, second)) = (picture(1), picture(2));
+        for kind in Kind::ALL {
+            let it = Fixture::new();
+            it.show(kind, "Look", vec![one.clone(), two.clone()])
+                .await
+                .unwrap();
+            it.answer().await;
+            it.write(kind, "Again");
+            it.answer().await;
+            // Pictures alone, while it works.
+            it.write(kind, "wait");
+            it.until(|_, items| items.last() == Some(&agent("Working on it")))
+                .await;
+            it.show(kind, "", vec![two.clone()]).await.unwrap();
+            it.until(|working, items| {
+                !working
+                    && items
+                        .iter()
+                        .any(|item| matches!(item, What::You { text, .. } if text.is_empty()))
+            })
+            .await;
+            let given = given(&it.log());
+            let [look, again, wait, alone] = &given[..] else {
+                panic!("{kind:?}: {given:?}");
+            };
+            assert!(look.0.ends_with("Look"), "{look:?}");
+            assert_eq!(look.1, [first.clone(), second.clone()], "{kind:?}");
+            assert_eq!((again.1.len(), wait.1.len()), (0, 0), "{kind:?}");
+            assert!(alone.0.contains("without words"), "{kind:?}: {alone:?}");
+            assert_eq!(alone.1, [second.clone()], "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_picture_without_words_is_answered_in_the_person_s_language() {
+        let it = Fixture::new();
+        let message = Message {
+            language: Some("ko-KR".to_string()),
+            ..Message::default()
+        };
+        let last = choice(Kind::Codex, None, None);
+        let said = it
+            .agents
+            .say(it.session, message, vec![png(1, 1)], last, it.place());
+        said.await.unwrap();
+        it.answer().await;
+        let (words, _) = given(&it.log()).remove(0);
+        assert!(words.contains("answer in ko-KR"), "{words}");
+        assert!(!words.contains("button"), "{words}");
+    }
+
+    #[test]
+    fn omp_s_table_says_which_models_it_sends_pictures_to() {
+        let table = "\
+            anthropic (2)\n\
+            ┌──────────────┬─────────┬─────────┬──────────┬────────┐\n\
+            │ model        │ context │ max-out │ thinking │ images │\n\
+            ├──────────────┼─────────┼─────────┼──────────┼────────┤\n\
+            │ opus-5       │      1M │     64K │ low,high │ yes    │\n\
+            │ org/opus (x) │       - │       - │ -        │ no     │\n\
+            └──────────────┴─────────┴─────────┴──────────┴────────┘\n\n\
+            toy (1)\n\
+            │ model │ context │\n\
+            │ yes   │ yes     │\n";
+        let says = [
+            ("anthropic/opus-5", true),
+            ("anthropic/org/opus (x)", false),
+        ];
+        let says = says.map(|(id, takes)| (id.to_string(), takes));
+        assert_eq!(omp_table(table), HashMap::from(says));
+        assert_eq!(omp_table("No models available."), HashMap::new());
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_the_model_does_not_take_is_not_sent() {
+        let own = |it: &Fixture, name: &str, text: &str| {
+            std::fs::write(it.dir.join(name), text).unwrap();
+        };
+        for (kind, model, says) in [
+            (Kind::Codex, "gpt-hidden", "GPT-HIDDEN takes no pictures."),
+            (Kind::Omp, "toy/plain", "PLAIN takes no pictures."),
+        ] {
+            let it = Fixture::new();
+            own(&it, "own", &json!({ "model": model }).to_string());
+            it.choose(kind, model, None);
+            let refused = it.show(kind, "Look", vec![png(1, 1)]).await;
+            assert_eq!(refused, Err(says.to_string()));
+            // Nothing was lost, kept or started.
+            assert_eq!(it.now(), (false, Vec::new()));
+            let folder = it.dir.join(it.session.to_string()).join("agent-pictures");
+            assert_eq!(
+                std::fs::read_dir(folder).map_or(0, |files| files.count()),
+                0
+            );
+            assert_eq!(given(&it.log()), []);
+            it.write(kind, "Look");
+            assert_eq!(it.answer().await.len(), 2, "words alone go");
+        }
+        // OMP would have a second model describe it, so not knowing is no.
+        let it = Fixture::new();
+        own(&it, "silent", "");
+        let refused = it.show(Kind::Omp, "Look", vec![png(1, 1)]).await;
+        let says = "OMP does not say whether OLD takes pictures, so none is sent.";
+        assert_eq!(refused, Err(says.to_string()));
+    }
+
+    #[tokio::test]
+    async fn omp_is_not_asked_to_go_on_with_pictures_for_a_model_that_takes_none() {
+        let it = Fixture::new();
+        it.show(Kind::Omp, "Look", vec![png(1, 1)]).await.unwrap();
+        it.answer().await;
+        let runs = it.starts();
+        it.choose(Kind::Omp, "toy/new", None);
+        it.write(Kind::Omp, "Again");
+        it.answer().await;
+        assert_eq!(it.starts(), runs, "this one takes them");
+        // What it was given stays with the process, and that is over.
+        it.choose(Kind::Omp, "toy/plain", None);
+        it.write(Kind::Omp, "And now?");
+        it.answer().await;
+        assert_eq!(it.starts(), runs + 1);
+        let (words, pictures) = given(&it.log()).pop().unwrap();
+        assert_eq!(pictures, []);
+        assert!(
+            words.contains("Person: [picture not given to you] Look"),
+            "{words}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_program_is_given_the_newest_pictures_again() {
+        let sent =
+            |sides: std::ops::RangeInclusive<u32>| sides.map(|side| png(side, side)).collect();
+        let mut it = Fixture::new();
+        it.show(Kind::Codex, "One", sent(1..=3)).await.unwrap();
+        it.answer().await;
+        it.show(Kind::Codex, "Two", sent(4..=5)).await.unwrap();
+        it.answer().await;
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        it.show(Kind::Claude, "Three", sent(6..=6)).await.unwrap();
+        it.answer().await;
+        let (words, pictures) = given(&it.log()).pop().unwrap();
+        // As many as one message can have, in the order they are named in.
+        let newest: Vec<_> = (2..=6).map(|side| picture(side).1).collect();
+        assert_eq!(pictures, newest);
+        for part in [
+            "Person: [picture not given to you] [picture] [picture] One",
+            "Person: [picture] [picture] Two",
+            "The person now writes:\n\n[picture] Three",
+        ] {
+            assert!(words.contains(part), "{part:?} not in {words}");
+        }
+        // Without any, no word is lost about them.
+        it.agents.new_conversation(it.session);
+        it.write(Kind::Claude, "Hello");
+        it.answer().await;
+        assert_eq!(given(&it.log()).pop().unwrap().0, "Hello");
+    }
+
     #[tokio::test]
     async fn helpers_are_started_only_where_the_person_wants_them() {
         let it = Fixture::new();
@@ -3038,11 +3421,31 @@ mod tests {
             },
             1,
         );
-        let recap = conversation.recap();
+        let (recap, _) = conversation.recap(0);
         assert!(
             recap.contains("(GET http://shop.example.com/callback was not sent)"),
             "{recap}"
         );
+    }
+
+    #[test]
+    fn a_picture_goes_no_further_back_than_what_is_told() {
+        let mut conversation = Conversation::new(Mode::default(), 1);
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        for (id, text) in ids
+            .into_iter()
+            .zip(["x".repeat(RECAP), "Hello".to_string()])
+        {
+            let what = What::You {
+                text,
+                about: None,
+                pictures: vec![id],
+            };
+            conversation.push(what, 1);
+        }
+        let (recap, names) = conversation.recap(5);
+        assert_eq!(recap.matches("[picture]").count(), 1);
+        assert_eq!(names, ids[1..]);
     }
 
     #[tokio::test]
@@ -3265,6 +3668,14 @@ mod tests {
             effort: effort.map(str::to_string),
             access: None,
             fast,
+            pictures: None,
+        };
+        // Claude Code and OpenCode do not say which take pictures.
+        let with = |mut models: Vec<Model>, pictures: &[bool]| {
+            for (model, takes) in models.iter_mut().zip(pictures) {
+                model.pictures = Some(*takes);
+            }
+            models
         };
         assert_eq!(claude.model.as_deref(), Some("opus"));
         assert_eq!(
@@ -3285,28 +3696,37 @@ mod tests {
         assert_eq!(codex.model.as_deref(), Some("gpt-old"));
         assert_eq!(
             codex.models,
-            [
-                model(
-                    "gpt-new",
-                    "GPT-NEW",
-                    &["low", "high"],
-                    Some("low"),
-                    Some(false)
-                ),
-                model("gpt-old", "GPT-OLD", &["medium", "max"], Some("max"), None),
-            ]
+            with(
+                vec![
+                    model(
+                        "gpt-new",
+                        "GPT-NEW",
+                        &["low", "high"],
+                        Some("low"),
+                        Some(false)
+                    ),
+                    model("gpt-old", "GPT-OLD", &["medium", "max"], Some("max"), None),
+                ],
+                &[true, true]
+            )
         );
-        for kind in [Kind::Omp, Kind::Opencode] {
+        for (kind, pictures) in [
+            (Kind::Omp, [true, true, false].as_slice()),
+            (Kind::Opencode, &[]),
+        ] {
             let listed = it.list(kind).await;
             assert_eq!(listed.model.as_deref(), Some("toy/old"));
             let old = &["medium", "max"];
             assert_eq!(
                 listed.models,
-                [
-                    model("toy/new", "NEW", &["low", "high"], None, None),
-                    model("toy/old", "OLD", old, Some("max"), None),
-                    model("toy/plain", "PLAIN", &[], None, None),
-                ]
+                with(
+                    vec![
+                        model("toy/new", "NEW", &["low", "high"], None, None),
+                        model("toy/old", "OLD", old, Some("max"), None),
+                        model("toy/plain", "PLAIN", &[], None, None),
+                    ],
+                    pictures
+                )
             );
         }
         assert_eq!(it.starts(), 4, "a list is kept");

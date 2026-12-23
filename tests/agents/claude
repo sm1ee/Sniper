@@ -97,7 +97,9 @@ for line in sys.stdin:
         body.update({"error": error} if error else {"response": response})
         say(type="control_response", response=body)
         continue
-    text = message["message"]["content"].splitlines()[-1]
+    # Words alone, or pictures and then the words.
+    content = message["message"]["content"]
+    text = (content if isinstance(content, str) else content[-1]["text"]).splitlines()[-1]
     told(message, "queued")
     if waiting:
         waiting = False

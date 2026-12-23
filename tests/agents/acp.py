@@ -7,9 +7,31 @@ import sys
 LOG = os.environ["STAND_IN_LOG"]
 KIND = sys.argv[1]
 MODELS = {"toy/new": ["low", "high"], "toy/old": ["medium", "max"], "toy/plain": []}
+BLIND = ["toy/plain"]
 TOOLS = {"omp": "mcp__sniper_", "opencode": "sniper_"}[KIND]
 EFFORT = {"omp": "thinking", "opencode": "effort"}[KIND]
 model, effort, said, waiting = "toy/old", "max", 0, None
+
+
+def beside(name):
+    return os.path.exists(os.path.join(os.path.dirname(LOG), name))
+
+
+def table():
+    """What `omp models` prints. A file named "silent" makes it a version that
+    does not say which models take pictures."""
+    head = ["model", "context", "thinking", "images"]
+    rows = [[id.split("/")[1], "200K", ",".join(MODELS[id]) or "-", "no" if id in BLIND else "yes"] for id in MODELS]
+    rows = [row[: 3 if beside("silent") else 4] for row in [head, *rows]]
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    rule = lambda left, middle, right: left + middle.join("─" * (width + 2) for width in widths) + right
+    lines = ["│ " + " │ ".join(cell.ljust(width) for cell, width in zip(row, widths)) + " │" for row in rows]
+    return "\n".join(["toy (3)", rule("┌", "┬", "┐"), lines[0], rule("├", "┼", "┤"), *lines[1:], rule("└", "┴", "┘")])
+
+
+if KIND == "omp" and sys.argv[2] == "models":
+    print(table())
+    sys.exit()
 # OMP writes every session to a file, whatever it is told.
 kept = sys.argv[sys.argv.index("--session-dir") + 1] if KIND == "omp" else None
 
@@ -49,7 +71,7 @@ def options():
 
 env = {name: value for name, value in os.environ.items() if name.startswith(("OMP_", "OPENCODE_", "PI_"))}
 log({"args": sys.argv[2:], "folder": os.getcwd(), "pid": os.getpid(), "env": env})
-if os.path.exists(os.path.join(os.path.dirname(LOG), "broken")):
+if beside("broken"):
     sys.exit("The list is broken.")
 for line in sys.stdin:
     message = json.loads(line)
