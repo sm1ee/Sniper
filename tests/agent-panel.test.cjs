@@ -212,6 +212,13 @@ test("nothing the agent writes becomes markup, a link or a picture", () => {
   for (let end = 0; end <= text.length; end += 1) prose(text.slice(0, end), make);
 });
 
+test("an answer is read in the time its length takes, whatever it repeats", () => {
+  const start = performance.now();
+  assert.equal(prose("![".repeat(50_000), make)[0].textContent.length, 100_000);
+  // It was 3 seconds, and four times that for twice the length.
+  assert.ok(performance.now() - start < 1000, `${performance.now() - start} ms`);
+});
+
 test("a number the agent names opens that request, and a block of code can be copied", async () => {
   const f = fixture();
   f.say([{ id: 1, kind: "agent", text: "Compare **#12** with (#7), not a#3, http://example.com/#4 or `#5`.\n\n```\ncurl http://example.com\n```" }]);

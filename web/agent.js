@@ -75,7 +75,7 @@
   // thing that leads somewhere: `number` makes its node, and `picture` that of
   // the picture its response is, which Sniper has already.
   function inline(text, make, { number, picture } = {}) {
-    const parts = text.split(/(`[^`\n]+`|!\[[^\]\n]*\]\(#\d{1,9}\)|\*\*(?:[^*]|\*(?!\*))+\*\*|#\d{1,9}(?!\w))/);
+    const parts = text.split(/(`[^`\n]+`|!\[[^[\]\n]*\]\(#\d{1,9}\)|\*\*(?:[^*]|\*(?!\*))+\*\*|#\d{1,9}(?!\w))/);
     return parts.map((part, at) => {
       if (!part) return null;
       if (/^`[^`]+`$/.test(part)) return make("code", "", part.slice(1, -1));
