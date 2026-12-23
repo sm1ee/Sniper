@@ -11490,7 +11490,8 @@ button.utility-button.replay-tab-add {
 .fuzzer-layout > .fuzzer-workflow-header {
   flex: 0 0 auto;
   padding: 8px 0;
-  border-bottom: 1px solid var(--line);
+  /* The line that is dragged comes right after it. */
+  border-bottom: 0;
   border-radius: 0;
   background: none;
 }

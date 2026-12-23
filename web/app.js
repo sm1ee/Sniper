@@ -21152,10 +21152,8 @@ function fuzzerTransportState(raw = fuzzerRequestTextForAction(), template = und
     if (!target && /^\S+\s+https?:\/\//i.test(firstLine)) {
       return { scheme, disabled: true, help: "To change transport, edit http:// or https:// in the request URL.", target: null };
     }
-    const notes = [];
-    if (target) notes.push(target.port ? "Connection override; port is kept." : "Connection override.");
-    if (state.fuzzerRunning || state.fuzzerRunningAttackId) notes.push("Edits apply to the next Start.");
-    return { scheme, disabled: false, help: notes.join(" "), target };
+    const running = state.fuzzerRunning || state.fuzzerRunningAttackId;
+    return { scheme, disabled: false, help: running ? "Edits apply to the next Start." : "", target };
   } catch (_) {
     return { ...unavailable, help: "Fix the request to choose transport." };
   }
