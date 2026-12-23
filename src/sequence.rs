@@ -15,7 +15,9 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::{
+    agent::hidden::Unseen,
     event_log::{count_of, EventLevel, EventLogEntry},
+    fuzzer::response_text,
     model::{percent_encode, BodyEncoding, EditableRequest, RequestTargetOverride},
     proxy,
     session::SessionContext,
@@ -744,13 +746,15 @@ fn unescaped_json(text: &str, value: Range<usize>) -> Option<String> {
 }
 
 /// The value each rule takes, by its name. `url_encoded` is told which of them
-/// are percent-encoded.
+/// are percent-encoded. The agent, with what is `unseen` by it, takes no part of
+/// a hidden value: a later request would show it as any other text.
 fn extract_from_response<'a>(
     rules: &[ExtractionRule],
     response_body: &'a str,
     response_headers: &'a [crate::model::HeaderRecord],
     response_preview_truncated: bool,
     url_encoded: &mut HashSet<String>,
+    unseen: Option<&Unseen>,
 ) -> Result<HashMap<String, String>> {
     let mut extracted = HashMap::new();
     for rule in rules {
@@ -801,6 +805,21 @@ fn extract_from_response<'a>(
                 }
             }
         };
+        let head = match rule.source {
+            ExtractionSource::ResponseBody => String::new(),
+            ExtractionSource::ResponseHeader => format!("{}: ", header_pattern(&rule.pattern).0),
+        };
+        let is_cut = |unseen: &Unseen| {
+            let (line, at) = (format!("{head}{text}"), head.len());
+            let head = if at > 0 { line.len() } else { 0 };
+            unseen.cuts(&line, head, at + range.start..at + range.end)
+        };
+        if unseen.is_some_and(is_cut) {
+            return Err(anyhow!(
+                "Extraction {} takes a part of a value that is hidden from the agent. Take the whole value.",
+                rule.variable_name
+            ));
+        }
         let value = match rule.source {
             ExtractionSource::ResponseBody => unescaped_json(text, range.clone()),
             ExtractionSource::ResponseHeader => None,
@@ -1040,12 +1059,20 @@ pub async fn run_sequence(
                     .response
                     .as_ref()
                     .is_some_and(|r| r.preview_truncated);
+                let unseen = match (agent, &record.response) {
+                    (Some(_), Some(response)) if !step.extractions.is_empty() => {
+                        let (text, _) = response_text(response);
+                        Some(state.unseen_in(&session, &text).await)
+                    }
+                    _ => None,
+                };
                 match extract_from_response(
                     &step.extractions,
                     &response_body,
                     &response_headers,
                     response_preview_truncated,
                     &mut url_encoded,
+                    unseen.as_ref(),
                 ) {
                     Ok(extracted) => {
                         if let Err(error) =
@@ -1504,6 +1531,7 @@ mod tests {
             response_headers,
             false,
             &mut url_encoded,
+            None,
         )
         .unwrap();
         let header = |name: &str, value: &str| HeaderRecord {
@@ -1686,7 +1714,8 @@ mod tests {
             group: 1,
         };
         let variables =
-            extract_from_response(&[rule], "token=abc", &[], false, &mut HashSet::new()).unwrap();
+            extract_from_response(&[rule], "token=abc", &[], false, &mut HashSet::new(), None)
+                .unwrap();
         assert_eq!(
             substitute_variables("{{token}} {{ token }} {{7*7}}", &variables),
             "abc abc {{7*7}}"
@@ -1835,11 +1864,19 @@ mod tests {
         }];
 
         let extracted =
-            extract_from_response(&rules, "csrf=abc", &[], false, &mut HashSet::new()).unwrap();
+            extract_from_response(&rules, "csrf=abc", &[], false, &mut HashSet::new(), None)
+                .unwrap();
         assert_eq!(extracted.get("token").map(String::as_str), Some("abc"));
 
-        let error = extract_from_response(&rules, "no token here", &[], false, &mut HashSet::new())
-            .unwrap_err();
+        let error = extract_from_response(
+            &rules,
+            "no token here",
+            &[],
+            false,
+            &mut HashSet::new(),
+            None,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("did not match response body"));
     }
 
@@ -1852,8 +1889,8 @@ mod tests {
             group: 1,
         }];
 
-        let error =
-            extract_from_response(&rules, "csrf=abc", &[], true, &mut HashSet::new()).unwrap_err();
+        let error = extract_from_response(&rules, "csrf=abc", &[], true, &mut HashSet::new(), None)
+            .unwrap_err();
 
         assert!(error.to_string().contains("response preview is truncated"));
     }
@@ -1872,10 +1909,11 @@ mod tests {
         }];
 
         let extracted =
-            extract_from_response(&rules, "", &headers, false, &mut HashSet::new()).unwrap();
+            extract_from_response(&rules, "", &headers, false, &mut HashSet::new(), None).unwrap();
         assert_eq!(extracted.get("session").map(String::as_str), Some("abc"));
 
-        let error = extract_from_response(&rules, "", &[], false, &mut HashSet::new()).unwrap_err();
+        let error =
+            extract_from_response(&rules, "", &[], false, &mut HashSet::new(), None).unwrap_err();
         assert!(error.to_string().contains("could not find response header"));
     }
 
@@ -1896,12 +1934,12 @@ mod tests {
             cookie("sid=abc; HttpOnly; Path=/"),
         ];
         let extracted =
-            extract_from_response(&rules, "", &headers, false, &mut HashSet::new()).unwrap();
+            extract_from_response(&rules, "", &headers, false, &mut HashSet::new(), None).unwrap();
         assert_eq!(extracted["sid"], "abc");
 
         rules[0].pattern = "set-cookie: token=([^;]+)".to_string();
-        let error =
-            extract_from_response(&rules, "", &headers, false, &mut HashSet::new()).unwrap_err();
+        let error = extract_from_response(&rules, "", &headers, false, &mut HashSet::new(), None)
+            .unwrap_err();
         assert!(error.to_string().contains("did not match"), "{error}");
         // What the header holds stays out of the error, which the log keeps.
         assert!(!error.to_string().contains("abc"), "{error}");

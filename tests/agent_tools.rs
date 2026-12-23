@@ -1451,6 +1451,65 @@ async fn a_saved_value_that_sniper_encoded_goes_to_no_other_host() {
         .any(|row| row["host"].as_str().unwrap().contains("localhost") && row["status"] == 200));
 }
 
+// Two steps with a piece each would show it all: a piece reads as any text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_of_the_agent_takes_no_piece_of_a_hidden_value() {
+    let fixture = Fixture::start().await;
+    let theirs = fixture.save_another_sessions_sign_in().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let shop = format!("http://{}", fixture.shop);
+    for open in [
+        json!({ "url": format!("{shop}/me"), "sign_in_from": "user B" }),
+        json!({ "url": format!("{shop}/orders/1") }),
+    ] {
+        tools.call("replay_open", open).await.unwrap();
+    }
+    let run = |tab: u64, from: &'static str, pattern: &'static str| {
+        let (tools, shop) = (tools.clone(), &shop);
+        async move {
+            let extract = json!([{ "name": "x", from: pattern }]);
+            let last = json!({ "tab": 2, "url": format!("{shop}/orders/9?x={{{{x}}}}") });
+            let save = json!({ "name": "x", "steps": [{ "tab": tab, "extract": extract }, last] });
+            let saved = tools.call("sequence_save", save).await.unwrap();
+            let id = &saved.split("id is ").nth(1).unwrap()[..36];
+            let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+            tools.call("action", run).await
+        }
+    };
+    for (tab, from, pattern) in [
+        (1, "body", "session=(.{16})"),
+        (1, "body", "session=.{16}([^\"]+)"),
+        (1, "body", "(.{4})\"}$"),
+        (1, "header", "set-cookie: session=(.{4})"),
+        (1, "header", "set-cookie: (session=.{4})"),
+    ] {
+        let told = run(tab, from, pattern).await.unwrap_err();
+        let why = "Extraction x takes a part of a value that is hidden from the agent";
+        assert!(told.contains(why), "{pattern}: {told}");
+        let rows = fixture.get("/api/transactions").await;
+        let mut rows = rows.as_array().unwrap().iter();
+        assert!(!rows.any(|row| row["path"].as_str().unwrap().contains("/orders/9")));
+    }
+    for (tab, from, pattern) in [
+        (1, "body", "session=([0-9a-f]+)"),
+        (1, "body", "(sess)ion"),
+        (1, "header", "set-cookie: session=([^;]+)"),
+        (1, "header", "set-cookie"),
+    ] {
+        let told = run(tab, from, pattern).await.unwrap();
+        assert!(told.contains("\"completed\""), "{pattern}: {told}");
+    }
+    let read = tools
+        .call("history_search", json!({ "query": "/orders/9" }))
+        .await;
+    let read = read.unwrap();
+    assert!(
+        !read.contains(&theirs[..4]) && !read.contains(&NEXT_SESSION[..4]),
+        "{read}"
+    );
+}
+
 // This session has the value nowhere in a header that says what it is, so only
 // the saved sign-ins tell that it signs somebody in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -20,7 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::{
-    agent::hidden::{encoded, Unseen},
+    agent::hidden::{encoded, Text, Unseen},
     certificate::{CertificateAuthority, CertificateExport},
     config::{AppConfig, StartupSettingsStore, StartupSettingsView},
     event_log::{EventAbout, EventLevel},
@@ -781,6 +781,16 @@ impl AppState {
         let written: Vec<_> = values.iter().map(|value| encoded(value)).collect();
         values.extend(written);
         Unseen(values)
+    }
+
+    /// Those that a text has.
+    pub async fn unseen_in(&self, session: &SessionContext, text: &str) -> Unseen {
+        let text = Text::new(text);
+        let is_there = |value: &str| {
+            let text = text.as_ref();
+            text.is_ok_and(|text| !text.find(value).is_empty())
+        };
+        self.unseen(session, is_there).await
     }
 
     pub async fn session(&self) -> Arc<SessionContext> {

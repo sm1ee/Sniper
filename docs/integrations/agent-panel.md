@@ -217,9 +217,11 @@ it either, because a part of a cookie does not look like one.
 
 Nor can it guess a hidden value letter by letter: a search of History, WebSocket
 connections or relayed data, a place it names for the Fuzzer and the text an attack
-stops at are looked for in what it is shown. A pattern it puts in a sequence step or
-in a scanner, intercept or match and replace rule still meets the traffic as it is, so
-what comes of it tells whether the pattern was there.
+stops at are looked for in what it is shown. A sequence it runs takes a hidden value
+whole or not at all. A pattern it puts in a sequence step or in a scanner, intercept or
+match and replace rule still meets the traffic as it is, so what comes of it tells
+whether the pattern was there. A match and replace rule can also copy a part of a value
+to another place.
 
 **The rest of a URL, a body or a page in the browser is sent as it is**, personal
 data included. So is a token under a name that does not tell, when no header in the

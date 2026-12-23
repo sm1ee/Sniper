@@ -47,7 +47,6 @@ mod odd;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::{
-    agent::hidden::Text,
     event_log::{count_of, EventLevel},
     model::{percent_encode, BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
     proxy,
@@ -245,7 +244,7 @@ impl StopMatcher {
 
 /// The response as its headers, one `name: value` a line, a blank line, then
 /// the body, and how long the headers are.
-fn response_text(response: &MessageRecord) -> (String, usize) {
+pub(crate) fn response_text(response: &MessageRecord) -> (String, usize) {
     let mut text = String::new();
     for header in &response.headers {
         text.push_str(&header.name);
@@ -1157,12 +1156,7 @@ impl AttackRun {
                 (Some(matcher), Some(response)) if sent.is_ok() => {
                     let (mut text, head) = response_text(response);
                     if self.by_agent {
-                        let within = Text::new(&text);
-                        let is_there = |value: &str| {
-                            let within = within.as_ref();
-                            within.is_ok_and(|text| !text.find(value).is_empty())
-                        };
-                        let unseen = self.state.unseen(&self.session, is_there).await;
+                        let unseen = self.state.unseen_in(&self.session, &text).await;
                         text = unseen.blank(&text, head);
                     }
                     matcher.matches(&text)

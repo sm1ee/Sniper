@@ -174,6 +174,13 @@ impl Unseen {
         self.blank(&part, head)[at..].starts_with(&text[place])
     }
 
+    /// Whether a place in a text begins or ends inside of what is hidden.
+    pub fn cuts(&self, text: &str, head: usize, place: Range<usize>) -> bool {
+        let shown = self.blank(text, head);
+        let is_inside = |at: usize| at > 0 && shown.as_bytes()[at - 1..].starts_with(&[0, 0]);
+        is_inside(place.start) || is_inside(place.end)
+    }
+
     /// What a row says, in lowercase, without what is hidden in its path.
     pub fn row(&self, says: &str, path: &str) -> String {
         let [path, shown] = [path, &self.blank(path, 0)].map(str::to_ascii_lowercase);
@@ -531,6 +538,22 @@ mod tests {
         unseen.blank_bytes(&mut data);
         let shown = b"\xffCookie: \xfe\r\nCookie: s=\0\r\n";
         assert_eq!(data, [&shown[..], zeros.as_bytes()].concat());
+
+        let (line, at) = (format!("Set-Cookie: a={HEX}; Path=/"), 14);
+        let end = at + HEX.len();
+        for (place, is_cut) in [
+            (at..end, false),
+            (0..line.len(), false),
+            (at - 2..at, false),
+            (end..line.len(), false),
+            (at..end - 1, true),
+            (at + 1..end, true),
+            (0..at + 4, true),
+        ] {
+            let cuts = |unseen: &Unseen| unseen.cuts(&line, line.len(), place.clone());
+            assert_eq!(cuts(&unseen), is_cut, "{place:?}");
+            assert_eq!(cuts(&Unseen::default()), is_cut, "{place:?}");
+        }
 
         let says = format!("get example.com /a?sid={HEX} 200");
         let path = format!("/A?sid={HEX}");
