@@ -17,7 +17,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::{
-    agent::hidden::{looks_random, Text, SHORTEST},
+    agent::hidden::{looks_random, SHORTEST},
     model::{
         BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, RequestTargetOverride,
         TransactionRecord,
@@ -325,9 +325,8 @@ impl SignIns {
         self.saved().remove(&session);
     }
 
-    /// The saved values that a text has in it, whole or as far as a cut left
-    /// them.
-    pub fn values_in(&self, text: &Text<'_>) -> HashSet<String> {
+    /// The saved values that are `wanted`.
+    pub fn values(&self, wanted: impl Fn(&str) -> bool) -> HashSet<String> {
         let values = RefCell::new(HashSet::new());
         let keep = |value: &str| {
             values.borrow_mut().insert(value.to_string());
@@ -339,7 +338,7 @@ impl SignIns {
             }
         }
         let mut values = values.into_inner();
-        values.retain(|value: &String| !text.find(value).is_empty());
+        values.retain(|value: &String| wanted(value));
         values
     }
 

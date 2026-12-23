@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    agent::hidden::Unseen,
     model::TransactionSummary,
     store::{extract_host_port, ListFilters, TransactionStore},
 };
@@ -32,6 +33,9 @@ pub struct HistorySelection {
     pub mime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_token: Option<String>,
+    /// What the agent that asks is not shown.
+    #[serde(skip)]
+    pub unseen: Option<Unseen>,
 }
 
 impl HistorySelection {
@@ -45,6 +49,7 @@ impl HistorySelection {
             since: self.since.clone(),
             mime: self.mime.clone(),
             limit: Some(0),
+            unseen: self.unseen.clone(),
             ..Default::default()
         }
     }

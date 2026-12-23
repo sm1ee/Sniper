@@ -38,6 +38,7 @@ use crate::{
     agent::{
         self,
         acts::{in_the_browser, read_act, Act, Destination},
+        hidden::{touches, Text, Unseen},
         is_from_agent, pictures, About, Agents, Answer, Changes, Choice, Installed, Job, Mode,
         Outgoing, Place, Step, RUN_HEADER,
     },
@@ -929,6 +930,20 @@ fn agent_token(headers: &HeaderMap) -> Option<&str> {
     headers.get(RUN_HEADER)?.to_str().ok()
 }
 
+/// What the agent that asks is not shown and that `asked` can lie over. None
+/// for anybody else.
+async fn unseen_by(
+    state: &AppState,
+    headers: &HeaderMap,
+    session: &SessionContext,
+    asked: [Option<&str>; 2],
+) -> Option<Unseen> {
+    agent_token(headers)?;
+    asked.iter().flatten().next()?;
+    let wanted = |value: &str| asked.iter().flatten().any(|asked| touches(value, asked));
+    Some(state.unseen(session, wanted).await)
+}
+
 /// Holds a run of the agent to what the person lets it do. A run that was
 /// stopped does nothing, not even read.
 async fn agent_run_guard(
@@ -1412,6 +1427,7 @@ fn transaction_list_filters(
         advanced_regex: query.advanced_regex.unwrap_or(false),
         advanced_case_sensitive: query.advanced_case_sensitive.unwrap_or(false),
         advanced_negative: query.advanced_negative.unwrap_or(false),
+        unseen: None,
     }
 }
 
@@ -1431,6 +1447,7 @@ fn websocket_list_filters(
         excluded_scope_patterns,
         in_scope_only: query.in_scope_only.unwrap_or(false),
         live_only: query.live_only.unwrap_or(false),
+        unseen: None,
     }
 }
 
@@ -7544,6 +7561,7 @@ fn target_site_map_hosts(
 
 async fn list_transactions(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(mut query): Query<TransactionQuery>,
 ) -> Response {
     const MAX_PAGE_LIMIT: usize = 10000;
@@ -7565,11 +7583,14 @@ async fn list_transactions(
     );
     filters.finding_colors =
         finding_record_colors(&session, finding_color.as_deref(), &filters.color_tags).await;
+    let asked = [filters.query.as_deref(), None];
+    filters.unseen = unseen_by(&state, &headers, &session, asked).await;
     Json(session.store.list(&filters).await).into_response()
 }
 
 async fn list_transactions_page(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(mut query): Query<TransactionQuery>,
 ) -> Response {
     const DEFAULT_PAGE_LIMIT: usize = 5000;
@@ -7595,6 +7616,8 @@ async fn list_transactions_page(
     );
     filters.finding_colors =
         finding_record_colors(&session, finding_color.as_deref(), &filters.color_tags).await;
+    let asked = [filters.query.as_deref(), None];
+    filters.unseen = unseen_by(&state, &headers, &session, asked).await;
     let page = session.store.list_page(&filters).await;
     Json(TransactionPageResponse::from(page)).into_response()
 }
@@ -7669,6 +7692,7 @@ fn body_search_request(
 
 async fn search_transactions(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query): Query<TransactionQuery>,
     Query(search): Query<TransactionSearchQuery>,
 ) -> Response {
@@ -7690,6 +7714,8 @@ async fn search_transactions(
     );
     filters.finding_colors =
         finding_record_colors(&session, finding_color.as_deref(), &filters.color_tags).await;
+    let asked = [filters.query.as_deref(), Some(&request.value)];
+    filters.unseen = unseen_by(&state, &headers, &session, asked).await;
     Json(session.store.search_bodies(&filters, &request).await).into_response()
 }
 
@@ -8552,13 +8578,16 @@ async fn forward_all_intercepts(
 
 async fn select_transactions(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<HistorySelection>,
+    headers: HeaderMap,
+    Json(mut payload): Json<HistorySelection>,
 ) -> Response {
     if let Err(error) = payload.validate(false) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, Some(payload.session_id)).await);
+    let asked = [payload.query.as_deref(), None];
+    payload.unseen = unseen_by(&state, &headers, &session, asked).await;
     match payload.resolve(&session.store).await {
         Ok(rows) => Json(serde_json::json!({
             "session_id": payload.session_id,
@@ -8574,7 +8603,8 @@ async fn select_transactions(
 
 async fn delete_selected_transactions(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<HistorySelection>,
+    headers: HeaderMap,
+    Json(mut payload): Json<HistorySelection>,
 ) -> Response {
     if let Err(error) = payload.validate(true) {
         return (StatusCode::BAD_REQUEST, error).into_response();
@@ -8583,6 +8613,8 @@ async fn delete_selected_transactions(
     // its HTTP caller disconnects. Dropping a JoinHandle does not cancel it.
     tokio::spawn(async move {
         let session = ok_or_return!(resolve_session_for_optional_id(&state, Some(payload.session_id)).await);
+        let asked = [payload.query.as_deref(), None];
+        payload.unseen = unseen_by(&state, &headers, &session, asked).await;
         let _operation_guard = ok_or_return!(guard_session_write_operation(&state, &session, false).await);
         let _mutation_guard = session.mutation_guard().await;
         match session.store.delete_selection(&payload).await {
@@ -9792,12 +9824,10 @@ async fn agent_hidden(
     };
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, Some(session_id)).await);
-    match crate::agent::hidden::Text::new(&payload.text) {
+    match Text::new(&payload.text) {
         Ok(text) => {
-            let mut values = session.store.sign_in_values(&text).await;
-            // One of another session can be in this one's answers too.
-            values.extend(state.sign_ins.values_in(&text));
-            Json(values).into_response()
+            let is_there = |value: &str| !text.find(value).is_empty();
+            Json(state.unseen(&session, is_there).await.0).into_response()
         }
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
@@ -9963,6 +9993,7 @@ async fn stop_fuzzer_attack(
 
 async fn list_websockets(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(mut query): Query<WebSocketQuery>,
 ) -> Response {
     const MAX_PAGE_LIMIT: usize = 10_000;
@@ -9976,17 +10007,20 @@ async fn list_websockets(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let runtime = session.runtime.snapshot().await;
-    let filters = websocket_list_filters(
+    let mut filters = websocket_list_filters(
         &query,
         runtime.scope_patterns,
         runtime.excluded_scope_patterns,
     );
+    let asked = [filters.query.as_deref(), None];
+    filters.unseen = unseen_by(&state, &headers, &session, asked).await;
     let page = session.websockets.list_page_filtered(&filters).await;
     Json(page.items).into_response()
 }
 
 async fn list_websockets_page(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(mut query): Query<WebSocketQuery>,
 ) -> Response {
     const MAX_PAGE_LIMIT: usize = 10_000;
@@ -10000,11 +10034,13 @@ async fn list_websockets_page(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let runtime = session.runtime.snapshot().await;
-    let filters = websocket_list_filters(
+    let mut filters = websocket_list_filters(
         &query,
         runtime.scope_patterns,
         runtime.excluded_scope_patterns,
     );
+    let asked = [filters.query.as_deref(), None];
+    filters.unseen = unseen_by(&state, &headers, &session, asked).await;
     let page = session.websockets.list_page_filtered(&filters).await;
     Json(WebSocketPageResponse {
         items: page.items,
@@ -11521,6 +11557,7 @@ mod tests {
             async move {
                 let response = super::list_transactions_page(
                     State(state),
+                    HeaderMap::new(),
                     Query(serde_json::from_value(query).unwrap()),
                 )
                 .await;
@@ -11562,6 +11599,7 @@ mod tests {
         );
         let invalid = super::list_transactions_page(
             State(state.clone()),
+            HeaderMap::new(),
             Query(serde_json::from_value(serde_json::json!({"finding_color": "rainbow"})).unwrap()),
         )
         .await;
@@ -29331,6 +29369,7 @@ mod tests {
 
         let active_list_response = super::list_transactions(
             State(state.clone()),
+            HeaderMap::new(),
             Query(super::TransactionQuery::default()),
         )
         .await;
@@ -29356,6 +29395,7 @@ mod tests {
 
             let pinned_list_response = super::list_transactions(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TransactionQuery {
                     session_id: Some(original_id),
                     ..super::TransactionQuery::default()
@@ -29369,6 +29409,7 @@ mod tests {
 
             let pinned_page_response = super::list_transactions_page(
                 State(state.clone()),
+                HeaderMap::new(),
                 Query(super::TransactionQuery {
                     session_id: Some(original_id),
                     ..super::TransactionQuery::default()
@@ -29452,6 +29493,7 @@ mod tests {
 
         let pinned_page_response = super::list_transactions_page(
             State(state.clone()),
+            HeaderMap::new(),
             Query(super::TransactionQuery {
                 session_id: Some(original_id),
                 ..super::TransactionQuery::default()
@@ -29688,6 +29730,7 @@ mod tests {
         assert_eq!(pinned_websocket_response.status(), super::StatusCode::OK);
         let pinned_websocket_list = super::list_websockets_page(
             State(state),
+            HeaderMap::new(),
             Query(super::WebSocketQuery {
                 session_id: Some(original_id),
                 limit: None,
@@ -29869,6 +29912,7 @@ mod tests {
 
         let legacy_list_response = super::list_websockets(
             State(state.clone()),
+            HeaderMap::new(),
             Query(super::WebSocketQuery {
                 session_id: Some(session.id()),
                 limit: Some(10),
@@ -29885,6 +29929,7 @@ mod tests {
 
         let list_response = super::list_websockets_page(
             State(state),
+            HeaderMap::new(),
             Query(super::WebSocketQuery {
                 session_id: Some(session.id()),
                 limit: Some(10),
@@ -29942,6 +29987,7 @@ mod tests {
 
         let response = super::list_websockets_page(
             State(state),
+            HeaderMap::new(),
             Query(super::WebSocketQuery {
                 session_id: Some(session.id()),
                 limit: None,
@@ -33420,6 +33466,7 @@ fn default_tcp_search_kind() -> crate::tcp_capture::FilterKind {
 }
 async fn tcp_search(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query): Query<TcpSearchQuery>,
 ) -> Result<Json<serde_json::Value>, Response> {
     let session = resolve_read_session_for_optional_id(&state, query.session_id).await?;
@@ -33428,7 +33475,12 @@ async fn tcp_search(
         value: query.contains,
     })
     .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()).into_response())?;
-    let (ids, truncated) = session.tcp_capture.search(&matcher).await;
+    // A pattern can lie over any of them.
+    let unseen = match agent_token(&headers) {
+        Some(_) => Some(state.unseen(&session, |_| true).await),
+        None => None,
+    };
+    let (ids, truncated) = session.tcp_capture.search(&matcher, unseen).await;
     Ok(Json(
         serde_json::json!({ "ids": ids, "truncated": truncated }),
     ))

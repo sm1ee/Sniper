@@ -2561,6 +2561,7 @@ impl HistorySelectionArgs {
             since: self.since.clone(),
             mime: self.mime.clone(),
             selection_token: self.selection_token.clone(),
+            unseen: None,
         }
     }
 }

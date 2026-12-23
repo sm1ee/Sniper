@@ -214,6 +214,12 @@ What you send yourself is not checked.
 What a sequence or a scanner rule of its own takes out of a header is not shown to
 it either, because a part of a cookie does not look like one.
 
+Nor can it guess a hidden value letter by letter: a search of History, WebSocket
+connections or relayed data, a place it names for the Fuzzer and the text an attack
+stops at are looked for in what it is shown. A pattern it puts in a sequence step or
+in a scanner, intercept or match and replace rule still meets the traffic as it is, so
+what comes of it tells whether the pattern was there.
+
 **The rest of a URL, a body or a page in the browser is sent as it is**, personal
 data included. So is a token under a name that does not tell, when no header in the
 session has carried it, when it is shorter than 16 characters, or when it is written

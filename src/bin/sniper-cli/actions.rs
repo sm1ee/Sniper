@@ -7,7 +7,7 @@
 use std::process::Stdio;
 
 use sniper::{
-    agent::acts,
+    agent::{acts, hidden::Unseen},
     sequence::{ExtractionRule, ExtractionSource, SequenceStep},
     session::SessionListing,
 };
@@ -527,8 +527,9 @@ fn name_example_id(name: &str, value: &mut Value) {
 }
 
 /// Puts the places to fill into a request: each is a text of it, with § around
-/// the value to replace.
-fn mark(text: &str, positions: &[String]) -> Result<String> {
+/// the value to replace. `shown` is the request with zeros for what the agent
+/// is not shown: a place that has some of it is as one that is not there.
+fn mark(text: &str, shown: &str, positions: &[String]) -> Result<String> {
     if text.contains('§') {
         bail!("this request holds a § of its own: start from another one");
     }
@@ -538,7 +539,10 @@ fn mark(text: &str, positions: &[String]) -> Result<String> {
             bail!("write § before and after the value: {position}");
         }
         let plain = position.replace('§', "");
-        let found: Vec<_> = text.match_indices(&plain).collect();
+        let found = text.match_indices(&plain);
+        let found: Vec<_> = found
+            .filter(|(at, _)| shown[*at..].starts_with(&plain))
+            .collect();
         match found.as_slice() {
             [] => bail!("the request has no `{plain}`"),
             [(at, _)] => places.push((*at, plain.len(), position)),
@@ -786,7 +790,12 @@ impl Tools {
         let (going, source) = self.start(run.request, run.tab).await?;
         let version = going.http_version.as_deref();
         let text = build_editable_raw_request_with_version(&going.request, version);
-        let text = mark(&text, &run.positions)?;
+        let mut unseen = Unseen(self.values_in(&text).await?);
+        unseen
+            .0
+            .extend(self.secrets.lock().unwrap().0.keys().cloned());
+        let head = text.find("\n\n").unwrap_or(text.len());
+        let text = mark(&text, &unseen.blank(&text, head), &run.positions)?;
         let template = parse_fuzzer_template(&text, Some(&going.request))?;
         let payload = FuzzerRunPayload {
             session_id: Some(self.session),
@@ -1427,7 +1436,7 @@ mod tests {
         let text = "GET /orders/1002?of=1002 HTTP/1.1\nHost: shop.example.com\n\n";
         let mark = |positions: &[&str]| {
             let positions: Vec<_> = positions.iter().map(ToString::to_string).collect();
-            super::mark(text, &positions).map_err(|error| error.to_string())
+            super::mark(text, text, &positions).map_err(|error| error.to_string())
         };
         assert_eq!(
             mark(&["of=§1002§", "orders/§1002§"]).unwrap(),

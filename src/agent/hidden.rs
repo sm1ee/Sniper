@@ -1,13 +1,13 @@
 //! Finds what signs a session in inside a text that an agent is about to read.
 
-use std::{collections::HashSet, ops::Range, sync::LazyLock};
+use std::{cell::RefCell, collections::HashSet, fmt, ops::Range, sync::LazyLock};
 
 use aho_corasick::AhoCorasick;
 use regex::Regex;
 
 use crate::{
     scanner::{percent_decode, spells_letters_of_another_script},
-    service_map_auth::is_scheme,
+    service_map_auth::{is_scheme, mask},
 };
 
 /// Where a text was cut.
@@ -107,6 +107,96 @@ impl<'a> Text<'a> {
         }
         found
     }
+}
+
+/// The values an agent is not shown. A text it searches is searched without
+/// them: an answer that tells a right guess from a wrong one gives a value away
+/// letter by letter.
+#[derive(Clone, Default)]
+pub struct Unseen(pub HashSet<String>);
+
+/// A log has no value.
+impl fmt::Debug for Unseen {
+    fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(to, "Unseen({})", self.0.len())
+    }
+}
+
+impl Unseen {
+    /// A text with zeros for what is hidden in it, so that the rest stays in
+    /// its place. Its first `head` bytes are headers.
+    pub fn blank(&self, text: &str, head: usize) -> String {
+        let places = RefCell::new(named(text));
+        for line in text[..head].lines() {
+            let (name, value) = line.split_once(':').unwrap_or_default();
+            mask(name, value, &|part| {
+                let start = part.as_ptr() as usize - text.as_ptr() as usize;
+                places.borrow_mut().push(start..start + part.len());
+                String::new()
+            });
+        }
+        let mut places = places.into_inner();
+        match Text::new(text) {
+            Ok(within) => places.extend(self.0.iter().flat_map(|value| within.find(value))),
+            Err(_) => places.push(0..text.len()),
+        }
+        let mut bytes = text.as_bytes().to_vec();
+        for place in places {
+            bytes[place].fill(0);
+        }
+        String::from_utf8(bytes).expect("whole letters")
+    }
+
+    /// Whether nothing of a place in a text is hidden.
+    pub fn shows(&self, text: &str, place: Range<usize>, is_head: bool) -> bool {
+        // A value that goes on for longer is told by the cut.
+        const AROUND: usize = 4 * 1024;
+        let (from, to) = match is_head {
+            true => (0, text.len()),
+            false => (
+                text.floor_char_boundary(place.start.saturating_sub(AROUND)),
+                text.ceil_char_boundary(place.end + AROUND),
+            ),
+        };
+        let mut part = String::from_iter((from > 0).then_some(CUT));
+        let at = part.len() + place.start - from;
+        part += &text[from..to];
+        part.extend((to < text.len()).then_some(CUT));
+        let head = if is_head { part.len() } else { 0 };
+        self.blank(&part, head)[at..].starts_with(&text[place])
+    }
+
+    /// What a row says, in lowercase, without what is hidden in its path.
+    pub fn row(&self, says: &str, path: &str) -> String {
+        let [path, shown] = [path, &self.blank(path, 0)].map(str::to_ascii_lowercase);
+        says.replacen(&path, &shown, 1)
+    }
+
+    /// Data that came on a connection. A head can begin at any line of it.
+    pub fn blank_bytes(&self, bytes: &mut [u8]) {
+        // As many bytes, and a letter of another script ends no value.
+        let text = bytes.iter().map(|byte| match byte.is_ascii() {
+            true => char::from(*byte),
+            false => '\n',
+        });
+        let text = self.blank(&text.collect::<String>(), bytes.len());
+        for (byte, shown) in bytes.iter_mut().zip(text.bytes()) {
+            if shown == 0 {
+                *byte = 0;
+            }
+        }
+    }
+}
+
+/// Whether a value and a text that is looked for can lie over each other in
+/// what is searched.
+pub fn touches(value: &str, asked: &str) -> bool {
+    let (value, asked) = (value.as_bytes(), asked.as_bytes());
+    (1..value.len() + asked.len()).any(|end| {
+        let skipped = asked.len().saturating_sub(end);
+        let part = &value[end.saturating_sub(asked.len())..end.min(value.len())];
+        part.eq_ignore_ascii_case(&asked[skipped..skipped + part.len()])
+    })
 }
 
 /// A name and the sign between it and its value: `a=`, `"a":"`, `\"a\":\"`,
@@ -413,6 +503,68 @@ mod tests {
     // Split so secret scanning does not take a test sample for a leaked key.
     const HEX: &str = "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c";
     const AWS: &str = concat!("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYzzzzzz1234");
+
+    #[test]
+    fn a_text_is_searched_without_what_is_hidden_in_it() {
+        let unseen = Unseen(HashSet::from([HEX.to_string()]));
+        let zeros = "\0".repeat(HEX.len());
+        let head = "Host: a\r\nCookie: a=a;b= 1 ; c={{c}}\r\nAuthorization: Bearer x\r\n";
+        let text = |a: &str, one: &str, x: &str, hex: &str| {
+            let head = head.replace("a=a", &format!("a={a}"));
+            let head = head.replace("= 1", &format!("= {one}"));
+            let head = head.replace("Bearer x", &format!("Bearer {x}"));
+            format!("{head}\r\nCookie: a=a\r\n\u{ac00}{hex}\u{b098} pin=1&sid={hex}")
+        };
+        let shown = unseen.blank(&text("a", "1", "x", HEX), head.len());
+        assert_eq!(shown, text("\0", "\0", "\0", &zeros));
+
+        // On a connection a head can come at any place, beside other bytes.
+        let mut data = [b"\xffCookie: \xfe\r\nCookie: s=1\r\n", HEX.as_bytes()].concat();
+        unseen.blank_bytes(&mut data);
+        let shown = b"\xffCookie: \xfe\r\nCookie: s=\0\r\n";
+        assert_eq!(data, [&shown[..], zeros.as_bytes()].concat());
+
+        let says = format!("get example.com /a?sid={HEX} 200");
+        let path = format!("/A?sid={HEX}");
+        assert_eq!(
+            unseen.row(&says, &path),
+            format!("get example.com /a?sid={zeros} 200")
+        );
+    }
+
+    #[test]
+    fn a_place_is_judged_by_what_stands_around_it() {
+        // Longer than what is read on either side of a place.
+        let (long, words) = ("a1B2".repeat(4_000), "some words ".repeat(2_000));
+        let text = format!("{words}{{\"access_token\":\"{long}\",\"user\":\"alice\"}}{words}");
+        let unseen = Unseen::default();
+        let shows = |part: &str| {
+            let at = text.find(part).unwrap();
+            unseen.shows(&text, at..at + part.len(), false)
+        };
+        assert!(shows("some words") && shows("access_token\":\"") && shows("alice"));
+        assert!(!shows("a1B2a1B2") && !shows("token\":\"a1B2"));
+        let end = text.rfind("a1B2\"").unwrap();
+        let middle = text.find(&long).unwrap() + long.len() / 2;
+        for at in [end, middle] {
+            assert!(!unseen.shows(&text, at..at + 4, false), "{at}");
+        }
+        // A short value is told by the name of its header alone.
+        let head = format!("X-Note: {words}\nCookie: theme=dark");
+        let at = head.len() - 4;
+        assert!(!unseen.shows(&head, at..at + 2, true));
+        assert!(unseen.shows(&head, at - 6..at, true));
+    }
+
+    #[test]
+    fn what_is_looked_for_touches_a_value_it_can_lie_over() {
+        for asked in ["4f1c", "4F1C", "=4f", "88;", "x4f1c9a88x", "f", "c9A"] {
+            assert!(touches("4f1c9a88", asked), "{asked}");
+        }
+        for asked in ["4f1d", "orders", "=", "f4;", "x4f1c9a99x"] {
+            assert!(!touches("4f1c9a88", asked), "{asked}");
+        }
+    }
 
     #[test]
     fn a_name_tells_what_signs_in() {

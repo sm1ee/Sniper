@@ -2743,6 +2743,163 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
     }
 }
 
+// An answer that tells a right guess from a wrong one gives a hidden value away
+// letter by letter, whatever is left out of the answer itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guess_at_a_hidden_value_is_answered_as_a_wrong_one() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/login").await;
+    let path = format!("/orders/1002?access_token={TOKEN}");
+    fixture.capture(&path).await;
+    let socket: sniper::model::WebSocketSessionRecord = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "closed_at": null,
+        "duration_ms": null, "scheme": "ws", "host": "shop.example.com", "path": path,
+        "status": 101, "frames": [], "notes": [],
+        "request": { "headers": [], "body_preview": "", "body_encoding": "utf8", "body_size": 0,
+            "preview_truncated": false, "content_type": null },
+        "response": null,
+    }))
+    .unwrap();
+    fixture.state.session().await.websockets.open(socket).await;
+    let (host, port) = fixture.shop.split_once(':').unwrap();
+    let text = format!("GET /orders/1 HTTP/1.1\r\nHost: example.com\r\nCookie: session={SESSION}; theme=dark\r\n\r\n");
+    let relayed = json!({
+        "target_host": host, "target_port": port.parse::<u16>().unwrap(), "tls": false,
+        "wait_ms": 50, "messages": [STANDARD.encode(text)],
+    });
+    let relay = format!("/api/tcp/replay?session_id={}", fixture.session);
+    let relayed = fixture.post(&relay, &relayed).await;
+    assert!(relayed.status().is_success());
+
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let action = |operation: &str, input: Value| {
+        ("action", json!({ "operation": operation, "input": input }))
+    };
+    // What is asked, and what an answer has that says there is such a text.
+    let ways: Vec<(&str, Box<dyn Fn(&str) -> (&'static str, Value)>)> = vec![
+        (
+            "a position",
+            Box::new(|guess| {
+                (
+                    "fuzzer_run",
+                    json!({ "request": 2, "positions": [format!("§{guess}§")], "payloads": ["x"] }),
+                )
+            }),
+        ),
+        (
+            "contains",
+            Box::new(|guess| ("history_search", json!({ "contains": guess }))),
+        ),
+        (
+            "query",
+            Box::new(|guess| ("history_search", json!({ "query": guess }))),
+        ),
+        (
+            "both",
+            Box::new(|guess| {
+                (
+                    "history_search",
+                    json!({ "query": guess, "contains": "http" }),
+                )
+            }),
+        ),
+        (
+            "stop_on",
+            Box::new(|guess| {
+                (
+                    "fuzzer_run",
+                    json!({ "request": 1, "positions": ["GET /§login§"], "payloads": ["login"], "stop_on": guess }),
+                )
+            }),
+        ),
+        (
+            "a selection",
+            Box::new(|guess| action("capture.http.select", json!({ "query": guess }))),
+        ),
+        (
+            "connections",
+            Box::new(|guess| action("capture.websocket.list", json!({ "query": guess }))),
+        ),
+        (
+            "relayed text",
+            Box::new(|guess| action("tcp.list", json!({ "contains": guess }))),
+        ),
+        (
+            "a relayed pattern",
+            Box::new(|guess| {
+                action(
+                    "tcp.list",
+                    json!({ "contains": format!("{guess}."), "kind": "regex" }),
+                )
+            }),
+        ),
+    ];
+    // Beginnings of what is hidden, with the last letter right and then wrong:
+    // a cookie, one that only the name of its header tells, and tokens by the
+    // name before them in a URL and in a body. A value alone, and in capitals.
+    let guesses = [
+        ("session=4f1c9a", "session=4f1c9b"),
+        ("4f1c9a7d", "4f1c9a7e"),
+        ("2B8E6", "2B8E7"),
+        ("theme=dar", "theme=das"),
+        ("access_token=fixture-t", "access_token=fixture-u"),
+        ("access_token\":\"fixture-t", "access_token\":\"fixture-u"),
+        ("re-token-0123", "re-token-0124"),
+    ];
+    let mut told = Vec::new();
+    for (way, call) in &ways {
+        for (right, wrong) in guesses {
+            let mut answers = Vec::new();
+            for guess in [right, wrong] {
+                let (tool, arguments) = call(guess);
+                let answer = format!("{:?}", tools.call(tool, arguments).await);
+                let quoted = json!(guess).to_string();
+                let answer = answer
+                    .replace(guess, "")
+                    .replace(quoted.trim_matches('"'), "");
+                answers.push(match tool {
+                    "fuzzer_run" => without_what_changes(&answer),
+                    _ => answer,
+                });
+            }
+            if answers[0] != answers[1] {
+                told.push(format!("{way}, {right}: {answers:?}"));
+            }
+        }
+    }
+    assert!(told.is_empty(), "{}", told.join("\n"));
+
+    // What the agent sees is found as before.
+    for (way, asked, found) in [
+        ("a position", "access_token=", "completed, 1 of 1"),
+        ("contains", "session=", "request-headers"),
+        ("contains", "ACCESS_TOKEN\":\"", "#1 GET"),
+        ("query", "orders/1002?access_token=", "#2 GET"),
+        ("both", "GET", "#2 GET"),
+        ("stop_on", "access_token", "(stopped here)"),
+        ("a selection", "?access_token=", "\"count\":"),
+        ("connections", "?access_token=", "shop.example.com"),
+        ("relayed text", "; theme=", &fixture.shop),
+        ("a relayed pattern", "Cookie: s.*; theme", &fixture.shop),
+    ] {
+        let (_, call) = ways.iter().find(|(name, _)| *name == way).unwrap();
+        let (tool, arguments) = call(asked);
+        let answer = tools.call(tool, arguments).await.unwrap();
+        assert!(answer.contains(found), "{way}, {asked}: {answer}");
+        assert!(!answer.contains("\"count\":0"), "{way}, {asked}: {answer}");
+        assert_hidden(way, &answer);
+    }
+}
+
+/// An answer without the ids, the numbers and the times of what was sent for it.
+fn without_what_changes(answer: &str) -> String {
+    let words = answer
+        .split_whitespace()
+        .filter(|word| !word.contains(|letter: char| letter.is_ascii_digit()));
+    words.collect::<Vec<_>>().join(" ")
+}
+
 // It holds 200 results at a time: the one that matters is not to be on page two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_reads_a_long_attack_from_its_odd_results_on() {

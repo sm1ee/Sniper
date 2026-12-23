@@ -646,14 +646,17 @@ impl Tools {
     /// A text without what signs in anywhere in the session. Sniper knows the
     /// values, so without its answer nothing is shown.
     async fn hide(&self, text: &str) -> Result<String> {
-        let body = Some(json!({ "text": text }));
-        let (client, path) = (&self.api.long_client, "/api/agent/hidden");
-        let values = self
-            .api
-            .request_json_with_client(client, Method::POST, path, body)
-            .await?;
+        let values = self.values_in(text).await?;
         let session = self.session.to_string();
         self.secrets.lock().unwrap().hide(text, values, &session)
+    }
+
+    async fn values_in(&self, text: &str) -> Result<HashSet<String>> {
+        let body = Some(json!({ "text": text }));
+        let (client, path) = (&self.api.long_client, "/api/agent/hidden");
+        self.api
+            .request_json_with_client(client, Method::POST, path, body)
+            .await
     }
 
     async fn history_search(&self, mut search: HistorySearch) -> Result<String> {

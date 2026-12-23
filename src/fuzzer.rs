@@ -47,6 +47,7 @@ mod odd;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::{
+    agent::hidden::Text,
     event_log::{count_of, EventLevel},
     model::{percent_encode, BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
     proxy,
@@ -234,23 +235,28 @@ impl StopMatcher {
             })
     }
 
-    /// Reads the response as its headers, one `name: value` a line, a blank
-    /// line, then the body.
-    fn matches(&self, response: &MessageRecord) -> bool {
-        let mut text = String::new();
-        for header in &response.headers {
-            text.push_str(&header.name);
-            text.push_str(": ");
-            text.push_str(&header.value);
-            text.push_str("\r\n");
-        }
-        text.push_str("\r\n");
-        text.push_str(&response.text_or_bytes());
+    fn matches(&self, response: &str) -> bool {
         match self {
-            Self::Text(needle) => text.to_lowercase().contains(needle.as_str()),
-            Self::Regex(regex) => regex.is_match(&text),
+            Self::Text(needle) => response.to_lowercase().contains(needle.as_str()),
+            Self::Regex(regex) => regex.is_match(response),
         }
     }
+}
+
+/// The response as its headers, one `name: value` a line, a blank line, then
+/// the body, and how long the headers are.
+fn response_text(response: &MessageRecord) -> (String, usize) {
+    let mut text = String::new();
+    for header in &response.headers {
+        text.push_str(&header.name);
+        text.push_str(": ");
+        text.push_str(&header.value);
+        text.push_str("\r\n");
+    }
+    let head = text.len();
+    text.push_str("\r\n");
+    text.push_str(&response.text_or_bytes());
+    (text, head)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1147,12 +1153,22 @@ impl AttackRun {
                 .map_or(0, |response| response.body_size);
             // The record of a request that got no answer holds Sniper's own
             // words, such as "Upstream request failed", as its response.
-            result.matched = sent.is_ok()
-                && self
-                    .stop_matcher
-                    .as_ref()
-                    .zip(record.response.as_ref())
-                    .is_some_and(|(matcher, response)| matcher.matches(response));
+            result.matched = match (&self.stop_matcher, &record.response) {
+                (Some(matcher), Some(response)) if sent.is_ok() => {
+                    let (mut text, head) = response_text(response);
+                    if self.by_agent {
+                        let within = Text::new(&text);
+                        let is_there = |value: &str| {
+                            let within = within.as_ref();
+                            within.is_ok_and(|text| !text.find(value).is_empty())
+                        };
+                        let unseen = self.state.unseen(&self.session, is_there).await;
+                        text = unseen.blank(&text, head);
+                    }
+                    matcher.matches(&text)
+                }
+                _ => false,
+            };
         }
         Some(result)
     }
@@ -2805,7 +2821,7 @@ mod tests {
         let stops_at = |text: &str, regex: bool| {
             let text = text.to_string();
             let matcher = StopMatcher::new(&FuzzerStopMatch { text, regex }).unwrap();
-            matcher.matches(&response)
+            matcher.matches(&response_text(&response).0)
         };
         assert!(stops_at("로그인 실패", false));
         assert!(stops_at("실패: .+번호", true));

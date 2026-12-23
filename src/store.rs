@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use regex::{Regex, RegexBuilder};
 
+use crate::agent::hidden::Unseen;
 use crate::model::{
     compact_annotation_client_versions_for_insert, MessageRecord, TrafficKind, TransactionRecord,
     TransactionSummary,
@@ -66,6 +67,8 @@ pub struct ListFilters {
     pub advanced_regex: bool,
     pub advanced_case_sensitive: bool,
     pub advanced_negative: bool,
+    /// What the agent that asks is not shown.
+    pub unseen: Option<Unseen>,
 }
 
 /// Destructive selections must never inherit the listing API's forgiving
@@ -3551,9 +3554,9 @@ impl TransactionStore {
         crate::session::TrafficOverview::from_records(inner.entries.iter())
     }
 
-    /// The cookies and credentials in the headers of the records that a text
-    /// has in it, whole or as far as a cut left them.
-    pub async fn sign_in_values(&self, text: &crate::agent::hidden::Text<'_>) -> HashSet<String> {
+    /// The cookies and credentials in the headers of the records that are
+    /// `wanted`.
+    pub async fn sign_in_values(&self, wanted: impl Fn(&str) -> bool) -> HashSet<String> {
         let inner = self.inner.read().await;
         let values = std::cell::RefCell::new(HashSet::new());
         let keep = |value: &str| {
@@ -3571,7 +3574,7 @@ impl TransactionStore {
         }
         drop(inner);
         let mut values = values.into_inner();
-        values.retain(|value: &String| !text.find(value).is_empty());
+        values.retain(|value: &String| wanted(value));
         values
     }
 
@@ -3812,6 +3815,7 @@ impl TransactionStore {
         let storage_dir = self.storage_dir.clone();
         let inner = Arc::clone(&self.inner);
         let request = request.clone();
+        let unseen = filters.unseen.clone();
         let scan = tokio::task::spawn_blocking(move || {
             let mut open_file: Option<(Uuid, fs::File, PathBuf)> = None;
             let mut line_buf: Vec<u8> = Vec::new();
@@ -3894,7 +3898,14 @@ impl TransactionStore {
                             .map(|message| message.body_size as u64)
                             .unwrap_or(0),
                     );
-                collect_record_matches(&record, record.sequence, &searcher, &request, &mut outcome);
+                collect_record_matches(
+                    &record,
+                    record.sequence,
+                    &searcher,
+                    &request,
+                    unseen.as_ref(),
+                    &mut outcome,
+                );
             }
             if outcome.unsearchable + outcome.partly_searched > 0 {
                 outcome.complete = false;
@@ -5197,10 +5208,15 @@ fn push_matches(
     side: &'static str,
     searcher: &AhoCorasick,
     request: &BodySearchRequest,
+    unseen: Option<&Unseen>,
     found: &mut Vec<BodySearchMatch>,
     outcome: &mut BodySearchOutcome,
 ) {
     for m in searcher.find_iter(haystack) {
+        let is_head = side.ends_with("headers");
+        if unseen.is_some_and(|unseen| !unseen.shows(haystack, m.range(), is_head)) {
+            continue;
+        }
         if outcome.match_count >= request.max_matches {
             outcome.stop("max_matches");
             return;
@@ -5221,11 +5237,14 @@ fn collect_record_matches(
     sequence: u64,
     searcher: &AhoCorasick,
     request: &BodySearchRequest,
+    unseen: Option<&Unseen>,
     outcome: &mut BodySearchOutcome,
 ) {
     let mut found = Vec::new();
     let mut search = |haystack: &str, side: &'static str| {
-        push_matches(haystack, side, searcher, request, &mut found, outcome)
+        push_matches(
+            haystack, side, searcher, request, unseen, &mut found, outcome,
+        )
     };
     if request.sides.url {
         let host = host_without_default_port(&record.host, &record.scheme);
@@ -5413,7 +5432,9 @@ fn matches_filters_with_scope<'a>(
     }
 
     let Some(value) = query else { return true };
-    cached.quick_haystack.contains(value)
+    let quick = &cached.quick_haystack;
+    let is_seen = |unseen: &Unseen| unseen.row(quick, &summary.path).contains(value);
+    (quick.contains(value) && filters.unseen.as_ref().is_none_or(is_seen))
         || (filters.search_headers && cached.header_haystack_lower.contains(value))
         || filters.body_hits.contains(&summary.sequence)
 }

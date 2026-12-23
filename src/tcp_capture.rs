@@ -3,6 +3,7 @@
 mod history_io;
 use history_io::HistoryDirectory;
 
+use crate::agent::hidden::Unseen;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -2129,7 +2130,8 @@ impl TcpCapture {
     /// The records whose bytes in either direction match, even across reads,
     /// and whether the search stopped early: saved records are read from disk
     /// within `SEARCH_READ_BUDGET`.
-    pub async fn search(&self, matcher: &Matcher) -> (Vec<Uuid>, bool) {
+    pub async fn search(&self, matcher: &Matcher, unseen: Option<Unseen>) -> (Vec<Uuid>, bool) {
+        let unseen = Arc::new(unseen);
         let mut records: Vec<_> = self
             .history
             .lock()
@@ -2151,11 +2153,17 @@ impl TcpCapture {
             let Ok(Some(record)) = self.detail(id).await else {
                 continue;
             };
-            let matcher = matcher.clone();
+            let (matcher, unseen) = (matcher.clone(), unseen.clone());
             let matched = tokio::task::spawn_blocking(move || {
                 [Direction::ClientToServer, Direction::ServerToClient]
                     .into_iter()
-                    .any(|direction| matcher.matches(&stream_of(&record, direction)))
+                    .any(|direction| {
+                        let mut stream = stream_of(&record, direction);
+                        if let Some(unseen) = &*unseen {
+                            unseen.blank_bytes(&mut stream);
+                        }
+                        matcher.matches(&stream)
+                    })
             })
             .await
             .unwrap_or(false);
@@ -6698,23 +6706,25 @@ mod tests {
             .unwrap()
             .id;
         assert_eq!(
-            capture.search(&needle(FilterKind::Text, "bc")).await,
-            (vec![split_id], false)
-        );
-        assert_eq!(
-            capture.search(&needle(FilterKind::Hex, "62 63")).await,
+            capture.search(&needle(FilterKind::Text, "bc"), None).await,
             (vec![split_id], false)
         );
         assert_eq!(
             capture
-                .search(&needle(FilterKind::Regex, "^oth"))
+                .search(&needle(FilterKind::Hex, "62 63"), None)
+                .await,
+            (vec![split_id], false)
+        );
+        assert_eq!(
+            capture
+                .search(&needle(FilterKind::Regex, "^oth"), None)
                 .await
                 .0
                 .len(),
             1
         );
         assert_eq!(
-            capture.search(&needle(FilterKind::Text, "zz")).await,
+            capture.search(&needle(FilterKind::Text, "zz"), None).await,
             (vec![], false)
         );
         capture.stop().await.unwrap();

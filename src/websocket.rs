@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
+use crate::agent::hidden::Unseen;
 use crate::model::{
     websocket_total_frame_count, MessageRecord, WebSocketFrameRecord, WebSocketSessionRecord,
     WebSocketSessionSummary,
@@ -155,6 +156,8 @@ pub struct WebSocketListFilters {
     pub excluded_scope_patterns: Vec<String>,
     pub in_scope_only: bool,
     pub live_only: bool,
+    /// What the agent that asks is not shown.
+    pub unseen: Option<Unseen>,
 }
 
 impl WebSocketStore {
@@ -682,7 +685,9 @@ fn websocket_summary_matches_filters(
         return false;
     }
     if let Some(query) = normalized_query {
-        if !websocket_summary_search_haystack(summary).contains(query) {
+        let says = websocket_summary_search_haystack(summary);
+        let is_seen = |unseen: &Unseen| unseen.row(&says, &summary.path).contains(query);
+        if !says.contains(query) || !filters.unseen.as_ref().is_none_or(is_seen) {
             return false;
         }
     }

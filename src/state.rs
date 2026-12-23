@@ -20,6 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::{
+    agent::hidden::Unseen,
     certificate::{CertificateAuthority, CertificateExport},
     config::{AppConfig, StartupSettingsStore, StartupSettingsView},
     event_log::{EventAbout, EventLevel},
@@ -768,6 +769,14 @@ impl AppState {
             .tcp_intercept_session(session_id, expected_active_session_id)
             .await?;
         session.tcp_capture.close(connection_id)
+    }
+
+    /// The values that sign in which are `wanted` and which the session's agent
+    /// is not shown. One of another session can be in this one's answers too.
+    pub async fn unseen(&self, session: &SessionContext, wanted: impl Fn(&str) -> bool) -> Unseen {
+        let mut values = session.store.sign_in_values(&wanted).await;
+        values.extend(self.sign_ins.values(&wanted));
+        Unseen(values)
     }
 
     pub async fn session(&self) -> Arc<SessionContext> {
