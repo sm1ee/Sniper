@@ -3353,6 +3353,44 @@ mod tests {
         assert!(jobs[0].warnings.is_empty(), "{:?}", jobs[0].warnings);
     }
 
+    // The port that a browser is driven through hands over its sign-ins, and
+    // Scope looks at no port.
+    #[tokio::test]
+    async fn a_page_cannot_send_a_scan_to_the_port_a_browser_is_driven_through() {
+        let (driven, driven_log, driven_server) = site(1, false).await;
+        let (address, log, server) = site(driven.port(), false).await;
+        let state = scan_state("auto-driven", &["127.0.0.1", "localhost"]).await;
+        state
+            .templates
+            .set_auto(&["example-out".into()], true)
+            .unwrap();
+        let session = state.session().await;
+        turn_auto(
+            &state,
+            serde_json::json!({"enabled": true, "acknowledged": true, "rate": 50}),
+        )
+        .await;
+        let profile = std::env::temp_dir().join(format!("sniper-driven-{}", Uuid::new_v4()));
+        crate::browser::remember_driver_ports(&profile, vec![driven.port()]);
+        observe(&state, &session, "http", &address.to_string()).await;
+        let jobs = auto_settled(&session).await;
+        let named = start(
+            State(state.clone()),
+            Json(request(
+                session.id(),
+                serde_json::json!({"targets": [format!("http://{driven}")], "ids": ["example-out"], "preview": true}),
+            )),
+        )
+        .await;
+        crate::browser::forget_driver_ports(&profile);
+        server.abort();
+        driven_server.abort();
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(driven_log.lock().unwrap().len(), 0);
+        assert_eq!(jobs[0].redirects_not_followed, 1, "{jobs:?}");
+        assert_eq!(named.unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn a_host_that_arrives_while_the_pump_finishes_is_still_sent_to() {
         let (address, _log, server) = site(1, false).await;

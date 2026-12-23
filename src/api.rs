@@ -5049,7 +5049,7 @@ async fn get_render_resource(
         )
             .into_response();
     }
-    let own_listeners = state.own_listeners().all();
+    let own_listeners = crate::proxy::own_addresses(&state);
     match crate::proxy::fetch_render_resource(&session, url.as_str(), own_listeners).await {
         Ok(resource) => {
             let mut response = resource.body.into_response();

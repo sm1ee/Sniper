@@ -1440,8 +1440,21 @@ pub(crate) async fn check_agent_target(
     Ok(())
 }
 
-/// Whether `scheme://authority` reaches one of Sniper's own listeners, the
-/// proxy or the UI, by address or by a name that resolves to this machine.
+/// What a request that a page or a template chose never goes to: Sniper's own
+/// listeners, and the ports that the browsers it opened are driven through.
+pub(crate) fn own_addresses(state: &AppState) -> Vec<SocketAddr> {
+    let driven = crate::browser::driver_ports().into_iter();
+    let driven = driven.map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+    state
+        .own_listeners()
+        .all()
+        .into_iter()
+        .chain(driven)
+        .collect()
+}
+
+/// Whether `scheme://authority` reaches one of `own_addresses`, by address or
+/// by a name that resolves to this machine.
 pub(crate) async fn targets_own_listener(
     state: &AppState,
     session: &SessionContext,
@@ -1456,7 +1469,7 @@ pub(crate) async fn targets_own_listener(
     else {
         return true;
     };
-    for listener in state.own_listeners().all() {
+    for listener in own_addresses(state) {
         if request_targets_own_listener(&uri, listener)
             || name_resolves_to_own_listener(session, &uri, listener).await
         {
