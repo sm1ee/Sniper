@@ -2673,12 +2673,27 @@ struct LiveBody {
     heard: Heard,
 }
 
-/// The first bytes of a body, as many as a row keeps, and its size.
-type Heard = Arc<Mutex<(Vec<u8>, usize)>>;
+type Heard = Arc<Mutex<HeardBody>>;
+
+struct HeardBody {
+    /// The first bytes, as many as a row keeps.
+    first: Vec<u8>,
+    size: usize,
+    /// The size that its `Content-Length` gives.
+    promised: Option<usize>,
+}
 
 impl LiveBody {
     fn new(read: Bytes, rest: Incoming, max_preview: usize) -> Self {
-        let heard = Heard::default();
+        // A site that is down takes nothing, and the row has this nevertheless.
+        let mut first = Vec::new();
+        append_body_preview(&mut first, &read, max_preview);
+        let rest_size = hyper::body::Body::size_hint(&rest).exact();
+        let heard = Arc::new(Mutex::new(HeardBody {
+            first,
+            size: read.len(),
+            promised: rest_size.map(|rest| read.len() + rest as usize),
+        }));
         let body = ReadOn {
             read,
             rest,
@@ -2709,18 +2724,18 @@ impl hyper::body::Body for ReadOn {
         mut self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<std::result::Result<Frame<Bytes>, hyper::Error>>> {
-        let frame = if self.read.is_empty() {
-            std::task::ready!(std::pin::Pin::new(&mut self.rest).poll_frame(context))
-        } else {
-            Some(Ok(Frame::data(std::mem::take(&mut self.read))))
-        };
+        if !self.read.is_empty() {
+            let read = std::mem::take(&mut self.read);
+            return std::task::Poll::Ready(Some(Ok(Frame::data(read))));
+        }
+        let frame = std::task::ready!(std::pin::Pin::new(&mut self.rest).poll_frame(context));
         if let Some(data) = frame
             .as_ref()
             .and_then(|frame| frame.as_ref().ok()?.data_ref())
         {
             let mut heard = self.heard.lock().unwrap_or_else(|error| error.into_inner());
-            heard.1 = heard.1.saturating_add(data.len());
-            append_body_preview(&mut heard.0, data, self.max_preview);
+            heard.size = heard.size.saturating_add(data.len());
+            append_body_preview(&mut heard.first, data, self.max_preview);
         }
         std::task::Poll::Ready(frame)
     }
@@ -5198,7 +5213,7 @@ async fn forward_http_request(
         // A rule replaces in a whole one.
         Some(_) => {
             let note = format!(
-                "The request body is over {} MiB: it went to the site as it came. Intercept and Match & Replace left the request alone, and only the first part of the body is kept.",
+                "The request body is over {} MiB: it is passed on as it comes. Intercept and Match & Replace left the request alone, and only the first part of the body is kept.",
                 MAX_PROXY_REQUEST_BODY_BYTES >> 20
             );
             (intercepted_request, vec![note], None, None)
@@ -5999,6 +6014,7 @@ async fn maybe_intercept_request(
                 &request.body_bytes(),
                 state.config.body_preview_bytes,
             ),
+            live: None,
             notes: Vec::new(),
             original_request: None,
             request_version,
@@ -6233,6 +6249,8 @@ struct UnansweredRequest {
     host: String,
     path: String,
     request: MessageRecord,
+    /// What of the request passes as it comes: `request` was made before that.
+    live: Option<(HeaderMap, Heard)>,
     notes: Vec<String>,
     original_request: Option<OriginalRequest>,
     request_version: Option<Version>,
@@ -6277,6 +6295,10 @@ impl Drop for KeepsUnansweredRequest {
             return;
         }
         let is_proxied = self.is_proxied;
+        if let Some((headers, heard)) = &request.live {
+            let max_preview = self.state.config.body_preview_bytes;
+            request.request = capture_heard(headers, heard, max_preview);
+        }
         request.notes.push(self.note.to_string());
         let record = with_auto_color(
             with_record_http_versions(
@@ -6896,6 +6918,7 @@ async fn execute_streaming_http_exchange(
     let mut peer_capture = peer_capture.freeze(&session).await;
     // The row's parts wait in the guard and come back with the answer: this
     // path carries every proxied request, and a copy for each would be waste.
+    let heard = live.as_ref().map(|live| live.heard.clone());
     let unanswered = KeepsUnansweredRequest {
         state: state.clone(),
         session: session.clone(),
@@ -6907,6 +6930,7 @@ async fn execute_streaming_http_exchange(
             host: request.host.clone(),
             path: path.clone(),
             request: request_capture,
+            live: heard.clone().map(|heard| (request_headers, heard)),
             notes,
             original_request: original_request_capture,
             request_version: request_http_version,
@@ -6915,10 +6939,10 @@ async fn execute_streaming_http_exchange(
         is_proxied: true,
         note: CLIENT_LEFT_BEFORE_ANSWER_NOTE,
     };
-    let (first, heard) = match live {
-        Some(LiveBody { body, heard }) => (build_outbound(client).body(body), Some(heard)),
-        None => (build_outbound(client), None),
-    };
+    let mut first = build_outbound(client);
+    if let Some(live) = live {
+        first = first.body(live.body);
+    }
     let mut send_result = first.send().await;
     // A body that passed as it came cannot be sent again.
     let sent_again = heard.is_none()
@@ -6967,11 +6991,11 @@ async fn execute_streaming_http_exchange(
     };
     let UnansweredRequest {
         request: request_capture,
+        live: live_request,
         mut notes,
         original_request: original_request_capture,
         ..
     } = unanswered.answered();
-    let live_request = heard.map(|heard| (request_headers, heard));
     let request_capture = match &live_request {
         Some((headers, heard)) => capture_heard(headers, heard, state.config.body_preview_bytes),
         None => request_capture,
@@ -7455,7 +7479,9 @@ fn capture_streamed(
 
 fn capture_heard(headers: &HeaderMap, heard: &Heard, max_preview: usize) -> MessageRecord {
     let heard = heard.lock().unwrap_or_else(|error| error.into_inner());
-    capture_streamed(headers, &heard.0, heard.1, max_preview)
+    // An answer can come before the last of the upload.
+    let size = heard.promised.unwrap_or(heard.size);
+    capture_streamed(headers, &heard.first, size, max_preview)
 }
 
 impl StreamedRecordContext {
@@ -7897,6 +7923,7 @@ async fn execute_http_exchange_with_rules(
             host: sent_to.unwrap_or(&request.host).to_string(),
             path: path.clone(),
             request: request_capture.clone(),
+            live: None,
             notes: notes.clone(),
             original_request: original_request_capture.clone(),
             request_version: request_http_version,

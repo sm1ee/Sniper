@@ -597,6 +597,91 @@ async fn an_upload_over_the_limit_goes_to_the_site_as_it_comes() {
     }
 }
 
+/// Answers each request at once and reads on to its end.
+async fn answers_early(answer: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                read_head(&mut socket).await;
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+            });
+        }
+    });
+    address
+}
+
+// It had no body and said that the body had reached the site.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_over_the_limit_keeps_its_part_when_the_site_is_down() {
+    let proxy = Proxy::start("upload-site-down").await;
+    let site = closed().await;
+    let body = upload(OVER_THE_LIMIT);
+    let length = format!("Content-Length: {OVER_THE_LIMIT}");
+    let _client = send_upload(&proxy, &format!("POST http://{site}/down"), &length, &body).await;
+    let row = proxy.row("/down", |row| row.status.is_some()).await;
+    assert_eq!(row.status, Some(502));
+    assert_eq!(row.request.body_size, OVER_THE_LIMIT);
+    assert_eq!(row.request.body_bytes(), &body[..4096]);
+    assert!(!format!("{:?}", row.notes).contains("it went to the site"));
+}
+
+// The row had what had passed at the end of the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_is_answered_early_has_its_whole_size() {
+    let proxy = Proxy::start("upload-early-answer").await;
+    let site = answers_early("HTTP/1.1 413 Too Large\r\nContent-Length: 2\r\n\r\nno").await;
+    let part = upload(OVER_THE_LIMIT - 10_000);
+    let length = format!("Content-Length: {OVER_THE_LIMIT}");
+    let line = format!("POST http://{site}/early");
+    let mut client = send_upload(&proxy, &line, &length, &part).await;
+    assert!(read_head(&mut client).await.contains(" 413 "));
+    let answered = |row: &TransactionRecord| {
+        let response = row.response.as_ref();
+        response.is_some_and(|response| response.body_preview == "no")
+    };
+    let row = proxy.row("/early", answered).await;
+    assert_eq!(row.request.body_size, OVER_THE_LIMIT);
+}
+
+// The row had no body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_whose_client_leaves_is_no_failure_of_the_site() {
+    let proxy = Proxy::start("upload-client-left").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = listener.local_addr().unwrap();
+    let body = upload(OVER_THE_LIMIT);
+    let length = format!("Content-Length: {OVER_THE_LIMIT}");
+    // While it waits for the answer.
+    for size in [OVER_THE_LIMIT] {
+        let path = format!("/{size}");
+        let line = format!("POST http://{site}{path}");
+        let taken = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_head(&mut socket).await;
+            let mut taken = vec![0; size];
+            socket.read_exact(&mut taken).await.unwrap();
+            socket
+        };
+        let upload = send_upload(&proxy, &line, &length, &body[..size]);
+        let (client, _socket) = tokio::join!(upload, taken);
+        drop(client);
+        let row = proxy.row(&path, |_| true).await;
+        assert_eq!(row.status, None, "{:?}", row.notes);
+        assert_eq!(row.request.body_size, size);
+        assert_eq!(row.request.body_bytes(), &body[..4096]);
+        let left = |note: &String| note.starts_with("The client's connection ended before");
+        assert!(row.notes.iter().any(left), "{:?}", row.notes);
+    }
+    let logged = proxy.state.session().await.event_log.snapshot(None).await;
+    let failed = logged
+        .iter()
+        .any(|it| it.title == "Upstream request failed");
+    assert!(!failed, "{logged:?}");
+}
+
 // A small one never does: it is a page of Sniper's own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_large_upload_to_the_certificate_page_does_not_leave() {
