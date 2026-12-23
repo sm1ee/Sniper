@@ -3385,7 +3385,7 @@ impl TransactionStore {
                 Default::default();
             let mut omitted = std::collections::BTreeSet::new();
             let mut static_requests = 0;
-            let mut held = 0;
+            let (mut held, mut unread) = (0, 0);
             // ponytail: one read-locked pass over the history; read it in
             // chunks as the map does if exporting a huge session stalls capture.
             let file_generation = {
@@ -3448,9 +3448,11 @@ impl TransactionStore {
                         let mut row = parameter_row(&inner, index, session_id, generation, query);
                         // Unsaved bodies held for the read share its budget,
                         // so thousands of them cannot pile up in memory.
-                        held += row.body.as_ref().map_or(0, String::len);
+                        let size = row.body.as_ref().map_or(0, String::len);
+                        held += size;
                         if held > MAX_TOTAL_BODY_BYTES {
                             row.body = None;
+                            unread += usize::from(size > 0);
                         }
                         rows.push(row);
                     }
@@ -3472,6 +3474,7 @@ impl TransactionStore {
                             &mut budget,
                             &mut row,
                         );
+                        unread += usize::from(body.is_none());
                         tally.add_row(
                             row.query.as_deref(),
                             row.content_type.as_deref(),
@@ -3485,7 +3488,16 @@ impl TransactionStore {
                     (key, operation)
                 })
                 .collect();
-            document(&origin, &operations, omitted.len(), static_requests)
+            let mut document = document(&origin, &operations, omitted.len(), static_requests);
+            if unread > 0 {
+                let description = document["info"]["description"].as_str().unwrap_or("");
+                document["info"]["description"] = format!(
+                    "{description} {unread} requests with a body were not read (size limit), \
+                     so fields of their bodies can be missing."
+                )
+                .into();
+            }
+            document
         });
         task.await.ok()
     }
@@ -8345,6 +8357,61 @@ pub(crate) mod tests {
             );
             drop(store);
             fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn openapi_says_how_many_requests_it_did_not_read() {
+            use crate::service_map_parameters::{
+                MAX_BODY_BYTES, MAX_ROW_BYTES, MAX_TOTAL_BODY_BYTES,
+            };
+            async fn description(rows: &[TransactionRecord], saved: bool) -> String {
+                let (store, dir) = fixture_store(rows, saved).await;
+                let document = store
+                    .service_map_openapi(Uuid::new_v4(), "https://api.example.com")
+                    .await
+                    .unwrap();
+                drop(store);
+                fs::remove_dir_all(dir).unwrap();
+                document["info"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            }
+            let small = api_record(1, "POST", "/search", "q=a", 10);
+            assert!(!description(&[small.clone()], true)
+                .await
+                .contains("not read"));
+
+            // Two are over the row cap by their answers. The GET has no body.
+            let over = |sequence, method, form| {
+                api_record(sequence, method, "/search", form, MAX_ROW_BYTES + 1)
+            };
+            let rows = [
+                small,
+                over(2, "POST", "q=b"),
+                over(3, "POST", "q=c"),
+                over(4, "GET", ""),
+            ];
+            let text = description(&rows, true).await;
+            assert!(
+                text.contains(" 2 requests with a body were not read"),
+                "{text}"
+            );
+
+            // Bodies that are not saved yet share the budget of the export.
+            let body = "x".repeat(MAX_BODY_BYTES);
+            let fit = MAX_TOTAL_BODY_BYTES / MAX_BODY_BYTES;
+            let rows: Vec<_> = (0..fit + 3)
+                .map(|row| {
+                    let path = format!("/bulk/{}", (b'a' + (row / 20) as u8) as char);
+                    api_record(row as u64 + 1, "POST", &path, &body, 10)
+                })
+                .collect();
+            let text = description(&rows, false).await;
+            assert!(
+                text.contains(" 3 requests with a body were not read"),
+                "{text}"
+            );
         }
 
         #[tokio::test]
