@@ -319,6 +319,20 @@ impl Wire {
     /// Runs one of the fixed functions below on the element of a mark, and gives
     /// the text it returns.
     async fn run(&mut self, target: u64, function: &str, given: Value) -> Result<String, String> {
+        let answer = self.run_for(target, function, given, true).await?;
+        let text = answer["value"].as_str();
+        text.map(str::to_string)
+            .ok_or(format!("@{target} cannot be used."))
+    }
+
+    /// The same for one that can also return an element.
+    async fn run_for(
+        &mut self,
+        target: u64,
+        function: &str,
+        given: Value,
+        by_value: bool,
+    ) -> Result<Value, String> {
         let world = self.world().await?;
         let node = json!({ "backendNodeId": target, "executionContextId": world });
         let node = self.call("DOM.resolveNode", node).await;
@@ -328,12 +342,10 @@ impl Wire {
             "objectId": node["object"]["objectId"],
             "arguments": given.as_array().into_iter().flatten()
                 .map(|value| json!({ "value": value })).collect::<Vec<_>>(),
-            "returnByValue": true,
+            "returnByValue": by_value,
         });
-        let answer = self.call("Runtime.callFunctionOn", call).await?;
-        let text = answer["result"]["value"].as_str();
-        text.map(str::to_string)
-            .ok_or(format!("@{target} cannot be used."))
+        let mut answer = self.call("Runtime.callFunctionOn", call).await?;
+        Ok(answer["result"].take())
     }
 
     /// The middle of what is on the screen of an element.
@@ -356,11 +368,35 @@ impl Wire {
         Ok(frames.map(|(id, _)| id).collect())
     }
 
-    /// Refuses a click that something else would take.
-    async fn reaches(&mut self, target: u64, at: (f64, f64)) -> Result<(), String> {
-        let over = self.run(target, COVERED, json!([at.0, at.1])).await?;
-        if !over.is_empty() {
-            return Err(format!("@{target} is covered by {}.", tree::folded(&over)));
+    /// The element that takes a click for `target`, and where. A box that a site
+    /// draws itself lies hidden, or has no size, and its label takes the click.
+    async fn place(&mut self, target: u64) -> Result<(u64, (f64, f64)), String> {
+        let at = match self.point(target).await {
+            Ok(at) => self.reaches(target, target, at).await.map(|()| at),
+            Err(why) => Err(why),
+        };
+        let why = match at {
+            Ok(at) => return Ok((target, at)),
+            Err(why) if [SLOW, IN_A_FRAME].contains(&&*why) => return Err(why),
+            Err(why) => why,
+        };
+        let label = self.run_for(target, LABEL, json!([]), false).await?;
+        if label["objectId"].is_null() {
+            return Err(why);
+        }
+        let label = json!({ "objectId": label["objectId"] });
+        let label = self.call("DOM.describeNode", label).await?;
+        let label = label["node"]["backendNodeId"].as_u64().ok_or(&*why)?;
+        let at = self.point(label).await.map_err(|_| why)?;
+        self.reaches(target, label, at).await?;
+        Ok((label, at))
+    }
+
+    /// Refuses a click for `target` that `element` would not get.
+    async fn reaches(&mut self, target: u64, element: u64, at: (f64, f64)) -> Result<(), String> {
+        let why = self.run(element, COVERED, json!([at.0, at.1])).await?;
+        if !why.is_empty() {
+            return Err(format!("@{target} {}.", tree::folded(&why)));
         }
         // The browser itself sees into a closed shadow root too. It counts from
         // the top of the page, in whole numbers.
@@ -539,11 +575,10 @@ impl Driver<'_> {
                 wire.call("Page.reload", json!({})).await?;
             }
             Step::Click { target, .. } => {
-                let at = wire.point(*target).await?;
-                wire.reaches(*target, at).await?;
+                let (element, at) = wire.place(*target).await?;
                 wire.mouse("mouseMoved", at, json!({})).await?;
                 // What came up under the mouse would take the click.
-                wire.reaches(*target, at).await?;
+                wire.reaches(*target, element, at).await?;
                 let button = json!({ "button": "left", "clickCount": 1 });
                 wire.mouse("mousePressed", at, button.clone()).await?;
                 wire.mouse("mouseReleased", at, button).await?;
@@ -938,26 +973,41 @@ const STILL: &str = r#"new Promise((done) => {
   again();
 })"#;
 
-/// What a click at this place would reach instead of the element, "" if it
-/// reaches it. The place is in the page, so it is followed into the frames.
+/// Why a click at this place would not reach the element, "" if it does. The
+/// place is in the page, so it is followed into the frames.
 const COVERED: &str = r#"function (x, y) {
   const wanted = this.nodeType === 1 ? this : this.parentElement;
   const chain = [wanted];
   for (let frame; (frame = chain[0].ownerDocument.defaultView?.frameElement); ) chain.unshift(frame);
+  // What a web component was given is where its slot is.
   const holds = (outer, inner) => {
-    for (let at = inner; at; at = at.parentNode || at.host) if (at === outer) return true;
+    for (let at = inner; at; at = at.assignedSlot || at.parentNode || at.host) if (at === outer) return true;
     return false;
   };
+  const elsewhere = "is not where a click can reach it: use press with Enter or Space instead";
   let hit;
   for (const element of chain) {
-    hit = element.ownerDocument.elementFromPoint(x, y);
+    const page = element.ownerDocument;
+    hit = page.elementFromPoint(x, y);
     for (let inner; (inner = hit?.shadowRoot?.elementFromPoint(x, y)) && inner !== hit; ) hit = inner;
-    if (!hit) return "the edge of the window";
-    const page = hit === hit.ownerDocument.body || hit === hit.ownerDocument.documentElement;
-    const around = !page && holds(hit, element);
-    if (!holds(element, hit) && !around && hit.closest("label")?.control !== element) {
-      const says = hit.getAttribute("aria-label") || (page ? "" : hit.innerText) || hit.id || "";
-      return hit.tagName.toLowerCase() + (says ? " “" + says.trim().slice(0, 100) + "”" : "");
+    if (!hit) return elsewhere;
+    // A label takes a click for its box, but not one on a link that is in it.
+    const taker = hit.closest("label,a,button,input,select,textarea");
+    if (holds(element, hit)) {
+      if (element.tagName === "LABEL" && ![element, element.control].includes(taker)) return elsewhere;
+    } else if (taker?.tagName !== "LABEL" || taker.control !== element) {
+      if (holds(hit, element)) {
+        // What is around it has the click, unless the element lets it through or is
+        // in a closed part of that one.
+        let at = element;
+        while (at && at !== hit) at = at.getRootNode().host;
+        const lets = page.defaultView.getComputedStyle(element).pointerEvents === "none";
+        if (!at && !lets) return elsewhere;
+      } else {
+        const whole = hit === page.body || hit === page.documentElement;
+        const says = hit.getAttribute("aria-label") || (whole ? "" : hit.innerText) || hit.id || "";
+        return "is covered by " + hit.tagName.toLowerCase() + (says ? " “" + says.trim().slice(0, 100) + "”" : "");
+      }
     }
     const box = element.getBoundingClientRect();
     x -= box.left + element.clientLeft;
@@ -965,7 +1015,12 @@ const COVERED: &str = r#"function (x, y) {
   }
   // It is in the element, and has the click for itself.
   const shut = hit.tagName === "EMBED" || (hit.contentWindow && !hit.contentDocument);
-  return shut ? "a frame of another site" : "";
+  return shut ? "is covered by a frame of another site" : "";
+}"#;
+
+/// The label of a box that is on or off.
+const LABEL: &str = r#"function () {
+  return ["checkbox", "radio"].includes(this.type) ? this.labels[0] : null;
 }"#;
 
 /// What has the keys. A frame of another site does not say what in it has them.
@@ -1290,22 +1345,33 @@ mod tests {
     #[tokio::test]
     async fn what_lies_over_a_target_is_named_and_not_clicked() {
         let (shop, mut drive) = (shop().await, Drive::default());
-        shop.with(|browser| browser.covered = "div “We use\n cookies”");
+        shop.with(|browser| browser.covered = "is covered by div “We use\n cookies”");
         round(&shop, &mut drive, &[]).await.unwrap();
         let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
         let why = "@21 is covered by div “We use cookies”.";
         assert_eq!(outcome.failed.as_deref(), Some(why));
         assert!(shop.asked("Input.dispatchMouseEvent").is_empty());
+        // A box that a site draws itself lies hidden, and its label has the click.
+        shop.with(|browser| browser.label = true);
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(shop.asked("Input.dispatchMouseEvent").len(), 3);
     }
 
     /// Runs one of the functions above on an element that is made up in `made`,
     /// which names it `it`. None where this machine has no node.
     fn played(function: &str, made: &str) -> Option<String> {
         let script = format!(
-            "const page = (hit) => ({{ body: {{}}, documentElement: {{}},
-               defaultView: {{ frameElement: null }}, elementFromPoint: () => hit }});
+            "const page = (hit) => ({{ body: {{}}, documentElement: {{}}, elementFromPoint: () => hit,
+               defaultView: {{ frameElement: null,
+                 getComputedStyle: (it) => ({{ pointerEvents: it.lets ? 'none' : 'auto' }}) }} }});
              const node = (tagName, more = {{}}) => ({{ nodeType: 1, tagName, id: '', innerText: '',
-               getAttribute: () => null, closest: () => null,
+               getAttribute: () => null, getRootNode: () => ({{}}),
+               closest(names) {{
+                 for (let at = this; at; at = at.parentNode)
+                   if (names.split(',').includes(at.tagName.toLowerCase())) return at;
+                 return null;
+               }},
                getBoundingClientRect: () => ({{ left: 0, top: 0 }}), clientLeft: 0, clientTop: 0,
                ...more }});
              {made};
@@ -1325,7 +1391,7 @@ mod tests {
         for (frame, why) in [
             (
                 "{ contentWindow: {}, contentDocument: null }",
-                "a frame of another site",
+                "is covered by a frame of another site",
             ),
             ("{ contentWindow: {}, contentDocument: {} }", ""),
         ] {
@@ -1337,6 +1403,62 @@ mod tests {
                 return;
             };
             assert_eq!(said, why);
+        }
+    }
+
+    #[test]
+    fn a_click_counts_only_where_the_element_gets_it() {
+        let reach = "is not where a click can reach it: use press with Enter or Space instead";
+        let box_in = |parent: &str| {
+            format!("const row = node('DIV'); const it = node('INPUT', {{ parentNode: {parent} }})")
+        };
+        for (made, hit, why) in [
+            // A box that is hidden beside its label: the row has the click.
+            (box_in("row"), "row", reach),
+            // It takes no click itself, or is in a part that is closed.
+            (box_in("row") + "; it.lets = true", "row", ""),
+            (
+                box_in("{ host: row }") + "; it.getRootNode = () => it.parentNode",
+                "row",
+                "",
+            ),
+            // What a web component was given is in its button.
+            (
+                "const it = node('BUTTON'); const slot = node('SLOT', { parentNode: it });
+                 const host = node('MY-BUTTON');
+                 const span = node('SPAN', { assignedSlot: slot, parentNode: host })"
+                    .to_string(),
+                "span",
+                "",
+            ),
+            // A label has the click for its box.
+            (
+                "const it = node('INPUT'); const label = node('LABEL', { control: it });
+                 const span = node('SPAN', { parentNode: label })"
+                    .to_string(),
+                "span",
+                "",
+            ),
+            // One on a link in the label is for the link.
+            (
+                "const it = node('LABEL', { control: {} }); const a = node('A', { parentNode: it })"
+                    .to_string(),
+                "a",
+                reach,
+            ),
+            (
+                "const it = node('INPUT'); const label = node('LABEL', { control: it });
+                 const a = node('A', { parentNode: label, id: 'terms' })"
+                    .to_string(),
+                "a",
+                "is covered by a “terms”",
+            ),
+        ] {
+            let made = format!("{made}; it.ownerDocument = {hit}.ownerDocument = page({hit})");
+            let Some(said) = played(COVERED, &made) else {
+                return;
+            };
+            assert_eq!(said, why, "{made}");
         }
     }
 

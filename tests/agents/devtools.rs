@@ -36,8 +36,10 @@ pub struct Browser {
     pub nodes: Vec<Value>,
     pub snapshot: Value,
     pub click: Option<Brings>,
-    /// What lies over an element.
+    /// Why a click does not reach an element.
     pub covered: &'static str,
+    /// Whether the element has a label, which a click does reach.
+    pub label: bool,
     /// The frame that stands where the mouse is, and the one that comes up there
     /// once the mouse does.
     pub frame_at: Option<&'static str>,
@@ -226,15 +228,22 @@ impl Browser {
                 [10, 20, 110, 20, 110, 60, 10, 60],
             ] }),
             "Page.createIsolatedWorld" => json!({ "executionContextId": 5 }),
-            "DOM.resolveNode" => json!({ "object": { "objectId": "node" } }),
+            "DOM.resolveNode" => json!({ "object": {
+                "objectId": if params["backendNodeId"] == 30 { "label" } else { "node" },
+            } }),
             "DOM.getNodeForLocation" => json!({ "backendNodeId": 21, "frameId": "main" }),
             "DOM.describeNode" => json!({ "node": match params["objectId"].as_str() {
                 Some("focused") => self.focused.clone().unwrap(),
+                Some("label") => json!({ "nodeName": "LABEL", "backendNodeId": 30 }),
                 _ => json!({ "nodeName": "IFRAME", "frameId": self.frame_at }),
             } }),
             "Runtime.callFunctionOn" => {
                 let function = params["functionDeclaration"].as_str().unwrap();
+                if function.contains("this.labels") && self.label {
+                    return (json!({ "result": { "objectId": "label" } }), None);
+                }
                 let answer = match function.contains("elementFromPoint") {
+                    true if params["objectId"] == "label" => "",
                     true => self.covered,
                     false if function.contains("selectAllChildren") => "type",
                     false => "",
