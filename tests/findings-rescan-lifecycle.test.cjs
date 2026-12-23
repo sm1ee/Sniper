@@ -71,6 +71,7 @@ function fixture() {
     BUILTIN_FINDING_CATEGORIES: new Set(["header"]), BUILTIN_RULE_LABELS: { header: "Headers" },
     document: { getElementById: () => null, createElement() { assert.fail("Unexpected category creation"); } },
     console: { error: (...args) => errors.push(args) }, showToast: (...args) => toasts.push(args),
+    workspaceStateGeneration: 0, showConfirmDialog: (_message, onConfirm) => onConfirm(),
     getCMView: () => null, clearSearchHighlights() {}, isInScopeHost: host => host === "example.com", formatTimestamp: value => value,
     renderFindingDescription(item) { els.findingsDetailDesc.textContent = item.detail; },
     buildFindingsRawMessage: (record, side) => `${record.label} ${side}`,
@@ -154,8 +155,9 @@ async function replace(f, transition) {
     f.state.activeSession = { id: "session-a" }; f.c.resetFindingsUiState();
   } else if (transition === "same-session reset") f.c.resetFindingsUiState();
   else {
-    const clearing = f.click("findingsClearButton");
-    f.requests.at(-1).resolve(response({})); await clearing;
+    f.click("findingsClearButton");
+    f.requests.at(-1).resolve(response({ count: 1, beyond_rescan: 0 })); await tick();
+    f.requests.at(-1).resolve(response({})); await f.works.at(-1);
   }
   f.prime("newest"); await f.loadDetail("newest");
 }

@@ -532,6 +532,16 @@ impl ScannerStore {
         (entries.len(), self.revision.load(Ordering::Relaxed))
     }
 
+    /// The request of each finding that a rescan makes again from that request.
+    pub async fn rescannable_requests(&self) -> Vec<Uuid> {
+        let entries = self.entries.read().await;
+        entries
+            .iter()
+            .filter(|finding| !finding.outlives_rescan())
+            .map(|finding| finding.record_id)
+            .collect()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<FindingSummary> {
         self.events.subscribe()
     }

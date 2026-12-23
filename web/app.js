@@ -15129,17 +15129,44 @@ function bindFindingsEvents() {
     });
   }
   if (els.findingsClearButton) {
-    onClickWithProgress(els.findingsClearButton, async () => {
+    // Not a button that waits: one that is off cannot take the focus back.
+    els.findingsClearButton.addEventListener("click", async () => {
       const sessionId = currentSessionId();
-      try {
-        const response = await fetch(sessionWritePath("/api/findings/clear", sessionId), { method: "POST" });
-        await requireOkResponse(response, "Failed to clear findings.");
-        if (sessionId !== currentSessionId()) return;
-        resetFindingsUiState();
-      } catch (error) {
-        console.error(error);
-        showToast(error?.message || "Failed to clear findings.", "error");
-      }
+      const workspaceGeneration = workspaceStateGeneration;
+      const ownsWorkspace = () => sessionId === currentSessionId()
+        && workspaceGeneration === workspaceStateGeneration;
+      // What Active Scan or the agent found, and what came from a request that was
+      // cleared, is gone for good: Rescan reads captured requests alone.
+      const counts = await fetch(sessionQueryPath("/api/findings/count", sessionId))
+        .then((response) => (response.ok ? response.json() : null)).catch(() => null);
+      if (!ownsWorkspace()) return;
+      const lost = counts?.beyond_rescan;
+      // A row can stand for many findings.
+      const all = counts?.count > 1 ? `all ${counts.count.toLocaleString()} findings` : "every finding";
+      const consequence = lost == null ? "This cannot be undone."
+        : !lost ? "Rescan can find them again."
+          : `Rescan does not bring ${lost < counts.count ? `back ${lost.toLocaleString()} of them` : "them back"}.`;
+      showConfirmDialog(
+        `Remove ${all} in session "${state.activeSession?.name || sessionId}"?\n${consequence}`,
+        () => {
+          if (!ownsWorkspace()) {
+            showToast("Findings were not cleared because the session changed.", "error");
+            return;
+          }
+          return withButtonProgress(els.findingsClearButton, async () => {
+            try {
+              const response = await fetch(sessionWritePath("/api/findings/clear", sessionId), { method: "POST" });
+              await requireOkResponse(response, "Failed to clear findings.");
+              if (sessionId !== currentSessionId()) return;
+              resetFindingsUiState();
+            } catch (error) {
+              console.error(error);
+              showToast(error?.message || "Failed to clear findings.", "error");
+            }
+          });
+        },
+        { title: "Clear findings", confirmLabel: "Clear" },
+      );
     });
   }
 

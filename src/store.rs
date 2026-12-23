@@ -3595,6 +3595,11 @@ impl TransactionStore {
         self.inner.read().await.index_of(&id).is_some()
     }
 
+    pub async fn count_held(&self, ids: &[Uuid]) -> usize {
+        let inner = self.inner.read().await;
+        ids.iter().filter(|id| inner.index_of(id).is_some()).count()
+    }
+
     pub async fn get(&self, id: Uuid) -> Option<TransactionRecord> {
         let inner = self.inner.read().await;
         let index = inner.index_of(&id)?;

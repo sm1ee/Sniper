@@ -5205,6 +5205,8 @@ struct FindingsQuery {
 struct FindingsCountResponse {
     count: usize,
     revision: u64,
+    /// How many of them a rescan does not find again: Clear says so.
+    beyond_rescan: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5305,7 +5307,14 @@ async fn count_findings(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let (count, revision) = session.scanner.count_and_revision().await;
-    Json(FindingsCountResponse { count, revision }).into_response()
+    let requests = session.scanner.rescannable_requests().await;
+    let beyond_rescan = count.saturating_sub(session.store.count_held(&requests).await);
+    Json(FindingsCountResponse {
+        count,
+        revision,
+        beyond_rescan,
+    })
+    .into_response()
 }
 
 async fn get_finding(
@@ -24485,6 +24494,60 @@ mod tests {
         let fresh = serde_json::json!({ "rules": [a, b, c], "expected_rules": [[a], [a, b]] });
         assert_eq!(save(fresh).await, StatusCode::OK);
         assert_eq!(searches().await, ["a", "b", "c"]);
+
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn the_findings_count_says_what_a_rescan_cannot_find_again() {
+        let (state, path) = test_state("findings-beyond-rescan");
+        let session = state.session().await;
+        let record = TransactionRecord::http(
+            Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "example.com".into(),
+            "/".into(),
+            Some(200),
+            1,
+            MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096),
+            None,
+            vec![],
+            None,
+            None,
+        );
+        let held = record.id;
+        session.store.insert(record).await;
+        let finding = |rule_id: &str, record_id| ScannerFinding {
+            id: Uuid::new_v4(),
+            record_id,
+            found_at: Utc::now(),
+            rule_id: rule_id.into(),
+            severity: Severity::Low,
+            category: "header".into(),
+            title: format!("{rule_id} {record_id}"),
+            detail: String::new(),
+            evidence: String::new(),
+            scheme: "https".into(),
+            host: "example.com".into(),
+            path: "/".into(),
+            location: None,
+        };
+        session
+            .scanner
+            .replace_all(vec![
+                finding("", held),
+                finding("", Uuid::new_v4()),
+                finding("agent:codex", held),
+                finding("nuclei:toy", held),
+            ])
+            .await;
+        let query = Query(super::SessionScopedQuery { session_id: None });
+        let count: serde_json::Value =
+            response_json(super::count_findings(State(state.clone()), query).await).await;
+        assert_eq!(count["count"], 4);
+        // The request that was cleared, the agent's and Active Scan's.
+        assert_eq!(count["beyond_rescan"], 3);
 
         let _ = std::fs::remove_dir_all(path);
     }
