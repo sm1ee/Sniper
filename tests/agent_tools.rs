@@ -639,6 +639,97 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
     );
 }
 
+// An object has a name once, and a request can have a header twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_header_can_be_there_more_than_once() {
+    let fixture = Fixture::start().await;
+    let other = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+    let headers = json!([
+        { "name": "Host", "value": fixture.shop },
+        { "name": "Cookie", "value": format!("session={SESSION}") },
+        { "name": "Cookie", "value": format!("other={other}") },
+        { "name": "X-Forwarded-For", "value": "192.0.2.1" },
+        { "name": "X-Forwarded-For", "value": "192.0.2.2" },
+        { "name": "Accept", "value": "*/*" },
+    ]);
+    fixture.capture_with("/orders/1", headers).await;
+    let (tools, _messages) = fixture.agent();
+    let head = |text: &Value| -> Vec<String> {
+        let lines = text.as_str().unwrap().lines().skip(2);
+        lines.map(|line| line.to_ascii_lowercase()).collect()
+    };
+    let cookies = [
+        format!("cookie: session={SESSION}"),
+        format!("cookie: other={other}"),
+    ];
+
+    // What it does not name stays, each at its place.
+    let open = json!({ "from": 1, "headers": { "Accept": "text/html" } });
+    tools.call("replay_open", open).await.unwrap();
+    let text = head(&fixture.tab(1).await["request_text"]);
+    let was = [
+        &*cookies[0],
+        &*cookies[1],
+        "x-forwarded-for: 192.0.2.1",
+        "x-forwarded-for: 192.0.2.2",
+        "accept: text/html",
+    ];
+    assert_eq!(text, was);
+
+    // A list is the header as many times, with the values it does not see.
+    let headers = json!({
+        "x-forwarded-for": ["127.0.0.1", "10.0.0.1", "10.0.0.2"],
+        "Cookie": [format!("session={HIDDEN} 1]"), format!("other={HIDDEN} 2]"), "third=3"],
+        "X-New": ["a", "b"],
+        "Accept": [],
+    });
+    let changed = tools.call("replay_open", json!({ "tab": 1, "headers": headers }));
+    let changed = changed.await.unwrap();
+    assert!(!changed.contains(SESSION) && !changed.contains(other));
+    let text = head(&fixture.tab(1).await["request_text"]);
+    let now = [
+        &*cookies[0],
+        &*cookies[1],
+        "cookie: third=3",
+        "x-forwarded-for: 127.0.0.1",
+        "x-forwarded-for: 10.0.0.1",
+        "x-forwarded-for: 10.0.0.2",
+        "x-new: a",
+        "x-new: b",
+    ];
+    assert_eq!(text, now);
+
+    // One text is the header once, and null is none of it.
+    let headers = json!({ "X-Forwarded-For": "192.0.2.9", "x-new": null });
+    let change = json!({ "tab": 1, "headers": headers });
+    tools.call("replay_open", change).await.unwrap();
+    let text = head(&fixture.tab(1).await["request_text"]);
+    let now = [
+        &*cookies[0],
+        &*cookies[1],
+        "cookie: third=3",
+        "x-forwarded-for: 192.0.2.9",
+    ];
+    assert_eq!(text, now);
+
+    // A step of a sequence takes them the same way.
+    let steps = json!([{ "request": 1, "headers": { "X-Forwarded-For": ["a", "b", "c"] } }]);
+    let save = json!({ "name": "Orders", "steps": steps });
+    tools.call("sequence_save", save).await.unwrap();
+    let all = fixture.get("/api/sequences").await;
+    let headers = all[0]["steps"][0]["request"]["headers"].as_array().unwrap();
+    let theirs = headers.iter().filter(|header| {
+        let name = header["name"].as_str().unwrap();
+        name.eq_ignore_ascii_case("x-forwarded-for")
+    });
+    let theirs: Vec<_> = theirs.map(|header| &header["value"]).collect();
+    assert_eq!(theirs, ["a", "b", "c"]);
+
+    let wrong = json!({ "tab": 1, "headers": { "X-New": 1 } });
+    let wrong = tools.call("replay_open", wrong).await.unwrap_err();
+    assert!(wrong.contains("a text, a list of texts or null"), "{wrong}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_leaves_when_the_person_lets_it() {
     let fixture = Fixture::start().await;

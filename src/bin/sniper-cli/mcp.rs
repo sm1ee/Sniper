@@ -208,8 +208,9 @@ fn tool_list() -> Vec<Value> {
                 "method": text("Such as POST."),
                 "headers": {
                     "type": "object",
-                    "additionalProperties": { "type": ["string", "null"] },
-                    "description": "Headers to set. null removes one. Where you want a hidden value back, write what stands for it.",
+                    "additionalProperties": { "type": ["string", "array", "null"], "items": { "type": "string" } },
+                    "description": "Headers to set. A text sets the header once, a list as many times as it has texts, and null removes it. \
+                        Where you want a hidden value back, write what stands for it.",
                 },
                 "body": text("The new body. Content-Length follows it."),
                 "sign_in_from": number("Use the cookies and sign-in headers of this captured request instead."),
@@ -421,9 +422,17 @@ struct ReplayOpen {
     url: Option<String>,
     method: Option<String>,
     #[serde(default)]
-    headers: BTreeMap<String, Option<String>>,
+    headers: BTreeMap<String, Option<HeaderTexts>>,
     body: Option<String>,
     sign_in_from: Option<u64>,
+}
+
+/// What the agent writes for one header: a request can have it several times.
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "a header is a text, a list of texts or null")]
+enum HeaderTexts {
+    One(String),
+    Each(Vec<String>),
 }
 
 #[derive(Deserialize)]
@@ -1455,21 +1464,20 @@ fn change(
     sign_in: Option<&TransactionRecord>,
     stand_in: &dyn Fn(&str) -> String,
 ) -> Result<()> {
-    let named = |headers: &mut Vec<HeaderRecord>, name: &str, value: String| {
-        let mut first = true;
+    let named = |headers: &mut Vec<HeaderRecord>, name: &str, values: Vec<String>| {
+        let is_it = |header: &HeaderRecord| header.name.eq_ignore_ascii_case(name);
+        let mut values = values.into_iter();
         headers.retain_mut(|header| {
-            if !header.name.eq_ignore_ascii_case(name) {
-                return true;
-            }
-            header.value.clone_from(&value);
-            std::mem::take(&mut first)
+            !is_it(header) || values.next().map(|value| header.value = value).is_some()
         });
-        if first {
-            headers.push(HeaderRecord {
-                name: name.to_string(),
-                value,
-            });
-        }
+        // More than there were go behind the last of them.
+        let end = headers.iter().rposition(is_it);
+        let end = end.map_or(headers.len(), |at| at + 1);
+        let more = values.map(|value| HeaderRecord {
+            name: name.to_string(),
+            value,
+        });
+        headers.splice(end..end, more);
     };
     if let Some(method) = &open.method {
         request.method = method.trim().to_string();
@@ -1483,7 +1491,7 @@ fn change(
             let line = format!("GET {url} HTTP/1.1");
             let to = parse_editable_raw_request_with_version(&line, None)?.request;
             if !to.host.eq_ignore_ascii_case(&request.host) {
-                named(&mut request.headers, "Host", to.host.clone());
+                named(&mut request.headers, "Host", vec![to.host.clone()]);
             }
             request.scheme = to.scheme;
             request.host = to.host;
@@ -1509,7 +1517,7 @@ fn change(
         request.preview_truncated = false;
         if !body.is_empty() {
             let length = body.len().to_string();
-            named(&mut request.headers, "Content-Length", length);
+            named(&mut request.headers, "Content-Length", vec![length]);
         }
     }
     if let Some(from) = sign_in {
@@ -1520,16 +1528,17 @@ fn change(
             .extend(theirs.filter(|header| signs_in(&header.name)).cloned());
     }
     let had = request.headers.clone();
-    for (name, value) in &open.headers {
-        match value {
-            Some(value) => {
-                let value = restored(name, value, &had, stand_in)?;
-                named(&mut request.headers, name.trim(), value);
-            }
-            None => request
-                .headers
-                .retain(|header| !header.name.eq_ignore_ascii_case(name.trim())),
-        }
+    for (name, texts) in &open.headers {
+        let texts = match texts {
+            None => &[],
+            Some(HeaderTexts::One(text)) => std::slice::from_ref(text),
+            Some(HeaderTexts::Each(texts)) => texts.as_slice(),
+        };
+        let texts = texts
+            .iter()
+            .map(|text| restored(name, text, &had, stand_in))
+            .collect::<Result<_>>()?;
+        named(&mut request.headers, name.trim(), texts);
     }
     Ok(())
 }

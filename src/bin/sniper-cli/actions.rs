@@ -169,7 +169,7 @@ struct StepSave {
     url: Option<String>,
     method: Option<String>,
     #[serde(default)]
-    headers: BTreeMap<String, Option<String>>,
+    headers: BTreeMap<String, Option<HeaderTexts>>,
     body: Option<String>,
     extract: Option<Vec<Extract>>,
 }
@@ -261,8 +261,8 @@ pub(super) fn tool_list() -> Vec<Value> {
                             "method": text("Such as POST."),
                             "headers": {
                                 "type": "object",
-                                "additionalProperties": { "type": ["string", "null"] },
-                                "description": "Headers to set, {{name}} included. null removes one.",
+                                "additionalProperties": { "type": ["string", "array", "null"], "items": { "type": "string" } },
+                                "description": "Headers to set, {{name}} included. A text sets the header once, a list as many times as it has texts, and null removes it.",
                             },
                             "body": text("The new body, {{name}} included."),
                             "extract": {
