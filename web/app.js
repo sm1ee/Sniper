@@ -37399,6 +37399,59 @@ document.querySelectorAll("kbd[data-shortcut]").forEach((kbd) => {
   kbd.textContent = formatShortcut(kbd.dataset.shortcut);
 });
 
+// The desktop app shows no title, so a button that is only a glyph says its name
+// here, in the Map's popup. Once one is out, the next comes with the pointer, as
+// in any Mac app. The title is off the button until then: a browser shows its own.
+function bindButtonNames() {
+  let popup = null, timer = null, over = null, name = "", left = 0;
+  const hide = () => {
+    clearTimeout(timer);
+    if (over && !over.title) over.title = name;
+    if (popup) popup.hidden = true;
+  };
+  const leave = () => {
+    left = popup && !popup.hidden ? Date.now() : 0;
+    hide();
+    over = null;
+  };
+  const show = () => {
+    if (!over?.isConnected || [...document.querySelectorAll(".context-menu")].some((menu) => menu.getClientRects().length)) return;
+    if (!popup) {
+      popup = document.createElement("div");
+      popup.className = "service-map-more button-name";
+      // The button has the name already, for who does not see this.
+      popup.setAttribute("aria-hidden", "true");
+      document.body.appendChild(popup);
+    }
+    popup.textContent = name;
+    popup.style.left = popup.style.top = "0px";
+    popup.hidden = false;
+    const { clientWidth: width, clientHeight: height } = document.documentElement;
+    const at = window.SniperServiceMap.morePopupPlacement(over.getBoundingClientRect(), { width: popup.offsetWidth, height: popup.offsetHeight }, { width, height });
+    popup.style.left = `${at.left}px`;
+    popup.style.top = `${at.top}px`;
+  };
+  const come = (event) => {
+    const button = event.target.closest?.("button[title], summary[title]");
+    // A pressed one stays quiet until the pointer has left it.
+    if (!button || button === over) return;
+    if (over) leave();
+    if (!button.title || /[\p{L}\p{N}]/u.test(button.textContent)) return;
+    over = button;
+    name = button.title;
+    button.title = "";
+    if (Date.now() - left < 300) show();
+    else timer = setTimeout(show, 500);
+  };
+  const go = (event) => { if (over && !over.contains(event.relatedTarget)) leave(); };
+  document.addEventListener("pointerover", (event) => { if (event.pointerType === "mouse") come(event); });
+  document.addEventListener("pointerout", go);
+  document.addEventListener("focusin", (event) => { if (event.target.matches?.(":focus-visible")) come(event); });
+  document.addEventListener("focusout", go);
+  for (const kind of ["pointerdown", "keydown", "scroll"]) document.addEventListener(kind, hide, true);
+}
+bindButtonNames();
+
 // ↑/↓ walk the menu that is open; the list behind it took them before. The
 // menus a button opens have keys of their own.
 function onOpenMenuKeydown(event) {
