@@ -2494,11 +2494,11 @@ impl SessionRegistry {
         candidates.sort_by_key(|(not_active, ..)| *not_active);
         let mut refused = None;
         for (_, id, name) in candidates {
-            match this
-                .touch_active_session(id)
-                .and_then(|metadata| this.load_context(metadata.id))
-            {
+            match this.load_context(id) {
                 Ok(context) => {
+                    // Not before it is open: a start that opens none must not
+                    // leave another session active than the one it found.
+                    context.replace_metadata(this.touch_active_session(id)?);
                     if let Some((name, error)) = refused {
                         context.event_log.push_at_load(EventLogEntry::new(
                             EventLevel::Error,
@@ -9203,6 +9203,56 @@ mod tests {
         let events = active.event_log.list(None).await;
         assert_eq!(events[0].title, "A session did not open");
         assert!(events[0].message.contains("ambiguous transaction recovery"));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Each session that was tried became the active one, so a start that opened
+    // none left the oldest active, and the next one recorded into it.
+    #[tokio::test]
+    async fn a_start_that_opens_no_session_leaves_the_registry_as_it_was() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-none-opens-{}", Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let older = registry.create_session(Some("Older".into())).unwrap();
+        let newer = registry.create_session(Some("Newer".into())).unwrap();
+        registry.activate_session(newer.id).unwrap();
+        registry.activate_session(active.id()).unwrap();
+        let mut full = Vec::new();
+        for id in [older.id, newer.id, active.id()] {
+            let session = registry.load_context(id).unwrap();
+            session.store.insert(deletion_test_record(1)).await;
+            full.push(session.storage_dir().join("transactions.ndjson"));
+        }
+        let active_id = active.id();
+        drop((registry, active));
+        let opened = || {
+            let bytes = std::fs::read(
+                data_dir
+                    .join(super::SESSIONS_DIR)
+                    .join(super::REGISTRY_FILE),
+            );
+            let registry: super::SessionRegistrySnapshot =
+                serde_json::from_slice(&bytes.unwrap()).unwrap();
+            let sessions = registry.sessions.iter();
+            let opened: Vec<_> = sessions
+                .map(|item| (item.id, item.last_opened_at))
+                .collect();
+            (registry.active_session_id, opened)
+        };
+        let before = opened();
+        let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+        full_disks().extend(full.clone());
+
+        let refused = SessionRegistry::load_or_create(&data_dir, 32, 32);
+        full_disks().retain(|path| !full.contains(path));
+
+        assert!(format!("{:#}", refused.err().unwrap()).contains("free disk space"));
+        assert_eq!(opened(), before);
+        let (_, now) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        assert_eq!(now.id(), active_id);
+        // The next save writes what the session holds over the registry's.
+        let held = now.metadata.read().unwrap().last_opened_at;
+        assert!(opened().1.contains(&(active_id, held)) && !before.1.contains(&(active_id, held)));
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
