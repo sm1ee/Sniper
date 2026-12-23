@@ -4589,19 +4589,7 @@ async fn forward_http_request(
                         let body = Bytes::from(edited.body_bytes());
                         let status = StatusCode::from_u16(edited.status)
                             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                        // Keep what the server actually sent before overwriting
-                        // it, so the history view has an original to show against
-                        // the edit and passive scans read the upstream status.
-                        if record.original_response.is_none() {
-                            record.original_response = record.response.clone();
-                        }
-                        // Its status too, when the edit changes it: the scan
-                        // judges the server by what is kept here.
-                        if record.original_status.is_none()
-                            && record.status != Some(status.as_u16())
-                        {
-                            record.original_status = record.status;
-                        }
+                        keep_server_answer(&mut record, status);
                         record.status = Some(status.as_u16());
                         record.response = Some(MessageRecord::from_headers_and_body(
                             &headers,
@@ -4623,6 +4611,7 @@ async fn forward_http_request(
                         &state,
                         &response_method,
                     );
+                    keep_server_answer(&mut record, StatusCode::BAD_GATEWAY);
                     record.status = Some(StatusCode::BAD_GATEWAY.as_u16());
                     record.response = Some(response_capture);
                     record = record.with_response_http_version(Version::HTTP_11);
@@ -4636,6 +4625,20 @@ async fn forward_http_request(
 
     store_record_and_scan(&state, &session, record).await;
     client_response
+}
+
+/// Keeps what the server actually sent before an edit or a drop of the held
+/// response overwrites it, so the history view has an original to show and
+/// passive scans read the upstream status.
+fn keep_server_answer(record: &mut TransactionRecord, shown: StatusCode) {
+    if record.original_response.is_none() {
+        record.original_response = record.response.clone();
+    }
+    // Its status too, when it changes: the scan judges the server by what is
+    // kept here.
+    if record.original_status.is_none() && record.status != Some(shown.as_u16()) {
+        record.original_status = record.status;
+    }
 }
 
 async fn forward_websocket_request(

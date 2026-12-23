@@ -603,6 +603,13 @@ async fn response_intercept_drop_records_synthetic_response_version() {
                     .notes
                     .iter()
                     .any(|note| note.contains("Response dropped in intercept")));
+                // The client got Sniper's 502, but the server had answered.
+                assert_eq!(record.original_status, Some(200));
+                let original = record
+                    .original_response
+                    .as_ref()
+                    .expect("the server's answer should be kept");
+                assert_eq!(original.body_preview, "ok");
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
