@@ -163,7 +163,7 @@ impl Agents {
         pictures: Vec<Vec<u8>>,
         last: Choice,
         place: Place,
-    ) -> Result<(), String> {
+    ) -> Result<Uuid, String> {
         if pictures.is_empty() {
             return self.message(session, message, last, place);
         }

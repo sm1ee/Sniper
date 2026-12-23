@@ -860,7 +860,7 @@ async fn of_a_session(
 }
 
 /// The answer to a call no line here is about.
-const NOT_FOR_THE_AGENT: &str = "The agent cannot do this. The person can, in the app.";
+pub const NOT_FOR_THE_AGENT: &str = "The agent cannot do this. The person can, in the app.";
 
 /// What a round in the browser does, and the browser for it.
 pub async fn in_the_browser(

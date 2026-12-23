@@ -195,6 +195,8 @@ pub struct Place {
 #[derive(Default)]
 pub struct Message {
     pub text: String,
+    /// The agent outside Sniper that wrote it in their place.
+    pub from: Option<String>,
     pub about: Option<About>,
     /// The person's language, where the words are a button's.
     pub language: Option<String>,
@@ -207,6 +209,8 @@ pub struct Message {
 pub struct Turn {
     id: Uuid,
     text: String,
+    /// Whether the person wrote it themselves.
+    theirs: bool,
     model: Option<String>,
     effort: Option<String>,
     access: Option<String>,
@@ -523,6 +527,7 @@ impl Programs {
         Turn {
             id: Uuid::new_v4(),
             text,
+            theirs: true,
             model,
             effort: effort.or(own_effort),
             access,
@@ -600,6 +605,9 @@ impl Talk {
         std::fs::create_dir_all(folder).map_err(failed)?;
         let mut child = command(program, environment, folder)
             .args(dialect.args())
+            // No run has this name, so a `sniper-cli` that the program starts
+            // by itself is refused. With the run's own it is held to the run.
+            .env(TOKEN_ENV, "none")
             .envs(dialect.vars())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1627,8 +1635,11 @@ impl Dialect for Acp {
             .filter_map(|(category, value)| Some((category, value?)))
             .collect();
         // Both programs take a message that starts with a slash for a command
-        // of their own.
-        let text = format!("The person writes:\n\n{}", turn.text);
+        // of their own. One of another agent starts with who that is.
+        let text = match turn.theirs {
+            true => format!("The person writes:\n\n{}", turn.text),
+            false => turn.text,
+        };
         let text = match self.kind {
             Kind::Omp => without_mentions(&text),
             _ => text,
@@ -2041,7 +2052,12 @@ impl Conversation {
         for item in self.items.iter().rev() {
             let so_far = names.len();
             let line = match &item.what {
-                What::You { text, pictures, .. } => {
+                What::You {
+                    text,
+                    from,
+                    pictures,
+                    ..
+                } => {
                     let mut line = text.clone();
                     for id in pictures.iter().rev() {
                         let given = names.len() < most;
@@ -2053,7 +2069,10 @@ impl Conversation {
                         };
                         line = format!("[{mark}] {line}");
                     }
-                    format!("Person: {line}")
+                    match from {
+                        Some(name) => format!("{name}, another agent: {line}"),
+                        None => format!("Person: {line}"),
+                    }
                 }
                 What::Agent { text, .. } => format!("You: {text}"),
                 What::Step(step) => format!("({})", step.text),
@@ -2084,7 +2103,7 @@ impl Conversation {
         names.reverse();
         let recap = format!(
             "This conversation began before you were started, and hidden values have other \
-             numbers now. So far:\n\n{}\n\nThe person now writes:\n\n",
+             numbers now. So far:\n\n{}\n\n",
             lines.join("\n\n")
         );
         (recap, names)
@@ -2126,21 +2145,23 @@ impl Agents {
 
     /// Gives the agent what the person wrote, also while it works: it reads
     /// that next. `last` is the choice of a conversation that has none yet.
-    /// The error is for the person: nothing was sent then, nor changed.
+    /// The error is for the person: nothing was sent then, nor changed. What
+    /// comes back names the message.
     pub(super) fn message(
         self: &Arc<Self>,
         session: Uuid,
         message: Message,
         last: Choice,
         place: Place,
-    ) -> Result<(), String> {
+    ) -> Result<Uuid, String> {
         let Message {
             text,
+            from,
             about,
             language,
             pictures,
         } = message;
-        let start = self.change(|sessions, revision| {
+        let (id, start) = self.change(|sessions, revision| {
             let conversation = sessions
                 .entry(session)
                 .or_insert_with(|| Conversation::new(Mode::default(), revision));
@@ -2149,6 +2170,14 @@ impl Agents {
             if let Some(why) = refuses.as_ref().filter(|_| !pictures.is_empty()) {
                 return Err(why.clone());
             }
+            // A card is answered by the person, also with a no.
+            if from.is_some() && !conversation.waiting.is_empty() {
+                return Err(
+                    "The agent waits for the person to answer a card in Sniper's Agent panel. \
+                     Send this once they have."
+                        .to_string(),
+                );
+            }
             // The agent would come to this only once they are answered.
             conversation.skip_cards(revision);
             let has_words = !text.trim().is_empty();
@@ -2156,11 +2185,23 @@ impl Agents {
                 true => text.clone(),
                 false => "(The person sent this without words.)".to_string(),
             };
-            if let Some(about) = &about {
-                said += &format!(
-                    "\n\n({} is on the person's screen. Read it only if this is about it.)",
-                    about.what()
+            if let Some(name) = &from {
+                said = format!(
+                    "({name}, another agent that works for the person, sent this from outside \
+                     Sniper and reads your answer there. It sees nothing else of what you do, and \
+                     cannot answer a question or a card. So ask nothing back, and answer in full: \
+                     what you did, what you found, the History numbers of the requests, and what \
+                     you could not do.)\n\n{said}"
                 );
+            }
+            if let Some(about) = &about {
+                let what = about.what();
+                said += &match &from {
+                    Some(_) => format!("\n\n({what} is what this is about.)"),
+                    None => format!(
+                        "\n\n({what} is on the person's screen. Read it only if this is about it.)"
+                    ),
+                };
             }
             if let Some(language) = &language {
                 let whose = match has_words {
@@ -2174,10 +2215,12 @@ impl Agents {
             }
             let mut turn = self.programs.turn(&choice, said);
             turn.names = pictures.clone();
+            turn.theirs = from.is_none();
             let id = turn.id;
             let unread = Unread {
                 id,
                 text,
+                from,
                 about: about.map(|about| about.label),
                 pictures,
             };
@@ -2212,7 +2255,7 @@ impl Agents {
                             conversation.read(|it| it == id, revision);
                         }
                         conversation.revision = revision;
-                        return Ok(None);
+                        return Ok((id, None));
                     }
                     Err(back) => turn = back.0,
                 }
@@ -2220,10 +2263,16 @@ impl Agents {
             let (token, turns) = conversation.begin(choice.agent, helpers, revision);
             let own = turn.names.len();
             let most = pictures::MOST.saturating_sub(own);
-            let (recap, mut names) = conversation.recap(match refuses {
+            let (mut recap, mut names) = conversation.recap(match refuses {
                 Some(_) => 0,
                 None => most,
             });
+            if !recap.is_empty() {
+                recap += match turn.theirs {
+                    true => "The person now writes:\n\n",
+                    false => "Now there is this:\n\n",
+                };
+            }
             // Its own are told from those of before.
             let marks = if names.is_empty() { 0 } else { own };
             turn.text = recap + &"[picture] ".repeat(marks) + &turn.text;
@@ -2236,7 +2285,7 @@ impl Agents {
             conversation.unread.push(unread);
             conversation.read(|_| true, revision);
             conversation.working = true;
-            Ok(Some((choice.agent, helpers, token, turn, turns)))
+            Ok((id, Some((choice.agent, helpers, token, turn, turns))))
         })?;
         if let Some((kind, helpers, token, first, turns)) = start {
             let bridge = Bridge {
@@ -2248,7 +2297,7 @@ impl Agents {
             };
             tokio::spawn(run(self.clone(), kind, bridge, first, turns));
         }
-        Ok(())
+        Ok(id)
     }
 
     /// For a Sniper that ends: waits until the runs that were stopped have had
@@ -2450,7 +2499,7 @@ async fn run(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::agent::pictures::tests::png;
+    use crate::agent::{acts::Act, pictures::tests::png};
 
     struct Fixture {
         agents: Arc<Agents>,
@@ -2523,7 +2572,29 @@ mod tests {
                 .unwrap();
         }
 
-        async fn show(&self, kind: Kind, text: &str, pictures: Vec<Vec<u8>>) -> Result<(), String> {
+        /// A message of an agent outside Sniper, and its name.
+        fn send(&self, kind: Kind, from: &str, text: &str) -> Result<Uuid, String> {
+            let message = Message {
+                text: text.to_string(),
+                from: Some(from.to_string()),
+                ..Message::default()
+            };
+            let last = choice(kind, None, None);
+            self.agents
+                .message(self.session, message, last, self.place())
+        }
+
+        /// How far the agent is with a message, as its sender is told it.
+        fn progress(&self, after: Option<Uuid>) -> Value {
+            serde_json::to_value(self.agents.progress(self.session, after)).unwrap()
+        }
+
+        async fn show(
+            &self,
+            kind: Kind,
+            text: &str,
+            pictures: Vec<Vec<u8>>,
+        ) -> Result<Uuid, String> {
             let message = Message {
                 text: text.to_string(),
                 ..Message::default()
@@ -2640,6 +2711,8 @@ mod tests {
     fn you(text: &str) -> What {
         What::You {
             text: text.to_string(),
+            from: None,
+            message: None,
             about: None,
             pictures: Vec::new(),
         }
@@ -2753,6 +2826,156 @@ mod tests {
             let token = token["value"].as_str().unwrap();
             assert_eq!(it.agents.session_of(token), Some(it.session));
             assert!(!log[0].to_string().contains(token));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_is_told_that_another_agent_writes_and_the_person_sees_it() {
+        for kind in Kind::ALL {
+            let mut it = Fixture::new();
+            let sent = it.send(kind, "Claude", "/share the orders").unwrap();
+            it.answer().await;
+            let items = it.now().1;
+            let expected = What::You {
+                text: "/share the orders".to_string(),
+                from: Some("Claude".to_string()),
+                message: Some(sent),
+                about: None,
+                pictures: Vec::new(),
+            };
+            assert_eq!(items[0], expected);
+            let (told, _) = given(&it.log()).pop().unwrap();
+            assert!(
+                told.starts_with("(Claude, another agent that works for the person,"),
+                "{told}"
+            );
+            assert!(told.ends_with("\n\n/share the orders"), "{told}");
+
+            // Its answer is its own, whatever the person writes after it.
+            let done = it.progress(Some(sent));
+            assert_eq!(done["after"], json!(sent));
+            assert_eq!(done["status"], "done");
+            let What::Agent { text, .. } = items.last().unwrap() else {
+                panic!("{items:?}");
+            };
+            assert_eq!(done["answer"], json!(text));
+            it.write(kind, "And the carts?");
+            it.answer().await;
+            assert_eq!(it.progress(Some(sent)), done);
+            assert_eq!(it.progress(None)["after"], Value::Null);
+            it.start_again().await;
+            it.agents.open(it.session).await;
+            assert_eq!(it.progress(Some(sent)), done, "also after a restart");
+            assert_eq!(it.progress(Some(Uuid::new_v4())), Value::Null);
+
+            // The next program is told who said what.
+            it.send(kind, "Codex", "One more").unwrap();
+            it.answer().await;
+            let (told, _) = given(&it.log()).pop().unwrap();
+            assert!(told.contains("\n\nClaude, another agent: /share the orders\n\n"));
+            assert!(told.contains("\n\nPerson: And the carts?\n\n"));
+            assert!(told.contains("\n\nNow there is this:\n\n(Codex, another agent"));
+            assert!(!told.contains("The person"), "{told}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_of_another_agent_waits_its_turn_and_is_told_how_a_turn_ends() {
+        let it = Fixture::new();
+        it.write(Kind::Claude, "wait");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        let wrote = it.agents.written(it.session);
+        let sent = it.send(Kind::Claude, "Claude", "after").unwrap();
+        let waits = it.progress(Some(sent));
+        assert_eq!(waits["status"], "working");
+        assert_eq!(
+            (&waits["answer"], &waits["items"]),
+            (&json!(""), &json!([]))
+        );
+        it.answer().await;
+        let done = it.progress(Some(sent));
+        assert_eq!(
+            (&done["status"], &done["answer"]),
+            (&json!("done"), &json!("opus-5 medium"))
+        );
+        assert_eq!(
+            it.agents.written(it.session),
+            wrote,
+            "the person wrote nothing"
+        );
+
+        // Stopped by the person, and failed by itself.
+        let sent = it.send(Kind::Claude, "Claude", "wait").unwrap();
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.agents.stop(it.session);
+        let stopped = it.progress(Some(sent));
+        assert_eq!(stopped["status"], "failed");
+        assert_eq!(stopped["answer"], "Working on it");
+        assert!(stopped["error"].as_str().unwrap().contains("stopped"));
+        let sent = it.send(Kind::Claude, "Claude", "fail").unwrap();
+        it.answer().await;
+        let failed = it.progress(Some(sent));
+        assert_eq!(
+            (&failed["status"], &failed["error"]),
+            (&json!("failed"), &json!("Not logged in"))
+        );
+    }
+
+    #[tokio::test]
+    async fn another_agent_is_told_of_a_card_and_answers_none() {
+        let it = Fixture::new();
+        let (token, _messages) = it.agents.begin(it.session, Kind::Codex);
+        let sent = it.send(Kind::Codex, "Claude", "Buy it").unwrap();
+        let act = Act {
+            title: "Run this attack?".to_string(),
+            detail: "Send 20 requests to shop.example.com".to_string(),
+            button: "Run",
+            ..Act::default()
+        };
+        let agents = it.agents.clone();
+        let asks = token.clone();
+        let asked =
+            tokio::spawn(async move { agents.allow(&asks, &act, &Default::default()).await });
+        it.until(|_, items| matches!(items.last(), Some(What::Allow { .. })))
+            .await;
+        let waits = it.progress(Some(sent));
+        assert_eq!(waits["status"], "waits_for_person");
+        let card = json!({
+            "title": "Run this attack?", "detail": "Send 20 requests to shop.example.com",
+        });
+        assert_eq!(waits["card"], card);
+
+        // The person's next message is a no. That of another agent is not.
+        let refused = it.send(Kind::Codex, "Claude", "Never mind").unwrap_err();
+        assert!(refused.contains("the person"), "{refused}");
+        assert_eq!(it.agents.activity(it.session), (true, 1));
+        assert!(it.agents.answer(it.session, 2, super::super::Answer::Send));
+        asked.await.unwrap().unwrap();
+        assert_eq!(it.progress(Some(sent))["status"], "working");
+        it.agents.write(&token, None, "Bought.".to_string());
+        it.agents.finish(&token, None);
+        let done = it.progress(Some(sent));
+        assert_eq!(
+            (&done["status"], &done["answer"]),
+            (&json!("done"), &json!("Bought."))
+        );
+        assert_eq!(done["items"][0]["kind"], "allow");
+    }
+
+    /// What a program runs of its own accord, such as a shell, has its
+    /// environment. `sniper-cli` is refused there, or held to the run.
+    #[tokio::test]
+    async fn a_shell_of_a_program_is_nobody_else() {
+        for kind in Kind::ALL {
+            let it = Fixture::new();
+            it.write(kind, "Hello");
+            it.answer().await;
+            let log = it.log();
+            let token = log[0]["token"].as_str().unwrap();
+            let run = (kind == Kind::Claude).then_some(it.session);
+            assert_eq!(it.agents.session_of(token), run, "{kind:?}: {token}");
         }
     }
 
@@ -3581,6 +3804,8 @@ mod tests {
         {
             let what = What::You {
                 text,
+                from: None,
+                message: None,
                 about: None,
                 pictures: vec![id],
             };

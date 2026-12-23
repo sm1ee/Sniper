@@ -56,7 +56,7 @@ def listed(cursor):
     return {"data": [row], "nextCursor": str(min(at + 1, len(MODELS) - 1))}
 
 
-log({"args": sys.argv[1:], "folder": os.getcwd(), "pid": os.getpid()})
+log({"args": sys.argv[1:], "folder": os.getcwd(), "token": os.environ.get("SNIPER_AGENT_TOKEN"), "pid": os.getpid()})
 if os.path.exists(os.path.join(os.path.dirname(LOG), "broken")):
     sys.exit("The list is broken.")
 for line in sys.stdin:

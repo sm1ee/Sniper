@@ -458,9 +458,20 @@
       return node;
     }
     const pictureUrl = (id) => `/api/agent/picture/${id}?session_id=${session}`;
-    const written = ({ about, text, pictures = [] }) => [
+    // Who wrote it, where that was an agent outside Sniper: with the glyph a
+    // Replay tab has for the name.
+    function sender(name) {
+      const mark = make("span", "session-actor");
+      mark.title = "Sent by " + name;
+      mark.setAttribute("role", "img");
+      mark.setAttribute("aria-label", mark.title);
+      mark.setAttribute("data-actor", name);
+      return mark;
+    }
+    const written = ({ about, text, from, pictures = [] }) => [
       ...(about ? [make("span", "agent-about", about)] : []),
       ...(pictures.length ? [make("div", "agent-images", pictures.map((id, at) => picture(pictureUrl(id), at)))] : []),
+      ...(from ? [sender(from)] : []),
       make("span", "", text),
     ];
 
@@ -535,10 +546,10 @@
     // The last message once more, about the request it was about and not the one
     // on screen now. What was said names that by its label alone.
     function tryAgain() {
-      const { text: words, about: label, pictures: ids = [] } = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you").pop();
+      const { text: words, from, about: label, pictures: ids = [] } = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you").pop();
       const [, kind, number] = label?.match(/^(#|Replay )(\d+)/) || [];
       const at = kind ? { label, [kind === "#" ? "request" : "tab"]: Number(number) } : null;
-      say(words, at, ids.map((id) => ({ url: pictureUrl(id) })));
+      say(words, at, ids.map((id) => ({ url: pictureUrl(id) })), from);
     }
 
     // An image as it is sent. One in the field has its bytes in its address,
@@ -818,7 +829,7 @@
     // person has changed it: the arrows move in the text then.
     function recall(step) {
       const said = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you");
-      const texts = [...said, ...unread].map((message) => message.text).filter(Boolean);
+      const texts = [...said, ...unread].filter((message) => !message.from).map((message) => message.text).filter(Boolean);
       if (!text.value) back = 0;
       else if (!back || text.value !== texts[texts.length - back]) return false;
       const to = Math.min(back + step, texts.length);
@@ -877,7 +888,8 @@
       if (of === session && read.every(Boolean)) say(text.value, pointed, shown.filter((each) => held().includes(each)));
     }
 
-    async function say(words, at = pointed, shown = []) {
+    // `from` is who wrote it, where that is not the person.
+    async function say(words, at = pointed, shown = [], from) {
       const owner = session;
       if (!(words.trim() || shown.length) || sending.has(owner) || !owner) return;
       sending.add(owner);
@@ -887,9 +899,10 @@
         const images = await Promise.all(shown.map(bytesOf));
         await post(owner, "message", {
           text: words,
+          from,
           about: at ? { label: at.label, request: at.request, tab: at.tab } : undefined,
           // The words of a button are English, whatever the person speaks.
-          language: !words.trim() || BUTTONS.some((each) => words.includes(each)) ? app.language : undefined,
+          language: !from && (!words.trim() || BUTTONS.some((each) => words.includes(each))) ? app.language : undefined,
           pictures: images.length ? images : undefined,
         });
         hold(owner, held(owner).filter((each) => !shown.includes(each)));

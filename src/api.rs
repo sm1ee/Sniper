@@ -747,6 +747,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/events", get(events))
         .route("/api/agent", get(list_agents))
         .route("/api/agent/message", post(message_agent))
+        .route("/api/agent/turn", get(agent_turn))
         .route("/api/agent/picture/:id", get(agent_picture))
         .route("/api/agent/captured/:number", get(agent_captured_picture))
         .route("/api/agent/choice", post(choose_agent))
@@ -958,6 +959,10 @@ async fn agent_run_guard(
     let Some(session) = state.agents.session_of(&token) else {
         return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
     };
+    // For those who write to it from outside: it would wait for itself.
+    if request.uri().path() == "/api/agent/turn" {
+        return (StatusCode::FORBIDDEN, crate::agent::acts::NOT_FOR_THE_AGENT).into_response();
+    }
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
     // These are the tools' own, and look at the call themselves.
     let own = matches!(
@@ -3927,12 +3932,14 @@ async fn duplicate_saved_http_tab(
 /// Who sniper-cli says drives it. Any local client can send the header, so it
 /// is a short label at most.
 fn named_actor(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-sniper-actor")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|name| !name.is_empty() && name.len() <= 32)
-        .map(str::to_string)
+    let name = headers.get("x-sniper-actor")?.to_str().ok()?;
+    actor_label(name)
+}
+
+fn actor_label(name: &str) -> Option<String> {
+    let name = name.trim();
+    let is_label = !name.is_empty() && name.len() <= 32 && !name.contains(char::is_control);
+    is_label.then(|| name.to_string())
 }
 
 /// `named_actor`, for Replay to name on the tabs it opens or changes. Only
@@ -9419,9 +9426,15 @@ async fn list_agents(
 struct AgentMessagePayload {
     session_id: Uuid,
     text: String,
+    /// The agent outside Sniper that wrote it, where the call does not name it
+    /// itself: a window that sends its message again, or a CLI without a name.
+    from: Option<String>,
     about: Option<About>,
     /// The language of the page, for a message in the words of a button.
     language: Option<String>,
+    /// Whether a new conversation starts with it.
+    #[serde(default)]
+    new: bool,
     /// In base64.
     #[serde(default)]
     pictures: Vec<String>,
@@ -9443,11 +9456,13 @@ fn read_agent_pictures(pictures: &[String]) -> Result<Vec<Vec<u8>>, String> {
 
 async fn message_agent(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<AgentMessagePayload>,
 ) -> Response {
     if !state.sessions.contains_session(payload.session_id) {
-        return StatusCode::NOT_FOUND.into_response();
+        return (StatusCode::NOT_FOUND, "There is no such session.").into_response();
     }
+    let from = named_actor(&headers).or_else(|| actor_label(payload.from.as_deref()?));
     if payload.text.trim().is_empty() && payload.pictures.is_empty() {
         return (StatusCode::BAD_REQUEST, "The message is empty.").into_response();
     }
@@ -9477,11 +9492,23 @@ async fn message_agent(
         text,
         about,
         language,
+        new,
         ..
     } = payload;
     state.agents.open(session_id).await;
+    if new {
+        // What the person sees on work is theirs to end.
+        if state.agents.activity(session_id) != (false, 0) {
+            let why = "The agent works, so no new conversation starts. Send this without new, or \
+                       once it is done.";
+            return (StatusCode::CONFLICT, why).into_response();
+        }
+        change_agent_conversation(state.clone(), session_id, Agents::new_conversation).await;
+    }
+    let told = from.is_some();
     let message = agent::Message {
         text,
+        from,
         about,
         language,
         ..Default::default()
@@ -9491,8 +9518,41 @@ async fn message_agent(
         .say(session_id, message, pictures, last, place)
         .await;
     match said {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(message) if told => Json(serde_json::json!({ "message": message })).into_response(),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(why) => (StatusCode::CONFLICT, why).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentTurnQuery {
+    session_id: Uuid,
+    /// The name of a message, as `message_agent` gives it. The last one
+    /// without it.
+    after: Option<Uuid>,
+}
+
+/// How far the agent is with a message, for the agent that sent it.
+async fn agent_turn(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AgentTurnQuery>,
+) -> Response {
+    if !state.sessions.contains_session(query.session_id) {
+        return (StatusCode::NOT_FOUND, "There is no such session.").into_response();
+    }
+    state.agents.open(query.session_id).await;
+    match state.agents.progress(query.session_id, query.after) {
+        Some(progress) => Json(progress).into_response(),
+        None => {
+            let why = match query.after {
+                Some(_) => {
+                    "This message is not in the session's conversation now. The person may have \
+                     started another one."
+                }
+                None => "Nothing was said to the agent of this session yet.",
+            };
+            (StatusCode::NOT_FOUND, why).into_response()
+        }
     }
 }
 

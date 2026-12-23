@@ -26,6 +26,7 @@ pub mod acts;
 pub mod hidden;
 mod kept;
 pub mod pictures;
+mod progress;
 mod run;
 
 use acts::{Act, Destination};
@@ -260,6 +261,12 @@ pub enum What {
     /// What the person wrote, and the request they pointed at.
     You {
         text: String,
+        /// The agent outside Sniper that wrote it in their place.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// Names such a message, for its sender to ask what came of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<Uuid>,
         #[serde(skip_serializing_if = "Option::is_none")]
         about: Option<String>,
         /// The names of the pictures that went with it.
@@ -365,6 +372,8 @@ pub struct Unread {
     #[serde(skip)]
     id: Uuid,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -515,7 +524,9 @@ impl Conversation {
         self.unread = unread;
         for it in read {
             let you = What::You {
+                message: it.from.is_some().then_some(it.id),
                 text: it.text,
+                from: it.from,
                 about: it.about,
                 pictures: it.pictures,
             };
@@ -623,7 +634,7 @@ impl Conversation {
         self.read(|_| true, revision);
         if self.working {
             let stopped = Step {
-                text: "Stopped".to_string(),
+                text: STOPPED.to_string(),
                 stays: true,
                 ..Step::default()
             };
@@ -638,6 +649,8 @@ impl Conversation {
     }
 }
 
+/// The step that says that a turn was stopped.
+const STOPPED: &str = "Stopped";
 const RUN_ENDED: &str = "This agent run has ended.";
 
 /// One agent for each session.
@@ -769,8 +782,9 @@ impl Agents {
             let read = it
                 .items
                 .iter()
-                .filter(|item| matches!(item.what, What::You { .. }));
-            (it.id, read.count() + it.unread.len())
+                .filter(|item| matches!(item.what, What::You { from: None, .. }));
+            let unread = it.unread.iter().filter(|it| it.from.is_none());
+            (it.id, read.count() + unread.count())
         })
     }
 

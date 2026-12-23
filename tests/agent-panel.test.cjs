@@ -817,6 +817,25 @@ test("the arrows bring back what the person wrote, until it is edited", () => {
   assert.deepEqual(press("ArrowUp"), ["", false], "and not from another session");
 });
 
+test("a message of another agent says who sent it, and is not the person's to bring back", async () => {
+  const f = fixture(), text = f.get("agentText"), NEXT = "Explain this request";
+  f.app.language = "Korean";
+  const marks = () => f.get("agentLog").all((node) => node.className === "session-actor")
+    .map(({ attributes, title }) => [attributes["data-actor"], title, attributes["aria-label"]]);
+  f.say([{ id: 1, kind: "you", text: "Mine" }, { id: 2, kind: "you", text: NEXT, from: "Claude", message: "m1" }]);
+  assert.deepEqual(marks(), [["Claude", "Sent by Claude", "Sent by Claude"]]);
+  f.say([], { unread: [{ text: "Its next", from: "Night shift" }] });
+  assert.deepEqual(marks().pop(), ["Night shift", "Sent by Night shift", "Sent by Night shift"]);
+  text.fire("keydown", { key: "ArrowUp" });
+  assert.equal(text.value, "Mine");
+
+  // Sent again it is still that agent's, which chose its language itself.
+  f.say([{ id: 3, kind: "error", text: "Overloaded" }], { working: false });
+  f.press("Try again");
+  await settle();
+  assert.deepEqual(f.posts(), [["/api/agent/message", { session_id: "s1", text: NEXT, from: "Claude" }]]);
+});
+
 test("a message that is refused stays in its field", async () => {
   const f = fixture({ refuse: { "/api/agent/message": "The agent is still working." } });
   f.get("agentText").value = "Hello";

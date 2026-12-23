@@ -72,7 +72,7 @@ def options():
 
 
 env = {name: value for name, value in os.environ.items() if name.startswith(("OMP_", "OPENCODE_", "PI_"))}
-log({"args": sys.argv[2:], "folder": os.getcwd(), "pid": os.getpid(), "env": env})
+log({"args": sys.argv[2:], "folder": os.getcwd(), "token": os.environ.get("SNIPER_AGENT_TOKEN"), "pid": os.getpid(), "env": env})
 if beside("broken"):
     sys.exit("The list is broken.")
 for line in sys.stdin:
