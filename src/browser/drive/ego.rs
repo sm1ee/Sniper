@@ -17,8 +17,8 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    dialog_note, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED, IN_A_FRAME,
-    NOT_READ, NOT_THEIRS, SLOW, WITH_PERSON,
+    dialog_note, leads_away, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED,
+    IN_A_FRAME, NOT_READ, NOT_THEIRS, SLOW, WITH_PERSON,
 };
 
 const SCRIPT: &str = include_str!("ego.js");
@@ -57,6 +57,7 @@ struct Answer {
 #[serde(untagged)]
 enum Failed {
     WentOn { went_on: String },
+    LeadsTo { leads_to: String },
     Text(String),
 }
 
@@ -282,6 +283,7 @@ fn outcome(answer: Answer, drive: &mut Drive, round: Round<'_>) -> Result<Outcom
         done: answer.done,
         failed: answer.failed.map(|failed| match failed {
             Failed::WentOn { went_on: url } => went_on(&url),
+            Failed::LeadsTo { leads_to } => leads_away(&leads_to),
             Failed::Text(why) => tree::folded(&why),
         }),
         notes,
@@ -519,6 +521,35 @@ mod tests {
                 json!(["keyboard.press", "Enter"])
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn enter_in_ego_opens_no_other_site_than_the_card_has() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        ego.does(&mut drive, &[goto(SHOP)]).await;
+        let press = |key, target| Step::Press {
+            key,
+            target,
+            accept: false,
+        };
+        ego.change(|state| state["leads_to"] = json!("https://pay.example.com/a"));
+        let steps = [press("Tab", None), press("Enter", None)];
+        let outcome = ego.does(&mut drive, &steps).await;
+        let why = "Enter would open https://pay.example.com. Press it with the link as its \
+                   `target`.";
+        assert_eq!((outcome.done, outcome.failed.as_deref()), (1, Some(why)));
+        let steps = [press("Enter", Some(22)), press("Space", None)];
+        let outcome = ego.does(&mut drive, &steps).await;
+        assert_eq!((outcome.done, outcome.failed), (2, None));
+        for leads_to in ["https://shop.example.com/a", ""] {
+            ego.change(|state| state["leads_to"] = json!(leads_to));
+            let outcome = ego.does(&mut drive, &[press("Enter", None)]).await;
+            assert_eq!((outcome.done, outcome.failed), (1, None));
+        }
     }
 
     #[cfg(unix)]

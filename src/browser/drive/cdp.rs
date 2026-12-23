@@ -17,8 +17,8 @@ use tokio_tungstenite::{
 };
 
 use super::{
-    dialog_note, may_read, origin, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED,
-    IN_A_FRAME, NOT_READ, NOT_THEIRS, NO_TAB, SLOW,
+    dialog_note, leads_away, may_read, origin, tree, went_on, Drive, Outcome, Page, Round, Step,
+    Tab, CHANGED, IN_A_FRAME, NOT_READ, NOT_THEIRS, NO_TAB, SLOW,
 };
 
 /// How long the page has for one call.
@@ -458,6 +458,20 @@ impl Wire {
         }
     }
 
+    /// The address of the link that has the keys: Enter is a click on it.
+    async fn enter_opens(&mut self) -> Result<String, String> {
+        let focused = self.evaluate(CALL, FOCUSED).await?;
+        let Some(element) = focused["objectId"].as_str() else {
+            return Ok(String::new());
+        };
+        let call = json!({
+            "functionDeclaration": LEADS_TO, "objectId": element, "returnByValue": true,
+        });
+        let answer = self.call("Runtime.callFunctionOn", call).await?;
+        let to = answer["result"]["value"].as_str().unwrap_or_default();
+        Ok(to.to_string())
+    }
+
     /// Sends what the mouse or the keys do. A page can close itself upon it, which
     /// `settle` sees.
     async fn input(&mut self, method: &str, event: Value) -> Result<(), String> {
@@ -660,6 +674,11 @@ impl Driver<'_> {
                     let node = json!({ "backendNodeId": target });
                     let focused = wire.call("DOM.focus", node).await;
                     focused.map_err(|error| gone(*target, error))?;
+                } else if *key == "Enter" {
+                    let to = wire.enter_opens().await?;
+                    if origin(&to).is_some_and(|site| !origins.contains(&site)) {
+                        return Err(leads_away(&to));
+                    }
                 }
                 wire.press(key).await?;
             }
@@ -1123,6 +1142,19 @@ const FOCUSED: &str = r#"(() => {
   for (let inner; (inner = at?.shadowRoot?.activeElement || at?.contentDocument?.activeElement); ) at = inner;
   return at;
 })()"#;
+
+/// Where the link leads that an element is, or is in. "" for none.
+/// shortcut: one in a closed shadow root is not seen, look there with
+/// `DOM.describeNode` once a site is found that has its links in one.
+const LEADS_TO: &str = r#"function () {
+  for (let at = this; at; at = at.getRootNode().host) {
+    const link = at.closest("a[href], area[href]");
+    if (!link) continue;
+    const to = link.getAttribute("href");
+    return URL.canParse(to, link.baseURI) ? new URL(to, link.baseURI).href : "";
+  }
+  return "";
+}"#;
 
 /// Makes a field ready for a text that is typed, or sets the ones that a person
 /// picks a value for. Answers "type", "set", or why not.
@@ -1808,6 +1840,36 @@ mod tests {
         assert_eq!((outcome.done, drive.page), (2, None));
         assert_eq!(shop.with(|browser| browser.tabs.len()), 1);
         assert_eq!(shop.asked("Page.bringToFront").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn enter_opens_no_other_site_than_the_card_has() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        let press = |key, target| Step::Press {
+            key,
+            target,
+            accept: false,
+        };
+        shop.with(|browser| {
+            browser.focused = Some(json!({ "nodeName": "A" }));
+            browser.leads_to = "https://pay.example.com/a";
+        });
+        let steps = [press("Tab", None), press("Enter", None)];
+        let outcome = round(&shop, &mut drive, &steps).await.unwrap();
+        let why = "Enter would open https://pay.example.com. Press it with the link as its \
+                   `target`.";
+        assert_eq!((outcome.done, outcome.failed.as_deref()), (1, Some(why)));
+        assert_eq!(shop.asked("Input.dispatchKeyEvent").len(), 2);
+        // The card has the address of a target, and another key opens nothing.
+        let steps = [press("Enter", Some(21)), press("Space", None)];
+        let outcome = round(&shop, &mut drive, &steps).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (2, None));
+        for leads_to in ["https://shop.example.com/a", ""] {
+            shop.with(|browser| browser.leads_to = leads_to);
+            let outcome = round(&shop, &mut drive, &[press("Enter", None)]).await;
+            assert_eq!(outcome.unwrap().done, 1);
+        }
     }
 
     #[tokio::test]

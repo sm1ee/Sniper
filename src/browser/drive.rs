@@ -305,6 +305,11 @@ impl Step {
         )
     }
 
+    /// Whether it opens the address of a link that it is for.
+    pub fn follows(&self) -> bool {
+        matches!(self, Step::Click { .. } | Step::Press { key: "Enter", .. })
+    }
+
     /// Whether it takes the mouse or the keys.
     fn uses(&self) -> bool {
         self.target().is_some() || matches!(self, Step::Press { .. } | Step::Scroll { .. })
@@ -670,6 +675,12 @@ fn went_on(url: &str) -> String {
         Some(origin) => format!("The page went on to {origin}. Look at it, then go on."),
         None => "The page of the site is gone. Look at what is there, then go on.".to_string(),
     }
+}
+
+/// Why Enter is not pressed on a link that the card says nothing of.
+fn leads_away(url: &str) -> String {
+    let site = origin(url).unwrap_or_default();
+    format!("Enter would open {site}. Press it with the link as its `target`.")
 }
 
 pub const WITH_PERSON: &str =

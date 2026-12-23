@@ -94,6 +94,7 @@ function pageOf(tab) {
       if (text.includes("MutationObserver")) return true;
       // Whether the mouse, or the keys, are in a frame of another site.
       if (text.includes(":hover")) return state.over ?? false;
+      if (text.includes("a[href]")) return state.leads_to ?? "";
       if (text.includes("activeElement")) return state.focused ?? false;
       throw new Error("not played");
     },

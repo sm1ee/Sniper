@@ -153,6 +153,20 @@ const focused = () => {
   return at?.tagName === "EMBED" || (!!at?.contentWindow && !at.contentDocument);
 };
 
+// Where the link leads that has the keys: Enter is a click on it.
+const leadsTo = () => {
+  let at = document.activeElement;
+  for (let inner; (inner = at?.shadowRoot?.activeElement || at?.contentDocument?.activeElement); )
+    at = inner;
+  for (; at; at = at.getRootNode().host) {
+    const link = at.closest("a[href], area[href]");
+    if (!link) continue;
+    const to = link.getAttribute("href");
+    return URL.canParse(to, link.baseURI) ? new URL(to, link.baseURI).href : "";
+  }
+  return "";
+};
+
 // Whether the agent may know what a page says.
 function mayRead(url) {
   const { protocol, port, origin } = new URL(url);
@@ -290,6 +304,10 @@ async function run(step) {
     case "press":
       if (step.target) await page.focus(at);
       if (await evaluate(page, focused)) return given.in_a_frame;
+      if (step.key === "Enter" && !step.target) {
+        const to = await evaluate(page, leadsTo);
+        if (/^https?:/.test(to) && !given.origins.includes(originOf(to))) return { leads_to: to };
+      }
       return follow(step, await page.keyboard.press(step.key));
     case "hover":
       return follow(step, await page.hover(at));

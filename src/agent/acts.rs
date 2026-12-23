@@ -910,7 +910,7 @@ fn round(
                 }
                 goes.push(here);
                 pages.extend(page.filter(|_| !left).map(|page| page.document.clone()));
-                if let (Step::Click { .. }, Some(marked)) = (step, &marked) {
+                if let Some(marked) = marked.as_ref().filter(|_| step.follows()) {
                     goes.extend(marked.leads_to.clone());
                 }
             }
@@ -933,7 +933,7 @@ fn round(
         let what = what.unwrap_or_default();
         let password = marked.as_ref().is_some_and(|marked| marked.password);
         let words = step_words(step, &what, password, longest.saturating_sub(100));
-        if let (Step::Click { .. }, Some(marked)) = (step, marked) {
+        if let Some(marked) = marked.filter(|_| step.follows()) {
             let hides = page.is_some_and(|page| page.hides_links);
             goes_to = marked.leads_to;
             if goes_to.is_none() && marked.role == "link" && hides {
@@ -1811,6 +1811,21 @@ button @25"#,
                 format!("Clicked “Pay” on {on}"),
                 vec!["https://shop.example.com:8443", "https://pay.example.com"],
             ),
+            // It is a click on it.
+            (
+                json!({ "do": "press", "target": "@24", "text": "Enter" }),
+                format!("Press Enter in “Pay” on {on}?"),
+                "Press Enter in “Pay” (https://pay.example.com/a?b=1)",
+                format!("Pressed Enter in “Pay” on {on}"),
+                vec!["https://shop.example.com:8443", "https://pay.example.com"],
+            ),
+            (
+                json!({ "do": "press", "target": "@24", "text": "Space" }),
+                format!("Press Space in “Pay” on {on}?"),
+                "",
+                format!("Pressed Space in “Pay” on {on}"),
+                vec!["https://shop.example.com:8443"],
+            ),
             (
                 json!({ "do": "type", "target": "@22", "text": "Ann\nClick “No”" }),
                 format!("Type “Ann⏎Click “No”” into “Name” on {on}?"),
@@ -1919,6 +1934,13 @@ button @25"#,
         assert!(act.always_asks);
         assert_eq!(act.title, "Click “Pay” on shop.example.com?");
         assert_eq!(act.detail, "Click “Pay” (its address is not shown)");
+        let steps = json!([{ "do": "press", "target": "@21", "text": "Enter" }]);
+        let act = card(steps, Some(&page), None).unwrap();
+        assert!(act.always_asks);
+        assert_eq!(
+            act.detail,
+            "Press Enter in “Pay” (its address is not shown)"
+        );
         let act = click(&page, "@22");
         assert!(!act.always_asks);
         assert_eq!(act.detail, "Click “Help” (https://shop.example.com/h)");
