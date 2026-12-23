@@ -36,11 +36,11 @@ function fixture() {
   return { state, headers, document, render: context.renderDashboard, renders: () => renders };
 }
 
-test('nine native header buttons are tab-reachable; Action is not a control', () => {
+test('nine native header buttons are tab-reachable; the last column has a name for a screen reader alone', () => {
   for (const key of keys) {
     assert.match(markup, new RegExp(`<th data-sort-key="${key}"[^>]*><button class="session-sort-button" type="button">[^<]+<\\/button><\\/th>`));
   }
-  assert.match(markup, /<th>Action<\/th>/);
+  assert.match(markup, /<th aria-label="Actions"><\/th>/);
   assert.doesNotMatch(markup, /tabindex="-1"/);
   assert.match(css, /\.session-table \.session-sort-button:focus-visible\s*\{[^}]*outline:/);
   assert.doesNotMatch(css, /\.session-table thead th\s*\{[^}]*cursor: pointer/);

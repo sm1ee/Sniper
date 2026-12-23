@@ -2896,7 +2896,7 @@
                 .join("")}
             </div>
             <div>
-              <div class="sd-section-h">Marked and kept</div>
+              <div class="sd-section-h">Notes and tags</div>
               <div style="display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--sd-soft-text)">
                 <div>${sess.transactions.filter((x) => x.tag).length} marked in HTTP history</div>
                 <button type="button" class="sd-mini-btn" style="align-self:flex-start" data-act="top-tab" data-tab="replay">Pinned in Replay: Cart total check →</button>

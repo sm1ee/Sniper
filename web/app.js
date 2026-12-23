@@ -743,7 +743,6 @@ const state = {
   sessionActivity: new Map(),
   // Sessions whose jobs ended while another session was open: id → job kinds.
   sessionsFinished: new Map(),
-  dashboardStorageSessionId: null,
   // The session page's view, and the session its Overview shows.
   sessionPageView: "overview",
   overviewSessionId: null,
@@ -974,8 +973,8 @@ const els = {
   replayResponseView: document.getElementById("replayResponseView"), // legacy, may be null
 };
 for (const id of `
-  reconShell templatesShell dashboardShell dashboardCurrentSessionPath
-  dashboardCurrentSessionStorage dashboardTiles dashboardDetail dashboardOpenStorageBtn
+  reconShell templatesShell dashboardShell
+  dashboardTiles dashboardDetail
   sessionPageButton sessionOverviewPanel sessionAllPanel sessionOverviewName sessionOverviewStorage
   sessionOverviewPath sessionOverviewOpenStorageBtn sessionOverviewMoreButton sessionOverviewTiles
   sessionOverviewDetail dashboardSessionsMore dashboardReloadSessionsButton dashboardSessionsBody
@@ -2144,14 +2143,6 @@ function bindEvents() {
   // The ⋯ menu closes once an item is chosen.
   els.dashboardSessionsMore.addEventListener("click", (event) => {
     if (event.target.closest(".context-menu-item")) els.dashboardSessionsMore.open = false;
-  });
-  onClickWithProgress(els.dashboardOpenStorageBtn, () => {
-    const sessionId = state.dashboardStorageSessionId;
-    if (!sessionId) return undefined;
-    return revealSessionFolder(sessionId).catch((error) => {
-      console.error(error);
-      showToast(error?.message || "Failed to open session folder.", "error");
-    });
   });
   // On the table body, which outlives the rows each render replaces.
   els.dashboardSessionsBody.addEventListener("dblclick", (event) => {
@@ -11230,6 +11221,7 @@ function renderSessionPageView() {
   (els.sessionPageTabs || []).forEach((tab) => tab.classList.toggle("active", tab.dataset.sessionView === view));
   els.sessionOverviewPanel.classList.toggle("hidden", view !== "overview");
   els.sessionAllPanel.classList.toggle("hidden", view !== "all");
+  els.dashboardSessionsMore.classList.toggle("hidden", view !== "all");
 }
 
 // The menu a session has in the list, under the Overview's ⋯.
@@ -11292,8 +11284,9 @@ function renderDashboard({ selectedRow = null } = {}) {
   const section = (title, body) => (body ? `<section><h4>${title}</h4>${body}</section>` : "");
   const list = (items) => (items.length ? `<ul>${items.map((item) => `<li>${item}</li>`).join("")}</ul>` : "");
   const KINDS = { "manual scan": "Manual scan", "auto scan": "Auto scan", recon: "Recon" };
-  // What was set up and done in one session.
-  const summary = (session) => {
+  // What was set up and done in one session. `tcp` for the table, which leaves
+  // the count out in a narrow window; the Overview has it in a tile.
+  const summary = (session, tcp = false) => {
     const overview = session.overview || {};
     const scopeBody = (overview.scope || []).length
       ? `<div class="dashboard-chips">${overview.scope.map((pattern) => `<span class="dashboard-chip">${escapeHtml(pattern)}</span>`).join("")}`
@@ -11319,14 +11312,15 @@ function renderDashboard({ selectedRow = null } = {}) {
     const sections = [
       section("Scope", scopeBody + excludedBody),
       section("Hosts", list((overview.top_hosts || []).map((entry) => `${escapeHtml(entry.host)} <span class="dashboard-dim">${Number(entry.requests).toLocaleString()}</span>`))),
-      section("Marked and kept", list(kept)),
-      section("TCP", session.tcp_connection_count > 0
+      section("Notes and tags", list(kept)),
+      section("TCP", !tcp ? "" : session.tcp_connection_count > 0
         ? `<p>${Number(session.tcp_connection_count).toLocaleString()} connection${session.tcp_connection_count === 1 ? "" : "s"}</p>`
         : session.tcp_connection_count === null ? '<p class="dashboard-dim">Count unavailable</p>' : ""),
       section("Scans", list(scans) + (overview.activity_count > scans.length ? `<p class="dashboard-dim">${more(scans.length, overview.activity_count).trim()} earlier</p>` : "")),
       section("Findings", findingBadges ? `<div class="dashboard-severities">${findingBadges}</div>` : ""),
     ].join("");
-    return sections ? `<div class="dashboard-detail-grid">${sections}</div>` : '<p class="dashboard-dim">Nothing recorded yet.</p>';
+    return sections ? `<div class="dashboard-detail-grid">${sections}</div>`
+      : session.tcp_connection_count > 0 ? "" : '<p class="dashboard-dim">Nothing recorded yet.</p>';
   };
   if (!selectedRow) renderSessionPageView();
   if (state.sessionPageView === "overview") {
@@ -11345,12 +11339,13 @@ function renderDashboard({ selectedRow = null } = {}) {
     els.sessionOverviewStorage.hidden = !shown;
     const websockets = Number(shown?.websocket_count) || 0;
     const tcp = Number(shown?.tcp_connection_count) || 0;
+    const tcpNote = tcp ? `${tcp.toLocaleString()} TCP` : shown?.tcp_connection_count === null ? "TCP count unavailable" : "";
     els.sessionOverviewTiles.innerHTML = shown ? [
       tile("Requests", formatCappedCount(shown.request_count),
         [websockets ? `${websockets.toLocaleString()} WebSocket` : "",
-          tcp ? `${tcp.toLocaleString()} TCP` : ""].filter(Boolean).join(" · ")),
-      tile("Findings", sessionFindingCount(shown).toLocaleString(), severityLine(shown.overview?.findings)),
-      tile("Last HTTP capture", shown.overview?.last_captured_at ? escapeHtml(formatTimestamp(shown.overview.last_captured_at)) : "None yet"),
+          tcpNote].filter(Boolean).join(" · ")),
+      tile("Findings", sessionFindingCount(shown).toLocaleString()),
+      shown.overview?.last_captured_at ? tile("Last HTTP capture", escapeHtml(formatTimestamp(shown.overview.last_captured_at))) : "",
       tile("On disk", formatSize(shown.storage_bytes)),
     ].join("") : "";
     els.sessionOverviewDetail.innerHTML = shown ? summary(shown) : "";
@@ -11359,15 +11354,7 @@ function renderDashboard({ selectedRow = null } = {}) {
     return;
   }
 
-  // Activation changes selection before its reload finishes. Keep folder opens
-  // bound to the path still on screen if that reload is delayed or fails.
-  state.dashboardStorageSessionId = current?.id || null;
-  els.dashboardCurrentSessionPath.textContent = current?.storage_path || "";
-  // The header names where the selected session is kept; with none there is
-  // nothing to name. Its counts are the row's own.
-  els.dashboardCurrentSessionStorage.hidden = !current;
-
-  els.dashboardDetail.innerHTML = current ? `<h3>${escapeHtml(current.name)}</h3>${summary(current)}` : "";
+  els.dashboardDetail.innerHTML = current ? `<h3>${escapeHtml(current.name)}</h3>${summary(current, true)}` : "";
 
   // Keep the original button under the pointer for the second click of a
   // double-click. Selection changes neither the sort nor the totals.
@@ -11402,8 +11389,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       [totals.websockets ? `${totals.websockets.toLocaleString()} WebSocket` : "",
         totals.tcp || totals.tcpUnknown ? `${totals.tcp.toLocaleString()}${totals.tcpUnknown ? "+" : ""} TCP${totals.tcpUnknown ? " · some unavailable" : ""}` : ""].filter(Boolean).join(" · ")),
     tile("Findings", findingTotal.toLocaleString(), severityLine(totals.findings)),
-    tile("Last HTTP capture", totals.latest ? escapeHtml(formatTimestamp(totals.latest.at)) : "None yet",
-      totals.latest ? escapeHtml(totals.latest.name) : ""),
+    totals.latest ? tile("Last HTTP capture", escapeHtml(formatTimestamp(totals.latest.at)), escapeHtml(totals.latest.name)) : "",
   ].join("") : "";
   const largest = Math.max(1, ...state.sessions.map((session) => Number(session.storage_bytes) || 0));
 
@@ -11440,17 +11426,17 @@ function renderDashboard({ selectedRow = null } = {}) {
           const portTitle = feed.kind === "main" ? "The proxy listener records into this session"
             : "This session records from its own port";
           return `
-          <tr class="${["history-row", session.id === state.selectedSessionId && "selected", shown && "session-active"].filter(Boolean).join(" ")}" data-id="${session.id}">
+          <tr class="${["history-row", session.id === state.selectedSessionId && "selected", shown && "session-active", feed.kind !== "none" && (sessionCapturePaused(session.id) ? "session-paused" : "session-receiving")].filter(Boolean).join(" ")}" data-id="${session.id}"${shown ? ' aria-current="true"' : ""}>
             <td>${renamingHere && state.sessionRename.id === session.id
               ? `<input class="session-name-input" type="text" value="${escapeHtml(state.sessionRename.draft)}" aria-label="Rename session ${escapeHtml(session.name)}" spellcheck="false" autocomplete="off" />`
-              : `<button class="session-name session-select-button" type="button" title="${escapeHtml(session.name)}" aria-pressed="${session.id === state.selectedSessionId}" aria-label="Select session ${escapeHtml(session.name)}">${sessionMakerMark(session)}${escapeHtml(session.name)}</button>`}${port ? `<span class="session-sidebar-port in-table" title="${portTitle}">${escapeHtml(port)}</span>` : ""}${sessionIdentity(session.overview) ? `<div class="session-identity">${escapeHtml(sessionIdentity(session.overview))}</div>` : ""}</td>
+              : `<button class="session-name session-select-button" type="button" title="${escapeHtml(session.name)}" aria-pressed="${session.id === state.selectedSessionId}" aria-label="Select session ${escapeHtml(session.name)}">${sessionMakerMark(session)}${escapeHtml(session.name)}</button>`}${port ? `<span class="session-sidebar-port in-table" title="${portTitle}">${escapeHtml(port)}</span>` : ""}</td>
             <td class="session-group-cell"${session.group ? ` title="${escapeHtml(session.group)}"` : ""}>${session.group ? escapeHtml(session.group) : '<span class="dashboard-dim">Default</span>'}</td>
             <td><div class="session-size"><span class="session-size-bar"><span style="width:${Math.max(2, Math.round((Number(session.storage_bytes) || 0) / largest * 100))}%"></span></span>${formatSize(session.storage_bytes)}</div></td>
             <td>${formatCappedCount(session.request_count)}</td>
             <td>${formatCappedCount(session.websocket_count, retainedEntriesCap())}</td>
             <td title="${session.tcp_connection_count == null ? "TCP count unavailable" : "Retained TCP connections"}">${session.tcp_connection_count == null ? "—" : Number(session.tcp_connection_count).toLocaleString()}</td>
             <td class="dashboard-findings${SEVERITIES.find((name) => session.overview?.findings?.[name]) ? ` severity-text-${SEVERITIES.find((name) => session.overview?.findings?.[name])}` : ""}">${sessionFindingCount(session).toLocaleString()}</td>
-            <td>${session.overview?.last_captured_at ? escapeHtml(formatTimestamp(session.overview.last_captured_at)) : "-"}</td>
+            <td>${session.overview?.last_captured_at ? escapeHtml(formatTimestamp(session.overview.last_captured_at)) : "—"}</td>
             <td>${escapeHtml(formatTimestamp(session.created_at))}</td>
             <td>
               ${shown ? "" : `<div class="session-actions">
@@ -11686,6 +11672,13 @@ function renderSessionSidebar(changedIds = null) {
   if (editing) wireSessionRenameInput(selection, list);
 }
 
+function sessionCapturePaused(sessionId) {
+  const viewedId = typeof currentSessionId === "function" ? currentSessionId() : null;
+  return sessionId === viewedId && typeof state.runtime?.http_capture_enabled === "boolean"
+    ? !state.runtime.http_capture_enabled
+    : state.sessionActivity?.get(sessionId)?.capturePaused === true;
+}
+
 function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinned || []).includes(session.id), searching = false) {
   const name = escapeHtml(session.name);
   if (editing?.id === session.id) {
@@ -11708,10 +11701,7 @@ function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinn
   const port = feed.kind !== "none" && feed.port ? `:${feed.port}` : "";
   const portTitle = feed.kind === "main" ? "The proxy listener records into this session"
     : "This session records from its own port";
-  const viewedId = typeof currentSessionId === "function" ? currentSessionId() : null;
-  const capturePaused = session.id === viewedId && typeof state.runtime?.http_capture_enabled === "boolean"
-    ? !state.runtime.http_capture_enabled
-    : activity?.capturePaused === true;
+  const capturePaused = sessionCapturePaused(session.id);
   const pausedTitle = feed.kind === "main"
     ? "Main proxy · Capture paused"
     : "Session port · Capture paused";

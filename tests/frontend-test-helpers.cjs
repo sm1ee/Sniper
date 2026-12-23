@@ -148,7 +148,7 @@ function loadFunctions(names, globals = {}) {
   }
   // The Session table names a session as the sidebar does, and a severity as
   // the Findings table does.
-  if (names.includes("renderDashboard")) names = [...new Set([...names, "sessionIdentity", "severityLabel"])];
+  if (names.includes("renderDashboard")) names = [...new Set([...names, "sessionCapturePaused", "severityLabel"])];
   // Whatever says where a session's traffic comes from asks these. A fixture
   // that supplies one of its own keeps it.
   const feedCallers = ["renderDashboard", "sessionSidebarRow", "syncHttpCapturePill", "emptySessionMessage",
@@ -165,7 +165,7 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "renderUnsavedCapture"])];
   }
   // A row says under its name what the list's menu chose from what it offers.
-  if (names.includes("sessionSidebarRow")) names = [...new Set([...names, "sessionRowDetail", "sessionDay", "sessionIdentity"])];
+  if (names.includes("sessionSidebarRow")) names = [...new Set([...names, "sessionRowDetail", "sessionDay", "sessionIdentity", "sessionCapturePaused"])];
   if (names.some(name => ["showSessionViewMenu", "toggleSessionRowDetail"].includes(name))) {
     names = [...new Set([...names, "sessionRowDetailChoices"])];
   }

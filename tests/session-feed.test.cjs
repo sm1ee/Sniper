@@ -244,11 +244,16 @@ test("the table of all sessions marks the session on screen and offers only what
   f.context.els = new Proxy({ dashboardSessionsBody: body }, { get: (target, key) => target[key] ||= element() });
   f.state.selectedSessionId = null;
   f.context.renderDashboard();
-  const rows = Object.fromEntries([...body.innerHTML.matchAll(/<tr class="([^"]*)" data-id="([^"]+)">([^]*?)<\/tr>/g)]
+  const rows = Object.fromEntries([...body.innerHTML.matchAll(/<tr class="([^"]*)" data-id="([^"]+)"[^>]*>([^]*?)<\/tr>/g)]
     .map(match => [match[2], { classes: match[1], html: match[3] }]));
   assert.equal(f.state.selectedSessionId, "idle", "the selection starts on the session on screen");
   assert.match(rows.idle.classes, /session-active/);
   assert.doesNotMatch(rows.main.classes, /session-active/);
+  // The dot is the one of the session list: green where traffic arrives.
+  assert.deepEqual(Object.entries(rows).filter(([, row]) => /session-receiving/.test(row.classes)).map(([id]) => id), ["main", "agent"]);
+  f.context.state.sessionActivity.get("agent").capturePaused = true;
+  f.context.renderDashboard();
+  assert.match(body.innerHTML, /session-paused" data-id="agent"/);
   assert.match(rows.main.html, /<span class="session-sidebar-port in-table"[^>]*>:8080<\/span>/);
   assert.match(rows.agent.html, /<span class="session-sidebar-port in-table"[^>]*>:18081<\/span>/);
   // The session on screen needs no Open. A fed session is not deleted.

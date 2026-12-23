@@ -120,10 +120,18 @@
 
       <main class="workspace">
         <section class="session-page hidden" id="dashboardShell">
-          <nav class="sub-tabs" aria-label="Session views">
-            <button class="sub-tab active" type="button" data-session-view="overview">Overview</button>
-            <button class="sub-tab" type="button" data-session-view="all">All sessions</button>
-          </nav>
+          <div class="session-page-head">
+            <nav class="sub-tabs" aria-label="Session views">
+              <button class="sub-tab active" type="button" data-session-view="overview">Overview</button>
+              <button class="sub-tab" type="button" data-session-view="all">All sessions</button>
+            </nav>
+            <details class="more-menu hidden" id="dashboardSessionsMore">
+              <summary class="secondary-action" aria-label="More">⋯</summary>
+              <div class="context-menu more-menu-list" role="menu">
+                <button class="context-menu-item" id="dashboardReloadSessionsButton" type="button" role="menuitem">Reload sessions</button>
+              </div>
+            </details>
+          </div>
           <div class="dashboard-shell">
             <section class="panel-card" id="sessionOverviewPanel">
               <header class="panel-toolbar">
@@ -139,20 +147,6 @@
               <section class="dashboard-detail" id="sessionOverviewDetail" aria-label="This session"></section>
             </section>
             <section class="panel-card hidden" id="sessionAllPanel">
-              <header class="panel-toolbar">
-                <div>
-                  <h2>Sessions</h2>
-                  <p class="dashboard-storage" id="dashboardCurrentSessionStorage"><span class="dashboard-storage-path" id="dashboardCurrentSessionPath">Loading…</span> <button class="session-path-open-btn" id="dashboardOpenStorageBtn" type="button">Open</button></p>
-                </div>
-                <div class="toolbar-actions">
-                  <details class="more-menu" id="dashboardSessionsMore">
-                    <summary class="secondary-action" aria-label="More">⋯</summary>
-                    <div class="context-menu more-menu-list" role="menu">
-                      <button class="context-menu-item" id="dashboardReloadSessionsButton" type="button" role="menuitem">Reload sessions</button>
-                    </div>
-                  </details>
-                </div>
-              </header>
               <div class="dashboard-tiles" id="dashboardTiles"></div>
               <div class="history-table-shell">
                 <table class="history-table session-table" id="dashboardSessionsTable">
@@ -167,7 +161,7 @@
                       <th data-sort-key="finding_count" aria-sort="none"><button class="session-sort-button" type="button">Findings</button></th>
                       <th data-sort-key="last_captured_at" aria-sort="none"><button class="session-sort-button" type="button">Last HTTP capture</button></th>
                       <th data-sort-key="created_at" aria-sort="descending"><button class="session-sort-button" type="button">Created</button></th>
-                      <th>Action</th>
+                      <th aria-label="Actions"></th>
                     </tr>
                   </thead>
                   <tbody id="dashboardSessionsBody"></tbody>
