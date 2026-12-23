@@ -250,10 +250,9 @@ fn fields(body: &Value) -> String {
         .iter()
         .filter(|(name, value)| {
             !value.is_null()
-                && !matches!(
-                    name.as_str(),
-                    "session_id" | "expected_active_session_id" | "expected_config_token"
-                )
+                // What the caller had read, for the server to compare.
+                && !name.starts_with("expected_")
+                && name.as_str() != "session_id"
         })
         .map(|(name, value)| match secret(name) && value != "" {
             true => format!("{}: (set)\n", words(name)),
@@ -905,14 +904,30 @@ async fn of_the_relay(
         ),
         ("PUT", ["intercept"]) => {
             let policy = session.tcp_capture.policy();
-            if body["enabled"] == false && policy.pending_count > 0 {
+            if body["enabled"] == false {
                 let done = "Turned TCP Intercept off";
-                return Ok(Act::asks("Turn TCP Intercept off?", "Apply", done)
-                    .detail(LETS_GO)
-                    .on("tcp")
-                    .again(HELD_TCP));
+                let off = Act::asks("Turn TCP Intercept off?", "Apply", done).on("tcp");
+                return Ok(match policy.pending_count {
+                    0 => off.again("TCP Intercept"),
+                    _ => off.detail(LETS_GO).again(HELD_TCP),
+                });
             }
-            plain("Change TCP Intercept?", "Apply", "Changed TCP Intercept").again("TCP Intercept")
+            // In the words of the bar above the connections.
+            let direction = match body["direction"].as_str() {
+                Some("client_to_server") => "Client → Server",
+                Some("server_to_client") => "Server → Client",
+                _ => "Both directions",
+            };
+            let filter = body["filter"]["value"].as_str();
+            let filter = filter.map(|filter| format!("\nFilter: {}", cut(filter, LINE)));
+            let (title, done) = match policy.enabled {
+                true => ("Change TCP Intercept?", "Changed TCP Intercept"),
+                false => ("Turn TCP Intercept on?", "Turned TCP Intercept on"),
+            };
+            Act::asks(title, "Apply", done)
+                .detail(direction.to_string() + &filter.unwrap_or_default())
+                .on("tcp")
+                .again("TCP Intercept")
         }
         ("POST", ["intercept", "forward-all"]) => plain(
             "Forward all held TCP data?",

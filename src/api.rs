@@ -12656,11 +12656,20 @@ mod tests {
         let all = "/api/intercepts/forward-all";
         it.asked("POST", all, own, super::Answer::Skip).await;
         // The same for TCP.
+        let path = format!("/api/tcp/intercept?session_id={}", it.session);
+        let on = serde_json::json!({
+            "enabled": true, "direction": "client_to_server", "expected_revision": 0,
+            "filter": { "kind": "text", "value": "PING" },
+        });
+        let (title, detail, ..) = it.asked("PUT", &path, on, super::Answer::Skip).await;
+        assert_eq!(
+            (title.as_str(), detail.as_str()),
+            ("Turn TCP Intercept on?", "Client → Server\nFilter: PING")
+        );
         session.tcp_capture.hold_for_test("db.example.com", b"PING");
         let off = serde_json::json!({
             "enabled": false, "direction": "both", "expected_revision": 0, "filter": null,
         });
-        let path = format!("/api/tcp/intercept?session_id={}", it.session);
         let (title, detail, ..) = it.asked("PUT", &path, off, super::Answer::Skip).await;
         assert_eq!(
             (title.as_str(), detail.as_str()),
