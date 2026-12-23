@@ -1067,7 +1067,7 @@ async fn quiet(wire: &mut Wire) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the page has loaded and nothing in it changes for a while.
+/// Whether the page has loaded and nothing in it changes or moves for a while.
 const STILL: &str = r#"new Promise((done) => {
   if (document.readyState !== "complete") return void setTimeout(done, 100, false);
   let timer;
@@ -1077,9 +1077,15 @@ const STILL: &str = r#"new Promise((done) => {
     clearTimeout(limit);
     done(still);
   };
+  // Such as a menu that slides in. What turns without an end is not waited for.
+  const moves = () =>
+    document.getAnimations().some((it) => {
+      const left = it.effect?.getComputedTiming().endTime - it.currentTime;
+      return it.playState === "running" && left < 3000;
+    });
   const again = () => {
     clearTimeout(timer);
-    timer = setTimeout(end, 400, true);
+    timer = setTimeout(() => (moves() ? again() : end(true)), 400);
   };
   const watch = new MutationObserver(again);
   const limit = setTimeout(end, 2000, false);
