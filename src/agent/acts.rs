@@ -57,6 +57,9 @@ pub struct Act {
     pub screen: Option<&'static str>,
     pub record_id: Option<Uuid>,
     pub item_id: Option<Uuid>,
+    /// What the browser calls the page and the tabs that a round is about. Two
+    /// of one site can have the same names in them.
+    pub pages: Vec<String>,
     /// Where its requests go. None for a change that sends nothing itself.
     pub sends: Vec<Destination>,
     /// What every request goes through from now on. Kept from Sniper itself
@@ -160,7 +163,7 @@ impl Destination {
 /// The same question, for the look at it after the person has answered.
 impl PartialEq for Act {
     fn eq(&self, other: &Self) -> bool {
-        self.title == other.title && self.detail == other.detail
+        self.title == other.title && self.detail == other.detail && self.pages == other.pages
     }
 }
 
@@ -862,6 +865,8 @@ fn round(
     let longest = LINE.min(DETAIL / steps.len().max(1)) - 1;
     let mut at = page.and_then(|page| drive::origin(&page.url));
     let mut sends: Vec<Destination> = Vec::new();
+    let mut pages = Vec::new();
+    let mut left = false;
     let mut site = None;
     let mut lines = Vec::new();
     let mut last = (String::new(), String::new());
@@ -885,6 +890,7 @@ fn round(
                 let tab = tab.ok_or(format!("There is no tab {number} in the last answer."))?;
                 at = drive::origin(&tab.url);
                 goes_to = at.as_deref().map(|site| host_of(site).to_string());
+                pages.push(tab.id.clone());
             }
             Step::Close => at = None,
             step if step.acts() => {
@@ -902,12 +908,14 @@ fn round(
                     }
                 }
                 goes.push(here);
+                pages.extend(page.filter(|_| !left).map(|page| page.document.clone()));
                 if let (Step::Click { .. }, Some(marked)) = (step, &marked) {
                     goes.extend(marked.leads_to.clone());
                 }
             }
             _ => {}
         }
+        left |= step.acts() || matches!(step, Step::Goto { .. } | Step::Tab { .. } | Step::Close);
         if site.is_none() && !goes.is_empty() {
             site = at.clone();
         }
@@ -974,6 +982,7 @@ fn round(
     // Not through `detail`, which would cut the last line.
     act.detail = lines.join("\n");
     act.always_asks = opens.is_some();
+    act.pages = pages;
     Ok(act.sending(sends))
 }
 

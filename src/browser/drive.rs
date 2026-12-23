@@ -337,7 +337,7 @@ pub struct Page {
     pub text: String,
     pub tabs: Vec<Tab>,
     /// The document that the marks in `text` count for.
-    document: String,
+    pub(crate) document: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -348,7 +348,7 @@ pub struct Tab {
     pub current: bool,
     /// What the browser calls it.
     #[serde(skip)]
-    id: String,
+    pub(crate) id: String,
 }
 
 /// What the text of a page says of one mark.
@@ -371,6 +371,15 @@ impl Tab {
             current: number == 1,
             id: format!("T{number}"),
         }
+    }
+}
+
+impl Marked {
+    /// Whether it is still what a card says: what it holds can be another
+    /// thing by then.
+    fn is_as(&self, before: &Self) -> bool {
+        let said = |it: &Self| (it.role.clone(), it.name.clone(), it.leads_to.clone());
+        said(self) == said(before)
     }
 }
 
@@ -398,20 +407,25 @@ impl Page {
         self.tabs.iter().find(|tab| tab.number == number)
     }
 
-    pub fn marked(&self, target: u64) -> Option<Marked> {
+    /// The line of a mark.
+    fn line(&self, target: u64) -> Option<&str> {
         let marks = [format!("@{target}"), format!("ref={target}")];
-        // A word of its own: the address of a link can have `/@21/` in it.
-        let has = |text: &str| {
-            let mut words = text.split_whitespace();
+        self.text.lines().find(|line| {
+            // What is in quotes the page wrote, so a mark there stands for
+            // nothing. Nor does one in the address of a link.
+            let plain = unquoted(line).0;
+            let mut words = plain.split_whitespace();
             words.any(|word| {
                 marks
                     .iter()
                     .any(|mark| *mark == word.trim_matches(BRACKETS))
             })
-        };
-        // What is in quotes the page wrote, so a mark there stands for nothing.
-        let mut lines = self.text.lines().map(|line| (line, unquoted(line)));
-        let (line, (plain, quoted)) = lines.find(|(_, (plain, _))| has(plain))?;
+        })
+    }
+
+    pub fn marked(&self, target: u64) -> Option<Marked> {
+        let line = self.line(target)?;
+        let (plain, quoted) = unquoted(line);
         let is_word = |word: &&str| word.starts_with(char::is_alphabetic) && !word.contains('=');
         let is_address = |text: &str| text.starts_with("http://") || text.starts_with("https://");
         let written_out = plain

@@ -110,6 +110,10 @@ async fn run(
             .map(|tab| (tab.number.to_string(), Value::from(&*tab.id)))
             .collect::<serde_json::Map<_, _>>(),
         "document": page.map(|page| &page.document),
+        "lines": round.steps.iter().filter_map(|step| {
+            let target = step.target()?;
+            Some((target.to_string(), Value::from(page?.line(target)?)))
+        }).collect::<serde_json::Map<_, _>>(),
         "origins": round.origins,
         "known": round.known(page),
         "closed": round.closed,
@@ -425,6 +429,23 @@ mod tests {
             (outcome.done, outcome.failed.as_deref()),
             (0, Some(CHANGED))
         );
+
+        let enter = Step::Press {
+            key: "Enter",
+            target: None,
+            accept: false,
+        };
+        ego.change(|state| state["spaces"][0]["tabs"][0]["document"] = json!("third"));
+        let outcome = ego.does(&mut drive, &[enter]).await;
+        assert_eq!(outcome.failed.as_deref(), Some(CHANGED));
+        // It can also get another name.
+        let page = drive.page.clone().unwrap();
+        ego.change(|state| {
+            state["snapshot"] = json!(page.text.replace("Sign in", "Place order"));
+        });
+        let outcome = ego.does(&mut drive, &[click(false)]).await;
+        assert_eq!(outcome.failed.as_deref(), Some(CHANGED));
+        assert!(ego.calls().iter().all(|call| call[0] != "p1.click"));
 
         ego.change(|state| state["click"] = json!({ "leads": "https://pay.example.com/a" }));
         let outcome = ego.does(&mut drive, &[click(false), Step::Reload]).await;

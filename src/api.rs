@@ -13296,6 +13296,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_is_allowed_for_one_page_is_not_done_on_another() {
+        let (it, shop) = agent_with_a_browser("sniper-route-agent-browser-two").await;
+        shop.with(|browser| browser.add("https://shop.example.com/account"));
+        let read = format!("/api/browser/page?session_id={}", it.session);
+        let none = serde_json::Value::Null;
+        assert_eq!(it.at_once("GET", &read, none.clone()).await.0, 200);
+        let enter = serde_json::json!({
+            "session_id": it.session, "steps": [{ "do": "press", "text": "Enter" }],
+        });
+        let call = it.call("POST", "/api/browser/page", enter);
+        while !matches!(it.items().last(), Some(What::Allow { .. })) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let card = it.items().len() as u64;
+        // Reading another tab needs no card, and makes it the one in use.
+        let other = format!("{read}&tab=2");
+        assert_eq!(it.at_once("GET", &other, none).await.0, 200);
+        assert!(it
+            .state
+            .agents
+            .answer(it.session, card, super::Answer::Send));
+        let (status, text) = call.await.unwrap();
+        assert_eq!((status, text.contains("It changed")), (403, true), "{text}");
+        assert!(shop.asked("Input.dispatchKeyEvent").is_empty());
+    }
+
+    #[tokio::test]
     async fn only_the_sessions_own_agent_reaches_its_browser() {
         let (it, shop) = agent_with_a_browser("sniper-route-agent-browser-own").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();

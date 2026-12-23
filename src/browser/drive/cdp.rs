@@ -60,6 +60,7 @@ pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<O
         browser,
         drive,
         wire: None,
+        left: false,
         notes: Vec::new(),
     };
     let mut outcome = Outcome::default();
@@ -453,6 +454,8 @@ struct Driver<'a> {
     browser: Browser,
     drive: &'a mut Drive,
     wire: Option<Wire>,
+    /// Whether a step has led away from the page that was read, or could have.
+    left: bool,
     /// The tabs that were there, so that a new one is known.
     seen: HashSet<String>,
     /// Whether a step uses the mouse or the keys.
@@ -463,6 +466,10 @@ struct Driver<'a> {
 impl Driver<'_> {
     async fn step(&mut self, step: &Step, round: &Round<'_>) -> Result<(), String> {
         let origins = round.origins;
+        let read = self.drive.page.clone().unwrap_or_default();
+        let still_there = !self.left;
+        self.left |=
+            step.acts() || matches!(step, Step::Goto { .. } | Step::Tab { .. } | Step::Close);
         match step {
             Step::Goto { url } => return self.goto(url, origins).await,
             Step::Tab { number } => {
@@ -477,9 +484,18 @@ impl Driver<'_> {
         if step.acts() && !origin(&url).is_some_and(|origin| origins.contains(&origin)) {
             return Err(went_on(&url));
         }
-        let read = self.drive.page.as_ref().map(|page| &page.document);
-        if step.target().is_some() && read != Some(&document) {
+        let of_the_read = step.target().is_some() || (step.acts() && still_there);
+        if of_the_read && read.document != document {
             return Err(CHANGED.to_string());
+        }
+        if let Some(target) = step.target().filter(|_| step.acts()) {
+            // A script can give an element another name, and it stays the same
+            // element.
+            let now = self.page().await?.and_then(|now| now.marked(target));
+            let as_read = now.zip(read.marked(target));
+            if !as_read.is_some_and(|(now, before)| now.is_as(&before)) {
+                return Err(CHANGED.to_string());
+            }
         }
         let wire = self.wire().await?;
         wire.accept = step.accepts();
@@ -1093,6 +1109,61 @@ mod tests {
         assert_eq!(outcome.failed.as_deref(), Some(why));
         assert!(shop.asked("Page.reload").is_empty());
         assert_eq!(drive.page.unwrap().url, "https://pay.example.com/a");
+    }
+
+    #[tokio::test]
+    async fn a_key_is_for_the_page_that_was_read() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        let enter = Step::Press {
+            key: "Enter",
+            target: None,
+            accept: false,
+        };
+        round(&shop, &mut drive, &[]).await.unwrap();
+        // Another page of the same site.
+        shop.with(|browser| browser.lead("T1", SHOP));
+        let scroll = Step::Scroll {
+            target: None,
+            up: false,
+        };
+        let steps = [scroll, enter.clone()];
+        let outcome = round(&shop, &mut drive, &steps).await.unwrap();
+        assert_eq!(
+            (outcome.done, outcome.failed.as_deref()),
+            (1, Some(CHANGED))
+        );
+        assert!(shop.asked("Input.dispatchKeyEvent").is_empty());
+        // Where the round itself leads to, it goes on.
+        shop.with(|browser| browser.click = Some(Brings::Page(SHOP)));
+        for first in [click(false), goto(SHOP)] {
+            let outcome = round(&shop, &mut drive, &[first, enter.clone()]).await;
+            let outcome = outcome.unwrap();
+            assert_eq!((outcome.done, outcome.failed), (2, None));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_element_with_another_name_is_not_the_one_on_the_card() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        shop.with(|browser| browser.click = Some(Brings::Name("Place order")));
+        let twice = [click(false), click(false)];
+        let outcome = round(&shop, &mut drive, &twice).await.unwrap();
+        assert_eq!(
+            (outcome.done, outcome.failed.as_deref()),
+            (1, Some(CHANGED))
+        );
+        // The page that comes with the answer has the new name.
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        // What a field holds is not its name.
+        let steps = ["password", "a"].map(|text| Step::Type {
+            target: 7,
+            text: text.to_string(),
+        });
+        shop.with(|browser| browser.nodes[2]["value"] = json!({ "value": "password" }));
+        let outcome = round(&shop, &mut drive, &steps).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (2, None));
     }
 
     #[tokio::test]

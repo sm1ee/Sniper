@@ -12,6 +12,8 @@ let task;
 let taken = false;
 // The entry of the tab in use, as `task.tabs()` gives it.
 let tab;
+// Whether a step has led away from the page that was read, or could have.
+let left = false;
 
 const idOf = (entry) => entry.label ?? entry.targetId;
 // "unknown" is how ego marks the tabs of the person.
@@ -165,8 +167,24 @@ async function follow(step, receipt) {
   await quiet();
 }
 
+// What a line of the text says of its mark: the role, the name, and where it
+// leads. What it holds is left out, which can be another thing by then.
+function said(text, target) {
+  const marks = [`@${target}`, `ref=${target}`];
+  for (const line of text.split("\n")) {
+    const plain = line.replace(/"(?:\\.|[^"\\])*"/g, " ").split(/\s+/);
+    if (!plain.some((word) => marks.includes(word.replace(/^[[(,]+|[\]),]+$/g, "")))) continue;
+    const role = plain.find((word) => /^[a-z]/i.test(word) && !word.includes("="));
+    const quoted = [...line.matchAll(/(=\s*)?"((?:\\.|[^"\\])*)"/g)];
+    const name = quoted.find((found) => !found[1])?.[2];
+    return JSON.stringify([role, name, line.match(/https?:\/\/[^\s"\])>,]+/)?.[0]]);
+  }
+}
+
 // Does one step. Answers why not, or nothing.
 async function run(step) {
+  const stillThere = !left;
+  left ||= acts.includes(step.do) || ["goto", "tab", "close"].includes(step.do);
   if (step.do === "goto") {
     if (!given.origins.includes(originOf(step.url))) return { went_on: step.url };
     // The person's tabs stay where they are.
@@ -194,7 +212,8 @@ async function run(step) {
     if (!given.origins.includes(originOf(url))) return { went_on: url };
   }
   const at = "@" + step.target;
-  if (step.target && (await documentOf(page)) !== given.document) return given.changed;
+  const ofTheRead = step.target || (acts.includes(step.do) && stillThere);
+  if (ofTheRead && (await documentOf(page)) !== given.document) return given.changed;
   switch (step.do) {
     case "back": {
       const why = await back(page);
@@ -207,6 +226,9 @@ async function run(step) {
       // first, so that the page can be asked what it is over.
       await page.hover(at);
       if (await page.evaluate(over)) return given.in_a_frame;
+      // A script can give an element another name, and it keeps its mark.
+      if (said(await snapshot(page), step.target) !== said(given.lines[step.target], step.target))
+        return given.changed;
       return follow(step, await page.click(at));
     case "type":
       await page.focus(at);
@@ -231,16 +253,21 @@ async function run(step) {
   }
 }
 
+async function snapshot(page) {
+  const text = await page.snapshot({ scope: "full_page" });
+  return typeof text === "string" ? text : JSON.stringify(text);
+}
+
 async function read() {
   if (!tab) await pick();
   if (!tab) return null;
   await quiet();
   const { page } = tab;
   const document = await documentOf(page);
-  const text = await page.snapshot({ scope: "full_page" });
+  const text = await snapshot(page);
   return {
     document,
-    text: typeof text === "string" ? text : JSON.stringify(text),
+    text,
     url: await page.url(),
     title: await page.title(),
     tabs: (await task.tabs()).map((entry) => ({

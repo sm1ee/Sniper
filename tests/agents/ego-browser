@@ -65,7 +65,7 @@ function pageOf(tab) {
       if (text.includes("activeElement")) return state.focused ?? false;
       throw new Error("not played");
     },
-    snapshot: async ({ scope }) => (scope === "full_page" ? SNAPSHOT : ""),
+    snapshot: async ({ scope }) => (scope === "full_page" ? (state.snapshot ?? SNAPSHOT) : ""),
     async close() {
       const { tabs } = tab.space;
       tabs.splice(tabs.indexOf(tab), 1);

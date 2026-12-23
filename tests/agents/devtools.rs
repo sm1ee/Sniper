@@ -22,6 +22,8 @@ pub enum Brings {
     Dialog(&'static str, &'static str),
     Page(&'static str),
     Tab(&'static str),
+    /// Another name for the button itself.
+    Name(&'static str),
 }
 
 #[derive(Default)]
@@ -269,6 +271,10 @@ impl Browser {
                     Some(Brings::Tab(url)) => {
                         self.add(url);
                         event("Page.windowOpen", json!({ "url": url }))
+                    }
+                    Some(Brings::Name(name)) => {
+                        self.nodes[1]["name"]["value"] = json!(name);
+                        None
                     }
                     None => None,
                 };
