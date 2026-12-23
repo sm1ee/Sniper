@@ -210,6 +210,8 @@ pub struct AppState {
     pub sign_ins: Arc<crate::sign_ins::SignIns>,
     /// Stable owner token for runtime-state writes from this app process.
     pub runtime_instance_id: uuid::Uuid,
+    /// Before any session was loaded.
+    started_at: chrono::DateTime<chrono::Utc>,
     /// Session-keyed so an uncertain read-only workspace commit remains gated
     /// when that context is promoted to a writable one.
     workspace_retention_uncertain: Arc<crate::history_retention::WorkspaceDurabilityGate>,
@@ -298,6 +300,7 @@ fn browser_sends_to(
 
 impl AppState {
     pub fn new(config: AppConfig) -> Result<Self> {
+        let started_at = chrono::Utc::now();
         // Before any listener answers: a browser an earlier run opened may still
         // have its DevTools port, which the proxy refuses to another machine.
         crate::browser::recover_driver_ports(&config.data_dir);
@@ -379,6 +382,7 @@ impl AppState {
             drives: Arc::default(),
             sign_ins,
             runtime_instance_id,
+            started_at,
             workspace_retention_uncertain: Arc::new(Default::default()),
             retention_persistence_uncertain: Arc::new(Default::default()),
             upstream_peer_durability_gates: Arc::new(Default::default()),
@@ -2742,6 +2746,7 @@ impl AppState {
         let ui_addr = self.get_active_ui_addr().await;
         RuntimeInfo {
             runtime_instance_id: self.runtime_instance_id,
+            started_at: self.started_at,
             proxy_addr: active_addr.to_string(),
             ui_addr: ui_addr.to_string(),
             max_entries: self.config.max_entries,
@@ -3312,6 +3317,8 @@ impl Drop for UpdateArtifactGuard {
 #[derive(Clone, Debug, Serialize)]
 pub struct RuntimeInfo {
     pub runtime_instance_id: uuid::Uuid,
+    /// What a session's event log has from this time on is of this run.
+    pub started_at: chrono::DateTime<chrono::Utc>,
     pub proxy_addr: String,
     pub ui_addr: String,
     pub max_entries: usize,
@@ -5066,6 +5073,25 @@ mod tests {
             assert_eq!(listed(&AppState::new(config).unwrap(), id), 2, "{before}");
             let _ = std::fs::remove_dir_all(data_dir);
         }
+    }
+
+    // A window tells by this time what the start of Sniper said itself.
+    #[tokio::test]
+    async fn what_a_start_says_is_later_than_its_time() {
+        let (data_dir, state) = rename_session_test_state();
+        let config = state.config.clone();
+        let history = state.session().await.storage_dir().join("tcp-history");
+        fs::create_dir_all(&history).unwrap();
+        fs::write(history.join(format!("{}.json", uuid::Uuid::new_v4())), b"{").unwrap();
+        drop(state);
+        let before = chrono::Utc::now();
+        let state = AppState::new(config).unwrap();
+        let said = state.session().await.event_log.list(None).await[0].captured_at;
+        let info = serde_json::to_value(state.runtime_info().await).unwrap();
+        let started: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(info["started_at"].clone()).unwrap();
+        assert!(before <= started && started <= said, "{started} {said}");
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]

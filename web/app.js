@@ -932,8 +932,9 @@ let _eventLogMutationGeneration = 0;
 let _eventLogClearGeneration = 0;
 let _eventLogIsWhole = false;
 let _eventLogFrame = 0;
-// The time of the newest event each session's log had on screen. A window
-// starts it at what it finds: that is no news.
+// The time of the newest event each session's log had on screen. What an
+// earlier run of Sniper left there is no news. What this one said is, from its
+// start on: nobody saw a session that could not be read whole.
 const _eventLogSeen = new Map();
 let _websocketDetailPendingId = null;
 let _websocketDetailPendingSessionId = null;
@@ -9254,7 +9255,10 @@ async function loadEventLog() {
       [...state.eventLog.slice(0, came), ...entries],
       goesOn ? state.eventLog.slice(came) : [],
     );
-    if (!_eventLogSeen.has(sessionId)) _eventLogSeen.set(sessionId, Date.parse(state.eventLog[0]?.captured_at) || 0);
+    if (!_eventLogSeen.has(sessionId)) {
+      const started = Date.parse(state.settings?.started_at) || Infinity;
+      _eventLogSeen.set(sessionId, Math.min(started, Date.parse(state.eventLog[0]?.captured_at) || 0));
+    }
     renderEventLog();
   } catch (error) {
     if (!isCurrent()) return;

@@ -58,6 +58,19 @@ test("a warning or an error that came since shows on the Logger tab until Logger
   assert.equal(f.dot(), "", "it came while the log was on screen");
 });
 
+test("a problem that the start of Sniper found is news to the first window", async () => {
+  const f = fixture();
+  f.state.settings = { started_at: event("", 2).captured_at };
+  f.saved.a = [event("a history could not be read", 3, "warn", "session"), event("yesterday", 1, "error")];
+  await f.show("a");
+  assert.equal(f.dot(), "is-warning", "and what is older than the start is not");
+  f.state.activeTool = "logger";
+  f.context.renderEventLog();
+  f.state.activeTool = "proxy";
+  await f.show("a");
+  assert.equal(f.dot(), "");
+});
+
 test("a request that failed in the traffic is no news: a browser makes them all day", async () => {
   const f = fixture();
   await f.show("a");
