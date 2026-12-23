@@ -29552,7 +29552,7 @@ function packetRequestForAction(message) {
   if (hosts.length !== 1) return fail("Retained Host header is unavailable or ambiguous");
   try {
     const host = new URL(`${message.scheme}://${hosts[0].value}`);
-    if (host.host !== target.host || host.username || host.password || host.pathname !== "/" || host.search || host.hash) return fail("Retained Host does not match the target");
+    if (host.username || host.password || host.pathname !== "/" || host.search || host.hash) return fail("Retained Host names no server");
     validateRawHttpBodyFraming(headers, length, [length]);
   } catch (_) { return fail("Retained request framing is inconsistent"); }
   return { reason: "", request: { scheme: message.scheme, host: message.authority, method: message.method, path: message.path,
