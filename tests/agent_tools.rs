@@ -3630,6 +3630,97 @@ async fn a_saved_value_stays_at_its_host_in_the_browser_too() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_that_copies_a_part_of_a_message_is_not_set_without_the_person() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let rule = |search: &str, replace: &str, regex: bool| {
+        json!({
+            "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "response",
+            "target": "body", "search": search, "replace": replace, "regex": regex,
+            "case_sensitive": true,
+        })
+    };
+    let set = |rules: Value| json!({ "operation": "capture.auto_replace.set", "content": rules.to_string() });
+    let count = || async {
+        fixture
+            .state
+            .session()
+            .await
+            .match_replace
+            .snapshot()
+            .await
+            .len()
+    };
+    let copying = [
+        ("session=(.{16})", "note $1 session=$1", "$1"),
+        ("session=(.{16})", "$1x", "$1"),
+        ("session=.{16}", "$0 $0", "$0"),
+        ("session=(?P<half>.{16})", "$$ ${half}", "$half"),
+    ];
+    // Every card is one of its own, in each mode that has one.
+    for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+        fixture.state.agents.set_mode(fixture.session, mode);
+        for answer in [Answer::SendAndStopAsking, Answer::Skip] {
+            let (search, replace, _) = copying[0];
+            let rules = set(json!([rule(search, replace, true)]));
+            let (_, told) = fixture.asked(&tools, "action", rules, answer).await;
+            assert_eq!(told.is_ok(), count().await == 1, "{mode:?}");
+            fixture
+                .state
+                .session()
+                .await
+                .match_replace
+                .replace_all(Vec::new())
+                .await;
+        }
+    }
+
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let plain = || rule("X-Old", "X-New", false);
+    for (search, replace, named) in copying {
+        let rules = set(json!([plain(), rule(search, replace, true)]));
+        let told = tools.call("action", rules).await.expect_err(replace);
+        let why = format!(
+            "This rule copies a part of a message with {named}. In Never ask no rule may do \
+             that: write the text itself, or ask the person to make the rule."
+        );
+        assert!(told.contains(&why), "{replace}: {told}");
+        assert_eq!(count().await, 0, "{replace}");
+    }
+    for rules in [
+        json!([rule("price", "$1", false)]),
+        json!([rule("price: .", "$$1", true)]),
+        json!([rule("price: .", "$5", true)]),
+        json!([rule("price: .", "US$ 5", true)]),
+    ] {
+        tools
+            .call("action", set(rules.clone()))
+            .await
+            .expect(&rules.to_string());
+    }
+
+    // One of the person's stays when the agent sets another beside it, and it
+    // can be turned off, but not on.
+    let mut theirs = rule(copying[0].0, copying[0].1, true);
+    let person = json!({ "session_id": fixture.session, "rules": [theirs] });
+    let done = fixture.post("/api/match-replace", &person).await;
+    assert!(done.status().is_success());
+    tools
+        .call("action", set(json!([theirs, plain()])))
+        .await
+        .unwrap();
+    assert_eq!(count().await, 2);
+    theirs["enabled"] = json!(false);
+    tools.call("action", set(json!([theirs]))).await.unwrap();
+    theirs["enabled"] = json!(true);
+    let told = tools
+        .call("action", set(json!([theirs])))
+        .await
+        .unwrap_err();
+    assert!(told.contains("In Never ask no rule may do that"), "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_page_comes_in_parts() {
     let fixture = Fixture::start().await;
     let (tools, _messages) = fixture.agent();

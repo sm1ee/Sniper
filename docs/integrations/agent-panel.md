@@ -192,7 +192,8 @@ try to talk it into either.
 - Auto scan, and a scan on urlscan.io, which others can see
 
 **Never ask** shows no card for these either. The agent can change Scope then, and
-so what it may send. Use it with targets you trust.
+so what it may send. Use it with targets you trust. A match and replace rule that
+copies a part of a message with `$1` is refused there.
 
 ## What leaves your computer
 
@@ -221,8 +222,8 @@ connections or relayed data, a place it names for the Fuzzer and the text an att
 stops at are looked for in what it is shown. A sequence it runs takes a hidden value
 whole or not at all. A pattern it puts in a sequence step or in a scanner, intercept or
 match and replace rule still meets the traffic as it is, so what comes of it tells
-whether the pattern was there. A match and replace rule can also copy a part of a value
-to another place.
+whether the pattern was there. A match and replace rule that copies a part of a message,
+with `$1` for one, always shows its card, and in Never ask it is refused.
 
 **The rest of a URL, a body or a page in the browser is sent as it is**, personal
 data included. So is a token under a name that does not tell, when no header in the

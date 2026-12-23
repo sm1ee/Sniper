@@ -76,6 +76,8 @@ pub struct Act {
     /// or deletes. What the agent reads comes from the servers it tests, and
     /// could talk it into either.
     pub risky: bool,
+    /// Why it is refused in "Never ask", where no person would see it.
+    pub needs_person: Option<String>,
 }
 
 /// Where a request goes.
@@ -1477,14 +1479,24 @@ pub async fn read_act(
             if detail.is_empty() {
                 detail = "The same rules in another order".to_string();
             }
-            Act::asks(
+            let mut act = Act::asks(
                 "Change the Replace rules?",
                 "Apply",
                 "Changed the Replace rules",
             )
             .detail(detail)
             .on("replace")
-            .risky()
+            .risky();
+            // A piece of what is hidden from the agent reads as any other text.
+            let had: Vec<_> = now.iter().map(|rule| json!(rule)).collect();
+            let new = next.iter().filter(|rule| !had.contains(&json!(rule)));
+            act.needs_person = new.filter_map(MatchReplaceRule::copies).next().map(|part| {
+                format!(
+                    "This rule copies a part of a message with {part}. In Never ask no rule may \
+                     do that: write the text itself, or ask the person to make the rule."
+                )
+            });
+            act
         }
 
         ("PATCH", ["transactions", id, "annotations"]) => {

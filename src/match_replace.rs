@@ -101,6 +101,20 @@ impl MatchReplaceRule {
         self.annotation_only_enabled.is_none() && self.enabled
     }
 
+    /// The part of a message that its replacement copies, such as `$1`, if it
+    /// replaces anything.
+    pub(crate) fn copies(&self) -> Option<String> {
+        if !self.regex || !self.replacement_enabled() {
+            return None;
+        }
+        // One that is no pattern for text can still be one for bytes.
+        let groups = compile_rule_regex(self).map_or(usize::MAX, |regex| regex.captures_len());
+        let replace = numbered_groups(&self.replace, groups).replace("$$", "");
+        let part = Regex::new(r"\$(?:\{([^}]*)\}|(\w+))").expect("a pattern");
+        let (_, [name]) = part.captures(&replace)?.extract();
+        Some(format!("${name}"))
+    }
+
     fn stage(&self) -> &'static str {
         match self.scope {
             MatchReplaceScope::Request => "request",
@@ -1868,6 +1882,36 @@ mod tests {
             assert_eq!(applied.annotations.color.is_some(), expected_match);
             assert_eq!(applied.request.body, "flag");
         }
+    }
+
+    #[test]
+    fn a_rule_says_which_part_of_a_message_it_copies() {
+        let mut rule = replacing_rule(MatchReplaceScope::Response, "(?P<a>x)(y)", "");
+        rule.regex = true;
+        for (replace, part) in [
+            ("$1", Some("$1")),
+            ("a $2b", Some("$2")),
+            ("$0", Some("$0")),
+            ("$$$1", Some("$1")),
+            ("${1}", Some("$1")),
+            ("${a}-", Some("$a")),
+            ("$a", Some("$a")),
+            ("", None),
+            ("$$1", None),
+            ("$3", None),
+            ("US$ 5$", None),
+        ] {
+            rule.replace = replace.to_string();
+            assert_eq!(rule.copies().as_deref(), part, "{replace}");
+        }
+        // The bytes of a body can have what no text has.
+        rule.search = r"(?-u:(\xff))".to_string();
+        rule.replace = "$1".to_string();
+        assert!(rule.copies().is_some());
+        rule.enabled = false;
+        assert_eq!(rule.copies(), None);
+        (rule.enabled, rule.regex) = (true, false);
+        assert_eq!(rule.copies(), None);
     }
 
     #[test]
