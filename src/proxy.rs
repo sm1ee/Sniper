@@ -2273,6 +2273,16 @@ fn default_port_for_scheme(scheme: &str) -> Result<u16> {
     }
 }
 
+/// The host and the port of a target that names them.
+pub(crate) fn host_of_target(target: &RequestTargetOverride, scheme: &str) -> Result<String> {
+    let authority = parse_replay_target_authority(&target.host, scheme)?;
+    let port = replay_target_port(target.port.trim(), scheme, authority.port)?;
+    Ok(format!(
+        "{}:{port}",
+        build_authority_without_port(&authority.host)
+    ))
+}
+
 fn build_authority_without_port(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') && !host.ends_with(']') {
         format!("[{host}]")

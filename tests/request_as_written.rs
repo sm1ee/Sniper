@@ -15,7 +15,7 @@ use rustls::{
 };
 use sniper::{
     config::AppConfig,
-    fuzzer::{start_attack, FuzzerAttackOptions, FuzzerAttackType},
+    fuzzer::{start_attack, FuzzerAttackOptions, FuzzerAttackRecord, FuzzerAttackType},
     model::{EditableRequest, HeaderRecord, RequestTargetOverride, TransactionRecord},
     proxy::{send_replay_request, try_send_replay_request_for_session, SentFrom},
     runtime::RuntimeSettingsUpdate,
@@ -243,6 +243,58 @@ async fn replay_sends_a_request_as_written() {
     }
 }
 
+/// Runs an attack to its end.
+async fn attack(
+    state: &Arc<AppState>,
+    template: EditableRequest,
+    payloads: Vec<String>,
+    version: Option<String>,
+    target: Option<RequestTargetOverride>,
+) -> FuzzerAttackRecord {
+    let session = state.session().await;
+    let options = FuzzerAttackOptions {
+        attack_type: FuzzerAttackType::Sniper,
+        url_encode: false,
+        concurrency: 1,
+        delay: None,
+        stop_match: None,
+        by_agent: false,
+    };
+    let started = start_attack(
+        state.clone(),
+        session.clone(),
+        template,
+        payloads,
+        None,
+        version,
+        target,
+        options,
+    );
+    let mut attack = started.await.unwrap();
+    while attack.running {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        attack = session.fuzzer.get(attack.id).await.unwrap();
+    }
+    attack
+}
+
+#[tokio::test]
+async fn a_payload_that_is_the_whole_host_goes_to_the_target() {
+    let origin = Origin::start().await;
+    let state = state("written-host");
+    for payload in ["other.example.com", "a b", "x@y", ""] {
+        let text = format!("GET /x HTTP/1.1\r\nHost: {payload}\r\n\r\n");
+        let (mut template, version) = read(&text, "$payload$");
+        template.headers[0].value = "$payload$".into();
+        origin.expect(&text, OK);
+        let payloads = vec![payload.to_string()];
+        let target = origin.as_target();
+        let sent = attack(&state, template, payloads, Some(version), target).await;
+        assert_eq!(sent.results[0].note, None, "{payload}");
+        assert_eq!(origin.came(), [text], "{payload}");
+    }
+}
+
 #[tokio::test]
 async fn an_attack_and_a_sequence_send_a_request_as_written() {
     let origin = Origin::start().await;
@@ -256,30 +308,9 @@ async fn an_attack_and_a_sequence_send_a_request_as_written() {
 
         let mut template = request.clone();
         template.method = format!("\u{a7}{}\u{a7}", request.method);
-        let attack = start_attack(
-            state.clone(),
-            session.clone(),
-            template,
-            vec![request.method.clone()],
-            None,
-            Some(version.clone()),
-            origin.as_target(),
-            FuzzerAttackOptions {
-                attack_type: FuzzerAttackType::Sniper,
-                url_encode: false,
-                concurrency: 1,
-                delay: None,
-                stop_match: None,
-                by_agent: false,
-            },
-        )
-        .await
-        .unwrap();
-        let mut attack = session.fuzzer.get(attack.id).await.unwrap();
-        while attack.running {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            attack = session.fuzzer.get(attack.id).await.unwrap();
-        }
+        let payloads = vec![request.method.clone()];
+        let target = origin.as_target();
+        let attack = attack(&state, template, payloads, Some(version.clone()), target).await;
         assert_eq!(attack.results[0].status, Some(200), "{what}: {attack:?}");
 
         let step = SequenceStep {

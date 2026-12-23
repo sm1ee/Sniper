@@ -1118,6 +1118,13 @@ impl AttackRun {
             self.sets_length,
         )
         .map_err(|error| error.to_string())
+        .map(|mut request| {
+            // The payload was the whole `Host`, and names no server.
+            if let Some(target) = self.target.as_ref().filter(|_| request.host.is_empty()) {
+                request.host = proxy::host_of_target(target, &request.scheme).unwrap_or_default();
+            }
+            request
+        })
         .and_then(|request| sendable(&request, self.target.as_ref()).map(|()| request))
         .and_then(
             |request| match self.by_agent && self.goes_elsewhere(&request) {
