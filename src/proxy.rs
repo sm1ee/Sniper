@@ -1025,6 +1025,11 @@ fn asks_http_proxy_for(proxy: &crate::upstream_proxy::UpstreamProxy, host: &str)
 
 const MAX_CACHED_PROXY_CLIENTS: usize = 32;
 
+/// The largest one. The calls of an HTTP/2 connection share its window, and a
+/// few answers that nobody reads would stop all of them. Each stream keeps a
+/// small window of its own, which is what holds a sender back.
+const HTTP2_CONNECTION_WINDOW: u32 = (1 << 31) - 1;
+
 // No `Debug`: the key holds the chain's password, which `UpstreamProxy` keeps
 // out of its own debug form.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1125,7 +1130,8 @@ fn build_client_to(
     {
         return Ok(client);
     }
-    let mut builder = client_builder(upstream_insecure, proxy)?;
+    let mut builder = client_builder(upstream_insecure, proxy)?
+        .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW);
     builder = match over {
         RelayedOver::Http1 => builder.http1_only(),
         RelayedOver::ServersChoice => builder,
@@ -5336,6 +5342,9 @@ where
         .http1()
         .preserve_header_case(true)
         .title_case_headers(true);
+    builder
+        .http2()
+        .initial_connection_window_size(HTTP2_CONNECTION_WINDOW);
     if let Err(error) = builder
         .serve_connection_with_upgrades(TokioIo::new(io), service)
         .await

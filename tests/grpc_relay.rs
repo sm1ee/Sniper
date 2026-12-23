@@ -629,3 +629,42 @@ async fn a_call_goes_where_its_tunnel_does_whatever_name_it_has() {
         }
     }
 }
+
+// The calls to a server share a connection, and shared its window: three
+// answers that nobody read stopped every other call.
+#[tokio::test]
+async fn a_call_that_nobody_reads_stops_no_other() {
+    let go_on = Arc::new(Notify::new());
+    let origin = origin(true, go_on.clone()).await;
+    let (state, proxy) = start_proxy("grpc-windows").await;
+    let mut channel = channel(&state, proxy, origin).await;
+
+    let mut unread = Vec::new();
+    for _ in 0..4 {
+        let ask = unary(origin, "Flood");
+        unread.push(soon("an answer", channel.send_request(ask)).await.unwrap());
+    }
+    // Long enough for the windows to fill.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let answer = channel.send_request(unary(origin, "Unary"));
+    let answer = soon("the answer beside unread ones", answer).await.unwrap();
+    soon("its body", answer.into_body().collect())
+        .await
+        .unwrap();
+    drop(unread);
+
+    let mut stuck = Vec::new();
+    for _ in 0..3 {
+        let upload = Full::new(Bytes::from(vec![0; 3 << 20])).boxed();
+        let ask = call(origin, "Deaf", upload);
+        stuck.push(soon("an answer", channel.send_request(ask)).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let answer = channel.send_request(unary(origin, "Unary"));
+    let answer = soon("the answer beside stuck uploads", answer)
+        .await
+        .unwrap();
+    soon("its body", answer.into_body().collect())
+        .await
+        .unwrap();
+}
