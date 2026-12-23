@@ -1829,7 +1829,7 @@ impl TcpCapture {
                 } else {
                     history.load_error = true;
                 }
-                for path in &mut unreadable {
+                unreadable.retain_mut(|path| {
                     let aside = path.with_extension(format!("{SET_ASIDE}{}", Uuid::new_v4()));
                     let renamed = match (path.file_name(), aside.file_name()) {
                         (Some(from), Some(to)) => root.rename_file(from, to).is_ok(),
@@ -1837,7 +1837,8 @@ impl TcpCapture {
                     };
                     history.load_error |= !renamed;
                     *path = aside;
-                }
+                    renamed
+                });
                 if root.check_current().is_err() {
                     history.load_error = true;
                 }

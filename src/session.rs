@@ -848,6 +848,7 @@ impl SessionContext {
         max_transaction_entries: usize,
         max_frames_per_session: usize,
         snapshot: StoredSessionSnapshot,
+        tcp_capture: crate::tcp_capture::TcpCapture,
     ) -> Self {
         Self::from_snapshot_with_journal_mode(
             metadata,
@@ -856,6 +857,7 @@ impl SessionContext {
             max_transaction_entries,
             max_frames_per_session,
             snapshot,
+            tcp_capture,
             true,
         )
     }
@@ -868,6 +870,7 @@ impl SessionContext {
         max_frames_per_session: usize,
         snapshot: StoredSessionSnapshot,
     ) -> Self {
+        let tcp_history = storage_dir.join("tcp-history");
         Self::from_snapshot_with_journal_mode(
             metadata,
             storage_dir,
@@ -875,6 +878,7 @@ impl SessionContext {
             max_transaction_entries,
             max_frames_per_session,
             snapshot,
+            crate::tcp_capture::TcpCapture::load_read_only(tcp_history),
             false,
         )
     }
@@ -886,6 +890,7 @@ impl SessionContext {
         _max_transaction_entries: usize,
         max_frames_per_session: usize,
         snapshot: StoredSessionSnapshot,
+        tcp_capture: crate::tcp_capture::TcpCapture,
         enable_journal: bool,
     ) -> Self {
         let journal_path = transaction_journal_path(&storage_dir);
@@ -937,33 +942,6 @@ impl SessionContext {
         if !enable_journal && snapshot.replayed_transaction_deletion {
             store.mark_retention_compaction_pending(transaction_event_sequence);
         }
-        let tcp_history = storage_dir.join("tcp-history");
-        let tcp_capture = if enable_journal {
-            crate::tcp_capture::TcpCapture::load(tcp_history)
-        } else {
-            crate::tcp_capture::TcpCapture::load_read_only(tcp_history)
-        };
-        let mut event_log = snapshot.event_log;
-        if let Some(name) = tcp_capture
-            .set_aside
-            .first()
-            .and_then(|path| path.file_name())
-        {
-            let records = match tcp_capture.set_aside.len() {
-                1 => "1 connection is left out. Its record is".to_string(),
-                count => format!("{count} connections are left out. The first record is"),
-            };
-            event_log.insert(
-                0,
-                EventLogEntry::new(
-                    EventLevel::Warn,
-                    "session",
-                    "Part of the TCP history could not be read",
-                    format!("{records} kept as tcp-history/{}.", name.to_string_lossy()),
-                    None,
-                ),
-            );
-        }
         tcp_capture.restore_listeners(snapshot.tcp_listeners);
         let runtime = Arc::new(RuntimeSettings::from_snapshot(runtime_snapshot.clone()));
         // Relayed connections follow the session's upstream proxy as it is now.
@@ -989,7 +967,7 @@ impl SessionContext {
                 max_frames_per_session,
                 websockets,
             )),
-            event_log: Arc::new(EventLogStore::from_entries(max_entries, event_log)),
+            event_log: Arc::new(EventLogStore::from_entries(max_entries, snapshot.event_log)),
             match_replace: Arc::new(MatchReplaceStore::from_rules(snapshot.match_replace_rules)),
             fuzzer: Arc::new(FuzzerStore::from_attacks(
                 max_entries,
@@ -2144,6 +2122,22 @@ fn close_restored_open_websockets(records: &mut [WebSocketSessionRecord]) -> boo
 
 /// Writes `state.json` for a snapshot whose transactions are taken out. The
 /// WebSocket records are in `snapshot.json`.
+/// What a load says of the TCP records that it could not read and renamed.
+fn left_out_connections(set_aside: &[PathBuf]) -> Option<EventLogEntry> {
+    let name = set_aside.first()?.file_name()?;
+    let records = match set_aside.len() {
+        1 => "1 connection is left out. Its record is".to_string(),
+        count => format!("{count} connections are left out. The first record is"),
+    };
+    Some(EventLogEntry::new(
+        EventLevel::Warn,
+        "session",
+        "Part of the TCP history could not be read",
+        format!("{records} kept as tcp-history/{}.", name.to_string_lossy()),
+        None,
+    ))
+}
+
 fn write_state_without_traffic(storage_dir: &Path, snapshot: &StoredSessionSnapshot) -> Result<()> {
     let mut state_only = snapshot.clone();
     state_only.websockets.clear();
@@ -3112,6 +3106,18 @@ impl SessionRegistry {
         let replayed_websocket_journal = snapshot.replayed_websocket_journal;
         let compactable_websocket_journal = snapshot.compactable_websocket_journal;
         let unresolved_websocket_journal = snapshot.unresolved_websocket_journal;
+        let tcp_capture = crate::tcp_capture::TcpCapture::load(storage_dir.join("tcp-history"));
+        if let Some(event) = left_out_connections(&tcp_capture.set_aside) {
+            snapshot.event_log.insert(0, event);
+            // Under their new names no later load finds the records, so this is
+            // on disk before anything else can fail. It must not keep a session
+            // closed that opens on a full disk.
+            let transactions = std::mem::take(&mut snapshot.transactions);
+            if let Err(error) = write_state_without_traffic(&storage_dir, &snapshot) {
+                warn!(?error, session_id = %id, "could not save which TCP records were set aside");
+            }
+            snapshot.transactions = transactions;
+        }
         let damaged_history = snapshot.damaged_history.take();
         if let Some(damage) = &damaged_history {
             // Before the rewrite below, which drops what could not be read. The
@@ -3224,6 +3230,7 @@ impl SessionRegistry {
             self.max_transaction_entries,
             self.max_frames_per_session,
             snapshot,
+            tcp_capture,
         ));
         if retention_compaction_pending {
             session
@@ -13094,11 +13101,21 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].title, "Part of the TCP history could not be read");
         assert!(events[0].message.contains(&aside), "{}", events[0].message);
-        session.persist().await.unwrap();
         drop(session);
 
+        // The record has another name now: no later load finds it again.
         let session = registry.load_context(target.id).unwrap();
         assert_eq!(session.event_log.list(None).await.len(), 1);
+        let state = super::state_path(session.storage_dir());
+        drop(session);
+
+        // A session that needs no room opens on a full disk too.
+        std::fs::write(&path, b"{\"id\":").unwrap();
+        let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+        full_disks().push(state.clone());
+        let opened = registry.load_context(target.id);
+        full_disks().retain(|full| *full != state);
+        assert_eq!(opened.unwrap().event_log.list(None).await.len(), 2);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

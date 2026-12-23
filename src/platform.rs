@@ -159,7 +159,12 @@ fn copy_for_a_crash(to: &Path) {
 
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     #[cfg(test)]
-    copy_for_a_crash(to.as_ref());
+    {
+        if (crate::store::FULL_DISKS.lock().unwrap().iter()).any(|full| full == to.as_ref()) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        copy_for_a_crash(to.as_ref());
+    }
     #[cfg(not(windows))]
     {
         fs::rename(from, to)
