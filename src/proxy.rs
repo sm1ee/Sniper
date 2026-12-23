@@ -5329,7 +5329,10 @@ fn scan_record_for_session(
         }
         let mut accepted_findings = false;
         for finding in findings {
-            accepted_findings |= scanner.push_if_generation(finding, scan_generation).await;
+            accepted_findings |= scan_session
+                .list_finding(finding, scan_generation)
+                .await
+                .is_some();
         }
         // Findings live in state.json, so persisting them no longer drags the
         // transactions along. Doing this as a full snapshot rewrote the whole
@@ -11090,6 +11093,66 @@ mod tests {
         assert!(session.store.get(record_id).await.is_some());
         assert!(pending_session_context(session_id).is_none());
         assert!(!session_has_pending_persist(session_id));
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_finding_whose_request_was_cleared_takes_the_next_one() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-proxy-finding-moves-{}", Uuid::new_v4()));
+        let config = crate::config::AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 32,
+            max_transaction_entries: 32,
+            body_preview_bytes: 1024,
+            data_dir: data_dir.clone(),
+        };
+        let state = Arc::new(AppState::new(config).unwrap());
+        let session = state.session().await;
+        let page = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, "text/html".parse().unwrap());
+            let mut record = captured_transaction("example.com");
+            record.response = Some(MessageRecord::from_headers_and_body(
+                &headers,
+                b"<html><body>page</body></html>",
+                1024,
+            ));
+            record
+        };
+        let capture = |record: TransactionRecord| {
+            let (state, session) = (Arc::clone(&state), Arc::clone(&session));
+            async move {
+                store_record_and_scan(&state, &session, record).await;
+                drain_proxy_connections(Duration::from_secs(5)).await;
+                let mut listed = session.scanner.snapshot(None).await;
+                listed.sort_by(|left, right| left.title.cmp(&right.title));
+                listed
+            }
+        };
+        let ids = |listed: &[crate::scanner::ScannerFinding]| -> Vec<Uuid> {
+            listed.iter().map(|finding| finding.id).collect()
+        };
+
+        let (first, second, third) = (page(), page(), page());
+        let (first_id, third_id) = (first.id, third.id);
+        let listed = capture(first).await;
+        assert!(!listed.is_empty());
+        // While its request is there, a finding stays with the first one.
+        let again = capture(second).await;
+        assert_eq!(ids(&again), ids(&listed));
+        assert!(again.iter().all(|finding| finding.record_id == first_id));
+
+        session.store.delete_all().await.unwrap();
+        let (_, revision) = session.scanner.count_and_revision().await;
+        let moved = capture(third).await;
+        assert_eq!(ids(&moved), ids(&listed));
+        assert!(moved.iter().all(|finding| finding.record_id == third_id));
+        // A window reads the list again when this number changes.
+        assert_ne!(session.scanner.count_and_revision().await.1, revision);
 
         let _ = std::fs::remove_dir_all(data_dir);
     }

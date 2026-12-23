@@ -1710,6 +1710,27 @@ impl SessionContext {
         SessionOverview::new(self.store.traffic_overview().await, &state)
     }
 
+    /// Lists a finding and returns its ID, or None when its issue is listed
+    /// already. The listed one takes the new request when its own is gone, by
+    /// Clear history or by retention: it could not be opened any more, and no
+    /// row in History would show the issue.
+    pub async fn list_finding(&self, finding: ScannerFinding, generation: u64) -> Option<Uuid> {
+        if let Some(listed) = self.scanner.listed_request(&finding).await {
+            if self.store.contains(listed).await {
+                return None;
+            }
+            return self
+                .scanner
+                .replace_listed(finding, listed, generation)
+                .await;
+        }
+        let id = finding.id;
+        self.scanner
+            .push_if_generation(finding, generation)
+            .await
+            .then_some(id)
+    }
+
     /// Persists everything except transactions and websockets. Those two are
     /// durable through their own journals, so the callers that only changed a
     /// small component — an intercept enqueue, a scanner finding, a websocket

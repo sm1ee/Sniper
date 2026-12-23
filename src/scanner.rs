@@ -338,7 +338,8 @@ pub struct ScannerStore {
     entries: RwLock<VecDeque<ScannerFinding>>,
     events: broadcast::Sender<FindingSummary>,
     config: RwLock<ScannerConfig>,
-    seen: RwLock<HashSet<FindingDedupKey>>,
+    /// Each issue that is listed, and the request its finding points at.
+    seen: RwLock<HashMap<FindingDedupKey, Uuid>>,
     clear_generation: AtomicU64,
     revision: AtomicU64,
     rescanning: AtomicBool,
@@ -369,7 +370,7 @@ impl ScannerStore {
             entries: RwLock::new(VecDeque::new()),
             events,
             config: RwLock::new(ScannerConfig::default()),
-            seen: RwLock::new(HashSet::new()),
+            seen: RwLock::new(HashMap::new()),
             clear_generation: AtomicU64::new(0),
             revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
@@ -406,9 +407,10 @@ impl ScannerStore {
         if generation.is_some_and(|expected| self.clear_generation() != expected) {
             return false;
         }
-        if !seen.insert(dedup_key) {
+        if seen.contains_key(&dedup_key) {
             return false; // duplicate — skip
         }
+        seen.insert(dedup_key, finding.record_id);
         entries.push_front(finding);
         while entries.len() > self.max_entries {
             if let Some(evicted) = entries.pop_back() {
@@ -418,6 +420,39 @@ impl ScannerStore {
         self.revision.store(next_revision(), Ordering::Relaxed);
         let _ = self.events.send(summary);
         true
+    }
+
+    /// The request that the listed finding of the same issue points at.
+    pub async fn listed_request(&self, finding: &ScannerFinding) -> Option<Uuid> {
+        let seen = self.seen.read().await;
+        seen.get(&finding_dedup_key(finding)).copied()
+    }
+
+    /// Puts `finding` in the place of the listed one of the same issue, whose
+    /// request `gone` is no longer kept, and returns the ID it stays under.
+    /// It goes to the front with its own time, as what was just found: a rescan
+    /// under way keeps it by that.
+    pub async fn replace_listed(
+        &self,
+        mut finding: ScannerFinding,
+        gone: Uuid,
+        generation: u64,
+    ) -> Option<Uuid> {
+        let dedup_key = finding_dedup_key(&finding);
+        let mut entries = self.entries.write().await;
+        let mut seen = self.seen.write().await;
+        if self.clear_generation() != generation {
+            return None;
+        }
+        let index = entries.iter().position(|listed| {
+            listed.record_id == gone && finding_dedup_key(listed) == dedup_key
+        })?;
+        finding.id = entries.remove(index)?.id;
+        let id = finding.id;
+        seen.insert(dedup_key, finding.record_id);
+        entries.push_front(finding);
+        self.revision.store(next_revision(), Ordering::Relaxed);
+        Some(id)
     }
 
     pub async fn list(&self, limit: Option<usize>) -> Vec<FindingSummary> {
@@ -470,7 +505,7 @@ impl ScannerStore {
             .into_iter()
             .take(self.max_entries)
         {
-            seen.insert(finding_dedup_key(&finding));
+            seen.insert(finding_dedup_key(&finding), finding.record_id);
             entries.push_back(finding);
         }
     }
@@ -512,7 +547,10 @@ impl ScannerStore {
             .into_iter()
             .take(max_entries)
             .collect();
-        let seen = findings.iter().map(finding_dedup_key).collect();
+        let seen = findings
+            .iter()
+            .map(|finding| (finding_dedup_key(finding), finding.record_id))
+            .collect();
         Self {
             max_entries,
             entries: RwLock::new(VecDeque::from(findings)),

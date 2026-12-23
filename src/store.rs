@@ -3539,6 +3539,10 @@ impl TransactionStore {
             .collect()
     }
 
+    pub async fn contains(&self, id: Uuid) -> bool {
+        self.inner.read().await.index_of(&id).is_some()
+    }
+
     pub async fn get(&self, id: Uuid) -> Option<TransactionRecord> {
         let inner = self.inner.read().await;
         let index = inner.index_of(&id)?;

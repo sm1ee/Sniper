@@ -5279,14 +5279,14 @@ async fn add_finding(
         path: record.path,
         location: None,
     };
-    let id = finding.id;
-    if !session.scanner.push(finding).await {
+    let generation = session.scanner.clear_generation();
+    let Some(id) = session.list_finding(finding, generation).await else {
         return (
             StatusCode::CONFLICT,
             "Findings already has this one for this endpoint.",
         )
             .into_response();
-    }
+    };
     session.schedule_state_persist();
     (StatusCode::CREATED, Json(serde_json::json!({ "id": id }))).into_response()
 }
