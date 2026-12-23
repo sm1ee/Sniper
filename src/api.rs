@@ -6130,7 +6130,7 @@ async fn update_match_replace_rules(
             format!(
                 "{}, {} on",
                 count_of(rules.len(), "rule"),
-                rules.iter().filter(|rule| rule.enabled).count()
+                rules.iter().filter(|rule| rule.is_enabled()).count()
             ),
         )
         .await;
@@ -12613,6 +12613,36 @@ mod tests {
             detail,
             "− request header value: old → new\n+ request header value: old → new (case-sensitive)\n"
         );
+        // A rule that only marks a request has a switch of its own.
+        let marks = |on: bool| {
+            let mut marks = rule.clone();
+            marks["enabled"] = false.into();
+            marks["annotation_only_enabled"] = on.into();
+            marks["annotation_note"] = "look".into();
+            list(serde_json::json!([marks]))
+        };
+        it.asked(
+            "POST",
+            "/api/match-replace",
+            marks(true),
+            super::Answer::Send,
+        )
+        .await;
+        let logged = it.state.session().await.event_log.snapshot(None).await;
+        assert!(
+            logged.iter().any(|event| event.message == "1 rule, 1 on"),
+            "{logged:?}"
+        );
+        let (_, detail, ..) = it
+            .asked(
+                "POST",
+                "/api/match-replace",
+                marks(false),
+                super::Answer::Skip,
+            )
+            .await;
+        let line = "request header value: old → new (note: look)";
+        assert_eq!(detail, format!("− {line}\n+ {line} (off)\n"));
 
         let id = Uuid::new_v4();
         let mut rule = serde_json::json!({

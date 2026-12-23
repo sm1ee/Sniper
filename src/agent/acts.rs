@@ -429,7 +429,7 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
     if let Some(color) = &rule.annotation_color {
         line += &format!(" ({color})");
     }
-    if !rule.enabled {
+    if !rule.is_enabled() {
         line += " (off)";
     }
     line
