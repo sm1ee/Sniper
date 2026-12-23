@@ -4066,14 +4066,30 @@ async fn serve_https_mitm(
     peer_addr: SocketAddr,
     request_http_version: Version,
 ) -> Result<()> {
-    let acceptor = state
-        .certificates
-        .tls_acceptor_for_host(authority.host())
-        .with_context(|| format!("failed to build MITM certificate for {}", authority.host()))?;
-    let tls_stream = tokio::time::timeout(TLS_ACCEPT_TIMEOUT, acceptor.accept(client))
+    let handshake = async {
+        let start =
+            tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), client)
+                .await
+                .with_context(|| format!("TLS handshake failed for {}", authority.host()))?;
+        // The name the client asks for: one that looked it up itself opened the
+        // tunnel to an address, and it checks the certificate for the name.
+        let name = start
+            .client_hello()
+            .server_name()
+            .unwrap_or(authority.host())
+            .to_owned();
+        let config = state
+            .certificates
+            .server_config_for_host(&name)
+            .with_context(|| format!("failed to build MITM certificate for {name}"))?;
+        start
+            .into_stream(config)
+            .await
+            .with_context(|| format!("TLS handshake failed for {}", authority.host()))
+    };
+    let tls_stream = tokio::time::timeout(TLS_ACCEPT_TIMEOUT, handshake)
         .await
-        .map_err(|_| anyhow!("TLS handshake timed out for {}", authority.host()))?
-        .with_context(|| format!("TLS handshake failed for {}", authority.host()))?;
+        .map_err(|_| anyhow!("TLS handshake timed out for {}", authority.host()))??;
     record_connect_tunnel(
         &state,
         &session,
@@ -14684,6 +14700,57 @@ mod tests {
         assert!(target_speaks_first(pending::<()>(), async { true }, long).await);
         assert!(!target_speaks_first(async {}, pending::<bool>(), long).await);
         assert!(!target_speaks_first(pending::<()>(), async { false }, long).await);
+    }
+
+    // A client that looks a name up itself opens the tunnel to the address. Its
+    // certificate named that address, and the client closed the connection.
+    #[tokio::test]
+    async fn a_tunnels_certificate_names_what_its_client_asks_for() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-tunnel-name");
+        let session = state.session().await;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(state.certificates.root_der_bytes().to_vec().into())
+            .unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        ));
+        for (target, asked) in [
+            ("192.0.2.10:443", "example.com"),
+            // An address is not sent as a server name: the tunnel's own is used.
+            ("192.0.2.10:443", "192.0.2.10"),
+            ("example.com:443", "example.com"),
+        ] {
+            let (client, server) = tokio::io::duplex(16 * 1024);
+            let served = tokio::spawn(serve_https_mitm(
+                Box::new(server),
+                state.clone(),
+                session.clone(),
+                target.parse().unwrap(),
+                MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0),
+                Utc::now(),
+                Instant::now(),
+                "127.0.0.1:50000".parse().unwrap(),
+                Version::HTTP_11,
+            ));
+            let stream = connector
+                .connect(
+                    rustls::pki_types::ServerName::try_from(asked).unwrap(),
+                    client,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{target} asked for {asked}: {error}"));
+            drop(stream);
+            // An error here is only that the client has gone.
+            let _ = served.await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
