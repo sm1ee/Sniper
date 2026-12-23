@@ -211,14 +211,7 @@ impl ReconStore {
     ) -> (usize, bool) {
         let mut snapshot = self.snapshot.lock().unwrap();
         let mut endpoint_index = self.endpoint_index.lock().unwrap();
-        let found_before: usize = snapshot
-            .jobs
-            .iter()
-            .find(|item| item.id == job)
-            .map_or(0, |item| {
-                item.sources.iter().map(|source| source.discovered).sum()
-            });
-        let remaining = (limit != 0).then(|| limit.saturating_sub(found_before));
+        let remaining = (limit != 0).then(|| limit.saturating_sub(added_by(&snapshot, job)));
         let mut added = 0;
         let mut truncated = false;
         for finding in findings {
@@ -884,6 +877,17 @@ fn checkpoint_provider_batch(
     checkpoint_source_progress(session, id, source, report, added, truncated);
 }
 
+/// The endpoints a job has added, which its budget counts.
+fn added_by(snapshot: &ReconSnapshot, job: Uuid) -> usize {
+    snapshot
+        .jobs
+        .iter()
+        .find(|item| item.id == job)
+        .map_or(0, |item| {
+            item.sources.iter().map(|source| source.discovered).sum()
+        })
+}
+
 fn checkpoint_source_progress(
     session: &Arc<SessionContext>,
     id: Uuid,
@@ -1221,6 +1225,13 @@ async fn crawl(
             report
                 .warnings
                 .push("Crawler request budget reached.".into());
+            break;
+        }
+        if request.max_endpoints != 0
+            && added_by(&session.recon.snapshot.lock().unwrap(), id) >= request.max_endpoints
+        {
+            report.truncated = true;
+            report.warnings.push("Endpoint budget reached.".into());
             break;
         }
         report.requests += 1;
@@ -2820,6 +2831,72 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("request budget")));
+        server.abort();
+        let _ = server.await;
+    }
+
+    // A calendar has a next page for ever, so a crawl that cannot store any
+    // more must not go on asking for it.
+    #[tokio::test]
+    async fn a_crawl_ends_when_its_endpoint_budget_is_full() {
+        use axum::{routing::get, Router};
+        let router = Router::new().fallback(get(|uri: axum::http::Uri| async move {
+            let body = match uri.path().trim_start_matches('/').parse::<usize>() {
+                Ok(page) if page < 3 => format!("<a href='/{}'>next</a>", page + 1),
+                _ => String::new(),
+            };
+            ([(axum::http::header::CONTENT_TYPE, "text/html")], body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // The site has six: its four pages, robots.txt and sitemap.xml.
+        for (budget, requests, partial) in [(4, 3, true), (7, 6, false)] {
+            let dir = std::env::temp_dir().join(format!("sniper-recon-budget-{}", Uuid::new_v4()));
+            let (_, session) =
+                crate::session::SessionRegistry::load_or_create(&dir, 32, 32).unwrap();
+            let request: StartRecon = serde_json::from_value(serde_json::json!({
+                "session_id": session.id(), "target_url": format!("http://{address}/0"),
+                "sources": ["crawler"], "max_endpoints": budget
+            }))
+            .unwrap();
+            let id = Uuid::new_v4();
+            session.recon.snapshot.lock().unwrap().jobs.push(ReconJob {
+                id,
+                target_url: request.target_url.clone(),
+                status: "running".into(),
+                started_at: Utc::now(),
+                finished_at: None,
+                error: None,
+                sources: vec![ReconSource {
+                    source: "crawler".into(),
+                    status: "running".into(),
+                    requests: 0,
+                    discovered: 0,
+                    truncated: false,
+                    warnings: vec![],
+                }],
+            });
+            let report = crawl(
+                &session,
+                id,
+                &request,
+                &validate(&request).unwrap(),
+                false,
+                &client,
+                &AtomicBool::new(false),
+            )
+            .await;
+            assert_eq!((report.requests, report.truncated), (requests, partial));
+            assert_eq!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == "Endpoint budget reached."),
+                partial
+            );
+        }
         server.abort();
         let _ = server.await;
     }
