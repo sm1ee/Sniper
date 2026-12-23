@@ -621,6 +621,25 @@ test("who has scrolled up gets a button to the end, or to the card that waits", 
   assert.equal(shown(), null);
 });
 
+test("the request that comes over the field does not take the last line out of view", async () => {
+  const f = fixture(), log = f.get("agentLog"), about = f.get("agentAbout");
+  f.get("agentToggle").fire("click");
+  Object.assign(log, { scrollHeight: 1000, scrollTop: 600 });
+  // The log gives its height to the line.
+  const { toggle } = about.classList;
+  about.classList.toggle = (...change) => { toggle(...change); log.clientHeight = about.classList.contains("hidden") ? 400 : 372; };
+  f.app.pointedAt = { key: "r1", label: "#12 GET /a", request: 12 };
+  const look = async () => { f.app.document.fire("click"); await settle(); };
+  await look();
+  assert.equal(log.scrollTop, 1000);
+  f.app.pointedAt = null;
+  await look();
+  f.app.pointedAt = { key: "r1", label: "#12 GET /a", request: 12 };
+  log.scrollTop = 100;
+  await look();
+  assert.equal(log.scrollTop, 100, "who has scrolled up reads on");
+});
+
 test("a change is asked about with what it does, and is let through or not", async () => {
   const change = (state = "waiting", more = {}) => ({ id: 9, kind: "allow", title: "Change Scope?", detail: "+ example.com\n", button: "Apply", state, ...more });
   const f = fixture();
@@ -1114,12 +1133,13 @@ test("subagents are switched where the program has them", async () => {
     await settle();
     return f.menus.at(-1).map(({ label, rows }) => [label, ...rows.map((row) => (row.on ? "✓ " : "") + row.label)]);
   };
-  const may = ["The agent may", "Look only", "✓ Ask before sending", "Send in Scope", "Ask before risky changes", "Never ask"];
-  assert.deepEqual(await menu(), [may, ["Subagents", "✓ Off", "On"]]);
-  f.menus.at(-1)[1].rows[1].pick();
+  const may = ["Permission", "Look only", "✓ Ask before sending", "Send in Scope", "Ask before risky changes", "Never ask"];
+  assert.deepEqual(await menu(), [may, [undefined, "Subagents"]]);
+  assert.ok(f.menus.at(-1)[1].rows[0].check, "said to be one that is on or off");
+  f.menus.at(-1)[1].rows[0].pick();
   await settle();
   assert.deepEqual(f.posts(), [["/api/agent/choice", { session_id: "s1", agent: "claude", helpers: true }]]);
-  assert.deepEqual((await menu())[1], ["Subagents", "Off", "✓ On"]);
+  assert.deepEqual((await menu())[1], [undefined, "✓ Subagents"]);
   f.menus.at(-1)[0].rows[3].pick();
   await settle();
   assert.deepEqual(f.posts().at(-1), ["/api/agent/settings", { session_id: "s1", mode: "any" }]);
@@ -1180,6 +1200,23 @@ test("what comes next is offered after a turn that sent something", async () => 
   assert.equal(f.posts()[0][1].text, "Write up as finding");
   f.say([{ id: 4, kind: "you", text: "Thanks" }, { id: 5, kind: "agent", text: "Sure" }], { working: false });
   assert.ok(f.get("agentNext").classList.contains("hidden"));
+});
+
+test("a turn that wrote its finding is not asked for it again, and one that was stopped for nothing", () => {
+  const f = fixture();
+  const offered = () => (f.get("agentNext").classList.contains("hidden") ? []
+    : f.get("agentNext").children.filter((node) => !node.classList.contains("hidden")).map((node) => node.textContent));
+  const sent = (id) => ({ id, kind: "step", text: "Sent GET /a 200", record_id: "r1", tab_id: "t1" });
+  f.say([{ id: 1, kind: "you", text: "Try" }, sent(2), { id: 3, kind: "step", text: "Added the finding “Open”", record_id: "r1" }], { working: false });
+  assert.deepEqual(offered(), ["Check other endpoints"]);
+  f.say([{ id: 4, kind: "you", text: "Again" }, sent(5), { id: 6, kind: "step", text: "Stopped", stays: true }], { working: false });
+  assert.deepEqual(offered(), []);
+  f.say([{ id: 7, kind: "you", text: "Go on" }, sent(8)], { working: false });
+  assert.deepEqual(offered(), ["Write up as finding", "Check other endpoints"]);
+  // The panel knows both steps by their words.
+  const rust = (name) => fs.readFileSync(path.join(__dirname, "../src", name), "utf8");
+  assert.ok(rust("bin/sniper-cli/mcp.rs").includes('"Added the finding “{}”"'));
+  assert.ok(rust("agent.rs").includes('STOPPED: &str = "Stopped"'));
 });
 
 test("a turn that failed can be tried again, with the request it was about", async () => {

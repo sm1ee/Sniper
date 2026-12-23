@@ -802,7 +802,7 @@ impl Tools {
                 let going = outgoing(&tab)?;
                 let request = going.request;
                 self.step(
-                    &format!("Read Replay tab {}", replay_tab_label(&tab)),
+                    &format!("Read Replay tab “{}”", replay_tab_label(&tab)),
                     None,
                     Some(&tab.id),
                 )

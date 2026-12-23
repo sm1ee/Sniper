@@ -532,15 +532,19 @@
       else app.openScreen(step.screen, step.item_id);
     }
 
-    // Whether the last turn put a request on the wire.
-    function hasSent() {
+    // What is offered after the last turn: nothing where it sent no request or
+    // was stopped, and no second finding where it wrote one.
+    function nextSteps() {
       // Not findLastIndex: the first WebKit of macOS 12 is without it.
-      let sent = false;
+      let sent = false, found = false, stopped = false;
       for (const { item } of items.values()) {
-        if (item.kind === "you") sent = false;
-        else if (item.kind === "step" && item.record_id && item.tab_id) sent = true;
+        if (item.kind === "you") sent = found = stopped = false;
+        else if (item.kind !== "step") continue;
+        else if (item.record_id && item.tab_id) sent = true;
+        else if (item.record_id && item.text.startsWith("Added the finding ")) found = true;
+        else if (item.stays && item.text === "Stopped") stopped = true;
       }
-      return sent;
+      return sent && !stopped ? NEXT.filter((words) => !found || words !== NEXT[0]) : [];
     }
 
     // The last message once more, about the request it was about and not the one
@@ -570,14 +574,15 @@
     function render() {
       const waiting = !!waitingCard();
       const failed = [...items.values()].pop()?.item.kind === "error";
-      for (const node of next.children) node.classList.toggle("hidden", (node === again) !== failed);
+      const steps = failed ? [again.textContent] : nextSteps();
+      for (const node of next.children) node.classList.toggle("hidden", !steps.includes(node.textContent));
       working.classList.toggle("hidden", !busy || waiting);
       if (!busy) { root.clearInterval(clock); clock = null; }
       else if (!clock) clock = root.setInterval(drawTime, 1000);
       drawTime();
       // What is written then skips the card.
       text.placeholder = waiting ? "Say what to do instead" : asks;
-      next.classList.toggle("hidden", busy || !(failed || hasSent()));
+      next.classList.toggle("hidden", busy || !steps.length);
       start.classList.toggle("hidden", items.size > 0);
       log.setAttribute("aria-busy", String(busy));
       $("agentMode").textContent = MODES.find(([key]) => key === mode)[1];
@@ -779,8 +784,11 @@
       const at = isOpen() ? app.pointed() : null;
       if (at?.key !== leftOut) leftOut = null;
       pointed = at && !leftOut ? at : null;
+      // The line takes its height from the log.
+      const follow = about.classList.contains("hidden") === !!pointed && atEnd();
       about.classList.toggle("hidden", !pointed);
       $("agentAboutLabel").textContent = pointed?.label || "";
+      if (follow) toEnd();
       drawStarts();
     }
 
@@ -933,14 +941,14 @@
     toggle.addEventListener("click", () => open(!isOpen()));
     function modeMenu() {
       const may = {
-        label: "The agent may",
+        label: "Permission",
         rows: MODES.map(([key, label]) => ({ label, on: key === mode, pick: () => tell("settings", { mode: key }) })),
       };
       if (!chosenAgent()?.helpers) return [may];
-      const row = (label, helpers) => ({
-        label, on: helpers === !!chosen().helpers, pick: () => choose({ ...chosen(), agent: chosenAgent().id, helpers }),
-      });
-      return [may, { label: "Subagents", rows: [row("Off", false), row("On", true)] }];
+      const helpers = !!chosen().helpers;
+      return [may, { rows: [{
+        label: "Subagents", on: helpers, check: true, pick: () => choose({ ...chosen(), agent: chosenAgent().id, helpers: !helpers }),
+      }] }];
     }
     const moreMenu = () => [{ rows: [
       ...(items.size ? [{ label: "New conversation", pick: () => tell("new") }] : []),

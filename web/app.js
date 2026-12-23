@@ -12551,7 +12551,7 @@ function showChoiceMenu(anchor, sections) {
     const shown = typeof sections === "function" ? sections() : sections;
     rows = shown.flatMap((section) => section.rows);
     menu.innerHTML = shown.map((section, index) => (section.label ? `<div class="context-menu-section"><span class="context-menu-label">${escapeHtml(section.label)}</span></div>` : index ? '<div class="context-menu-divider"></div>' : "")
-      + section.rows.map(({ label, on, keep }) => `<button class="context-menu-item" type="button" role="${on === undefined ? "menuitem" : `menuitem${keep ? "checkbox" : "radio"}" aria-checked="${on}`}">${escapeHtml(label)}`
+      + section.rows.map(({ label, on, keep, check }) => `<button class="context-menu-item" type="button" role="${on === undefined ? "menuitem" : `menuitem${keep || check ? "checkbox" : "radio"}" aria-checked="${on}`}">${escapeHtml(label)}`
         + `${on ? '<span class="context-menu-shortcut" aria-hidden="true">✓</span>' : ""}</button>`).join("")).join("");
     buttons = [...menu.querySelectorAll(".context-menu-item")];
   };
