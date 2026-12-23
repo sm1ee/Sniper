@@ -48,6 +48,20 @@ Traffic that is not HTTP is under `sniper-cli tcp`. A listener relays each conne
 - `tcp replay` opens a new connection and sends traffic. Use it only on an authorized target, after `--dry-run`.
 - Listeners belong to a session and run while traffic reaches it. In a session of your own pass `--session-id <session-uuid>`: a listener that starts there opens the session's port, and `session port close` stops the session's listeners until it receives again. `session port list` shows the local ports the other sessions' listeners hold (`tcp`); a port another one holds is reported as in use.
 
+## The agent in Sniper's panel
+
+Sniper's Agent panel has an agent of its own, which you can give work to. Do that when the user asks for it, or when that agent has what the task needs and you do not: a browser that is signed in, or what the user lets it send. Do not ask it what you can read in History yourself.
+
+```bash
+sniper-cli --output compact agent send 'Put a shirt in the cart on shop.example.com and say which request sets the price' --wait --yes
+sniper-cli --output compact agent read --after <id> --wait
+```
+
+- It knows the session's traffic and not your conversation, so say all that it has to know. `--request 12` points at a request in History.
+- `status` is `done`, `working`, `waits_for_person` or `failed`, and `answer` is what it says. `working` means that the 100 seconds of `--wait` are over: go on with `agent read --after <id> --wait`, and do not send the message again.
+- With `waits_for_person` a card is up in the panel, and only the user can answer it. Tell them what `card` says, then go on with `agent read`.
+- The user reads along in the panel. `agent stop` also stops what they asked for, so use it for your own work only.
+
 ## Recon endpoint discovery
 
 Recon is deliberate network discovery, separate from the passive Service Map. Use it only for an explicitly authorized target and agreed sources; do not start it just to fill gaps in captured traffic.

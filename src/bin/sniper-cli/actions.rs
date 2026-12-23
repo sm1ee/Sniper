@@ -16,6 +16,8 @@ use super::*;
 
 /// What is not offered: another tool does it, or it is for the person.
 const NOT_OFFERED: &[&str] = &[
+    // For another agent to write to this one. It would wait for itself.
+    "agent.",
     "manifest",
     "schema",
     "examples",

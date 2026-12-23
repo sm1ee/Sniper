@@ -195,6 +195,34 @@ try to talk it into either.
 so what it may send. Use it with targets you trust. A match and replace rule that
 copies a part of a message with `$1` is refused there.
 
+## From another agent
+
+Claude Code in a terminal, or any agent outside Sniper, can give work to the one
+in the panel and read its answer:
+
+```bash
+sniper-cli agent send 'Sign in to shop.example.com and say which request sets the cookie' --wait --yes
+sniper-cli agent read --after <id> --wait
+sniper-cli agent stop --yes
+```
+
+`send` prints JSON: the `status`, the `answer`, and `after`, the id to read on with.
+With `--wait` it comes back when the agent is done. After 100 seconds it comes back
+too, with the status `working`, and `read` goes on from there. `--request 12` says
+which request in History it is about, `--new` starts a new conversation, and
+`--session-id` asks the agent of another session.
+
+You see the message in the panel, after the glyph of Claude, Codex, OMP or OpenCode
+or the name of another agent. ↑ does not bring it back.
+
+What the agent may do does not change, and a card waits for you: `send` and `read`
+say so with `waits_for_person`, and no command answers it. While one waits, the
+other agent cannot send a message. `--new` does not work while the agent works.
+`stop` does, and also stops what you asked for.
+
+The answer goes to the other agent, and so to the company behind its model. The
+agent in the panel cannot use these commands.
+
 ## What leaves your computer
 
 What the agent reads goes to the company behind its model, under your account

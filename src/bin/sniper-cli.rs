@@ -57,6 +57,8 @@ use sniper::{
 use url::Url;
 use uuid::Uuid;
 
+#[path = "sniper-cli/agent.rs"]
+mod agent;
 #[path = "sniper-cli/mcp.rs"]
 mod mcp;
 
@@ -344,6 +346,11 @@ enum Command {
     Tcp {
         #[command(subcommand)]
         command: TcpCommand,
+    },
+    /// Give work to the agent of Sniper's Agent panel, and read its answer.
+    Agent {
+        #[command(subcommand)]
+        command: agent::AgentCommand,
     },
     /// Read stored session event messages.
     #[command(name = "event-log")]
@@ -4640,6 +4647,7 @@ impl Command {
             Command::Vulndata { command } => command.operation_name(),
             Command::SignIn { command } => command.operation_name(),
             Command::Tcp { command } => command.operation_name(),
+            Command::Agent { command } => command.operation_name(),
             Command::EventLog { command } => command.operation_name(),
             Command::Scope { command } => command.operation_name(),
             Command::Replay { command } => command.operation_name(),
@@ -5017,6 +5025,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
     operations.extend(service_map_manifest_operations());
     operations.extend(recon_manifest_operations());
     operations.extend(tcp_manifest_operations());
+    operations.extend(agent::manifest_operations());
     operations.extend(scanner_manifest_operations());
     operations.extend(saved_manifest_operations());
     operations
@@ -6828,6 +6837,7 @@ fn op(
             .or_else(|| service_map_output_schema(operation))
             .or_else(|| recon_output_schema(operation))
             .or_else(|| scanner_output_schema(operation))
+            .or_else(|| agent::output_schema(operation))
             .or_else(|| upstream_peer_output_schema(operation))
             .or_else(|| history_retention_output_schema(operation))
             .or_else(|| session_list_output_schema(operation))
@@ -7343,6 +7353,9 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
     if let Some(schema) = tcp_input_schema(operation, required_fields) {
         return schema;
     }
+    if let Some(schema) = agent::input_schema(operation, required_fields) {
+        return schema;
+    }
     let mut properties = serde_json::Map::new();
     let fields = call_allowed_fields(operation).unwrap_or(required_fields);
     for field in fields {
@@ -7570,6 +7583,9 @@ fn operation_spec(operation: &str) -> Option<CliOperationSpec> {
 
 fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
     if let Some(fields) = tcp_call_allowed_fields(operation) {
+        return Some(fields);
+    }
+    if let Some(fields) = agent::call_allowed_fields(operation) {
         return Some(fields);
     }
     Some(match operation {
@@ -7983,6 +7999,7 @@ fn command_input_preview(command: &Command) -> Value {
         Command::Vulndata { command } => command.input_preview(),
         Command::SignIn { command } => command.input_preview(),
         Command::Tcp { command } => command.input_preview(),
+        Command::Agent { command } => command.input_preview(),
         Command::Findings { command } => match command {
             FindingsCommand::List(args) => json_preview(args),
             FindingsCommand::Get(args) => json_preview(args),
@@ -8285,6 +8302,7 @@ fn command_api_preview(command: &Command) -> Result<Value> {
         Command::Vulndata { command } => command.api_preview(),
         Command::SignIn { command } => command.api_preview(),
         Command::Tcp { command } => command.api_preview(),
+        Command::Agent { command } => command.api_preview(),
         Command::Findings { command } => findings_api_preview(command),
         Command::EventLog {
             command: EventLogCommand::List(args),
@@ -9207,6 +9225,9 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
     };
     validate_call_known_fields(operation, input)?;
     if let Some(command) = tcp_command_from_input(operation, input)? {
+        return Ok(command);
+    }
+    if let Some(command) = agent::command_from_input(operation, input)? {
         return Ok(command);
     }
     Ok(match operation {
@@ -11054,6 +11075,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Vulndata { command } => handle_vulndata(api, command).await,
                 Command::SignIn { command } => handle_sign_in(api, command).await,
                 Command::Tcp { command } => handle_tcp(api, command).await,
+                Command::Agent { command } => agent::handle(api, command).await,
                 Command::Findings { command } => handle_findings(api, command).await,
                 Command::EventLog { command } => handle_event_log(api, command).await,
                 Command::Scope { command } => handle_target(api, command).await,
@@ -11100,6 +11122,9 @@ fn check_scope_patterns(source: &str, patterns: &[String]) -> Result<()> {
 
 fn validate_command_preflight(command: &Command) -> Result<()> {
     if let Command::Tcp { command } = command {
+        command.validate()?;
+    }
+    if let Command::Agent { command } = command {
         command.validate()?;
     }
     if let Command::Recon {
