@@ -12722,11 +12722,11 @@ async function openImage(blob) {
   return {
     width: image.naturalWidth,
     height: image.naturalHeight,
-    draw(width, height, type, quality) {
+    // JPEG has nothing to see through, and would be black there.
+    draw(width, height, type, quality, ground = type === "image/jpeg") {
       const canvas = Object.assign(document.createElement("canvas"), { width, height });
       const context = canvas.getContext("2d");
-      // JPEG has nothing to see through, and would be black there.
-      if (type === "image/jpeg") {
+      if (ground) {
         context.fillStyle = "#fff";
         context.fillRect(0, 0, width, height);
       }
@@ -12736,13 +12736,15 @@ async function openImage(blob) {
   };
 }
 
-// A picture of the agent panel, large and over everything.
-function showImage(source, name) {
+// An image of the agent panel, large and over everything. `drawing` is the
+// text of one that the agent drew.
+function showImage(source, name, drawing) {
   const backdrop = document.createElement("div"), image = new Image();
   backdrop.className = "modal-backdrop image-backdrop";
   image.src = source;
   image.alt = name;
   image.tabIndex = 0;
+  image.classList.toggle("is-drawing", !!drawing);
   image.setAttribute("role", "dialog");
   image.setAttribute("aria-modal", "true");
   image.setAttribute("aria-label", name);
@@ -12754,18 +12756,22 @@ function showImage(source, name) {
     event.stopPropagation();
     const at = { left: event.clientX, top: event.clientY, bottom: event.clientY };
     const pointer = { getBoundingClientRect: () => at, focus: () => image.focus() };
-    showChoiceMenu(pointer, [{ rows: [{ label: "Copy image", pick: () => copyImage(source) }] }]);
+    showChoiceMenu(pointer, [{ rows: [{ label: "Copy image", pick: () => copyImage(source, drawing) }] }]);
   });
 }
 
-async function copyImage(source) {
+async function copyImage(source, drawing) {
   try {
     // Given as a promise: Safari takes the write only within the click.
-    const png = fetch(source).then((response) => response.blob()).then(openImage)
-      .then((image) => image.draw(image.width, image.height, "image/png"));
+    const png = fetch(source).then((response) => response.blob()).then(openImage).then((image) => {
+      const by = drawing ? 1600 / Math.max(image.width, image.height) : 1;
+      return image.draw(Math.round(image.width * by), Math.round(image.height * by), "image/png", undefined, !!drawing);
+    });
     await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
     showToast("Image copied.", "success");
   } catch (error) {
+    // WebKit gives nothing of a drawing that holds a piece of a page.
+    if (drawing) return copyTextToClipboard(drawing).then(() => showToast("Drawing copied as text.", "success"), handleWorkspaceActionError);
     console.error(error);
     showToast("The image could not be copied.", "error");
   }

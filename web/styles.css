@@ -1683,6 +1683,14 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   outline: none;
 }
 
+/* It has no size of its own to be shown in. */
+.image-backdrop > .is-drawing {
+  width: calc(100vw - 160px);
+  padding: 20px;
+  object-fit: contain;
+  background: #fff;
+}
+
 .agent-about {
   display: block;
   overflow: hidden;
@@ -1819,6 +1827,27 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 
 .agent-code .agent-copy:hover {
   color: var(--text);
+}
+
+/* What is drawn without a ground of its own is drawn for a white one. */
+.agent-drawing {
+  display: block;
+  width: 100%;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.agent-drawing:hover {
+  border-color: var(--text-dim);
+}
+
+.agent-drawing img {
+  display: block;
+  width: 100%;
+  max-height: 480px;
+  object-fit: contain;
 }
 
 .agent-number {

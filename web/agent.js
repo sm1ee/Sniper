@@ -70,7 +70,8 @@
   }
 
   // `number` and `code` make the nodes of a request's number and of a block of
-  // code, where these do something.
+  // code, where these do something. `code` also gets the word after the fence,
+  // and nothing while the block is still being written.
   function prose(text, make, { number, code = (text) => make("pre", "", text) } = {}) {
     const words = (text) => inline(text, make, number);
     const lines = text.split("\n"), blocks = [];
@@ -119,7 +120,7 @@
         // Without the indent of the item it is in, which is no part of the code.
         const inside = new RegExp(`^\\s{0,${line.search(/\S/)}}`);
         for (at += 1; at < lines.length && !/^\s*```/.test(lines[at]); at += 1) block.push(lines[at].replace(inside, ""));
-        blocks.push(code(block.join("\n")));
+        blocks.push(code(block.join("\n"), at < lines.length ? line.match(/```\s*(\S*)/)[1].toLowerCase() : ""));
       } else if (/^\s*\|/.test(line) && /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(lines[at + 1] || "")) {
         endParagraph();
         const row = (tag, source) => make("tr", "", cells(source).map((cell) => make(tag, "", words(cell))));
@@ -320,10 +321,35 @@
       copy.setAttribute("aria-label", "Copy");
       return copy;
     }
-    const answers = {
+    const codeBlock = (text) => make("div", "agent-code", [make("pre", "", text), copyButton(text)]);
+    // What the parts of an answer are here. A drawing stays the same node while
+    // the answer goes on, or it would be code again for a moment with each word.
+    const answers = (drawings) => ({
       number: (part) => button("agent-number", part, () => app.openNumber(Number(part.slice(1))).catch(app.fail)),
-      code: (text) => make("div", "agent-code", [make("pre", "", text), copyButton(text)]),
-    };
+      code: (text, kind) => (kind === "svg" ? drawings.get(text) || drawings.set(text, drawing(text)).get(text) : codeBlock(text)),
+    });
+
+    // A drawing the agent made. It is only ever the source of an image: there a
+    // browser runs nothing of it and reads nothing from elsewhere. It is code
+    // until it shows, and stays code when it is no drawing.
+    function drawing(text) {
+      const code = codeBlock(text), image = make("img");
+      // In a page a drawing goes without this name, in an image it does not.
+      const whole = text.replace(/<svg(?![^>]*\sxmlns=)/, '<svg xmlns="http://www.w3.org/2000/svg"');
+      const source = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(whole);
+      const shown = button("agent-drawing hidden", "", () => app.showImage(source, "Drawing", text));
+      shown.setAttribute("aria-label", "Drawing");
+      shown.append(image);
+      image.alt = "";
+      image.addEventListener("load", () => {
+        const follow = atEnd();
+        code.classList.toggle("hidden", true);
+        shown.classList.toggle("hidden", false);
+        if (follow) toEnd();
+      });
+      image.src = source;
+      return make("div", "", [code, shown]);
+    }
 
     // Small, and large with a click.
     function picture(source, at) {
@@ -349,7 +375,7 @@
       if (item.kind === "agent") {
         // The answer a turn ended with can be copied as the agent wrote it.
         const done = item.took === undefined ? [] : [make("div", "agent-done", [copyButton(item.text)])];
-        node.replaceChildren(...prose(item.text, make, answers), ...done);
+        node.replaceChildren(...prose(item.text, make, answers(entry.drawings ||= new Map())), ...done);
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
         node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
       } else {

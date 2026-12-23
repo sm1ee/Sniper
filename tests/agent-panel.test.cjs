@@ -84,7 +84,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     async copy(text) { if (refuse.copy) throw new Error(refuse.copy); calls.push("copy " + text); },
     fail: (error) => failures.push(error.message),
     openImage: async () => ({ width: 10, height: 10 }),
-    showImage: (source, name) => calls.push(`show ${name} ${source}`),
+    showImage: (source, name, ...drawing) => calls.push(["show", name, source, ...drawing].join(" ")),
     slideIn() {},
     menu: (anchor, sections) => menus.push(sections),
     pick: (anchor, programs, reread) => { picks.push(programs); app.reread = reread; },
@@ -194,6 +194,59 @@ test("a number the agent names opens that request, and a block of code can be co
   f.get("agentLog").all((node) => node.className === "agent-copy")[0].fire("click");
   await settle();
   assert.deepEqual(f.calls, ["number 7", "copy curl http://example.com"]);
+});
+
+const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><script>alert("#1")</script></svg>';
+const seen = (f, tag) => f.get("agentLog").all((node) => !node.classList.contains("hidden")).filter((node) => node.tag === tag
+  && !f.get("agentLog").all((each) => each.classList.contains("hidden")).some((each) => each.all((inner) => inner === node).length));
+
+test("a drawing is code until it is whole and shows, and is an image then", () => {
+  const f = fixture();
+  const says = (text) => f.say([{ id: 1, kind: "agent", text }]);
+  says("The flow:\n```svg\n" + SVG);
+  assert.equal(f.get("agentLog").all((node) => node.tag === "img").length, 0, "it is still being written");
+  assert.deepEqual(seen(f, "pre").map((node) => node.textContent), [SVG]);
+  says("The flow:\n```svg\n" + SVG + "\n```");
+  const [image] = f.get("agentLog").all((node) => node.tag === "img");
+  assert.equal(image.src, "data:image/svg+xml;charset=utf-8," + encodeURIComponent(SVG));
+  assert.deepEqual([seen(f, "pre").length, seen(f, "img").length], [1, 0], "it may be no drawing");
+  image.fire("load");
+  assert.deepEqual([seen(f, "pre").length, seen(f, "img").length], [0, 1]);
+  // It does not go back to code with each word that follows.
+  says("The flow:\n```svg\n" + SVG + "\n```\nThat");
+  assert.deepEqual(seen(f, "img"), [image]);
+  image.parent.fire("click");
+  assert.deepEqual(f.calls, [`show Drawing ${image.src} ${SVG}`]);
+  // Nothing of it is in the page but the source of the image.
+  assert.ok(!f.get("agentLog").all((node) => ["svg", "script"].includes(node.tag)).length);
+});
+
+test("a drawing that is written as it stands in a page shows too", () => {
+  const f = fixture();
+  const source = (text) => {
+    f.say([{ id: 1, kind: "agent", text: "```SVG\n" + text + "\n```" }]);
+    return decodeURIComponent(f.get("agentLog").all((node) => node.tag === "img")[0].src.split(",")[1]);
+  };
+  assert.equal(source('<svg viewBox="0 0 1 1"/>'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>');
+  assert.equal(source("<svg/>"), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+});
+
+test("other code stays code, and what comes after a drawing keeps the log at its end", () => {
+  const f = fixture();
+  f.say([{ id: 1, kind: "agent", text: "```xml\n<svg/>\n```\n```svg-like\n<svg/>\n```\n```\n<svg/>\n```" }]);
+  assert.equal(f.get("agentLog").all((node) => node.tag === "img").length, 0);
+  assert.equal(seen(f, "pre").length, 3);
+  const log = f.get("agentLog");
+  for (const [top, then] of [[600, 1500], [0, 0]]) {
+    f.say([{ id: 2, kind: "agent", text: "```svg\n<svg width='" + top + "'/>\n```" }]);
+    Object.assign(log, { scrollHeight: 1000, scrollTop: top });
+    const [image] = log.all((node) => node.tag === "img");
+    // It is larger than its code was.
+    const { toggle } = image.parent.classList;
+    image.parent.classList.toggle = (...change) => { toggle(...change); log.scrollHeight = 1500; };
+    image.fire("load");
+    assert.equal(log.scrollTop, then);
+  }
 });
 
 test("a card shows the tab as it is now, and Send saves it first", async () => {
