@@ -15807,6 +15807,7 @@ mod tests {
     #[tokio::test]
     async fn a_silent_client_is_told_unless_its_server_is_not_there() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let (state, data_dir) = test_proxy_state("sniper-proxy-silent-client");
         let session = state.session().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -15831,12 +15832,14 @@ mod tests {
         ] {
             let mut tunnel = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
             let connect = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
-            tunnel.write_all(connect.as_bytes()).await.unwrap();
+            // In one write: a client that is quiet for a moment has its target
+            // dialled, and this one's is a name.
+            let connect = [connect.as_bytes(), says].concat();
+            tunnel.write_all(&connect).await.unwrap();
             let mut head = Vec::new();
             while !head.ends_with(b"\r\n\r\n") {
                 head.push(tunnel.read_u8().await.unwrap());
             }
-            tunnel.write_all(says).await.unwrap();
             tunnels.push(tunnel);
         }
         for _ in 0..400 {
