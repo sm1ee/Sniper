@@ -7803,6 +7803,15 @@ async function patchInterceptRule(ruleId, changes, sessionId) {
   await requireOkResponse(response, "Failed to update intercept rule.");
 }
 
+async function postInterceptRule(rule, sessionId) {
+  const response = await fetch(sessionWritePath("/api/intercept-rules", sessionId), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(rule),
+  });
+  await requireOkResponse(response, "Failed to save intercept rule.");
+}
+
 async function saveInterceptRuleFromRow(ruleId) {
   const sessionId = currentSessionId();
   const container = document.getElementById("interceptRulesList");
@@ -7811,12 +7820,7 @@ async function saveInterceptRuleFromRow(ruleId) {
   if (!listedInterceptRules().some((r) => r.id === ruleId)) return;
   const values = interceptRuleRowValues(row);
   if (state.newInterceptRule?.id === ruleId) {
-    const response = await fetch(sessionWritePath("/api/intercept-rules", sessionId), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id: ruleId, ...values }),
-    });
-    await requireOkResponse(response, "Failed to save intercept rule.");
+    await postInterceptRule({ id: ruleId, ...values }, sessionId);
   } else {
     // Only what was changed in this row: sniper-cli can have changed the rest
     // since it was drawn.
@@ -7834,8 +7838,14 @@ async function saveInterceptRuleFromRow(ruleId) {
 
 async function deleteInterceptRule(ruleId) {
   const sessionId = currentSessionId();
+  const rule = (state.interceptRules || []).find((r) => r.id === ruleId);
   const response = await fetch(sessionWritePath(`/api/intercept-rules/${ruleId}`, sessionId), { method: "DELETE" });
   await requireOkResponse(response, "Failed to delete intercept rule.");
+  // It comes back as the last one: their order changes nothing in what is held.
+  if (rule) showActionToast("Rule deleted", "Undo", async () => {
+    await postInterceptRule(rule, sessionId);
+    if (sessionId === currentSessionId()) await loadInterceptRules();
+  }, "toast-success", 8000);
   if (sessionId !== currentSessionId()) {
     return;
   }

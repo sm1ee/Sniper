@@ -374,13 +374,13 @@ function ruleListFixture(rules) {
     set innerHTML(html) { document.activeElement = null; this.rows = [...html.matchAll(/data-rule-id="([^"]+)"/g)].map(([, id]) => new Row(id)); },
     querySelectorAll() { return this.rows.filter(row => row.dataset.ruleId); },
     querySelector(selector) { return this.rows.find(row => selector === `[data-rule-id="${row.dataset.ruleId}"]`) || null; } };
-  const f = { list, posts, server, document, refuse: false, errors: [] };
-  f.c = loadFunctions(['loadInterceptRules', 'renderInterceptRules', 'listedInterceptRules', 'addInterceptRule', 'editInterceptRule', 'saveInterceptRuleFromRow',
+  const f = { list, posts, server, document, refuse: false, errors: [], notices: [] };
+  f.c = loadFunctions(['loadInterceptRules', 'renderInterceptRules', 'listedInterceptRules', 'addInterceptRule', 'editInterceptRule', 'saveInterceptRuleFromRow', 'postInterceptRule',
     'deleteInterceptRule', 'toggleInterceptRuleEnabled', 'handleInterceptRuleError', 'closeInterceptRuleEdit', 'jsonArray'], {
     document, state: { interceptRules: [] }, escapeHtml: String, workspaceStateGeneration: 0, generateUuid: () => 'rule-new',
     currentSessionId: () => 'session-a', sessionQueryPath: path => path, sessionWritePath: path => path,
     requireOkResponse: async response => { if (!response.ok) throw new Error('refused'); },
-    console: { error() {} }, showToast: message => f.errors.push(message),
+    console: { error() {} }, showToast: message => f.errors.push(message), showActionToast: (...args) => f.notices.push(args),
     fetch: async (path, { method = 'GET', body } = {}) => {
       if (method === 'GET') return { ok: true, json: async () => structuredClone([...server.values()]) };
       if (f.refuse) return { ok: false };
@@ -452,6 +452,24 @@ test('Changing another rule, reading the rules again and a refused save keep the
   // A rule deleted elsewhere is gone, edited or not.
   f.c.editInterceptRule('rule-a'); f.server.delete('rule-a'); await f.c.loadInterceptRules();
   assert.equal(f.row('rule-a'), null);
+});
+
+// One click took the rule for good.
+test('Undo puts a deleted rule back, in the session it was deleted from', async () => {
+  const rule = { ...ruleOf('rule-a', 'a.example.com'), enabled: true, method_filter: ['POST'] };
+  const f = ruleListFixture([rule, ruleOf('rule-b', 'b.example.com')]); await f.c.loadInterceptRules();
+  await f.click('rule-a', { ruleDelete: 'rule-a' });
+  assert.equal(f.row('rule-a'), null);
+  const [message, label, undo] = f.notices[0]; assert.deepEqual([message, label], ['Rule deleted', 'Undo']);
+  f.refuse = true; await assert.rejects(undo(), /refused/); f.refuse = false;
+  await undo();
+  assert.deepEqual(f.server.get('rule-a'), rule); assert.ok(f.row('rule-a'));
+  // Another session on screen has its own rules, which stay on it.
+  await f.click('rule-a', { ruleDelete: 'rule-a' });
+  const paths = []; f.c.sessionWritePath = (path, id) => { paths.push([path, id]); return path; };
+  f.c.currentSessionId = () => 'session-b'; f.c.loadInterceptRules = () => assert.fail('read for another session');
+  await f.notices[1][2]();
+  assert.deepEqual(paths, [['/api/intercept-rules', 'session-a']]); assert.deepEqual(f.server.get('rule-a'), rule);
 });
 
 // Save sent the row as it was drawn, so it turned a rule on again that
