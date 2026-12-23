@@ -272,6 +272,47 @@ async fn a_streamed_response_keeps_the_length_the_upstream_gave() {
     proxy_handle.abort();
 }
 
+// A redirect, or a 200 after a save. The client is told that nothing follows
+// and lets go of the body at once, which is not a client that left.
+#[tokio::test]
+async fn an_empty_response_is_not_listed_as_a_client_that_left() {
+    let (state, proxy_addr, proxy_handle) = start_proxy("empty-response").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = upstream.accept().await {
+            let _ = socket.read(&mut [0_u8; 1024]).await;
+            let answer = "HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    for _ in 0..30 {
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let request = format!(
+            "GET http://{upstream_addr}/ HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut received = String::new();
+        stream.read_to_string(&mut received).await.unwrap();
+        assert!(received.to_ascii_lowercase().contains("content-length: 0"));
+    }
+    let session = state.session().await;
+    let notes = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let records = session.store.snapshot(Some(100)).await;
+            let notes: Vec<_> = records.iter().flat_map(|record| &record.notes).collect();
+            if records.len() == 30 && !notes.iter().any(|note| note.contains("in progress")) {
+                break notes.into_iter().cloned().collect::<Vec<_>>();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("every response ends");
+    assert_eq!(notes, Vec::<String>::new());
+    proxy_handle.abort();
+}
+
 #[tokio::test]
 async fn a_response_keeps_the_status_line_the_upstream_gave() {
     let (state, proxy_addr, proxy_handle) = start_proxy("status-line").await;

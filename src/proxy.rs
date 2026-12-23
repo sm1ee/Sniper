@@ -5261,13 +5261,21 @@ async fn store_record_and_scan(
     session: &Arc<SessionContext>,
     record: TransactionRecord,
 ) {
-    if !session.runtime.http_capture_enabled().await {
-        return;
-    }
-    // The auto scan hears of each host the proxy captures; replays and its own
-    // requests take the unconditional path and never reach it.
-    crate::templates::scan::observe(state, session, &record.scheme, &record.host).await;
-    store_record_and_scan_unconditionally(state, session, record).await;
+    let (state, session) = (state.clone(), session.clone());
+    let (stored, is_stored) = tokio::sync::oneshot::channel::<()>();
+    // In a task of its own: a client that leaves takes the task that answers it
+    // along, and the exchange was over by then.
+    spawn_tracked_proxy_task(session.id(), PROXY_WORK_CAPTURE_TASK, async move {
+        let _stored = stored;
+        if !session.runtime.http_capture_enabled().await {
+            return;
+        }
+        // The auto scan hears of each host the proxy captures; replays and its own
+        // requests take the unconditional path and never reach it.
+        crate::templates::scan::observe(&state, &session, &record.scheme, &record.host).await;
+        store_record_and_scan_unconditionally(&state, &session, record).await;
+    });
+    let _ = is_stored.await;
 }
 
 /// The same, for traffic the operator asked for by hand. A replay send is an
@@ -6007,10 +6015,8 @@ async fn execute_streaming_http_exchange(
                 );
             }
 
-            let mut context = context;
-            context.insert_provisional_record().await;
             let length = response.content_length();
-            let body = stream_upstream_response_body(response, context);
+            let body = stream_upstream_response_body(response, context).await;
             with_reason(
                 rebuild_streaming_response(response_headers, status, body, length, &method_text),
                 reason,
@@ -6066,7 +6072,9 @@ async fn execute_streaming_http_exchange(
     }
 }
 
-fn stream_upstream_response_body(
+/// Comes back once the response has its row. The row is made in the task that
+/// reads the body, which goes on when the client leaves meanwhile.
+async fn stream_upstream_response_body(
     response: reqwest::Response,
     context: StreamedRecordContext,
 ) -> Body {
@@ -6076,17 +6084,27 @@ fn stream_upstream_response_body(
     let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     remember_streamed_response_pump(pump_id, session_id, shutdown_tx);
+    let (listed, has_row) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
+        let length = response.content_length();
         let mut upstream = response.bytes_stream();
         let mut preview = Vec::new();
         let mut body_size = 0usize;
         let mut complete = false;
         let mut context = context;
+        context.insert_provisional_record().await;
+        drop(listed);
         let mut notes = std::mem::take(&mut context.notes);
 
         loop {
             tokio::select! {
+                // The client's side lets go of the body once it has the length
+                // it was told, which can be before the end is read here.
                 _ = tx.closed() => {
+                    if length == Some(body_size as u64) {
+                        complete = true;
+                        break;
+                    }
                     notes.push(
                         "Client disconnected before streamed response completed.".to_string(),
                     );
@@ -6143,6 +6161,7 @@ fn stream_upstream_response_body(
             .await;
         forget_streamed_response_pump(pump_id);
     });
+    let _ = has_row.await;
 
     Body::from_stream(async_stream::stream! {
         while let Some(chunk) = rx.recv().await {
@@ -9828,6 +9847,7 @@ mod tests {
             .await
             .unwrap();
         assert!(stream_upstream_response_body(response, context)
+            .await
             .collect()
             .await
             .is_err());
@@ -9850,6 +9870,59 @@ mod tests {
         assert_eq!(completed.status, Some(503));
         drain_proxy_connections(Duration::from_secs(1)).await;
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // hyper drops the work of a request when its client goes.
+    #[tokio::test]
+    async fn a_client_that_leaves_while_its_row_is_written_still_has_one() {
+        use futures_util::FutureExt as _;
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-left-while-written");
+        let session = state.session().await;
+        let rows = |count: usize| {
+            let session = session.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while session.store.snapshot(None).await.len() != count {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("row {count} is missing"));
+            }
+        };
+
+        let record = captured_transaction("example.com");
+        let left = store_record_and_scan(&state, &session, record).now_or_never();
+        assert!(left.is_none(), "it was written before the client left");
+        rows(1).await;
+
+        let response = synthetic_peer_response(200, "body".into());
+        let context = synthetic_stream_context(
+            state.clone(),
+            session.clone(),
+            &response,
+            &enabled_peer_capture(),
+        );
+        let left = stream_upstream_response_body(response, context).now_or_never();
+        assert!(left.is_none(), "it was written before the client left");
+        rows(2).await;
+        drain_proxy_connections(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn a_blocked_host_is_listed_however_much_else_was_refused() {
+        let listed = ListedRefusals::default();
+        for path in 0..2 * ListedRefusals::LIMIT {
+            listed.first("GET", "example.com", &format!("/{path}"));
+        }
+        assert!(!listed.first("GET", "example.com", "/one-more"));
+        for host in 0..2 * ListedRefusals::LIMIT {
+            assert!(listed.first_host(&format!("{host}.example.com"), "request"));
+        }
+        assert!(!listed.first_host("1.example.com", "request"));
+        assert!(listed.first_host("1.example.com", "tunnel"));
     }
 
     #[tokio::test]
