@@ -1251,8 +1251,7 @@
       toolsJsonInput: '{"cart_id":"cart_8f2c41","quantity":2,"coupon":"WELCOME10","total":116.98}',
       // Scope tester
       scopeTestHost: "api.example.com",
-      // Event log
-      eventsOpen: false,
+      // Logger
       events: [
         { time: "11:45:12", tag: "CAPTURE", msg: "Recorded POST https://api.example.com/v1/cart (201, 43 ms)" },
         { time: "11:52:16", tag: "SCAN", msg: "Active scan https://admin.example.com matched 3 templates" },
@@ -2944,11 +2943,15 @@
       if (state.topTab === "fuzzer") return `<div class="sd-view">${renderFuzzer()}</div>`;
       if (state.topTab === "tools") return `<div class="sd-view">${renderTools()}</div>`;
       if (state.topTab === "scope") return `<div class="sd-view">${renderScope(sess)}</div>`;
-      // The app has these tabs; the demo shows them so its bar reads the same,
-      // and says plainly that it does not simulate them.
-      if (state.topTab === "sequence" || state.topTab === "logger") {
-        const name = state.topTab === "sequence" ? "Sequence" : "Logger";
-        return `<div class="sd-view"><div class="sd-empty-state"><strong>${name}</strong><span>${esc(t.notSimulated)}</span></div></div>`;
+      if (state.topTab === "logger") {
+        return `<div class="sd-view"><div class="sd-event-list">${state.events
+          .map((e) => `<div class="sd-event-entry"><span>${esc(e.time)}</span> <strong>[${esc(e.tag)}]</strong> ${esc(e.msg)}</div>`)
+          .join("")}</div></div>`;
+      }
+      // The app has this tab; the demo shows it so its bar reads the same, and
+      // says plainly that it does not simulate it.
+      if (state.topTab === "sequence") {
+        return `<div class="sd-view"><div class="sd-empty-state"><strong>Sequence</strong><span>${esc(t.notSimulated)}</span></div></div>`;
       }
       return `<div class="sd-view">${renderSessionOverview(sess)}</div>`;
     }
@@ -3022,19 +3025,6 @@
               </div>
               ${renderMainContent(sess)}
             </div>
-          </div>
-          <div class="sd-eventbar">
-            <button type="button" class="sd-eventbar-toggle" data-act="toggle-events">
-              <span><strong>Event log</strong> &nbsp; ${state.events.length} entries${state.events[0] ? ` · ${esc(state.events[0].msg)}` : ""}</span>
-              <span>${state.eventsOpen ? "▾" : "▴"}</span>
-            </button>
-            ${
-              state.eventsOpen
-                ? `<div class="sd-eventbar-list">${state.events
-                    .map((e) => `<div class="sd-event-entry"><span>${esc(e.time)}</span> <strong>[${esc(e.tag)}]</strong> ${esc(e.msg)}</div>`)
-                    .join("")}</div>`
-                : ""
-            }
           </div>
           <div class="sd-toast" role="status" aria-live="polite"></div>
         </div>
@@ -3134,10 +3124,6 @@
         }
         case "open-browser":
           simulateBrowserTraffic();
-          break;
-        case "toggle-events":
-          state.eventsOpen = !state.eventsOpen;
-          render();
           break;
         case "select-tx":
           state.selectedTxId = Number(target.getAttribute("data-id"));

@@ -1861,43 +1861,18 @@
   color: #e89aa2;
 }
 
-/* Bottom Event Log Drawer */
-.sd-eventbar {
-  flex-shrink: 0;
-  background: var(--sd-shell);
-  border-top: 1px solid var(--sd-line);
-}
-
-.sd-eventbar-toggle {
-  width: 100%;
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--sd-soft-text);
-  height: 28px;
-  padding: 0 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  cursor: pointer;
-  font-size: 11px;
-}
-
-.sd-eventbar-toggle:hover {
-  background: rgba(255, 255, 255, .03);
-}
-
-.sd-eventbar-list {
-  max-height: 112px;
+/* Logger */
+.sd-event-list {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  border-top: 1px solid var(--sd-line);
-  padding: 6px 12px;
+  padding: 10px 12px;
   font-family: var(--sd-mono);
   font-size: 10.5px;
   color: var(--sd-dim);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 6px;
 }
 
 .sd-event-entry strong {
@@ -1908,7 +1883,7 @@
 /* Toast notification inside app */
 .sd-toast {
   position: absolute;
-  bottom: 38px;
+  bottom: 16px;
   right: 16px;
   z-index: 20;
   background: #24211b;
