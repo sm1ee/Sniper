@@ -2145,14 +2145,27 @@ impl Agents {
             let run = conversation.run.as_mut();
             let helpers = choice.agent.has_helpers() && choice.helpers == Some(true);
             // What a program was given stays with it. A model that takes no
-            // pictures starts without them.
+            // pictures starts without them, and the next one that does starts
+            // with them. Codex puts a message into the turn that runs, which
+            // keeps its model.
+            let earlier = conversation.items.iter().any(
+                |item| matches!(&item.what, What::You { pictures, .. } if !pictures.is_empty()),
+            );
+            let misses = earlier
+                || choice.agent == Kind::Codex && conversation.working && !turn.names.is_empty();
             let goes_on = |run: &&mut Run| {
                 run.kind == choice.agent
                     && run.helpers == helpers
-                    && !(run.pictures && refuses.is_some())
+                    && match refuses {
+                        Some(_) => !run.pictures,
+                        None => !(run.blind && misses),
+                    }
             };
             if let Some(run) = run.filter(goes_on) {
                 run.pictures |= !turn.names.is_empty();
+                if !conversation.working {
+                    run.blind = refuses.is_some();
+                }
                 match run.messages.send(turn) {
                     Ok(()) => {
                         conversation.unread.push(unread);
@@ -2179,6 +2192,7 @@ impl Agents {
             turn.names = names;
             if let Some(run) = &mut conversation.run {
                 run.pictures = !turn.names.is_empty();
+                run.blind = refuses.is_some();
             }
             conversation.unread.push(unread);
             conversation.read(|_| true, revision);
@@ -3110,6 +3124,54 @@ mod tests {
             words.contains("Person: [picture not given to you] Look"),
             "{words}"
         );
+        // The next one that takes them is given it again, and once.
+        it.choose(Kind::Omp, "toy/new", None);
+        for text in ["What does it say?", "And below?"] {
+            it.write(Kind::Omp, text);
+            it.answer().await;
+        }
+        assert_eq!(it.starts(), runs + 2);
+        let told = given(&it.log());
+        let [.., (words, pictures), (_, none)] = &told[..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!((&pictures[..], &none[..]), (&[picture(1).1][..], &[][..]));
+        assert!(words.contains("Person: [picture] Look"), "{words}");
+
+        // Where there was none, the program goes on with the other model.
+        let it = Fixture::new();
+        for model in ["toy/plain", "toy/new"] {
+            it.choose(Kind::Omp, model, None);
+            it.write(Kind::Omp, "Hello");
+            it.answer().await;
+        }
+        let runs = it.starts();
+        it.show(Kind::Omp, "Look", vec![png(1, 1)]).await.unwrap();
+        it.answer().await;
+        assert_eq!(given(&it.log()).pop().unwrap().1, [picture(1).1]);
+        let lists = Kind::ALL.len();
+        assert_eq!(it.starts(), runs + lists, "each was asked for its list");
+    }
+
+    #[tokio::test]
+    async fn a_picture_does_not_go_into_a_turn_of_a_model_that_takes_none() {
+        let it = Fixture::new();
+        let own = json!({ "model": "gpt-hidden" }).to_string();
+        std::fs::write(it.dir.join("own"), own).unwrap();
+        it.list(Kind::Codex).await;
+        it.choose(Kind::Codex, "gpt-hidden", None);
+        it.write(Kind::Codex, "wait");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.choose(Kind::Codex, "gpt-new", None);
+        it.show(Kind::Codex, "Look", vec![png(1, 1)]).await.unwrap();
+        it.answer().await;
+        let log = it.log();
+        let turn = log.iter().rfind(|line| line["params"]["input"].is_array());
+        let turn = turn.unwrap();
+        assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["model"], "gpt-new");
+        assert_eq!(given(&log).pop().unwrap().1, [picture(1).1]);
     }
 
     #[tokio::test]

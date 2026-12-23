@@ -396,6 +396,8 @@ struct Run {
     helpers: bool,
     /// Whether it was given any.
     pictures: bool,
+    /// Whether the model it works with takes none.
+    blind: bool,
     /// Names the run on every call it makes. Dropped with it, so what is left
     /// of a stopped run can do nothing.
     token: String,
@@ -589,6 +591,7 @@ impl Conversation {
             kind,
             helpers,
             pictures: false,
+            blind: false,
             token: token.clone(),
             messages,
             refused: HashMap::new(),
