@@ -32,7 +32,12 @@ use http::{
     Method, Request, Response, StatusCode, Uri, Version,
 };
 use http_body_util::BodyExt;
-use hyper::{body::Incoming, ext::ReasonPhrase, server::conn::http1, service::service_fn};
+use hyper::{
+    body::{Frame, Incoming, SizeHint},
+    ext::ReasonPhrase,
+    server::conn::http1,
+    service::service_fn,
+};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as AutoBuilder,
@@ -248,6 +253,8 @@ struct StreamedRecordContext {
     path: String,
     status: StatusCode,
     request_capture: MessageRecord,
+    /// The headers of a request whose body still comes, and what came of it.
+    live_request: Option<(HeaderMap, Heard)>,
     response_headers: HeaderMap,
     /// As the server sent them, when a rule changed them.
     original_response_headers: Option<HeaderMap>,
@@ -2524,8 +2531,13 @@ async fn handle_forwardable_request(
         )
         .await;
     }
-    let request_bytes = match collect_body(body).await {
-        Ok(bytes) => bytes,
+    let mut body = body;
+    let (request_bytes, live) = match collect_body(&mut body).await {
+        Ok(bytes) => (bytes, None),
+        Err(BodyCollectionError::TooLarge { read, .. }) if on_upgrade.is_none() => {
+            let live = LiveBody::new(read, body, state.config.body_preview_bytes);
+            (Bytes::new(), Some(live))
+        }
         Err(error) => {
             warn!(%peer_addr, ?error, "failed to read request body");
             let status = error.status();
@@ -2565,6 +2577,7 @@ async fn handle_forwardable_request(
     forward_http_request(
         parts,
         request_bytes,
+        live,
         absolute_uri,
         state,
         session,
@@ -2578,7 +2591,11 @@ async fn handle_forwardable_request(
 
 #[derive(Debug)]
 enum BodyCollectionError {
-    TooLarge { limit: usize },
+    /// With what was read of it. The rest is still to come.
+    TooLarge {
+        limit: usize,
+        read: Bytes,
+    },
     Read(String),
 }
 
@@ -2594,7 +2611,7 @@ impl BodyCollectionError {
 impl std::fmt::Display for BodyCollectionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLarge { limit } => {
+            Self::TooLarge { limit, .. } => {
                 write!(f, "request body exceeds {} bytes", limit)
             }
             Self::Read(error) => write!(f, "body collection failed: {error}"),
@@ -2602,27 +2619,87 @@ impl std::fmt::Display for BodyCollectionError {
     }
 }
 
-async fn collect_body(mut body: Incoming) -> std::result::Result<Bytes, BodyCollectionError> {
+async fn collect_body(body: &mut Incoming) -> std::result::Result<Bytes, BodyCollectionError> {
     let mut bytes = BytesMut::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| BodyCollectionError::Read(error.to_string()))?;
         if let Ok(data) = frame.into_data() {
-            let new_len =
-                bytes
-                    .len()
-                    .checked_add(data.len())
-                    .ok_or(BodyCollectionError::TooLarge {
-                        limit: MAX_PROXY_REQUEST_BODY_BYTES,
-                    })?;
-            if new_len > MAX_PROXY_REQUEST_BODY_BYTES {
+            bytes.extend_from_slice(&data);
+            if bytes.len() > MAX_PROXY_REQUEST_BODY_BYTES {
                 return Err(BodyCollectionError::TooLarge {
                     limit: MAX_PROXY_REQUEST_BODY_BYTES,
+                    read: bytes.freeze(),
                 });
             }
-            bytes.extend_from_slice(&data);
         }
     }
     Ok(bytes.freeze())
+}
+
+/// The body of a request that is passed on as it comes, and what is kept of it.
+struct LiveBody {
+    body: reqwest::Body,
+    heard: Heard,
+}
+
+/// The first bytes of a body, as many as a row keeps, and its size.
+type Heard = Arc<Mutex<(Vec<u8>, usize)>>;
+
+impl LiveBody {
+    fn new(read: Bytes, rest: Incoming, max_preview: usize) -> Self {
+        let heard = Heard::default();
+        let body = ReadOn {
+            read,
+            rest,
+            heard: heard.clone(),
+            max_preview,
+        };
+        Self {
+            body: reqwest::Body::wrap(body),
+            heard,
+        }
+    }
+}
+
+/// What was read of a body, and then the rest of it. It says its size, so that
+/// a `Content-Length` goes on to the site and does not turn into chunks.
+struct ReadOn {
+    read: Bytes,
+    rest: Incoming,
+    heard: Heard,
+    max_preview: usize,
+}
+
+impl hyper::body::Body for ReadOn {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<Frame<Bytes>, hyper::Error>>> {
+        let frame = if self.read.is_empty() {
+            std::task::ready!(std::pin::Pin::new(&mut self.rest).poll_frame(context))
+        } else {
+            Some(Ok(Frame::data(std::mem::take(&mut self.read))))
+        };
+        if let Some(data) = frame
+            .as_ref()
+            .and_then(|frame| frame.as_ref().ok()?.data_ref())
+        {
+            let mut heard = self.heard.lock().unwrap_or_else(|error| error.into_inner());
+            heard.1 = heard.1.saturating_add(data.len());
+            append_body_preview(&mut heard.0, data, self.max_preview);
+        }
+        std::task::Poll::Ready(frame)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self.rest.size_hint().exact() {
+            Some(rest) => SizeHint::with_exact(rest + self.read.len() as u64),
+            None => SizeHint::default(),
+        }
+    }
 }
 
 /// Local IP addresses across every interface on this host. Shared by listeners
@@ -4908,14 +4985,14 @@ async fn handle_special_host_request(
 ) -> Result<Response<Body>, Infallible> {
     let started_at = Utc::now();
     let started = Instant::now();
-    let (parts, body) = request.into_parts();
+    let (parts, mut body) = request.into_parts();
     let request_http_version = parts.version;
     let path = parts
         .uri
         .path_and_query()
         .map(|value| value.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
-    let body_bytes = match collect_body(body).await {
+    let body_bytes = match collect_body(&mut body).await {
         Ok(bytes) => bytes,
         Err(error) => {
             let message = error.to_string();
@@ -5036,6 +5113,7 @@ async fn handle_tunnel_request(
 async fn forward_http_request(
     parts: Parts,
     request_bytes: Bytes,
+    live: Option<LiveBody>,
     absolute_uri: Uri,
     state: Arc<AppState>,
     session: Arc<SessionContext>,
@@ -5048,17 +5126,26 @@ async fn forward_http_request(
     let asked = parts.extensions.get::<AskedName>().cloned();
     let editable_request = editable_request_from_parts(&parts, &request_bytes, &absolute_uri);
     let client_request = editable_request.clone();
-    let (intercepted_request, intercept_edited) = match maybe_intercept_request(
-        &state,
-        session.clone(),
-        peer_addr,
-        editable_request,
-        false,
-        (started_at, started),
-        Some(request_http_version),
-    )
-    .await
-    {
+    let resolution = match &live {
+        // Intercept shows a whole request.
+        Some(_) => Ok(InterceptResolution::Forward {
+            request: editable_request,
+            edited: false,
+        }),
+        None => {
+            maybe_intercept_request(
+                &state,
+                session.clone(),
+                peer_addr,
+                editable_request,
+                false,
+                (started_at, started),
+                Some(request_http_version),
+            )
+            .await
+        }
+    };
+    let (intercepted_request, intercept_edited) = match resolution {
         Err(_) => return cancelled_intercept_response(parts.method.as_str()),
         Ok(InterceptResolution::Forward { request, edited }) => (request, edited),
         Ok(InterceptResolution::Drop(request)) => {
@@ -5076,13 +5163,24 @@ async fn forward_http_request(
     };
     let intercept_original = intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
-    let (forwarded_request, notes, match_replace_original, request_color) =
-        apply_request_match_replace(
-            session.as_ref(),
-            intercepted_request,
-            state.config.body_preview_bytes,
-        )
-        .await;
+    let (forwarded_request, notes, match_replace_original, request_color) = match &live {
+        // A rule replaces in a whole one.
+        Some(_) => {
+            let note = format!(
+                "The request body is over {} MiB: it went to the site as it came. Intercept and Match & Replace left the request alone, and only the first part of the body is kept.",
+                MAX_PROXY_REQUEST_BODY_BYTES >> 20
+            );
+            (intercepted_request, vec![note], None, None)
+        }
+        None => {
+            apply_request_match_replace(
+                session.as_ref(),
+                intercepted_request,
+                state.config.body_preview_bytes,
+            )
+            .await
+        }
+    };
     // What the client actually sent wins: match/replace only ever saw the edited
     // request, so its capture is not the true original once intercept changed it.
     let original_request_capture = intercept_original.or(match_replace_original);
@@ -5093,7 +5191,7 @@ async fn forward_http_request(
         (!intercept_edited && original_request_capture.is_none()).then(|| {
             settle_raw_request_headers(
                 normalize_h2_cookie_headers_if_needed(parts.headers, Some(request_http_version)),
-                request_bytes.len(),
+                live.is_none().then_some(request_bytes.len()),
                 absolute_uri
                     .authority()
                     .map_or("", |authority| authority.as_str()),
@@ -5158,7 +5256,7 @@ async fn forward_http_request(
         }
     };
     let response_rules = session.match_replace.snapshot().await;
-    if !special_host::is_special_host(&forwarded_request.host) {
+    if live.is_some() || !special_host::is_special_host(&forwarded_request.host) {
         return execute_streaming_http_exchange(
             state.clone(),
             session.clone(),
@@ -5176,6 +5274,7 @@ async fn forward_http_request(
             request_color,
             response_rules,
             raw_request_headers,
+            live,
         )
         .await;
     }
@@ -6626,6 +6725,7 @@ async fn execute_streaming_http_exchange(
     request_color: Option<String>,
     response_rules: Vec<MatchReplaceRule>,
     raw_request_headers: Option<HeaderMap>,
+    live: Option<LiveBody>,
 ) -> Response<Body> {
     let request_headers =
         raw_request_headers.unwrap_or_else(|| header_map_from_records(&request.headers));
@@ -6710,8 +6810,11 @@ async fn execute_streaming_http_exchange(
         }
     };
 
-    // The streamed path carries proxied requests only.
-    note_transfer_encoding_as_sent(&mut notes, &request_headers, true, false, true);
+    // The streamed path carries proxied requests only, and chunks that pass as
+    // they come stay chunks.
+    if live.is_none() {
+        note_transfer_encoding_as_sent(&mut notes, &request_headers, true, false, true);
+    }
     let host_override =
         replay_host_override(&request_headers, outbound_uri_authority, &request.host);
     let mut outbound_headers = request_headers.clone();
@@ -6773,10 +6876,16 @@ async fn execute_streaming_http_exchange(
         is_proxied: true,
         note: CLIENT_LEFT_BEFORE_ANSWER_NOTE,
     };
-    let mut send_result = build_outbound(client).send().await;
-    let sent_again = send_result
-        .as_ref()
-        .is_err_and(|error| met_a_closing_connection(error, &method, &request_body));
+    let (first, heard) = match live {
+        Some(LiveBody { body, heard }) => (build_outbound(client).body(body), Some(heard)),
+        None => (build_outbound(client), None),
+    };
+    let mut send_result = first.send().await;
+    // A body that passed as it came cannot be sent again.
+    let sent_again = heard.is_none()
+        && send_result
+            .as_ref()
+            .is_err_and(|error| met_a_closing_connection(error, &method, &request_body));
     if sent_again {
         send_result = build_outbound(client).send().await;
     }
@@ -6784,6 +6893,7 @@ async fn execute_streaming_http_exchange(
     if let Err(error) = &send_result {
         // Not under another name: that client would look it up.
         if outbound_uri_authority.is_none()
+            && heard.is_none()
             && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
         {
             let upstream_insecure = session.runtime.upstream_insecure().await;
@@ -6822,6 +6932,11 @@ async fn execute_streaming_http_exchange(
         original_request: original_request_capture,
         ..
     } = unanswered.answered();
+    let live_request = heard.map(|heard| (request_headers, heard));
+    let request_capture = match &live_request {
+        Some((headers, heard)) => capture_heard(headers, heard, state.config.body_preview_bytes),
+        None => request_capture,
+    };
     if sent_again {
         notes.push(SENT_AGAIN_NOTE.to_string());
     }
@@ -6963,6 +7078,7 @@ async fn execute_streaming_http_exchange(
                 path,
                 status,
                 request_capture,
+                live_request,
                 response_headers: response_headers.clone(),
                 notes,
                 original_request_capture,
@@ -7260,6 +7376,9 @@ fn with_auto_color(mut record: TransactionRecord, color: Option<String>) -> Tran
 fn apply_streamed_record_update(stored: &mut TransactionRecord, record: &TransactionRecord) {
     stored.status = record.status;
     stored.duration_ms = record.duration_ms;
+    if stored.request.body_size != record.request.body_size {
+        stored.request = record.request.clone();
+    }
     stored.response = record.response.clone();
     stored.notes = record.notes.clone();
     stored.original_response = record.original_response.clone();
@@ -7269,6 +7388,35 @@ fn apply_streamed_record_update(stored: &mut TransactionRecord, record: &Transac
     if stored.annotation_revision == 0 {
         stored.color_tag = record.color_tag.clone();
     }
+}
+
+/// A message whose body passed as it came: `preview` is how it began.
+fn capture_streamed(
+    headers: &HeaderMap,
+    preview: &[u8],
+    body_size: usize,
+    max_preview: usize,
+) -> MessageRecord {
+    if body_size > preview.len() {
+        // Do not attempt content decompression on a truncated wire prefix:
+        // multi-member gzip/zstd prefixes could decode partially and leave
+        // decoded text marked with `content_decoded = false`.
+        MessageRecord::from_headers_and_body_truncated_wire(
+            headers,
+            preview,
+            body_size,
+            max_preview,
+        )
+    } else {
+        let mut record = MessageRecord::from_headers_and_body(headers, preview, max_preview);
+        record.body_size = body_size;
+        record
+    }
+}
+
+fn capture_heard(headers: &HeaderMap, heard: &Heard, max_preview: usize) -> MessageRecord {
+    let heard = heard.lock().unwrap_or_else(|error| error.into_inner());
+    capture_streamed(headers, &heard.0, heard.1, max_preview)
 }
 
 impl StreamedRecordContext {
@@ -7359,26 +7507,11 @@ impl StreamedRecordContext {
         body_size: usize,
         notes: Vec<String>,
     ) -> TransactionRecord {
-        let capture = |headers: &HeaderMap| {
-            if body_size > preview.len() {
-                // Do not attempt content decompression on a truncated wire prefix:
-                // multi-member gzip/zstd prefixes could decode partially and leave
-                // decoded text marked with `content_decoded = false`.
-                MessageRecord::from_headers_and_body_truncated_wire(
-                    headers,
-                    preview.as_ref(),
-                    body_size,
-                    self.max_preview,
-                )
-            } else {
-                let mut record = MessageRecord::from_headers_and_body(
-                    headers,
-                    preview.as_ref(),
-                    self.max_preview,
-                );
-                record.body_size = body_size;
-                record
-            }
+        let capture =
+            |headers: &HeaderMap| capture_streamed(headers, &preview, body_size, self.max_preview);
+        let request_capture = match &self.live_request {
+            Some((headers, heard)) => capture_heard(headers, heard, self.max_preview),
+            None => self.request_capture.clone(),
         };
         with_auto_color(
             with_record_http_versions(
@@ -7390,7 +7523,7 @@ impl StreamedRecordContext {
                     self.path.clone(),
                     Some(self.status.as_u16()),
                     self.started.elapsed().as_millis() as u64,
-                    self.request_capture.clone(),
+                    request_capture,
                     Some(capture(&self.response_headers)),
                     notes,
                     self.original_request_capture.clone(),
@@ -8269,7 +8402,7 @@ fn is_for_the_proxy_itself(name: &str) -> bool {
 /// the row could not be sent again, since Replay refuses a chunked message.
 fn settle_raw_request_headers(
     mut headers: HeaderMap,
-    body_len: usize,
+    body_len: Option<usize>,
     authority: &str,
 ) -> HeaderMap {
     for name in FOR_THE_PROXY_ITSELF {
@@ -8278,7 +8411,7 @@ fn settle_raw_request_headers(
     let plain_chunked = transfer_encoding_tokens(&headers)
         .map(|codings| codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked"))
         .unwrap_or(false);
-    if plain_chunked {
+    if let Some(body_len) = body_len.filter(|_| plain_chunked) {
         headers.remove(TRANSFER_ENCODING);
         headers.remove(CONTENT_LENGTH);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(body_len));
@@ -10813,6 +10946,7 @@ mod tests {
                 forward_http_request(
                     parts,
                     Bytes::new(),
+                    None,
                     absolute_uri,
                     state.clone(),
                     session.clone(),
@@ -10908,6 +11042,7 @@ mod tests {
             path: "/".into(),
             status: response.status(),
             request_capture: MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 1024),
+            live_request: None,
             response_headers: response.headers().clone(),
             original_response_headers: None,
             notes: Vec::new(),
@@ -12408,6 +12543,7 @@ mod tests {
             path: "/stream".to_string(),
             status: StatusCode::OK,
             request_capture,
+            live_request: None,
             response_headers: HeaderMap::new(),
             original_response_headers: None,
             notes: Vec::new(),
@@ -12756,6 +12892,7 @@ mod tests {
             path: "/stream".to_string(),
             status: StatusCode::OK,
             request_capture,
+            live_request: None,
             response_headers: HeaderMap::new(),
             original_response_headers: None,
             notes: Vec::new(),

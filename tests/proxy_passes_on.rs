@@ -17,7 +17,7 @@ use sniper::{
     upstream_proxy::UpstreamProxy,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 
@@ -440,4 +440,122 @@ async fn a_websocket_text_that_is_not_utf_8_ends_the_socket_with_its_reason() {
         note == "Client websocket stream had text that is not UTF-8. It was not passed on, and Sniper ended the connection."
     });
     assert!(told, "{notes:?}");
+}
+
+/// Tells of each upload how it was framed, its size, and whether it is what
+/// `upload` sends.
+async fn takes_uploads() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let head = read_head(&mut socket).await;
+                let length = header(&head, "content-length").map(str::to_string);
+                let chunked = header(&head, "transfer-encoding").map(str::to_string);
+                let mut socket = tokio::io::BufReader::new(socket);
+                let mut body = Vec::new();
+                if let Some(length) = &length {
+                    body.resize(length.parse().unwrap(), 0);
+                    socket.read_exact(&mut body).await.unwrap();
+                } else {
+                    loop {
+                        let mut size = String::new();
+                        socket.read_line(&mut size).await.unwrap();
+                        let size = usize::from_str_radix(size.trim(), 16).unwrap();
+                        let start = body.len();
+                        body.resize(start + size + 2, 0);
+                        socket.read_exact(&mut body[start..]).await.unwrap();
+                        body.truncate(start + size);
+                        if size == 0 {
+                            break;
+                        }
+                    }
+                }
+                let same = body == upload(body.len());
+                let told = format!("{length:?} {chunked:?} {} {same}", body.len());
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{told}",
+                    told.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            });
+        }
+    });
+    address
+}
+
+fn upload(size: usize) -> Vec<u8> {
+    (0..size).map(|at| (at % 251) as u8).collect()
+}
+
+// The answer was a 413 of Sniper's own: the site never heard of the upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_over_the_limit_goes_to_the_site_as_it_comes() {
+    const SIZE: usize = (64 << 20) + 100_000;
+    let proxy = Proxy::start("large-upload").await;
+    let site = takes_uploads().await;
+    let session = proxy.state.session().await;
+    session
+        .match_replace
+        .replace_all(vec![serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "enabled": true, "description": "",
+            "scope": "request", "target": "body", "search": "ABC", "replace": "changed",
+            "regex": false, "case_sensitive": true,
+        }))
+        .unwrap()])
+        .await;
+    // Nobody is there to let a held request go. An answer is held as any other.
+    proxy
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await;
+    let body = upload(SIZE);
+    for chunked in [false, true] {
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let framing = match chunked {
+            true => "Transfer-Encoding: chunked".to_string(),
+            false => format!("Content-Length: {SIZE}"),
+        };
+        let head =
+            format!("POST http://{site}/{chunked} HTTP/1.1\r\nHost: {site}\r\n{framing}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        for part in body.chunks(1 << 20) {
+            if chunked {
+                let size = format!("{:x}\r\n", part.len());
+                client.write_all(size.as_bytes()).await.unwrap();
+            }
+            client.write_all(part).await.unwrap();
+            if chunked {
+                client.write_all(b"\r\n").await.unwrap();
+            }
+        }
+        if chunked {
+            client.write_all(b"0\r\n\r\n").await.unwrap();
+        }
+        while session.response_intercepts.forward_all().await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{chunked}: {head}");
+        let mut told = vec![0; header(&head, "content-length").unwrap().parse().unwrap()];
+        client.read_exact(&mut told).await.unwrap();
+        let as_it_came = match chunked {
+            true => format!("None Some(\"chunked\") {SIZE} true"),
+            false => format!("Some(\"{SIZE}\") None {SIZE} true"),
+        };
+        assert_eq!(String::from_utf8(told).unwrap(), as_it_came);
+
+        let rows = session.store.snapshot(None).await;
+        let row = rows.iter().find(|row| row.path == format!("/{chunked}"));
+        let row = row.expect("a row");
+        assert_eq!(row.request.body_size, SIZE);
+        assert!(row.request.preview_truncated);
+        let says = |note: &String| note.starts_with("The request body is over 64 MiB");
+        assert!(row.notes.iter().any(says), "{:?}", row.notes);
+        assert!(row.original_request.is_none());
+    }
 }
