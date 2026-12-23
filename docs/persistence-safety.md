@@ -14,6 +14,10 @@ the new body file and its in-memory offsets together.
 - An unparseable source row, like one left by a torn write after power loss,
   keeps its record without bodies. The file as it was is first kept beside the
   session as `.transactions.ndjson.corrupt-*`.
+- A body file found cut short or gone when the session is loaded keeps the rows
+  the metadata cache still lists, without bodies. The same one copy is kept, a
+  later one replaces it, and the event log says how many rows are affected.
+  Clearing the history deletes the copy too.
 - A new row that reuses a UUID keeps the older row's unresolved body dependency,
   so saves stay blocked rather than write an empty body.
 - Repeated UUIDs are kept, in order, when the journal and checkpoint are empty.

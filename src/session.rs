@@ -566,6 +566,40 @@ struct StoredSessionSnapshot {
     compactable_websocket_journal: bool,
     #[serde(skip)]
     unresolved_websocket_journal: bool,
+    #[serde(skip)]
+    damaged_history: Option<DamagedHistory>,
+}
+
+/// What a load missed in a transactions.ndjson that is cut short, damaged or gone.
+#[derive(Clone, Debug)]
+struct DamagedHistory {
+    lost: usize,
+    of: usize,
+    /// The metadata file still had them, so they are listed without bodies.
+    listed: bool,
+}
+
+impl DamagedHistory {
+    fn event(&self, copy: Option<String>) -> EventLogEntry {
+        let what = if self.listed {
+            "are listed without their bodies"
+        } else {
+            "are lost"
+        };
+        let copy = copy.map_or_else(String::new, |name| {
+            format!(" What was left of it is kept as {name} in the session's folder.")
+        });
+        EventLogEntry::new(
+            EventLevel::Warn,
+            "session",
+            "Part of the history could not be read",
+            format!(
+                "{} of {} requests {what}: {TRANSACTIONS_FILE} is damaged or gone.{copy}",
+                self.lost, self.of
+            ),
+            Some("history".into()),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1684,6 +1718,7 @@ impl SessionContext {
             replayed_websocket_journal: false,
             compactable_websocket_journal: false,
             unresolved_websocket_journal: false,
+            damaged_history: None,
         }
     }
 
@@ -2951,7 +2986,18 @@ impl SessionRegistry {
         let replayed_websocket_journal = snapshot.replayed_websocket_journal;
         let compactable_websocket_journal = snapshot.compactable_websocket_journal;
         let unresolved_websocket_journal = snapshot.unresolved_websocket_journal;
-        if repaired_open_websockets || replayed_transaction_journal || replayed_websocket_journal {
+        let damaged_history = snapshot.damaged_history.take();
+        if let Some(damage) = &damaged_history {
+            // Before the rewrite below, which drops what could not be read. The
+            // next load then finds a whole file, so this is said once.
+            let copy = keep_damaged_transactions_file_aside(&transactions_path(&storage_dir));
+            snapshot.event_log.insert(0, damage.event(copy));
+        }
+        if repaired_open_websockets
+            || replayed_transaction_journal
+            || replayed_websocket_journal
+            || damaged_history.is_some()
+        {
             // Same split as a normal persist: transactions to their own file,
             // snapshot.json without them. Writing `snapshot` whole here would put
             // the ~1.2 GB of records back where they were just moved out of.
@@ -3958,13 +4004,22 @@ fn write_transactions_meta(
 /// transactions file that is actually there.
 fn read_transactions_meta(storage_dir: &Path) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
     let source_len = fs::metadata(transactions_path(storage_dir)).ok()?.len();
+    read_transactions_meta_rows(storage_dir, Some(source_len))
+}
+
+/// Without a `source_len` the rows are returned whatever became of the
+/// transactions file, and their offsets mean nothing.
+fn read_transactions_meta_rows(
+    storage_dir: &Path,
+    source_len: Option<u64>,
+) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
     let bytes = fs::read(transactions_meta_path(storage_dir)).ok()?;
     let (header, lines) = match bytes.iter().position(|byte| *byte == b'\n') {
         Some(end) => (&bytes[..end], &bytes[end + 1..]),
         None => (&bytes[..], &bytes[bytes.len()..]),
     };
     let header: TransactionsMetaHeader = serde_json::from_slice(header).ok()?;
-    if header.source_len != source_len {
+    if source_len.is_some_and(|actual| header.source_len != actual) {
         warn!(
             expected = header.source_len,
             actual = source_len,
@@ -4051,11 +4106,8 @@ pub struct BodyLocator {
 
 /// Parses one chunk, recording where each line sits in the whole file.
 /// `chunk_start` is the chunk's own offset, so locators are file-absolute.
-fn parse_transaction_lines(
-    bytes: &[u8],
-    chunk_start: u64,
-) -> Vec<(TransactionRecord, BodyLocator)> {
-    let mut parsed = Vec::new();
+fn parse_transaction_lines(bytes: &[u8], chunk_start: u64) -> TransactionLines {
+    let mut parsed = TransactionLines::default();
     let mut line_start = 0usize;
     for (index, byte) in bytes.iter().enumerate() {
         if *byte != b'\n' {
@@ -4072,23 +4124,29 @@ fn parse_transaction_lines(
     parsed
 }
 
-fn push_transaction_line(
-    parsed: &mut Vec<(TransactionRecord, BodyLocator)>,
-    line: &[u8],
-    offset: u64,
-) {
+/// The records of a transactions file, and how many of its lines are none.
+#[derive(Default)]
+struct TransactionLines {
+    records: Vec<(TransactionRecord, BodyLocator)>,
+    skipped: usize,
+}
+
+fn push_transaction_line(parsed: &mut TransactionLines, line: &[u8], offset: u64) {
     if trim_ascii_whitespace(line).is_empty() {
         return;
     }
     match serde_json::from_slice::<TransactionRecord>(line) {
-        Ok(record) => parsed.push((
+        Ok(record) => parsed.records.push((
             record,
             BodyLocator {
                 offset,
                 len: line.len() as u32,
             },
         )),
-        Err(error) => warn!(?error, "skipping unreadable transaction record"),
+        Err(error) => {
+            parsed.skipped += 1;
+            warn!(?error, "skipping unreadable transaction record");
+        }
     }
 }
 
@@ -4122,21 +4180,21 @@ pub(crate) fn read_transaction_from_file(
 /// Reads the transactions file. Returns `None` when it is absent, which is the
 /// normal case for a session written before transactions moved out of
 /// snapshot.json — the caller then keeps the copy embedded there.
-fn read_transactions_file(storage_dir: &Path) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
+fn read_transaction_lines(storage_dir: &Path) -> Result<Option<TransactionLines>> {
     let path = transactions_path(storage_dir);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Not proof of damage: going on would write over a file that may be whole.
         Err(error) => {
-            warn!(?error, path = %path.display(), "ignoring unreadable transactions file");
-            return None;
+            return Err(error).with_context(|| format!("failed to read {}", path.display()))
         }
     };
     let threads = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
     if threads < 2 || bytes.len() < PARALLEL_TRANSACTION_PARSE_MIN_BYTES {
-        return Some(parse_transaction_lines(&bytes, 0));
+        return Ok(Some(parse_transaction_lines(&bytes, 0)));
     }
     let chunks = split_on_line_boundaries(&bytes, threads);
     let mut chunk_start = 0u64;
@@ -4148,7 +4206,7 @@ fn read_transactions_file(storage_dir: &Path) -> Option<Vec<(TransactionRecord, 
             (chunk, start)
         })
         .collect();
-    let parsed: Vec<Vec<(TransactionRecord, BodyLocator)>> = std::thread::scope(|scope| {
+    let parsed: Vec<TransactionLines> = std::thread::scope(|scope| {
         let handles: Vec<_> = chunks
             .into_iter()
             .map(|(chunk, start)| scope.spawn(move || parse_transaction_lines(chunk, start)))
@@ -4158,7 +4216,39 @@ fn read_transactions_file(storage_dir: &Path) -> Option<Vec<(TransactionRecord, 
             .map(|handle| handle.join().unwrap_or_default())
             .collect()
     });
-    Some(parsed.into_iter().flatten().collect())
+    Ok(Some(TransactionLines {
+        skipped: parsed.iter().map(|chunk| chunk.skipped).sum(),
+        records: parsed.into_iter().flat_map(|chunk| chunk.records).collect(),
+    }))
+}
+
+#[cfg(test)]
+fn read_transactions_file(storage_dir: &Path) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
+    read_transaction_lines(storage_dir)
+        .unwrap()
+        .map(|lines| lines.records)
+}
+
+/// The rows the metadata file has and `read` does not: the transactions file
+/// lost them. Their bodies are gone with it, the rest is not.
+fn rows_only_in_metadata(
+    storage_dir: &Path,
+    read: &[(TransactionRecord, BodyLocator)],
+) -> Option<(Vec<TransactionRecord>, usize)> {
+    let known = read_transactions_meta_rows(storage_dir, None)?;
+    let of = known.len();
+    let mut seen: HashSet<Uuid> = read.iter().map(|(record, _)| record.id).collect();
+    let rows = known
+        .into_iter()
+        .filter(|(record, _)| seen.insert(record.id))
+        .map(|(mut record, _)| {
+            record
+                .notes
+                .push("The bodies could not be read from disk.".to_string());
+            record
+        })
+        .collect();
+    Some((rows, of))
 }
 
 /// Writes the transactions file atomically, one compact record per line.
@@ -4640,8 +4730,30 @@ fn load_session_snapshot_with_mode(
     }
     // Prepare duplicate rows and reject ambiguous journals before any writable
     // load repairs. A rejected saved history must retain every original file.
-    let located =
-        read_transactions_meta(storage_dir).or_else(|| read_transactions_file(storage_dir));
+    let mut damaged_history = None;
+    let mut without_bodies = Vec::new();
+    let located = match read_transactions_meta(storage_dir) {
+        Some(located) => Some(located),
+        None => {
+            let mut lines = read_transaction_lines(storage_dir)?;
+            let read = lines.as_ref().map_or(&[][..], |lines| &lines.records);
+            let (lost, of, listed) = match rows_only_in_metadata(storage_dir, read) {
+                Some((rows, of)) => {
+                    without_bodies = rows;
+                    (without_bodies.len(), of, true)
+                }
+                None => {
+                    let skipped = lines.as_ref().map_or(0, |lines| lines.skipped);
+                    (skipped, read.len() + skipped, false)
+                }
+            };
+            if lost > 0 {
+                damaged_history = Some(DamagedHistory { lost, of, listed });
+                lines.get_or_insert_with(Default::default);
+            }
+            lines.map(|lines| lines.records)
+        }
+    };
     let prepared_transactions = if let Some(located) = located {
         let mut occurrences = HashMap::<Uuid, usize>::new();
         for (record, _) in &located {
@@ -4674,6 +4786,10 @@ fn load_session_snapshot_with_mode(
                 locators.insert(record.id, locator);
                 records.push(record);
             }
+        }
+        if !without_bodies.is_empty() {
+            records.append(&mut without_bodies);
+            records.sort_by_key(|record| std::cmp::Reverse(record.sequence));
         }
         Some((records, locators))
     } else {
@@ -4723,6 +4839,7 @@ fn load_session_snapshot_with_mode(
         state.transaction_locators = std::mem::take(&mut snapshot.transaction_locators);
         snapshot = state;
     }
+    snapshot.damaged_history = damaged_history;
     snapshot.workspace = recover_workspace(storage_dir, mode, embedded_workspace, state_workspace)?;
     // Captured traffic is not discarded any more, so replay keeps every record it
     // finds. Memory is bounded by dropping bodies in the store, not by dropping
@@ -4778,13 +4895,14 @@ pub(crate) fn move_corrupt_session_file_aside(path: &Path, label: &str) -> Resul
 }
 
 /// Keeps the transactions file as it was before a rewrite drops a damaged line
-/// from it. A hard link costs no space until the rewrite replaces the file; a
-/// copy stands in where links are unsupported.
-fn keep_damaged_transactions_file_aside(source: &Path) {
-    let Some(parent_dir) = source.parent() else {
-        return;
-    };
-    let aside = parent_dir.join(format!(".transactions.ndjson.corrupt-{}", Uuid::new_v4()));
+/// from it, and returns the name it has now. A hard link costs no space until
+/// the rewrite replaces the file; a copy stands in where links are unsupported.
+/// One is kept: each is as large as the history.
+fn keep_damaged_transactions_file_aside(source: &Path) -> Option<String> {
+    let parent_dir = source.parent()?;
+    let earlier = damaged_history_copies(parent_dir, &[DAMAGED_TRANSACTIONS_PREFIX]);
+    let name = format!("{DAMAGED_TRANSACTIONS_PREFIX}{}", Uuid::new_v4());
+    let aside = parent_dir.join(&name);
     if let Err(error) =
         fs::hard_link(source, &aside).or_else(|_| fs::copy(source, &aside).map(drop))
     {
@@ -4793,7 +4911,45 @@ fn keep_damaged_transactions_file_aside(source: &Path) {
             path = %aside.display(),
             "failed to keep the damaged transactions file aside"
         );
+        return None;
     }
+    for path in earlier.unwrap_or_default() {
+        let _ = fs::remove_file(path);
+    }
+    Some(name)
+}
+
+const DAMAGED_TRANSACTIONS_PREFIX: &str = ".transactions.ndjson.corrupt-";
+
+fn damaged_history_copies(storage_dir: &Path, prefixes: &[&str]) -> io::Result<Vec<PathBuf>> {
+    let mut copies = Vec::new();
+    for entry in fs::read_dir(storage_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ours = name.to_str().is_some_and(|name| {
+            prefixes
+                .iter()
+                .filter_map(|prefix| name.strip_prefix(prefix))
+                .any(is_canonical_uuid)
+        });
+        if ours && entry.file_type()?.is_file() {
+            copies.push(entry.path());
+        }
+    }
+    Ok(copies)
+}
+
+/// Removes the captured requests that a load or a save set aside because they
+/// could not be read. Clearing the history is how somebody gets rid of them.
+pub(crate) fn remove_damaged_history_copies(storage_dir: &Path) -> io::Result<()> {
+    let prefixes = [
+        DAMAGED_TRANSACTIONS_PREFIX,
+        ".transactions.journal.corrupt-",
+    ];
+    for path in damaged_history_copies(storage_dir, &prefixes)? {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 fn repeated_transaction_ids(records: &[TransactionRecord]) -> bool {
@@ -12229,6 +12385,111 @@ mod tests {
             bytes.push(b'\n');
         }
         bytes
+    }
+
+    // A history file cut to half its size opened with the rows that were left,
+    // and the next save wrote those over it, without a word.
+    #[tokio::test]
+    async fn a_history_file_cut_short_keeps_its_rows_and_a_copy() {
+        for without in ["half the file", "the file", "the file and its metadata"] {
+            let data_dir =
+                std::env::temp_dir().join(format!("sniper-session-cut-file-{}", Uuid::new_v4()));
+            let (registry, _active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+            let target = registry.create_session(Some("Cut".into())).unwrap();
+            let session = registry.load_context(target.id).unwrap();
+            for sequence in 0..6 {
+                session.store.insert(deletion_test_record(sequence)).await;
+            }
+            registry
+                .update_metadata(session.persist().await.unwrap())
+                .unwrap();
+            let before: Vec<_> = session
+                .store
+                .snapshot(None)
+                .await
+                .into_iter()
+                .map(|record| record.id)
+                .collect();
+            drop(session);
+            let dir = registry.session_storage_path(target.id).unwrap();
+            let path = super::transactions_path(&dir);
+            let whole = std::fs::read(&path).unwrap();
+            let left = if without == "half the file" {
+                whole.len() / 2
+            } else {
+                0
+            };
+            if left > 0 {
+                std::fs::write(&path, &whole[..left]).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            if without == "the file and its metadata" {
+                // As a session that never saved any: there is nothing to say.
+                std::fs::remove_file(super::transactions_meta_path(&dir)).unwrap();
+                let opened = registry.load_context(target.id).unwrap();
+                assert_eq!(opened.store.len().await, 0);
+                assert!(opened.event_log.list(None).await.is_empty());
+                let _ = std::fs::remove_dir_all(data_dir);
+                continue;
+            }
+            let copies = || -> Vec<std::path::PathBuf> {
+                std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| {
+                        let name = path.file_name().unwrap().to_string_lossy();
+                        name.starts_with(".transactions.ndjson.corrupt-")
+                    })
+                    .collect()
+            };
+            let kept = usize::from(left > 0);
+
+            // Who only reads the session changes nothing on disk.
+            let read = registry.load_context_read_only(target.id).unwrap();
+            assert_eq!(read.store.len().await, 6);
+            assert!(copies().is_empty());
+            drop(read);
+
+            for _ in 0..2 {
+                let opened = registry.load_context(target.id).unwrap();
+                let rows = opened.store.snapshot(None).await;
+                let ids: Vec<_> = rows.iter().map(|record| record.id).collect();
+                assert_eq!(ids, before);
+                let mut with_bodies = 0;
+                for row in &rows {
+                    let full = opened.store.get(row.id).await.unwrap();
+                    let lost = full
+                        .notes
+                        .iter()
+                        .any(|note| note.contains("could not be read"));
+                    assert_eq!(full.request.body_preview.is_empty(), lost);
+                    with_bodies += usize::from(!lost);
+                }
+                // Three whole lines or fewer fit into half the file.
+                assert_eq!(with_bodies > 0, left > 0, "{with_bodies}");
+                assert!(with_bodies < 4, "{with_bodies}");
+
+                let copies = copies();
+                assert_eq!(copies.len(), kept);
+                let events = opened.event_log.list(None).await;
+                assert_eq!(events.len(), 1, "{events:?}");
+                assert_eq!(events[0].title, "Part of the history could not be read");
+                assert!(
+                    events[0]
+                        .message
+                        .starts_with(&format!("{} of 6 requests", 6 - with_bodies)),
+                    "{}",
+                    events[0].message
+                );
+                if let Some(copy) = copies.first() {
+                    assert_eq!(std::fs::read(copy).unwrap(), whole[..left]);
+                    let name = copy.file_name().unwrap().to_string_lossy();
+                    assert!(events[0].message.contains(&*name));
+                }
+            }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
     }
 
     #[tokio::test]

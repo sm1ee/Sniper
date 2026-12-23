@@ -8726,7 +8726,14 @@ async fn clear_transactions(
         // nothing to delete, and is the only way left to take it off disk.
         let purged = state
             .purge_deleted_transactions_mutation_locked(&session)
-            .await;
+            .await
+            && match crate::session::remove_damaged_history_copies(session.storage_dir()) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(?error, "failed to remove damaged copies of the history");
+                    false
+                }
+            };
         session
             .event_log
             .push_about(
@@ -31538,6 +31545,11 @@ mod tests {
         };
         let dir = session.storage_dir().to_path_buf();
         assert!(on_disk(&dir), "precondition: the traffic is still on disk");
+        // What an earlier start put aside because it could not read it.
+        for file in ["transactions.ndjson", "transactions.journal"] {
+            let copy = dir.join(format!(".{file}.corrupt-{}", Uuid::new_v4()));
+            std::fs::write(copy, format!("torn {secret}")).unwrap();
+        }
 
         let (status, body) = api_route_response(
             state.clone(),
