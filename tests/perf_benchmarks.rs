@@ -112,6 +112,7 @@ fn sample_transaction(seq: u64, host: &str, ct: &str, body: String) -> Transacti
         response_http_version: Some("HTTP/1.1".into()),
         observed_socket_peer: None,
         client_address: None,
+        unread: None,
     }
 }
 

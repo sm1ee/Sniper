@@ -23,6 +23,7 @@ use crate::model::{
     compact_annotation_client_versions_for_insert, BodyEncoding, MessageRecord, TrafficKind,
     TransactionRecord, TransactionSummary,
 };
+use crate::unread::{UnreadHosts, UnreadIndex};
 
 #[derive(Clone, Debug, Default)]
 pub struct ListFilters {
@@ -541,6 +542,7 @@ struct StoreInner {
     /// kept resident: they are ~90% of a record and the history list never needs
     /// them (`ListFilters` has no body search and `summary()` reads only sizes).
     locators: HashMap<Uuid, crate::session::BodyLocator>,
+    unread: UnreadIndex,
 }
 
 /// Drops the body text a record carries, leaving sizes, headers and metadata.
@@ -1221,6 +1223,7 @@ impl StoreInner {
         }
         let body_generations: VecDeque<Uuid> = entries.iter().map(|_| Uuid::new_v4()).collect();
         Self {
+            unread: UnreadIndex::of(&entries),
             entries: entries.into(),
             summaries,
             body_generations,
@@ -1247,6 +1250,7 @@ impl StoreInner {
     }
 
     fn push(&mut self, record: TransactionRecord, summary: TransactionSummary) {
+        self.unread.note(&record);
         let Some(logical) = self.head_offset.checked_add(self.entries.len()) else {
             self.rebase_indices();
             let logical = self.entries.len();
@@ -1276,6 +1280,7 @@ impl StoreInner {
             self.unresolved_body_generations.clear();
             self.by_id.clear();
             self.locators.clear();
+            self.unread = UnreadIndex::default();
             if trimmed {
                 self.service_map_metadata_epoch = Uuid::new_v4();
                 self.service_map_structure_epoch = Uuid::new_v4();
@@ -1292,6 +1297,7 @@ impl StoreInner {
             let evicted_logical = self.head_offset;
             self.head_offset += 1;
             if let Some(removed) = self.entries.pop_front() {
+                self.unread.forget(&removed);
                 // Only remove from `by_id` and `locators` when no newer duplicate
                 // row owns this UUID.
                 if self.by_id.get(&removed.id) == Some(&evicted_logical) {
@@ -1664,6 +1670,7 @@ impl TransactionStore {
             .summaries
             .retain(|cached| !selected.contains(&cached.summary.id));
         inner.locators.retain(|id, _| !selected.contains(id));
+        inner.unread = UnreadIndex::of(&inner.entries);
         inner.rebase_indices();
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.service_map_structure_epoch = Uuid::new_v4();
@@ -1694,6 +1701,15 @@ impl TransactionStore {
 
     pub async fn is_empty(&self) -> bool {
         self.inner.read().await.entries.is_empty()
+    }
+
+    /// The hosts whose connections could not be read, without those that
+    /// `passthrough_hosts` names: Sniper leaves them alone now.
+    pub async fn unread_hosts(&self, passthrough_hosts: &[String]) -> UnreadHosts {
+        let inner = self.inner.read().await;
+        inner
+            .unread
+            .hosts(|host| crate::scope::host_matches_any(host, passthrough_hosts))
     }
 
     pub async fn list(&self, filters: &ListFilters) -> Vec<TransactionSummary> {
@@ -4048,6 +4064,9 @@ impl TransactionStore {
         };
         if index >= inner.entries.len() {
             return Ok(None);
+        }
+        if updated_record.unread != inner.entries[index].unread {
+            inner.unread.note(&updated_record);
         }
         inner.entries[index] = updated_record;
         inner.service_map_metadata_epoch = Uuid::new_v4();
@@ -12389,6 +12408,207 @@ pub(crate) mod tests {
         let stored = store.get(id).await.unwrap();
         assert_eq!(stored.color_tag.as_deref(), Some("new"));
         assert_eq!(stored.user_note, None);
+    }
+
+    #[tokio::test]
+    async fn unread_hosts_follow_what_each_client_was_read_for() {
+        use crate::unread::{LikelyCause, UnreadReason, UnreadTls};
+        use UnreadReason::{CertificateRefused, Closed, NoRequest};
+        const PHONE: &str = "192.0.2.7";
+        const MAC: &str = "127.0.0.1";
+        let from = |mut record: TransactionRecord, client: &str| {
+            record.client_address = Some(client.parse().unwrap());
+            record
+        };
+        let failed = |client: &str, host: &str, reason| {
+            let mut record = test_record(&format!("{host}:443"));
+            record.kind = TrafficKind::Tunnel;
+            record.method = "CONNECT".into();
+            record.scheme = "tcp".into();
+            record.unread = Some(UnreadTls {
+                host: host.into(),
+                reason,
+            });
+            from(record, client)
+        };
+        let read = |client: &str, host: &str| from(test_record(&format!("{host}:443")), client);
+        let told = async |store: &TransactionStore| {
+            let list = store.unread_hosts(&[]).await;
+            let mut hosts: Vec<_> = list
+                .hosts
+                .into_iter()
+                .map(|row| (row.host, row.connections, row.reason))
+                .collect();
+            hosts.sort_by(|a, b| a.0.cmp(&b.0));
+            (hosts, list.likely_cause)
+        };
+        let row = |host: &str, connections, reason| (host.to_string(), connections, reason);
+
+        // One refusal reads the same without the CA and with a pin. A device
+        // that refuses every host has no CA.
+        let store = TransactionStore::new();
+        store
+            .insert(failed(PHONE, "a.example.com", CertificateRefused))
+            .await;
+        assert_eq!(told(&store).await.1, None);
+        store
+            .insert(failed(PHONE, "b.example.com", CertificateRefused))
+            .await;
+        store.insert(failed(PHONE, "b.example.com", Closed)).await;
+        assert_eq!(
+            told(&store).await,
+            (
+                vec![
+                    row("a.example.com", 1, CertificateRefused),
+                    row("b.example.com", 2, CertificateRefused),
+                ],
+                Some(LikelyCause::CaNotTrusted)
+            )
+        );
+        // The CA is installed, and one app still refuses.
+        store.insert(read(PHONE, "a.example.com")).await;
+        assert_eq!(
+            told(&store).await,
+            (
+                vec![row("b.example.com", 2, CertificateRefused)],
+                Some(LikelyCause::Pinned)
+            )
+        );
+        // A browser drops connections that it does not need, here or there. What
+        // another machine reads says nothing of the phone.
+        store.insert(failed(PHONE, "a.example.com", Closed)).await;
+        store
+            .insert(failed(PHONE, "a.example.com", NoRequest))
+            .await;
+        store.insert(read(MAC, "b.example.com")).await;
+        let mut replayed = test_record("b.example.com");
+        replayed.notes = vec![crate::model::REPLAY_NOTE.into()];
+        store.insert(replayed).await;
+        assert_eq!(
+            told(&store).await.0,
+            [row("b.example.com", 2, CertificateRefused)]
+        );
+        let passed = store.unread_hosts(&["*.example.com".into()]).await;
+        assert!(passed.hosts.is_empty() && passed.likely_cause.is_none());
+        // On this machine the programs share an address, so neither is said, and
+        // one line does not stand for two devices that differ.
+        store
+            .insert(failed(MAC, "c.example.com", CertificateRefused))
+            .await;
+        assert_eq!(told(&store).await.1, None);
+
+        // Without HTTP inside it is read in TCP history. A row that is found out
+        // later, and rows that go, count as they are.
+        let store = TransactionStore::new();
+        store
+            .insert(failed(PHONE, "push.example.com", CertificateRefused))
+            .await;
+        let mut push = read(PHONE, "push.example.com");
+        push.kind = TrafficKind::Tunnel;
+        push.notes = vec![crate::model::DECRYPTED_TCP_NOTE.into()];
+        store.insert(push).await;
+        assert_eq!(told(&store).await.0, []);
+        let mut dropped = failed(PHONE, "pay.example.com", NoRequest);
+        let (id, unread) = (dropped.id, dropped.unread.take());
+        store.insert(dropped).await;
+        assert_eq!(told(&store).await.0, []);
+        for _ in 0..2 {
+            let unread = unread.clone();
+            store
+                .update_record(id, move |record| record.unread = unread)
+                .await;
+        }
+        assert_eq!(
+            told(&store).await,
+            (
+                vec![row("pay.example.com", 1, NoRequest)],
+                Some(LikelyCause::Pinned)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_hosts_leave_with_their_rows() {
+        use crate::unread::{UnreadReason, UnreadTls};
+        let directory =
+            std::env::temp_dir().join(format!("sniper-unread-hosts-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let store = TransactionStore::from_records_with_journal(
+            Vec::new(),
+            directory.join("transactions.journal"),
+            None,
+        );
+        let mut ids = Vec::new();
+        for host in ["a.example.com", "b.example.com"] {
+            let mut record = test_record(host);
+            record.kind = TrafficKind::Tunnel;
+            record.unread = Some(UnreadTls {
+                host: host.into(),
+                reason: UnreadReason::Closed,
+            });
+            ids.push(record.id);
+            store.insert(record).await;
+        }
+        store.delete_ids(&ids[..1]).await.unwrap();
+        let left = store.unread_hosts(&[]).await.hosts;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].host, "b.example.com");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn unread_hosts_leave_one_by_one_at_the_cap() {
+        use crate::unread::{UnreadReason, UnreadTls};
+        use UnreadReason::{CertificateRefused, Closed};
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), Some(3));
+        let (a, b, c) = ("a.example.com", "b.example.com", "c.example.com");
+        // A row that comes, `None` for one that was read, and what the list
+        // says of the three that are left.
+        let steps: [(&str, Option<UnreadReason>, &[_]); 14] = [
+            (a, Some(CertificateRefused), &[(a, 1, CertificateRefused)]),
+            (a, Some(CertificateRefused), &[(a, 2, CertificateRefused)]),
+            (a, Some(Closed), &[(a, 3, CertificateRefused)]),
+            (a, Some(Closed), &[(a, 3, CertificateRefused)]),
+            // The last refusal goes, and the reason with it.
+            (a, Some(Closed), &[(a, 3, Closed)]),
+            (
+                b,
+                Some(CertificateRefused),
+                &[(a, 2, Closed), (b, 1, CertificateRefused)],
+            ),
+            // What came before a host was read, or after it without a refusal,
+            // is not counted, so it takes nothing with it when it goes.
+            (b, None, &[(a, 1, Closed)]),
+            (b, Some(Closed), &[]),
+            (b, Some(CertificateRefused), &[(b, 1, CertificateRefused)]),
+            // The row that showed the host was read goes.
+            (c, None, &[(b, 2, CertificateRefused)]),
+            (c, None, &[(b, 1, CertificateRefused)]),
+            (c, None, &[]),
+            (a, None, &[]),
+            (a, Some(Closed), &[]),
+        ];
+        for (step, (host, reason, left)) in steps.into_iter().enumerate() {
+            let mut record = test_record(&format!("{host}:443"));
+            record.client_address = Some("192.0.2.7".parse().unwrap());
+            if let Some(reason) = reason {
+                record.kind = TrafficKind::Tunnel;
+                record.unread = Some(UnreadTls {
+                    host: host.into(),
+                    reason,
+                });
+            }
+            store.insert(record).await;
+            let list = store.unread_hosts(&[]).await.hosts;
+            let mut list: Vec<_> = list
+                .iter()
+                .map(|row| (row.host.as_str(), row.connections, row.reason))
+                .collect();
+            list.sort_by_key(|row| row.0);
+            assert_eq!(list, left, "step {step}");
+            let inner = store.inner.read().await;
+            assert_eq!(inner.unread, UnreadIndex::of(&inner.entries), "step {step}");
+        }
     }
 
     #[tokio::test]

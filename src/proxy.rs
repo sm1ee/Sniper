@@ -74,6 +74,7 @@ use crate::{
     special_host,
     state::AppState,
     tcp_capture::{Io, TcpSource},
+    unread::{shown_host, UnreadReason, UnreadTls},
     upstream_proxy::UpstreamProxyRouteSnapshot,
 };
 
@@ -2186,15 +2187,16 @@ async fn handle_connect(
             .await
             {
                 warn!(%peer_addr, ?error, target = %failure_target, "CONNECT tunnel failed");
-                record_connect_post_ok_tunnel_failure(
+                record_connect_tunnel(
                     &failure_state,
                     &failure_session,
                     failure_target,
                     failure_capture,
                     failure_started_at,
                     failure_started,
-                    error.to_string(),
                     failure_request_http_version,
+                    format!("{error}; {AFTER_CONNECT_OK}"),
+                    error.downcast_ref().cloned(),
                 )
                 .await;
             }
@@ -3657,12 +3659,17 @@ async fn record_connect_post_ok_tunnel_failure(
         started_at,
         started,
         request_http_version,
-        format!("{note}; CONNECT 200 had already been sent to the client"),
+        format!("{note}; {AFTER_CONNECT_OK}"),
+        None,
     )
     .await;
 }
 
+const AFTER_CONNECT_OK: &str = "CONNECT 200 had already been sent to the client";
+
 /// Records a CONNECT tunnel the proxy answered with 200, and what became of it.
+/// Gives the id of its row.
+#[allow(clippy::too_many_arguments)]
 async fn record_connect_tunnel(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
@@ -3672,8 +3679,9 @@ async fn record_connect_tunnel(
     started: Instant,
     request_http_version: Version,
     note: String,
-) {
-    let record = with_record_http_versions(
+    unread: Option<UnreadTls>,
+) -> Uuid {
+    let mut record = with_record_http_versions(
         TransactionRecord::tunnel(
             started_at,
             target,
@@ -3685,7 +3693,10 @@ async fn record_connect_tunnel(
         Some(request_http_version),
         Some(Version::HTTP_11),
     );
+    record.unread = unread;
+    let id = record.id;
     insert_and_persist_quiet(state, session, record, "connect tunnel").await;
+    id
 }
 
 /// What a client speaks through a CONNECT tunnel, told by its first bytes.
@@ -3706,7 +3717,11 @@ const TUNNEL_QUIET: Duration = Duration::from_millis(500);
 const TUNNEL_SILENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of a tunnel's first line is read to tell HTTP from anything else.
 const TUNNEL_HEAD_BYTES: usize = 8 * 1024;
-const TLS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+const TLS_ACCEPT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
+/// A client that closes a new TLS connection within this time and has sent no
+/// request did not like the certificate. One that only opened it early, as
+/// browsers do, keeps it for longer.
+const TLS_DROPPED: Duration = Duration::from_secs(1);
 const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_WEBSOCKET_HANDSHAKE_HEAD_BYTES: usize = 64 * 1024;
 
@@ -3922,6 +3937,7 @@ async fn sniff_decrypted(
 /// Takes the client's end of a CONNECT tunnel and tells what it speaks
 /// without consuming it. A target dialled to hear whether it speaks first
 /// comes back only for `TunnelStart::Other`; otherwise it is closed at once.
+/// The last value says that it was dialled and could not be reached.
 async fn sniff_tunnel(
     upgraded: hyper::upgrade::Upgraded,
     session: &SessionContext,
@@ -3930,22 +3946,28 @@ async fn sniff_tunnel(
     Box<dyn Io>,
     TunnelStart,
     Option<(tokio::net::TcpStream, bool)>,
+    bool,
 ) {
     // Only the proxy's own socket can be peeked; anything else is TLS, as before.
     let parts = match upgraded.downcast::<TokioIo<tokio::net::TcpStream>>() {
         Ok(parts) => parts,
-        Err(upgraded) => return (Box::new(TokioIo::new(upgraded)), TunnelStart::Tls, None),
+        Err(upgraded) => {
+            let client = Box::new(TokioIo::new(upgraded));
+            return (client, TunnelStart::Tls, None, false);
+        }
     };
     let socket = parts.io.into_inner();
     // Bytes the client sent along with the CONNECT come first.
     let buffered = parts.read_buf;
     let mut upstream = None;
+    let mut unreachable = false;
     if buffered.is_empty()
         && tokio::time::timeout(TUNNEL_QUIET, socket.readable())
             .await
             .is_err()
     {
         upstream = dial_tunnel_target(session, authority).await.ok();
+        unreachable = upstream.is_none();
         if let Some((server, _)) = &upstream {
             let client_speaks = async {
                 let _ = socket.readable().await;
@@ -3953,7 +3975,7 @@ async fn sniff_tunnel(
             let server_first =
                 target_speaks_first(client_speaks, speaks(server), TUNNEL_SILENT_TIMEOUT).await;
             if server_first {
-                return (Box::new(socket), TunnelStart::Other, upstream);
+                return (Box::new(socket), TunnelStart::Other, upstream, false);
             }
         }
     }
@@ -3985,7 +4007,29 @@ async fn sniff_tunnel(
     } else {
         None
     };
-    (client, start, upstream)
+    (client, start, upstream, unreachable)
+}
+
+/// The host of a tunnel that was not read. `asked` is the name in its TLS hello,
+/// which says more than the address that some clients open a tunnel to.
+fn unread_host(authority: &Authority, asked: Option<&str>) -> String {
+    let address = authority.host().trim_matches(['[', ']']);
+    match asked.filter(|_| address.parse::<IpAddr>().is_ok()) {
+        Some(name) => shown_host(&format!("{name}:{}", authority.port_u16().unwrap_or(443))),
+        None => shown_host(authority.as_str()),
+    }
+}
+
+/// The error of a tunnel whose TLS was to be read and could not be: `reason`
+/// goes on its row, and `error` to the program's own log.
+fn unread_tls(
+    authority: &Authority,
+    asked: Option<&str>,
+    reason: UnreadReason,
+    error: std::io::Error,
+) -> anyhow::Error {
+    let host = unread_host(authority, asked);
+    anyhow::Error::new(error).context(UnreadTls { host, reason })
 }
 
 /// Serves a CONNECT tunnel by what its client speaks: TLS is decrypted and
@@ -4009,22 +4053,42 @@ async fn serve_connect_tunnel(
     let upgraded = upgrade
         .await
         .map_err(|error| anyhow!("CONNECT upgrade failed: {error}"))?;
-    let (mut client, start, upstream) = sniff_tunnel(upgraded, &session, &authority).await;
+    let (mut client, start, upstream, unreachable) =
+        sniff_tunnel(upgraded, &session, &authority).await;
+    // Kept in the error as it is: its row says why a client was not read.
+    let mitm_failed = |error: anyhow::Error| {
+        let note = format!("HTTPS MITM failed: {error}");
+        error.context(note)
+    };
     match start {
         TunnelStart::Tls => {
             let deadline = tokio::time::Instant::now() + TLS_ACCEPT_TIMEOUT;
-            let (hello, heard) = tokio::time::timeout_at(deadline, read_client_hello(&mut client))
-                .await
-                .map_err(|_| {
-                    anyhow!(
-                        "HTTPS MITM failed: TLS handshake timed out for {}",
-                        authority.host()
-                    )
-                })?
-                .map_err(|error| {
-                    let host = authority.host();
-                    anyhow!("HTTPS MITM failed: TLS handshake failed for {host}: {error}")
-                })?;
+            let mut heard = Vec::new();
+            let hello = read_client_hello(&mut client, &mut heard);
+            let hello = match tokio::time::timeout_at(deadline, hello).await {
+                Ok(Ok(hello)) => hello,
+                // It waited for a server that is not there to speak first.
+                _ if heard.is_empty() && unreachable => {
+                    bail!("CONNECT tunnel could not reach the target, and its client sent nothing")
+                }
+                Ok(Err(error)) => {
+                    let reason = UnreadReason::of_handshake(&error);
+                    return Err(mitm_failed(unread_tls(&authority, None, reason, error)));
+                }
+                Err(late) => {
+                    let reason = if heard.is_empty() {
+                        UnreadReason::Silent
+                    } else {
+                        UnreadReason::HandshakeFailed
+                    };
+                    return Err(mitm_failed(unread_tls(
+                        &authority,
+                        None,
+                        reason,
+                        late.into(),
+                    )));
+                }
+            };
             let asked = hello
                 .client_hello()
                 .server_name()
@@ -4076,7 +4140,7 @@ async fn serve_connect_tunnel(
                 request_http_version,
             )
             .await
-            .map_err(|error| anyhow!("HTTPS MITM failed: {error}"))
+            .map_err(mitm_failed)
         }
         TunnelStart::Http => {
             record_connect_tunnel(
@@ -4089,6 +4153,7 @@ async fn serve_connect_tunnel(
                 request_http_version,
                 "Plain HTTP through the tunnel; its requests are recorded as they pass."
                     .to_string(),
+                None,
             )
             .await;
             serve_tunnel_requests(client, "http", state, session, peer_addr, authority, None).await;
@@ -4112,6 +4177,7 @@ async fn serve_connect_tunnel(
                 started,
                 request_http_version,
                 "Neither TLS nor HTTP: relayed and recorded in TCP history.".to_string(),
+                None,
             )
             .await;
             let upstream = (Box::new(upstream) as Box<dyn Io>, via_proxy);
@@ -4465,19 +4531,19 @@ async fn relay_passthrough_tunnel(
     Ok(())
 }
 
-/// Reads a client's TLS hello, and gives with it the bytes that were read: a
+/// Reads a client's TLS hello, and leaves the bytes that were read in `heard`: a
 /// tunnel that is not decrypted after all is relayed from its start.
 async fn read_client_hello(
     client: &mut Box<dyn Io>,
-) -> Result<(rustls::server::Accepted, Vec<u8>)> {
+    heard: &mut Vec<u8>,
+) -> std::io::Result<rustls::server::Accepted> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut acceptor = rustls::server::Acceptor::default();
-    let mut heard = Vec::new();
     let mut chunk = [0; 4096];
     loop {
         let read = client.read(&mut chunk).await?;
         if read == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         heard.extend_from_slice(&chunk[..read]);
         let mut unread = &chunk[..read];
@@ -4485,13 +4551,13 @@ async fn read_client_hello(
             acceptor.read_tls(&mut unread)?;
         }
         match acceptor.accept() {
-            Ok(Some(accepted)) => return Ok((accepted, heard)),
+            Ok(Some(accepted)) => return Ok(accepted),
             Ok(None) => {}
             Err((error, mut alert)) => {
                 let mut answer = Vec::new();
                 alert.write_all(&mut answer)?;
                 let _ = client.write_all(&answer).await;
-                return Err(error.into());
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
             }
         }
     }
@@ -4544,10 +4610,12 @@ async fn serve_https_mitm(
         upstream = Some((Box::new(server) as Box<dyn Io>, via_proxy));
     }
     let handshake = tokio_rustls::StartHandshake::from_parts(hello, client).into_stream(config);
+    let unread = |reason, error: std::io::Error| unread_tls(&authority, Some(&name), reason, error);
     let tls_stream = tokio::time::timeout_at(deadline, handshake)
         .await
-        .map_err(|_| anyhow!("TLS handshake timed out for {}", authority.host()))?
-        .with_context(|| format!("TLS handshake failed for {}", authority.host()))?;
+        .map_err(|late| unread(UnreadReason::HandshakeFailed, late.into()))?
+        .map_err(|error| unread(UnreadReason::of_handshake(&error), error))?;
+    let opened = Instant::now();
     // A browser names HTTP in the handshake. One that names nothing is known by
     // what it says.
     let named = tls_stream.get_ref().1.alpn_protocol().is_some();
@@ -4574,13 +4642,14 @@ async fn serve_https_mitm(
             started_at,
             started,
             request_http_version,
-            "TLS without HTTP inside: decrypted, relayed and recorded in TCP history.".to_string(),
+            crate::model::DECRYPTED_TCP_NOTE.to_string(),
+            None,
         )
         .await;
         relay_raw_tunnel(&session, client, upstream, peer_addr, target, true).await;
         return Ok(());
     }
-    record_connect_tunnel(
+    let row = record_connect_tunnel(
         &state,
         &session,
         authority.as_str().to_string(),
@@ -4592,13 +4661,37 @@ async fn serve_https_mitm(
             "HTTPS MITM terminated locally and is forwarding upstream traffic for {}.",
             authority.host()
         ),
+        None,
     )
     .await;
-    serve_tunnel_requests(client, "https", state, session, peer_addr, authority, asked).await;
+    let (tunnel_state, tunnel_session) = (state.clone(), session.clone());
+    let requested = serve_tunnel_requests(
+        client,
+        "https",
+        tunnel_state,
+        tunnel_session,
+        peer_addr,
+        authority.clone(),
+        asked,
+    )
+    .await;
+    if !requested && opened.elapsed() < TLS_DROPPED {
+        let host = unread_host(&authority, Some(&name));
+        update_transaction_record_quiet(&state, &session, row, "dropped TLS", |record| {
+            let reason = UnreadReason::NoRequest;
+            record.notes = vec![format!("HTTPS MITM ended for {host}: {reason}.")];
+            record.unread = Some(UnreadTls {
+                host: host.clone(),
+                reason,
+            });
+        })
+        .await;
+    }
     Ok(())
 }
 
-/// Serves the HTTP requests a CONNECT tunnel carries, decrypted or plain.
+/// Serves the HTTP requests a CONNECT tunnel carries, decrypted or plain, and
+/// says whether any came.
 async fn serve_tunnel_requests<I>(
     io: I,
     scheme: &'static str,
@@ -4607,13 +4700,17 @@ async fn serve_tunnel_requests<I>(
     peer_addr: SocketAddr,
     authority: Authority,
     asked: Option<AskedName>,
-) where
+) -> bool
+where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let connect_authority = authority.to_string();
     let authority_in_tunnel = authority.clone();
     let log_session = session.clone();
+    let requested = Arc::new(AtomicBool::new(false));
+    let request_came = requested.clone();
     let service = service_fn(move |mut request: Request<Incoming>| {
+        request_came.store(true, Ordering::Relaxed);
         let asked = asked.clone().or_else(|| {
             (scheme == "http")
                 .then(|| AskedName::of_plain_request(&authority_in_tunnel, &request))
@@ -4644,8 +4741,10 @@ async fn serve_tunnel_requests<I>(
         if let Some(error) = error.downcast_ref::<hyper::Error>() {
             let whose = format!("from {} to {authority}", peer_addr.ip().to_canonical());
             log_unread_request(&log_session, error, &whose).await;
+            requested.fetch_or(error.is_parse(), Ordering::Relaxed);
         }
     }
+    requested.load(Ordering::Relaxed)
 }
 
 async fn handle_special_host_request(
@@ -15701,6 +15800,70 @@ mod tests {
         assert!(!target_speaks_first(pending::<()>(), async { false }, long).await);
     }
 
+    // Silence says something of the client only where the server is there: one
+    // that waits to be greeted has nothing to say to a server that is not.
+    #[tokio::test]
+    async fn a_silent_client_is_told_unless_its_server_is_not_there() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (state, data_dir) = test_proxy_state("sniper-proxy-silent-client");
+        let session = state.session().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(serve_proxy(listener, state.clone()));
+        let closes = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = closes.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = closes.accept().await {
+                drop(socket);
+            }
+        });
+        let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let not_there = gone.local_addr().unwrap().to_string();
+        drop(gone);
+
+        let mut tunnels = Vec::new();
+        for (target, says) in [
+            (&there, &b""[..]),
+            (&not_there, b""),
+            (&"half.example.com:443".to_string(), b"\x16\x03\x01\x02\x00"),
+        ] {
+            let mut tunnel = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            let connect = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+            tunnel.write_all(connect.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(tunnel.read_u8().await.unwrap());
+            }
+            tunnel.write_all(says).await.unwrap();
+            tunnels.push(tunnel);
+        }
+        for _ in 0..400 {
+            if session.store.len().await == tunnels.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut told: Vec<_> = session.store.unread_hosts(&[]).await.hosts;
+        told.sort_by_key(|row| row.host.contains("half"));
+        let told: Vec<_> = told.iter().map(|row| (&*row.host, row.reason)).collect();
+        assert_eq!(
+            told,
+            [
+                (&*there, UnreadReason::Silent),
+                ("half.example.com", UnreadReason::HandshakeFailed),
+            ]
+        );
+        let rows = session.store.snapshot(None).await;
+        let row = rows.iter().find(|row| row.host == not_there).unwrap();
+        assert!(
+            row.notes[0].starts_with("CONNECT tunnel could not reach the target"),
+            "{:?}",
+            row.notes
+        );
+        proxy.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // A client that looks a name up itself opens the tunnel to the address. Its
     // certificate named that address, and the client closed the connection.
     #[tokio::test]
@@ -15730,7 +15893,7 @@ mod tests {
             let (state, session) = (state.clone(), session.clone());
             let served = tokio::spawn(async move {
                 let mut server: Box<dyn Io> = Box::new(server);
-                let (hello, _) = read_client_hello(&mut server).await?;
+                let hello = read_client_hello(&mut server, &mut Vec::new()).await?;
                 serve_https_mitm(
                     server,
                     hello,

@@ -609,6 +609,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             "/api/transactions/retention",
             get(get_history_retention).post(update_history_retention),
         )
+        .route("/api/transactions/unread-hosts", get(list_unread_hosts))
         .route(
             "/api/scanner-config",
             get(get_scanner_config).post(update_scanner_config),
@@ -7515,6 +7516,16 @@ async fn list_transactions_page(
         finding_record_colors(&session, finding_color.as_deref(), &filters.color_tags).await;
     let page = session.store.list_page(&filters).await;
     Json(TransactionPageResponse::from(page)).into_response()
+}
+
+async fn list_unread_hosts(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SessionScopedQuery>,
+) -> Response {
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
+    let passthrough_hosts = session.runtime.snapshot().await.passthrough_hosts;
+    Json(session.store.unread_hosts(&passthrough_hosts).await).into_response()
 }
 
 fn body_search_request(

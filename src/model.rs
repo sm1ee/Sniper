@@ -509,6 +509,9 @@ pub struct TransactionRecord {
     /// from before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_address: Option<std::net::IpAddr>,
+    /// Why Sniper could not read this CONNECT tunnel's TLS, where it was to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<crate::unread::UnreadTls>,
 }
 
 /// The note a row sent from Replay carries.
@@ -525,6 +528,10 @@ pub const FUZZER_NOTE: &str = "Sent from Fuzzer.";
 /// The note a row the agent beside the session sent carries. The event log
 /// says which agent.
 pub const AGENT_NOTE: &str = "Sent by the agent.";
+
+/// The note of a CONNECT tunnel whose TLS was read and held no HTTP.
+pub const DECRYPTED_TCP_NOTE: &str =
+    "TLS without HTTP inside: decrypted, relayed and recorded in TCP history.";
 
 impl TransactionRecord {
     pub fn http(
@@ -576,6 +583,7 @@ impl TransactionRecord {
             response_http_version: None,
             observed_socket_peer: None,
             client_address: None,
+            unread: None,
         }
     }
 
@@ -645,6 +653,7 @@ impl TransactionRecord {
             response_http_version: None,
             observed_socket_peer: None,
             client_address: None,
+            unread: None,
         }
     }
 

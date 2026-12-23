@@ -55,6 +55,7 @@ pub mod target;
 pub mod tcp_capture;
 pub mod templates;
 pub mod ui_settings;
+pub mod unread;
 pub mod upstream_peer_settings;
 pub mod upstream_proxy;
 pub mod vulndata;

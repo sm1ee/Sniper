@@ -8,7 +8,8 @@ use hyper_util::rt::TokioIo;
 use rcgen::generate_simple_self_signed;
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
-    ClientConfig, RootCertStore, ServerConfig,
+    version::{TLS12, TLS13},
+    ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion,
 };
 use sniper::{
     config::AppConfig,
@@ -17,6 +18,7 @@ use sniper::{
     runtime::RuntimeSettingsUpdate,
     state::AppState,
     store::{ListFilters, TransactionStore},
+    unread::UnreadReason,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -606,4 +608,188 @@ async fn read_headers(stream: &mut (impl AsyncReadExt + Unpin)) -> String {
             return String::from_utf8(response).unwrap();
         }
     }
+}
+
+/// A client that takes Sniper's certificate, or one that knows no CA at all.
+fn tls_client(ca: Option<&AppState>, version: &'static SupportedProtocolVersion) -> ClientConfig {
+    let mut roots = RootCertStore::empty();
+    if let Some(state) = ca {
+        roots
+            .add(state.certificates.root_der_bytes().to_vec().into())
+            .unwrap();
+    }
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[version])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
+// An app that refuses the certificate left the same row as one that hangs up,
+// and one that looks at its pins only once TLS is up left the row of a tunnel
+// that was read. No request came of any, and no screen named their hosts.
+#[tokio::test]
+async fn the_hosts_that_were_not_read_are_told_with_why() {
+    let upstream = start_https_upstream().await;
+    let data_dir =
+        std::env::temp_dir().join(format!("sniper-mitm-unread-{}", uuid::Uuid::new_v4()));
+    let config = AppConfig {
+        proxy_addr: "127.0.0.1:0".parse().unwrap(),
+        ui_addr: "127.0.0.1:0".parse().unwrap(),
+        max_entries: 100,
+        max_transaction_entries: 100,
+        body_preview_bytes: 4096,
+        data_dir: data_dir.clone(),
+    };
+    let state = Arc::new(AppState::new(config.clone()).unwrap());
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy = tokio::spawn(serve_proxy(proxy_listener, state.clone()));
+    let session = state.session().await;
+    let connect = async |target: &str| {
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let connect = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        stream.write_all(connect.as_bytes()).await.unwrap();
+        assert!(read_headers(&mut stream).await.starts_with("HTTP/1.1 200"));
+        stream
+    };
+    let name = |host: &str| ServerName::try_from(host.to_string()).unwrap();
+    // What the list says of a host, once it says `connections` of it.
+    let told = async |host: &str, connections: usize| {
+        for _ in 0..500 {
+            let list = session.store.unread_hosts(&[]).await.hosts;
+            let found = list.into_iter().find(|row| row.host == host);
+            if found.as_ref().map_or(0, |row| row.connections) == connections {
+                return found.map(|row| row.reason);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let list = session.store.unread_hosts(&[]).await;
+        panic!("{host} is not told {connections} times: {list:?}");
+    };
+    let refuse = async |host: &str, target: &str, version| {
+        let stream = connect(target).await;
+        let error = TlsConnector::from(Arc::new(tls_client(None, version)))
+            .connect(name(host), stream)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("UnknownIssuer"), "{error}");
+    };
+    let hello = |host: &str| {
+        let config = Arc::new(tls_client(None, &TLS13));
+        let mut client = rustls::ClientConnection::new(config, name(host)).unwrap();
+        let mut bytes = Vec::new();
+        client.write_tls(&mut bytes).unwrap();
+        bytes
+    };
+    let trust = async |target: &str, host: &str| {
+        let mut config = tls_client(Some(&state), &TLS13);
+        config.alpn_protocols = vec!["h2".into(), "http/1.1".into()];
+        TlsConnector::from(Arc::new(config))
+            .connect(name(host), connect(target).await)
+            .await
+            .unwrap()
+    };
+
+    let refused = Some(UnreadReason::CertificateRefused);
+    refuse("new.example.com", "new.example.com:443", &TLS13).await;
+    refuse("old.example.com", "old.example.com:443", &TLS12).await;
+    assert_eq!(told("new.example.com", 1).await, refused);
+    assert_eq!(told("old.example.com", 1).await, refused);
+    // A client that looks names up itself: the name says more than its address.
+    refuse("phone.example.com", "192.0.2.10:8443", &TLS13).await;
+    assert_eq!(told("phone.example.com:8443", 1).await, refused);
+
+    drop(connect("closes.example.com:443").await);
+    assert_eq!(
+        told("closes.example.com", 1).await,
+        Some(UnreadReason::Closed)
+    );
+    // Hangs up when it has seen the certificate, without an alert.
+    let mut stream = connect("leaves.example.com:443").await;
+    stream
+        .write_all(&hello("leaves.example.com"))
+        .await
+        .unwrap();
+    assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+    drop(stream);
+    assert_eq!(
+        told("leaves.example.com", 1).await,
+        Some(UnreadReason::Closed)
+    );
+    let mut stream = connect("garbled.example.com:443").await;
+    stream
+        .write_all(b"\x16\x03\x01\x00\x05not a client hello")
+        .await
+        .unwrap();
+    assert_eq!(
+        told("garbled.example.com", 1).await,
+        Some(UnreadReason::HandshakeFailed)
+    );
+    drop(stream);
+
+    // TLS is up, the pins do not match, and the app hangs up.
+    let pins = "pins.example.com";
+    let mut stream = trust("pins.example.com:443", pins).await;
+    stream.shutdown().await.unwrap();
+    assert_eq!(told(pins, 1).await, Some(UnreadReason::NoRequest));
+    drop(trust("pins.example.com:443", pins).await);
+    assert_eq!(told(pins, 2).await, Some(UnreadReason::NoRequest));
+
+    // What a browser reads and what is passed through is not one of them.
+    let target = format!("localhost:{}", upstream.port);
+    refuse("localhost", &target, &TLS13).await;
+    refuse("localhost", &target, &TLS13).await;
+    assert_eq!(told(&target, 2).await, refused);
+    let mut stream = trust(&target, "localhost").await;
+    let request = format!("GET /secure HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    assert!(read_headers(&mut stream).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(told(&target, 0).await, None);
+    let rows = async || {
+        let rows = session.store.list(&ListFilters::default()).await;
+        rows.iter().filter(|row| row.host == target).count()
+    };
+    let before = rows().await;
+    drop(connect(&target).await);
+    drop(trust(&target, "localhost").await);
+    while rows().await < before + 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(told(&target, 0).await, None);
+    refuse("localhost", &target, &TLS13).await;
+    assert_eq!(told(&target, 1).await, refused);
+    let passed = ["*.example.com".to_string()];
+    let left = session.store.unread_hosts(&passed).await.hosts;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].host, target);
+
+    // The words of the row are Sniper's own.
+    let rows = session.store.list(&ListFilters::default()).await;
+    let row = rows.iter().find(|row| row.host == "new.example.com:443");
+    let row = session.store.get(row.unwrap().id).await.unwrap();
+    assert_eq!(
+        row.notes,
+        [
+            "HTTPS MITM failed: TLS handshake failed for new.example.com: the client refused \
+          Sniper's certificate; CONNECT 200 had already been sent to the client"
+        ]
+    );
+
+    // The rows are on disk, and so is what the list is made of.
+    let before = serde_json::to_value(session.store.unread_hosts(&[]).await).unwrap();
+    assert_eq!(before["hosts"].as_array().unwrap().len(), 8, "{before}");
+    proxy.abort();
+    let _ = proxy.await;
+    let id = session.id();
+    drop(session);
+    drop(state);
+    let reopened = AppState::new(config).unwrap();
+    let session = reopened.session().await;
+    assert_eq!(session.id(), id);
+    let after = serde_json::to_value(session.store.unread_hosts(&[]).await).unwrap();
+    assert_eq!(after, before);
+    upstream.handle.abort();
+    let _ = std::fs::remove_dir_all(data_dir);
 }

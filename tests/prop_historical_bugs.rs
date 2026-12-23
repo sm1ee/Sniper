@@ -197,6 +197,7 @@ fn sample_record(seq: u64, host: &str, status: u16, ct: &str, body: String) -> T
         response_http_version: Some("HTTP/1.1".into()),
         observed_socket_peer: None,
         client_address: None,
+        unread: None,
     }
 }
 
