@@ -8479,11 +8479,16 @@ button.utility-button.replay-tab-add {
   min-width: 56px;
 }
 /* Wide enough for "Response" beside the arrow. */
-.intercept-rule-scope-select {
+.intercept-rule-input.intercept-rule-scope-select {
   flex: 0 0 96px;
 }
 .intercept-rule-input[data-field="host_pattern"] {
   flex-grow: 1.6;
+}
+/* The queue's column is narrow: the fields take a second line rather than
+   show three letters of what is typed. */
+.intercept-rule-row:has(.intercept-rule-input) {
+  flex-wrap: wrap;
 }
 
 .intercept-rule-host,
@@ -8521,7 +8526,7 @@ button.utility-button.replay-tab-add {
 }
 
 .intercept-rule-input {
-  flex: 1;
+  flex: 1 1 88px;
   min-width: 0;
   background: var(--panel-elevated);
   border: 1px solid var(--line);
