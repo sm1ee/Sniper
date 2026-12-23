@@ -759,7 +759,7 @@ for (const id of `
   proxyStatusLabel remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
   historyMeta historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
-  replayTabSettings replayTabsWrapInput proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton
+  replayTabSettings replayTabsWrapInput proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
@@ -883,6 +883,9 @@ let renderedHttpReplayDraftOwner = null;
 let historyPacketViewer = null;
 let paneMenuOpen = null;
 const workspacePendingReplayCloses = new Map();
+// What each close of Replay tabs took, the last one at the end.
+const CLOSED_REPLAY_TABS_KEPT = 20;
+const closedReplayTabs = [];
 const workspaceReplayMetadataEdits = new WeakMap();
 let workspaceExternalLoadGeneration = 0;
 let workspaceExternalAppliedGeneration = 0;
@@ -2280,11 +2283,12 @@ function bindEvents() {
     const id = event.target.closest(".replay-tab")?.dataset.replayTabId;
     const group = event.target.closest(".replay-tab-group")?.dataset.replayTabGroup;
     // A name being typed keeps the browser's own menu.
-    if ((!id && !group) || event.target.closest("input")) return;
+    if ((!id && !group && !lastClosedReplayTabs()) || event.target.closest("input")) return;
     event.preventDefault();
     event.stopPropagation();
     if (id) showReplayTabMenu(event, id);
-    else showReplayTabGroupMenu(event, group);
+    else if (group) showReplayTabGroupMenu(event, group);
+    else openReplayStripMenu(event, reopenReplayTabItem());
   });
   els.replayTabsWrapInput.addEventListener("change", () => {
     state.replayTabsWrap = els.replayTabsWrapInput.checked;
@@ -2300,6 +2304,7 @@ function bindEvents() {
   });
   els.replayEmptyNewTabButton.addEventListener("click", () => openBlankReplayTab());
   els.replayEmptyImportCurlButton.addEventListener("click", () => openCurlImportModal());
+  els.replayEmptyReopenButton.addEventListener("click", reopenClosedReplayTabs);
   els.cancelReplayButton.addEventListener("click", cancelReplaySend);
   els.replayBackButton.addEventListener("click", () => {
     navigateReplayHistory(-1);
@@ -3107,6 +3112,13 @@ function bindEvents() {
         if (target) { target.scrollIntoView({ block: "nearest" }); }
         return;
       }
+    }
+
+    if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey
+      && event.key.toLowerCase() === "t" && state.activeTool === "replay" && !event.defaultPrevented) {
+      event.preventDefault();
+      if (!event.repeat) reopenClosedReplayTabs();
+      return;
     }
 
     // Ctrl+Tab / Ctrl+Shift+Tab: cycle through Replay tabs
@@ -18205,6 +18217,7 @@ function renderReplay(options = {}) {
   if (els.httpReplayWorkbench) els.httpReplayWorkbench.classList.toggle("hidden", !tab || isWsTab);
   if (els.wsReplayPanel) els.wsReplayPanel.classList.toggle("hidden", !isWsTab);
   if (els.replayEmptyState) els.replayEmptyState.classList.toggle("hidden", !!tab);
+  if (!tab) els.replayEmptyReopenButton?.classList.toggle("hidden", !lastClosedReplayTabs());
 
   if (isWsTab) {
     syncReplayHexPager("request");
@@ -25247,11 +25260,12 @@ function renameReplayTabGroup(from, to) {
 
 function closeReplayTabGroup(name) {
   const tabs = replayGroupTabs(name);
-  showConfirmDialog(`Close ${tabs.length} tab${tabs.length === 1 ? "" : "s"} in "${name}"? Their Replay history is deleted.`, () => {
+  showConfirmDialog(`Close ${tabs.length} tab${tabs.length === 1 ? "" : "s"} in "${name}"?`, () => {
     // The open one last, or each tab beside it would be opened in its turn.
     const isOpen = (tab) => tab.id === state.activeReplayTabId;
     tabs.sort((a, b) => isOpen(a) - isOpen(b));
-    return Promise.all(tabs.map((tab) => closeRepeaterTab(tab.id))).catch(handleWorkspaceActionError);
+    const close = { tabs: [] };
+    return Promise.all(tabs.map((tab) => closeRepeaterTab(tab.id, null, close))).catch(handleWorkspaceActionError);
   }, { title: "Close group", confirmLabel: "Close tabs" });
 }
 
@@ -25295,7 +25309,13 @@ function showReplayTabMenu(event, id) {
     ...(groups.some((name) => own.has(name)) ? [["Remove from group", () => moveReplayTabsToGroup(ids, "")]] : []),
     ...(agentController?.isThere() && replayTabById(id)?.type !== "websocket"
       ? [["Ask agent", () => { openReplayTab(id); agentController.ask(); }]] : []),
+    ...reopenReplayTabItem(),
   ]);
+}
+
+function reopenReplayTabItem() {
+  const count = lastClosedReplayTabs()?.tabs.length;
+  return count ? [[count > 1 ? `Reopen ${count} closed tabs` : "Reopen closed tab", reopenClosedReplayTabs]] : [];
 }
 
 function showReplayTabGroupMenu(event, name) {
@@ -26122,7 +26142,42 @@ function preserveActiveHttpReplayDraftBeforeNavigation(tab, action) {
   return true;
 }
 
-async function closeRepeaterTab(id, pendingRename = null) {
+// A closed tab is kept as it is saved, and comes back as one read from the disk
+// does: a WebSocket tab is disconnected then.
+function keepClosedReplayTab(tab, index, close) {
+  if (!closedReplayTabs.includes(close)) {
+    close.sessionId = currentSessionId();
+    closedReplayTabs.push(close);
+    if (closedReplayTabs.length > CLOSED_REPLAY_TABS_KEPT) closedReplayTabs.shift();
+  }
+  const saved = tab.type === "websocket" ? snapshotWorkspaceState().replay.tabs[index] : snapshotHttpReplayTab(tab);
+  close.tabs.push({ saved, index });
+}
+
+function lastClosedReplayTabs() {
+  return closedReplayTabs.filter((close) => close.sessionId === currentSessionId()).at(-1);
+}
+
+function reopenClosedReplayTabs() {
+  const close = workspaceLoaded && lastClosedReplayTabs();
+  if (!close) return;
+  if (state.replayTabs.length + close.tabs.length > MAX_REPLAY_TABS) {
+    showToast("Close a Replay tab before reopening another.", "error");
+    return;
+  }
+  if (!preserveActiveHttpReplayDraftBeforeNavigation(getActiveReplayTab(), "reopening a tab")) return;
+  closedReplayTabs.splice(closedReplayTabs.indexOf(close), 1);
+  // The last closed first, so that each finds its place as it left it.
+  const tabs = close.tabs.reverse().map(({ saved, index }) => {
+    // The close of the old id may still be on its way to the server.
+    const tab = hydrateReplayTab({ ...saved, id: generateUuid() });
+    state.replayTabs.splice(index, 0, tab);
+    return tab;
+  });
+  openReplayTab(tabs[0].id);
+}
+
+async function closeRepeaterTab(id, pendingRename = null, close = { tabs: [] }) {
   const index = state.replayTabs.findIndex((tab) => tab.id === id);
   if (index === -1) {
     return;
@@ -26157,6 +26212,7 @@ async function closeRepeaterTab(id, pendingRename = null) {
 
   state.replayTabSequence = Math.max(state.replayTabSequence || 0,
     ...state.replayTabs.map((tab) => tab.sequence || 0));
+  keepClosedReplayTab(closingTab, currentIndex, close);
   state.replayTabs.splice(currentIndex, 1);
   if (!state.replayTabs.length) {
     state.activeReplayTabId = null;
@@ -26209,6 +26265,8 @@ async function closeRepeaterTab(id, pendingRename = null) {
       const insertion = before ? state.replayTabs.findIndex((tab) => tab.id === before) + 1
         : after ? state.replayTabs.findIndex((tab) => tab.id === after) : state.replayTabs.length;
       state.replayTabs.splice(insertion, 0, closingTab);
+      close.tabs = close.tabs.filter(({ saved }) => saved.id !== id);
+      if (!close.tabs.length && closedReplayTabs.includes(close)) closedReplayTabs.splice(closedReplayTabs.indexOf(close), 1);
     }
     if (!state.replayTabs.some((tab) => tab.id === state.activeReplayTabId)) {
       state.activeReplayTabId = id;
@@ -34677,6 +34735,7 @@ const SHORTCUT_REFERENCE = [
   ["Replay", [
     ["mod+enter", "Send"],
     ["mod+r", "Duplicate the active tab"],
+    ["shift+mod+t", "Reopen the closed tab"],
     ["mod+i", "Send to Fuzzer"],
     ["ctrl+tab", "Next tab"],
     ["ctrl+shift+tab", "Previous tab"],

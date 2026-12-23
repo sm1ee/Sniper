@@ -20,7 +20,7 @@ const functions = [
   "replayRequestEditorText", "replayEditorShowsDraft", "prettyFormat", "prettyJsonText",
   "getRepeaterTargetConfig", "getActiveReplayTab", "getReplayTabVisualOrder", "isReplayTabSending", "canNavigateReplayHistory", "sessionQueryPath",
   "createReplayTab", "ensureRepeaterTab", "currentSessionId", "workspaceSnapshotMatchesActiveSession",
-  "closeRepeaterTab", "preserveActiveHttpReplayDraftBeforeNavigation", "preserveActiveHttpReplayDraftBeforeSessionChange",
+  "closeRepeaterTab", "keepClosedReplayTab", "lastClosedReplayTabs", "reopenClosedReplayTabs", "openReplayTab", "replayTabById", "preserveActiveHttpReplayDraftBeforeNavigation", "preserveActiveHttpReplayDraftBeforeSessionChange",
   "getRenderedHttpReplayDraftOwner", "isPreservedHttpReplayVersionSource",
   "canReloadWorkspaceAfterSessionAction", "reconcileSessionsAfterCompletedAction",
   "canLeaveSessionAfterDraftPreflight", "hasPendingWorkspaceStateSave",
@@ -56,7 +56,7 @@ function fixture() {
   const document = { activeElement: els.replayRequestHighlight, getElementById: id => id === "replayHttpVersionSelect" ? versionSelect : null };
   const context = loadFunctions(functions, {
     state, els, document, URL, TextEncoder, Blob, Uint8Array,
-    workspacePendingReplayCloses: new Map(), workspaceReplayMetadataEdits: new WeakMap(), MAX_REPLAY_TABS: 512,
+    closedReplayTabs: [], CLOSED_REPLAY_TABS_KEPT: 20, workspacePendingReplayCloses: new Map(), workspaceReplayMetadataEdits: new WeakMap(), MAX_REPLAY_TABS: 512,
     workspaceLoaded: true, workspaceStateGeneration: 0, workspaceExternalLoadGeneration: 0, workspaceExternalAppliedGeneration: 0,
     renderedHttpReplayDraftOwner: null, sessionActivationIntent: null,
     workspaceSaveConflictPending: false, workspaceSaveConflictLatest: null, workspaceSaveCommittedSnapshot: null,
