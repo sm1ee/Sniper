@@ -24,6 +24,10 @@ function loadFunctions(names, globals = {}) {
     if (!names.includes("sanitizeHistoryHiddenColumns")) context.sanitizeHistoryHiddenColumns ??= (value) => value || [];
     if (globals.state) globals.state.historyHiddenColumns ??= [];
   }
+  // The settings say how Replay's two panes lie.
+  if (names.includes("applyUiSettingsSnapshot")) {
+    names = [...new Set([...names, ...["clamp", "sanitizeReplayRequestPercent", "applyReplayArrangement", "centreWithin"].filter(name => !(name in globals))])];
+  }
   if (names.includes("renderSequencePanel")) {
     names = [...new Set([...names, "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
   }

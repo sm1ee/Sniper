@@ -713,6 +713,7 @@ function wireSettingsSnapshot(f) {
     'sanitizeHistoryColumnWidths', 'sanitizeHistoryColumnOrder', 'sanitizeHistoryHiddenColumns', 'sanitizeHttpQuery', 'sanitizeHttpMethod',
     'sanitizeHttpSortKey', 'sanitizeHttpSortDirection', 'sanitizeHttpFilterSettings', 'sanitizeWorkbenchHeight',
     'sanitizeWorkbenchPaneWidths', 'sanitizeWebsocketPaneWidth', 'sanitizeServiceMapDetailWidth', 'sanitizeSessionSidebarWidth', 'applySessionSidebarWidth', 'applyServiceMapDetailWidth',
+    'sanitizeReplayRequestPercent', 'applyReplayArrangement',
     'sanitizeWebsocketQuery', 'sanitizeWebsocketSortKey', 'sanitizeWebsocketSortDirection', 'sanitizeWebsocketStackHeight',
     'sanitizeWsReplayLeftWidth', 'sanitizeWsReplayFrameDetailHeight', 'hydrateFilterForm', 'syncColorTagFilterUI',
     'syncHttpInScopePill', 'syncHttpCapturePill', 'hydrateDisplaySettingsForm', 'previewDisplaySettingsFromForm',

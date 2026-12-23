@@ -38,3 +38,94 @@ test("the room asked for in code is the centre's", () => {
   assert.equal(f.centreWithin(860), true);
   assert.equal(f.centreWithin(700), false);
 });
+
+function replay({ width = 860, stacked = false } = {}) {
+  const state = { replayStacked: stacked, replayRequestPercent: null };
+  const properties = new Map(), classes = new Set(), listeners = {}, documentListeners = {}, handleAttributes = {};
+  const box = { left: 0, top: 0, width, height: 600 };
+  const workbench = {
+    style: { setProperty: (name, value) => properties.set(name, value), removeProperty: (name) => properties.delete(name) },
+    classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)), contains: (name) => classes.has(name) },
+    getBoundingClientRect: () => box,
+  };
+  const handle = {
+    classList: { add() {}, remove() {} },
+    setAttribute: (name, value) => { handleAttributes[name] = value; },
+    addEventListener: (type, handler) => { listeners[type] = handler; },
+  };
+  let saves = 0;
+  const context = loadFunctions(["clamp", "startDragResize", "sanitizeReplayRequestPercent", "applyReplayArrangement", "bindReplayResizer", "centreWithin"], {
+    state, els: { httpReplayWorkbench: workbench, replayPaneResizer: handle, replayStackedInput: { checked: null } },
+    document: {
+      querySelector: (name) => (name === ".workspace" ? { clientWidth: box.width } : null),
+      body: { classList: { add() {}, remove() {} } },
+      addEventListener: (type, handler) => { documentListeners[type] = handler; },
+      removeEventListener: (type) => { delete documentListeners[type]; },
+    },
+    scheduleUiSettingsSave: () => { saves += 1; },
+  });
+  context.applyReplayArrangement();
+  context.bindReplayResizer(handle);
+  return { state, properties, classes, handleAttributes, box, context, saves: () => saves,
+    key: (key) => { let stopped = false; listeners.keydown({ key, preventDefault() { stopped = true; } }); return stopped; },
+    reset: () => listeners.dblclick(),
+    drag(x, y) {
+      listeners.mousedown({ clientX: 0, clientY: 0, preventDefault() {} });
+      documentListeners.mousemove({ clientX: x, clientY: y, buttons: 1 });
+      documentListeners.mouseup();
+    } };
+}
+
+test("Replay's request and response are parted by a divider that is dragged, reset and kept", () => {
+  const f = replay();
+  assert.equal(f.classes.has("stacked"), false);
+  assert.equal(f.handleAttributes["aria-orientation"], "vertical");
+  f.drag(172, 40);
+  assert.equal(f.state.replayRequestPercent, 70);
+  assert.equal(f.properties.get("--replay-request-share"), "70fr");
+  assert.equal(f.properties.get("--replay-response-share"), "30fr");
+  assert.equal(f.saves(), 1);
+  f.drag(9999, 0);
+  assert.equal(f.state.replayRequestPercent, 80, "the response stays in sight");
+  f.reset();
+  assert.equal(f.state.replayRequestPercent, null);
+  assert.equal(f.properties.has("--replay-request-share"), false);
+  assert.equal(f.saves(), 3);
+});
+
+test("stacked, the same divider goes up and down", () => {
+  const f = replay({ stacked: true });
+  assert.equal(f.classes.has("stacked"), true);
+  assert.equal(f.handleAttributes["aria-orientation"], "horizontal");
+  f.drag(400, -120);
+  assert.equal(f.state.replayRequestPercent, 30);
+  assert.equal(f.key("ArrowRight"), false);
+  assert.equal(f.key("ArrowDown"), true);
+  assert.equal(f.state.replayRequestPercent, 33);
+});
+
+test("a centre too narrow for two messages side by side stacks them", () => {
+  const f = replay({ width: 700 });
+  assert.equal(f.classes.has("stacked"), true);
+  assert.equal(f.state.replayStacked, false, "the choice itself is left alone");
+  f.box.width = 701;
+  f.context.applyReplayArrangement();
+  assert.equal(f.classes.has("stacked"), false);
+});
+
+test("the choice is in Replay's tab settings and is kept with the other settings", () => {
+  assert.match(html, /<span>Response below request<\/span>\s*<input type="checkbox" id="replayStackedInput">/);
+  assert.match(html, /<div class="pane-resizer" id="replayPaneResizer" role="separator"[^>]*tabindex="0"/);
+  assert.match(appSource, /state\.replayStacked = snapshot\?\.replay_stacked === true;/);
+  assert.match(appSource, /replay_stacked: state\.replayStacked === true,/);
+  assert.match(appSource, /replay_request_percent: state\.replayRequestPercent,/);
+});
+
+test("a saved share that is no share is dropped", () => {
+  const { context } = replay();
+  assert.equal(context.sanitizeReplayRequestPercent(35.6), 35.6);
+  assert.equal(context.sanitizeReplayRequestPercent(5), 20);
+  assert.equal(context.sanitizeReplayRequestPercent(null), null);
+  assert.equal(context.sanitizeReplayRequestPercent("x"), null);
+});
+

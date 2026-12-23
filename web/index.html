@@ -1148,6 +1148,10 @@
                   <span>Wrap tabs onto multiple rows</span>
                   <input type="checkbox" id="replayTabsWrapInput">
                 </label>
+                <label class="context-menu-item replay-tab-wrap-option">
+                  <span>Response below request</span>
+                  <input type="checkbox" id="replayStackedInput">
+                </label>
               </div>
             </details>
           </div>
@@ -1220,7 +1224,7 @@
                 <span id="replayRequestSearchMeta"></span>
               </footer>
             </section>
-
+            <div class="pane-resizer" id="replayPaneResizer" role="separator" aria-orientation="vertical" aria-label="Resize request and response panes" tabindex="0"></div>
             <section class="panel-card">
               <header class="panel-toolbar replay-panel-toolbar">
                 <h2>Response</h2>

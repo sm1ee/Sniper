@@ -461,6 +461,11 @@ pub struct AppUiSettingsSnapshot {
     /// Replay's tabs wrap onto as many rows as they need, as Burp's "Wrapped"
     /// tab view does, rather than scrolling along one.
     pub replay_tabs_wrap: bool,
+    /// Replay shows the response below the request rather than beside it.
+    pub replay_stacked: bool,
+    /// The request's share of those two panes, in percent, where a person
+    /// dragged the divider.
+    pub replay_request_percent: Option<f64>,
     /// An edit of a body in Replay or Intercept writes its Content-Length. Off
     /// to send a wrong one on purpose.
     pub auto_content_length: bool,
@@ -536,6 +541,8 @@ impl Default for AppUiSettingsSnapshot {
             websocket_in_scope_only: false,
             websocket_live_only: false,
             replay_tabs_wrap: false,
+            replay_stacked: false,
+            replay_request_percent: None,
             auto_content_length: true,
             session_sidebar_hidden: false,
             session_groups_collapsed: Vec::new(),
@@ -622,6 +629,10 @@ impl AppUiSettingsSnapshot {
         sanitized.websocket_in_scope_only = self.websocket_in_scope_only;
         sanitized.websocket_live_only = self.websocket_live_only;
         sanitized.replay_tabs_wrap = self.replay_tabs_wrap;
+        sanitized.replay_stacked = self.replay_stacked;
+        sanitized.replay_request_percent = self
+            .replay_request_percent
+            .map(|percent| percent.clamp(20.0, 80.0));
         sanitized.auto_content_length = self.auto_content_length;
         sanitized.session_sidebar_hidden = self.session_sidebar_hidden;
         sanitized.session_groups_collapsed = sanitize_group_names(self.session_groups_collapsed);
@@ -2059,6 +2070,8 @@ mod tests {
         snapshot.websocket_in_scope_only = true;
         snapshot.websocket_live_only = true;
         snapshot.replay_tabs_wrap = true;
+        snapshot.replay_stacked = true;
+        snapshot.replay_request_percent = Some(95.5);
         snapshot.auto_content_length = false;
         snapshot.session_sidebar_hidden = true;
         snapshot.session_groups_collapsed = vec![" acme ".into(), "acme".into(), "a\nb".into()];
@@ -2132,6 +2145,8 @@ mod tests {
         assert!(persisted.websocket_in_scope_only);
         assert!(persisted.websocket_live_only);
         assert!(persisted.replay_tabs_wrap);
+        assert!(persisted.replay_stacked);
+        assert_eq!(persisted.replay_request_percent, Some(80.0));
         assert!(!persisted.auto_content_length);
         assert!(persisted.session_sidebar_hidden);
         assert_eq!(persisted.session_groups_collapsed, ["acme"]);

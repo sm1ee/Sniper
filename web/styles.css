@@ -6252,8 +6252,8 @@ body.pane-resizing-y {
 
 /* Burp's "Wrapped" tab view: every tab on screen, on as many lines as needed.
    Each row scrolls in place past what the window can spare. The request and
-   response panes keep a minimum height (side by side, or stacked at 1240px and
-   below), and a taller strip pushed them past the window, where a focus change
+   response panes keep a minimum height (side by side, or one below the other),
+   and a taller strip pushed them past the window, where a focus change
    scrolled the strip out of sight. Three lines always stay visible. */
 .replay-tab-rows.wrap > .replay-tab-list {
   flex-wrap: wrap;
@@ -6263,7 +6263,12 @@ body.pane-resizing-y {
   padding-bottom: 0;
 }
 
-.replay-tab-rows.wrap > .replay-tab-list-pinned,
+/* Two panes one below the other need more height. */
+.replay-shell:has(.replay-workbench.stacked) .replay-tab-rows.wrap > .replay-tab-list {
+  max-height: max(78px, calc(100vh - 805px));
+}
+
+.replay-shell .replay-tab-rows.wrap > .replay-tab-list-pinned,
 .replay-tab-rows.wrap > .replay-tab-list-agent {
   max-height: 78px;
 }
@@ -7906,13 +7911,28 @@ button.utility-button.replay-tab-add {
   /* The horizontal swipe is the history gesture once the editor reaches its
      edge, so the platform must not turn the rest of it into a rubber band. */
   overscroll-behavior-x: contain;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, var(--replay-request-share, 1fr)) 1px minmax(0, var(--replay-response-share, 1fr));
   min-height: 0;
   height: 100%;
   gap: 0;
   grid-auto-rows: minmax(0, 1fr);
   align-items: stretch;
   align-content: stretch;
+}
+
+/* The response below the request: chosen, or for want of width. */
+.replay-workbench.stacked {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, var(--replay-request-share, 0.9fr)) 1px minmax(0, var(--replay-response-share, 1.1fr));
+}
+
+.replay-workbench.stacked > .pane-resizer {
+  cursor: row-resize;
+}
+
+.replay-workbench.stacked > .pane-resizer::before,
+.replay-workbench.stacked > .pane-resizer::after {
+  inset: var(--reach, -3px) 0;
 }
 
 .replay-panel-toolbar {

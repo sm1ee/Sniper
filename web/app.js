@@ -621,6 +621,8 @@ const state = {
   websocketInScopeOnly: false,
   websocketLiveOnly: false,
   replayTabsWrap: false,
+  replayStacked: false,
+  replayRequestPercent: null,
   websocketStackHeight: null,
   selectedWebsocketId: null,
   selectedWebsocketRecord: null,
@@ -760,7 +762,7 @@ for (const id of `
   proxyStatusLabel remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
   historyMeta historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
-  replayTabSettings replayTabsWrapInput proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
+  replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
@@ -2301,6 +2303,12 @@ function bindEvents() {
     scheduleUiSettingsSave();
     scrollActiveReplayTabIntoView();
   });
+  els.replayStackedInput.addEventListener("change", () => {
+    state.replayStacked = els.replayStackedInput.checked;
+    els.replayTabSettings.open = false;
+    applyReplayArrangement();
+    scheduleUiSettingsSave();
+  });
   document.addEventListener("click", (event) => {
     if (els.replayTabSettings.open && !els.replayTabSettings.contains(event.target)) {
       els.replayTabSettings.open = false;
@@ -2393,6 +2401,7 @@ function bindEvents() {
 
   // Fuzzer layout resizers
   initFuzzerResizers();
+  bindReplayResizer(els.replayPaneResizer);
   initFuzzerSetupControls();
   initFuzzerResultsWorkflow();
 
@@ -3400,6 +3409,7 @@ function bindEvents() {
     normalizeWorkbenchPaneWidths();
     normalizeWebsocketPaneWidth();
     normalizeWorkbenchStackHeight();
+    applyReplayArrangement();
   }).observe(document.querySelector(".workspace"));
 
 }
@@ -21998,6 +22008,52 @@ function handleReplayActionError(error) {
   showToast(error?.message || "Replay action failed.", "error");
 }
 
+// The request's share of Replay's two panes, in percent.
+function sanitizeReplayRequestPercent(value) {
+  return typeof value === "number" && Number.isFinite(value) ? clamp(value, 20, 80) : null;
+}
+
+// Side by side, or the response below the request: as chosen in the tab
+// settings, and always below where each would have less than 350px.
+function applyReplayArrangement() {
+  const bench = els.httpReplayWorkbench;
+  if (!bench) return;
+  bench.classList.toggle("stacked", state.replayStacked || centreWithin(700));
+  els.replayPaneResizer?.setAttribute("aria-orientation", bench.classList.contains("stacked") ? "horizontal" : "vertical");
+  if (els.replayStackedInput) els.replayStackedInput.checked = state.replayStacked;
+  for (const [name, share] of [["request", state.replayRequestPercent], ["response", 100 - state.replayRequestPercent]]) {
+    if (state.replayRequestPercent) bench.style.setProperty(`--replay-${name}-share`, `${share}fr`);
+    else bench.style.removeProperty(`--replay-${name}-share`);
+  }
+}
+
+function bindReplayResizer(handle) {
+  const bench = els.httpReplayWorkbench;
+  if (!handle || !bench) return;
+  const set = (percent) => {
+    state.replayRequestPercent = sanitizeReplayRequestPercent(percent);
+    applyReplayArrangement();
+  };
+  handle.addEventListener("dblclick", () => { set(null); scheduleUiSettingsSave(); });
+  handle.addEventListener("keydown", (event) => {
+    const [less, more] = bench.classList.contains("stacked") ? ["ArrowUp", "ArrowDown"] : ["ArrowLeft", "ArrowRight"];
+    if (event.key !== less && event.key !== more) return;
+    event.preventDefault();
+    set((state.replayRequestPercent ?? 50) + (event.key === more ? 3 : -3));
+    scheduleUiSettingsSave();
+  });
+  handle.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+    const stacked = bench.classList.contains("stacked"), box = bench.getBoundingClientRect();
+    const start = state.replayRequestPercent ?? 50;
+    startDragResize(handle, {
+      axisClass: stacked ? "pane-resizing-y" : "pane-resizing-x",
+      onMove: (move) => set(start + (stacked ? (move.clientY - event.clientY) / box.height : (move.clientX - event.clientX) / box.width) * 100),
+      onFinish: () => scheduleUiSettingsSave(),
+    });
+  });
+}
+
 function initFuzzerResizers() {
   // A lost mouseup or another divider drag must retire the previous gesture.
   let finishResize = null;
@@ -28848,6 +28904,9 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   state.websocketInScopeOnly = Boolean(snapshot?.websocket_in_scope_only);
   state.websocketLiveOnly = Boolean(snapshot?.websocket_live_only);
   state.replayTabsWrap = snapshot?.replay_tabs_wrap === true;
+  state.replayStacked = snapshot?.replay_stacked === true;
+  state.replayRequestPercent = sanitizeReplayRequestPercent(snapshot?.replay_request_percent);
+  applyReplayArrangement();
   state.sessionSidebarHidden = snapshot?.session_sidebar_hidden === true;
   state.sessionSidebarWidth = sanitizeSessionSidebarWidth(snapshot?.session_sidebar_width);
   applySessionSidebarWidth();
@@ -28952,6 +29011,8 @@ function snapshotUiSettings() {
     websocket_in_scope_only: Boolean(state.websocketInScopeOnly),
     websocket_live_only: Boolean(state.websocketLiveOnly),
     replay_tabs_wrap: state.replayTabsWrap === true,
+    replay_stacked: state.replayStacked === true,
+    replay_request_percent: state.replayRequestPercent,
     auto_content_length: state.autoContentLength !== false,
     session_sidebar_hidden: state.sessionSidebarHidden === true,
     session_sidebar_width: state.sessionSidebarWidth > 0 ? state.sessionSidebarWidth : null,

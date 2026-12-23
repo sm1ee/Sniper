@@ -80,7 +80,7 @@ function wireSettingsSnapshot(f) {
     "sanitizeHistoryColumnOrder", "sanitizeHistoryHiddenColumns", "sanitizeHttpQuery", "sanitizeHttpMethod", "sanitizeHttpSortKey",
     "sanitizeHttpSortDirection", "sanitizeHttpFilterSettings", "sanitizeWorkbenchHeight",
     "sanitizeWorkbenchPaneWidths", "sanitizeWebsocketPaneWidth", "sanitizeServiceMapDetailWidth", "sanitizeSessionSidebarWidth", "applySessionSidebarWidth",
-    "applyServiceMapDetailWidth", "sanitizeWebsocketQuery", "sanitizeWebsocketSortKey",
+    "applyServiceMapDetailWidth", "sanitizeReplayRequestPercent", "applyReplayArrangement", "sanitizeWebsocketQuery", "sanitizeWebsocketSortKey",
     "sanitizeWebsocketSortDirection", "sanitizeWebsocketStackHeight", "sanitizeWsReplayLeftWidth",
     "sanitizeWsReplayFrameDetailHeight", "hydrateFilterForm", "syncColorTagFilterUI",
     "syncHttpInScopePill", "syncHttpCapturePill", "hydrateDisplaySettingsForm",
