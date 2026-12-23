@@ -7769,7 +7769,7 @@ fn launch_error_response(error: LaunchError) -> Response {
 
 /// The saved default, or none if it is unset or names a browser this build does not
 /// know.
-async fn preferred_browser(state: &AppState) -> Option<BrowserKind> {
+pub(crate) async fn preferred_browser(state: &AppState) -> Option<BrowserKind> {
     state
         .ui_settings
         .snapshot()

@@ -1,0 +1,267 @@
+// Stands in for the DevTools port of a browser: one window whose pages are made
+// up. It writes down what it was asked to do.
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use tokio_tungstenite::tungstenite::Message;
+
+/// What a click on a mark, or a key, brings up.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub enum Brings {
+    Dialog(&'static str, &'static str),
+    Page(&'static str),
+    Tab(&'static str),
+}
+
+#[derive(Default)]
+pub struct Browser {
+    /// The tabs and their URLs, the front one first.
+    pub tabs: Vec<(String, String)>,
+    /// The nodes of every page, as `Accessibility.getFullAXTree` gives them.
+    pub nodes: Vec<Value>,
+    pub snapshot: Value,
+    pub click: Option<Brings>,
+    /// What lies over an element.
+    pub covered: &'static str,
+    /// Counts up when a tab shows another document.
+    pub documents: HashMap<String, usize>,
+    pub calls: Vec<(String, Value)>,
+}
+
+#[derive(Clone)]
+pub struct Devtools {
+    pub port: u16,
+    browser: Arc<Mutex<Browser>>,
+}
+
+impl Devtools {
+    /// Must be called in a runtime.
+    pub async fn start(browser: Browser) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let devtools = Self {
+            port: listener.local_addr().unwrap().port(),
+            browser: Arc::new(Mutex::new(browser)),
+        };
+        let served = devtools.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(served.clone().serve(stream));
+            }
+        });
+        devtools
+    }
+
+    /// Makes Sniper take this for the Chrome it opened: what a browser leaves in
+    /// its profile, with this process for the browser's.
+    #[allow(dead_code)]
+    pub fn runs_in(&self, data_dir: &Path, proxy: &str) {
+        let profile = data_dir.join("browser-profiles").join("chrome");
+        std::fs::create_dir_all(&profile).unwrap();
+        let owner = json!({
+            "pid": std::process::id(), "exe": std::env::current_exe().unwrap(),
+            "proxy": proxy, "devtools_port": true,
+        });
+        std::fs::write(profile.join("sniper-browser.json"), owner.to_string()).unwrap();
+        let port = format!("{}\n/devtools/browser/a", self.port);
+        std::fs::write(profile.join("DevToolsActivePort"), port).unwrap();
+    }
+
+    pub fn with<T>(&self, change: impl FnOnce(&mut Browser) -> T) -> T {
+        change(&mut self.browser.lock().unwrap())
+    }
+
+    /// The calls of one method, and what each was given.
+    #[allow(dead_code)]
+    pub fn asked(&self, method: &str) -> Vec<Value> {
+        self.with(|browser| {
+            let calls = browser.calls.iter().filter(|call| call.0 == method);
+            calls.map(|call| call.1.clone()).collect()
+        })
+    }
+
+    async fn serve(self, mut stream: TcpStream) {
+        let mut head = [0; 2048];
+        let read = stream.peek(&mut head).await.unwrap_or(0);
+        let head = String::from_utf8_lossy(&head[..read]).into_owned();
+        let path = head.split_whitespace().nth(1).unwrap_or_default();
+        if let Some(tab) = path.strip_prefix("/devtools/page/") {
+            assert!(!head.to_lowercase().contains("origin:"), "{head}");
+            return self.page(tab.to_string(), stream).await;
+        }
+        let _ = stream.read(&mut [0; 2048]).await;
+        let tab = |(id, url): &(String, String)| json!({ "id": id, "type": "page", "title": format!("Title of {id}"), "url": url });
+        let answer = self.with(|browser| {
+            if path.starts_with("/json/new") {
+                assert!(head.starts_with("PUT "), "{head}");
+                browser.add("about:blank");
+                return tab(&browser.tabs[0]);
+            }
+            let mut list: Vec<Value> = browser.tabs.iter().map(tab).collect();
+            list.push(json!({ "id": "worker", "type": "service_worker", "url": "" }));
+            Value::from(list)
+        });
+        let answer = answer.to_string();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{answer}",
+            answer.len()
+        );
+        let _ = stream.write_all(answer.as_bytes()).await;
+    }
+
+    async fn page(self, tab: String, stream: TcpStream) {
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // What the page answers once its dialog is closed.
+        let mut held = None;
+        while let Some(Ok(Message::Text(call))) = socket.next().await {
+            let call: Value = serde_json::from_str(&call).unwrap();
+            let method = call["method"].as_str().unwrap();
+            let (result, event) =
+                self.with(|browser| browser.answer(&tab, method, &call["params"]));
+            let answer = json!({ "id": call["id"], "result": result });
+            if let Some(event) = &event {
+                let _ = socket.send(Message::text(event.to_string())).await;
+            }
+            if event.is_some_and(|event| event["method"] == "Page.javascriptDialogOpening") {
+                held = Some(answer);
+                continue;
+            }
+            let _ = socket.send(Message::text(answer.to_string())).await;
+            if method == "Page.handleJavaScriptDialog" {
+                if let Some(held) = held.take() {
+                    let _ = socket.send(Message::text(held.to_string())).await;
+                }
+            }
+            if method == "Page.close" {
+                return;
+            }
+        }
+    }
+}
+
+impl Browser {
+    /// A page with a button that signs in, `@21`, and a field, `@7`.
+    #[allow(dead_code)]
+    pub fn sign_in(url: &str) -> Self {
+        let node = |id: u64, role: &str, name: &str, children: &[&str]| {
+            json!({
+                "nodeId": id.to_string(), "backendDOMNodeId": id, "childIds": children,
+                "role": { "value": role }, "name": { "value": name },
+            })
+        };
+        let mut browser = Self {
+            nodes: vec![
+                node(1, "RootWebArea", "", &["21", "7"]),
+                node(21, "button", "Sign in", &[]),
+                node(7, "textbox", "Name", &[]),
+            ],
+            ..Self::default()
+        };
+        browser.add(url);
+        browser
+    }
+
+    pub fn add(&mut self, url: &str) {
+        let id = format!("T{}", self.documents.len() + 1);
+        self.documents.insert(id.clone(), 1);
+        self.tabs.insert(0, (id, url.to_string()));
+    }
+
+    /// Shows another page in a tab.
+    pub fn lead(&mut self, tab: &str, url: &str) {
+        *self.documents.entry(tab.to_string()).or_default() += 1;
+        if let Some(tab) = self.tabs.iter_mut().find(|(id, _)| id == tab) {
+            tab.1 = url.to_string();
+        }
+    }
+
+    fn answer(&mut self, tab: &str, method: &str, params: &Value) -> (Value, Option<Value>) {
+        self.calls.push((method.to_string(), params.clone()));
+        let event =
+            |method: &str, params: Value| Some(json!({ "method": method, "params": params }));
+        let result = match method {
+            "Page.getFrameTree" => {
+                let url = self.tabs.iter().find(|(id, _)| id == tab);
+                let document = format!("{tab}-{}", self.documents[tab]);
+                json!({ "frameTree": { "frame": {
+                    "id": "main", "loaderId": document, "url": url.map(|tab| &tab.1),
+                } } })
+            }
+            "Accessibility.getFullAXTree" => json!({ "nodes": self.nodes }),
+            "DOMSnapshot.captureSnapshot" => self.snapshot.clone(),
+            "DOM.getContentQuads" => json!({ "quads": [
+                // A line that is broken begins with an empty part.
+                [5, 5, 5, 5, 5, 5, 5, 5],
+                [10, 20, 110, 20, 110, 60, 10, 60],
+            ] }),
+            "DOM.resolveNode" => json!({ "object": { "objectId": "node" } }),
+            "Runtime.callFunctionOn" => {
+                let function = params["functionDeclaration"].as_str().unwrap();
+                let answer = match function.contains("elementFromPoint") {
+                    true => self.covered,
+                    false if function.contains("selectAllChildren") => "type",
+                    false => "",
+                };
+                json!({ "result": { "value": answer } })
+            }
+            "Runtime.evaluate" => {
+                let still = params["expression"]
+                    .as_str()
+                    .unwrap()
+                    .contains("MutationObserver");
+                let value = if still {
+                    json!(true)
+                } else {
+                    json!("All of the page")
+                };
+                json!({ "result": { "value": value } })
+            }
+            "Page.getLayoutMetrics" => json!({
+                "cssVisualViewport": { "clientWidth": 1000, "clientHeight": 500 },
+            }),
+            "Page.getNavigationHistory" => json!({ "currentIndex": 1, "entries": [
+                { "id": 3, "url": "https://other.example.com/" },
+                { "id": 4, "url": "https://shop.example.com/" },
+            ] }),
+            "Page.navigate" => {
+                self.lead(tab, params["url"].as_str().unwrap());
+                json!({ "frameId": "main" })
+            }
+            "Page.close" => {
+                self.tabs.retain(|(id, _)| id != tab);
+                json!({})
+            }
+            "Input.dispatchMouseEvent" if params["type"] == "mouseReleased" => {
+                let event = match self.click {
+                    Some(Brings::Dialog(kind, message)) => event(
+                        "Page.javascriptDialogOpening",
+                        json!({ "type": kind, "message": message }),
+                    ),
+                    Some(Brings::Page(url)) => {
+                        self.lead(tab, url);
+                        None
+                    }
+                    Some(Brings::Tab(url)) => {
+                        self.add(url);
+                        event("Page.windowOpen", json!({ "url": url }))
+                    }
+                    None => None,
+                };
+                return (json!({}), event);
+            }
+            _ => json!({}),
+        };
+        (result, None)
+    }
+}

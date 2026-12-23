@@ -32,6 +32,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
 
+pub mod drive;
+
 pub const DEVTOOLS_WAIT: Duration = Duration::from_secs(10);
 const DEVTOOLS_POLL: Duration = Duration::from_millis(100);
 /// How long after starting a browser to check that it is still there. A browser

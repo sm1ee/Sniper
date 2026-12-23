@@ -1,0 +1,1300 @@
+//! Chrome, Edge, Brave and Chromium, through the DevTools port that Sniper had
+//! them open.
+
+use std::{collections::HashSet, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::{
+    net::TcpStream,
+    time::{sleep, timeout_at, Instant},
+};
+use tokio_tungstenite::{
+    client_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    WebSocketStream,
+};
+
+use super::{
+    dialog_note, origin, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED,
+    NOT_THEIRS, NO_TAB,
+};
+
+/// How long the page has for one call.
+const CALL: Duration = Duration::from_secs(15);
+/// How long a page may take to become quiet after a step.
+const QUIET: Duration = Duration::from_secs(10);
+/// How long a text that is waited for may take.
+const SHOWN: Duration = Duration::from_secs(15);
+/// The tree of a large page is one message.
+const MESSAGE: usize = 64 << 20;
+
+const NO_ANSWER: &str = "The browser does not answer.";
+const SLOW: &str = "The page did not answer in time. If a dialog is open in it, ask the person to \
+                    close it.";
+
+pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<Outcome, String> {
+    let browser = Browser::at(endpoint)?;
+    let tabs = browser.tabs().await?;
+    let there = |id: &String| tabs.iter().any(|tab| tab.id == *id);
+    drive.own.retain(there);
+    drive.tab = drive.tab.take().filter(there);
+    if round.opened {
+        // The empty tab of the window that Sniper opened for the agent.
+        let empty = |tab: &&Target| origin(&tab.url).is_none();
+        if let Some(tab) = tabs.iter().find(empty) {
+            drive.own.insert(tab.id.clone());
+            drive.tab = Some(tab.id.clone());
+        }
+    }
+    if let Some(number) = round.tab {
+        drive.tab = Some(numbered(drive, &tabs, number)?);
+    }
+    if drive.tab.is_none() && !matches!(round.steps.first(), Some(Step::Goto { .. })) {
+        drive.tab = tabs.first().map(|tab| tab.id.clone());
+    }
+    let mut driver = Driver {
+        seen: tabs.into_iter().map(|tab| tab.id).collect(),
+        uses: round.steps.iter().any(Step::uses),
+        browser,
+        drive,
+        wire: None,
+        notes: Vec::new(),
+    };
+    let mut outcome = Outcome::default();
+    for step in round.steps {
+        if let Err(why) = driver.step(step, round.origins).await {
+            outcome.failed = Some(why);
+            break;
+        }
+        outcome.done += 1;
+        outcome.with_person = *step == Step::HandOver;
+    }
+    driver.drive.page = match outcome.with_person {
+        true => None,
+        false => Some(match driver.read().await {
+            Ok(page) => page,
+            // What was done stays done, so it is told.
+            Err(why) if outcome.done > 0 || outcome.failed.is_some() => {
+                Page::not_shown(&why, Vec::new())
+            }
+            Err(why) => return Err(why),
+        }),
+    };
+    driver.take_notes();
+    outcome.notes = driver.notes;
+    Ok(outcome)
+}
+
+/// The tab that the last answer gave this number.
+fn numbered(drive: &Drive, tabs: &[Target], number: usize) -> Result<String, String> {
+    let tab = drive.page.as_ref().and_then(|page| page.tab(number));
+    let Tab { id, .. } = tab.ok_or(format!("There is no tab {number} in the last answer."))?;
+    match tabs.iter().any(|tab| tab.id == *id) {
+        true => Ok(id.clone()),
+        false => Err(format!("Tab {number} is closed.")),
+    }
+}
+
+/// A tab in the browser's own list.
+#[derive(Deserialize)]
+struct Target {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+}
+
+struct Browser {
+    client: reqwest::Client,
+    /// `127.0.0.1` and the port. It is for nobody outside of here.
+    address: String,
+}
+
+impl Browser {
+    fn at(endpoint: &str) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(CALL)
+            .build()
+            .map_err(|_| NO_ANSWER)?;
+        let address = endpoint.trim_start_matches("http://").to_string();
+        Ok(Self { client, address })
+    }
+
+    async fn ask(&self, method: reqwest::Method, path: &str) -> Result<reqwest::Response, String> {
+        let request = self
+            .client
+            .request(method, format!("http://{}{path}", self.address));
+        // The error itself names the address.
+        let answer = request.send().await.and_then(|it| it.error_for_status());
+        answer.map_err(|_| NO_ANSWER.to_string())
+    }
+
+    /// The one the person used last comes first.
+    async fn tabs(&self) -> Result<Vec<Target>, String> {
+        let list = self.ask(reqwest::Method::GET, "/json/list").await?;
+        let list: Vec<Target> = list.json().await.map_err(|_| NO_ANSWER)?;
+        let pages = list.into_iter().filter(|target| target.kind == "page");
+        Ok(pages.collect())
+    }
+
+    async fn new_tab(&self) -> Result<String, String> {
+        let tab = self
+            .ask(reqwest::Method::PUT, "/json/new?about:blank")
+            .await?;
+        let tab: Target = tab.json().await.map_err(|_| NO_ANSWER)?;
+        Ok(tab.id)
+    }
+
+    async fn attach(&self, id: &str) -> Result<Wire, String> {
+        let stream = TcpStream::connect(&self.address).await;
+        let stream = stream.map_err(|_| NO_ANSWER)?;
+        let mut limits = WebSocketConfig::default();
+        limits.max_message_size = Some(MESSAGE);
+        limits.max_frame_size = Some(MESSAGE);
+        let url = format!("ws://{}/devtools/page/{id}", self.address);
+        let opened = client_async_with_config(url, stream, Some(limits)).await;
+        let (socket, _) = opened.map_err(|_| NO_ANSWER)?;
+        Ok(Wire {
+            socket,
+            calls: 0,
+            accept: false,
+            notes: Vec::new(),
+            loading: HashSet::new(),
+            opened_tab: false,
+        })
+    }
+}
+
+/// A connection to one tab.
+struct Wire {
+    socket: WebSocketStream<TcpStream>,
+    calls: u64,
+    /// Whether a dialog is answered with OK.
+    accept: bool,
+    /// What its dialogs said.
+    notes: Vec<String>,
+    /// Requests that began since the step and are not answered yet.
+    loading: HashSet<String>,
+    opened_tab: bool,
+}
+
+impl Wire {
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_within(CALL, method, params).await
+    }
+
+    async fn call_within(
+        &mut self,
+        limit: Duration,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let id = self.send(method, params).await?;
+        let until = Instant::now() + limit;
+        loop {
+            let mut message = timeout_at(until, self.next()).await.map_err(|_| SLOW)??;
+            if message["id"] != id {
+                continue;
+            }
+            return match message["error"]["message"].as_str() {
+                Some(error) => Err(tree::folded(error)),
+                None => Ok(message["result"].take()),
+            };
+        }
+    }
+
+    async fn send(&mut self, method: &str, params: Value) -> Result<u64, String> {
+        self.calls += 1;
+        let call = json!({ "id": self.calls, "method": method, "params": params });
+        let sent = self.socket.send(Message::text(call.to_string())).await;
+        sent.map(|()| self.calls)
+            .map_err(|_| "The tab is gone.".to_string())
+    }
+
+    /// The next message, once what it means for the round is done.
+    async fn next(&mut self) -> Result<Value, String> {
+        loop {
+            let message = match self.socket.next().await {
+                Some(Ok(Message::Text(text))) => text,
+                Some(Ok(message)) if !message.is_close() => continue,
+                _ => return Err("The tab is gone.".to_string()),
+            };
+            let Ok(message) = serde_json::from_str::<Value>(&message) else {
+                continue;
+            };
+            let params = &message["params"];
+            let request = || params["requestId"].as_str().unwrap_or_default().to_string();
+            match message["method"].as_str() {
+                Some("Page.javascriptDialogOpening") => self.dialog(params).await?,
+                Some("Page.windowOpen") => self.opened_tab = true,
+                Some("Network.requestWillBeSent") => {
+                    if matches!(params["type"].as_str(), Some("Document" | "XHR" | "Fetch")) {
+                        self.loading.insert(request());
+                    }
+                }
+                Some("Network.loadingFinished" | "Network.loadingFailed") => {
+                    self.loading.remove(&request());
+                }
+                Some("Inspector.targetCrashed") => return Err("The page crashed.".to_string()),
+                _ => {}
+            }
+            return Ok(message);
+        }
+    }
+
+    /// Answers a dialog at once: the page does nothing else until then.
+    async fn dialog(&mut self, dialog: &Value) -> Result<(), String> {
+        let said = tree::folded(dialog["message"].as_str().unwrap_or_default());
+        let kind = dialog["type"].as_str().unwrap_or_default();
+        let accept = self.accept || matches!(kind, "alert" | "beforeunload");
+        self.notes.push(dialog_note(kind, &said, accept));
+        let answer = json!({ "accept": accept, "promptText": dialog["defaultPrompt"] });
+        self.send("Page.handleJavaScriptDialog", answer).await?;
+        Ok(())
+    }
+
+    /// Lets time go by, and answers what the page asks meanwhile.
+    async fn pause(&mut self, time: Duration) -> Result<(), String> {
+        let until = Instant::now() + time;
+        while let Ok(message) = timeout_at(until, self.next()).await {
+            message?;
+        }
+        Ok(())
+    }
+
+    /// The value of a fixed expression. Nothing that the agent wrote goes in it.
+    async fn evaluate(&mut self, limit: Duration, expression: &str) -> Result<Value, String> {
+        let call = json!({
+            "expression": expression, "awaitPromise": true, "returnByValue": true,
+        });
+        let mut answer = self.call_within(limit, "Runtime.evaluate", call).await?;
+        Ok(answer["result"]["value"].take())
+    }
+
+    /// Runs one of the fixed functions below on the element of a mark, and gives
+    /// the text it returns.
+    async fn run(&mut self, target: u64, function: &str, given: Value) -> Result<String, String> {
+        let node = json!({ "backendNodeId": target });
+        let node = self.call("DOM.resolveNode", node).await;
+        let node = node.map_err(|error| gone(target, error))?;
+        let call = json!({
+            "functionDeclaration": function,
+            "objectId": node["object"]["objectId"],
+            "arguments": given.as_array().into_iter().flatten()
+                .map(|value| json!({ "value": value })).collect::<Vec<_>>(),
+            "returnByValue": true,
+        });
+        let answer = self.call("Runtime.callFunctionOn", call).await?;
+        let text = answer["result"]["value"].as_str();
+        text.map(str::to_string)
+            .ok_or(format!("@{target} cannot be used."))
+    }
+
+    /// The middle of what is on the screen of an element.
+    async fn point(&mut self, target: u64) -> Result<(f64, f64), String> {
+        let node = json!({ "backendNodeId": target });
+        let shown = self.call("DOM.scrollIntoViewIfNeeded", node.clone()).await;
+        shown.map_err(|error| gone(target, error))?;
+        let quads = self.call("DOM.getContentQuads", node).await;
+        let quads = quads.map_err(|error| gone(target, error))?;
+        let mut quads = quads["quads"].as_array().into_iter().flatten();
+        quads
+            .find_map(middle)
+            .ok_or(format!("@{target} has no place on the page."))
+    }
+
+    async fn mouse(&mut self, kind: &str, (x, y): (f64, f64), more: Value) -> Result<(), String> {
+        let mut event = json!({ "type": kind, "x": x, "y": y });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            event[key] = value.clone();
+        }
+        self.call("Input.dispatchMouseEvent", event).await?;
+        Ok(())
+    }
+
+    async fn press(&mut self, name: &str) -> Result<(), String> {
+        let Some((_, key, code, text, command)) = KEYS.iter().find(|(known, ..)| *known == name)
+        else {
+            return Err(format!("There is no key {name}."));
+        };
+        let mut event = json!({
+            "type": if text.is_empty() { "rawKeyDown" } else { "keyDown" },
+            "key": key, "code": name, "windowsVirtualKeyCode": code, "text": text,
+        });
+        // On macOS the system turns these keys into commands, not the page.
+        if cfg!(target_os = "macos") && !command.is_empty() {
+            event["commands"] = json!([command]);
+        }
+        self.call("Input.dispatchKeyEvent", event).await?;
+        let up = json!({
+            "type": "keyUp", "key": key, "code": name, "windowsVirtualKeyCode": code,
+        });
+        self.call("Input.dispatchKeyEvent", up).await?;
+        Ok(())
+    }
+}
+
+/// Name, value, number, text, and the command it is on macOS.
+type Key = (&'static str, &'static str, u32, &'static str, &'static str);
+const KEYS: &[Key] = &[
+    ("Enter", "Enter", 13, "\r", ""),
+    ("Tab", "Tab", 9, "", ""),
+    ("Escape", "Escape", 27, "", ""),
+    ("Backspace", "Backspace", 8, "", "deleteBackward"),
+    ("Delete", "Delete", 46, "", "deleteForward"),
+    ("Space", " ", 32, " ", ""),
+    ("ArrowUp", "ArrowUp", 38, "", "moveUp"),
+    ("ArrowDown", "ArrowDown", 40, "", "moveDown"),
+    ("ArrowLeft", "ArrowLeft", 37, "", "moveLeft"),
+    ("ArrowRight", "ArrowRight", 39, "", "moveRight"),
+    ("Home", "Home", 36, "", "scrollToBeginningOfDocument"),
+    ("End", "End", 35, "", "scrollToEndOfDocument"),
+    ("PageUp", "PageUp", 33, "", "scrollPageUp"),
+    ("PageDown", "PageDown", 34, "", "scrollPageDown"),
+];
+
+fn gone(target: u64, error: String) -> String {
+    match error.as_str() {
+        SLOW => error,
+        _ => format!("@{target} is no longer to be seen on the page. Read it again."),
+    }
+}
+
+/// The middle of a quad (four corners, x and y of each) that has an area.
+fn middle(quad: &Value) -> Option<(f64, f64)> {
+    let numbers: Vec<f64> = quad.as_array()?.iter().filter_map(Value::as_f64).collect();
+    let corners: Vec<(f64, f64)> = numbers.chunks_exact(2).map(|at| (at[0], at[1])).collect();
+    let next = corners.iter().cycle().skip(1);
+    let area: f64 = corners
+        .iter()
+        .zip(next)
+        .map(|(a, b)| (a.0 * b.1 - b.0 * a.1) / 2.0)
+        .sum();
+    let count = corners.len() as f64;
+    let sum = corners
+        .iter()
+        .fold((0.0, 0.0), |sum, at| (sum.0 + at.0, sum.1 + at.1));
+    (area.abs() >= 1.0).then(|| (sum.0 / count, sum.1 / count))
+}
+
+struct Driver<'a> {
+    browser: Browser,
+    drive: &'a mut Drive,
+    wire: Option<Wire>,
+    /// The tabs that were there, so that a new one is known.
+    seen: HashSet<String>,
+    /// Whether a step uses the mouse or the keys.
+    uses: bool,
+    notes: Vec<String>,
+}
+
+impl Driver<'_> {
+    async fn step(&mut self, step: &Step, origins: &[String]) -> Result<(), String> {
+        match step {
+            Step::Goto { url } => return self.goto(url, origins).await,
+            Step::Tab { number } => {
+                let tabs = self.browser.tabs().await?;
+                let id = numbered(self.drive, &tabs, *number)?;
+                return self.switch(id).await;
+            }
+            Step::Close => return self.close().await,
+            _ => {}
+        }
+        let (document, url) = self.document().await?;
+        if step.acts() && !origin(&url).is_some_and(|origin| origins.contains(&origin)) {
+            return Err(went_on(&url));
+        }
+        let read = self.drive.page.as_ref().map(|page| &page.document);
+        if step.target().is_some() && read != Some(&document) {
+            return Err(CHANGED.to_string());
+        }
+        let wire = self.wire().await?;
+        wire.accept = step.accepts();
+        wire.loading.clear();
+        match step {
+            Step::Back => return self.back(origins).await,
+            Step::Reload => {
+                wire.call("Page.reload", json!({})).await?;
+            }
+            Step::Click { target, .. } => {
+                let at = wire.point(*target).await?;
+                let over = wire.run(*target, COVERED, json!([at.0, at.1])).await?;
+                if !over.is_empty() {
+                    return Err(format!("@{target} is covered by {}.", tree::folded(&over)));
+                }
+                wire.mouse("mouseMoved", at, json!({})).await?;
+                let button = json!({ "button": "left", "clickCount": 1 });
+                wire.mouse("mousePressed", at, button.clone()).await?;
+                wire.mouse("mouseReleased", at, button).await?;
+            }
+            Step::Type { target, text } => {
+                match wire.run(*target, FILL, json!([text])).await?.as_str() {
+                    "set" => {}
+                    "type" if text.is_empty() => wire.press("Delete").await?,
+                    "type" => {
+                        wire.call("Input.insertText", json!({ "text": text }))
+                            .await?;
+                    }
+                    why => return Err(format!("@{target} {why}.")),
+                }
+            }
+            Step::Select { target, text } => {
+                let why = wire.run(*target, SELECT, json!([text])).await?;
+                if !why.is_empty() {
+                    return Err(format!("@{target} {why}."));
+                }
+            }
+            Step::Press { key, target, .. } => {
+                if let Some(target) = target {
+                    let node = json!({ "backendNodeId": target });
+                    let focused = wire.call("DOM.focus", node).await;
+                    focused.map_err(|error| gone(*target, error))?;
+                }
+                wire.press(key).await?;
+            }
+            Step::Hover { target } => {
+                let at = wire.point(*target).await?;
+                wire.mouse("mouseMoved", at, json!({})).await?;
+            }
+            Step::Scroll {
+                target: Some(target),
+                ..
+            } => {
+                wire.point(*target).await?;
+            }
+            Step::Scroll { up, .. } => {
+                let sizes = wire.call("Page.getLayoutMetrics", json!({})).await?;
+                let size = |name: &str| sizes["cssVisualViewport"][name].as_f64().unwrap_or(600.0);
+                let (width, height) = (size("clientWidth"), size("clientHeight"));
+                let by = if *up { -0.8 } else { 0.8 } * height;
+                let wheel = json!({ "deltaX": 0, "deltaY": by });
+                wire.mouse("mouseWheel", (width / 2.0, height / 2.0), wheel)
+                    .await?;
+            }
+            Step::Wait { text: Some(text) } => return wait(wire, text).await,
+            Step::HandOver => {
+                // The person looks for it now.
+                wire.call("Page.bringToFront", json!({})).await?;
+                return Ok(());
+            }
+            Step::Wait { text: None } | Step::Goto { .. } | Step::Tab { .. } | Step::Close => {}
+        }
+        self.settle().await
+    }
+
+    async fn goto(&mut self, url: &str, origins: &[String]) -> Result<(), String> {
+        if !origin(url).is_some_and(|origin| origins.contains(&origin)) {
+            return Err(went_on(url));
+        }
+        // The person's tabs stay where they are.
+        let own = self.drive.tab.as_ref();
+        if !own.is_some_and(|tab| self.drive.own.contains(tab)) {
+            let id = self.browser.new_tab().await?;
+            self.seen.insert(id.clone());
+            self.drive.own.insert(id.clone());
+            self.switch(id).await?;
+        }
+        let wire = self.wire().await?;
+        wire.accept = false;
+        wire.loading.clear();
+        let opened = wire.call("Page.navigate", json!({ "url": url })).await?;
+        if let Some(why) = opened["errorText"].as_str().filter(|why| !why.is_empty()) {
+            return Err(format!("It did not open: {why}."));
+        }
+        self.settle().await
+    }
+
+    async fn back(&mut self, origins: &[String]) -> Result<(), String> {
+        let wire = self.wire().await?;
+        let history = wire.call("Page.getNavigationHistory", json!({})).await?;
+        let current = history["currentIndex"].as_u64().unwrap_or_default() as usize;
+        let before = current.checked_sub(1).map(|at| &history["entries"][at]);
+        let Some(before) = before else {
+            return Err("There is no page before this one.".to_string());
+        };
+        let url = before["url"].as_str().unwrap_or_default();
+        if !origin(url).is_some_and(|origin| origins.contains(&origin)) {
+            return Err("The page before this one is of another site. Use goto.".to_string());
+        }
+        let entry = json!({ "entryId": before["id"] });
+        wire.call("Page.navigateToHistoryEntry", entry).await?;
+        self.settle().await
+    }
+
+    async fn close(&mut self) -> Result<(), String> {
+        let id = self.drive.tab.clone().unwrap_or_default();
+        if !self.drive.own.contains(&id) {
+            return Err(NOT_THEIRS.to_string());
+        }
+        // A page can ask before it is left. The end of the connection says that
+        // the tab is closed.
+        let wire = self.wire().await?;
+        wire.send("Page.close", json!({})).await?;
+        let _ = wire.pause(Duration::from_secs(1)).await;
+        self.take_notes();
+        self.wire = None;
+        self.drive.own.remove(&id);
+        self.drive.tab = None;
+        Ok(())
+    }
+
+    /// Makes another tab the one in use.
+    async fn switch(&mut self, id: String) -> Result<(), String> {
+        self.take_notes();
+        self.wire = None;
+        self.drive.tab = Some(id);
+        self.wire().await?;
+        Ok(())
+    }
+
+    /// The connection to the tab in use.
+    async fn wire(&mut self) -> Result<&mut Wire, String> {
+        if self.wire.is_none() {
+            let Some(id) = &self.drive.tab else {
+                return Err(NO_TAB.to_string());
+            };
+            let mut wire = self.browser.attach(id).await?;
+            // A dialog that is open already is answered here, or holds this up.
+            wire.call_within(CALL / 3, "Page.enable", json!({})).await?;
+            wire.call("Network.enable", json!({})).await?;
+            if self.uses {
+                // A tab behind another one takes no mouse and no keys.
+                if wire.evaluate(CALL, "document.visibilityState").await? == "hidden" {
+                    wire.call("Page.bringToFront", json!({})).await?;
+                }
+                // A page in a window behind others is told nothing of its focus.
+                let on = json!({ "enabled": true });
+                wire.call("Emulation.setFocusEmulationEnabled", on).await?;
+            }
+            self.wire = Some(wire);
+        }
+        Ok(self.wire.as_mut().expect("it was just set"))
+    }
+
+    fn take_notes(&mut self) {
+        let notes = self.wire.iter_mut().flat_map(|wire| wire.notes.drain(..));
+        self.notes.extend(notes);
+    }
+
+    /// The id and the URL of the document that the tab shows.
+    async fn document(&mut self) -> Result<(String, String), String> {
+        let tree = self.frames().await?;
+        Ok(document_of(&tree["frame"]))
+    }
+
+    async fn frames(&mut self) -> Result<Value, String> {
+        let wire = self.wire().await?;
+        let mut tree = wire.call("Page.getFrameTree", json!({})).await?;
+        Ok(tree["frameTree"].take())
+    }
+
+    /// Waits until the page is quiet, and follows it into a tab it opened.
+    async fn settle(&mut self) -> Result<(), String> {
+        let wire = self.wire().await?;
+        quiet(wire).await?;
+        if !std::mem::take(&mut wire.opened_tab) {
+            return Ok(());
+        }
+        for _ in 0..10 {
+            let tabs = self.browser.tabs().await?;
+            let new = tabs.into_iter().find(|tab| !self.seen.contains(&tab.id));
+            if let Some(tab) = new {
+                self.seen.insert(tab.id.clone());
+                self.drive.own.insert(tab.id.clone());
+                self.switch(tab.id).await?;
+                self.notes.push("It opened in a new tab.".to_string());
+                return quiet(self.wire().await?).await;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        // Such as a window that the browser blocked.
+        Ok(())
+    }
+
+    async fn read(&mut self) -> Result<Page, String> {
+        let tabs = self.browser.tabs().await?;
+        let there = |id: &String| tabs.iter().any(|tab| tab.id == *id);
+        if !self.drive.tab.as_ref().is_some_and(there) {
+            self.take_notes();
+            self.wire = None;
+            let own = tabs.iter().find(|tab| self.drive.own.contains(&tab.id));
+            self.drive.tab = own.or(tabs.first()).map(|tab| tab.id.clone());
+        }
+        let Some(id) = self.drive.tab.clone() else {
+            return Ok(Page::not_shown(NO_TAB, Vec::new()));
+        };
+        let mut page = self.page().await;
+        for _ in 0..2 {
+            // A page that is on its way elsewhere is read where it arrives.
+            if page.as_ref().is_ok_and(Option::is_some) || page == Err(SLOW.to_string()) {
+                break;
+            }
+            if page.is_err() {
+                self.take_notes();
+                self.wire = None;
+            }
+            sleep(Duration::from_millis(300)).await;
+            page = self.page().await;
+        }
+        let page = page?.ok_or("The page keeps changing. Wait, then read it again.")?;
+        let tabs = self.browser.tabs().await?;
+        let title = tabs.iter().find(|tab| tab.id == id);
+        Ok(Page {
+            title: title.map_or(String::new(), |tab| tree::folded(&tab.title)),
+            tabs: tabs
+                .iter()
+                .enumerate()
+                .map(|(at, tab)| Tab {
+                    number: at + 1,
+                    title: tree::folded(&tab.title),
+                    url: tab.url.clone(),
+                    current: tab.id == id,
+                    id: tab.id.clone(),
+                })
+                .collect(),
+            ..page
+        })
+    }
+
+    /// The page as text. None when it was left for another one meanwhile.
+    async fn page(&mut self) -> Result<Option<Page>, String> {
+        let shown = self.frames().await?;
+        let (document, url) = document_of(&shown["frame"]);
+        let wire = self.wire().await?;
+        let mut frames = Vec::new();
+        for (id, owned) in shown_frames(&shown) {
+            let owner = match owned {
+                true => {
+                    let held = wire
+                        .call("DOM.getFrameOwner", json!({ "frameId": id }))
+                        .await;
+                    // A frame can go at any time. The page stays.
+                    let Ok(held) = held else { continue };
+                    held["backendNodeId"].as_u64()
+                }
+                false => None,
+            };
+            let call = json!({ "frameId": id });
+            let nodes = match wire.call("Accessibility.getFullAXTree", call).await {
+                Ok(mut tree) => tree["nodes"].take(),
+                Err(_) if owned => continue,
+                Err(why) => return Err(why),
+            };
+            let Value::Array(nodes) = nodes else { continue };
+            frames.push(tree::Frame { owner, nodes });
+        }
+        let call = json!({ "computedStyles": [] });
+        let snapshot = wire.call("DOMSnapshot.captureSnapshot", call).await?;
+        let text = tree::text(&frames, &snapshot);
+        let same = self.document().await?.0 == document;
+        Ok(same.then(|| Page {
+            url,
+            text,
+            document,
+            ..Page::default()
+        }))
+    }
+}
+
+/// The id and the URL of the document in a frame.
+fn document_of(frame: &Value) -> (String, String) {
+    let text = |name: &str| frame[name].as_str().unwrap_or_default();
+    (
+        text("loaderId").to_string(),
+        text("url").to_string() + text("urlFragment"),
+    )
+}
+
+/// The frames of the page's own site, the page itself first. The others are
+/// sites of their own, which nobody allowed the agent to use.
+fn shown_frames(tree: &Value) -> Vec<(String, bool)> {
+    let site = origin(&document_of(&tree["frame"]).1);
+    let mut frames = Vec::new();
+    let mut next = vec![(tree, false)];
+    while let Some((tree, owned)) = next.pop() {
+        let (_, url) = document_of(&tree["frame"]);
+        // One without an address of its own has what the page wrote in it.
+        let own = url.is_empty() || url.starts_with("about:") || origin(&url) == site;
+        if owned && !own {
+            continue;
+        }
+        let id = tree["frame"]["id"].as_str().unwrap_or_default();
+        frames.push((id.to_string(), owned));
+        let children = tree["childFrames"].as_array();
+        next.extend(children.into_iter().flatten().map(|child| (child, true)));
+    }
+    frames
+}
+
+/// Waits until the page has loaded, asks for nothing and stays as it is.
+async fn quiet(wire: &mut Wire) -> Result<(), String> {
+    let until = Instant::now() + QUIET;
+    wire.pause(Duration::from_millis(150)).await?;
+    while Instant::now() < until {
+        let left = until - Instant::now();
+        match wire.evaluate(left, STILL).await {
+            Ok(still) if still == true && wire.loading.is_empty() => break,
+            Ok(_) => {}
+            // The page was left for another one. That one is waited for.
+            Err(_) => wire.pause(Duration::from_millis(100)).await?,
+        }
+    }
+    Ok(())
+}
+
+async fn wait(wire: &mut Wire, text: &str) -> Result<(), String> {
+    let until = Instant::now() + SHOWN;
+    let whole = |text: &str| {
+        let words: Vec<_> = text.split_whitespace().collect();
+        words.join(" ").to_lowercase()
+    };
+    let wanted = whole(text);
+    while Instant::now() < until {
+        let shown = wire.evaluate(CALL, "document.body?.innerText").await;
+        if shown.is_ok_and(|shown| shown.as_str().is_some_and(|it| whole(it).contains(&wanted))) {
+            return Ok(());
+        }
+        wire.pause(Duration::from_millis(300)).await?;
+    }
+    let seconds = SHOWN.as_secs();
+    Err(format!(
+        "The page did not show “{text}” within {seconds} seconds."
+    ))
+}
+
+/// Whether the page has loaded and nothing in it changes for a while.
+const STILL: &str = r#"new Promise((done) => {
+  if (document.readyState !== "complete") return void setTimeout(done, 100, false);
+  let timer;
+  const end = (still) => {
+    watch.disconnect();
+    clearTimeout(timer);
+    clearTimeout(limit);
+    done(still);
+  };
+  const again = () => {
+    clearTimeout(timer);
+    timer = setTimeout(end, 400, true);
+  };
+  const watch = new MutationObserver(again);
+  const limit = setTimeout(end, 2000, false);
+  watch.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  again();
+})"#;
+
+/// What a click at this place would reach instead of the element, "" if it
+/// reaches it. The place is in the page, so it is followed into the frames.
+const COVERED: &str = r#"function (x, y) {
+  const wanted = this.nodeType === 1 ? this : this.parentElement;
+  const chain = [wanted];
+  for (let frame; (frame = chain[0].ownerDocument.defaultView?.frameElement); ) chain.unshift(frame);
+  const holds = (outer, inner) => {
+    for (let at = inner; at; at = at.parentNode || at.host) if (at === outer) return true;
+    return false;
+  };
+  for (const element of chain) {
+    let hit = element.ownerDocument.elementFromPoint(x, y);
+    for (let inner; (inner = hit?.shadowRoot?.elementFromPoint(x, y)) && inner !== hit; ) hit = inner;
+    if (!hit) return "the edge of the window";
+    const page = hit === hit.ownerDocument.body || hit === hit.ownerDocument.documentElement;
+    const around = !page && holds(hit, element);
+    if (!holds(element, hit) && !around && hit.closest("label")?.control !== element) {
+      const says = hit.getAttribute("aria-label") || (page ? "" : hit.innerText) || hit.id || "";
+      return hit.tagName.toLowerCase() + (says ? " “" + says.trim().slice(0, 100) + "”" : "");
+    }
+    const box = element.getBoundingClientRect();
+    x -= box.left + element.clientLeft;
+    y -= box.top + element.clientTop;
+  }
+  return "";
+}"#;
+
+/// Makes a field ready for a text that is typed, or sets the ones that a person
+/// picks a value for. Answers "type", "set", or why not.
+const FILL: &str = r#"function (text) {
+  const input = this.tagName === "INPUT";
+  const other = ["checkbox", "radio", "file", "button", "submit", "reset", "image"];
+  if (!(input || this.tagName === "TEXTAREA" || this.isContentEditable)) return "is no text field";
+  if (input && other.includes(this.type)) return "is no text field";
+  if (this.disabled || this.readOnly) return "cannot be changed now";
+  this.focus();
+  const picked = ["date", "time", "month", "week", "datetime-local", "color", "range"];
+  if (input && picked.includes(this.type)) {
+    const view = this.ownerDocument.defaultView;
+    // The setter of the page's own script would not see a change.
+    Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, "value").set.call(this, text);
+    if (text && !this.value) return "takes a " + this.type + ", and this is none";
+    for (const name of ["input", "change"]) this.dispatchEvent(new view.Event(name, { bubbles: true }));
+    return "set";
+  }
+  if (this.select) this.select();
+  else this.ownerDocument.getSelection().selectAllChildren(this);
+  return "type";
+}"#;
+
+/// Picks a choice by its value or its label. Answers why not, or "".
+const SELECT: &str = r#"function (wanted) {
+  if (this.tagName !== "SELECT") return "is no list of this kind: click it, then click the choice";
+  if (this.disabled) return "cannot be changed now";
+  const options = [...this.options];
+  const option =
+    options.find((option) => option.value === wanted) ||
+    options.find((option) => option.label.trim() === wanted.trim());
+  if (!option || option.disabled) return "does not have this choice";
+  option.selected = true;
+  const view = this.ownerDocument.defaultView;
+  for (const name of ["input", "change"]) this.dispatchEvent(new view.Event(name, { bubbles: true }));
+  return "";
+}"#;
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::devtools::{Brings, Browser, Devtools},
+        *,
+    };
+
+    const SHOP: &str = "https://shop.example.com/";
+
+    async fn shop() -> Devtools {
+        Devtools::start(Browser::sign_in(SHOP)).await
+    }
+
+    async fn round(shop: &Devtools, drive: &mut Drive, steps: &[Step]) -> Result<Outcome, String> {
+        let round = Round {
+            steps,
+            origins: &["https://shop.example.com".to_string()],
+            ..Round::default()
+        };
+        go(&format!("http://127.0.0.1:{}", shop.port), drive, round).await
+    }
+
+    fn click(accept: bool) -> Step {
+        Step::Click { target: 21, accept }
+    }
+
+    fn goto(url: &str) -> Step {
+        Step::Goto {
+            url: url.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_is_read_and_a_click_ends_in_the_middle_of_its_target() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        assert_eq!(round(&shop, &mut drive, &[]).await, Ok(Outcome::default()));
+        let page = drive.page.clone().unwrap();
+        assert_eq!(
+            page.text,
+            "button \"Sign in\" @21\ntextbox \"Name\" @7 = \"\""
+        );
+        assert_eq!(
+            (page.url.as_str(), page.title.as_str()),
+            (SHOP, "Title of T1")
+        );
+        assert_eq!(page.tabs.len(), 1);
+        assert!(page.tabs[0].current);
+        assert!(shop.asked("Page.bringToFront").is_empty());
+
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        let mouse = shop.asked("Input.dispatchMouseEvent");
+        let kinds: Vec<_> = mouse.iter().map(|event| &event["type"]).collect();
+        assert_eq!(kinds, ["mouseMoved", "mousePressed", "mouseReleased"]);
+        assert_eq!(
+            (&mouse[1]["x"], &mouse[1]["y"]),
+            (&json!(60.0), &json!(40.0))
+        );
+        assert_eq!(mouse[1]["button"], "left");
+    }
+
+    #[tokio::test]
+    async fn text_is_typed_and_a_key_is_pressed() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        let steps = [
+            Step::Type {
+                target: 7,
+                text: "a \"b\"".to_string(),
+            },
+            Step::Press {
+                key: "Enter",
+                target: None,
+                accept: false,
+            },
+            Step::Type {
+                target: 7,
+                text: String::new(),
+            },
+            Step::Scroll {
+                target: None,
+                up: true,
+            },
+        ];
+        let outcome = round(&shop, &mut drive, &steps).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (4, None));
+        assert_eq!(
+            shop.asked("Input.insertText"),
+            [json!({ "text": "a \"b\"" })]
+        );
+        let keys = shop.asked("Input.dispatchKeyEvent");
+        assert_eq!(
+            (&keys[0]["key"], &keys[0]["text"]),
+            (&json!("Enter"), &json!("\r"))
+        );
+        assert_eq!(keys[0]["type"], "keyDown");
+        assert_eq!(keys[1]["type"], "keyUp");
+        assert_eq!(
+            (&keys[2]["key"], &keys[2]["type"]),
+            (&json!("Delete"), &json!("rawKeyDown"))
+        );
+        let wheel = shop.asked("Input.dispatchMouseEvent").pop().unwrap();
+        assert_eq!(
+            (&wheel["type"], &wheel["deltaY"]),
+            (&json!("mouseWheel"), &json!(-400.0))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_round_stops_where_the_page_is_not_the_one_that_was_read() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        shop.with(|browser| browser.lead("T1", SHOP));
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!(
+            (outcome.done, outcome.failed.as_deref()),
+            (0, Some(CHANGED))
+        );
+        assert!(shop.asked("Input.dispatchMouseEvent").is_empty());
+
+        // The page it shows then is the one read last.
+        shop.with(|browser| browser.click = Some(Brings::Page("https://pay.example.com/a")));
+        let outcome = round(&shop, &mut drive, &[click(false), Step::Reload]).await;
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.done, 1);
+        let why = "The page went on to https://pay.example.com. Look at it, then go on.";
+        assert_eq!(outcome.failed.as_deref(), Some(why));
+        assert!(shop.asked("Page.reload").is_empty());
+        assert_eq!(drive.page.unwrap().url, "https://pay.example.com/a");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_opened_that_the_round_was_not_given() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        for step in [goto("https://pay.example.com/"), Step::Back] {
+            let outcome = round(&shop, &mut drive, &[step]).await.unwrap();
+            assert_eq!(outcome.done, 0);
+            assert!(outcome.failed.is_some());
+        }
+        assert!(shop.asked("Page.navigate").is_empty());
+        assert!(shop.asked("Page.navigateToHistoryEntry").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dialog_is_answered_as_the_step_says() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        shop.with(|browser| browser.click = Some(Brings::Dialog("confirm", "Delete\n it?")));
+        round(&shop, &mut drive, &[]).await.unwrap();
+        for (accept, note) in [
+            (
+                false,
+                "The page asked “Delete it?”: Cancel. `accept` answers OK.",
+            ),
+            (true, "The page asked “Delete it?”: OK."),
+        ] {
+            let outcome = round(&shop, &mut drive, &[click(accept)]).await.unwrap();
+            assert_eq!((outcome.done, outcome.notes), (1, vec![note.to_string()]));
+            let answer = shop.asked("Page.handleJavaScriptDialog").pop().unwrap();
+            assert_eq!(answer["accept"], accept);
+        }
+        shop.with(|browser| browser.click = Some(Brings::Dialog("alert", "Saved")));
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!(outcome.notes, ["The page said “Saved”."]);
+        let answer = shop.asked("Page.handleJavaScriptDialog").pop().unwrap();
+        assert_eq!(answer["accept"], true);
+    }
+
+    #[tokio::test]
+    async fn what_lies_over_a_target_is_named_and_not_clicked() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        shop.with(|browser| browser.covered = "div “We use\n cookies”");
+        round(&shop, &mut drive, &[]).await.unwrap();
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        let why = "@21 is covered by div “We use cookies”.";
+        assert_eq!(outcome.failed.as_deref(), Some(why));
+        assert!(shop.asked("Input.dispatchMouseEvent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_persons_tab_is_neither_led_elsewhere_nor_closed() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        let orders = "https://shop.example.com/orders";
+        let outcome = round(&shop, &mut drive, &[Step::Close]).await.unwrap();
+        assert_eq!(outcome.failed.as_deref(), Some(NOT_THEIRS));
+
+        let outcome = round(&shop, &mut drive, &[goto(orders)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        let tabs = shop.with(|browser| browser.tabs.clone());
+        let tab = |id: &str, url: &str| (id.to_string(), url.to_string());
+        assert_eq!(tabs, [tab("T2", orders), tab("T1", SHOP)]);
+        // Its own tab is used again.
+        round(&shop, &mut drive, &[goto(SHOP)]).await.unwrap();
+        assert_eq!(shop.with(|browser| browser.tabs.len()), 2);
+
+        let steps = [Step::Close, Step::Tab { number: 2 }, Step::Close];
+        let outcome = round(&shop, &mut drive, &steps).await.unwrap();
+        assert_eq!(outcome.done, 2);
+        assert_eq!(outcome.failed.as_deref(), Some(NOT_THEIRS));
+        assert_eq!(shop.with(|browser| browser.tabs.clone()), [tab("T1", SHOP)]);
+        assert_eq!(drive.page.unwrap().tabs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tab_the_page_opens_is_the_one_in_use() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        let help = "https://shop.example.com/help";
+        shop.with(|browser| browser.click = Some(Brings::Tab(help)));
+        round(&shop, &mut drive, &[]).await.unwrap();
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!(outcome.notes, ["It opened in a new tab."]);
+        assert_eq!(drive.page.as_ref().unwrap().url, help);
+        let outcome = round(&shop, &mut drive, &[Step::Close]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(drive.page.unwrap().url, SHOP);
+    }
+
+    #[tokio::test]
+    async fn the_first_tab_of_a_browser_opened_for_it_is_the_agents() {
+        let shop = shop().await;
+        shop.with(|browser| browser.lead("T1", "about:blank"));
+        let mut drive = Drive::default();
+        let round = Round {
+            steps: &[goto(SHOP), Step::HandOver],
+            origins: &["https://shop.example.com".to_string()],
+            opened: true,
+            ..Round::default()
+        };
+        let endpoint = format!("http://127.0.0.1:{}", shop.port);
+        let outcome = go(&endpoint, &mut drive, round).await.unwrap();
+        assert!(outcome.with_person);
+        assert_eq!((outcome.done, drive.page), (2, None));
+        assert_eq!(shop.with(|browser| browser.tabs.len()), 1);
+        assert_eq!(shop.asked("Page.bringToFront").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_is_gone_is_said_without_its_address() {
+        let mut drive = Drive::default();
+        let endpoint = "http://127.0.0.1:1";
+        let error = go(endpoint, &mut drive, Round::default()).await;
+        assert_eq!(error, Err(NO_ANSWER.to_string()));
+    }
+
+    const PAGE: &str = r#"<!doctype html><title>Orders</title><h1>Your orders</h1>
+<form onsubmit="say([...new FormData(this).values()].join('|')); return false">
+  <input aria-label="Name" name="name" value="old">
+  <input aria-label="Secret" name="secret" type="password" value="hunter2">
+  <input aria-label="Day" name="day" type="date">
+  <select aria-label="Country" name="country">
+    <option value="kr">Korea</option><option value="us">United States</option>
+  </select>
+  <input aria-label="Gift" name="gift" type="checkbox">
+  <button>Save</button>
+</form>
+<p id="said"></p>
+<button onclick="say(confirm('Delete it?') ? 'It is deleted' : 'It is kept')">Delete</button>
+<button onmouseenter="say('Pointed at')">Price</button>
+<button onclick="setTimeout(say, 1500, 'Here at last')">Later</button>
+<button onclick="history.pushState({}, '', '/orders/7'); say('Order seven')">Order 7</button>
+<a href="/help" target="_blank">Help</a>
+<div style="position: relative; width: 200px">
+  <button>Under</button>
+  <div style="position: absolute; inset: 0; background: white">Cookies</div>
+</div>
+<iframe title="Chat" src="/chat"></iframe>
+<div style="height: 3000px"></div>
+<button onclick="say('Far down')">Bottom</button>
+<script>function say(text) { document.getElementById("said").textContent = text; }</script>"#;
+
+    struct Real {
+        endpoint: String,
+        origins: [String; 1],
+        drive: Drive,
+    }
+
+    impl Real {
+        async fn does(&mut self, steps: &[Step]) -> (Outcome, Page) {
+            let round = Round {
+                steps,
+                origins: &self.origins,
+                ..Round::default()
+            };
+            let outcome = go(&self.endpoint, &mut self.drive, round).await.unwrap();
+            (outcome, self.drive.page.clone().unwrap())
+        }
+    }
+
+    /// Runs in a browser that is open already, in a tab that it closes again:
+    /// `SNIPER_TEST_CDP=<its DevTools port> cargo test --lib -- --ignored a_real_browser`.
+    #[tokio::test]
+    #[ignore = "needs a browser with a DevTools port"]
+    async fn a_real_browser_does_every_step() {
+        use axum::{response::Html, routing::get};
+
+        let port = std::env::var("SNIPER_TEST_CDP").expect("SNIPER_TEST_CDP is its port");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        let chat = "<button onclick=\"parent.say('Said in the chat')\">Send</button>";
+        let app = axum::Router::new()
+            .route("/", get(|| async { Html(PAGE) }))
+            .route("/chat", get(move || async move { Html(chat) }))
+            .route("/help", get(|| async { Html("<p>How to order</p>") }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut real = Real {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            origins: [site.clone()],
+            drive: Drive::default(),
+        };
+        // The mark on the line that has this name.
+        let mark = |page: &Page, name: &str| -> u64 {
+            let name = format!("\"{name}\" @");
+            let rest = page.text.split_once(&name);
+            let (_, rest) = rest.unwrap_or_else(|| panic!("no {name} in\n{}", page.text));
+            let number = rest.split([' ', '\n']).next().unwrap();
+            number.parse().unwrap()
+        };
+        let click = |target| Step::Click {
+            target,
+            accept: false,
+        };
+        let wrote = |target, text: &str| Step::Type {
+            target,
+            text: text.to_string(),
+        };
+        // Each step that is there to be done, and what the page says after it.
+        let done = |(outcome, page): (Outcome, Page), says: &str| {
+            assert_eq!(outcome.failed, None, "{says}");
+            assert!(page.text.contains(says), "no {says} in\n{}", page.text);
+            (outcome, page)
+        };
+
+        let (_, page) = done(real.does(&[goto(&site)]).await, "Your orders");
+        assert!(page.text.contains("\"Secret\" @"), "{}", page.text);
+        assert!(page.text.contains("= (7 characters)"), "{}", page.text);
+        assert!(!page.text.contains("hunter2"), "{}", page.text);
+        assert_eq!(page.title, "Orders");
+
+        let steps = [
+            wrote(mark(&page, "Name"), "Kim \"2\""),
+            wrote(mark(&page, "Secret"), "other"),
+            wrote(mark(&page, "Day"), "2026-12-24"),
+            Step::Select {
+                target: mark(&page, "Country"),
+                text: "United States".to_string(),
+            },
+            click(mark(&page, "Gift")),
+            click(mark(&page, "Save")),
+        ];
+        let saved = r#"Kim \"2\"|other|2026-12-24|us|on"#;
+        let (_, page) = done(real.does(&steps).await, saved);
+        let name = mark(&page, "Name");
+        let enter = Step::Press {
+            key: "Enter",
+            target: Some(name),
+            accept: false,
+        };
+        let steps = [wrote(name, ""), enter];
+        let (_, page) = done(real.does(&steps).await, "\"|other|2026-12-24");
+
+        let delete = mark(&page, "Delete");
+        for (accept, says) in [(false, "It is kept"), (true, "It is deleted")] {
+            let step = Step::Click {
+                target: delete,
+                accept,
+            };
+            let (outcome, _) = done(real.does(&[step]).await, says);
+            assert!(outcome.notes[0].contains("Delete it?"), "{outcome:?}");
+        }
+        let over = Step::Hover {
+            target: mark(&page, "Price"),
+        };
+        done(real.does(&[over]).await, "Pointed at");
+        let later = Step::Wait {
+            text: Some("here at LAST".to_string()),
+        };
+        let steps = [click(mark(&page, "Later")), later];
+        done(real.does(&steps).await, "Here at last");
+        let steps = [
+            Step::Scroll {
+                target: None,
+                up: false,
+            },
+            Step::Scroll {
+                target: Some(mark(&page, "Bottom")),
+                up: false,
+            },
+            click(mark(&page, "Bottom")),
+        ];
+        done(real.does(&steps).await, "Far down");
+        let steps = [click(mark(&page, "Send"))];
+        done(real.does(&steps).await, "Said in the chat");
+
+        let (outcome, _) = real.does(&[click(mark(&page, "Under"))]).await;
+        let why = outcome.failed.unwrap();
+        assert!(why.contains("covered by div “Cookies”"), "{why}");
+
+        // The address changes and the page stays, so its marks do too.
+        let steps = [click(mark(&page, "Order 7")), click(mark(&page, "Save"))];
+        let (_, page) = done(real.does(&steps).await, "|other|");
+        assert_eq!(page.url, format!("{site}/orders/7"));
+
+        let (outcome, page) = done(
+            real.does(&[click(mark(&page, "Help"))]).await,
+            "How to order",
+        );
+        assert_eq!(outcome.notes, ["It opened in a new tab."]);
+        assert_eq!(page.url, format!("{site}/help"));
+        done(real.does(&[Step::Close]).await, "Your orders");
+
+        let steps = [
+            goto(&format!("{site}/help")),
+            Step::Back,
+            goto(&site),
+            Step::Reload,
+        ];
+        let (_, page) = done(real.does(&steps).await, "Your orders");
+        // The marks are those of the page before the reload.
+        let steps = [Step::Reload, click(mark(&page, "Save"))];
+        let (outcome, _) = real.does(&steps).await;
+        assert_eq!(
+            (outcome.done, outcome.failed.as_deref()),
+            (1, Some(CHANGED))
+        );
+        let (outcome, _) = real.does(&[Step::Close]).await;
+        assert_eq!(outcome.failed, None);
+    }
+
+    #[test]
+    fn a_frame_of_another_site_is_left_out() {
+        let frame = |id: &str, url: &str| json!({ "frame": { "id": id, "url": url } });
+        let mut page = frame("page", "https://shop.example.com/a");
+        let mut other = frame("other", "https://pay.example.com/");
+        other["childFrames"] = json!([frame("inside", "https://shop.example.com/b")]);
+        page["childFrames"] = json!([
+            frame("same", "https://shop.example.com/c"),
+            frame("written", "about:srcdoc"),
+            other,
+            frame("data", "data:text/html,a"),
+        ]);
+        let mut ids: Vec<_> = shown_frames(&page).into_iter().map(|(id, _)| id).collect();
+        ids.sort();
+        assert_eq!(ids, ["page", "same", "written"]);
+    }
+}
