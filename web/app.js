@@ -35969,59 +35969,52 @@ function parseCurlCommand(text) {
   let requestTarget = "";
   let httpVersion = "";
   let url = "";
+  let credentials = "";
+  let bearer = "";
   const headers = [];
+  const withoutDefault = new Set();
+  const unread = [];
   const bodyParts = [];
   const formFields = [];
   let notice = "";
   let bodyProvided = false;
   let needsDefaultFormContentType = false;
   let needsDefaultJsonHeaders = false;
-  const curlOptionsWithValue = new Set([
-    "--abstract-unix-socket",
-    "--cacert",
-    "--capath",
-    "--cert",
-    "--cert-type",
-    "--ciphers",
-    "--connect-timeout",
-    "--connect-to",
-    "--cookie-jar",
-    "--dns-interface",
-    "--dns-ipv4-addr",
-    "--dns-ipv6-addr",
-    "--dns-servers",
-    "--interface",
-    "--key",
-    "--key-type",
-    "--limit-rate",
-    "--local-port",
-    "--max-filesize",
-    "--max-redirs",
-    "--max-time",
-    "--output",
-    "--proxy",
-    "--proxy-header",
-    "--proxy-user",
-    "--resolve",
-    "--socks5",
-    "--socks5-hostname",
-    "--tls-max",
-    "--unix-socket",
-  ]);
-  const curlShortOptionsWithValue = new Set(["-E", "-m", "-o", "-x", "-y", "-Y"]);
-  const requireOptionValue = (flag, allowEmpty = false) => {
-    if (t + 1 >= tokens.length) {
-      return { error: `cURL ${flag} requires a value.` };
-    }
-    const value = tokens[t + 1];
-    if (value === undefined || (!allowEmpty && value === "")) {
-      return { error: `cURL ${flag} requires a value.` };
-    }
-    t += 1;
-    return { value };
+  const shortOptions = {
+    0: "http1.0", 4: "ipv4", 6: "ipv6", "#": "progress-bar", ":": "next",
+    A: "user-agent", b: "cookie", c: "cookie-jar", C: "continue-at", d: "data", D: "dump-header", e: "referer",
+    E: "cert", f: "fail", F: "form", g: "globoff", G: "get", H: "header", i: "include", I: "head", J: "remote-header-name",
+    k: "insecure", K: "config", L: "location", m: "max-time", N: "no-buffer", o: "output", O: "remote-name",
+    P: "ftp-port", q: "disable", Q: "quote", r: "range", R: "remote-time", s: "silent", S: "show-error",
+    t: "telnet-option", T: "upload-file", u: "user", U: "proxy-user", v: "verbose", w: "write-out", x: "proxy",
+    X: "request", y: "speed-time", Y: "speed-limit", z: "time-cond", Z: "parallel",
   };
-  const addHeader = (rawHeader, flag = "-H") => {
-    const hVal = String(rawHeader || "");
+  // Options that say how curl connects, what it prints and what it writes: a
+  // Replay tab has its own way for each, and the request is the same.
+  const quietOptions = new Set(`basic compressed create-dirs disable fail fail-early fail-with-body globoff include
+    insecure ipv4 ipv6 location location-trusted no-buffer no-keepalive no-progress-meter no-sessionid parallel
+    progress-bar remote-header-name remote-name remote-name-all remote-time retry-all-errors retry-connrefused
+    show-error silent ssl-no-revoke styled-output tcp-fastopen tcp-nodelay tlsv1 tlsv1.0 tlsv1.1 tlsv1.2 tlsv1.3
+    trace-time verbose`.split(/\s+/));
+  const quietOptionsWithValue = new Set(`abstract-unix-socket cacert capath cert cert-type ciphers connect-timeout
+    connect-to cookie-jar curves dns-interface dns-ipv4-addr dns-ipv6-addr dns-servers doh-url dump-header interface
+    keepalive-time key key-type limit-rate local-port max-filesize max-redirs max-time noproxy output output-dir
+    parallel-max pass preproxy proxy proxy-header proxy-user proxy1.0 resolve retry retry-delay retry-max-time socks4
+    socks4a socks5 socks5-hostname speed-limit speed-time stderr tls-max tls13-ciphers trace trace-ascii unix-socket
+    write-out`.split(/\s+/));
+  const optionsWithValue = new Set([...quietOptionsWithValue, ...`alt-svc aws-sigv4 config continue-at cookie
+    create-file-mode crlfile data data-ascii data-binary data-raw data-urlencode delegation egd-file engine
+    etag-compare etag-save expect100-timeout form form-string ftp-account ftp-alternative-to-user ftp-method ftp-port
+    ftp-ssl-ccc-mode happy-eyeballs-timeout-ms haproxy-clientip header hostpubmd5 hostpubsha256 hsts ipfs-gateway json
+    krb libcurl login-options mail-auth mail-from mail-rcpt netrc-file oauth2-bearer pinnedpubkey proto proto-default
+    proto-redir proxy-cacert proxy-capath proxy-cert proxy-cert-type proxy-ciphers proxy-crlfile proxy-key
+    proxy-key-type proxy-pass proxy-pinnedpubkey proxy-service-name proxy-tls13-ciphers proxy-tlsauthtype
+    proxy-tlspassword proxy-tlsuser pubkey quote random-file range rate referer request request-target sasl-authzid
+    service-name socks5-gssapi-service telnet-option tftp-blksize time-cond tlsauthtype tlspassword tlsuser
+    trace-config upload-file url url-query user user-agent variable`.split(/\s+/)]);
+  const mayBeEmpty = new Set(["data", "data-ascii", "data-raw", "data-binary", "data-urlencode", "json", "cookie", "user-agent", "referer"]);
+  const optionName = (flag) => flag.startsWith("--") ? flag.slice(2) : flag.startsWith("-") ? shortOptions[flag[1]] || flag : "";
+  const addHeader = (hVal, flag) => {
     const ci = hVal.indexOf(":");
     const emptyField = ci < 0 && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+;$/.test(hVal);
     if (!emptyField && ci <= 0) return `cURL ${flag} requires a header in Name: Value or Name; form.`;
@@ -36029,7 +36022,10 @@ function parseCurlCommand(text) {
     if (!name) return `cURL ${flag} requires a header name.`;
     const value = emptyField ? "" : hVal.slice(ci + 1).trim();
     if (!emptyField && !value) {
-      return "cURL header suppression is not supported. Use Name; to import an empty header value.";
+      // "Name:" leaves out the header that curl would add by itself.
+      if (headerNameEquals({ name }, "host")) return "A request without a Host header cannot be imported.";
+      withoutDefault.add(name.toLowerCase());
+      return "";
     }
     headers.push({ name, value });
     return "";
@@ -36057,183 +36053,88 @@ function parseCurlCommand(text) {
     return "";
   };
   const ensureHeader = (name, value) => {
-    if (!normalizedHeaders(headers).some((header) => headerNameEquals(header, name))) {
+    if (!withoutDefault.has(name.toLowerCase())
+      && !normalizedHeaders(headers).some((header) => headerNameEquals(header, name))) {
       headers.push({ name, value });
     }
   };
-  const addJsonBody = (value) => {
-    const raw = String(value ?? "");
-    if (raw.startsWith("@")) {
-      return "cURL --json @file imports are not supported.";
+  for (let t = 0; t < tokens.length; t++) {
+    // As curl reads joined short options, -sXDELETE is -s and -X DELETE. A long
+    // option with its value after "=" is not curl's, but people write it.
+    const [, joined, rest] = /^(-[^-])([^]+)$/.exec(tokens[t]) || /^(--[^=]+)=([^]*)$/.exec(tokens[t]) || [];
+    if (joined && optionsWithValue.has(optionName(joined))) tokens.splice(t, 1, joined, rest);
+    else if (joined?.length === 2) tokens.splice(t, 1, joined, `-${rest}`);
+    const flag = tokens[t];
+    const name = optionName(flag);
+    let value = "";
+    if (optionsWithValue.has(name)) {
+      value = tokens[t + 1];
+      if (value === undefined || (!value && !mayBeEmpty.has(name) && !quietOptionsWithValue.has(name))) {
+        return { error: `cURL ${flag} requires a value.` };
+      }
+      t += 1;
     }
-    const error = addBodyPart("--json", raw, { defaultContentType: false });
-    if (error) return error;
-    needsDefaultJsonHeaders = true;
-    return "";
-  };
-  for (var t = 0; t < tokens.length; t++) {
-    const tok = tokens[t];
-    if (tok === "-X" || tok === "--request") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      method = value.value;
-      methodExplicit = true;
+    let error = "";
+    switch (name) {
+      case "":
+        if (url) unread.push(flag);
+        else url = flag;
+        break;
+      case "url": url = value; break;
+      case "request": method = value; methodExplicit = true; break;
+      case "head":
+        if (!methodExplicit) method = "HEAD";
+        methodExplicit = true;
+        headMode = true;
+        break;
+      case "get":
+        getMode = true;
+        if (!methodExplicit) method = "GET";
+        break;
+      case "http1.0": httpVersion = "HTTP/1.0"; break;
+      case "http1.1": httpVersion = "HTTP/1.1"; break;
+      case "http2":
+      case "http2-prior-knowledge": httpVersion = "HTTP/2"; break;
+      case "http3":
+      case "http3-only": return { error: "cURL HTTP/3 imports are not supported by Replay." };
+      case "header": error = addHeader(value, flag); break;
+      case "data":
+      case "data-ascii":
+      case "data-raw":
+      case "data-binary":
+      case "data-urlencode": error = addBodyPart(`--${name}`, value); break;
+      case "json":
+        if (value.startsWith("@")) return { error: "cURL --json @file imports are not supported." };
+        error = addBodyPart("--json", value, { defaultContentType: false });
+        needsDefaultJsonHeaders = true;
+        break;
+      case "form":
+      case "form-string": {
+        const field = parseCurlFormField(value, name === "form-string");
+        if (field.error) return field;
+        formFields.push(field);
+        break;
+      }
+      case "user": credentials = value; break;
+      case "oauth2-bearer": bearer = value; break;
+      case "user-agent": if (value) headers.push({ name: "User-Agent", value }); break;
+      case "referer": if (value) headers.push({ name: "Referer", value }); break;
+      case "cookie":
+        // Without "=" it names a file of cookies, which Sniper does not read.
+        if (value.includes("=")) headers.push({ name: "Cookie", value });
+        else if (value) unread.push(`${flag} ${value}`);
+        break;
+      case "range": headers.push({ name: "Range", value: `bytes=${value}` }); break;
+      case "path-as-is": pathAsIs = true; break;
+      case "request-target": requestTarget = value; break;
+      case "next": // What follows is another request.
+        unread.push(flag);
+        t = tokens.length;
+        break;
+      default:
+        if (!quietOptions.has(name) && !quietOptionsWithValue.has(name)) unread.push(flag);
     }
-    else if (tok.startsWith("-X") && tok.length > 2) {
-      method = tok.slice(2);
-      methodExplicit = true;
-    }
-    else if (tok.startsWith("--request=")) {
-      method = tok.slice("--request=".length);
-      if (!method) return { error: "cURL --request requires a value." };
-      methodExplicit = true;
-    }
-    else if (tok === "-I" || tok === "--head") {
-      if (!methodExplicit) method = "HEAD";
-      methodExplicit = true;
-      headMode = true;
-    }
-    else if (tok === "-G" || tok === "--get") {
-      getMode = true;
-      if (!methodExplicit) method = "GET";
-    }
-    else if (tok === "--http1.0") {
-      httpVersion = "HTTP/1.0";
-    }
-    else if (tok === "--http1.1") {
-      httpVersion = "HTTP/1.1";
-    }
-    else if (tok === "--http2" || tok === "--http2-prior-knowledge") {
-      httpVersion = "HTTP/2";
-    }
-    else if (tok === "--http3" || tok === "--http3-only") {
-      return { error: "cURL HTTP/3 imports are not supported by Replay." };
-    }
-    else if (tok === "-H" || tok === "--header") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      const error = addHeader(value.value, tok);
-      if (error) return { error };
-    }
-    else if (tok.startsWith("-H") && tok.length > 2) {
-      const error = addHeader(tok.slice(2), "-H");
-      if (error) return { error };
-    }
-    else if (tok.startsWith("--header=")) {
-      const error = addHeader(tok.slice("--header=".length), "--header");
-      if (error) return { error };
-    }
-    else if (tok === "-d" || tok === "--data" || tok === "--data-raw" || tok === "--data-binary" || tok === "--data-urlencode") {
-      const value = requireOptionValue(tok, true);
-      if (value.error) return value;
-      const error = addBodyPart(tok, value.value);
-      if (error) return { error };
-    }
-    else if (tok === "--json") {
-      const value = requireOptionValue(tok, true);
-      if (value.error) return value;
-      const error = addJsonBody(value.value);
-      if (error) return { error };
-    }
-    else if (tok.startsWith("-d") && tok.length > 2) {
-      const error = addBodyPart("-d", tok.slice(2));
-      if (error) return { error };
-    }
-    else if (tok.startsWith("--data=") || tok.startsWith("--data-raw=") || tok.startsWith("--data-binary=") || tok.startsWith("--data-urlencode=")) {
-      const flag = tok.slice(0, tok.indexOf("="));
-      const error = addBodyPart(flag, tok.slice(tok.indexOf("=") + 1));
-      if (error) return { error };
-    }
-    else if (tok.startsWith("--json=")) {
-      const error = addJsonBody(tok.slice("--json=".length));
-      if (error) return { error };
-    }
-    else if (tok === "-F" || tok === "--form" || tok === "--form-string") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      const field = parseCurlFormField(value.value, tok === "--form-string");
-      if (field.error) return field;
-      formFields.push(field);
-    }
-    else if ((tok.startsWith("-F") && tok.length > 2) || tok.startsWith("--form=") || tok.startsWith("--form-string=")) {
-      const field = parseCurlFormField(tok.startsWith("-F") ? tok.slice(2) : tok.slice(tok.indexOf("=") + 1),
-        tok.startsWith("--form-string="));
-      if (field.error) return field;
-      formFields.push(field);
-    }
-    else if (tok === "-u" || tok === "--user") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      headers.push({ name: "Authorization", value: `Basic ${safeEncodeBase64(value.value)}` });
-    }
-    else if (tok.startsWith("-u") && tok.length > 2) {
-      const cred = tok.slice(2);
-      headers.push({ name: "Authorization", value: `Basic ${safeEncodeBase64(cred)}` });
-    }
-    else if (tok.startsWith("--user=")) {
-      const cred = tok.slice("--user=".length);
-      headers.push({ name: "Authorization", value: `Basic ${safeEncodeBase64(cred)}` });
-    }
-    else if (tok === "-A" || tok === "--user-agent") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      headers.push({ name: "User-Agent", value: value.value });
-    }
-    else if (tok.startsWith("-A") && tok.length > 2) {
-      headers.push({ name: "User-Agent", value: tok.slice(2) });
-    }
-    else if (tok.startsWith("--user-agent=")) {
-      headers.push({ name: "User-Agent", value: tok.slice("--user-agent=".length) });
-    }
-    else if (tok === "-e" || tok === "--referer") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      headers.push({ name: "Referer", value: value.value });
-    }
-    else if (tok.startsWith("-e") && tok.length > 2) {
-      headers.push({ name: "Referer", value: tok.slice(2) });
-    }
-    else if (tok.startsWith("--referer=")) {
-      headers.push({ name: "Referer", value: tok.slice("--referer=".length) });
-    }
-    else if (tok === "-b" || tok === "--cookie") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      headers.push({ name: "Cookie", value: value.value });
-    }
-    else if (tok.startsWith("-b") && tok.length > 2) {
-      headers.push({ name: "Cookie", value: tok.slice(2) });
-    }
-    else if (tok.startsWith("--cookie=")) {
-      headers.push({ name: "Cookie", value: tok.slice("--cookie=".length) });
-    }
-    else if (tok === "--url") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      url = value.value;
-    }
-    else if (tok.startsWith("--url=")) {
-      url = tok.slice("--url=".length);
-    }
-    else if (tok === "--path-as-is") {
-      pathAsIs = true;
-    }
-    else if (tok === "--request-target") {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-      requestTarget = value.value;
-    }
-    else if (tok.startsWith("--request-target=")) {
-      requestTarget = tok.slice("--request-target=".length);
-      if (!requestTarget) return { error: "cURL --request-target requires a value." };
-    }
-    else if (tok === "--compressed" || tok === "-k" || tok === "--insecure" || tok === "-s" || tok === "--silent" || tok === "-v" || tok === "--verbose" || tok === "-L" || tok === "--location") { /* skip flags */ }
-    else if (curlShortOptionsWithValue.has(tok) || curlOptionsWithValue.has(tok)) {
-      const value = requireOptionValue(tok);
-      if (value.error) return value;
-    }
-    else if (/^--[^=]+=.*/.test(tok) && curlOptionsWithValue.has(tok.slice(0, tok.indexOf("=")))) { /* skip option=value */ }
-    else if (!tok.startsWith("-") && !url) { url = tok; }
+    if (error) return { error };
   }
   if (!url) return null;
   if (getMode && !methodExplicit) {
@@ -36273,11 +36174,13 @@ function parseCurlCommand(text) {
     const files = formFields.filter(field => field.file).map(field => field.file);
     if (files.length) notice = `File contents are not imported; these parts are empty: ${files.join(", ")}`;
   }
+  if (unread.length) notice = [notice, `Not imported: ${unread.join(", ")}`].filter(Boolean).join(". ");
   let scheme = "https";
   let host = "";
   let port = "";
   let path = "/";
   try {
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) url = `http://${url}`;
     const parsed = new URL(url);
     scheme = parsed.protocol.replace(":", "");
     if (scheme !== "http" && scheme !== "https") {
@@ -36285,8 +36188,16 @@ function parseCurlCommand(text) {
     }
     host = parsed.host;
     port = parsed.port || defaultHttpPortForScheme(scheme);
-    path = requestTarget || (pathAsIs ? rawPathFromUrlString(url) : `${parsed.pathname || "/"}${parsed.search || ""}`);
+    // `new URL` writes ' as %27 and \ as /, which curl sends as they are.
+    const [, rawPath, query] = /^([^?]*)([^]*)$/.exec(rawPathFromUrlString(url));
+    path = requestTarget || `${pathAsIs ? rawPath : pathWithoutDotSegments(rawPath)}${query}`
+      .replace(/[^\x21-\x7e]+/g, encodeURIComponent);
+    if (!credentials && (parsed.username || parsed.password)) {
+      credentials = decodeURIComponent(`${parsed.username}:${parsed.password}`);
+    }
   } catch (_) { return null; }
+  if (bearer) ensureHeader("Authorization", `Bearer ${bearer}`);
+  else if (credentials) ensureHeader("Authorization", `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(credentials)))}`);
   // JSON defaults must wait until all explicit headers have been read, so
   // a later -H overrides them just as it does when it precedes --json.
   if (needsDefaultJsonHeaders) {
@@ -36302,6 +36213,22 @@ function parseCurlCommand(text) {
   const requestHttpVersion = httpVersion || "HTTP/1.1";
   const requestText = bodyProvided ? `${method} ${path} ${requestHttpVersion}\n${headerText}\n\n${body}` : `${method} ${path} ${requestHttpVersion}\n${headerText}`;
   return { scheme, host, port, method, path, headers, body, httpVersion, requestText, notice };
+}
+
+// "/a/../b" as "/b", with the encoded dots that curl reads as dots too.
+function pathWithoutDotSegments(path) {
+  const kept = [];
+  const segments = path.split("/").slice(1);
+  segments.forEach((segment, index) => {
+    const dots = /^(?:\.|%2e){1,2}$/i.test(segment) ? segment.replace(/%2e/gi, ".") : "";
+    if (!dots) {
+      kept.push(segment);
+      return;
+    }
+    if (dots === "..") kept.pop();
+    if (index === segments.length - 1) kept.push("");
+  });
+  return `/${kept.join("/")}`;
 }
 
 // One -F field, read as curl's tool_formparse.c reads it: name=content, where

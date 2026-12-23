@@ -48,7 +48,10 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "adoptNewerMatchReplaceRules"])];
   }
   if (names.includes("connectEvents")) names = [...new Set([...names, "followMatchReplaceChange"])];
-  if (names.includes("parseCurlCommand")) names = [...new Set([...names, "parseCurlFormField"])];
+  if (names.includes("parseCurlCommand")) {
+    names = [...new Set([...names, "parseCurlFormField", "pathWithoutDotSegments", "rawPathFromUrlString"])];
+    context.btoa ??= btoa;
+  }
   // The Fuzzer editor shows a binary body as bytes and keeps the draft in Base64.
   const fuzzerBodyCallers = ["renderFuzzer", "fuzzerRequestTextForAction", "markFuzzerPosition", "markFuzzerEditorSelection",
     "fuzzerMarkerRemoval", "removeFuzzerEditorPosition", "clearFuzzerMarkers", "runFuzzerAttack", "readFuzzerSavedRun"];
