@@ -710,3 +710,45 @@ async fn a_large_upload_to_the_certificate_page_does_not_leave() {
     assert!(heard.try_recv().is_err(), "it left: {:?}", row.notes);
     assert_eq!(row.status, Some(413));
 }
+
+/// Sends a head and gives all that comes until the connection ends.
+async fn answer_to(proxy: &Proxy, head: String) -> String {
+    let mut client = TcpStream::connect(proxy.address).await.unwrap();
+    client.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let read = client.read_to_end(&mut answer);
+    let ended = tokio::time::timeout(Duration::from_secs(30), read).await;
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    assert!(ended.is_ok(), "the connection stays open: {answer}");
+    answer
+}
+
+/// Promises 1000 bytes and breaks off after nine.
+async fn breaks_off() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                read_head(&mut socket).await;
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nonly this";
+                let _ = socket.write_all(answer).await;
+            });
+        }
+    });
+    address
+}
+
+// Its head said nine bytes, and the connection stayed open.
+#[tokio::test]
+async fn a_cut_answer_to_a_websocket_that_lost_its_upgrade_is_no_whole_one() {
+    let proxy = Proxy::start("cut-no-upgrade").await;
+    let site = breaks_off().await;
+    proxy
+        .rule("request", "header_value", "websocket", "none")
+        .await;
+    let answer = answer_to(&proxy, format!("GET http://{site}/chat HTTP/1.1\r\nHost: {site}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")).await;
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert!(answer.contains("only this"), "{answer}");
+    assert_ne!(header(&answer, "content-length"), Some("9"), "{answer}");
+}

@@ -5587,12 +5587,7 @@ async fn forward_websocket_request(
         let record = exchange.record.clone();
         store_record_and_scan(&state, &session, record).await;
         return match exchange.response {
-            Ok(response) => rebuild_response(
-                response.headers,
-                response.status,
-                response.body,
-                &response_method,
-            ),
+            Ok(response) => response.for_client(&response_method),
             Err(error) => text_response_for_method(error.status, error.message, &response_method),
         };
     }
