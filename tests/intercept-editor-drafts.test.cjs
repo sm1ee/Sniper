@@ -112,7 +112,7 @@ function fixture(mode, cm) {
     openHeldRequestInReplay: (request, requestText) => replayed.push(copy({ request, requestText })),
     copyTextToClipboard: async text => copied.push(text), handleClipboardActionError: assert.fail,
     showActionToast: (message, label, action) => notices.push({ message, label, action }),
-    requireOkResponse: async response => assert.equal(response.ok, true),
+    requireOkResponse: async response => assert.equal(response.ok, true), setTimeout,
     _interceptToggleInFlight: false, _interceptToggleRequestSeq: 0, renderInterceptStatus() {}, loadRuntimeSettings: async () => {},
     // As the server does: what is held goes out as it came.
     postRuntimeSettings: async (url, body) => {
@@ -395,6 +395,74 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
     assert.equal(f.requests.filter(item => item.options.method === "POST").length, 1);
   });
 
+  test(`${label}: two edits on their way at once are neither offered nor sent again`, async () => {
+    const f = fixture(mode, cm);
+    f.server[mode].push(record("held-c"));
+    await f.load(); f.edit(f.draft);
+    const answers = holdForwards(f);
+    const first = f.context[f.config.forward]();
+    await f.context.selectInterceptQueueItem(mode, "held-b"); f.edit(f.draft);
+    const second = f.context[f.config.forward]();
+    await f.context.selectInterceptQueueItem(mode, "held-a");
+    f.context[f.config.forward]();
+    await tick();
+    assert.deepEqual(answers.map(item => item.id), ["held-a", "held-b"]);
+    // The server has taken both and has answered neither.
+    f.server[mode] = [record("held-c")];
+    await f.load();
+    assert.deepEqual(f.notices, []);
+    answers[0].finish({ ok: true });
+    await first; await f.load();
+    assert.deepEqual(f.notices, []);
+    answers[1].finish({ ok: true });
+    await second; await f.load();
+    assert.deepEqual([f.notices, f.toasts], [[], []]);
+  });
+
+  test(`${label}: an edit sent again after a refusal stays on its way while the first try ends`, async () => {
+    const f = fixture(mode, cm);
+    await f.load(); f.edit(f.draft);
+    const answers = holdForwards(f);
+    const first = f.context[f.config.forward]();
+    const read = f.context.fetch;
+    let listed;
+    f.context.fetch = (url, options) => new Promise(resolve => { listed = () => resolve(read(url, options)); });
+    answers[0].finish({ ok: false, status: 400 });
+    await tick();
+    f.context.fetch = read;
+    const second = f.context[f.config.forward]();
+    assert.equal(answers.length, 2);
+    listed();
+    await first;
+    f.server[mode].shift();
+    await f.load();
+    assert.deepEqual(f.notices, []);
+    answers[1].finish({ ok: true });
+    await second;
+    assert.deepEqual(f.notices, []);
+  });
+
+  test(`${label}: Intercept goes off once an edit on its way has arrived, and does not send it again`, async () => {
+    const f = fixture(mode, cm);
+    await f.load(); f.edit(f.draft);
+    const answers = holdForwards(f);
+    const first = f.context[f.config.forward]();
+    await f.context.selectInterceptQueueItem(mode, "held-b"); f.edit(f.draft);
+    const off = f.context.toggleIntercept();
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const turnedOff = () => f.requests.some(item => item.url === "/api/runtime");
+    assert.deepEqual([answers.map(item => item.id), turnedOff()], [["held-a"], false]);
+    f.server[mode].shift();
+    answers[0].finish({ ok: true });
+    await first;
+    while (answers.length < 2) await tick();
+    assert.deepEqual([answers.map(item => item.id), turnedOff()], [["held-a", "held-b"], false]);
+    answers[1].finish({ ok: true });
+    await off;
+    assert.equal(turnedOff(), true);
+    assert.deepEqual([f.notices, f.toasts], [[], []]);
+  });
+
   test(`${label}: dropping a held record clears its draft without submitting it`, async () => {
     const f = fixture(mode, cm);
     await f.load(); f.edit(f.draft); f.blur();
@@ -441,6 +509,14 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
     assert.equal(f.content(), f.raw(f.server[mode][0]));
     assert.equal(f.state[f.config.seed], "held-a");
   });
+}
+
+// Each forward waits for the test to answer it; reads go on.
+function holdForwards(f) {
+  const fetch = f.context.fetch, answers = [];
+  f.context.fetch = (url, options = {}) => options.method !== "POST" ? fetch(url, options)
+    : new Promise(finish => answers.push({ id: url.match(/([^/]+)\/forward/)[1], finish }));
+  return answers;
 }
 
 test("a notice goes once its action worked, and not before", async () => {

@@ -261,7 +261,10 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => interceptDraftCallers.includes(name))) {
     names = [...new Set([...names, ...["interceptQueueSpec", "interceptDraft", "keepInterceptDraft", "offerLostInterceptDrafts",
       "heldMessageName", "interceptDraftForReplay", "replayRequestSizeError"].filter(name => !(name in globals))])];
-    if (globals.state) globals.state.interceptDrafts ??= new Map();
+    if (globals.state) {
+      globals.state.interceptDrafts ??= new Map();
+      globals.state.interceptEditSending ??= new Set();
+    }
   }
   for (const name of names) {
     assert.match(name, /^[A-Za-z_$][\w$]*$/);

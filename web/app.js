@@ -645,6 +645,8 @@ const state = {
   interceptDraftRecovery: null,
   // The unsent edits that are not on screen, by queue and item id.
   interceptDrafts: new Map(),
+  // The ids of the edits that are on their way to the server.
+  interceptEditSending: new Set(),
   responseInterceptLoadGeneration: 0,
   responseInterceptAcceptedLoadGeneration: 0,
   responseInterceptDetailGeneration: 0,
@@ -7528,6 +7530,9 @@ function takeHeldMessageOffScreen(kind, id) {
 // Intercept stays on.
 async function forwardInterceptEdits() {
   const sessionId = currentSessionId();
+  // One that is on its way is not sent again, but the server must have it first.
+  while (state.interceptEditSending.size) await new Promise((resolve) => setTimeout(resolve, 50));
+  if (sessionId !== currentSessionId()) return;
   keepInterceptDraft("request");
   keepInterceptDraft("response");
   const edits = [...state.interceptDrafts.values()].map((draft) => {
@@ -7538,9 +7543,10 @@ async function forwardInterceptEdits() {
       throw new Error(`Intercept stays on: the edit of ${heldMessageName(draft)} cannot be sent. ${error.message}`);
     }
   });
+  // All at once, so that none of them is forwarded by hand meanwhile.
+  edits.forEach(({ id }) => state.interceptEditSending.add(id));
   try {
     for (const { queue, id, payload } of edits) {
-      state.interceptEditSending = id;
       const response = await fetch(sessionWritePath(`${interceptQueueSpec(queue).basePath}/${id}/forward`, sessionId),
         { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
       // Not held any more: the next read of the queue offers its edit.
@@ -7550,7 +7556,7 @@ async function forwardInterceptEdits() {
       takeHeldMessageOffScreen(queue, id);
     }
   } finally {
-    state.interceptEditSending = null;
+    edits.forEach(({ id }) => state.interceptEditSending.delete(id));
   }
 }
 
@@ -7566,8 +7572,8 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
   // Anything else goes at once.
   const edited = Boolean(bodyPayload?.edited);
   if (edited) {
-    if (state.interceptEditSending === id) return;
-    state.interceptEditSending = id;
+    if (state.interceptEditSending.has(id)) return;
+    state.interceptEditSending.add(id);
     keepInterceptDraft(kind);
   } else {
     takeHeldMessageOffScreen(kind, id);
@@ -7578,21 +7584,23 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     const fetchOpts = bodyPayload !== undefined
       ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(bodyPayload) }
       : { method: "POST" };
-    const response = await fetch(sessionWritePath(`${q.basePath}/${id}/${action}`, sessionId), fetchOpts);
-    await requireOkResponse(response, errorMessage);
-    if (sessionId !== currentSessionId()) return;
-    if (edited) takeHeldMessageOffScreen(kind, id);
+    try {
+      const response = await fetch(sessionWritePath(`${q.basePath}/${id}/${action}`, sessionId), fetchOpts);
+      await requireOkResponse(response, errorMessage);
+      if (sessionId !== currentSessionId()) return;
+      if (edited) takeHeldMessageOffScreen(kind, id);
+    } finally {
+      // Before the queue is read: gone from it, a refused edit is offered, and
+      // one that is sent again by then has a mark of its own.
+      if (edited) state.interceptEditSending.delete(id);
+    }
     await q.loadList(true);
     scheduleRefresh();
   } catch (e) {
     if (sessionId !== currentSessionId()) return;
     console.error(e);
     showToast(e?.message || errorMessage, "error");
-    // Not on its way any more: gone from the queue, its edit is offered.
-    if (edited) state.interceptEditSending = null;
     await q.loadList(edited).catch(console.error);
-  } finally {
-    if (edited) state.interceptEditSending = null;
   }
 }
 
@@ -17338,7 +17346,7 @@ function clearInterceptDrafts() {
 // exists nowhere but here.
 function offerLostInterceptDrafts(queue, items) {
   for (const [key, draft] of state.interceptDrafts) {
-    if (draft.queue !== queue || draft.id === state.interceptEditSending || items.some((item) => item.id === draft.id)) continue;
+    if (draft.queue !== queue || state.interceptEditSending.has(draft.id) || items.some((item) => item.id === draft.id)) continue;
     state.interceptDrafts.delete(key);
     const { record, text } = draft;
     if (!record) continue;
