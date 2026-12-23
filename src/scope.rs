@@ -17,7 +17,8 @@
 ///   excluding a family of hosts that share a prefix.
 /// - `api.example.com` — exactly that host.
 ///
-/// Matching ignores case, a port, and a trailing DNS root dot.
+/// Matching ignores case, a port, and a trailing DNS root dot. A name that is
+/// not ASCII is compared in its `xn--` form.
 pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     PreparedPattern::new(pattern).matches(&normalize_host_for_matching(host))
 }
@@ -230,7 +231,8 @@ pub fn normalize_host_for_matching(host: &str) -> String {
         value = rest.to_string();
     }
     let host = value.split(['/', '?', '#']).next().unwrap_or("").trim();
-    let stripped = strip_dns_root_dot(host_without_port(host));
+    let host = ascii_host(host_without_port(host));
+    let stripped = strip_dns_root_dot(&host);
     if !stripped.contains('*') {
         if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
             // `::ffff:a.b.c.d` is the IPv4 address a dual-stack socket names
@@ -239,6 +241,19 @@ pub fn normalize_host_for_matching(host: &str) -> String {
         }
     }
     stripped.to_string()
+}
+
+/// A name that is not ASCII in its `xn--` form, which is what a browser sends.
+/// That form moves such letters to the end of their label, so a label that also
+/// has a `*` has none. It stays as it is, as does what is no host name.
+pub fn ascii_host(host: &str) -> std::borrow::Cow<'_, str> {
+    let mixed = |label: &str| label.contains('*') && !label.is_ascii();
+    if !host.is_ascii() && !host.split('.').any(mixed) {
+        if let Ok(ascii) = url::Host::parse(host) {
+            return ascii.to_string().into();
+        }
+    }
+    host.into()
 }
 
 fn strip_dns_root_dot(host: &str) -> &str {

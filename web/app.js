@@ -32012,7 +32012,7 @@ function normalizeHostForMatching(host) {
     value = value.slice(2);
   }
   const hostOnly = value.split(/[/?#]/, 1)[0].trim();
-  const normalized = hostWithoutPort(hostOnly)
+  const normalized = asciiHost(hostWithoutPort(hostOnly))
     .replace(/[A-Z]/g, (ch) => ch.toLowerCase())
     .replace(/\.$/, "");
   // Match src/scope.rs, which writes an IP literal as
@@ -32034,6 +32034,20 @@ function normalizeHostForMatching(host) {
     } catch (_) {}
   }
   return normalized;
+}
+
+// src/scope.rs `ascii_host`: a name that is not ASCII in its xn-- form, which is
+// what a browser sends. A label with a `*` beside such letters has none. URL
+// would read some characters as more than a part of the name.
+function asciiHost(host) {
+  const isAscii = (text) => /^[\x00-\x7f]*$/.test(text);
+  if (isAscii(host) || /[@:\\\t\r\n]/.test(host) || typeof URL !== "function"
+    || host.split(".").some((label) => label.includes("*") && !isAscii(label))) return host;
+  try {
+    return new URL(`http://${host}/`).hostname;
+  } catch (_) {
+    return host;
+  }
 }
 
 function hostWithoutPort(host) {

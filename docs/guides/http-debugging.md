@@ -424,6 +424,8 @@ Scope matches hosts only:
 - `api.example.com` is exact.
 - A port or path in a pattern is dropped: `127.0.0.1:18911/api/*` is stored as
   `127.0.0.1`.
+- A name that is not ASCII is stored in the form a browser sends:
+  `bücher.example.com` as `xn--bcher-kva.example.com`.
 - One entry can hold several hosts, with commas or spaces between them.
 - An entry that names no host is refused, and so is a network such as
   `192.0.2.0/24`. Nothing is saved then.

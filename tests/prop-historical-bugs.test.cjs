@@ -318,7 +318,7 @@ test("prop: computeUnifiedDiff accurately reconstructs both A and B for arbitrar
 
 test("prop: JS normalizeHostForMatching & hostMatchesScopePattern agree with shared Rust parity vectors and idempotence", () => {
   const c = loadFunctions(
-    ["normalizeHostForMatching", "hostMatchesScopePattern", "hostWithoutPort"],
+    ["normalizeHostForMatching", "asciiHost", "hostMatchesScopePattern", "hostWithoutPort"],
     { URL }
   );
   const rng = PropRng.fromEnv(13);

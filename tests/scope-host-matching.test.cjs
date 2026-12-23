@@ -6,7 +6,7 @@ const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
 function inScope(host, scope_patterns = [], excluded_scope_patterns = []) {
   const state = { runtime: { scope_patterns, excluded_scope_patterns } };
-  const context = loadFunctions(["isInScopeHost", "hostMatchesScopePattern", "normalizeHostForMatching", "hostWithoutPort"], { state, URL });
+  const context = loadFunctions(["isInScopeHost", "hostMatchesScopePattern", "normalizeHostForMatching", "asciiHost", "hostWithoutPort"], { state, URL });
   return context.isInScopeHost(host);
 }
 

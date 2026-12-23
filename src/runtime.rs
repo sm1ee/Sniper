@@ -620,7 +620,7 @@ fn usable_scope_host(part: &str) -> Option<String> {
             return None;
         }
     }
-    let host = normalize_scope_pattern(part)?;
+    let host = crate::scope::ascii_host(&normalize_scope_pattern(part)?).into_owned();
     let usable = if host.contains(':') && !host.contains('*') {
         host.parse::<IpAddr>().is_ok()
     } else {
@@ -1111,6 +1111,36 @@ mod tests {
                     .unwrap()]
             );
         }
+    }
+
+    // Out of scope with block on, `bücher.example.com` was still reached: a
+    // browser asks for it by its xn-- name.
+    #[tokio::test]
+    async fn a_name_that_is_not_ascii_is_the_host_a_browser_asks_for() {
+        let settings = RuntimeSettings::new();
+        let snapshot = settings
+            .update(RuntimeSettingsUpdate {
+                excluded_scope_patterns: Some(vec![
+                    "https://Bücher.example.com/a, *.한글.example.com".to_string(),
+                ]),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.excluded_scope_patterns,
+            ["xn--bcher-kva.example.com", "*.xn--bj0bj06e.example.com"]
+        );
+        assert!(!settings.is_in_scope("xn--bcher-kva.example.com:443").await);
+        // Such letters beside a `*` have no xn-- form, so no host could match.
+        assert!(super::scope_hosts(&["bü*.example.com".to_string()]).is_err());
+
+        // A list saved before this holds the name as it was typed.
+        let settings = RuntimeSettings::from_snapshot(RuntimeSettingsSnapshot {
+            excluded_scope_patterns: vec!["bücher.example.com".to_string()],
+            ..RuntimeSettingsSnapshot::default()
+        });
+        assert!(!settings.is_in_scope("xn--bcher-kva.example.com").await);
     }
 
     // An empty Scope lets every host in, so a saved list loads whatever is in it.
