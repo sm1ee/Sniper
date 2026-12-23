@@ -4397,6 +4397,12 @@ fn read_transactions_file(storage_dir: &Path) -> Option<Vec<(TransactionRecord, 
         .map(|lines| lines.records)
 }
 
+const LOST_BODIES_NOTE: &str = "The bodies could not be read from disk.";
+
+fn bodies_are_lost(record: &TransactionRecord) -> bool {
+    record.notes.iter().any(|note| note == LOST_BODIES_NOTE)
+}
+
 /// The rows the metadata file has and `read` does not: the transactions file
 /// lost them. Their bodies are gone with it, the rest is not.
 fn rows_only_in_metadata(
@@ -4410,9 +4416,7 @@ fn rows_only_in_metadata(
         .into_iter()
         .filter(|(record, _)| seen.insert(record.id))
         .map(|(mut record, _)| {
-            record
-                .notes
-                .push("The bodies could not be read from disk.".to_string());
+            record.notes.push(LOST_BODIES_NOTE.to_string());
             record
         })
         .collect();
@@ -4911,6 +4915,7 @@ fn load_session_snapshot_with_mode(
     // load repairs. A rejected saved history must retain every original file.
     let mut damaged_history = None;
     let mut without_bodies = Vec::new();
+    let mut lost_ids = HashSet::new();
     let located = match read_transactions_meta(storage_dir) {
         Some(located) => Some(located),
         None => {
@@ -4919,6 +4924,7 @@ fn load_session_snapshot_with_mode(
             let (lost, of, listed) = match rows_only_in_metadata(storage_dir, read) {
                 Some((rows, of)) => {
                     without_bodies = rows;
+                    lost_ids = without_bodies.iter().map(|record| record.id).collect();
                     (without_bodies.len(), of, true)
                 }
                 None => {
@@ -5034,6 +5040,18 @@ fn load_session_snapshot_with_mode(
     snapshot.replayed_transaction_ids = replay_result.replayed_transaction_ids;
     snapshot.replayed_transaction_journal = replay_result.mutated_snapshot;
     snapshot.replayed_transaction_deletion = replay_result.replayed_deletion;
+    // The journal may have deleted some of them since, or still have them whole.
+    if let Some(damage) = snapshot.damaged_history.as_mut().filter(|it| it.listed) {
+        damage.of = snapshot.transactions.len();
+        damage.lost = snapshot
+            .transactions
+            .iter()
+            .filter(|record| lost_ids.contains(&record.id) && bodies_are_lost(record))
+            .count();
+        if damage.lost == 0 {
+            snapshot.damaged_history = None;
+        }
+    }
     let websocket_replay_result = replay_websocket_journal(
         storage_dir,
         max_entries,
@@ -12780,6 +12798,103 @@ mod tests {
                     assert_eq!(std::fs::read(copy).unwrap(), whole[..left]);
                     let name = copy.file_name().unwrap().to_string_lossy();
                     assert!(events[0].message.contains(&*name));
+                }
+            }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    /// A session with six saved rows, the newest first in its file.
+    async fn six_saved_rows() -> (
+        std::path::PathBuf,
+        SessionRegistry,
+        std::sync::Arc<super::SessionContext>,
+        Vec<Uuid>,
+    ) {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-six-rows-{}", Uuid::new_v4()));
+        let (registry, _active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let target = registry.create_session(Some("Cut".into())).unwrap();
+        let session = registry.load_context(target.id).unwrap();
+        for sequence in 1..=6 {
+            session.store.insert(deletion_test_record(sequence)).await;
+        }
+        registry
+            .update_metadata(session.persist().await.unwrap())
+            .unwrap();
+        let rows = session.store.snapshot(None).await;
+        let ids = rows.into_iter().map(|record| record.id).collect();
+        (data_dir, registry, session, ids)
+    }
+
+    fn cut_history_file(dir: &std::path::Path, tenths: usize) {
+        let path = super::transactions_path(dir);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() * tenths / 10]).unwrap();
+    }
+
+    /// The rows that opening the session lists, those of them that have their
+    /// bodies, what it says of the history, and the copies it left.
+    async fn opened_history(
+        registry: &SessionRegistry,
+        id: Uuid,
+    ) -> (Vec<Uuid>, usize, Vec<String>, usize) {
+        let opened = registry.load_context(id).unwrap();
+        let mut ids = Vec::new();
+        let mut whole = 0;
+        for row in opened.store.snapshot(None).await {
+            let full = opened.store.get(row.id).await.unwrap();
+            let body = format!("fixture request body {}", &full.path[1..]);
+            assert!([body.as_str(), ""].contains(&full.request.body_preview.as_str()));
+            whole += usize::from(!full.request.body_preview.is_empty());
+            ids.push(row.id);
+        }
+        let events = opened.event_log.list(None).await;
+        let events = events.into_iter().map(|event| event.message).collect();
+        let copies = super::damaged_history_copies(
+            opened.storage_dir(),
+            &[super::DAMAGED_TRANSACTIONS_PREFIX],
+        );
+        (ids, whole, events, copies.unwrap().len())
+    }
+
+    // Rows that were cleared since the save counted as lost, and one that the
+    // journal has whole as one without its bodies.
+    #[tokio::test]
+    async fn the_journal_counts_before_a_row_is_called_damaged() {
+        for since in ["cleared", "the lost rows deleted", "a lost row updated"] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let left = match since {
+                "cleared" => {
+                    session.store.delete_all().await.unwrap();
+                    vec![]
+                }
+                "the lost rows deleted" => {
+                    session.store.delete_ids(&ids[2..]).await.unwrap();
+                    ids[..2].to_vec()
+                }
+                _ => {
+                    let update = session.store.update_record_durable(ids[5], |record| {
+                        record.status = Some(201);
+                    });
+                    update.await.unwrap().unwrap();
+                    ids.clone()
+                }
+            };
+            session.store.settle_journal().await.unwrap();
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            drop(session);
+            cut_history_file(&dir, 4);
+            for _ in 0..2 {
+                let (rows, whole, events, copies) = opened_history(&registry, id).await;
+                assert_eq!(rows, left, "{since}");
+                if since == "a lost row updated" {
+                    assert_eq!((whole, copies), (3, 1));
+                    assert_eq!(events.len(), 1);
+                    assert!(events[0].starts_with("3 of 6 requests"), "{}", events[0]);
+                } else {
+                    assert_eq!((whole, copies), (left.len(), 0), "{since}");
+                    assert!(events.is_empty(), "{since}: {events:?}");
                 }
             }
             let _ = std::fs::remove_dir_all(data_dir);
