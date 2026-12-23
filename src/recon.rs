@@ -1229,7 +1229,9 @@ async fn crawl(
                 .push("Crawler request budget reached.".into());
             break;
         }
+        // What earlier sources added counts, but the target itself is read.
         if request.max_endpoints != 0
+            && report.requests > 0
             && added_by(&session.recon.snapshot.lock().unwrap(), id) >= request.max_endpoints
         {
             report.truncated = true;
@@ -2941,13 +2943,17 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         // The site has six: its four pages, robots.txt and sitemap.xml.
-        for (budget, requests, partial) in [(4, 3, true), (7, 6, false)] {
+        // What an earlier source found counts, but the target itself is read.
+        for (found, budget, requests, partial) in
+            [(0, 4, 3, true), (0, 7, 6, false), (4, 4, 1, true)]
+        {
             let dir = std::env::temp_dir().join(format!("sniper-recon-budget-{}", Uuid::new_v4()));
             let (_, session) =
                 crate::session::SessionRegistry::load_or_create(&dir, 32, 32).unwrap();
             let request: StartRecon = serde_json::from_value(serde_json::json!({
                 "session_id": session.id(), "target_url": format!("http://{address}/0"),
-                "sources": ["crawler"], "max_endpoints": budget
+                "sources": ["wayback", "crawler"], "max_endpoints": budget,
+                "history_acknowledged": true
             }))
             .unwrap();
             let id = Uuid::new_v4();
@@ -2958,14 +2964,16 @@ mod tests {
                 started_at: Utc::now(),
                 finished_at: None,
                 error: None,
-                sources: vec![ReconSource {
-                    source: "crawler".into(),
-                    status: "running".into(),
-                    requests: 0,
-                    discovered: 0,
-                    truncated: false,
-                    warnings: vec![],
-                }],
+                sources: [("wayback", found), ("crawler", 0)]
+                    .map(|(source, discovered)| ReconSource {
+                        source: source.into(),
+                        status: "running".into(),
+                        requests: 0,
+                        discovered,
+                        truncated: false,
+                        warnings: vec![],
+                    })
+                    .into(),
             });
             let report = crawl(
                 &session,
