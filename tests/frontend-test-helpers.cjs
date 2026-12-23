@@ -103,6 +103,8 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString"].filter(name => !(name in globals))])];
   }
   if (names.includes("init")) context.takeOverAutoContentLength ??= () => {};
+  // What reads HTTP history reads the hosts that were not read too.
+  for (const name of ["loadUnreadHosts", "scheduleUnreadHosts", "renderUnreadHosts"]) context[name] ??= () => {};
   if (names.includes("connectEvents")) names = [...new Set([...names, "followMatchReplaceChange"])];
   if (names.includes("parseCurlCommand")) {
     names = [...new Set([...names, "parseCurlFormField", "pathWithoutDotSegments", "rawPathFromUrlString"])];

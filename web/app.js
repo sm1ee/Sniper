@@ -780,7 +780,7 @@ for (const id of `
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
   proxyStatusLabel remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
-  historyMeta historyTable historyTableBody searchInput methodFilter proxyShell replayShell
+  historyMeta historyUnread historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
@@ -1693,6 +1693,12 @@ function bindEvents() {
     const btn = event.target.closest(".color-dot-btn");
     if (!btn) return;
     toggleColorTagFilter(btn.dataset.color);
+  });
+
+  els.historyUnread.addEventListener("click", (event) => {
+    // The document closes the list on a click that reaches it.
+    event.stopPropagation();
+    showUnreadHosts(els.historyUnread);
   });
 
   els.openDisplaySettingsButton.addEventListener("click", openDisplaySettingsModal);
@@ -6135,6 +6141,8 @@ function resetSessionScopedUiState() {
   state.targetExpandedHosts = new Set();
   resetScannerConfigUiState();
   resetFindingsUiState();
+  state.unreadHosts = null;
+  renderUnreadHosts();
   state.replayTabs = [];
   state.activeReplayTabId = null;
   state.replayTabSequence = 0;
@@ -6838,6 +6846,7 @@ function heldHistoryRange(held) {
 
 async function loadTransactions(preserveSelection = true, options = {}) {
   _historyFullLoadInFlight += 1;
+  loadUnreadHosts();
   try {
     const queryState = createHistoryQueryState();
     const querySignature = historyQuerySignature(queryState);
@@ -9537,6 +9546,7 @@ function connectEvents() {
     _lastHttpHistoryFallbackPoll = Date.now();
     els.liveStatus.textContent = "Proxy live";
     els.liveStatus.classList.add("online");
+    scheduleUnreadHosts();
     if (!applyTransactionDeltaEvent(event, eventSessionId)) {
       scheduleIncrementalRefresh();
     }
@@ -15257,6 +15267,125 @@ function emptySessionActions() {
   if (sessionFeed(currentSessionId()).kind !== "none") return "";
   return `<button class="secondary-action" type="button" data-feed-action="record">${escapeHtml(recordHereLabel())}</button>`
     + '<button class="secondary-action" type="button" data-feed-action="open-port">Open a port</button>';
+}
+
+// The hosts whose HTTPS was to be read and was not. A client that does not take
+// Sniper's certificate leaves only a tunnel, and the table lists none of those.
+const UNREAD_REASONS = {
+  certificate_refused: "The app refused Sniper's certificate",
+  closed: "The app closed the connection",
+  silent: "The app sent nothing",
+  no_request: "The app closed the connection before a request",
+  handshake_failed: "The TLS handshake failed",
+};
+const UNREAD_CAUSES = {
+  ca_not_trusted: "Sniper's root CA is likely not installed on the device.",
+  pinned: "Other hosts are read, so the app likely pins its certificate.",
+};
+let unreadHostsTimer = 0;
+
+async function loadUnreadHosts() {
+  const sessionId = currentSessionId();
+  const read = state._unreadHostsRead = (state._unreadHostsRead || 0) + 1;
+  if (state.unreadHosts?.sessionId !== sessionId) state.unreadHosts = null;
+  renderUnreadHosts();
+  if (!sessionId) return;
+  try {
+    const response = await fetch(sessionQueryPath("/api/transactions/unread-hosts", sessionId));
+    await requireOkResponse(response, "Failed to load the hosts that were not read.");
+    const unread = await response.json();
+    if (read !== state._unreadHostsRead || sessionId !== currentSessionId()) return;
+    state.unreadHosts = { sessionId, hosts: unread.hosts, cause: unread.likely_cause };
+    renderUnreadHosts();
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+// One page brings hundreds of rows. They are one reason to read the list again.
+function scheduleUnreadHosts() {
+  if (unreadHostsTimer || !isHttpHistoryVisible()) return;
+  unreadHostsTimer = window.setTimeout(() => {
+    unreadHostsTimer = 0;
+    loadUnreadHosts();
+  }, 1000);
+}
+
+function renderUnreadHosts() {
+  const count = state.unreadHosts?.hosts.length || 0;
+  els.historyUnread.classList.toggle("hidden", !count);
+  els.historyUnread.textContent = `${count.toLocaleString()} host${count === 1 ? "" : "s"} not read`;
+}
+
+// It stays as it was opened, whatever comes meanwhile: a row that moved under
+// the pointer would pass another host through.
+function showUnreadHosts(anchor) {
+  closeSessionContextMenu();
+  if (!state.unreadHosts) return;
+  const { sessionId, cause } = state.unreadHosts;
+  let hosts = state.unreadHosts.hosts;
+  const list = document.createElement("div");
+  list.className = "session-context-menu unread-hosts";
+  list.tabIndex = -1;
+  list.setAttribute("role", "dialog");
+  list.setAttribute("aria-label", "Hosts not read");
+  const draw = () => {
+    list.innerHTML = (cause ? `<p>${escapeHtml(UNREAD_CAUSES[cause])}</p>` : "")
+      + `<ul>${hosts.map(({ host, connections, last_at: last, reason }) => `<li><div><span title="${escapeHtml(host)}">${escapeHtml(host)}</span>`
+        + `<small>${escapeHtml(UNREAD_REASONS[reason])} · ${connections.toLocaleString()} connection${connections === 1 ? "" : "s"} · ${formatTimestamp(last)}</small></div>`
+        + `<button class="secondary-action" type="button" data-host="${escapeHtml(host)}" aria-label="Pass through ${escapeHtml(host)}">Pass through</button></li>`).join("")}</ul>`;
+  };
+  draw();
+  placeMenuAt(anchor, list);
+  // Not on a button: Enter pressed twice would pass a host through.
+  list.focus();
+  list.addEventListener("click", async (event) => {
+    event.stopPropagation();
+    const button = event.target.closest("button[data-host]");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await passHostThrough(sessionId, button.dataset.host);
+      hosts = hosts.filter(({ host }) => host !== button.dataset.host);
+      if (hosts.length) {
+        draw();
+        list.focus();
+      } else {
+        closeSessionContextMenu();
+        els.historyMeta.focus();
+      }
+    } catch (error) {
+      console.error(error);
+      showToast(error?.message || "Failed to pass the host through.", "error");
+      button.disabled = false;
+    }
+  });
+  list.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeSessionContextMenu();
+    anchor.focus();
+  });
+}
+
+async function passHostThrough(sessionId, host) {
+  // The write replaces the list, and sniper-cli may have added to it since this
+  // window read it.
+  const response = await fetch(sessionQueryPath("/api/runtime", sessionId));
+  await requireOkResponse(response, "Failed to load runtime settings.");
+  const { passthrough_hosts: passed } = await response.json();
+  const saved = await postRuntimeSettings("/api/runtime", {
+    session_id: sessionId,
+    expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
+    passthrough_hosts: [...(passed || []), host],
+  });
+  await requireOkResponse(saved, "Failed to pass the host through.");
+  const runtime = await saved.json();
+  if (sessionId !== currentSessionId()) return;
+  state.runtime = runtime;
+  renderProxySettings();
+  await loadUnreadHosts();
 }
 
 function renderHistory(options = {}) {
