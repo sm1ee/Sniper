@@ -31,6 +31,8 @@ pub enum Brings {
     Loads,
     /// The end of the tab.
     Closes,
+    /// The window that asks for a file.
+    File,
 }
 
 #[derive(Default)]
@@ -384,6 +386,7 @@ impl Browser {
                         self.tabs.retain(|(id, _)| id != tab);
                         None
                     }
+                    Some(Brings::File) => event("Page.fileChooserOpened", json!({})),
                     Some(Brings::Name(name)) => {
                         self.nodes[1]["name"]["value"] = json!(name);
                         None

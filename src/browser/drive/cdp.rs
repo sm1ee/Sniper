@@ -18,7 +18,7 @@ use tokio_tungstenite::{
 
 use super::{
     dialog_note, leads_away, may_read, origin, tree, went_on, Drive, Outcome, Page, Round, Step,
-    Tab, CHANGED, IN_A_FRAME, NOT_READ, NOT_THEIRS, NO_TAB, SLOW,
+    Tab, A_FILE, CHANGED, IN_A_FRAME, NOT_READ, NOT_THEIRS, NO_TAB, SLOW,
 };
 
 /// How long the page has for one call.
@@ -174,6 +174,7 @@ impl Browser {
             acted: false,
             own: false,
             asks: false,
+            wants_file: false,
             notes: Vec::new(),
             loading: HashSet::new(),
             opened_tab: false,
@@ -195,6 +196,8 @@ struct Wire {
     own: bool,
     /// Whether a dialog is open that is left to the person.
     asks: bool,
+    /// Whether the page has asked for a file.
+    wants_file: bool,
     /// What its dialogs said.
     notes: Vec<String>,
     /// Requests that began since the step and are not answered yet.
@@ -253,6 +256,7 @@ impl Wire {
             match message["method"].as_str() {
                 Some("Page.javascriptDialogOpening") => self.dialog(params).await?,
                 Some("Page.windowOpen") => self.opened_tab = true,
+                Some("Page.fileChooserOpened") => self.wants_file = true,
                 Some("Network.requestWillBeSent") => match params["type"].as_str() {
                     // The page is left, and what it asked for with it. The end of a
                     // frame's own request may be told to that frame alone.
@@ -799,7 +803,10 @@ impl Driver<'_> {
                 }
                 // A page in a window behind others is told nothing of its focus.
                 let on = json!({ "enabled": true });
-                wire.call("Emulation.setFocusEmulationEnabled", on).await?;
+                wire.call("Emulation.setFocusEmulationEnabled", on.clone())
+                    .await?;
+                // The window that asks for a file would stay open on the screen.
+                wire.call("Page.setInterceptFileChooserDialog", on).await?;
             }
             self.wire = Some(wire);
         }
@@ -881,6 +888,9 @@ impl Driver<'_> {
     async fn follow(&mut self) -> Result<(), String> {
         let wire = self.wire().await?;
         quiet(wire).await?;
+        if std::mem::take(&mut wire.wants_file) {
+            return Err(A_FILE.to_string());
+        }
         if !std::mem::take(&mut wire.opened_tab) {
             return Ok(());
         }
@@ -1889,6 +1899,20 @@ mod tests {
             let outcome = round(&shop, &mut drive, &[press("Enter", None)]).await;
             assert_eq!(outcome.unwrap().done, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_the_persons_to_choose() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        let on = "Page.setInterceptFileChooserDialog";
+        // A page that is only read keeps its windows.
+        assert!(shop.asked(on).is_empty());
+        shop.with(|browser| browser.click = Some(Brings::File));
+        let twice = [click(false), click(false)];
+        let outcome = round(&shop, &mut drive, &twice).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed.as_deref()), (0, Some(A_FILE)));
+        assert_eq!(shop.asked(on), [json!({ "enabled": true })]);
     }
 
     #[tokio::test]

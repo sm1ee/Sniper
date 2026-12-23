@@ -696,6 +696,7 @@ const SLOW: &str = "The page did not answer in time. If a dialog is open in it, 
                     close it.";
 const NOT_READ: &str = "This page is not read, so no text in it is waited for.";
 const NOT_THEIRS: &str = "This tab is the person's, so it stays open.";
+const A_FILE: &str = "The page asks for a file, which only the person can choose.";
 
 /// What is told of a dialog that a step brought up.
 fn dialog_note(kind: &str, said: &str, ok: bool) -> String {
