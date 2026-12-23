@@ -1,7 +1,9 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     error::Error as StdError,
     fmt,
+    ops::Range,
     sync::{Arc, LazyLock, Weak},
 };
 
@@ -14,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     event_log::{count_of, EventLevel, EventLogEntry},
-    model::{EditableRequest, RequestTargetOverride},
+    model::{percent_encode, BodyEncoding, EditableRequest, RequestTargetOverride},
     proxy,
     session::SessionContext,
     state::AppState,
@@ -418,12 +420,103 @@ fn sanitize_sequence_step_result(mut result: StepResult) -> Option<StepResult> {
     Some(result)
 }
 
+/// What a `{{variable}}` stands in, which decides how its value is written.
+#[derive(Clone, Copy)]
+enum Place {
+    /// The host, a header, or a body that is no form and no JSON.
+    AsItIs,
+    Target,
+    Form,
+    Json,
+}
+
+impl Place {
+    fn of_body(request: &EditableRequest) -> Self {
+        let json_type = || {
+            request
+                .content_type()
+                .is_some_and(|it| it.to_ascii_lowercase().contains("json"))
+        };
+        if request.body_encoding == BodyEncoding::Base64 {
+            Self::AsItIs
+        } else if request.has_form_body() {
+            Self::Form
+        } else if request.body_begins_as_json() || json_type() {
+            Self::Json
+        } else {
+            Self::AsItIs
+        }
+    }
+}
+
+/// Reads what is written of a request so far, to know if the next value is one
+/// of `name=value`, or the text of a JSON string. What stands for a whole link,
+/// a query or a JSON value is neither, and keeps its form.
+struct PlaceReader {
+    place: Place,
+    in_query: bool,
+    in_value: bool,
+    escaped: bool,
+}
+
+impl PlaceReader {
+    fn new(place: Place) -> Self {
+        Self {
+            place,
+            in_query: matches!(place, Place::Form),
+            in_value: false,
+            escaped: false,
+        }
+    }
+
+    fn read(&mut self, text: &str) {
+        for byte in text.bytes() {
+            match (self.place, byte) {
+                (Place::AsItIs, _) => return,
+                (Place::Json, _) if self.escaped => self.escaped = false,
+                (Place::Json, b'\\') => self.escaped = self.in_value,
+                (Place::Json, b'"') => self.in_value = !self.in_value,
+                (Place::Json, _) => {}
+                (_, b'?') if !self.in_query => self.in_query = true,
+                (_, b'=') => self.in_value = self.in_query,
+                (_, b'&') => self.in_value = false,
+                _ => {}
+            }
+        }
+    }
+
+    fn write<'a>(&self, value: &'a str, url_encoded: bool) -> Cow<'a, str> {
+        match self.place {
+            Place::Json if self.in_value => {
+                let quoted = serde_json::Value::from(value).to_string();
+                quoted[1..quoted.len() - 1].to_string().into()
+            }
+            Place::Target | Place::Form if self.in_value && !url_encoded => {
+                percent_encode(value, |byte| {
+                    byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
+                })
+                .into()
+            }
+            // What a request line cannot carry.
+            Place::Target => {
+                percent_encode(value, |byte| byte.is_ascii_graphic() && byte != b'#').into()
+            }
+            _ => value.into(),
+        }
+    }
+}
+
+/// `url_encoded` names the variables that were percent-encoded where they were
+/// taken.
 fn substitute_variables_bounded(
     text: &str,
+    place: Place,
     variables: &HashMap<String, String>,
+    url_encoded: &HashSet<String>,
     remaining: &mut usize,
 ) -> Result<String> {
     let mut output = String::with_capacity(text.len().min(*remaining));
+    let mut reader = PlaceReader::new(place);
     let mut last_end = 0usize;
     for captures in SEQUENCE_VARIABLE_REGEX.captures_iter(text) {
         let whole = captures.get(0).expect("full regex match");
@@ -435,18 +528,21 @@ fn substitute_variables_bounded(
         }
         *remaining -= literal.len();
         output.push_str(literal);
+        reader.read(literal);
 
-        let replacement = variables
-            .get(captures[1].trim())
-            .map(String::as_str)
-            .unwrap_or(whole.as_str());
+        let name = captures[1].trim();
+        let replacement = match variables.get(name) {
+            Some(value) => reader.write(value, url_encoded.contains(name)),
+            None => whole.as_str().into(),
+        };
         if replacement.len() > *remaining {
             anyhow::bail!(
                 "expanded request exceeds the {MAX_SEQUENCE_EXPANDED_REQUEST_BYTES} byte limit"
             );
         }
         *remaining -= replacement.len();
-        output.push_str(replacement);
+        output.push_str(&replacement);
+        reader.read(&replacement);
         last_end = whole.end();
     }
     let tail = &text[last_end..];
@@ -463,13 +559,15 @@ fn substitute_variables_bounded(
 #[cfg(test)]
 fn substitute_variables(text: &str, variables: &HashMap<String, String>) -> String {
     let mut remaining = MAX_SEQUENCE_EXPANDED_REQUEST_BYTES;
-    substitute_variables_bounded(text, variables, &mut remaining)
+    let none = HashSet::new();
+    substitute_variables_bounded(text, Place::AsItIs, variables, &none, &mut remaining)
         .expect("test substitution within budget")
 }
 
 fn apply_variables_to_request(
     request: &EditableRequest,
     variables: &HashMap<String, String>,
+    url_encoded: &HashSet<String>,
 ) -> Result<EditableRequest> {
     // Bound expansion while building strings so repeated large placeholders
     // cannot OOM before `validate_sequence_expanded_request_budget` runs.
@@ -500,16 +598,19 @@ fn apply_variables_to_request(
     }
     remaining -= fixed;
 
-    let host = substitute_variables_bounded(&request.host, variables, &mut remaining)?;
-    let path = substitute_variables_bounded(&request.path, variables, &mut remaining)?;
+    let mut fill = |text: &str, place: Place| {
+        substitute_variables_bounded(text, place, variables, url_encoded, &mut remaining)
+    };
+    let host = fill(&request.host, Place::AsItIs)?;
+    let path = fill(&request.path, Place::Target)?;
     let mut headers = Vec::with_capacity(request.headers.len());
     for h in &request.headers {
         headers.push(crate::model::HeaderRecord {
             name: h.name.clone(),
-            value: substitute_variables_bounded(&h.value, variables, &mut remaining)?,
+            value: fill(&h.value, Place::AsItIs)?,
         });
     }
-    let body = substitute_variables_bounded(&request.body, variables, &mut remaining)?;
+    let body = fill(&request.body, Place::of_body(request))?;
 
     let mut applied = EditableRequest {
         scheme: request.scheme.clone(),
@@ -589,11 +690,62 @@ fn validate_sequence_variable_budget(
     Ok(())
 }
 
-fn extract_from_response(
+/// Whether the text around a value shows that it is percent-encoded there: it
+/// is a parameter of a link or a form, such as `/reset?token=a%2Bb`.
+fn is_url_encoded(text: &str, value: Range<usize>) -> bool {
+    let ends = |c: char| c.is_whitespace() || "\"'<>".contains(c);
+    if text[value.clone()].contains(ends) {
+        return false;
+    }
+    let before = &text[text[..value.start].rfind(ends).map_or(0, |at| at + 1)..value.start];
+    match before.rfind(['?', '&', '#']) {
+        Some(at) => before[at + 1..].contains('='),
+        None => before.contains('=') && text[value.end..].starts_with('&'),
+    }
+}
+
+/// Whether a cookie's value is one a server percent-encoded, as many do.
+fn is_url_encoded_cookie(value: &str) -> bool {
+    let mut parts = value.split('%');
+    let plain = |part: &str| !part.contains(|c: char| c.is_whitespace() || "&#\"".contains(c));
+    let is_plain = parts.next().is_some_and(plain);
+    let mut escapes = parts.peekable();
+    is_plain
+        && escapes.peek().is_some()
+        && escapes.all(|part| {
+            plain(part)
+                && part
+                    .get(..2)
+                    .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        })
+}
+
+/// The value again of a JSON string's text, such as `a\/b`. In a page only
+/// what a quoted name stands before is one: `value="C:\temp"` is none.
+fn unescaped_json(text: &str, value: Range<usize>) -> Option<String> {
+    let taken = &text[value.clone()];
+    if !taken.contains('\\') {
+        return None;
+    }
+    let after_name = || {
+        let string = text[..value.start].rfind('"')?;
+        let name = text[..string].trim_end().strip_suffix(':')?;
+        name.trim_end().ends_with('"').then_some(())
+    };
+    if !text.trim_start().starts_with(['{', '[']) {
+        after_name()?;
+    }
+    serde_json::from_str(&format!("\"{taken}\"")).ok()
+}
+
+/// The value each rule takes, by its name. `url_encoded` is told which of them
+/// are percent-encoded.
+fn extract_from_response<'a>(
     rules: &[ExtractionRule],
-    response_body: &str,
-    response_headers: &[crate::model::HeaderRecord],
+    response_body: &'a str,
+    response_headers: &'a [crate::model::HeaderRecord],
     response_preview_truncated: bool,
+    url_encoded: &mut HashSet<String>,
 ) -> Result<HashMap<String, String>> {
     let mut extracted = HashMap::new();
     for rule in rules {
@@ -603,7 +755,7 @@ fn extract_from_response(
                 rule.variable_name
             ));
         }
-        let taken = |pattern: &str, texts: &[&str], from: &str| {
+        let taken = |pattern: &str, texts: &[&'a str], from: &str| {
             let regex = Regex::new(pattern).map_err(|error| {
                 anyhow!(
                     "Extraction {} has invalid regex {pattern}: {error}",
@@ -612,7 +764,7 @@ fn extract_from_response(
             })?;
             texts
                 .iter()
-                .find_map(|text| Some(regex.captures(text)?.get(rule.group)?.as_str().to_string()))
+                .find_map(|text| Some((*text, regex.captures(text)?.get(rule.group)?.range())))
                 .ok_or_else(|| {
                     anyhow!(
                         "Extraction {} did not match response {from}",
@@ -620,10 +772,12 @@ fn extract_from_response(
                     )
                 })
         };
-        let value = match rule.source {
+        let mut is_cookie = false;
+        let (text, range) = match rule.source {
             ExtractionSource::ResponseBody => taken(&rule.pattern, &[response_body], "body")?,
             ExtractionSource::ResponseHeader => {
                 let (name, regex) = header_pattern(&rule.pattern);
+                is_cookie = name.eq_ignore_ascii_case("set-cookie");
                 let values: Vec<_> = response_headers
                     .iter()
                     .filter(|header| header.name.eq_ignore_ascii_case(name))
@@ -636,12 +790,17 @@ fn extract_from_response(
                             rule.variable_name
                         ))
                     }
-                    (Some(value), None) => value.to_string(),
+                    (Some(value), None) => (*value, 0..value.len()),
                     // Each cookie comes in a Set-Cookie header of its own.
                     (_, Some(regex)) => taken(regex, &values, &format!("header {name}"))?,
                 }
             }
         };
+        let value = match rule.source {
+            ExtractionSource::ResponseBody => unescaped_json(text, range.clone()),
+            ExtractionSource::ResponseHeader => None,
+        }
+        .unwrap_or_else(|| text[range.clone()].to_string());
 
         if value.is_empty() {
             return Err(anyhow!(
@@ -649,7 +808,13 @@ fn extract_from_response(
                 rule.variable_name
             ));
         }
-        extracted.insert(rule.variable_name.trim().to_string(), value);
+        let name = rule.variable_name.trim().to_string();
+        if is_url_encoded(text, range) || is_cookie && is_url_encoded_cookie(&value) {
+            url_encoded.insert(name.clone());
+        } else {
+            url_encoded.remove(&name);
+        }
+        extracted.insert(name, value);
     }
     Ok(extracted)
 }
@@ -724,6 +889,7 @@ pub async fn run_sequence(
 
     let started_at = Utc::now();
     let mut variables: HashMap<String, String> = HashMap::new();
+    let mut url_encoded = HashSet::new();
     let mut step_results = Vec::with_capacity(definition.steps.len());
     let mut failed = false;
 
@@ -764,7 +930,7 @@ pub async fn run_sequence(
             failed = true;
             break;
         }
-        let request = match apply_variables_to_request(&step.request, &variables) {
+        let request = match apply_variables_to_request(&step.request, &variables, &url_encoded) {
             Ok(request) => request,
             Err(error) => {
                 let message = format!("Sequence step {} {error}", step.label);
@@ -866,6 +1032,7 @@ pub async fn run_sequence(
                     &response_body,
                     &response_headers,
                     response_preview_truncated,
+                    &mut url_encoded,
                 ) {
                     Ok(extracted) => {
                         if let Err(error) =
@@ -1216,7 +1383,7 @@ mod tests {
             "x".repeat((MAX_SEQUENCE_EXPANDED_REQUEST_BYTES / 2) + 1),
         )]);
 
-        let error = apply_variables_to_request(&request, &variables)
+        let error = apply_variables_to_request(&request, &variables, &HashSet::new())
             .and_then(|applied| validate_sequence_expanded_request_budget("send", &applied))
             .unwrap_err();
 
@@ -1240,7 +1407,7 @@ mod tests {
             "big".to_string(),
             "a".repeat(MAX_SEQUENCE_EXPANDED_REQUEST_BYTES / 2),
         )]);
-        let error = apply_variables_to_request(&request, &variables)
+        let error = apply_variables_to_request(&request, &variables, &HashSet::new())
             .expect_err("bounded substitution must fail as soon as budget is exceeded");
         assert!(error.to_string().contains("expanded request"));
     }
@@ -1276,7 +1443,7 @@ mod tests {
         };
         let variables = HashMap::from([("host".to_string(), "new.example".to_string())]);
 
-        let applied = apply_variables_to_request(&request, &variables).unwrap();
+        let applied = apply_variables_to_request(&request, &variables, &HashSet::new()).unwrap();
 
         assert_eq!(applied.host, "new.example");
         assert_eq!(
@@ -1297,6 +1464,177 @@ mod tests {
         assert_eq!(substituted, "Bearer {{secret}} / leaked");
     }
 
+    /// The request a later step sends with the `{{v}}` that `pattern` took out
+    /// of a response with these headers and this body.
+    fn sent_with(
+        pattern: &str,
+        response_headers: &[HeaderRecord],
+        response_body: &str,
+        path: &str,
+        content_type: &str,
+        body: &str,
+    ) -> EditableRequest {
+        let rule = ExtractionRule {
+            variable_name: "v".to_string(),
+            source: match pattern.starts_with("set-cookie:") || pattern.starts_with("location:") {
+                true => ExtractionSource::ResponseHeader,
+                false => ExtractionSource::ResponseBody,
+            },
+            pattern: pattern.to_string(),
+            group: 1,
+        };
+        let mut url_encoded = HashSet::new();
+        let variables = extract_from_response(
+            &[rule],
+            response_body,
+            response_headers,
+            false,
+            &mut url_encoded,
+        )
+        .unwrap();
+        let header = |name: &str, value: &str| HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let request = EditableRequest {
+            scheme: "http".to_string(),
+            host: "example.com".to_string(),
+            method: "POST".to_string(),
+            path: path.to_string(),
+            headers: vec![
+                header("Content-Type", content_type),
+                header("X-Token", "{{v}}"),
+            ],
+            body: body.to_string(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        };
+        let sent = apply_variables_to_request(&request, &variables, &url_encoded).unwrap();
+        crate::api::validate_runnable_editable_request(&sent).unwrap();
+        sent
+    }
+
+    const FORM: &str = "application/x-www-form-urlencoded; charset=UTF-8";
+
+    #[test]
+    fn a_value_goes_into_a_request_in_the_form_of_its_place() {
+        let hidden = r#"value="([^"]+)""#;
+        let page = r#"<input name="token" value="Zk+9/aB+c1d==">"#;
+        let sent = |path: &str, content_type: &str, body: &str| {
+            sent_with(hidden, &[], page, path, content_type, body)
+        };
+        let form = sent(
+            "/edit?a=1&token={{v}}&b=2",
+            FORM,
+            "token={{v}}&mail=a&back={{v}}",
+        );
+        assert_eq!(
+            form.body,
+            "token=Zk%2B9%2FaB%2Bc1d%3D%3D&mail=a&back=Zk%2B9%2FaB%2Bc1d%3D%3D"
+        );
+        assert_eq!(form.path, "/edit?a=1&token=Zk%2B9%2FaB%2Bc1d%3D%3D&b=2");
+        assert_eq!(form.headers[1].value, "Zk+9/aB+c1d==");
+        // A body that is no form, and JSON that has nothing to escape.
+        assert_eq!(sent("/", "text/plain", "t={{v}}").body, "t=Zk+9/aB+c1d==");
+        assert_eq!(
+            sent("/", "application/json", r#"{"t":"{{v}}"}"#).body,
+            r#"{"t":"Zk+9/aB+c1d=="}"#
+        );
+
+        // What cannot stand in a URL, a form or a JSON string as it is.
+        let odd = r#"value=<a "b" \ 100% &한>"#;
+        let sent = |path: &str, content_type: &str, body: &str| {
+            sent_with("value=<([^>]+)>", &[], odd, path, content_type, body)
+        };
+        let encoded = "a%20%22b%22%20%5C%20100%25%20%26%ED%95%9C";
+        assert_eq!(
+            sent("/a?q={{v}}", FORM, "q={{v}}").body,
+            format!("q={encoded}")
+        );
+        assert_eq!(sent("/a?q={{v}}", "", "").path, format!("/a?q={encoded}"));
+        // In JSON: a string's text inside quotes, and outside them as it is.
+        for content_type in ["application/json", "application/vnd.api+json", FORM, ""] {
+            assert_eq!(
+                sent("/", content_type, r#"{"a\"":"x {{v}}","b":{{v}}}"#).body,
+                r#"{"a\"":"x a \"b\" \\ 100% &한","b":a "b" \ 100% &한}"#,
+                "{content_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_a_part_of_an_address_or_a_form_stays_one() {
+        // A link's end in the path, a whole query, a whole body.
+        let page = r#"<a href="/orders?id=5&amp;t=a%2Fb">next</a><i>x=1&y=a b</i>"#;
+        let link = sent_with(r#"href="/([^"]+)""#, &[], page, "/{{v}}", "", "");
+        assert_eq!(link.path, "/orders?id=5&amp;t=a%2Fb");
+        let pairs = sent_with("<i>([^<]+)", &[], page, "/a?{{v}}", FORM, "{{v}}");
+        assert_eq!(pairs.path, "/a?x=1&y=a%20b");
+        assert_eq!(pairs.body, "x=1&y=a b");
+    }
+
+    #[test]
+    fn a_value_that_was_encoded_where_it_was_taken_is_not_encoded_again() {
+        let header = |name: &str, value: &str| HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let headers = [
+            header("Location", "https://example.com/cb?state=1&code=4%2F0Ab%3D"),
+            header("Set-Cookie", "XSRF-TOKEN=eyJ%2Bx%3D; Path=/"),
+            header("Set-Cookie", "raw=Zk+9/aB==; Path=/"),
+        ];
+        let body = |pattern: &str, response: &str| {
+            sent_with(pattern, &headers, response, "/?v={{v}}", FORM, "v={{v}}")
+        };
+        for (pattern, response, expected) in [
+            ("location: code=([^&]+)", "", "4%2F0Ab%3D"),
+            ("set-cookie: XSRF-TOKEN=([^;]+)", "", "eyJ%2Bx%3D"),
+            // A cookie's value without an escape is that value.
+            ("set-cookie: raw=([^;]+)", "", "Zk%2B9%2FaB%3D%3D"),
+            // In a link, in one of a JSON text, and in a form.
+            (
+                "token=([^\"&]+)",
+                r#"<a href="/x?a=1&amp;token=a%2Bb+c">"#,
+                "a%2Bb+c",
+            ),
+            (
+                "code=([^\"]+)",
+                r#"{"next":"https:\/\/example.com\/cb?code=a%2Bb"}"#,
+                "a%2Bb",
+            ),
+            (
+                "access_token=([^&]+)",
+                "access_token=a%2Bb&scope=all",
+                "a%2Bb",
+            ),
+            // A field that holds an escape: a browser encodes it again.
+            ("value=\"([^\"]+)", r#"<input value="a%2Bb">"#, "a%252Bb"),
+        ] {
+            let sent = body(pattern, response);
+            assert_eq!(sent.body, format!("v={expected}"), "{pattern}");
+            assert_eq!(sent.path, format!("/?v={expected}"), "{pattern}");
+        }
+
+        // What JSON escapes is the value again, wherever it goes.
+        let taken = |content_type: &str, body: &str| {
+            sent_with(
+                r#""t":"((?:[^"\\]|\\.)+)""#,
+                &[],
+                r#"{"t":"a\/b\"c\u002b"}"#,
+                "/",
+                content_type,
+                body,
+            )
+        };
+        assert_eq!(taken(FORM, "t={{v}}").body, "t=a%2Fb%22c%2B");
+        assert_eq!(taken(FORM, "").headers[1].value, r#"a/b"c+"#);
+        assert_eq!(
+            taken("application/json", r#"{"t":"{{v}}"}"#).body,
+            r#"{"t":"a/b\"c+"}"#
+        );
+    }
+
     #[test]
     fn spaces_around_a_variable_name_do_not_count() {
         let rule = ExtractionRule {
@@ -1305,7 +1643,8 @@ mod tests {
             pattern: "token=(.+)".to_string(),
             group: 1,
         };
-        let variables = extract_from_response(&[rule], "token=abc", &[], false).unwrap();
+        let variables =
+            extract_from_response(&[rule], "token=abc", &[], false, &mut HashSet::new()).unwrap();
         assert_eq!(
             substitute_variables("{{token}} {{ token }} {{7*7}}", &variables),
             "abc abc {{7*7}}"
@@ -1329,7 +1668,7 @@ mod tests {
         };
         let variables = HashMap::from([("token".to_string(), "abcd".to_string())]);
 
-        let applied = apply_variables_to_request(&request, &variables).unwrap();
+        let applied = apply_variables_to_request(&request, &variables, &HashSet::new()).unwrap();
 
         assert_eq!(applied.body, "q=abcd");
         assert_eq!(
@@ -1453,10 +1792,12 @@ mod tests {
             group: 1,
         }];
 
-        let extracted = extract_from_response(&rules, "csrf=abc", &[], false).unwrap();
+        let extracted =
+            extract_from_response(&rules, "csrf=abc", &[], false, &mut HashSet::new()).unwrap();
         assert_eq!(extracted.get("token").map(String::as_str), Some("abc"));
 
-        let error = extract_from_response(&rules, "no token here", &[], false).unwrap_err();
+        let error = extract_from_response(&rules, "no token here", &[], false, &mut HashSet::new())
+            .unwrap_err();
         assert!(error.to_string().contains("did not match response body"));
     }
 
@@ -1469,7 +1810,8 @@ mod tests {
             group: 1,
         }];
 
-        let error = extract_from_response(&rules, "csrf=abc", &[], true).unwrap_err();
+        let error =
+            extract_from_response(&rules, "csrf=abc", &[], true, &mut HashSet::new()).unwrap_err();
 
         assert!(error.to_string().contains("response preview is truncated"));
     }
@@ -1487,10 +1829,11 @@ mod tests {
             value: "abc".to_string(),
         }];
 
-        let extracted = extract_from_response(&rules, "", &headers, false).unwrap();
+        let extracted =
+            extract_from_response(&rules, "", &headers, false, &mut HashSet::new()).unwrap();
         assert_eq!(extracted.get("session").map(String::as_str), Some("abc"));
 
-        let error = extract_from_response(&rules, "", &[], false).unwrap_err();
+        let error = extract_from_response(&rules, "", &[], false, &mut HashSet::new()).unwrap_err();
         assert!(error.to_string().contains("could not find response header"));
     }
 
@@ -1510,11 +1853,13 @@ mod tests {
             cookie("theme=dark; Path=/"),
             cookie("sid=abc; HttpOnly; Path=/"),
         ];
-        let extracted = extract_from_response(&rules, "", &headers, false).unwrap();
+        let extracted =
+            extract_from_response(&rules, "", &headers, false, &mut HashSet::new()).unwrap();
         assert_eq!(extracted["sid"], "abc");
 
         rules[0].pattern = "set-cookie: token=([^;]+)".to_string();
-        let error = extract_from_response(&rules, "", &headers, false).unwrap_err();
+        let error =
+            extract_from_response(&rules, "", &headers, false, &mut HashSet::new()).unwrap_err();
         assert!(error.to_string().contains("did not match"), "{error}");
         // What the header holds stays out of the error, which the log keeps.
         assert!(!error.to_string().contains("abc"), "{error}");

@@ -312,7 +312,7 @@ pub(super) fn tool_list() -> Vec<Value> {
                                     "additionalProperties": false,
                                     "required": ["name"],
                                     "properties": {
-                                        "name": text("Later steps write it as {{name}}."),
+                                        "name": text("Later steps write it as {{name}}. It goes in as its place needs it: percent-encoded in a URL or a form, escaped in a JSON string."),
                                         "header": text("The response header to take it from. The name alone takes the whole value, and a regex after it takes its first group: Set-Cookie: sid=([^;]+)."),
                                         "body": text("Or a regex on the body. Its first group is the value."),
                                     },

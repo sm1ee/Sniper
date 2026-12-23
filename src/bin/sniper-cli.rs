@@ -4784,7 +4784,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.intercept_rule.delete", "capture intercept-rule delete --id <uuid>", "Delete an intercept rule.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("sequence.list", "sequence list", "List saved sequences.", Read, false, &[], vec![json!({})]);
         ("sequence.get", "sequence get --id <uuid>", "Get one saved sequence.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
-        ("sequence.create", "sequence create", "Create a saved sequence.", Write, false, &[], vec![json!({"file":"sequence.json"})]);
+        ("sequence.create", "sequence create", "Create a saved sequence. A {{variable}} goes in as its place needs it: percent-encoded in a URL or a form, escaped in a JSON string.", Write, false, &[], vec![json!({"file":"sequence.json"})]);
         ("sequence.run", "sequence run --id <uuid>", "Run a saved sequence, sending HTTP requests.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("sequence.run_get", "sequence run-get --id <uuid>", "Get one sequence run result.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("sequence.delete", "sequence delete --id <uuid>", "Delete a saved sequence.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);

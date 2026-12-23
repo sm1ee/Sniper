@@ -211,6 +211,24 @@ impl EditableRequest {
             .map(|header| header.value.clone())
     }
 
+    /// Whether the body is a form's `name=value` pairs. `curl -d` gives any body
+    /// a form's type, and JSON is what it is given then as often.
+    pub(crate) fn has_form_body(&self) -> bool {
+        self.content_type().is_some_and(|content_type| {
+            let media = content_type.split(';').next().unwrap_or_default();
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        }) && !self.body_begins_as_json()
+    }
+
+    /// `{{name}}` is a variable of a Sequence.
+    pub(crate) fn body_begins_as_json(&self) -> bool {
+        let body = self.body_bytes();
+        let body = body.trim_ascii_start();
+        body.starts_with(b"[") || body.starts_with(b"{") && !body.starts_with(b"{{")
+    }
+
     pub fn normalize_content_length(&mut self) {
         if !self
             .headers
@@ -224,6 +242,19 @@ impl EditableRequest {
         };
         normalize_content_length_records(&mut self.headers, body.len());
     }
+}
+
+/// `text` with `%XX` for each byte that `keep` does not take.
+pub(crate) fn percent_encode(text: &str, keep: impl Fn(u8) -> bool) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii() && keep(byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn normalize_content_length_records(headers: &mut Vec<HeaderRecord>, body_len: usize) {
