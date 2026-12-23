@@ -9852,13 +9852,20 @@ function flushTransactionDeltas() {
     }
   }
   if (!_pendingTransactionSummaries.length) return;
-  // A page being read was asked for by the rows listed now. Rows added or let go
-  // before it arrives would leave a gap beside it.
-  if (_historyFullLoadInFlight || state.historyPaging?.loading) {
+  if (_historyFullLoadInFlight) {
     scheduleTransactionDeltaFlush();
     return;
   }
-  const pending = _pendingTransactionSummaries.splice(0);
+  let pending = _pendingTransactionSummaries.splice(0);
+  // A page being read was asked for by the rows listed now, and one added before
+  // it arrives would leave a gap beside it. A listed row that changes does not
+  // wait: when it no longer matches, the page is read again.
+  if (state.historyPaging?.loading) {
+    _pendingTransactionSummaries.push(...pending.filter(({ summary }) => !getHistoryItem(summary?.id)));
+    pending = pending.filter(({ summary }) => getHistoryItem(summary?.id));
+    if (_pendingTransactionSummaries.length) scheduleTransactionDeltaFlush();
+    if (!pending.length) return;
+  }
   if (!isHttpHistoryVisible()) {
     state.historyDirty = true;
     return;
