@@ -1229,9 +1229,10 @@ async fn crawl(
                 .push("Crawler request budget reached.".into());
             break;
         }
-        // What earlier sources added counts, but the target itself is read.
+        // What earlier sources added counts, but the target itself is read,
+        // wherever its redirects lead: they are the first ones asked for.
         if request.max_endpoints != 0
-            && report.requests > 0
+            && report.requests > redirects
             && added_by(&session.recon.snapshot.lock().unwrap(), id) >= request.max_endpoints
         {
             report.truncated = true;
@@ -2936,22 +2937,38 @@ mod tests {
                 Ok(page) if page < 3 => format!("<a href='/{}'>next</a>", page + 1),
                 _ => String::new(),
             };
-            ([(axum::http::header::CONTENT_TYPE, "text/html")], body)
+            let status = match uri.path() {
+                "/start" => axum::http::StatusCode::FOUND,
+                _ => axum::http::StatusCode::OK,
+            };
+            let headers = [
+                (axum::http::header::CONTENT_TYPE, "text/html"),
+                (axum::http::header::LOCATION, "/0"),
+            ];
+            (status, headers, body)
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
         // The site has six: its four pages, robots.txt and sitemap.xml.
         // What an earlier source found counts, but the target itself is read.
-        for (found, budget, requests, partial) in
-            [(0, 4, 3, true), (0, 7, 6, false), (4, 4, 1, true)]
-        {
+        // So is the page that the target leads to.
+        for (target, found, budget, requests, partial) in [
+            ("0", 0, 4, 3, true),
+            ("0", 0, 7, 6, false),
+            ("0", 4, 4, 1, true),
+            ("start", 4, 4, 2, true),
+        ] {
             let dir = std::env::temp_dir().join(format!("sniper-recon-budget-{}", Uuid::new_v4()));
             let (_, session) =
                 crate::session::SessionRegistry::load_or_create(&dir, 32, 32).unwrap();
             let request: StartRecon = serde_json::from_value(serde_json::json!({
-                "session_id": session.id(), "target_url": format!("http://{address}/0"),
+                "session_id": session.id(), "target_url": format!("http://{address}/{target}"),
                 "sources": ["wayback", "crawler"], "max_endpoints": budget,
                 "history_acknowledged": true
             }))
