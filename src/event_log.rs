@@ -72,8 +72,8 @@ impl EventLogStore {
             captured_at: Utc::now(),
             level,
             source: source.into(),
-            title: title.into(),
-            message: message.into(),
+            title: without_queries(&title.into()),
+            message: without_queries(&message.into()),
         };
 
         let mut entries = self.entries.write().await;
@@ -140,6 +140,31 @@ impl EventLogStore {
     }
 }
 
+/// A line with the query and the fragment of each URL left out: they can carry
+/// a token, and an error of the HTTP client quotes the URL it was for.
+fn without_queries(line: &str) -> String {
+    let words = line.split_inclusive(|end: char| end.is_whitespace() || "\"<>".contains(end));
+    let mut kept = String::with_capacity(line.len());
+    for word in words {
+        // A question in a text has neither a path before it nor a value.
+        let query = word.match_indices(['?', '#']).find(|(at, mark)| {
+            word[*at..].contains('=') || *mark == "?" && word[..*at].contains('/')
+        });
+        let Some((at, _)) = query else {
+            kept += word;
+            continue;
+        };
+        let end = |letter: char| letter.is_whitespace() || "\"'<>()[]{}.,:;".contains(letter);
+        let query = word[at + 1..].trim_end_matches(end);
+        kept += &word[..=at];
+        if !query.is_empty() {
+            kept.push('…');
+        }
+        kept += &word[at + 1 + query.len()..];
+    }
+    kept
+}
+
 /// "1 request", "3 requests": a count as a message says it.
 pub(crate) fn count_of(count: usize, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
@@ -154,6 +179,41 @@ mod tests {
         assert_eq!(count_of(0, "rule"), "0 rules");
         assert_eq!(count_of(1, "request"), "1 request");
         assert_eq!(count_of(2, "request"), "2 requests");
+    }
+
+    // A line said `GET example.com/cb?code=…` with the code, and an error of the
+    // client quotes the whole URL it could not reach.
+    #[tokio::test]
+    async fn a_line_has_no_query_of_a_url() {
+        let store = EventLogStore::new(100);
+        for (line, kept) in [
+            (
+                "GET example.com/cb?code=abc&state=1 from 127.0.0.1:9",
+                "GET example.com/cb?… from 127.0.0.1:9",
+            ),
+            (
+                "error sending request for url (https://example.com/a/b?access_token=abc): client error",
+                "error sending request for url (https://example.com/a/b?…): client error",
+            ),
+            (
+                r#"no answer: {"url":"/a?sig=abc","status":500}"#,
+                r#"no answer: {"url":"/a?…","status":500}"#,
+            ),
+            (
+                "Went to https://example.com/cb#id_token=abc.def, then 비밀/가?나=다.",
+                "Went to https://example.com/cb#…, then 비밀/가?….",
+            ),
+            ("https://example.com?token=abc", "https://example.com?…"),
+            // Nothing to take away.
+            ("Sent /orders/7 to example.com:443", "Sent /orders/7 to example.com:443"),
+            ("Is it #3 or /a#3? Yes", "Is it #3 or /a#3? Yes"),
+            ("^https?://example\\.com:8443$ is in Scope", "^https?://example\\.com:8443$ is in Scope"),
+            ("two  spaces\n and a line ", "two  spaces\n and a line "),
+        ] {
+            let entry = store.push(EventLevel::Info, "test", line, line).await;
+            assert_eq!(entry.message, kept);
+            assert_eq!(entry.title, kept);
+        }
     }
 
     #[tokio::test]
