@@ -14,7 +14,7 @@ use std::{
 
 use sniper::{
     agent::hidden::{Text, CUT},
-    service_map::ServiceMapSnapshot,
+    service_map::{ServiceMapSnapshot, ServiceOrigin},
     service_map_auth::{mask, signs_in},
 };
 use tokio::{
@@ -155,7 +155,7 @@ fn tool_list() -> Vec<Value> {
             "Requests captured in this session, newest first: number, method, URL, status, type and size.",
             json!({
                 "contains": text("Text to find in URLs, headers and bodies. Shows where it is."),
-                "query": text("Text to find in the method, host, path, status or type."),
+                "query": text("Text to find in the method, host, path, status or type, or the beginning of a URL."),
                 "method": text("Such as POST."),
                 "host": text("Part of the host."),
                 "status": text("Such as 403, 4xx or 200-299."),
@@ -343,6 +343,50 @@ impl HistorySearch {
             ..Default::default()
         }
     }
+
+    /// Reads an address in `host` or `query` as the host and the path that
+    /// History keeps apart. False when there is none.
+    fn read_address(&mut self) -> bool {
+        let mut read = false;
+        if let Some((host, path)) = self.host.as_deref().and_then(address) {
+            self.host = Some(host);
+            self.query = self.query.take().or(path);
+            read = true;
+        }
+        if let Some((host, path)) = self.query.as_deref().and_then(address) {
+            // Another host than the one it names stays what was asked for.
+            if self.host.as_ref().is_none_or(|had| host.contains(had)) {
+                (self.host, self.query) = (Some(host), path);
+                read = true;
+            }
+        }
+        read
+    }
+}
+
+/// The host and the path of a text that begins a URL, such as
+/// `example.com:443/orders`. History names no default port.
+fn address(text: &str) -> Option<(String, Option<String>)> {
+    let text = text.trim().split('#').next().unwrap_or_default();
+    let (scheme, rest) = text.split_once("://").unwrap_or(("", text));
+    let scheme = scheme.to_ascii_lowercase();
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let host = match (scheme.as_str(), authority.rsplit_once(':')) {
+        ("" | "https", Some((host, "443"))) | ("" | "http", Some((host, "80"))) => host,
+        _ => authority,
+    };
+    let host_and_path = host.contains('.') && !path.is_empty();
+    let begins_a_url = match scheme.as_str() {
+        "" => host != authority || host_and_path,
+        scheme => matches!(scheme, "http" | "https"),
+    };
+    (begins_a_url && !host.is_empty()).then(|| {
+        (
+            host.to_string(),
+            Some(path.to_string()).filter(|path| !path.is_empty()),
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -468,7 +512,10 @@ impl Tools {
     async fn history_search(&self, mut search: HistorySearch) -> Result<String> {
         search.contains = search.contains.filter(|value| !value.is_empty());
         search.method = search.method.filter(|method| !method.trim().is_empty());
-        let text = self.search(&search).await?;
+        let (mut text, matched) = self.search(&search).await?;
+        if !matched && search.read_address() {
+            (text, _) = self.search(&search).await?;
+        }
         let step = match &search.contains {
             Some(value) => format!("Searched for “{value}”"),
             None => "Searched History".to_string(),
@@ -477,8 +524,8 @@ impl Tools {
         Ok(text + &self.tunnels_text(&search).await?)
     }
 
-    /// The rows of a search as text.
-    async fn search(&self, search: &HistorySearch) -> Result<String> {
+    /// The rows of a search as text, and whether its filters let any through.
+    async fn search(&self, search: &HistorySearch) -> Result<(String, bool)> {
         let args = search.rows();
         let limit = args.limit.unwrap_or_default();
         let without_tunnels = match &search.method {
@@ -502,19 +549,20 @@ impl Tools {
             };
             let path = history_search_path(Some(self.session), &args);
             let found: Value = self.get(&(path + without_tunnels)).await?;
-            return Ok(matches_text(&found, limit));
+            let matched = found["records_considered"] != 0;
+            return Ok((matches_text(&found, limit), matched));
         }
         let path = history_list_path(Some(self.session), &args)?;
         let rows = page_rows(self.get(&(path + without_tunnels)).await?);
         if rows.is_empty() {
-            return Ok("Nothing in History matches.\n".to_string());
+            return Ok(("Nothing in History matches.\n".to_string(), false));
         }
         let mut text: String = rows.iter().map(row_text).collect();
         if rows.len() == limit {
             let last = rows[limit - 1].sequence;
             text += &format!("There may be more: `before`: {last} goes on.\n");
         }
-        Ok(text)
+        Ok((text, true))
     }
 
     /// What a search says of the CONNECT tunnels it left out, as the History
@@ -722,17 +770,30 @@ impl Tools {
         ))
     }
 
-    async fn service_map(&self, read: ServiceMapRead) -> Result<String> {
+    async fn map(&self, origin: Option<String>) -> Result<ServiceMap> {
         let mut query = vec![("all_rows".to_string(), "true".to_string())];
-        query.extend(
-            read.origin
-                .clone()
-                .map(|origin| ("origin".to_string(), origin)),
-        );
+        query.extend(origin.map(|origin| ("origin".to_string(), origin)));
         let path = format!("/api/target/service-map?{}", encode_query(query));
-        let map: ServiceMap = self
-            .get(&session_query_path(&path, Some(self.session)))
-            .await?;
+        self.get(&session_query_path(&path, Some(self.session)))
+            .await
+    }
+
+    async fn service_map(&self, read: ServiceMapRead) -> Result<String> {
+        let map = match &read.origin {
+            None => self.map(None).await?,
+            Some(asked) => {
+                // The server takes an origin in one spelling, with no default
+                // port.
+                let map = match sniper::service_map::canonical_origin(asked.trim()) {
+                    Some(origin) => Some(self.map(Some(origin)).await?),
+                    None => None,
+                };
+                match map.filter(|map| !map.origins.is_empty()) {
+                    Some(map) => map,
+                    None => bail!(no_origin_text(asked, self.map(None).await?.origins)),
+                }
+            }
+        };
         let runtime: RuntimeSettingsSnapshot = self
             .get(&session_query_path("/api/runtime", Some(self.session)))
             .await?;
@@ -1181,6 +1242,35 @@ fn finding_text(finding: &FindingSummary) -> String {
         finding.host,
         cut(&finding.path, 200)
     )
+}
+
+/// That the Map has no such origin, with the ones it was perhaps meant to be.
+fn no_origin_text(asked: &str, mut origins: Vec<ServiceOrigin>) -> String {
+    let none = format!("There is no origin {asked} in this session.");
+    if origins.is_empty() {
+        return format!("{none} The Map is empty.");
+    }
+    let host = asked.rsplit("://").next().unwrap_or_default().trim();
+    let host = host.split(['/', ':']).next().unwrap_or_default();
+    // Those of the same site first, the shortest name of them before others.
+    origins.sort_by_cached_key(|origin| {
+        let labels = || origin.host.rsplit('.');
+        let same = labels()
+            .zip(host.rsplit('.'))
+            .take_while(|(theirs, ours)| theirs.eq_ignore_ascii_case(ours))
+            .count();
+        (Reverse(same), labels().count())
+    });
+    let near: Vec<_> = origins
+        .iter()
+        .take(10)
+        .map(|origin| origin.origin.as_str())
+        .collect();
+    let more = match origins.len() - near.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    format!("{none} There is {}{more}.", near.join(", "))
 }
 
 /// What the limits of the Map left out of it, in one line.

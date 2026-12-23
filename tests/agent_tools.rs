@@ -775,6 +775,81 @@ async fn a_search_leaves_out_the_tunnels_and_says_how_many() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_finds_its_requests_however_it_is_written() {
+    let fixture = Fixture::start().await;
+    fixture.row("https", "example.com", "/orders/1").await;
+    fixture
+        .row("http", "api.example.net:8080", "/orders/2")
+        .await;
+    let next = "/login?next=https://shop.example.com/";
+    fixture.row("https", "example.org", next).await;
+    fixture.row("", "example.com:443", "").await;
+    let (tools, _messages) = fixture.agent();
+    for (arguments, found) in [
+        (json!({ "query": "example.com:443/orders" }), &["#1 "][..]),
+        (
+            json!({ "query": "https://example.com:443/orders/1" }),
+            &["#1 "],
+        ),
+        (json!({ "query": "https://example.com:443" }), &["#1 "]),
+        (json!({ "host": "example.com:443" }), &["#1 "]),
+        (json!({ "host": "https://example.com/orders" }), &["#1 "]),
+        (json!({ "query": "example.com/orders#top" }), &["#1 "]),
+        (
+            json!({ "host": "example", "query": "https://example.com/orders" }),
+            &["#1 "],
+        ),
+        (
+            json!({ "host": "shop", "query": "https://example.com/orders" }),
+            &[],
+        ),
+        (json!({ "query": "example.net:8080/orders" }), &["#2 "]),
+        (
+            json!({ "query": "example.com:443/orders", "contains": "orders" }),
+            &["#1 "],
+        ),
+        // A URL that is in a path is found there.
+        (json!({ "query": "https://shop.example.com" }), &["#3 "]),
+        (json!({ "query": "example.com:444/orders" }), &[]),
+        (json!({ "query": "text/html" }), &[]),
+    ] {
+        let text = tools.call("history_search", arguments.clone()).await;
+        let text = text.unwrap();
+        for row in ["#1 ", "#2 ", "#3 "] {
+            assert_eq!(
+                text.contains(row),
+                found.contains(&row),
+                "{arguments}: {text}"
+            );
+        }
+    }
+
+    let map = |origin: &str| {
+        let (tools, origin) = (tools.clone(), json!({ "origin": origin }));
+        async move { tools.call("service_map", origin).await }
+    };
+    for origin in [
+        "https://example.com",
+        "https://example.com:443",
+        "https://Example.com/",
+    ] {
+        let read = map(origin).await.unwrap();
+        assert!(read.contains("\nhttps://example.com, "), "{origin}: {read}");
+        assert!(read.contains("/orders/1"), "{origin}: {read}");
+    }
+    for (origin, first) in [
+        ("https://www.example.org", "https://example.org"),
+        ("http://example.com", "https://example.com"),
+        ("api.example.net", "http://api.example.net:8080"),
+    ] {
+        let none = map(origin).await.unwrap_err();
+        let start = format!("There is no origin {origin} in this session. There is {first}, ");
+        assert!(none.starts_with(&start), "{none}");
+        assert!(none.contains("https://example.org"), "{none}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_map_says_what_its_limits_left_out() {
     let fixture = Fixture::start().await;
     for number in 0..502 {
@@ -792,6 +867,9 @@ async fn the_map_says_what_its_limits_left_out() {
     let alone = tools.call("service_map", alone).await.unwrap();
     assert!(alone.contains("/orders"), "{alone}");
     assert!(!alone.contains("left out"), "{alone}");
+    let none = json!({ "origin": "https://example.org" });
+    let none = tools.call("service_map", none).await.unwrap_err();
+    assert!(none.ends_with(".example.com and 490 more."), "{none}");
 
     let fixture = Fixture::start().await;
     for number in 0..501 {
