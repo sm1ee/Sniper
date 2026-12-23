@@ -867,6 +867,7 @@ fn round(
     let mut sends: Vec<Destination> = Vec::new();
     let mut pages = Vec::new();
     let mut left = false;
+    let mut unsaid = false;
     let mut site = None;
     let mut lines = Vec::new();
     let mut last = (String::new(), String::new());
@@ -932,8 +933,13 @@ fn round(
         let what = what.unwrap_or_default();
         let password = marked.as_ref().is_some_and(|marked| marked.password);
         let words = step_words(step, &what, password, longest.saturating_sub(100));
-        if matches!(step, Step::Click { .. }) {
-            goes_to = marked.and_then(|marked| marked.leads_to);
+        if let (Step::Click { .. }, Some(marked)) = (step, marked) {
+            let hides = page.is_some_and(|page| page.hides_links);
+            goes_to = marked.leads_to;
+            if goes_to.is_none() && marked.role == "link" && hides {
+                unsaid = true;
+                goes_to = Some("its address is not shown".to_string());
+            }
         }
         lines.push(cut(
             &match goes_to {
@@ -981,7 +987,7 @@ fn round(
     let mut act = Act::asks(title, button, done).again("the browser");
     // Not through `detail`, which would cut the last line.
     act.detail = lines.join("\n");
-    act.always_asks = opens.is_some();
+    act.always_asks = opens.is_some() || unsaid;
     act.pages = pages;
     Ok(act.sending(sends))
 }
@@ -1891,6 +1897,26 @@ button @25"#,
         let steps = json!([{ "do": "press", "text": "Escape" }, { "do": "tab", "text": "3" }]);
         let act = card(steps, Some(&shop), None).unwrap();
         assert_eq!(act.detail, "Press Escape\nGo to tab 3");
+    }
+
+    #[test]
+    fn a_link_that_does_not_say_where_it_leads_is_asked_about() {
+        let text =
+            "- link \"Pay\" [ref=21]\n- link \"Help\" [ref=22] [url=https://shop.example.com/h]";
+        let mut page = Page::made_up("https://shop.example.com/", text);
+        let click = |page: &Page, target: &str| {
+            let steps = json!([{ "do": "click", "target": target }]);
+            card(steps, Some(page), None).unwrap()
+        };
+        assert!(!click(&page, "@21").always_asks);
+        page.hides_links = true;
+        let act = click(&page, "@21");
+        assert!(act.always_asks);
+        assert_eq!(act.title, "Click “Pay” on shop.example.com?");
+        assert_eq!(act.detail, "Click “Pay” (its address is not shown)");
+        let act = click(&page, "@22");
+        assert!(!act.always_asks);
+        assert_eq!(act.detail, "Click “Help” (https://shop.example.com/h)");
     }
 
     #[test]

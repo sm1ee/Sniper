@@ -270,6 +270,7 @@ fn outcome(answer: Answer, drive: &mut Drive, round: Round<'_>) -> Result<Outcom
                 text: read.text,
                 tabs,
                 document: read.document,
+                hides_links: true,
             })
         }
         None => {

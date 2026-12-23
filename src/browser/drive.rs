@@ -338,6 +338,9 @@ pub struct Page {
     pub tabs: Vec<Tab>,
     /// The document that the marks in `text` count for.
     pub(crate) document: String,
+    /// Whether it can have a link without saying where that leads: the text of
+    /// ego lite is its own.
+    pub(crate) hides_links: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
