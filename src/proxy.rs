@@ -4,10 +4,12 @@ use std::{
     convert::Infallible,
     future::Future,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, LazyLock, Mutex,
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -30,7 +32,7 @@ use http::{
     uri::Authority,
     Method, Request, Response, StatusCode, Uri, Version,
 };
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, ext::ReasonPhrase, server::conn::http1, service::service_fn};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
@@ -5507,7 +5509,10 @@ const BODY_RULES_DID_NOT_RUN_NOTE: &str =
 const CLIENT_LEFT_BEFORE_ANSWER_NOTE: &str =
     "The client's connection ended before the server's answer was read; the request may have reached the server.";
 
-/// What the row of a proxied request is made of before its answer is there.
+const SEND_STOPPED_BEFORE_ANSWER_NOTE: &str =
+    "The send was stopped before the server's answer was read; the request may have reached the server.";
+
+/// What the row of a request is made of before its answer is there.
 #[derive(Clone)]
 struct UnansweredRequest {
     started_at: chrono::DateTime<Utc>,
@@ -5523,10 +5528,11 @@ struct UnansweredRequest {
     color: Option<String>,
 }
 
-/// A proxied request, kept from the moment it is sent until its answer is
-/// read. A row is made of an exchange only when the answer is there. A client
-/// that gives up first takes the request's future with its connection: the
-/// server had the request, perhaps acted on it, and History had no row.
+/// A request, kept from the moment it is sent until its answer is read. A row
+/// is made of an exchange only when the answer is there. A client that gives
+/// up first takes the request's future with its connection: the server had the
+/// request, perhaps acted on it, and History had no row. Cancel in Replay and
+/// a stopped attack drop what they had sent in the same way.
 ///
 /// If the wait never comes back, this stores the request alone, with no
 /// status and a note. A forced switch that cuts the tunnel a request came
@@ -5535,6 +5541,38 @@ struct KeepsUnansweredRequest {
     state: Arc<AppState>,
     session: Arc<SessionContext>,
     request: Option<UnansweredRequest>,
+    /// For a request that Sniper itself sends: whether it went out. The
+    /// operator stops such a send also while it waits for its connection.
+    went_out: Option<Arc<AtomicBool>>,
+}
+
+/// The body of a request that Sniper itself sends. It learns from hyper that
+/// the request goes out: hyper asks a body for its end as it writes the head,
+/// which it does on a connection that is up, and never before.
+struct TellsItWentOut {
+    body: Full<Bytes>,
+    went_out: Arc<AtomicBool>,
+}
+
+impl hyper::body::Body for TellsItWentOut {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Infallible>>> {
+        Pin::new(&mut self.body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.went_out.store(true, Ordering::Relaxed);
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
 }
 
 impl KeepsUnansweredRequest {
@@ -5550,6 +5588,7 @@ impl KeepsUnansweredRequest {
             state: self.state.clone(),
             session: self.session.clone(),
             request: self.request.clone(),
+            went_out: self.went_out.clone(),
         }
     }
 }
@@ -5563,9 +5602,16 @@ impl Drop for KeepsUnansweredRequest {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        request
-            .notes
-            .push(CLIENT_LEFT_BEFORE_ANSWER_NOTE.to_string());
+        let is_proxied = match &self.went_out {
+            None => true,
+            Some(went_out) if went_out.load(Ordering::Relaxed) => false,
+            Some(_) => return,
+        };
+        let note = match is_proxied {
+            true => CLIENT_LEFT_BEFORE_ANSWER_NOTE,
+            false => SEND_STOPPED_BEFORE_ANSWER_NOTE,
+        };
+        request.notes.push(note.to_string());
         let record = with_auto_color(
             with_record_http_versions(
                 TransactionRecord::http(
@@ -5589,7 +5635,10 @@ impl Drop for KeepsUnansweredRequest {
         );
         let (state, session) = (self.state.clone(), self.session.clone());
         spawn_tracked_proxy_task(session.id(), PROXY_WORK_CAPTURE_TASK, async move {
-            store_record_and_scan(&state, &session, record).await;
+            match is_proxied {
+                true => store_record_and_scan(&state, &session, record).await,
+                false => store_record_and_scan_unconditionally(&state, &session, record).await,
+            }
         });
     }
 }
@@ -6160,6 +6209,7 @@ async fn execute_streaming_http_exchange(
             request_version: request_http_version,
             color: request_color.clone(),
         }),
+        went_out: None,
     };
     let mut send_result = build_outbound(client).send().await;
     let sent_again = send_result
@@ -6965,6 +7015,8 @@ async fn execute_http_exchange_with_rules(
         outbound_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
     }
 
+    // Only Replay, the Fuzzer and a Sequence send with limits.
+    let went_out = retry_timeouts.is_some().then(Arc::<AtomicBool>::default);
     let host_matches_uri_authority = |host: &HeaderValue| -> bool {
         let Ok(raw_host) = host.to_str() else {
             return false;
@@ -7001,7 +7053,13 @@ async fn execute_http_exchange_with_rules(
                     .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
             )
             .headers(outbound_headers.clone())
-            .body(request_body.clone());
+            .body(match &went_out {
+                None => request_body.clone().into(),
+                Some(went_out) => reqwest::Body::wrap(TellsItWentOut {
+                    body: Full::new(request_body.clone().into()),
+                    went_out: went_out.clone(),
+                }),
+            });
         if let Some(version) = requested_http_version {
             request_builder = request_builder.version(version);
         }
@@ -7030,10 +7088,10 @@ async fn execute_http_exchange_with_rules(
 
     // Sample the pinned session once immediately before the first exchange.
     let mut peer_capture = peer_capture.freeze(&session).await;
-    // For a proxied request only: what Replay, the Fuzzer or a scan sends is
-    // recorded by the one who sent it. Copies here, because the row's parts
-    // go on into the read of the answer, and this is not the busy path.
-    let unanswered = is_proxied.then(|| KeepsUnansweredRequest {
+    // Not for a scan, which keeps only what a template matched. Copies here,
+    // because the row's parts go on into the read of the answer, and this is
+    // not the busy path.
+    let unanswered = (is_proxied || went_out.is_some()).then(|| KeepsUnansweredRequest {
         state: state.clone(),
         session: session.clone(),
         request: Some(UnansweredRequest {
@@ -7049,6 +7107,7 @@ async fn execute_http_exchange_with_rules(
             request_version: request_http_version,
             color: request_color,
         }),
+        went_out: went_out.clone(),
     });
     let mut send_result = build_outbound(client).send().await;
     // For a proxied request only: Replay and the Fuzzer show what one send did.
