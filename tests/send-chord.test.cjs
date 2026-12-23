@@ -1,0 +1,54 @@
+// Cmd+Enter sends in Replay and forwards in Intercept. The editor's own
+// Cmd+Enter puts a blank line below the cursor, which ends a request's headers:
+// the rest of them went out as its body.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
+
+const bundle = vm.createContext({ console, setTimeout, clearTimeout });
+vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/codemirror.bundle.js"), "utf8"), bundle);
+
+test("an editor leaves the app's chords to the app", () => {
+  const { CM } = bundle;
+  const c = loadFunctions(["createBaseExtensions"], { CM, sniperCMTheme: [], lineEndings: { recorded: () => false } });
+  const state = CM.EditorState.create({ doc: "GET / HTTP/1.1\nHost: example.com", extensions: c.createBaseExtensions() });
+  const keys = Array.from(state.facet(CM.keymap)).flatMap((list) => Array.from(list, ({ key }) => key));
+  assert.ok(keys.includes("Enter") && keys.includes("Mod-z"), "it still edits");
+  assert.deepEqual(keys.filter((key) => ["Mod-Enter", "Mod-i", "Mod-r", "Mod-k", "Mod-1"].includes(key)), []);
+});
+
+function replay(tab) {
+  const marker = appSource.indexOf("    // Cmd+Enter sends the request of the open Replay tab");
+  assert.ok(marker > 0, "missing shortcut block");
+  const start = appSource.indexOf("\n    if (", marker), end = appSource.indexOf("\n    }\n", start) + 7;
+  const c = vm.createContext({ state: { activeTool: "replay" }, sent: 0, getActiveReplayTab: () => tab,
+    sendReplay: async () => { c.sent += 1; }, handleReplayActionError() {} });
+  vm.runInContext(`function shortcut(event) {${appSource.slice(start, end)}\n}`, c);
+  c.press = (extra = {}) => {
+    const event = { metaKey: true, ctrlKey: false, shiftKey: false, altKey: false, key: "Enter", defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; }, ...extra };
+    c.shortcut(event);
+    return event.defaultPrevented;
+  };
+  return c;
+}
+
+test("Cmd+Enter in Replay sends the open HTTP tab", () => {
+  const c = replay({ id: "tab-1" });
+  assert.equal(c.press(), true);
+  assert.equal(c.press({ metaKey: false, ctrlKey: true }), true);
+  assert.equal(c.sent, 2);
+  for (const other of [{ metaKey: false }, { shiftKey: true }, { altKey: true }, { repeat: true }, { isComposing: true }, { key: "a" }]) c.press(other);
+  c.press({ defaultPrevented: true });
+  c.state.activeTool = "fuzzer";
+  c.press();
+  assert.equal(c.sent, 2);
+  for (const none of [null, { id: "ws", type: "websocket" }]) {
+    const other = replay(none);
+    assert.equal(other.press(), false, "the WebSocket editor sends its message itself");
+    assert.equal(other.sent, 0);
+  }
+});

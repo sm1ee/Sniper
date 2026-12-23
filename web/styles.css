@@ -2691,6 +2691,11 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 }
 
 /* The selected session: what was set up and done in it. */
+/* The table scrolls above the details: a cut row ends at a line. */
+#sessionAllPanel > .history-table-shell {
+  border-bottom: 1px solid var(--line);
+}
+
 .dashboard-detail {
   margin: 14px 18px 18px;
 }

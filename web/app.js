@@ -2929,6 +2929,25 @@ function bindEvents() {
       }
     }
 
+    // Cmd+Enter sends the request of the open Replay tab, as it does the message
+    // of a WebSocket tab in its editor.
+    if (
+      !event.defaultPrevented &&
+      !event.repeat &&
+      !event.isComposing &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.key === "Enter" &&
+      state.activeTool === "replay" &&
+      getActiveReplayTab() &&
+      getActiveReplayTab().type !== "websocket"
+    ) {
+      event.preventDefault();
+      sendReplay().catch(handleReplayActionError);
+      return;
+    }
+
     // Ctrl+Cmd+1~6 (Ctrl+Shift+1~6 on Windows/Linux): filter by colour tag.
     if (
       ((event.metaKey && event.ctrlKey && !event.shiftKey) ||
@@ -27413,7 +27432,7 @@ function renderVulndataStatus(status) {
       const imported = source.origin === "import";
       // TLS carried only what Sniper downloaded; an imported file came by hand.
       const facts = [
-        source.fetched_at ? `${imported ? "imported" : "fetched"} ${formatTimestamp(source.fetched_at)}` : "not fetched yet",
+        source.fetched_at ? `${imported ? "Imported" : "Fetched"} ${formatTimestamp(source.fetched_at)}` : "Not fetched yet",
         source.license,
         imported ? "not verified" : "not verified (TLS only)",
       ].filter(Boolean).join(" · ");
@@ -34546,31 +34565,31 @@ const SHORTCUT_REFERENCE = [
   ["HTTP history", [
     ["mod+r", "Send to Replay"],
     ["mod+i", "Send to Fuzzer"],
-    ["mod+1", "Colour-tag the selected row (1-6)"],
-    [IS_APPLE_PLATFORM ? "ctrl+mod+1" : "ctrl+shift+1", "Filter by colour tag (1-6)"],
+    ["mod+1", "Color-tag the selected row (1-6)"],
+    [IS_APPLE_PLATFORM ? "ctrl+mod+1" : "ctrl+shift+1", "Filter by color tag (1-6)"],
     ["up", "Previous row"],
     ["down", "Next row"],
     ["mod+a", "Select the whole message pane"],
   ]],
-  ["WebSockets history", [
-    ["mod+r", "Send the selected frame to WS Replay"],
+  ["WebSocket history", [
+    ["mod+r", "Send the selected frame to Replay"],
     ["up", "Previous session or frame"],
     ["down", "Next session or frame"],
     ["esc", "Back from frames to sessions"],
   ]],
   ["Intercept", [
     ["mod+enter", "Forward"],
-    ["mod+shift+enter", "Drop"],
+    ["shift+mod+enter", "Drop"],
     ["mod+r", "Send the held request to Replay"],
   ]],
   ["Replay", [
+    ["mod+enter", "Send"],
     ["mod+r", "Duplicate the active tab"],
     ["mod+i", "Send to Fuzzer"],
     ["ctrl+tab", "Next tab"],
     ["ctrl+shift+tab", "Previous tab"],
     ["up", "Previous WebSocket frame"],
     ["down", "Next WebSocket frame"],
-    ["mod+enter", "Send (WebSocket editor)"],
   ]],
   ["Fuzzer", [
     ["mod+r", "Send the selected result to Replay"],
@@ -34584,7 +34603,7 @@ const SHORTCUT_REFERENCE = [
     ["mod+k", "Find a session"],
     ["shift+mod+plus", "Larger text"],
     ["shift+mod+minus", "Smaller text"],
-    ["mod+shift+f", "Open the Fuzzer, with the selection if there is one"],
+    ["shift+mod+f", "Open the Fuzzer, with the selection if there is one"],
     ["mod+c", "Copy the selected text in a message pane"],
     ["esc", "Close the open dialog or menu"],
   ]],
@@ -37912,7 +37931,11 @@ function createBaseExtensions(options = {}) {
     // Text the app sets right after an edit, such as a new Content-Length, is
     // undone with that edit in one step.
     exts.push(CM.history({ joinToEvent: (transaction, adjacent) => adjacent || lineEndings.recorded(transaction) }));
-    exts.push(CM.keymap.of([...CM.defaultKeymap, ...CM.historyKeymap]));
+    // Cmd+Enter and Cmd+I are the app's. The editor's own Cmd+Enter puts a
+    // blank line below the cursor, which ends the headers of the request that
+    // is then forwarded or sent.
+    const editing = CM.defaultKeymap.filter(({ key }) => key !== "Mod-Enter" && key !== "Mod-i");
+    exts.push(CM.keymap.of([...editing, ...CM.historyKeymap]));
   }
   if (options.placeholder) {
     exts.push(CM.placeholder(options.placeholder));
