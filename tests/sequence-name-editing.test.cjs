@@ -126,11 +126,11 @@ test('field is labelled, static outside step markup, unconstrained, and scoped t
   assert.ok(editor.indexOf('sequenceNameInput') < editor.indexOf('</header>'));
   assert.ok(editor.indexOf('</header>') < editor.indexOf('sequenceStepsContainer'));
   assert.match(css, /\.sequence-editor-card > \.sequence-editor-header \{\s*flex-wrap: wrap;/);
-  assert.match(css, /\.sequence-name-field \{[^]*?flex: 1 0 100%/);
+  assert.match(css, /\.sequence-name-field \{[^]*?flex: 1 1 140px/);
   assert.match(css, /\.sequence-name-field input \{\s*box-sizing: border-box;\s*width: 100%/);
   assert.match(css, /\.sequence-editor-heading \{\s*flex: 1 1 0;\s*min-width: 0;/);
   assert.match(css, /\.sequence-editor-heading h2 \{[^]*?text-overflow: ellipsis;/);
-  const list = css.match(/\.sequence-list-card \.seq-select \{([^]*?)\}/)[1];
+  const list = css.match(/\.sequence-shell \.seq-select \{([^]*?)\}/)[1];
   assert.match(list, /overflow-wrap: anywhere/); assert.doesNotMatch(list, /ellipsis|nowrap|overflow: hidden/);
 });
 

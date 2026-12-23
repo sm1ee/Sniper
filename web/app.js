@@ -2453,6 +2453,14 @@ function bindEvents() {
   document.getElementById("runSequenceButton").addEventListener("click", () => {
     runCurrentSequence().catch(handleSequenceActionError);
   });
+  document.getElementById("sequenceRunResultsBody").addEventListener("click", (event) => {
+    const id = event.target.closest("tr")?.dataset.transactionId;
+    if (id) jumpToTransaction(id);
+  });
+  document.getElementById("sequencePastRunsBody").addEventListener("click", (event) => {
+    const id = event.target.closest("tr")?.dataset.runId;
+    if (id) showPastSequenceRun(id).catch(handleSequenceActionError);
+  });
 
   // The replay request editor uses a contenteditable <pre> for editing so that
   // native text selection works over syntax-highlighted text (WKWebView renders
@@ -10397,6 +10405,7 @@ function renderToolPanels() {
   }
 
   if (sequenceVisible) {
+    openFirstSequence();
     renderSequencePanel();
     return;
   }
@@ -22418,8 +22427,9 @@ function removeExtractionRule(stepIndex, ruleIndex) {
 }
 
 function sequenceExtractionGuidance(rule) {
+  const use = `Write {{${String(rule.variable_name ?? "").trim() || "token"}}} in a later step.`;
   if (rule.source === "response_header") {
-    return { label: "Header", placeholder: "Set-Cookie: sid=([^;]+)", help: "A name alone saves its full value." };
+    return { label: "Header", placeholder: "Set-Cookie: sid=([^;]+)", help: `A name alone saves its full value. ${use}` };
   }
   // Imported rules can use group 0 or a later capture; do not describe every
   // rule as the UI's group-1 default or normalize its saved group.
@@ -22427,7 +22437,7 @@ function sequenceExtractionGuidance(rule) {
   return {
     label: "Body regex",
     placeholder: group === 1 ? "csrf=([a-z]+)" : group === 0 ? "csrf=[a-z]+" : `Regex with capture group ${group}`,
-    help: group === 0 ? "Saves the whole match (group 0)." : `Saves capture group ${group}.`,
+    help: `${group === 0 ? "Saves the whole match (group 0)." : `Saves capture group ${group}.`} ${use}`,
   };
 }
 
@@ -22606,9 +22616,11 @@ async function deleteSequence(id) {
   if (state.selectedSequenceId === id) {
     state.selectedSequenceId = null;
     state.editingSequence = null;
+    state.sequenceDefinitions = state.sequenceDefinitions.filter((def) => def.id !== id);
     bumpSequenceDraftVersion();
   }
   await loadSequences({ sessionId });
+  openFirstSequence();
   renderSequencePanel();
 }
 
@@ -22715,7 +22727,6 @@ function renderSequenceList() {
   // sequence does and the button that makes one stand in for the panes.
   const none = !state.sequenceDefinitions.length;
   document.getElementById("sequenceEmpty").classList.toggle("hidden", !none);
-  document.getElementById("sequenceHeader").classList.toggle("hidden", none);
   document.getElementById("sequenceLayout").classList.toggle("hidden", none);
 
   // Capture focus at render time, not before an asynchronous draft save: the
@@ -22737,7 +22748,7 @@ function renderSequenceList() {
         return `<tr class="history-row ${selected}" data-seq-id="${def.id}">
           <td><button type="button" class="seq-select" data-seq-select="${escapeHtml(def.id)}" aria-pressed="${def.id === state.selectedSequenceId}">${escapeHtml(displayName)}</button></td>
           <td>${def.steps.length}</td>
-          <td><button type="button" class="secondary-action seq-delete" data-seq-delete="${escapeHtml(def.id)}" aria-label="Delete sequence ${escapeHtml(displayName)}" style="font-size:0.7rem;padding:2px 6px">&times;</button></td>
+          <td><button type="button" class="seq-delete" data-seq-delete="${escapeHtml(def.id)}" aria-label="Delete sequence ${escapeHtml(displayName)}">&times;</button></td>
         </tr>`;
       }).join("")
     : `<tr class="empty-row"><td colspan="3">No sequences yet.</td></tr>`;
@@ -22766,9 +22777,6 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   const addStepBtn = document.getElementById("addSequenceStepButton");
   const saveBtn = document.getElementById("saveSequenceButton");
   const runBtn = document.getElementById("runSequenceButton");
-  const runMeta = document.getElementById("sequenceRunMeta");
-  const resultsBody = document.getElementById("sequenceRunResultsBody");
-  const pastBody = document.getElementById("sequencePastRunsBody");
 
   // DOM expansion belongs to this sequence in this session, not to an index
   // that may now identify a different step after removal.
@@ -22792,6 +22800,8 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   // The editor's buttons wait for a sequence to act on.
   for (const button of [addStepBtn, saveBtn, runBtn]) button.classList.toggle("hidden", !hasSequence);
   syncSequenceRunButton();
+  // The name's own field stands in for the title.
+  editorTitle.classList.toggle("hidden", hasSequence);
   editorTitle.textContent = hasSequence ? sequenceDisplayName(editing.name) : "No sequence selected";
   editorTitle.title = hasSequence ? editorTitle.textContent : "";
   const nameInput = document.getElementById("sequenceNameInput");
@@ -22871,12 +22881,15 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         </div>
         <textarea class="step-request-text"${step.binary_body_blocked ? " readonly" : ""} spellcheck="false" aria-label="Step ${idx + 1} raw HTTP request" aria-invalid="${Boolean(requestError)}" aria-describedby="${requestErrorId}">${escapeHtml(reqText)}</textarea>
         <p class="step-request-error${requestError ? "" : " hidden"}" id="${requestErrorId}">${escapeHtml(requestError)}</p>
-        <details class="step-extractions"${expandedSteps.has(step.id) || focusExtractionStepId === step.id ? " open" : ""}>
-          <summary>Extractions (${step.extractions.length}) <button class="secondary-action ext-add" data-add-ext="${idx}" aria-label="Add extraction to step ${idx + 1}">+ Extract</button></summary>
+        <div class="step-extractions-row">
+          ${extractionsHtml ? `<details class="step-extractions"${expandedSteps.has(step.id) || focusExtractionStepId === step.id ? " open" : ""}>
+          <summary>${step.extractions.length} extraction${step.extractions.length === 1 ? "" : "s"}</summary>
           ${extractionsHtml}
-        </details>
+        </details>` : ""}
+          <button class="secondary-action ext-add" type="button" data-add-ext="${idx}" aria-label="Add extraction to step ${idx + 1}">Add extraction</button>
+        </div>
       </div>`;
-    }).join("") || '<p class="empty-copy">No steps yet. Choose <strong>+ Step</strong>, then paste a raw HTTP request into the step.</p>';
+    }).join("") || '<p class="empty-copy">No steps yet</p>';
 
     if (!stepsContainer._sequenceDraftSyncWired) {
       stepsContainer._sequenceDraftSyncWired = true;
@@ -22919,39 +22932,74 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
       variables?.[variables.length - 1]?.focus();
     }
   } else {
-    stepsContainer.innerHTML = `<div style="padding:20px;color:var(--text-muted);font-size:0.85rem">Select or create a sequence to start building steps.</div>`;
+    stepsContainer.innerHTML = "";
   }
 
-  // Run results
+  renderSequenceRuns();
+}
+
+function sequenceRunStatusLabel(status) {
+  return status === "completed" ? "Completed" : status === "failed" ? "Failed" : "Unknown";
+}
+
+function renderSequenceRuns() {
   const run = normalizeSequenceRunResult(state.sequenceRunResult);
   state.sequenceRunResult = run;
-  if (run) {
-    const stepResults = jsonArray(run.step_results);
-    runMeta.textContent = `${run.sequence_name || "Sequence"} — ${run.status || "unknown"} — ${stepResults.length} steps`;
-    resultsBody.innerHTML = stepResults.map((sr, i) => {
-      const extracted = Object.entries((sr && typeof sr.extracted === "object" && sr.extracted) || {}).map(([k, v]) => `${k}=${v}`).join(", ");
-      return `<tr>
+  document.getElementById("sequenceRunMeta").textContent = run
+    ? `${sequenceDisplayName(run.sequence_name)} · ${sequenceRunStatusLabel(run.status)}` : "";
+  document.getElementById("sequenceRunResultsBody").innerHTML = run
+    ? run.step_results.map((sr, i) => {
+        const label = escapeHtml(sr?.label || `Step ${i + 1}`);
+        const values = Object.entries((sr && typeof sr.extracted === "object" && sr.extracted) || {})
+          .map(([name, value]) => `<p class="sequence-step-values">${escapeHtml(`${name} = ${value}`)}</p>`).join("");
+        const error = sr?.error ? `<p class="sequence-step-error">${escapeHtml(sr.error)}</p>` : "";
+        // A step that failed before it was sent has no request to open.
+        const row = sr?.transaction_id
+          ? { tag: `<tr class="history-row" data-transaction-id="${escapeHtml(sr.transaction_id)}">`,
+              name: `<button type="button" class="seq-select">${label}</button>` }
+          : { tag: "<tr>", name: label };
+        return `${row.tag}
         <td>${i + 1}</td>
-        <td>${escapeHtml(sr?.label || `Step ${i + 1}`)}</td>
-        <td>${sr?.error ? `<span style="color:var(--danger)">${escapeHtml(sr.error)}</span>` : escapeHtml(String(sr?.status ?? "-"))}</td>
-        <td>${sr?.duration_ms != null ? `${sr.duration_ms} ms` : "-"}</td>
-        <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(extracted || "-")}</td>
+        <td>${row.name}${values}${error}</td>
+        <td>${escapeHtml(String(sr?.status ?? "-"))}</td>
+        <td>${sr?.duration_ms != null ? `${sr.duration_ms.toLocaleString()} ms` : "-"}</td>
       </tr>`;
-    }).join("");
-  } else {
-    runMeta.textContent = "No sequence run yet.";
-    resultsBody.innerHTML = `<tr class="empty-row"><td colspan="5">Run a sequence to see results.</td></tr>`;
-  }
+      }).join("")
+    : `<tr class="empty-row"><td colspan="4">No results yet</td></tr>`;
 
-  // Past runs
-  pastBody.innerHTML = state.sequencePastRuns.length
-    ? state.sequencePastRuns.map((r) => `<tr>
-        <td>${escapeHtml(r.sequence_name)}</td>
-        <td>${escapeHtml(r.status)}</td>
-        <td>${r.step_count}</td>
+  document.getElementById("sequencePastRunsBody").innerHTML = state.sequencePastRuns.length
+    ? state.sequencePastRuns.map((r) => `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
+        <td><button type="button" class="seq-select">${escapeHtml(sequenceDisplayName(r.sequence_name))}</button></td>
+        <td>${sequenceRunStatusLabel(r.status)}</td>
         <td>${escapeHtml(formatTimestamp(r.started_at))}</td>
       </tr>`).join("")
-    : `<tr class="empty-row"><td colspan="4">No past runs.</td></tr>`;
+    : `<tr class="empty-row"><td colspan="3">No past runs</td></tr>`;
+}
+
+async function showPastSequenceRun(id) {
+  const request = {};
+  state.sequencePastRunRequest = request;
+  const sessionId = currentSequenceSessionId();
+  const selectionGeneration = state.sequenceSelectionGeneration;
+  const shownId = state.sequenceRunResult?.id;
+  const response = await fetch(sequenceSessionPath(`/api/sequence-runs/${encodeURIComponent(id)}`, sessionId));
+  await requireOkResponse(response, "Failed to load the run.");
+  const run = normalizeSequenceRunResult(await response.json());
+  // A newer click, another sequence or a run that ended meanwhile owns the pane.
+  if (state.sequencePastRunRequest !== request || !isCurrentSequenceSession(sessionId)
+    || state.sequenceSelectionGeneration !== selectionGeneration || state.sequenceRunResult?.id !== shownId) return;
+  state.sequenceRunResult = run;
+  renderSequenceRuns();
+}
+
+// Opened with none picked, the tool shows the first one, not an empty editor.
+function openFirstSequence() {
+  const first = state.sequenceDefinitions[0];
+  if (state.editingSequence || !first) return;
+  state.selectedSequenceId = first.id;
+  state.editingSequence = JSON.parse(JSON.stringify(first));
+  state.sequenceDirty = false;
+  bumpSequenceDraftVersion();
 }
 
 function normalizeSequenceRunResult(run) {

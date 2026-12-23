@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { loadFunctions } = require('./frontend-test-helpers.cjs');
 
+// The help names the variable as a later step writes it.
+const later = rule => `Write {{${rule.variable_name || 'token'}}} in a later step.`;
 function fixture() {
   const document = { activeElement: null };
   const step = id => ({ id, label: id, request: {}, request_text: 'invalid draft', extractions: [
@@ -74,7 +76,8 @@ test('Remove rule and ordinary rerender retain expanded sections without stealin
   const f = fixture(); f.cards()[0].details.open = true; f.cards()[1].details.open = true;
   const outside = {}; f.document.activeElement = outside;
   f.c.removeExtractionRule(0, 0); f.c.renderSequencePanel();
-  assert.deepEqual(f.cards().map(card => card.details.open), [true, true]);
+  // Its last rule is gone, and so is the fold.
+  assert.deepEqual(f.cards().map(card => card.details.open), [false, true]);
   assert.equal(f.cards()[0].inputs.length, 0);
   assert.equal(f.document.activeElement, outside);
 });
@@ -227,8 +230,8 @@ for (const group of [undefined, 0, 1, 2, 5]) test(`Body guidance reflects saved 
   assert.equal(fields['.ext-pattern-label']?.textContent, 'Body regex');
   assert.equal(fields['.ext-pattern'].placeholder, effectiveGroup === 1 ? 'csrf=([a-z]+)'
     : effectiveGroup === 0 ? 'csrf=[a-z]+' : `Regex with capture group ${effectiveGroup}`);
-  assert.equal(fields['.extraction-help']?.textContent, effectiveGroup === 0 ? 'Saves the whole match (group 0).'
-    : `Saves capture group ${effectiveGroup}.`);
+  assert.equal(fields['.extraction-help']?.textContent, `${effectiveGroup === 0 ? 'Saves the whole match (group 0).'
+    : `Saves capture group ${effectiveGroup}.`} ${later(rule)}`);
   assert.equal(JSON.stringify(rule), before);
 });
 
@@ -244,8 +247,8 @@ for (const group of [0, 2]) test(`source changes update only guidance, preservin
     source.value = value;
     f.container.listeners.change({ target: source });
     assert.equal(fields['.ext-pattern-label']?.textContent, value === 'response_header' ? 'Header' : 'Body regex');
-    assert.equal(fields['.extraction-help']?.textContent, value === 'response_header' ? 'A name alone saves its full value.'
-      : group === 0 ? 'Saves the whole match (group 0).' : `Saves capture group ${group}.`);
+    assert.equal(fields['.extraction-help']?.textContent, `${value === 'response_header' ? 'A name alone saves its full value.'
+      : group === 0 ? 'Saves the whole match (group 0).' : `Saves capture group ${group}.`} ${later(rule)}`);
     if (value === 'response_header') assert.equal(pattern.placeholder, 'Set-Cookie: sid=([^;]+)');
     assert.equal(rule.source, value); assert.equal(rule.group, group);
     assert.equal(rule.pattern, pattern.value);
@@ -299,7 +302,7 @@ test('Header guidance uses a harmless name example and a scoped full-width wrapp
   const row = f.cards()[0].rows[0];
   assert.equal(row.fields['.ext-pattern-label'].textContent, 'Header');
   assert.equal(row.fields['.ext-pattern'].placeholder, 'Set-Cookie: sid=([^;]+)');
-  assert.equal(row.fields['.extraction-help'].textContent, 'A name alone saves its full value.');
+  assert.equal(row.fields['.extraction-help'].textContent, `A name alone saves its full value. ${later(rule)}`);
   assert.equal(JSON.stringify(rule), before);
   assert.equal((row.markup.match(/<label class="extraction-field">/g) || []).length, 3);
   assert.match(row.markup, /<button[^>]*ext-remove[^]*?<\/button>\s*<p class="extraction-help"/);

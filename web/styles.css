@@ -2570,8 +2570,9 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   min-width: 0;
 }
 
-/* Scope has no view strip: its rules and paths fill the shell side by side. */
-.target-shell {
+/* Scope and Sequence have no strip above: their panes fill the shell. */
+.target-shell,
+.sequence-shell {
   grid-template-rows: minmax(0, 1fr);
 }
 
@@ -4810,7 +4811,7 @@ body.pane-resizing-y {
 
 .sequence-layout {
   display: grid;
-  grid-template-columns: minmax(200px, 0.4fr) minmax(320px, 1fr) minmax(280px, 0.65fr);
+  grid-template-columns: minmax(180px, 0.35fr) minmax(320px, 1fr) minmax(300px, 0.75fr);
   /* Beside the agent panel the results can lie past the edge. */
   overflow-x: auto;
   gap: 14px;
@@ -4823,24 +4824,6 @@ body.pane-resizing-y {
   font-size: var(--font-md);
   line-height: 1.22;
 }
-.sequence-shell .inline-copy {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 0;
-  font-size: var(--font-md);
-  line-height: 1.5;
-}
-.sequence-shell .inline-copy code {
-  display: inline-flex;
-  align-items: center;
-  min-height: 28px;
-  padding: 0 10px;
-  border-radius: 999px;
-  font-size: 0.95em;
-  line-height: 1;
-}
 .sequence-shell .mini-table {
   min-width: 0;
   font-size: var(--font-xs);
@@ -4848,7 +4831,6 @@ body.pane-resizing-y {
 
 /* No sequence yet: what a sequence does, and the button that makes one. */
 .sequence-empty {
-  grid-row: 1 / -1;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -4944,6 +4926,9 @@ body.pane-resizing-y {
 .sequence-step-card textarea {
   width: 100%;
   min-height: 80px;
+  /* As tall as the request, where the browser can do that. */
+  field-sizing: content;
+  max-height: 50vh;
   background: var(--panel-code);
   border: 1px solid var(--line);
   border-radius: 4px;
@@ -4962,10 +4947,13 @@ body.pane-resizing-y {
   font-size: var(--font-xs);
   overflow-wrap: anywhere;
 }
-.sequence-step-card .step-extractions {
-  container: sequence-extractions / inline-size;
+.sequence-step-card .step-extractions-row {
   margin-top: 6px;
   font-size: var(--font-xs);
+}
+.sequence-step-card .step-extractions {
+  container: sequence-extractions / inline-size;
+  margin-bottom: 8px;
 }
 .sequence-step-card .step-extractions summary {
   cursor: pointer;
@@ -5004,13 +4992,12 @@ body.pane-resizing-y {
   font-size: var(--font-sm);
   padding: 4px 6px;
 }
-.sequence-step-card .step-extractions .secondary-action {
+.sequence-step-card .step-extractions-row .secondary-action {
   min-height: 28px;
   padding: 4px 8px;
   border-radius: 5px;
   font-size: var(--font-xs);
 }
-.sequence-step-card .step-extractions .ext-add { margin-left: 8px; }
 .sequence-step-card .step-extractions .ext-remove { padding: 4px; }
 @container sequence-extractions (max-width: 400px) {
   .sequence-step-card .extraction-row {
@@ -5033,6 +5020,7 @@ body.pane-resizing-y {
   padding-inline: 4px;
   text-align: center;
 }
+.sequence-name-field span,
 .sequence-list-card .sequence-actions-heading {
   position: absolute;
   width: 1px;
@@ -5044,11 +5032,23 @@ body.pane-resizing-y {
   white-space: nowrap;
   border: 0;
 }
+.sequence-list-card .seq-delete {
+  padding: 0 4px;
+  border: none;
+  background: none;
+  color: var(--text-dim);
+  font-size: 0.85rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.sequence-list-card .seq-delete:hover {
+  color: var(--danger);
+}
 .sequence-list-card .seq-delete:focus-visible {
   outline: 2px solid var(--point);
   outline-offset: 1px;
 }
-.sequence-list-card .seq-select {
+.sequence-shell .seq-select {
   display: block;
   width: 100%;
   padding: 2px 0;
@@ -5061,7 +5061,7 @@ body.pane-resizing-y {
   cursor: pointer;
   overflow-wrap: anywhere;
 }
-.sequence-list-card .seq-select:focus-visible {
+.sequence-shell .seq-select:focus-visible {
   outline: 2px solid var(--point);
   outline-offset: 3px;
 }
@@ -5073,20 +5073,18 @@ body.pane-resizing-y {
   flex: 1 1 0;
   min-width: 0;
 }
+.sequence-editor-heading:has(> .hidden) {
+  display: none;
+}
 .sequence-editor-heading h2 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .sequence-name-field {
-  display: grid;
-  flex: 1 0 100%;
+  position: relative;
+  flex: 1 1 140px;
   min-width: 0;
-  gap: 4px;
-}
-.sequence-name-field span {
-  color: var(--text-dim);
-  font-size: var(--font-xs);
 }
 .sequence-name-field input {
   box-sizing: border-box;
@@ -5112,6 +5110,34 @@ body.pane-resizing-y {
   grid-template-rows: auto minmax(0, 1fr);
   min-height: 0;
 }
+.sequence-results-card {
+  grid-template-rows: auto minmax(0, 1fr) auto minmax(0, 0.7fr);
+}
+.sequence-results-card > .panel-toolbar + .history-table-shell ~ .panel-toolbar {
+  border-top: 1px solid var(--line);
+}
+.sequence-run-meta {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-soft);
+  font-size: var(--font-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sequence-step-results th:nth-child(1) { width: 36px; }
+.sequence-step-results th:nth-child(3) { width: 68px; }
+.sequence-step-results th:nth-child(4) { width: 84px; }
+.sequence-past-runs th:nth-child(2) { width: 92px; }
+.sequence-past-runs th:nth-child(3) { width: 38%; }
+.sequence-step-results td { vertical-align: top; overflow-wrap: anywhere; }
+.sequence-step-results .seq-select { padding: 0; }
+.sequence-step-values,
+.sequence-step-error {
+  margin: 2px 0 0;
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+}
+.sequence-step-error { color: var(--danger); }
 
 .fuzzer-results-card {
   flex: 1 1 auto;

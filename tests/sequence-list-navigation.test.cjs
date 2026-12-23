@@ -135,7 +135,7 @@ test('compact list prioritizes full names while retaining Steps and accessible A
   assert.match(list, /<th><span class="sequence-actions-heading">Actions<\/span><\/th>/);
   assert.match(css, /\.sequence-list-card \.mini-table td:nth-child\(2\) \{\s*width: 48px;\s*padding-inline: 6px;\s*text-align: center;/);
   assert.match(css, /\.sequence-list-card \.mini-table td:nth-child\(3\) \{\s*width: 32px;\s*padding-inline: 4px;\s*text-align: center;/);
-  const name = css.match(/\.sequence-list-card \.seq-select \{([^]*?)\}/)[1];
+  const name = css.match(/\.sequence-shell \.seq-select \{([^]*?)\}/)[1];
   assert.match(name, /overflow-wrap: anywhere/); assert.doesNotMatch(name, /ellipsis|nowrap|overflow: hidden/);
   assert.match(css, /\.sequence-list-card \.sequence-actions-heading \{[^]*?clip: rect\(0, 0, 0, 0\);/);
   assert.match(css, /\.sequence-list-card \.seq-delete:focus-visible \{\s*outline: 2px solid var\(--point\);\s*outline-offset: 1px;/);

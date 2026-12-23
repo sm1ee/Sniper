@@ -1687,21 +1687,15 @@
             <p>Chain requests in order and pass extracted values with <code>{{variable}}</code>.</p>
             <button class="primary-action" id="sequenceEmptyNewButton" type="button">New sequence</button>
           </section>
-          <header class="panel-toolbar replay-header" id="sequenceHeader">
-            <div>
-              <p class="inline-copy">Pass extracted values between steps with <code>{{variable}}</code>.</p>
-            </div>
-            <div class="toolbar-actions">
-              <button class="secondary-action" id="newSequenceButton" type="button">New sequence</button>
-            </div>
-          </header>
-
           <section class="sequence-layout" id="sequenceLayout">
             <section class="panel-card sequence-list-card">
               <header class="panel-toolbar">
                 <h2>Sequences</h2>
+                <div class="toolbar-actions">
+                  <button class="secondary-action" id="newSequenceButton" type="button" aria-label="New sequence">New</button>
+                </div>
               </header>
-              <div class="history-table-shell" style="flex:1 1 auto;min-height:60px">
+              <div class="history-table-shell">
                 <table class="mini-table">
                   <thead>
                     <tr>
@@ -1720,48 +1714,44 @@
                 <div class="sequence-editor-heading">
                   <h2 id="sequenceEditorTitle">No sequence selected</h2>
                 </div>
-                <div class="toolbar-actions">
-                  <button class="secondary-action" id="addSequenceStepButton" type="button" disabled>+ Step</button>
-                  <button class="secondary-action" id="saveSequenceButton" type="button" disabled>Save</button>
-                  <button class="primary-action" id="runSequenceButton" type="button" disabled>Run</button>
-                </div>
                 <label class="sequence-name-field hidden" id="sequenceNameField" for="sequenceNameInput">
                   <span>Sequence name</span>
                   <input id="sequenceNameInput" type="text" autocomplete="off" spellcheck="false" disabled />
                 </label>
+                <div class="toolbar-actions">
+                  <button class="secondary-action" id="addSequenceStepButton" type="button" disabled>Add step</button>
+                  <button class="secondary-action" id="saveSequenceButton" type="button" disabled>Save</button>
+                  <button class="primary-action" id="runSequenceButton" type="button" disabled>Run</button>
+                </div>
               </header>
               <div id="sequenceStepsContainer" class="sequence-steps-container"></div>
             </section>
 
             <section class="panel-card sequence-results-card">
               <header class="panel-toolbar">
-                <div>
-                  <h2>Run results</h2>
-                  <p class="inline-copy" id="sequenceRunMeta">No sequence run yet.</p>
-                </div>
+                <h2>Run results</h2>
+                <span class="sequence-run-meta" id="sequenceRunMeta"></span>
               </header>
               <div class="history-table-shell">
-                <table class="mini-table">
+                <table class="mini-table sequence-step-results">
                   <thead>
                     <tr>
                       <th>#</th>
                       <th>Step</th>
                       <th>Status</th>
                       <th>Duration</th>
-                      <th>Extracted</th>
                     </tr>
                   </thead>
                   <tbody id="sequenceRunResultsBody"></tbody>
                 </table>
               </div>
-              <div class="history-table-shell" style="margin-top:8px">
-                <header class="panel-toolbar"><h2>Past runs</h2></header>
-                <table class="mini-table">
+              <header class="panel-toolbar"><h2>Past runs</h2></header>
+              <div class="history-table-shell">
+                <table class="mini-table sequence-past-runs">
                   <thead>
                     <tr>
                       <th>Sequence</th>
                       <th>Status</th>
-                      <th>Steps</th>
                       <th>Time</th>
                     </tr>
                   </thead>

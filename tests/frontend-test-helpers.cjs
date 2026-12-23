@@ -15,6 +15,10 @@ function loadFunctions(names, globals = {}) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
   }
+  if (names.includes("renderSequencePanel")) {
+    names = [...new Set([...names, "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
+  }
+  if (names.includes("renderToolPanels") && !("openFirstSequence" in globals)) context.openFirstSequence = () => {};
   const hexCallers = ["replayRequestHexText", "renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "updateReplaySearchPane"];
   if (names.some(name => hexCallers.includes(name))) {
     names = [...new Set([...names, "replayHexTextSource", "replayHexPageText", "syncReplayHexPager"])];
