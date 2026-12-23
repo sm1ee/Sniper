@@ -333,6 +333,8 @@ function buildDecoderElements() {
   [
     ["jwt1", "jwt-encode", "Encode", function (s) { return customjwt.encode(s); }],
     ["jwt2", "jwt-decode", "Decode", function (s) { return customjwt.decode(s); }],
+    ["jwt9", "jwt-sign", "Sign", function (s) { return customjwt.sign(s, $("#input-key").val()); }],
+    ["jwt10", "jwt-sign-base64", "Sign, key in Base64", function (s) { return customjwt.signBase64(s, $("#input-key").val()); }],
     ["jwt3", "jwt-none-1", "alg: none", function (s) { return customjwt.none(s); }],
     ["jwt4", "jwt-none-2", "alg: NonE", function (s) { return customjwt.NonE(s); }],
     ["jwt5", "jwt-none-3", "alg: NONE", function (s) { return customjwt.NONE(s); }],
@@ -516,8 +518,10 @@ var hasher = {
     }
 
     if (this.tab == tabs.jwt) {
+      $("#input-key-wrapper").show();
       $("#input-url-wrapper").show();
     } else {
+      $("#input-key-wrapper").hide();
       $("#input-url-wrapper").hide();
     }
     

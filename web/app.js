@@ -11089,7 +11089,7 @@ async function bootToolsWorkbench() {
     }
   };
 
-  $("#input-value, #input-password, #input-url").on("input", refreshOutputs);
+  $("#input-value, #input-password, #input-key, #input-url").on("input", refreshOutputs);
 
   $("#tabs li").on("click", function () {
     const nextTab = window.tabs[this.id];
@@ -11216,10 +11216,12 @@ function markEmptyDecoderOutputs() {
 function clearToolsInputs() {
   const input = document.getElementById("input-value");
   const password = document.getElementById("input-password");
+  const key = document.getElementById("input-key");
   const url = document.getElementById("input-url");
 
   if (input) input.value = "";
   if (password) password.value = "";
+  if (key) key.value = "";
   if (url) url.value = "";
   decoderInputKind = null;
 

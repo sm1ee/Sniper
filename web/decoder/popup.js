@@ -12,7 +12,7 @@ $(document).ready(function () {
     autoScroll(document);
   }
 
-  $("#input-value, #input-password, #input-url").on("input", refreshOutputs);
+  $("#input-value, #input-password, #input-key, #input-url").on("input", refreshOutputs);
 
   $("#button-popout").on("click", function () {
     if (typeof chrome !== "undefined" && chrome.tabs && chrome.tabs.create) {

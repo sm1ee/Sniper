@@ -20,6 +20,8 @@ use crate::{
     recheck::{Checked, FindingCheck, Outcome},
 };
 
+pub(crate) mod jwt_secrets;
+
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// Rule ids and category of the findings the agent of the Agent panel wrote.
 pub const AGENT_RULE_PREFIX: &str = "agent:";
@@ -350,6 +352,8 @@ pub struct ScannerStore {
     cleared_through: AtomicU64,
     revision: AtomicU64,
     rescanning: AtomicBool,
+    /// Whose JWTs were tried with the known secrets.
+    pub(crate) jwt_secrets: jwt_secrets::Tried,
 }
 
 /// A number no list of findings had before, not even in an earlier run: a
@@ -382,6 +386,7 @@ impl ScannerStore {
             cleared_through: AtomicU64::new(0),
             revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
+            jwt_secrets: Default::default(),
         }
     }
 
@@ -623,6 +628,7 @@ impl ScannerStore {
             cleared_through: AtomicU64::new(0),
             revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
+            jwt_secrets: Default::default(),
         }
     }
 
@@ -757,6 +763,7 @@ pub struct Rescan {
     scanned: HashSet<Uuid>,
     templates: Option<RescanTemplates>,
     known: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
+    jwt_secrets: jwt_secrets::Tried,
 }
 
 /// The passive Nuclei templates a rescan runs, with the scope they apply to,
@@ -776,6 +783,7 @@ impl Rescan {
             scanned: HashSet::new(),
             templates: None,
             known: None,
+            jwt_secrets: Default::default(),
         }
     }
 
@@ -824,6 +832,13 @@ impl Rescan {
         }) {
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::vulndata::findings::for_record(index, record)
+            })) {
+                found.extend(more);
+            }
+        }
+        if self.config.is_rule_enabled("jwt") && jwt_secrets::may_have_a_token(record) {
+            if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.jwt_secrets.findings(record)
             })) {
                 found.extend(more);
             }
@@ -1572,10 +1587,20 @@ fn finding_location_keywords(finding: &ScannerFinding) -> Vec<&'static str> {
 // ── Rule 1: JWT Analysis ──
 
 fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+    for (source, token) in jwt_tokens(Some(&record.request), record.response.as_ref()) {
+        analyze_jwt(record, findings, source, &token);
+    }
+}
+
+/// The JWTs of a request and its response, with where each stands.
+fn jwt_tokens(
+    request: Option<&MessageRecord>,
+    response: Option<&MessageRecord>,
+) -> Vec<(&'static str, String)> {
     let mut jwt_sources: Vec<(&str, String)> = Vec::new();
 
     // Check Authorization header in request
-    if let Some(auth) = record.request.header_value("authorization") {
+    if let Some(auth) = request.and_then(|request| request.header_value("authorization")) {
         if let Some(token) = authorization_bearer_token(auth) {
             let token = normalize_jwt_token_candidate(token);
             if looks_like_jwt(&token) {
@@ -1585,7 +1610,7 @@ fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     }
 
     // Check cookies for JWTs
-    for header in &record.request.headers {
+    for header in request.iter().flat_map(|request| &request.headers) {
         if header.name.eq_ignore_ascii_case("cookie") {
             for part in header.value.split(';') {
                 let part = part.trim();
@@ -1600,7 +1625,7 @@ fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     }
 
     // Check response Set-Cookie for JWTs
-    if let Some(response) = &record.response {
+    if let Some(response) = response {
         for header in &response.headers {
             if header.name.eq_ignore_ascii_case("set-cookie") {
                 if let Some(value) = header.value.split(';').next() {
@@ -1616,7 +1641,7 @@ fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     }
 
     // Check response body for JWTs (skip binary bodies)
-    if let Some(response) = &record.response {
+    if let Some(response) = response {
         if !is_binary_body(response) {
             let body = &response.body_preview;
             for token in extract_jwt_from_text(body) {
@@ -1625,9 +1650,7 @@ fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
         }
     }
 
-    for (source, token) in jwt_sources {
-        analyze_jwt(record, findings, source, &token);
-    }
+    jwt_sources
 }
 
 fn looks_like_jwt(value: &str) -> bool {

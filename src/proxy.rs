@@ -7068,6 +7068,9 @@ fn scan_record_for_session(
         if config.is_rule_enabled(crate::vulndata::findings::CATEGORY) {
             findings.extend(known_vulnerability_findings(&vulndata, &record).await);
         }
+        if config.is_rule_enabled("jwt") {
+            findings.extend(known_jwt_secret_findings(&scanner, &record).await);
+        }
         if config.enabled {
             findings.extend(passive_template_findings(&templates, &scan_session, record).await);
         }
@@ -7108,6 +7111,27 @@ async fn known_vulnerability_findings(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         crate::vulndata::findings::for_record(&index, &record)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The tokens of a record that are signed with a secret anybody knows, by the
+/// same rules: on the blocking pool, and only where a permit is free.
+async fn known_jwt_secret_findings(
+    scanner: &Arc<crate::scanner::ScannerStore>,
+    record: &TransactionRecord,
+) -> Vec<crate::scanner::ScannerFinding> {
+    if !crate::scanner::jwt_secrets::may_have_a_token(record) {
+        return Vec::new();
+    }
+    let Some(permit) = crate::scanner::jwt_secrets::try_permit() else {
+        return Vec::new();
+    };
+    let (scanner, record) = (Arc::clone(scanner), record.clone());
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        scanner.jwt_secrets.findings(&record)
     })
     .await
     .unwrap_or_default()

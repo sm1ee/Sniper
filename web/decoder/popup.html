@@ -83,6 +83,12 @@
           </div>
           <input id="input-password" type="password" autocomplete="off" />
         </div>
+        <div id="input-key-wrapper" style="display: none;">
+          <div class="title">
+            Signing key (HS256/HS384/HS512):
+          </div>
+          <input id="input-key" autocomplete="off" spellcheck="false" />
+        </div>
         <div id="input-url-wrapper" style="display: none;">
           <div class="title">
             Attack Payload (JKU/X5U/KID):
@@ -154,7 +160,7 @@
         </li>
         <li>
           <b>JWT / JSON / Morse</b>:
-          JWT encode/decode and header mutation payloads, JSON beautifier, dict beautifier, Morse encode/decode
+          JWT encode/decode, signing with a key (HS256, HS384, HS512) and header mutation payloads, JSON beautifier, dict beautifier, Morse encode/decode
         </li>
         <li>
           <b>Password</b>:

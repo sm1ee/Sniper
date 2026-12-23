@@ -59,6 +59,20 @@ and `delete` match the exact ID, and `create` rejects a duplicate ID. Writes
 keep custom rule order and unrelated settings. Stored patterns and text can hold
 sensitive values, so review `list` and `get` output before you share it.
 
+## JWTs signed with a known secret
+
+The `jwt` rule also tries a list of secrets on the HS256, HS384 and HS512 tokens
+it sees: the empty secret, the examples of jwt.io and of common libraries and
+frameworks, defaults that servers ship with, and plain words. Each is tried as
+text and as Base64. Nothing is sent. A match is one **High** finding for each host
+and secret, with the secret in it. To use one, paste the token into **Tools ▸
+JWT**, edit it, and enter the secret as the **Signing key**: **Sign** gives the
+token with a new signature.
+
+The list is tried once for a host, algorithm, key ID and issuer until Sniper
+restarts, and **Rescan** tries it again. Of the requests you send from Sniper only
+the response counts, since a token in them can be one you signed.
+
 ## `call` operations
 
 The operations are `scanner.config.get`, `scanner.config.set_enabled`,
