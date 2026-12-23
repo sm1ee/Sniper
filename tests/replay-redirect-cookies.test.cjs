@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
-async function follow(from, location, setCookies, sent = ["base=1"]) {
+async function follow(from, location, setCookies, sent = ["base=1"], path) {
   const url = new URL(from);
   const target = { scheme: url.protocol.slice(0, -1), host: url.hostname, port: url.port };
   const headers = [{ name: "Host", value: url.host }, { name: "Authorization", value: "Basic example" },
@@ -22,7 +22,7 @@ async function follow(from, location, setCookies, sent = ["base=1"]) {
     getActiveReplayTab: () => tab,
     isReplayTabSending: () => false, cloneReplayTabState: () => null,
     createDefaultEditableRequest: () => ({}), getRepeaterTargetConfig: () => target,
-    parseEditableRawRequest: () => ({ ...target, method: "GET", path: url.pathname + url.search, headers, body: "" }),
+    parseEditableRawRequest: () => ({ ...target, method: "GET", path: path ?? url.pathname + url.search, headers, body: "" }),
     replayEffectiveHttpVersion: () => null, buildEditableRawRequest: () => "",
     requireOkResponse: async () => {},
     fetch: async (_path, { body }) => ({ json: async () => JSON.parse(body) }),
@@ -30,7 +30,7 @@ async function follow(from, location, setCookies, sent = ["base=1"]) {
   });
   await c.followRedirect();
   const value = (name) => made.headers.find((header) => header.name.toLowerCase() === name)?.value;
-  return { cookie: value("cookie"), authorization: value("authorization") };
+  return { cookie: value("cookie"), authorization: value("authorization"), to: `${value("host")}${made.path}` };
 }
 
 const cookieTo = async (...args) => (await follow(...args)).cookie;
@@ -99,4 +99,14 @@ test("a cookie for a whole top level goes nowhere", async () => {
   assert.equal(await cookieTo("https://shop.example.com/", "https://www.example.com/", ["sid=1; Domain=com"]), undefined);
   assert.equal(await cookieTo("https://shop.example.com/", "/show", ["sid=1; Domain=com"]), "base=1");
   assert.equal(await cookieTo("http://localhost/", "/show", ["sid=1; Domain=localhost"]), "base=1; sid=1");
+});
+
+// The answer is that server's, whatever the request line said.
+test("Follow stays with the server that answered when the target is a whole URL", async () => {
+  for (const target of ["http://internal.example.com/admin", "http://shop.example.com:8080/go", "HTTP://internal.example.com?a"]) {
+    const made = await follow(SHOP, "/login", [], ["base=1"], target);
+    assert.equal(made.to, "shop.example.com:8080/login", target);
+    assert.equal(made.cookie, "base=1", target);
+  }
+  assert.equal((await follow(SHOP, "next", [], ["base=1"], "http://internal.example.com/a/b")).to, "shop.example.com:8080/a/next");
 });

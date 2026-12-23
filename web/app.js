@@ -26474,7 +26474,8 @@ async function followRedirect() {
       currentTarget.scheme || currentRequest.scheme || "https",
       currentTarget.host || currentRequest.host || "localhost",
       currentTarget.port || "",
-      currentRequest.path || "/",
+      // The server that answered, also where the request line held a whole URL.
+      String(currentRequest.path || "/").replace(/^https?:\/\/[^/?#]*/i, "") || "/",
     ));
     redirectUrl = new URL(location, currentUrl);
   } catch (_error) {
