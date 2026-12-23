@@ -4149,6 +4149,21 @@ fn workspace_commit_uncertain_response() -> Response {
         .into_response()
 }
 
+/// A window keeps what it sent and takes the revision alone: the document,
+/// with the body of every answer in Replay, came back after each letter.
+/// sniper-cli, and a writer that gives no name, go on from the document.
+fn saved_workspace_response(mut saved: WorkspaceStateSnapshot, session_id: Uuid) -> Response {
+    if matches!(
+        saved.client_id.as_deref(),
+        None | Some(CLI_WORKSPACE_CLIENT_ID)
+    ) {
+        saved.session_id = Some(session_id);
+        return Json(saved).into_response();
+    }
+    Json(serde_json::json!({ "revision": saved.revision, "session_id": session_id }))
+        .into_response()
+}
+
 async fn acquire_workspace_update_session(
     state: &Arc<AppState>,
     target_session_id: Uuid,
@@ -4223,10 +4238,7 @@ async fn update_workspace_state(
         .replace_workspace_state_and_persist(&session, snapshot)
         .await
     {
-        Ok(mut snapshot) => {
-            snapshot.session_id = Some(session.id());
-            Json(snapshot).into_response()
-        }
+        Ok(snapshot) => saved_workspace_response(snapshot, session.id()),
         Err(WorkspaceReplaceError::Conflict(current)) => {
             let mut current = *current;
             current.session_id = Some(session.id());
@@ -4271,10 +4283,7 @@ async fn update_workspace_state_keepalive(
         .replace_workspace_state_and_persist(&session, merged)
         .await
     {
-        Ok(mut snapshot) => {
-            snapshot.session_id = Some(session.id());
-            Json(snapshot).into_response()
-        }
+        Ok(snapshot) => saved_workspace_response(snapshot, session.id()),
         Err(WorkspaceReplaceError::Conflict(_)) => StatusCode::CONFLICT.into_response(),
         Err(WorkspaceReplaceError::Persist(error)) => {
             tracing::warn!(%error, "failed to persist workspace keepalive update");
@@ -19023,6 +19032,60 @@ mod tests {
         assert!(!tab.ws_frames_truncated);
     }
 
+    /// The window takes the revision of its own save and nothing else, while
+    /// the document holds the body of every answer in Replay.
+    #[tokio::test]
+    async fn the_windows_save_is_answered_with_its_revision_alone() {
+        let state = Arc::new(AppState::new(test_app_config("sniper-short-save-answer")).unwrap());
+        let session = state.session().await;
+        let (window, cli) = ("a-window", super::CLI_WORKSPACE_CLIENT_ID);
+        let workspace = |client_id: &str, revision: u64| WorkspaceStateSnapshot {
+            session_id: Some(session.id()),
+            client_id: Some(client_id.to_string()),
+            client_version: revision + 1,
+            revision,
+            replay: ReplayWorkspaceState {
+                tab_sequence: 1,
+                tabs: vec![ReplayTabState {
+                    id: "tab".to_string(),
+                    sequence: 1,
+                    request_text: "GET / HTTP/1.1".to_string(),
+                    ..ReplayTabState::default()
+                }],
+                ..ReplayWorkspaceState::default()
+            },
+            ..WorkspaceStateSnapshot::default()
+        };
+        let save = |snapshot: WorkspaceStateSnapshot, unloading: bool| {
+            submit_workspace_commit_test_update(state.clone(), snapshot, unloading)
+        };
+
+        for (revision, unloading) in [(0, false), (1, true)] {
+            let saved = save(workspace(window, revision), unloading).await;
+            assert_eq!(saved.status(), StatusCode::OK);
+            assert_eq!(
+                response_body_json(saved).await,
+                serde_json::json!({ "revision": revision + 1, "session_id": session.id() }),
+                "unloading: {unloading}"
+            );
+        }
+        // Another writer's save won: the window needs what it wrote.
+        let refused = save(workspace("another-window", 0), false).await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response_body_json(refused).await["replay"]["tabs"][0]["id"],
+            "tab"
+        );
+        // sniper-cli goes on from the document it gets back.
+        let saved = save(workspace(cli, 2), false).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let saved = response_body_json(saved).await;
+        assert_eq!(
+            (&saved["revision"], &saved["replay"]["tabs"][0]["id"]),
+            (&serde_json::json!(3), &serde_json::json!("tab"))
+        );
+    }
+
     #[tokio::test]
     async fn workspace_full_update_merges_incomplete_websocket_frames() {
         let state =
@@ -26966,9 +27029,6 @@ mod tests {
                 .await;
 
         assert_eq!(response.status(), super::StatusCode::OK);
-        let saved: WorkspaceStateSnapshot = response_json(response).await;
-        assert_eq!(saved.fuzzer.attack_record_id, Some(attack_id));
-        assert!(saved.fuzzer.attack_record.is_none());
         let durable = session.workspace.snapshot().await;
         assert_eq!(durable.fuzzer.attack_record_id, Some(attack_id));
         assert!(durable.fuzzer.attack_record.is_none());
