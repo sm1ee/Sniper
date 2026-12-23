@@ -858,7 +858,20 @@ async fn discovery_exposes_only_stage_one_reads_without_contacting_api() {
             operation.starts_with("findings.") || operation.starts_with("event_log.")
         })
         .collect();
-    assert_eq!(names.len(), OPERATIONS.len());
+    // The one of them that sends asks first.
+    let (sends, reads): (Vec<&str>, _) =
+        (names.into_iter()).partition(|operation| *operation == "findings.retest");
+    let retest = operations
+        .iter()
+        .find(|spec| spec["operation"] == sends[0])
+        .unwrap();
+    assert_eq!(retest["side_effect"], "write");
+    assert_eq!(retest["requires_confirmation"], true);
+    let fields = &retest["input_schema"]["properties"];
+    let id = fields["id"]["description"].as_str().unwrap();
+    assert!(id.ends_with("Finding UUID."), "{id}");
+    assert_eq!(fields["once"]["type"], "boolean");
+    assert_eq!(reads.len(), OPERATIONS.len());
     for operation in OPERATIONS {
         let spec = operations
             .iter()

@@ -619,6 +619,37 @@ async fn the_check_is_there_after_a_restart() {
     assert_eq!(json!(after)["check"]["last"]["says"], "Still there");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_command_line_prints_what_came_of_it() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let id = fixture.add_the_bug(&token).await.to_string();
+    let run = |args: Vec<&str>| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"));
+        command
+            .args(["--api", &fixture.api])
+            .args(args)
+            .env("SNIPER_DATA_DIR", &fixture.dir)
+            .env_remove("SNIPER_API_ADDR")
+            .kill_on_drop(true);
+        async move { command.output().await.unwrap() }
+    };
+    let asked = run(vec!["findings", "retest", "--id", &id]).await;
+    assert!(!asked.status.success());
+    assert_eq!(fixture.seen().len(), 0);
+    for (shop, result) in [(Shop::Open, "still_there"), (Shop::Repaired, "gone")] {
+        fixture.shop_is(shop);
+        let done = run(vec!["--yes", "findings", "retest", "--id", &id]).await;
+        assert!(done.status.success(), "{done:?}");
+        let told: Value = serde_json::from_slice(&done.stdout).unwrap();
+        assert_eq!(told["result"], result, "{told}");
+        assert_eq!((&told["sent"], fixture.seen().len()), (&json!(3), 4));
+    }
+    let finding = run(vec!["findings", "get", "--id", &id]).await;
+    let finding: Value = serde_json::from_slice(&finding.stdout).unwrap();
+    assert_eq!(finding["check"]["last"]["says"], "Gone");
+}
+
 // What holds for a Replay send holds here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_goes_outside_scope_when_that_is_blocked() {

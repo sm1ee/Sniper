@@ -28,6 +28,7 @@ use sniper::{
         BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, RequestTargetOverride,
         TransactionRecord, TransactionSummary, WebSocketSessionRecord, WebSocketSessionSummary,
     },
+    recheck::Checked,
     recon::{ReconEndpoint, ReconJob, StartRecon},
     response_changes::compare,
     runtime::{
@@ -74,6 +75,17 @@ struct SessionItemIdArgs {
     id: Uuid,
     #[arg(long)]
     session_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Args, Serialize)]
+struct FindingRetestArgs {
+    #[arg(long)]
+    id: Uuid,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// Send a request that can change something, such as a POST. It goes out once.
+    #[arg(long)]
+    once: bool,
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
@@ -465,6 +477,8 @@ enum FindingsCommand {
     Get(SessionItemIdArgs),
     /// Count all findings currently retained in the session.
     Count(SessionIdArgs),
+    /// Send the requests of a finding again and say whether it is still there.
+    Retest(FindingRetestArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -4850,7 +4864,7 @@ macro_rules! impl_op_names {
 }
 
 impl_op_names! {
-    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count" };
+    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Retest => "findings.retest" };
     EventLogCommand => { List => "event_log.list" };
     ReplayCommand => {
         List => "replay.list", Open => "replay.open", Update => "replay.update",
@@ -4923,6 +4937,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("findings.list", "findings list", "List newest stored finding summaries without detail, evidence or captured bodies. Each issue is stored once: a missing header, CORS policy or cookie flag per host, an exposed endpoint or open redirect per endpoint, a leaked value per value, linked to the first request that showed it. Defaults to 100; limit-only, not cursor pagination. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20})]);
         ("findings.get", "findings get --id <uuid>", "Read one stored finding, including potentially sensitive detail and evidence. Does not fetch its linked captured transaction or send traffic. Omitted session_id pins the active session.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.count", "findings count", "Count findings currently retained in one session. Omitted session_id pins the active session.", Read, false, &[], vec![json!({})]);
+        ("findings.retest", "findings retest --id <uuid>", "Send the requests of a finding again and say whether it is still there. For a finding the agent wrote with a control request: the attack goes out three times and the control once, and Sniper judges the answers by the condition the finding has. A request that can change something, such as a POST, goes out once and only with once. `says` is the result in words, `result` one of still_there, gone, control_same and signed_out. Exits 0 whatever the result.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("event_log.list", "event-log list", "List newest stored session event messages, which can contain sensitive metadata. Defaults to 100; limit-only, not cursor pagination. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.browser.list", "capture browser list", "List the browsers Sniper knows on this platform: whether each is installed, how an agent drives it, what that driver offers, and what is missing. `default` marks the one that opens when none is named; `preferred` marks the one the user saved; `install_url` is where to download one that is missing.", Read, false, &[], vec![json!({})]);
         ("capture.browser.open", "capture browser open", "Open a browser already wired to this Sniper: proxy set, CA trusted, persistent Sniper profile. With no browser named it opens the saved default, else ego, Aside or BrowserOS neo when installed, else Chrome or another Chromium-family browser, so read `control` rather than assume a DevTools endpoint. Pass agent to get a `control` an agent can drive it with. Pass session_id to open it for a session of your own: it goes through that session's own port, opened if it is closed, and has a browser profile of its own; Aside is not opened that way. `color` and `color_name` say the colour the window wears, so the person can be told which window it is; `sign_ins_copied` says it started with sign-ins of Sniper's other browsers of the same kind.", Write, false, &[], vec![json!({"browser":"auto","agent":true})]);
@@ -7138,6 +7153,10 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
                 .extend([json!("detail"), json!("evidence")]);
             finding["properties"]["detail"] = json!({"type":"string"});
             finding["properties"]["evidence"] = json!({"type":"string"});
+            finding["properties"]["check"] = json!({
+                "type":"object",
+                "description":"How findings.retest looks at it again, and in `last` what came of it. Absent from a finding that cannot be checked."
+            });
             finding
         }
         "findings.count" => json!({
@@ -7512,6 +7531,24 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             }));
         }
     }
+    if operation == "findings.retest" {
+        properties.insert(
+            "id".into(),
+            legacy_uuid_input_schema(false, "Finding UUID."),
+        );
+        properties.insert(
+            "session_id".into(),
+            legacy_uuid_input_schema(
+                true,
+                "Send from this session without switching it; omitted or null pins the active session.",
+            ),
+        );
+        properties.insert("once".into(), json!({
+            "type":"boolean",
+            "default":false,
+            "description":"Send a request that can change something, such as a POST. It goes out once."
+        }));
+    }
     if matches!(
         operation,
         "capture.http.select" | "capture.http.delete" | "capture.http.clear" | "session.rename"
@@ -7603,6 +7640,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
         "findings.list" | "event_log.list" => &["session_id", "limit"],
         "findings.get" => &["id", "session_id"],
         "findings.count" => &["session_id"],
+        "findings.retest" => &["id", "session_id", "once"],
         "recon.list" => &["session_id"],
         "recon.stop" => &["session_id", "id"],
         "recon.start" => &[
@@ -8005,6 +8043,7 @@ fn command_input_preview(command: &Command) -> Value {
             FindingsCommand::List(args) => json_preview(args),
             FindingsCommand::Get(args) => json_preview(args),
             FindingsCommand::Count(args) => json_preview(args),
+            FindingsCommand::Retest(args) => json_preview(args),
         },
         Command::EventLog {
             command: EventLogCommand::List(args),
@@ -8878,6 +8917,14 @@ fn session_read_list_path(base: &str, session_id: Option<Uuid>, limit: usize) ->
     session_query_path(&format!("{base}?limit={limit}"), session_id)
 }
 
+fn finding_retest_path(args: &FindingRetestArgs, session_id: Option<Uuid>) -> String {
+    let once = if args.once { "?once=true" } else { "" };
+    session_query_path(
+        &format!("/api/findings/{}/retest{once}", args.id),
+        session_id,
+    )
+}
+
 fn findings_api_preview(command: &FindingsCommand) -> Value {
     let path = match command {
         FindingsCommand::List(args) => {
@@ -8887,6 +8934,9 @@ fn findings_api_preview(command: &FindingsCommand) -> Value {
             session_query_path(&format!("/api/findings/{}", args.id), args.session_id)
         }
         FindingsCommand::Count(args) => session_query_path("/api/findings/count", args.session_id),
+        FindingsCommand::Retest(args) => {
+            return api_preview("POST", finding_retest_path(args, args.session_id), None)
+        }
     };
     api_preview("GET", path, None)
 }
@@ -9024,7 +9074,7 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
     }
     if matches!(
         command.operation_name(),
-        "replay.send" | "fuzzer.run" | "sequence.run" | "tcp.replay"
+        "replay.send" | "fuzzer.run" | "sequence.run" | "tcp.replay" | "findings.retest"
     ) {
         notes.push("This operation may send traffic; failed sends should not be retried blindly.");
     }
@@ -9744,6 +9794,13 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
         },
         "findings.count" => Command::Findings {
             command: FindingsCommand::Count(call_session_id(operation, input)?),
+        },
+        "findings.retest" => Command::Findings {
+            command: FindingsCommand::Retest(FindingRetestArgs {
+                id: call_required(operation, input, "id")?,
+                session_id: call_optional(operation, input, "session_id")?,
+                once: call_bool(operation, input, "once")?,
+            }),
         },
         "event_log.list" => Command::EventLog {
             command: EventLogCommand::List(SessionReadListArgs {
@@ -17118,6 +17175,12 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
             let path = session_query_path("/api/findings/count", Some(session_id));
             let count: FindingsCount = api.get_json(&path).await?;
             print_session_read_json(&count, session_id)
+        }
+        FindingsCommand::Retest(args) => {
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let path = finding_retest_path(&args, Some(session_id));
+            let checked: Checked = api.post_json_long(&path, &json!({})).await?;
+            print_session_read_json(&checked, session_id)
         }
     }
 }
@@ -25370,6 +25433,32 @@ mod tests {
             let session_id_schema = &spec.input_schema["properties"]["session_id"];
             assert!(session_id_schema.get("format").is_none());
             assert_eq!(session_id_schema["type"], json!(["string", "null"]));
+        }
+    }
+
+    #[test]
+    fn a_retest_is_a_send_that_says_when_it_can_change_something() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        for (args, input, query) in [
+            (vec![], json!({"id":id}), ""),
+            (vec!["--once"], json!({"id":id,"once":true}), "?once=true"),
+        ] {
+            let argv = ["sniper-cli", "findings", "retest", "--id", id];
+            let direct = Cli::try_parse_from(argv.into_iter().chain(args)).unwrap();
+            let call = command_from_operation_input("findings.retest", &input).unwrap();
+            assert_eq!(
+                command_input_preview(&direct.command),
+                command_input_preview(&call)
+            );
+            assert!(call.requires_confirmation());
+            let plan = dry_run_command(&call).unwrap();
+            assert_eq!(plan["side_effect"], "write");
+            assert_eq!(plan["api"]["method"], "POST");
+            assert_eq!(
+                plan["api"]["path"],
+                format!("/api/findings/{id}/retest{query}")
+            );
+            assert!(plan["notes"].to_string().contains("may send traffic"));
         }
     }
 
