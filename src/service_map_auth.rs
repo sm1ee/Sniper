@@ -149,7 +149,7 @@ pub fn api_key_header(name: &str) -> bool {
 
 /// Whether a request signs in with this header.
 pub fn signs_in(name: &str, value: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = name.trim().to_ascii_lowercase();
     matches!(name.as_str(), "cookie" | "authorization")
         || api_key_header(&name)
         || credential_header(&name, value)
@@ -184,7 +184,8 @@ pub(crate) fn credentials(value: &str) -> (Option<&str>, &str) {
 }
 
 /// A header's value with what signs in replaced: the names and flags of cookies
-/// stay, and so does the scheme of a credential.
+/// stay, and so does the scheme of a credential. Replay sends a name with a
+/// space at its end as it is written, and some servers read it.
 pub fn mask(name: &str, value: &str, stand_in: &dyn Fn(&str) -> String) -> String {
     let value = value.trim();
     // `Bearer {{token}}` of a sequence has nothing to hide.
@@ -208,7 +209,7 @@ pub fn mask(name: &str, value: &str, stand_in: &dyn Fn(&str) -> String) -> Strin
             format!("{name}={hidden}")
         }
     };
-    let name = name.to_ascii_lowercase();
+    let name = name.trim().to_ascii_lowercase();
     match name.as_str() {
         "cookie" => {
             let pairs = value.split(';').map(str::trim).map(cookie);
@@ -398,6 +399,10 @@ mod tests {
         for (name, value, shown) in [
             ("Cookie", "a=1; b=x=y; c=", "a=<1>; b=<3>; c="),
             ("cookie", "bare", "<4>"),
+            // Some servers read these too, and Replay sends them as written.
+            ("Cookie ", "a=1", "a=<1>"),
+            ("COOKIE\t", "a=1", "a=<1>"),
+            ("Authorization ", "Bearer abc", "Bearer <3>"),
             (
                 "Set-Cookie",
                 "id=7; Secure; SameSite=Lax",
@@ -440,6 +445,7 @@ mod tests {
             let short = |value: &str| format!("<{}>", value.len());
             assert_eq!(mask(name, value, &short), shown, "{name}: {value}");
         }
+        assert!(signs_in("Cookie ", "a=1") && signs_in("authorization\t", "abc"));
     }
     use crate::model::MessageRecord;
 
