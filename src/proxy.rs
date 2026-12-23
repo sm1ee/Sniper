@@ -1744,12 +1744,18 @@ fn client_certificate_hint(error: &reqwest::Error) -> &'static str {
 async fn log_unanswered(
     session: &SessionContext,
     error: reqwest::Error,
+    // Of the first try, when `error` is of the second one: the platform's
+    // words for the same alert do not say which it was.
+    first_hint: &'static str,
     url: &Uri,
     record_id: Uuid,
 ) -> String {
     let host = url.host().unwrap_or_default().to_string();
     let url = url.to_string();
-    let hint = client_certificate_hint(&error);
+    let hint = match client_certificate_hint(&error) {
+        "" if error.is_connect() => first_hint,
+        hint => hint,
+    };
     // Without its name, a chain that is down reads as a site that refuses.
     let chain = session.runtime.upstream_proxy().await;
     let through = match chain.url.rsplit("://").next() {
@@ -6969,6 +6975,7 @@ async fn execute_streaming_http_exchange(
         send_result = build_outbound(client).send().await;
     }
     let mut over_legacy_tls = false;
+    let mut first_hint = "";
     if let Err(error) = &send_result {
         // Not under another name: that client would look it up.
         if outbound_uri_authority.is_none()
@@ -6983,10 +6990,8 @@ async fn execute_streaming_http_exchange(
                 peer_capture.use_attempt(upstream_proxy.route_snapshot());
                 let retried = build_outbound(&legacy_client).send().await;
                 over_legacy_tls = retried.is_ok();
-                // The platform's words for the same alert do not say which.
-                if over_legacy_tls || client_certificate_hint(error).is_empty() {
-                    send_result = retried;
-                }
+                first_hint = client_certificate_hint(error);
+                send_result = retried;
             }
         }
     }
@@ -7041,6 +7046,7 @@ async fn execute_streaming_http_exchange(
             request_http_version,
             absolute_uri,
             send_result,
+            first_hint,
             whole,
             peer_capture,
             response_rules,
@@ -7190,7 +7196,8 @@ async fn execute_streaming_http_exchange(
             )
         }
         Err(error) => {
-            let message = log_unanswered(&session, error, &absolute_uri, record_id).await;
+            let message =
+                log_unanswered(&session, error, first_hint, &absolute_uri, record_id).await;
             notes.push(message.clone());
             let (response, response_capture) = synthetic_error_response_for_method(
                 StatusCode::BAD_GATEWAY,
@@ -7963,6 +7970,7 @@ async fn execute_http_exchange_with_rules(
         notes.push(SENT_AGAIN_NOTE.to_string());
         send_result = build_outbound(client).send().await;
     }
+    let mut first_hint = "";
     if let Err(error) = &send_result {
         // Never retry on the generic legacy TLS client when a Replay target
         // override is active (that client has neither resolve_to_addrs nor
@@ -7985,10 +7993,8 @@ async fn execute_http_exchange_with_rules(
                             .to_string(),
                     );
                 }
-                // The platform's words for the same alert do not say which.
-                if retried.is_ok() || client_certificate_hint(error).is_empty() {
-                    send_result = retried;
-                }
+                first_hint = client_certificate_hint(error);
+                send_result = retried;
             }
         }
     }
@@ -8007,6 +8013,7 @@ async fn execute_http_exchange_with_rules(
         request_http_version,
         absolute_uri,
         send_result,
+        first_hint,
         None,
         peer_capture,
         response_rules,
@@ -8035,6 +8042,7 @@ async fn finish_buffered_http_exchange(
     request_http_version: Option<Version>,
     absolute_uri: Uri,
     send_result: std::result::Result<reqwest::Response, reqwest::Error>,
+    first_hint: &'static str,
     // The body, if it was read already.
     read: Option<(Bytes, Option<anyhow::Error>)>,
     peer_capture: FrozenSocketPeerCapture,
@@ -8160,7 +8168,7 @@ async fn finish_buffered_http_exchange(
             }
         }
         Err(error) => {
-            let message = log_unanswered(&session, error, &absolute_uri, meta.id).await;
+            let message = log_unanswered(&session, error, first_hint, &absolute_uri, meta.id).await;
             notes.push(message.clone());
             meta.into_error_exchange(&state, StatusCode::BAD_GATEWAY, message, notes, None)
         }
@@ -11544,6 +11552,7 @@ mod tests {
                 Some(Version::HTTP_11),
                 Uri::from_static("https://example.com/"),
                 Ok(response),
+                "",
                 None,
                 enabled_peer_capture(),
                 Vec::new(),
@@ -11582,6 +11591,7 @@ mod tests {
             Some(Version::HTTP_11),
             Uri::from_static("https://example.com/"),
             Err(error),
+            "",
             None,
             enabled_peer_capture(),
             Vec::new(),

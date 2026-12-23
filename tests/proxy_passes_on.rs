@@ -359,6 +359,60 @@ async fn a_server_that_wants_a_client_certificate_is_said_to() {
     }
 }
 
+// The first try's "handshake failure" stood there, though the second one got
+// further: the server had the request and hung up on it.
+#[tokio::test]
+async fn an_old_server_is_shown_with_the_error_of_the_try_that_got_further() {
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.cert.der().clone()],
+            PrivateKeyDer::from(key),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut first, _)) = listener.accept().await {
+            // Stands for ciphers that only the platform's TLS has.
+            let _ = first.read(&mut [0; 4096]).await;
+            let _ = first.write_all(&[21, 3, 3, 0, 2, 2, 40]).await;
+            drop(first);
+            let (second, _) = listener.accept().await.unwrap();
+            if let Ok(mut second) = acceptor.accept(second).await {
+                let _ = second.read(&mut [0; 4096]).await;
+            }
+        }
+    });
+    let proxy = Proxy::start("old-ciphers").await;
+    for insecure in [true, false] {
+        let update = RuntimeSettingsUpdate {
+            upstream_insecure: Some(insecure),
+            ..Default::default()
+        };
+        proxy.update(update).await;
+        let mut browser = Browser::open(&proxy, site, false).await;
+        let request = format!("GET https://{site}/{insecure} HTTP/1.1\r\nHost: {site}\r\n\r\n");
+        browser.stream.write_all(request.as_bytes()).await.unwrap();
+        let path = format!("/{insecure}");
+        let proxied = proxy.row(&path, |row| row.status.is_some()).await;
+        for row in [proxied, proxy.replay("https", site).await] {
+            let notes = format!("{:?}", row.notes);
+            assert!(notes.contains("Upstream request failed"), "{notes}");
+            assert!(!notes.contains("HandshakeFailure"), "{notes}");
+            // The request arrived, so no certificate is asked for.
+            let hinted = notes.contains("client certificate");
+            assert_eq!(hinted, !insecure, "{notes}");
+        }
+    }
+}
+
 /// An address that nothing listens on.
 async fn closed() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
