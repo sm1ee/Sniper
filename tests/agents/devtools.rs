@@ -68,7 +68,7 @@ pub struct Browser {
     pub holds_on: bool,
     /// What `DOM.describeNode` says of the element that has the keys.
     pub focused: Option<Value>,
-    /// Where the link leads that has the keys.
+    /// Where the link leads that has the keys, or would have the click.
     pub leads_to: &'static str,
     /// Counts up when a tab shows another document.
     pub documents: HashMap<String, usize>,
@@ -301,7 +301,11 @@ impl Browser {
                 if function.contains("this.labels") && self.label {
                     return (json!({ "result": { "objectId": "label" } }), None);
                 }
-                if params["objectId"] == "focused" {
+                let looks = function.contains("elementFromPoint");
+                if looks && !function.contains("is covered by") {
+                    return (json!({ "result": { "objectId": "under" } }), None);
+                }
+                if matches!(params["objectId"].as_str(), Some("focused" | "under")) {
                     return (json!({ "result": { "value": self.leads_to } }), None);
                 }
                 let answer = match function.contains("elementFromPoint") {

@@ -173,8 +173,8 @@ impl Writer<'_> {
             }
         }
         let leads_to = mark.and_then(|id| {
-            let mut around = self.around(id);
-            around.find_map(|(_, element)| element.leads_to.as_deref())
+            self.around(id)
+                .find_map(|(_, element)| element.leads_to.as_deref())
         });
         if let Some(url) = leads_to {
             text += &format!(" {url}");
@@ -202,16 +202,16 @@ impl Writer<'_> {
         self.children(node, nodes, inside, lines);
     }
 
-    /// An element and the ones it is in, as far as a click handler is looked for.
+    /// An element and the ones it is in.
     fn around(&self, id: u64) -> impl Iterator<Item = (u64, &Element)> {
         let of = |id: u64| Some((id, self.elements.get(&id)?));
-        std::iter::successors(of(id), move |(_, element)| of(element.parent?)).take(AROUND)
+        std::iter::successors(of(id), move |(_, element)| of(element.parent?))
     }
 
     /// Whether a click there is for a script of the page. A handler on the
     /// whole page says nothing of one part of it.
     fn clicked(&self, id: u64) -> bool {
-        self.around(id).any(|(_, element)| {
+        self.around(id).take(AROUND).any(|(_, element)| {
             element.clickable && !matches!(element.tag.as_str(), "HTML" | "BODY" | "#document")
         })
     }
@@ -324,13 +324,17 @@ fn elements(snapshot: &Value) -> HashMap<u64, Element> {
                 ..Element::default()
             };
             let attributes = nodes["attributes"][at].as_array();
+            let mut names = attributes.into_iter().flatten().step_by(2);
+            let has_href = names.any(|name| string(name) == Some("href"));
             for pair in attributes.into_iter().flat_map(|all| all.chunks_exact(2)) {
                 let value = string(&pair[1]).unwrap_or_default();
                 match (element.tag.as_str(), string(&pair[0])) {
                     ("INPUT", Some("type")) => {
                         element.password = value.eq_ignore_ascii_case("password")
                     }
-                    ("A" | "AREA", Some("href")) => {
+                    // The older name for it in a drawing, which counts only alone.
+                    ("A", Some("xlink:href")) if has_href => {}
+                    ("A" | "AREA", Some("href" | "xlink:href")) => {
                         let url = url::Url::options().base_url(base.as_ref()).parse(value);
                         element.leads_to = url
                             .ok()
@@ -552,6 +556,43 @@ text "Plain"
 button "Save" @26 disabled
   text "Save now"
 text "Only the page listens""#
+        );
+    }
+
+    #[test]
+    fn where_a_link_leads_is_told_of_all_that_is_in_it() {
+        let nodes = vec![
+            node(1, "RootWebArea", "", &[2, 8, 9, 10], json!({})),
+            node(2, "link", "Offer", &[7], json!({})),
+            node(7, "button", "More", &[], json!({})),
+            node(8, "link", "Chart", &[], json!({})),
+            node(9, "link", "Pie", &[], json!({})),
+            node(10, "link", "Bar", &[], json!({})),
+        ];
+        // A link of a drawing can have its address under an older name.
+        let (new, old) = (("href", "/new"), ("xlink:href", "/old"));
+        let snapshot = snapshot(
+            "https://shop.example.com/",
+            &[
+                (1, 0, "BODY", &[], false),
+                (2, 1, "A", &[("href", "/offer")], false),
+                (3, 2, "DIV", &[], false),
+                (4, 3, "DIV", &[], false),
+                (5, 4, "DIV", &[], false),
+                (6, 5, "DIV", &[], false),
+                (7, 6, "BUTTON", &[], false),
+                (8, 1, "a", &[old], false),
+                (9, 1, "a", &[old, new], false),
+                (10, 1, "a", &[new, old], false),
+            ],
+        );
+        assert_eq!(
+            text(&[Frame { owner: None, nodes }], &snapshot),
+            r#"link "Offer" @2 https://shop.example.com/offer
+  button "More" @7 https://shop.example.com/offer
+link "Chart" @8 https://shop.example.com/old
+link "Pie" @9 https://shop.example.com/new
+link "Bar" @10 https://shop.example.com/new"#
         );
     }
 

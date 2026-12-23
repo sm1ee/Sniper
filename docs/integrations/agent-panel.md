@@ -161,9 +161,10 @@ out. A request to Sniper itself is never sent, and neither is one that a Match &
 Replace rule would send to another host. The same goes for the requests of the
 Fuzzer, a sequence, a scan and Recon, and for TCP data that the agent sends or
 changes: all of them have to go where the agent may send. In the browser that is the
-address it goes to, the site of the page it uses, and where a link leads that it
-clicks or presses Enter on. A scan, Recon and opening a browser show a card in
-**Send in Scope** too. So does a link in ego lite that does not say where it leads.
+address it goes to, the site of the page it uses, and where a link leads that a click
+or a key would open. A scan, Recon and opening a browser show a card in
+**Send in Scope** too. So does a link in ego lite that does not say where it leads,
+and if it leads to another site it is not opened.
 Where a form of the page sends to is not looked at, nor what the page sends by itself:
 **Block requests outside Scope** stops both.
 

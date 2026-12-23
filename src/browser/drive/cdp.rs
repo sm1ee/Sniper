@@ -467,18 +467,23 @@ impl Wire {
         }
     }
 
-    /// The address of the link that has the keys: Enter is a click on it.
-    async fn enter_opens(&mut self) -> Result<String, String> {
-        let focused = self.evaluate(CALL, FOCUSED).await?;
-        let Some(element) = focused["objectId"].as_str() else {
-            return Ok(String::new());
+    /// Refuses a click or a key for `element` that would open another site than
+    /// the card has. What is in the target, or around it, can be a link too.
+    async fn stays_on(&mut self, element: &Value, origins: &[String]) -> Result<(), String> {
+        let Some(element) = element["objectId"].as_str() else {
+            return Ok(());
         };
         let call = json!({
             "functionDeclaration": LEADS_TO, "objectId": element, "returnByValue": true,
         });
         let answer = self.call("Runtime.callFunctionOn", call).await?;
-        let to = answer["result"]["value"].as_str().unwrap_or_default();
-        Ok(to.to_string())
+        // A page can make the function fail.
+        let to = answer["result"]["value"].as_str();
+        let to = to.ok_or("It cannot be told where this leads. Use goto.")?;
+        match origin(to).is_some_and(|site| !origins.contains(&site)) {
+            true => Err(leads_away(to)),
+            false => Ok(()),
+        }
     }
 
     /// Sends what the mouse or the keys do. A page can close itself upon it, which
@@ -657,6 +662,9 @@ impl Driver<'_> {
                 wire.mouse("mouseMoved", at, json!({})).await?;
                 // What came up under the mouse would take the click.
                 wire.reaches(*target, element, at).await?;
+                let under = wire.run_for(element, UNDER, json!([at.0, at.1]), false);
+                let under = under.await?;
+                wire.stays_on(&under, origins).await?;
                 let button = json!({ "button": "left", "clickCount": 1 });
                 wire.mouse("mousePressed", at, button.clone()).await?;
                 wire.mouse("mouseReleased", at, button).await?;
@@ -684,11 +692,11 @@ impl Driver<'_> {
                     let node = json!({ "backendNodeId": target });
                     let focused = wire.call("DOM.focus", node).await;
                     focused.map_err(|error| gone(*target, error))?;
-                } else if *key == "Enter" {
-                    let to = wire.enter_opens().await?;
-                    if origin(&to).is_some_and(|site| !origins.contains(&site)) {
-                        return Err(leads_away(&to));
-                    }
+                }
+                // They are a click on a link, or on a button in one.
+                if ["Enter", "Space"].contains(key) {
+                    let focused = wire.evaluate(CALL, FOCUSED).await?;
+                    wire.stays_on(&focused, origins).await?;
                 }
                 wire.press(key).await?;
             }
@@ -1185,15 +1193,38 @@ const FOCUSED: &str = r#"(() => {
   return at;
 })()"#;
 
+/// The innermost element at this place of the page.
+const UNDER: &str = r#"function (x, y) {
+  let page = this.ownerDocument;
+  for (let frame; (frame = page.defaultView?.frameElement); ) page = frame.ownerDocument;
+  let hit;
+  for (; page; page = hit?.contentDocument) {
+    if (hit) {
+      const box = hit.getBoundingClientRect();
+      x -= box.left + hit.clientLeft;
+      y -= box.top + hit.clientTop;
+    }
+    hit = page.elementFromPoint(x, y);
+    for (let inner; (inner = hit?.shadowRoot?.elementFromPoint(x, y)) && inner !== hit; ) hit = inner;
+  }
+  return hit;
+}"#;
+
 /// Where the link leads that an element is, or is in. "" for none.
 /// shortcut: one in a closed shadow root is not seen, look there with
 /// `DOM.describeNode` once a site is found that has its links in one.
 const LEADS_TO: &str = r#"function () {
-  for (let at = this; at; at = at.getRootNode().host) {
-    const link = at.closest("a[href], area[href]");
-    if (!link) continue;
-    const to = link.getAttribute("href");
-    return URL.canParse(to, link.baseURI) ? new URL(to, link.baseURI).href : "";
+  // A form has its fields in place of parts of its own that have their names.
+  const part = (of, name, at) => Reflect.get(of.prototype, name, at);
+  for (let at = this; at; ) {
+    if (["A", "AREA"].includes(part(Element, "tagName", at).toUpperCase())) {
+      // A link of a drawing can have its address under an older name.
+      const to = at.getAttribute("href") ?? at.getAttributeNS("http://www.w3.org/1999/xlink", "href");
+      if (to !== null) return URL.canParse(to, at.baseURI) ? new URL(to, at.baseURI).href : "";
+    }
+    // What a web component was given is where its slot is.
+    const around = part(Element, "assignedSlot", at) || part(Node, "parentElement", at);
+    at = around || Node.prototype.getRootNode.call(at).host;
   }
   return "";
 }"#;
@@ -1559,7 +1590,8 @@ mod tests {
                defaultView: {{ frameElement: null,
                  getComputedStyle: (it) => ({{ pointerEvents: it.lets ? 'none' : 'auto' }}) }} }});
              const node = (tagName, more = {{}}) => ({{ nodeType: 1, tagName, id: '', innerText: '',
-               getAttribute: () => null, getRootNode: () => ({{}}),
+               getAttribute: () => null, getAttributeNS: () => null,
+               getRootNode() {{ return this.root ?? {{}}; }},
                matches: () => false,
                closest(names) {{
                  for (let at = this; at; at = at.parentNode)
@@ -1660,6 +1692,70 @@ mod tests {
                 return;
             };
             assert_eq!(said, why, "{made}");
+        }
+    }
+
+    #[test]
+    fn a_link_is_looked_for_where_a_click_goes_through() {
+        let made = |parts: &str, it: &str| {
+            format!(
+                "const part = (name) => ({{ get() {{ return (this.own ?? this)[name]; }} }});
+                 const parts = (names) => Object.fromEntries(names.map((name) => [name, part(name)]));
+                 const getRootNode = {{ value() {{ return node('A').getRootNode.call(this); }} }};
+                 const Element = {{ prototype:
+                   Object.defineProperties({{}}, parts(['tagName', 'assignedSlot'])) }};
+                 const Node = {{ prototype: Object.defineProperties({{}},
+                   {{ ...parts(['parentElement']), getRootNode }}) }};
+                 const baseURI = 'https://shop.example.com/';
+                 const under = (more) => node('SPAN', more);
+                 const link = node('A', {{ baseURI, getAttribute: () => '/a' }});
+                 const chart = node('a', {{ baseURI, getAttributeNS: (space, name) =>
+                   space.endsWith('/xlink') && name === 'href' ? '/chart' : null }});
+                 {parts}; const it = {it}"
+            )
+        };
+        for (parts, it, leads_to) in [
+            ("", "under()", ""),
+            ("", "link", "https://shop.example.com/a"),
+            (
+                "",
+                "under({ parentElement: under({ parentElement: link }) })",
+                "https://shop.example.com/a",
+            ),
+            // What a web component was given is where its slot is.
+            (
+                "const slot = node('SLOT', { parentElement: link })",
+                "under({ assignedSlot: slot, parentElement: node('MY-CARD') })",
+                "https://shop.example.com/a",
+            ),
+            (
+                "",
+                "under({ root: { host: link } })",
+                "https://shop.example.com/a",
+            ),
+            // A form has its fields in place of parts that have their names.
+            (
+                "const field = node('INPUT'); const own = { tagName: 'FORM', parentElement: link };
+                 const form = node(field, { assignedSlot: field, parentElement: field, own })",
+                "under({ parentElement: form })",
+                "https://shop.example.com/a",
+            ),
+            // A link of a drawing can have its address under an older name.
+            (
+                "",
+                "under({ parentElement: chart })",
+                "https://shop.example.com/chart",
+            ),
+            (
+                "chart.getAttribute = () => '/b'",
+                "chart",
+                "https://shop.example.com/b",
+            ),
+        ] {
+            let Some(said) = played(LEADS_TO, &made(parts, it)) else {
+                return;
+            };
+            assert_eq!(said, leads_to, "{parts} {it}");
         }
     }
 
@@ -1895,7 +1991,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enter_opens_no_other_site_than_the_card_has() {
+    async fn no_click_and_no_key_opens_another_site_than_the_card_has() {
         let (shop, mut drive) = (shop().await, Drive::default());
         round(&shop, &mut drive, &[]).await.unwrap();
         let press = |key, target| Step::Press {
@@ -1907,20 +2003,28 @@ mod tests {
             browser.focused = Some(json!({ "nodeName": "A" }));
             browser.leads_to = "https://pay.example.com/a";
         });
-        let steps = [press("Tab", None), press("Enter", None)];
-        let outcome = round(&shop, &mut drive, &steps).await.unwrap();
-        let why = "Enter would open https://pay.example.com. Press it with the link as its \
-                   `target`.";
-        assert_eq!((outcome.done, outcome.failed.as_deref()), (1, Some(why)));
-        assert_eq!(shop.asked("Input.dispatchKeyEvent").len(), 2);
-        // The card has the address of a target, and another key opens nothing.
-        let steps = [press("Enter", Some(21)), press("Space", None)];
-        let outcome = round(&shop, &mut drive, &steps).await.unwrap();
-        assert_eq!((outcome.done, outcome.failed), (2, None));
+        for step in [
+            // Such as on an item of a list that holds a link.
+            click(false),
+            press("Space", Some(21)),
+            press("Enter", Some(21)),
+            press("Enter", None),
+        ] {
+            let steps = [press("Tab", None), step];
+            let outcome = round(&shop, &mut drive, &steps).await.unwrap();
+            let why = "This would open https://pay.example.com. Use the mark of the link itself, \
+                       or goto.";
+            assert_eq!((outcome.done, outcome.failed.as_deref()), (1, Some(why)));
+        }
+        let keys = shop.asked("Input.dispatchKeyEvent");
+        assert!(keys.iter().all(|event| event["code"] == "Tab"));
+        let mouse = shop.asked("Input.dispatchMouseEvent");
+        assert!(mouse.iter().all(|event| event["type"] == "mouseMoved"));
         for leads_to in ["https://shop.example.com/a", ""] {
             shop.with(|browser| browser.leads_to = leads_to);
-            let outcome = round(&shop, &mut drive, &[press("Enter", None)]).await;
-            assert_eq!(outcome.unwrap().done, 1);
+            let steps = [press("Enter", None), press("Space", None), click(false)];
+            let outcome = round(&shop, &mut drive, &steps).await.unwrap();
+            assert_eq!((outcome.done, outcome.failed), (3, None));
         }
     }
 

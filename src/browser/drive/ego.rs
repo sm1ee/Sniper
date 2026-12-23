@@ -316,6 +316,43 @@ mod tests {
         assert_eq!(whole, format!("{before}{literal}{after}"));
     }
 
+    #[test]
+    fn a_link_in_ego_is_looked_for_where_the_mouse_and_the_keys_are() {
+        let (_, function) = SCRIPT.split_once("const leadsTo = ").unwrap();
+        let (function, _) = function.split_once("\n};").unwrap();
+        let script = format!(
+            "const baseURI = 'https://shop.example.com/';
+             const part = (name) => ({{ get() {{ return this[name]; }} }});
+             const Element = {{ prototype: Object.defineProperties({{}},
+               {{ tagName: part('tagName'), assignedSlot: part('assignedSlot') }}) }};
+             const Node = {{ prototype: Object.defineProperties({{}},
+               {{ parentElement: part('parentElement') }}) }};
+             const node = (tagName, more) => ({{ tagName, baseURI,
+               getAttribute: () => null, getAttributeNS: () => null, ...more }});
+             const chart = node('a', {{ getAttributeNS: (space, name) =>
+               space.endsWith('/xlink') && name === 'href' ? '/chart' : null }});
+             const link = node('A', {{ getAttribute: () => '/a' }});
+             const span = node('SPAN', {{ parentElement: node('B', {{ parentElement: link }}) }});
+             const list = node('UL', {{ shadowRoot: {{ querySelectorAll: () => [link, span] }} }});
+             globalThis.document = {{ activeElement: node('text', {{ parentElement: chart }}),
+               querySelectorAll: () => [list] }};
+             process.stdout.write(JSON.stringify(({function}\n}})()));"
+        );
+        let node = std::process::Command::new("node");
+        let Ok(output) = { node }.arg("-e").arg(script).output() else {
+            eprintln!("skipped: node is not installed");
+            return;
+        };
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({
+                "keys": "https://shop.example.com/chart",
+                "mouse": "https://shop.example.com/a",
+            })
+        );
+    }
+
     /// Plays `ego-browser`: it runs the script on spaces that it keeps in a
     /// file, and writes down there what was called.
     #[cfg(unix)]
@@ -534,7 +571,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn enter_in_ego_opens_no_other_site_than_the_card_has() {
+    async fn no_click_and_no_key_in_ego_opens_another_site_than_the_card_has() {
         let Some(ego) = Ego::new(json!([])) else {
             return;
         };
@@ -546,18 +583,26 @@ mod tests {
             accept: false,
         };
         ego.change(|state| state["leads_to"] = json!("https://pay.example.com/a"));
-        let steps = [press("Tab", None), press("Enter", None)];
-        let outcome = ego.does(&mut drive, &steps).await;
-        let why = "Enter would open https://pay.example.com. Press it with the link as its \
-                   `target`.";
-        assert_eq!((outcome.done, outcome.failed.as_deref()), (1, Some(why)));
-        let steps = [press("Enter", Some(22)), press("Space", None)];
-        let outcome = ego.does(&mut drive, &steps).await;
-        assert_eq!((outcome.done, outcome.failed), (2, None));
+        for step in [
+            click(false),
+            press("Space", Some(22)),
+            press("Enter", Some(22)),
+            press("Enter", None),
+        ] {
+            let outcome = ego.does(&mut drive, &[press("Tab", None), step]).await;
+            let why = "This would open https://pay.example.com. Use the mark of the link itself, \
+                       or goto.";
+            assert_eq!((outcome.done, outcome.failed.as_deref()), (1, Some(why)));
+        }
+        let calls = ego.calls();
+        assert!(!calls.iter().any(|call| call[0] == "p1.click"));
+        let keys = calls.iter().filter(|call| call[0] == "keyboard.press");
+        assert!(keys.into_iter().all(|call| call[1] == "Tab"));
         for leads_to in ["https://shop.example.com/a", ""] {
             ego.change(|state| state["leads_to"] = json!(leads_to));
-            let outcome = ego.does(&mut drive, &[press("Enter", None)]).await;
-            assert_eq!((outcome.done, outcome.failed), (1, None));
+            let steps = [press("Enter", None), press("Space", None), click(false)];
+            let outcome = ego.does(&mut drive, &steps).await;
+            assert_eq!((outcome.done, outcome.failed), (3, None));
         }
     }
 

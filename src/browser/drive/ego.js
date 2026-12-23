@@ -156,19 +156,41 @@ const focused = () => {
   return at?.tagName === "EMBED" || (!!at?.contentWindow && !at.contentDocument);
 };
 
-// Where the link leads that has the keys: Enter is a click on it.
+// Where the links lead that have the keys and the mouse, "" for none.
 const leadsTo = () => {
-  let at = document.activeElement;
-  for (let inner; (inner = at?.shadowRoot?.activeElement || at?.contentDocument?.activeElement); )
-    at = inner;
-  for (; at; at = at.getRootNode().host) {
-    const link = at.closest("a[href], area[href]");
-    if (!link) continue;
-    const to = link.getAttribute("href");
-    return URL.canParse(to, link.baseURI) ? new URL(to, link.baseURI).href : "";
+  // A form has its fields in place of parts of its own that have their names.
+  const part = (of, name, at) => Reflect.get(of.prototype, name, at);
+  const from = (at) => {
+    while (at) {
+      if (["A", "AREA"].includes(part(Element, "tagName", at).toUpperCase())) {
+        // A link of a drawing can have its address under an older name.
+        const to =
+          at.getAttribute("href") ?? at.getAttributeNS("http://www.w3.org/1999/xlink", "href");
+        if (to !== null) return URL.canParse(to, at.baseURI) ? new URL(to, at.baseURI).href : "";
+      }
+      // What a web component was given is where its slot is.
+      const around = part(Element, "assignedSlot", at) || part(Node, "parentElement", at);
+      at = around || Node.prototype.getRootNode.call(at).host;
+    }
+    return "";
+  };
+  let keys = document.activeElement;
+  for (let inner; (inner = keys?.shadowRoot?.activeElement || keys?.contentDocument?.activeElement); )
+    keys = inner;
+  let mouse;
+  for (let at = document; at; at = mouse.shadowRoot ?? mouse.contentDocument) {
+    const inner = [...at.querySelectorAll(":hover")].pop();
+    if (!inner) break;
+    mouse = inner;
   }
-  return "";
+  return { keys: from(keys), mouse: from(mouse) };
 };
+
+// Refuses a click or a key that would open another site than the card has.
+async function staysOn(page, what) {
+  const to = (await evaluate(page, leadsTo))[what];
+  if (/^https?:/.test(to) && !given.origins.includes(originOf(to))) return { leads_to: to };
+}
 
 // Whether the agent may know what a page says.
 function mayRead(url) {
@@ -297,7 +319,7 @@ async function run(step) {
       // A script can give an element another name, and it keeps its mark.
       if (said(await textOf(page), step.target) !== said(given.lines[step.target], step.target))
         return given.changed;
-      return follow(step, await page.click(at));
+      return (await staysOn(page, "mouse")) ?? follow(step, await page.click(at));
     case "type":
       await page.focus(at);
       if (await evaluate(page, focused)) return given.in_a_frame;
@@ -307,11 +329,9 @@ async function run(step) {
     case "press":
       if (step.target) await page.focus(at);
       if (await evaluate(page, focused)) return given.in_a_frame;
-      if (step.key === "Enter" && !step.target) {
-        const to = await evaluate(page, leadsTo);
-        if (/^https?:/.test(to) && !given.origins.includes(originOf(to))) return { leads_to: to };
-      }
-      return follow(step, await page.keyboard.press(step.key));
+      // They are a click on a link, or on a button in one.
+      const away = ["Enter", "Space"].includes(step.key) && (await staysOn(page, "keys"));
+      return away || follow(step, await page.keyboard.press(step.key));
     case "hover":
       return follow(step, await page.hover(at));
     case "scroll":

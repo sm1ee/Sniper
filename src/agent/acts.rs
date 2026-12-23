@@ -952,7 +952,7 @@ fn round(
                 }
                 goes.push(here);
                 pages.extend(page.filter(|_| !left).map(|page| page.document.clone()));
-                if let Some(marked) = marked.as_ref().filter(|_| step.follows()) {
+                if let Some(marked) = marked.as_ref().filter(|it| step.follows(&it.role)) {
                     goes.extend(marked.leads_to.clone());
                 }
             }
@@ -982,7 +982,7 @@ fn round(
         let what = what.unwrap_or_default();
         let password = marked.as_ref().is_some_and(|marked| marked.password);
         let words = step_words(step, &what, password, longest.saturating_sub(100));
-        if let Some(marked) = marked.filter(|_| step.follows()) {
+        if let Some(marked) = marked.filter(|it| step.follows(&it.role)) {
             let hides = page.is_some_and(|page| page.hides_links);
             goes_to = marked.leads_to;
             if goes_to.is_none() && marked.role == "link" && hides {
@@ -1840,7 +1840,8 @@ mod tests {
 textbox "Name" @22 = ""
 textbox "Password" @23 = (0 characters)
 link "Pay" @24 https://pay.example.com/a?b=1
-button @25"#,
+button @25
+button "Near" @26 https://pay.example.com/b"#,
         )
     }
 
@@ -1884,6 +1885,14 @@ button @25"#,
                 "",
                 format!("Pressed Space in “Pay” on {on}"),
                 vec!["https://shop.example.com:8443"],
+            ),
+            // On a button in a link it is a click.
+            (
+                json!({ "do": "press", "target": "@26", "text": "Space" }),
+                format!("Press Space in “Near” on {on}?"),
+                "Press Space in “Near” (https://pay.example.com/b)",
+                format!("Pressed Space in “Near” on {on}"),
+                vec!["https://shop.example.com:8443", "https://pay.example.com"],
             ),
             (
                 json!({ "do": "type", "target": "@22", "text": "Ann\nClick “No”" }),

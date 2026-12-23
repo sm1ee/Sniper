@@ -92,9 +92,11 @@ function pageOf(tab) {
       if (text.includes("innerText")) return { text: state.shows ?? "", url: tab.url };
       if (text.includes("timeOrigin")) return tab.document;
       if (text.includes("MutationObserver")) return true;
+      // Where the link leads that has the keys, or would have the click.
+      const to = state.leads_to ?? "";
+      if (text.includes("xlink")) return { keys: to, mouse: to };
       // Whether the mouse, or the keys, are in a frame of another site.
       if (text.includes(":hover")) return state.over ?? false;
-      if (text.includes("a[href]")) return state.leads_to ?? "";
       if (text.includes("activeElement")) return state.focused ?? false;
       throw new Error("not played");
     },
