@@ -130,6 +130,8 @@ do. It leaves the browser alone until you write to it again.
   see into frames at all.
 - A download that it starts goes where your browser puts one. In ego lite the agent
   is not told of it.
+- A request that Intercept holds keeps its page waiting. The agent is told that no
+  answer has come, and not to do the step again.
 - A dialog that is open before a step does something is yours to answer. One that a
   step brings up is closed with Cancel, unless the card says that it answers OK.
 - It never closes a tab of yours, and opens an address in a tab of its own.

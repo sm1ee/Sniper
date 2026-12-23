@@ -37,6 +37,8 @@ pub enum Brings {
     NoTab,
     /// A download with this name.
     Download(&'static str),
+    /// A request of this kind that gets no answer.
+    Held(&'static str),
 }
 
 #[derive(Default)]
@@ -68,6 +70,9 @@ pub struct Browser {
     pub theirs: Option<&'static str>,
     /// Whether a new tab is gone as soon as somebody connects to it.
     pub fleeting: bool,
+    /// The tab whose next page does not come. Chrome answers nothing about a
+    /// page from the request for the next one until that is there.
+    pub leaving: Option<String>,
     /// How often a new tab still says that its page has not come.
     pub on_its_way: usize,
     /// Whether the page asks before it is left.
@@ -173,7 +178,8 @@ impl Devtools {
         // What the page answers once its dialog is closed.
         let mut held = None;
         while let Some(Ok(Message::Text(call))) = socket.next().await {
-            if self.with(|browser| browser.held_up == Some(&tab)) {
+            let leaving = |browser: &mut Browser| browser.leaving.as_ref() == Some(&tab);
+            if self.with(|browser| browser.held_up == Some(&tab) || leaving(browser)) {
                 continue;
             }
             let call: Value = serde_json::from_str(&call).unwrap();
@@ -202,6 +208,9 @@ impl Devtools {
                 .chain(event.as_ref().filter(|it| it.is_object()))
             {
                 let _ = socket.send(Message::text(event.to_string())).await;
+            }
+            if method == "Page.navigate" && self.with(leaving) {
+                continue;
             }
             if event.is_some_and(|event| event["method"] == "Page.javascriptDialogOpening") {
                 held = Some(answer);
@@ -368,6 +377,11 @@ impl Browser {
                 return (json!({}), kind.and_then(event));
             }
             "Page.navigate" => {
+                if let Some(Brings::Held(kind)) = self.click {
+                    self.leaving = Some(tab.to_string());
+                    let asked = json!({ "requestId": "page", "type": kind, "frameId": "main" });
+                    return (json!({}), event("Network.requestWillBeSent", asked));
+                }
                 if let Some(Brings::Download(name)) = self.click {
                     let result = json!({ "errorText": "net::ERR_ABORTED", "isDownload": true });
                     let begun = json!({ "suggestedFilename": name });
@@ -424,6 +438,11 @@ impl Browser {
                             event("Network.loadingFinished", page),
                             asked("frame", "Document", "other"),
                         ]))
+                    }
+                    Some(Brings::Held(kind)) => {
+                        self.leaving = (kind == "Document").then(|| tab.to_string());
+                        let asked = json!({ "requestId": "page", "type": kind, "frameId": "main" });
+                        event("Network.requestWillBeSent", asked)
                     }
                     Some(Brings::Closes) => {
                         self.tabs.retain(|(id, _)| id != tab);

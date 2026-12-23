@@ -32,6 +32,12 @@ const MESSAGE: usize = 64 << 20;
 
 const GONE: &str = "The tab is gone.";
 const NO_ANSWER: &str = "The browser does not answer.";
+const NOT_COME: &str =
+    "The page has not come yet: the site is slow, or Intercept holds its request. Read the page \
+     again later.";
+const NO_ANSWER_YET: &str =
+    "A request of the page has no answer yet: the site is slow, or Intercept holds it. Do not \
+     repeat the step. Read the page again later.";
 
 pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<Outcome, String> {
     let browser = Browser::at(endpoint)?;
@@ -67,7 +73,7 @@ pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<O
     let mut outcome = Outcome::default();
     for step in round.steps {
         if let Err(why) = driver.step(step, &round).await {
-            outcome.failed = Some(why);
+            outcome.failed = Some(driver.told(why));
             break;
         }
         outcome.done += 1;
@@ -79,7 +85,7 @@ pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<O
     }
     driver.drive.page = match outcome.with_person {
         true => None,
-        false => Some(match driver.read().await {
+        false => Some(match driver.read().await.map_err(|why| driver.told(why)) {
             Ok(page) => page,
             // What was done stays done, so it is told.
             Err(why) if outcome.done > 0 || outcome.failed.is_some() => {
@@ -651,7 +657,10 @@ impl Driver<'_> {
         if step.accepts() {
             wire.accept = origins.to_vec();
         }
-        wire.loading.clear();
+        // A wait is for what the step before it asked for.
+        if !matches!(step, Step::Wait { .. }) {
+            wire.loading.clear();
+        }
         match step {
             Step::Back => return self.back(origins).await,
             Step::Reload => {
@@ -878,6 +887,16 @@ impl Driver<'_> {
         ))
     }
 
+    /// Chrome answers nothing about a page from the request for the next one
+    /// until that is there, as if a dialog were open.
+    fn told(&self, why: String) -> String {
+        let waits = |wire: &Wire| !wire.asks && !wire.loading.is_empty();
+        match why.as_str() {
+            SLOW if self.wire.as_ref().is_some_and(waits) => NOT_COME.to_string(),
+            _ => why,
+        }
+    }
+
     fn take_notes(&mut self) {
         let notes = self.wire.iter_mut().flat_map(|wire| wire.notes.drain(..));
         self.notes.extend(notes);
@@ -945,7 +964,12 @@ impl Driver<'_> {
                     self.drive.tab = self.drive.before.take();
                     return Ok(());
                 }
-                return arrived;
+                return match arrived {
+                    // The click is done. What holds the tab up is told in place of
+                    // its page.
+                    Err(why) if why == SLOW => Ok(()),
+                    arrived => arrived,
+                };
             }
             sleep(Duration::from_millis(100)).await;
         }
@@ -1115,6 +1139,10 @@ async fn quiet(wire: &mut Wire) -> Result<(), String> {
     let until = Instant::now() + QUIET;
     wire.pause(Duration::from_millis(150)).await?;
     while Instant::now() < until && !wire.opened_tab {
+        if !wire.loading.is_empty() {
+            wire.pause(Duration::from_millis(100)).await?;
+            continue;
+        }
         let left = until - Instant::now();
         match wire.evaluate(left, STILL).await {
             Ok(still) if still["value"] == true && wire.loading.is_empty() => break,
@@ -1122,6 +1150,10 @@ async fn quiet(wire: &mut Wire) -> Result<(), String> {
             // The page was left for another one. That one is waited for.
             Err(_) => wire.pause(Duration::from_millis(100)).await?,
         }
+    }
+    let late = Instant::now() >= until && !wire.loading.is_empty();
+    if late && !wire.notes.iter().any(|note| note == NO_ANSWER_YET) {
+        wire.notes.push(NO_ANSWER_YET.to_string());
     }
     Ok(())
 }
@@ -2085,6 +2117,69 @@ mod tests {
         assert_eq!((outcome.done, outcome.failed), (1, None));
         assert_eq!(shop.with(|browser| browser.tabs.len()), 1);
         assert!(drive.page.unwrap().text.contains("Sign in"));
+    }
+
+    const NOT_THERE: &str =
+        "The page has not come yet: the site is slow, or Intercept holds its request. Read the \
+         page again later.";
+    const NO_WORD_YET: &str =
+        "A request of the page has no answer yet: the site is slow, or Intercept holds it. Do not \
+         repeat the step. Read the page again later.";
+
+    #[tokio::test]
+    async fn a_page_that_does_not_come_is_no_dialog() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        shop.with(|browser| browser.click = Some(Brings::Held("Document")));
+        let outcome = round(&shop, &mut drive, &[goto(SHOP)]).await.unwrap();
+        let why = Some(NOT_THERE);
+        assert_eq!((outcome.done, outcome.failed.as_deref()), (0, why));
+        assert_eq!(drive.page.as_ref().unwrap().text, NOT_THERE);
+        // A later round cannot tell it from a dialog, and names both.
+        let error = round(&shop, &mut drive, &[]).await.unwrap_err();
+        assert!(error.contains("dialog"), "{error}");
+        assert!(error.contains("held by Intercept"), "{error}");
+        shop.with(|browser| browser.leaving = None);
+        round(&shop, &mut drive, &[]).await.unwrap();
+        assert!(drive.page.unwrap().text.contains("Sign in"));
+    }
+
+    #[tokio::test]
+    async fn a_click_whose_page_does_not_come_is_not_to_be_repeated() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        shop.with(|browser| browser.click = Some(Brings::Held("Document")));
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(outcome.notes, [NO_WORD_YET]);
+        assert_eq!(drive.page.unwrap().text, NOT_THERE);
+    }
+
+    #[tokio::test]
+    async fn a_click_whose_new_tab_is_held_up_is_done() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        shop.with(|browser| {
+            browser.click = Some(Brings::Tab("about:blank"));
+            browser.held_up = Some("T2");
+        });
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(outcome.notes, ["It opened in a new tab."]);
+        assert_eq!(drive.page.unwrap().text, SLOW);
+        assert_eq!(drive.tab.as_deref(), Some("T2"));
+    }
+
+    #[tokio::test]
+    async fn a_wait_is_for_the_request_of_the_step_before_it() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        shop.with(|browser| browser.click = Some(Brings::Held("Fetch")));
+        let begun = Instant::now();
+        let steps = [click(false), Step::Wait { text: None }];
+        let outcome = round(&shop, &mut drive, &steps).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (2, None));
+        assert_eq!(outcome.notes, [NO_WORD_YET]);
+        assert!(begun.elapsed() > QUIET * 2);
     }
 
     #[tokio::test]
