@@ -1,4 +1,7 @@
+use std::{net::IpAddr, sync::LazyLock};
+
 use anyhow::{bail, Result};
+use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::RwLock;
 
@@ -253,20 +256,12 @@ impl RuntimeSettingsSnapshot {
         if self.http_history_retention_revision.is_none() {
             self.http_history_retention = Default::default();
         }
-        self.excluded_scope_patterns = normalize_bounded_scope_patterns(
-            "excluded scope pattern",
-            std::mem::take(&mut self.excluded_scope_patterns),
-        )
-        .unwrap_or_default();
-        self.scope_patterns =
-            normalize_bounded_scope_patterns("scope pattern", self.scope_patterns)
-                .unwrap_or_default();
-        self.passthrough_hosts =
-            normalize_bounded_scope_patterns("passthrough host", self.passthrough_hosts)
-                .unwrap_or_default();
+        self.excluded_scope_patterns =
+            load_scope_patterns("excluded scope pattern", self.excluded_scope_patterns);
+        self.scope_patterns = load_scope_patterns("scope pattern", self.scope_patterns);
+        self.passthrough_hosts = load_scope_patterns("passthrough host", self.passthrough_hosts);
         self.upstream_bypass_hosts =
-            normalize_bounded_scope_patterns("upstream bypass host", self.upstream_bypass_hosts)
-                .unwrap_or_default();
+            load_scope_patterns("upstream bypass host", self.upstream_bypass_hosts);
         if validate_runtime_text_field("OAST server URL", &self.oast_server_url).is_err()
             || crate::oast::validate_oast_server_url(&self.oast_server_url).is_err()
         {
@@ -399,11 +394,11 @@ impl RuntimeSettings {
 
         if let Some(excluded) = update.excluded_scope_patterns {
             candidate.excluded_scope_patterns =
-                normalize_bounded_scope_patterns("excluded scope pattern", excluded)?;
+                bounded_scope_patterns("excluded scope pattern", scope_hosts(&excluded)?)?;
         }
         if let Some(scope_patterns) = update.scope_patterns {
             candidate.scope_patterns =
-                normalize_bounded_scope_patterns("scope pattern", scope_patterns)?;
+                bounded_scope_patterns("scope pattern", scope_hosts(&scope_patterns)?)?;
         }
 
         if let Some(block_out_of_scope) = update.block_out_of_scope {
@@ -412,12 +407,12 @@ impl RuntimeSettings {
 
         if let Some(passthrough_hosts) = update.passthrough_hosts {
             candidate.passthrough_hosts =
-                normalize_bounded_scope_patterns("passthrough host", passthrough_hosts)?;
+                bounded_scope_patterns("passthrough host", scope_hosts(&passthrough_hosts)?)?;
         }
 
         if let Some(bypass_hosts) = update.upstream_bypass_hosts {
             candidate.upstream_bypass_hosts =
-                normalize_bounded_scope_patterns("upstream bypass host", bypass_hosts)?;
+                bounded_scope_patterns("upstream bypass host", scope_hosts(&bypass_hosts)?)?;
         }
 
         if let Some(upstream_insecure) = update.upstream_insecure {
@@ -572,17 +567,73 @@ impl Default for RuntimeSettings {
     }
 }
 
-fn normalize_scope_patterns(patterns: Vec<String>) -> Vec<String> {
-    patterns
-        .into_iter()
-        .filter_map(|pattern| normalize_scope_pattern(&pattern))
+/// The hosts an entry of a list holds: commas and white space part them. The
+/// user in a URL goes first, because a password may hold a comma and is not to
+/// be repeated in an error.
+fn scope_entry_parts(entry: &str) -> Vec<String> {
+    static USER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(://)[^/?#\s]*@|[^/?#\s,]*@").expect("valid URL user pattern")
+    });
+    USER.replace_all(entry, "$1")
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
         .collect()
 }
 
-/// The host a scope pattern comes down to, as a settings update stores it, or
-/// `None` when the update leaves the pattern out: a blank, a path with no
-/// host, or a URL that carries a user.
-pub fn normalize_scope_pattern(pattern: &str) -> Option<String> {
+/// The hosts a scope list names, as a settings update stores them. An entry that
+/// names none is an error: left out, an Out of scope list ends up empty and
+/// the host is in scope again.
+pub fn scope_hosts(entries: &[String]) -> Result<Vec<String>> {
+    let (mut hosts, mut refused) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let parts = scope_entry_parts(entry);
+        if parts.is_empty() {
+            refused.push("an empty entry".to_string());
+        }
+        for part in parts {
+            match usable_scope_host(&part) {
+                Some(host) => hosts.push(host),
+                None => refused.push(part),
+            }
+        }
+    }
+    if !refused.is_empty() {
+        bail!(
+            "Not a host: {}. Give host names, addresses or patterns such as *.example.com.",
+            refused.join(", ")
+        );
+    }
+    Ok(hosts)
+}
+
+fn usable_scope_host(part: &str) -> Option<String> {
+    // `192.0.2.0/24` is a network. Its path cut off, it would be one address.
+    if let Some((address, prefix)) = part.split_once('/') {
+        let address = address.trim_matches(['[', ']']);
+        if address.parse::<IpAddr>().is_ok()
+            && prefix.starts_with(|c: char| c.is_ascii_digit())
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b".:".contains(&b))
+        {
+            return None;
+        }
+    }
+    let host = normalize_scope_pattern(part)?;
+    let usable = if host.contains(':') && !host.contains('*') {
+        host.parse::<IpAddr>().is_ok()
+    } else {
+        host.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"*.:-_".contains(&b))
+            && !host.trim_matches('.').is_empty()
+    };
+    usable.then_some(host)
+}
+
+/// The host a scope pattern comes down to, or `None` when it has none: a blank,
+/// a path with no host, or a URL that carries a user.
+fn normalize_scope_pattern(pattern: &str) -> Option<String> {
     let mut value = pattern.trim().to_ascii_lowercase();
     if value.is_empty() {
         return None;
@@ -600,17 +651,29 @@ pub fn normalize_scope_pattern(pattern: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
-fn normalize_bounded_scope_patterns(label: &str, patterns: Vec<String>) -> Result<Vec<String>> {
-    let normalized = normalize_scope_patterns(patterns);
-    if normalized.len() > MAX_RUNTIME_PATTERN_ENTRIES {
+/// A saved list as it loads. What a settings update refuses stays in it, and an
+/// entry that holds several hosts is parted, since it matched none of them.
+fn load_scope_patterns(label: &str, saved: Vec<String>) -> Vec<String> {
+    let read = |entries: &[String]| {
+        let hosts = entries.iter().filter_map(|e| normalize_scope_pattern(e));
+        bounded_scope_patterns(label, hosts.collect())
+    };
+    let parted: Vec<String> = saved.iter().flat_map(|e| scope_entry_parts(e)).collect();
+    // Parted, a long list can pass the limit. It loads as it was saved then: an
+    // empty one puts every host in scope.
+    read(&parted).or_else(|_| read(&saved)).unwrap_or_default()
+}
+
+fn bounded_scope_patterns(label: &str, patterns: Vec<String>) -> Result<Vec<String>> {
+    if patterns.len() > MAX_RUNTIME_PATTERN_ENTRIES {
         bail!("{label} list cannot exceed {MAX_RUNTIME_PATTERN_ENTRIES} entries");
     }
-    for pattern in &normalized {
+    for pattern in &patterns {
         if pattern.len() > MAX_RUNTIME_PATTERN_BYTES {
             bail!("{label} cannot exceed {MAX_RUNTIME_PATTERN_BYTES} bytes");
         }
     }
-    Ok(normalized)
+    Ok(patterns)
 }
 
 fn validate_runtime_text_field(label: &str, value: &str) -> Result<()> {
@@ -908,7 +971,6 @@ mod tests {
                     " HTTPS://Example.COM:443/api?x=1#frag ".to_string(),
                     "example.org/path".to_string(),
                     "wss://*.Example.NET/socket".to_string(),
-                    "/path-only".to_string(),
                 ]),
                 passthrough_hosts: Some(vec!["https://PassThrough.TEST/tunnel".to_string()]),
                 ..RuntimeSettingsUpdate::default()
@@ -929,27 +991,158 @@ mod tests {
         assert!(settings.is_passthrough("passthrough.test.:443").await);
     }
 
+    // A line with a user in it was dropped and the save answered ok: alone in
+    // the list, it left every host in scope.
     #[tokio::test]
-    async fn runtime_settings_rejects_scope_url_patterns_with_userinfo() {
+    async fn a_scope_url_with_a_user_in_it_is_its_host() {
         let settings = RuntimeSettings::new();
         let snapshot = settings
             .update(RuntimeSettingsUpdate {
                 scope_patterns: Some(vec![
                     "https://user:pass@example.com/path".to_string(),
                     "//user@example.org".to_string(),
-                    "https://safe.example.test/path".to_string(),
+                    "https://user:pa,ss@safe.example.test:8443/@me".to_string(),
                 ]),
-                passthrough_hosts: Some(vec![
-                    "https://user:pass@passthrough.test/path".to_string(),
-                    "passthrough-safe.test".to_string(),
+                passthrough_hosts: Some(
+                    vec!["https://user:pass@passthrough.test/path".to_string()],
+                ),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            snapshot.scope_patterns,
+            ["example.com", "example.org", "safe.example.test"]
+        );
+        assert_eq!(snapshot.passthrough_hosts, ["passthrough.test"]);
+    }
+
+    // `a.example.com, b.example.com` was stored as one pattern, which matches
+    // no host.
+    #[tokio::test]
+    async fn an_entry_can_hold_several_hosts() {
+        let settings = RuntimeSettings::new();
+        let snapshot = settings
+            .update(RuntimeSettingsUpdate {
+                scope_patterns: Some(vec![
+                    "a.example.com, https://b.example.com:8443/path".to_string(),
+                    "*.example.net\t[2001:db8::1]:443,".to_string(),
                 ]),
                 ..RuntimeSettingsUpdate::default()
             })
             .await
             .unwrap();
 
-        assert_eq!(snapshot.scope_patterns, vec!["safe.example.test"]);
-        assert_eq!(snapshot.passthrough_hosts, vec!["passthrough-safe.test"]);
+        assert_eq!(
+            snapshot.scope_patterns,
+            [
+                "a.example.com",
+                "b.example.com",
+                "*.example.net",
+                "2001:db8::1"
+            ]
+        );
+        assert!(settings.is_in_scope("b.example.com").await);
+    }
+
+    // `192.0.2.0/24` was stored as `192.0.2.0`, and an entry with no host in it
+    // was left out. Both saves answered ok.
+    #[tokio::test]
+    async fn an_entry_that_is_no_host_is_refused_and_changes_nothing() {
+        let settings = RuntimeSettings::new();
+        let before = settings
+            .update(RuntimeSettingsUpdate {
+                excluded_scope_patterns: Some(vec!["old.example.com".to_string()]),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        for (entry, named) in [
+            ("192.0.2.0/24", "192.0.2.0/24"),
+            ("a.example.com 192.0.2.0/24", "192.0.2.0/24"),
+            ("192.0.2.0/255.255.255.0", "192.0.2.0/255.255.255.0"),
+            ("[2001:db8::]/32", "[2001:db8::]/32"),
+            ("2001:db8::/32", "2001:db8::/32"),
+            ("/admin", "/admin"),
+            ("https://user:pass@/admin", "https:///admin"),
+            ("https://user:pass@192.0.2.0 192.0.2.0/24", "192.0.2.0/24"),
+            ("a.example.com;b.example.com", "a.example.com;b.example.com"),
+            ("example.com:443:80", "example.com:443:80"),
+            (".", "."),
+            (" , ", "an empty entry"),
+            ("", "an empty entry"),
+        ] {
+            let error = settings
+                .update(RuntimeSettingsUpdate {
+                    scope_patterns: Some(vec!["*.example.com".to_string()]),
+                    excluded_scope_patterns: Some(vec![entry.to_string()]),
+                    ..RuntimeSettingsUpdate::default()
+                })
+                .await
+                .expect_err(entry)
+                .to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "Not a host: {named}. Give host names, addresses or patterns such as *.example.com."
+                )
+            );
+        }
+        let error = super::scope_hosts(&["192.0.2.0/24".to_string(), "/admin".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Not a host: 192.0.2.0/24, /admin. "),
+            "{error}"
+        );
+        let after = settings.snapshot().await;
+        assert_eq!(after.scope_patterns, before.scope_patterns);
+        assert_eq!(after.excluded_scope_patterns, ["old.example.com"]);
+
+        // An address in a URL has a path, not a prefix length.
+        for entry in ["http://192.0.2.1/24", "192.0.2.1/", "192.0.2.1:8080/api/*"] {
+            assert_eq!(
+                super::scope_hosts(&[entry.to_string()]).unwrap(),
+                [entry
+                    .trim_start_matches("http://")
+                    .split(['/', ':'])
+                    .next()
+                    .unwrap()]
+            );
+        }
+    }
+
+    // An empty Scope lets every host in, so a saved list loads whatever is in it.
+    #[tokio::test]
+    async fn a_saved_scope_list_loads_whatever_is_in_it() {
+        let load = |saved: Vec<String>| {
+            RuntimeSettingsSnapshot {
+                excluded_scope_patterns: saved,
+                ..RuntimeSettingsSnapshot::default()
+            }
+            .sanitized_for_load()
+            .excluded_scope_patterns
+        };
+        assert_eq!(
+            load(vec![
+                "a.example.com, b.example.com".to_string(),
+                "a;b.example.com".to_string(),
+                "*.example.net".to_string(),
+            ]),
+            [
+                "a.example.com",
+                "b.example.com",
+                "a;b.example.com",
+                "*.example.net"
+            ]
+        );
+        // Split, this one is past the limit. It stays as it was saved.
+        let mut full: Vec<String> = (1..super::MAX_RUNTIME_PATTERN_ENTRIES)
+            .map(|index| format!("host-{index}.example.com"))
+            .collect();
+        full.push("a.example.com, b.example.com".to_string());
+        assert_eq!(load(full.clone()), full);
     }
 
     #[tokio::test]

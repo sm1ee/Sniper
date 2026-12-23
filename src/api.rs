@@ -11621,6 +11621,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The page said "Scope saved" for a network it had stored as one address.
+    #[tokio::test]
+    async fn a_scope_entry_that_is_no_host_is_refused_with_its_name() {
+        let (state, data_dir) = test_state("sniper-route-scope-refused");
+        let session = state.session().await;
+        let save = |excluded: serde_json::Value| {
+            let body = serde_json::json!({
+                "session_id": session.id(),
+                "scope_patterns": ["*.example.com"],
+                "excluded_scope_patterns": excluded,
+            });
+            api_route_json(state.clone(), reqwest::Method::POST, "/api/runtime", body)
+        };
+        let (status, body) = save(serde_json::json!(["a.example.com, b.example.com"])).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        let saved = session.runtime.scope_lists().await;
+        assert_eq!(saved.1, ["a.example.com", "b.example.com"]);
+
+        let (status, body) = save(serde_json::json!([
+            "192.0.2.0/24",
+            "c.example.com",
+            "https://user:pass@/admin"
+        ]))
+        .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+        assert!(
+            body.starts_with("Not a host: 192.0.2.0/24, https:///admin. "),
+            "{body}"
+        );
+        assert_eq!(session.runtime.scope_lists().await, saved);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn render_resource_route_refuses_while_off_and_for_sniper_itself() {
         let (state, data_dir) = test_state("sniper-route-render-resource");

@@ -424,6 +424,9 @@ Scope matches hosts only:
 - `api.example.com` is exact.
 - A port or path in a pattern is dropped: `127.0.0.1:18911/api/*` is stored as
   `127.0.0.1`.
+- One entry can hold several hosts, with commas or spaces between them.
+- An entry that names no host is refused, and so is a network such as
+  `192.0.2.0/24`. Nothing is saved then.
 
 The API takes the scoped view as `in_scope_only`, but `capture http list` has no
 such flag; filter with `--host` instead.

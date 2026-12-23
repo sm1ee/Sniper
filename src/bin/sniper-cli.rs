@@ -10640,21 +10640,10 @@ fn validate_skill_root_selection(
     Ok(())
 }
 
-/// A pattern the operator named for a scope list has to be one the server
-/// keeps. The server leaves out what it cannot read and keeps the rest, which
-/// suits a list pasted into the page. A command means each pattern it names:
-/// `--exclude "$UNSET"` stored an empty list, put the excluded host back in
-/// scope and answered ok.
+/// The server refuses an entry that names no host. Read here as well, it is
+/// refused before anything is sent, and by a dry run.
 fn check_scope_patterns(source: &str, patterns: &[String]) -> Result<()> {
-    for pattern in patterns {
-        let names_a_host = sniper::runtime::normalize_scope_pattern(pattern)
-            .is_some_and(|host| !host.contains(|c: char| c.is_whitespace() || c == ','));
-        if !names_a_host {
-            bail!(
-                "invalid {source} `{pattern}`: give one host pattern each, such as *.example.com"
-            );
-        }
-    }
+    sniper::runtime::scope_hosts(patterns).map_err(|error| anyhow!("invalid {source}: {error}"))?;
     Ok(())
 }
 
@@ -27641,10 +27630,9 @@ mod tests {
         );
     }
 
-    // The server drops a pattern it cannot read and keeps the rest, which suits
-    // a list pasted into the page. A command names each of its patterns:
     // `--exclude "$UNSET"` sent one empty pattern, the server stored none, and
-    // the host that was excluded was in scope again with exit 0.
+    // the host that was excluded was in scope again with exit 0. `192.0.2.0/24`
+    // was stored as the one address before the slash.
     #[test]
     fn a_scope_pattern_that_names_no_host_is_refused_before_it_is_sent() {
         let preflight = |flag: &str, value: &str| {
@@ -27657,11 +27645,12 @@ mod tests {
                 "",
                 "   ",
                 "/admin",
-                "https://ops:pw@billing.example.com/",
-                "a.example.com,b.example.com",
-                "a.example.com b.example.com",
+                "https://ops:pw@/admin",
+                "192.0.2.0/24",
+                "a.example.com,/admin",
             ] {
                 let error = preflight(flag, value).expect_err(value);
+                assert!(!error.to_string().contains("pw"), "{error}");
                 assert_eq!(
                     cli_error_payload("scope.set", &error).code,
                     "INVALID_INPUT",
@@ -27672,7 +27661,9 @@ mod tests {
                 "*.example.com",
                 "log-*.example.com",
                 "https://Example.com:8443/app",
+                "https://ops:pw@billing.example.com/",
                 "[2001:db8::1]:443",
+                "a.example.com, b.example.com",
             ] {
                 preflight(flag, value).unwrap_or_else(|error| panic!("{flag} {value}: {error}"));
             }
