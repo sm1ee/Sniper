@@ -174,7 +174,8 @@ Templates tagged `dos` are never sent.
 - `max_requests` caps a scan at 1 to 50,000 requests, default 10,000, redirect
   hops included. A scan whose planned requests already exceed it does not
   start.
-- A target that fails 20 requests in a row is dropped for the rest of the scan.
+- A target that fails 20 requests in a row, or does not end 20 answers in a row
+  within the timeout, is dropped for the rest of the scan.
 - One scan runs at a time per session, and it keeps running when you switch
   sessions. **Stop** drops the requests in flight. Quitting or updating
   Sniper, or deleting the session, stops the scan. A scan that was running

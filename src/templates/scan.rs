@@ -2084,8 +2084,28 @@ impl Run {
                 }
                 Ok(record) => record,
             };
-            self.failures[target_index].store(0, Ordering::Relaxed);
-            self.update(|job| job.sent += 1);
+            // One that takes the whole limit and does not end costs as much as
+            // no answer. What came of it is judged all the same.
+            let hung = record.cut_off().is_some() && started.elapsed() >= timeout;
+            let failures = match hung {
+                true => self.failures[target_index].fetch_add(1, Ordering::Relaxed) + 1,
+                false => {
+                    self.failures[target_index].store(0, Ordering::Relaxed);
+                    0
+                }
+            };
+            let give_up = failures >= MAX_CONSECUTIVE_FAILURES
+                && !self.skipped[target_index].swap(true, Ordering::Relaxed);
+            self.update(|job| {
+                job.sent += 1;
+                if give_up {
+                    job.skipped_targets.push(target.label.clone());
+                    job.warn(format!(
+                        "{} did not end {MAX_CONSECUTIVE_FAILURES} answers in a row; its remaining requests were not sent.",
+                        target.label
+                    ));
+                }
+            });
             let next = if block.follow != Follow::None && hops.len() < block.max_redirects {
                 self.next_hop(
                     block.follow,
@@ -4432,6 +4452,71 @@ mod tests {
         assert_eq!(record.status, Some(200));
         let cut = record.cut_off().expect("a note that it did not end");
         assert!(cut.contains("timed out after 300ms"), "{cut}");
+    }
+
+    // Its status came, so no request failed: the whole library waited out the
+    // limit, request by request.
+    #[tokio::test]
+    async fn a_scan_gives_up_on_a_target_whose_answers_do_not_end() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let ids: Vec<String> = (0..60).map(|n| format!("example-{n}")).collect();
+        let texts: Vec<String> = ids
+            .iter()
+            .map(|id| format!("id: {id}\ninfo: {{}}\nhttp:\n  - raw:\n      - |\n        @timeout: 100ms\n        GET /{id} HTTP/1.1\n        Host: {{{{Hostname}}}}\n    matchers:\n      - type: word\n        words: ['shop open']\n"))
+            .collect();
+        let templates: Vec<_> = ids
+            .iter()
+            .zip(&texts)
+            .map(|(id, text)| (id.as_str(), text.as_str()))
+            .collect();
+        for closes in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let _ = socket.read(&mut [0u8; 4096]).await;
+                        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nshop open";
+                        let _ = socket.write_all(answer).await;
+                        if !closes {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
+                    });
+                }
+            });
+            let state = scan_state_with("hangs", &[], &templates).await;
+            let session = state.session().await;
+            let target = format!("http://{address}");
+            let started = start(
+                State(state.clone()),
+                Json(request(
+                    session.id(),
+                    serde_json::json!({
+                        "targets": [target], "ids": ids, "acknowledged": true,
+                        "rate": 50, "concurrency": 8,
+                    }),
+                )),
+            )
+            .await
+            .unwrap()
+            .0;
+            let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+            let job = finished(&state, id).await;
+            // What came is judged all the same.
+            assert_eq!((job.failed, job.matched), (0, job.sent), "{job:?}");
+            if closes {
+                // It costs no time, so it gets every request.
+                assert_eq!((job.sent, job.skipped_targets.len()), (60, 0), "{job:?}");
+            } else {
+                assert!((20..40).contains(&job.sent), "{job:?}");
+                assert_eq!(job.skipped_targets.len(), 1);
+                let warned = job
+                    .warnings
+                    .iter()
+                    .any(|it| it.contains("did not end 20 answers in a row"));
+                assert!(warned, "{:?}", job.warnings);
+            }
+        }
     }
 
     // A delay spaces the requests further apart than the rate does, as
