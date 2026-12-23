@@ -124,7 +124,7 @@ test("TCP-only sessions show retained connections without claiming HTTP requests
   const els = render(tcp.id, [tcp]);
   assert.match(els.dashboardSessionsBody.innerHTML, /Retained TCP connections">4<\/td>/);
   assert.match(els.dashboardTiles.innerHTML, /4 TCP connections/);
-  assert.match(els.dashboardDetail.innerHTML, /4 retained connections/);
+  assert.match(els.dashboardDetail.innerHTML, /<p>4 connections<\/p>/);
   assert.doesNotMatch(els.dashboardDetail.innerHTML, /Nothing recorded/);
   assert.match(els.dashboardTiles.innerHTML, /Last HTTP capture/);
 });

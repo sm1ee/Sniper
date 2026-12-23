@@ -5,13 +5,12 @@ const path = require('node:path');
 const test = require('node:test');
 const { appSource, loadFunctions } = require('./frontend-test-helpers.cjs');
 
-test('shared History/Map query filter explains URL-only matching accessibly', () => {
+test('shared History/Map query filter names the query string, which is all it looks at', () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-  assert.match(html, /id="filterOnlyParameterized"[^>]*aria-describedby="filterOnlyParameterizedHelp"[^>]*\/><span>Show only requests with query parameters<\/span>/);
-  assert.match(html, /<small id="filterOnlyParameterizedHelp">Matches a \? in the URL, including an empty query\. JSON, form and multipart body fields do not affect this filter\.<\/small>/);
+  assert.match(html, /id="filterOnlyParameterized"[^>]*\/><span>Show only requests with a query string<\/span>/);
   assert.equal((html.match(/id="filterOnlyParameterized"/g) || []).length, 1, 'History and Map keep one shared dialog');
   // History and the Map describe the shared dialog with one function.
-  assert.match(appSource, /filters\.onlyParameterized\) parts\.push\("query parameters only"\)/);
+  assert.match(appSource, /filters\.onlyParameterized\) parts\.push\("query string only"\)/);
   assert.match(appSource, /\.\.\.describeHttpFilters\(state\.filterSettings\)/);
   assert.doesNotMatch(html + appSource, /Show only parameterized requests|["']parameterized only["']/);
 });
@@ -22,8 +21,8 @@ test('Map toolbar summary names query parameters without changing the saved flag
     state, SERVICE_MAP_FILTER_MIME_LABELS: {}, SERVICE_MAP_FILTER_STATUS_LABELS: {},
     sanitizeHttpFilterSettings: value => ({ hiddenExtensions: '', mime: {}, status: {}, ...value }),
   });
-  assert.equal(context.serviceMapFilterSummary().text, 'query parameters only');
-  assert.equal(context.serviceMapFilterSummary().detail, 'Service Map filter: query parameters only');
+  assert.equal(context.serviceMapFilterSummary().text, 'query string only');
+  assert.equal(context.serviceMapFilterSummary().detail, 'Service Map filter: query string only');
   assert.equal(state.serviceMapFilterSettings.onlyParameterized, true);
 });
 

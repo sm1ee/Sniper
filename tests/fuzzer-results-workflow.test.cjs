@@ -375,14 +375,16 @@ test('arrow boundaries use the filtered sorted order rather than source indexes'
 });
 test('with no results there is nothing to compare or count, and one empty message', () => {
   const f = fixture();
-  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton', 'fuzzerResultFilterCount']) {
-    assert.equal(f.els[id].classList.contains('hidden'), false, id);
-  }
+  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton']) assert.equal(f.els[id].classList.contains('hidden'), false, id);
+  // The heading counts them; how many are left is for a filter to say.
+  assert.equal(f.els.fuzzerResultStatusRow.classList.contains('hidden'), true);
+  f.setFilter('fuzzerResultStatus', '2xx');
+  assert.equal(f.els.fuzzerResultStatusRow.classList.contains('hidden'), false);
+  f.els.fuzzerClearResultFiltersButton.dispatch('click');
+  assert.equal(f.els.fuzzerResultStatusRow.classList.contains('hidden'), true);
   f.state.fuzzerNotice = '';
   f.c.clearFuzzerAttackRecord(); f.c.renderFuzzer();
-  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton', 'fuzzerResultFilterCount']) {
-    assert.equal(f.els[id].classList.contains('hidden'), true, id);
-  }
+  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton']) assert.equal(f.els[id].classList.contains('hidden'), true, id);
   assert.equal(f.els.fuzzerMeta.textContent, '');
   assert.match(f.els.fuzzerResultsBody.innerHTML, /Results appear here after running\./);
   // The row that holds the count and Clear filters leaves no gap until
@@ -1289,7 +1291,7 @@ for (const selection of ['none', 'visible', 'filtered-away']) {
     f.c.visibleFuzzerResults = () => { projections++; return original(); };
     f.shell.dispatch('scroll');
     assert.equal(projections, 1);
-    assert.equal(f.els.fuzzerResultFilterCount.textContent, '500 of 1000 results');
+    assert.equal(f.els.fuzzerResultFilterCount.textContent, `500 of ${(1000).toLocaleString()} results`);
     assert.equal(f.els.fuzzerCompareBaseButton.disabled, selection !== 'visible');
     assert.equal(f.els.fuzzerCompareButton.disabled, selection !== 'visible');
     if (selection === 'filtered-away') assert.equal(f.state._selectedFuzzerResultKey, null);

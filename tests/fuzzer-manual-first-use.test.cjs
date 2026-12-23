@@ -81,7 +81,7 @@ test('manual first use joins initialized editor inputs to preflight without an i
   assert.equal(f.nodes.fuzzerPreflightNotice.textContent,'Add payloads.');assert.equal(f.nodes.startFuzzerButton.disabled,true);
   f.payload('alpha\nbeta');
   assert.equal(f.nodes.startFuzzerButton.disabled,false);assert.equal(f.nodes.fuzzerPreflightNotice.textContent,'');
-  assert.match(f.nodes.fuzzerPreflightSummary.textContent,/2 payloads → 2 planned requests/);
+  assert.match(f.nodes.fuzzerPreflightSummary.textContent,/^2 requests$/);
   assert.match(f.nodes.fuzzerPreviewSamples.innerHTML,/GET \/\?q=alpha HTTP\/1\.1/);
   assert.equal(f.state.fuzzerBaseRequest,null);assert.equal(f.state.fuzzerSourceTransactionId,null);
   const raw=f.state.fuzzerRequestText;

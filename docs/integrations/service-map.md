@@ -94,7 +94,7 @@ History. Anything seen only in hidden rows disappears with them, and
 `snapshot.filtered_rows` counts those rows. The CLI takes the same conditions as
 flags but hides nothing unless asked.
 
-**Show only requests with query parameters** (`only_parameterized`) matches a
+**Show only requests with a query string** (`only_parameterized`) matches a
 `?` in the captured URL, including an empty query.
 JSON, form and multipart body fields do not match.
 

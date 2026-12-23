@@ -2496,7 +2496,7 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   height: 100%;
   border: none;
   border-radius: 0;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.02) 0%, transparent 100%), var(--shell);
+  background: var(--shell);
   overflow: hidden;
 }
 
@@ -3425,8 +3425,18 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   border-color: var(--toggle-warn);
 }
 
-.websocket-filter-summary {
+/* Where it only counts it is text: a box says there is something to press. The
+   search beside it takes the width instead. */
+.filter-bar > div.filter-summary {
+  flex: 0 1 auto;
+  padding: 4px;
+  border: 0;
+  background: none;
   cursor: default;
+}
+
+.filter-bar > div.filter-summary ~ .search-box {
+  max-width: none;
 }
 
 .search-box,
@@ -4045,7 +4055,6 @@ input.switch-input:focus-visible {
   min-height: 32px;
   padding: 0 10px;
   border-bottom: 1px solid var(--line);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.03) 0%, transparent 100%);
 }
 
 .pane-header strong {
@@ -4679,7 +4688,6 @@ body.pane-resizing-y {
   grid-template-rows: repeat(2, 7.5em);
   align-content: start;
   border-left: 1px solid var(--line);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.02) 0%, transparent 100%);
 }
 
 /* Equal, compact buttons packed at the top. Sizing each to its own label left
@@ -5382,12 +5390,6 @@ body.pane-resizing-y {
   min-height: 80px;
 }
 
-.fuzzer-shell .fuzzer-editor-help {
-  flex: 0 0 auto;
-  padding: 6px 10px;
-  border-top: 1px solid var(--line);
-}
-
 .fuzzer-disclosure {
   min-width: 0;
   color: var(--text-soft);
@@ -6020,7 +6022,7 @@ body.pane-resizing-y {
   min-height: 0;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.025) 0%, transparent 100%), var(--panel);
+  background: var(--panel);
   overflow: hidden;
 }
 
@@ -8372,50 +8374,6 @@ button.utility-button.replay-tab-add {
   opacity: 0.8;
 }
 
-.mini-toggle {
-  display: inline-flex;
-  align-items: center;
-  cursor: pointer;
-  margin: 0;
-}
-
-.mini-toggle input {
-  position: absolute;
-  opacity: 0;
-  width: 0;
-  height: 0;
-}
-
-.mini-toggle-track {
-  position: relative;
-  width: 32px;
-  height: 18px;
-  border-radius: 9px;
-  background: var(--line);
-  transition: background 0.15s ease;
-}
-
-.mini-toggle-track::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--text-dim);
-  transition: transform 0.15s ease, background 0.15s ease;
-}
-
-.mini-toggle input:checked + .mini-toggle-track {
-  background: rgba(80, 200, 120, 0.3);
-}
-
-.mini-toggle input:checked + .mini-toggle-track::after {
-  transform: translateX(14px);
-  background: #50c878;
-}
-
 #matchReplaceTableBody .match-replace-edit-rule {
   border: 0;
   padding: 0;
@@ -8427,8 +8385,7 @@ button.utility-button.replay-tab-add {
   text-underline-offset: 2px;
 }
 
-#matchReplaceTableBody .match-replace-edit-rule:focus-visible,
-#matchReplaceTableBody .mini-toggle input:focus-visible + .mini-toggle-track {
+#matchReplaceTableBody .match-replace-edit-rule:focus-visible {
   outline: 2px solid var(--point);
   outline-offset: 2px;
 }
@@ -8450,7 +8407,7 @@ button.utility-button.replay-tab-add {
 
 /* A rule that adds a header has nothing to find and marks nothing. */
 #matchReplaceForm:has(option[value="new_header"]:checked)
-  :is(.match-replace-search-group, .match-replace-annotation, .match-replace-replace-head .mini-toggle) {
+  :is(.match-replace-search-group, .match-replace-annotation, .match-replace-replace-head .switch-input) {
   display: none;
 }
 
@@ -10492,7 +10449,6 @@ button.utility-button.replay-tab-add {
 }
 /* Reuse Capture's sub-tab geometry, including its compact-height breakpoint. */
 .target-tabs { display: flex; align-items: center; gap: 4px; min-width: 0; overflow-x: auto; }
-.target-passive-label { margin-left: auto; color: var(--text-dim); font-size: var(--font-xs); white-space: nowrap; }
 .target-shell .panel-card { min-height: 0; }
 #targetPathsPanel { display: grid; grid-template-rows: auto minmax(0, 1fr); }
 .service-map-workspace { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 12px; gap: 10px; }
@@ -10742,15 +10698,12 @@ button.utility-button.replay-tab-add {
 .service-map-detail-body { padding: 10px 16px 16px; min-height: 0; overflow: auto; }
 .service-map-muted { color: var(--text-dim); font-size: var(--font-xs); line-height: 1.5; }
 /* Filters stay within the two loaded API lists, never the Scope toolbar. */
-.service-map-endpoint-filters { min-inline-size: 0; margin: 8px 0 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255, 255, 255, 0.015); }
-.service-map-endpoint-filters legend { padding: 0 6px; color: var(--text-dim); font-size: var(--font-sm); font-weight: 500; }
-.service-map-endpoint-filter-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 8px; align-items: end; }
-.service-map-endpoint-filter-controls label { min-width: 0; display: grid; gap: 4px; color: var(--text-soft); font-size: var(--font-xs); }
+.service-map-endpoint-filters { min-inline-size: 0; margin: 8px 0; }
+.service-map-endpoint-filter-controls { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; }
 .service-map-endpoint-filter-controls input, .service-map-endpoint-filter-controls select { width: 100%; min-width: 0; max-width: 100%; margin: 0; font: inherit; text-overflow: ellipsis; }
 .service-map-product-filter-controls select, .service-map-endpoint-filter-controls input, .service-map-endpoint-filter-controls select { box-sizing: border-box; min-height: var(--control-h); padding: 6px 8px; color: var(--text); background-color: var(--panel-code); border: 1px solid var(--line-strong); border-radius: 5px; font: inherit; }
 .service-map-product-filter-controls select:focus-visible, .service-map-endpoint-filter-controls input:focus-visible, .service-map-endpoint-filter-controls select:focus-visible { outline: 2px solid var(--point); outline-offset: 1px; border-color: var(--point-border); }
 .service-map-endpoint-filter-controls input::placeholder { color: var(--text-dim); }
-.service-map-endpoint-filter-controls button { padding: 6px 8px; min-width: 0; }
 .service-map-endpoint-filters > p { margin: 6px 0 0; }
 .service-map-filter-notice { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--point-border); border-radius: 6px; color: var(--text-soft); font-size: var(--font-xs); line-height: 1.5; overflow-wrap: anywhere; }
 .service-map-endpoint-counts { font-variant-numeric: tabular-nums; }
@@ -10823,17 +10776,12 @@ button.utility-button.replay-tab-add {
 .service-map-references .service-map-advisories, .service-map-references .service-map-kev { display: inline-block; color: var(--text-soft); }
 .service-map-references .service-map-kev { color: var(--danger); }
 .service-map-api-catalog { overflow: auto; padding: 18px; }
-.service-map-catalog-header { display: flex; align-items: flex-start; gap: 18px; justify-content: space-between; margin-bottom: 18px; }
-.service-map-catalog-header h3 { margin: 0; }
-.service-map-catalog-header p, .service-map-catalog-header > span { color: var(--text-dim); font-size: var(--font-xs); line-height: 1.5; }
-.service-map-catalog-header > span { white-space: nowrap; }
 .service-map-pagination { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 16px 0 4px; color: var(--text-dim); font-size: var(--font-xs); }
 .service-map-viewport:focus-visible { outline: 2px solid var(--point); outline-offset: -3px; }
 .service-map-workspace button:focus-visible { outline: 2px solid var(--point); outline-offset: 3px; }
 .target-tab:focus-visible { outline: 2px solid var(--point); outline-offset: -2px; }
 @media (max-width: 1000px) {
   .service-map-content { grid-template-columns: minmax(min(280px, 50%), 1fr) 10px clamp(min(260px, 46%), var(--service-map-detail-width, max(260px, 38%)), calc(100% - 292px)); }
-  .target-passive-label { display: none; }
   .service-map-detail-header { flex-wrap: wrap; }
 }
 @media (max-width: 720px) {
@@ -10845,7 +10793,6 @@ button.utility-button.replay-tab-add {
   .service-map-search { margin-left: 0; max-width: none; }
   .service-map-toolbar { gap: 10px; }
   .service-map-api-catalog { max-height: 650px; }
-  .service-map-catalog-header { flex-wrap: wrap; }
 }
 .service-map-edge.header-declaration { stroke-dasharray: 6 5; }
 .service-map-line.dashed { border-top-style: dashed; border-top-color: var(--text-dim); }
@@ -11382,11 +11329,7 @@ button.utility-button.replay-tab-add {
 .fuzzer-top-row .toolbar-actions { margin-left: auto; }
 .fuzzer-input-label { margin: 0; padding: 8px 10px; color: var(--text-soft); font-size: var(--font-xs); }
 .fuzzer-template-card > .fuzzer-input-label { border-bottom: 1px solid var(--line); }
-.fuzzer-payload-input-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding-right: 10px; border-bottom: 1px solid var(--line); }
 .fuzzer-import-status { margin: 0; padding: 6px 10px; font-size: var(--font-xs); color: var(--text-soft); overflow-wrap: anywhere; }
-.fuzzer-import-mode { flex-direction: row; align-items: center; gap: 6px; margin-left: auto; padding: 4px 0; }
-.fuzzer-import-mode > span { font-size: var(--font-xs); }
-.fuzzer-import-mode select { max-width: 140px; }
 .fuzzer-shell.fuzzer-results-empty .fuzzer-top-row { flex: 1 0 260px; }
 .fuzzer-shell.fuzzer-results-empty .fuzzer-row-resizer,
 .fuzzer-shell.fuzzer-results-empty .fuzzer-results-card > .history-table-shell,
@@ -11443,7 +11386,6 @@ button.utility-button.replay-tab-add {
 .fuzzer-detail-panel {
   flex: 0 1 160px;
 }
-.fuzzer-import-mode > span { white-space: nowrap; }
 
 /* Generic panel clipping must not trap a focus-scrolled Results header. */
 .fuzzer-shell .fuzzer-results-card {
@@ -11470,17 +11412,13 @@ button.utility-button.replay-tab-add {
 .fuzzer-request-target .fuzzer-target-summary { flex: 1 1 160px; }
 .fuzzer-request-target .fuzzer-transport-help { flex-basis: 100%; }
 .fuzzer-template-card > #fuzzerRequestHelp { padding-block: 4px; }
-.fuzzer-payload-input-bar { justify-content: space-between; padding: 6px 10px; }
-.fuzzer-payload-input-bar > .toolbar-actions { margin-left: 0; }
 .fuzzer-shell.fuzzer-results-empty .fuzzer-results-card { margin-top: 0; }
 
 .fuzzer-template-card > #fuzzerRequestHelp:empty { display: none; }
 
 .fuzzer-shell { grid-template-rows: minmax(0, 1fr); }
 
-/* One list action governs file import, presets and ranges below this header. */
-.fuzzer-payloads-card > .panel-toolbar { flex-wrap: wrap; }
-.fuzzer-payloads-card > .panel-toolbar > .fuzzer-import-mode { flex: 0 0 auto; }
+.fuzzer-payloads-card > .panel-toolbar { flex-wrap: wrap; justify-content: flex-start; }
 
 /* Keep single-line rule controls compact without fixing their height. */
 /* Reserve categorical text and its padding; only long content shares the remainder. */
@@ -11545,7 +11483,7 @@ button.utility-button.replay-tab-add {
 .tcp-history .history-table-shell { flex: 1; min-height: 0; overflow: auto; }
 /* The shared bar has History's four columns; TCP has a summary and its controls. */
 .tcp-history .filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.tcp-history .filter-actions { flex-wrap: wrap; min-width: 0; margin-left: auto; }
+.tcp-history .filter-actions { flex: 1 1 480px; flex-wrap: wrap; min-width: 0; }
 #tcpHistoryStatus { white-space: normal; overflow-wrap: anywhere; cursor: default; }
 .tcp-history .history-table-shell:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .tcp-table { table-layout: fixed; min-width: 856px; }
@@ -11574,7 +11512,7 @@ button.utility-button.replay-tab-add {
   background: var(--panel-code); color: var(--text); font-size: var(--font-xs);
 }
 #tcpInterceptMatch { width: 190px; height: var(--control-h); }
-#tcpSearch { width: 160px; height: var(--control-h); }
+#tcpSearch { flex: 1 1 110px; min-width: 0; height: var(--control-h); }
 #tcpStreamMore[hidden] { display: none; }
 #tcpInterceptMatch[hidden], #tcpInterceptMatchKind[hidden] { display: none; }
 .tcp-stream .pane-header { flex-wrap: wrap; gap: 4px 10px; padding-block: 4px; }

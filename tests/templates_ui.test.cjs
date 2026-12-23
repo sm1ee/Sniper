@@ -29,7 +29,7 @@ test("turning on what the list shows carries the list's own filter", () => {
 test("the library summary names what is installed, says whether it was verified, and counts", () => {
   assert.deepEqual(templates.librarySummary(null), { name: "Loading…", badge: null, detail: "", counts: "", title: "" });
   assert.deepEqual(templates.librarySummary({ library: null }),
-    { name: "No templates", badge: null, detail: "", counts: "Download a release or import an archive.", title: "" });
+    { name: "No templates", badge: null, detail: "", counts: "", title: "" });
   assert.deepEqual(templates.librarySummary({
     library: { source: "github", tag: "v10.5.0", verified: true, commit: "f8b8b8dcd70d1234567890abcdef12345678901" },
     templates: 14035, passive_supported: 2082, passive_enabled: 3, active_supported: 9784,

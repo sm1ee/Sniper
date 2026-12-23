@@ -10731,15 +10731,13 @@ function renderDashboard({ selectedRow = null } = {}) {
     const findingBadges = SEVERITIES.filter((name) => overview.findings?.[name])
       .map((name) => `<span class="dashboard-severity"><span class="severity-badge severity-${name}">${severityLabel(name)}</span>${Number(overview.findings[name]).toLocaleString()}</span>`)
       .join("");
-    // Its TCP history is in Capture, once the session is the one on screen.
-    const tcpWhere = session.id === state.activeSession?.id ? "Capture → TCP" : "Open this session, then Capture → TCP";
     const sections = [
       section("Scope", scopeBody + excludedBody),
       section("Hosts", list((overview.top_hosts || []).map((entry) => `${escapeHtml(entry.host)} <span class="dashboard-dim">${Number(entry.requests).toLocaleString()}</span>`))),
       section("Marked and kept", list(kept)),
       section("TCP", session.tcp_connection_count > 0
-        ? `<p>${Number(session.tcp_connection_count).toLocaleString()} retained connection${session.tcp_connection_count === 1 ? "" : "s"} · ${tcpWhere}.</p>`
-        : session.tcp_connection_count === null ? `<p class="dashboard-dim">History count unavailable. ${tcpWhere} to inspect.</p>` : ""),
+        ? `<p>${Number(session.tcp_connection_count).toLocaleString()} connection${session.tcp_connection_count === 1 ? "" : "s"}</p>`
+        : session.tcp_connection_count === null ? '<p class="dashboard-dim">Count unavailable</p>' : ""),
       section("Scans", list(scans) + (overview.activity_count > scans.length ? `<p class="dashboard-dim">${more(scans.length, overview.activity_count).trim()} earlier</p>` : "")),
       section("Findings", findingBadges ? `<div class="dashboard-severities">${findingBadges}</div>` : ""),
     ].join("");
@@ -10764,8 +10762,8 @@ function renderDashboard({ selectedRow = null } = {}) {
     const tcp = Number(shown?.tcp_connection_count) || 0;
     els.sessionOverviewTiles.innerHTML = shown ? [
       tile("Requests", formatCappedCount(shown.request_count),
-        [websockets ? `and ${websockets.toLocaleString()} WebSocket session${websockets === 1 ? "" : "s"}` : "",
-          tcp ? `${tcp.toLocaleString()} TCP connection${tcp === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")),
+        [websockets ? `${websockets.toLocaleString()} WebSocket` : "",
+          tcp ? `${tcp.toLocaleString()} TCP` : ""].filter(Boolean).join(" · ")),
       tile("Findings", sessionFindingCount(shown).toLocaleString(), severityLine(shown.overview?.findings)),
       tile("Last HTTP capture", shown.overview?.last_captured_at ? escapeHtml(formatTimestamp(shown.overview.last_captured_at)) : "None yet"),
       tile("On disk", formatSize(shown.storage_bytes)),
@@ -12542,7 +12540,7 @@ async function fetchFindingsCount(sessionId) {
 function formatCappedCount(count, cap) {
   const value = Number.isFinite(Number(count)) ? Number(count) : 0;
   const limit = Number(cap);
-  return Number.isFinite(limit) && limit > 0 && value >= limit ? `${value}+` : String(value);
+  return Number.isFinite(limit) && limit > 0 && value >= limit ? `${value.toLocaleString()}+` : value.toLocaleString();
 }
 
 function retainedEntriesCap() {
@@ -18933,7 +18931,7 @@ function renderMatchReplaceRules() {
           const controlContext = escapeHtml(`rule ${index + 1}: ${rule.scope} / ${target}`);
           return `
             <tr class="history-row ${active}" data-id="${rule.id}">
-              <td><label class="mini-toggle"><input type="checkbox" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /><span class="mini-toggle-track"></span></label></td>
+              <td><input class="switch-input" type="checkbox" role="switch" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /></td>
               <td>${escapeHtml(rule.scope)}</td>
               <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(target)}</button></td>
               <td class="text-truncate" title="${escapeHtml(rule.search || "")}">${escapeHtml(rule.search || "—")}</td>
@@ -18952,7 +18950,7 @@ function renderMatchReplaceRules() {
 
   Array.from(els.matchReplaceTableBody.querySelectorAll(".history-row")).forEach((row) => {
     row.addEventListener("click", (event) => {
-      if (event.target.closest(".mini-toggle")) return;
+      if (event.target.closest(".switch-input")) return;
       const editButton = event.target.closest(".match-replace-edit-rule");
       // A new rule left empty goes away rather than waiting to be saved blank.
       const untouched = untouchedNewMatchReplaceRule();
@@ -19200,7 +19198,7 @@ function renderTarget() {
               >
                 <div class="target-host-copy">
                   <div class="target-host-title">${escapeHtml(hostName)}</div>
-                  <div class="target-path-meta">${requestCount} captured request${requestCount === 1 ? "" : "s"} · ${paths.length} path${paths.length === 1 ? "" : "s"} · ${escapeHtml(schemes.join(", ") || "http")}</div>
+                  <div class="target-path-meta">${requestCount.toLocaleString()} request${requestCount === 1 ? "" : "s"} · ${paths.length.toLocaleString()} path${paths.length === 1 ? "" : "s"} · ${escapeHtml(schemes.join(", ") || "http")}</div>
                 </div>
                 <div class="target-host-actions">
                   ${host.in_scope ? '<span class="detail-chip ok">In scope</span>' : '<span class="detail-chip none">Out of scope</span>'}
@@ -19449,9 +19447,9 @@ function renderFuzzer() {
   const sent = attackRecord.results.length;
   const matched = attackRecord.results.find((result) => result?.matched);
   els.fuzzerMeta.textContent = [
-    attackRecord.running ? `Sending… ${sent} of ${planned} requests`
-      : attackRecord.stopped ? `Stopped after ${sent} of ${planned} requests${matched ? `: #${Number(matched.index) + 1} matched` : ""}`
-        : `${attackRecord.payload_count ?? sent} payload${(attackRecord.payload_count ?? sent) === 1 ? "" : "s"}`,
+    attackRecord.running ? `Sending… ${sent.toLocaleString()} of ${planned.toLocaleString()} requests`
+      : attackRecord.stopped ? `Stopped after ${sent.toLocaleString()} of ${planned.toLocaleString()} requests${matched ? `: #${Number(matched.index) + 1} matched` : ""}`
+        : `${(attackRecord.payload_count ?? sent).toLocaleString()} payload${(attackRecord.payload_count ?? sent) === 1 ? "" : "s"}`,
     `${attackRecord.marker_count ?? 0} position${attackRecord.marker_count === 1 ? "" : "s"}`,
     ...(attackRecord.running || attackRecord.stopped ? [] : [attackRecord.status || "completed"]),
   ].join(" · ");
@@ -19657,11 +19655,11 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
   const resultCount = jsonArray(state.fuzzerAttackRecord?.results).length;
   if (els.fuzzerResultFilterCount) {
     els.fuzzerResultFilterCount.textContent = validation.valid
-      ? `${results.length} of ${resultCount} results`
+      ? `${results.length.toLocaleString()} of ${resultCount.toLocaleString()} results`
       : `Invalid filters: ${validation.message}`;
   }
-  // Counting and comparing wait for results; the table says there are none.
-  for (const node of [els.fuzzerResultFilterCount, els.fuzzerCompareBaseButton, els.fuzzerCompareButton]) {
+  // Comparing waits for results; the table says there are none.
+  for (const node of [els.fuzzerCompareBaseButton, els.fuzzerCompareButton]) {
     node?.classList.toggle("hidden", resultCount === 0);
   }
   const activeFilterCount = Number(workflow.status !== "all") + ["minBytes", "maxBytes", "minMs", "maxMs"]
@@ -19671,8 +19669,8 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
     els.fuzzerResultFilterBadge.classList.toggle("hidden", !activeFilterCount);
   }
   els.fuzzerClearResultFiltersButton?.classList.toggle("hidden", !activeFilterCount);
-  // Their row goes too while neither shows, so it leaves no gap.
-  els.fuzzerResultStatusRow?.classList.toggle("hidden", resultCount === 0 && !activeFilterCount);
+  // The heading counts the results; this row is for what a filter leaves.
+  els.fuzzerResultStatusRow?.classList.toggle("hidden", !activeFilterCount);
   const transactionId = fuzzerSelectedTransactionId(results);
   if (els.fuzzerCompareBaseButton) els.fuzzerCompareBaseButton.disabled = !transactionId;
   if (els.fuzzerCompareButton) {
@@ -21087,7 +21085,7 @@ function renderFuzzerSetup() {
   if (positions) positions.textContent = model ? `${model.markerCount} position${model.markerCount === 1 ? "" : "s"}` : raw.trim() ? "— positions" : "0 positions";
   const payloadCount = fuzzerPayloadCount(state.fuzzerPayloadsText || "");
   const payloadLabel = fuzzerSetupNode("fuzzerPayloadCount");
-  if (payloadLabel) payloadLabel.textContent = `${payloadCount} payload${payloadCount === 1 ? "" : "s"}`;
+  if (payloadLabel) payloadLabel.textContent = payloadCount.toLocaleString();
   const clearButton = fuzzerSetupNode("fuzzerClearMarkersButton");
   if (clearButton) clearButton.disabled = busy || SniperFuzzerWorkflow.clearRequestPositions(raw) === raw;
   const summary = fuzzerSetupNode("fuzzerPreflightSummary");
@@ -21105,7 +21103,7 @@ function renderFuzzerSetup() {
     return;
   }
   if (!model) {
-    summary.textContent = raw.trim() ? `${fuzzerPayloadCount(state.fuzzerPayloadsText || "")} payloads` : "";
+    summary.textContent = raw.trim() ? `${payloadCount.toLocaleString()} payloads` : "";
     notice.textContent = raw.trim() ? error : "";
     notice.classList?.toggle("fuzzer-notice-error", !!raw.trim() && !!error);
     if (previewNotes) previewNotes.textContent = "";
@@ -21114,13 +21112,13 @@ function renderFuzzerSetup() {
   }
   const destination = typeof model.effectiveTarget === "string" ? model.effectiveTarget : JSON.stringify(model.effectiveTarget);
   const authorityMayChange = (model.warnings || []).some((message) => /^(Host markers|Header-name markers)/.test(message));
-  summary.textContent = `${model.payloadCount} payload${model.payloadCount === 1 ? "" : "s"} → ${model.requestCount} planned request${model.requestCount === 1 ? "" : "s"}`;
+  summary.textContent = `${model.requestCount.toLocaleString()} request${model.requestCount === 1 ? "" : "s"}`;
   if (targetSummary) targetSummary.textContent = `${authorityMayChange ? "Template target: " : ""}${destination || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
   const errors = (model.errors || []).filter((message) => !message.startsWith("Mark at least one position") && message !== "Fuzzer needs at least one payload.");
   const running = state.fuzzerAttackRecord?.running ? state.fuzzerAttackRecord : null;
   // A start that failed says so here, beside Start, until the draft changes.
   const failed = state.fuzzerNoticeError && state.fuzzerNotice ? state.fuzzerNotice : "";
-  notice.textContent = failed || (busy ? (running ? `Sending… ${running.results.length} of ${running.planned || model.requestCount}` : state.fuzzerRunningAttackId ? "Run in progress…" : "Starting…")
+  notice.textContent = failed || (busy ? (running ? `Sending… ${running.results.length.toLocaleString()} of ${(running.planned || model.requestCount).toLocaleString()}` : state.fuzzerRunningAttackId ? "Run in progress…" : "Starting…")
     : errors[0] || (!model.markerCount ? "Select a value to replace." : !model.payloadCount ? "Add payloads." : ""));
   notice.classList?.toggle("fuzzer-notice-error", !!failed || (!busy && !!errors[0]));
   if (!notice.textContent && authorityMayChange) {
@@ -26952,9 +26950,11 @@ function wireTabIndicator(strip) {
     attributeFilter: ["class"],
   });
   // Covers the strip being shown, the window resizing, the operator changing
-  // the base text size, and tabs that narrow to fit.
+  // the base text size, and tabs that narrow to fit. No tab was chosen then, so
+  // the highlight is put there and does not slide.
   const resizes = new ResizeObserver(() => {
     shown = null;
+    placed = false;
     place();
   });
   for (const element of [strip, ...strip.children]) if (element !== indicator) resizes.observe(element);
@@ -28880,7 +28880,7 @@ function describeHttpFilters(filters) {
   const statusOff = Object.entries(SERVICE_MAP_FILTER_STATUS_LABELS).filter(([key]) => filters.status?.[key] === false).map(([, label]) => label);
   if (statusOff.length) parts.push(`no ${statusOff.join(", ")}`);
   if (filters.hideWithoutResponses) parts.push("responses only");
-  if (filters.onlyParameterized) parts.push("query parameters only");
+  if (filters.onlyParameterized) parts.push("query string only");
   if (filters.onlyNotes) parts.push("notes only");
   if (filters.port) parts.push(`port ${filters.port}`);
   if (filters.searchTerm) parts.push(`${filters.negativeSearch ? "without" : "with"} "${filters.searchTerm}"`);

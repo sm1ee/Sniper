@@ -544,7 +544,7 @@
             <div class="stack-panel">
               <section class="panel-card panel-card-top ws-sessions-card">
                 <div class="filter-bar">
-                  <div class="filter-summary websocket-filter-summary" id="websocketMeta" aria-live="polite">
+                  <div class="filter-summary" id="websocketMeta" aria-live="polite">
                     Loading…
                   </div>
                   <label class="search-box" for="websocketSearchInput">
@@ -707,7 +707,7 @@
                     </div>
                   </div>
                   <div class="settings-field">
-                    <label class="match-replace-replace-head"><span>Replace</span><span class="mini-toggle"><input id="matchReplaceReplaceEnabled" type="checkbox" role="switch" checked /><span class="mini-toggle-track"></span></span></label>
+                    <label class="match-replace-replace-head"><span>Replace</span><input class="switch-input" id="matchReplaceReplaceEnabled" type="checkbox" role="switch" checked /></label>
                     <input id="matchReplaceReplace" type="text" aria-label="Replacement" placeholder="bar.example.com" />
                   </div>
                   <details class="match-replace-annotation" id="matchReplaceAnnotation">
@@ -1463,20 +1463,15 @@
                 <header class="panel-toolbar">
                   <h2><label for="fuzzerPayloadsEditor">Payloads</label></h2>
                   <span class="fuzzer-count" id="fuzzerPayloadCount">0 payloads</span>
-                  <label class="compact-field fuzzer-import-mode" for="fuzzerPayloadImportMode">
-                    <span>List action</span>
-                    <select id="fuzzerPayloadImportMode">
-                      <option value="append" selected>Append</option>
-                      <option value="replace">Replace</option>
-                    </select>
-                  </label>
-                </header>
-                <div class="fuzzer-payload-input-bar">
                   <div class="toolbar-actions">
+                    <label class="select-box"><select id="fuzzerPayloadImportMode" aria-label="Imported and generated payloads">
+                      <option value="append" selected>Add to list</option>
+                      <option value="replace">Replace list</option>
+                    </select></label>
                     <input id="fuzzerPayloadFile" type="file" accept=".txt,text/plain" hidden aria-label="Payload text file" />
                     <button class="secondary-action" id="fuzzerImportPayloadButton" type="button" aria-controls="fuzzerPayloadFile" aria-describedby="fuzzerPayloadImportStatus">Import file</button>
                   </div>
-                </div>
+                </header>
                 <p id="fuzzerPayloadImportStatus" class="fuzzer-import-status hidden" role="status" aria-live="polite"></p>
                 <details class="fuzzer-disclosure fuzzer-control-disclosure fuzzer-payload-tools" id="fuzzerPayloadTools">
                   <summary>Generate payloads</summary>
@@ -1503,9 +1498,8 @@
                   </div>
                 </details>
                 <div class="editor-panel">
-                  <textarea id="fuzzerPayloadsEditor" class="request-editor" spellcheck="false" placeholder="One replacement value per line" aria-describedby="fuzzerPayloadHelp"></textarea>
+                  <textarea id="fuzzerPayloadsEditor" class="request-editor" spellcheck="false" placeholder="One replacement value per line" title="One payload per line, its spaces kept. An empty line is an empty payload."></textarea>
                 </div>
-                <p class="fuzzer-help fuzzer-editor-help" id="fuzzerPayloadHelp">Spaces kept · blank lines = empty payloads · final newline ignored</p>
               </section>
             </div>
             <header class="panel-toolbar replay-header fuzzer-workflow-header">
@@ -1796,7 +1790,7 @@
                 <label class="settings-field target-scope-field">
                   <span>Out of scope</span>
                   <textarea id="targetScopeExcludeEditor" rows="4" placeholder="log-*.example.com&#10;static.example.com"></textarea>
-                  <small>Wins over In scope. Shared across Intercept and Filters.</small>
+                  <small>Wins over In scope.</small>
                 </label>
                 <label class="capture-settings-row target-scope-field"><span class="capture-settings-label">Block out-of-scope requests</span><input class="switch-input" id="targetScopeBlock" type="checkbox" role="switch" /></label>
               </div>
@@ -1814,7 +1808,6 @@
               <button class="sub-tab target-tab active" id="targetServiceMapTab" type="button" data-target-view="service-map" role="tab" aria-selected="true" aria-controls="targetServiceMapPanel">Service Map</button>
               <button class="sub-tab target-tab" id="targetApisTab" type="button" data-target-view="apis" role="tab" aria-selected="false" aria-controls="targetServiceMapPanel">APIs</button>
             </div>
-            <span class="target-passive-label">Read-only</span>
           </header>
           <section class="service-map-workspace" id="targetServiceMapPanel" role="tabpanel" aria-labelledby="targetServiceMapTab">
             <div class="service-map-toolbar">
@@ -1839,7 +1832,7 @@
               <section class="service-map-graph" aria-label="Captured service origins">
                 <div class="service-map-body-overlay hidden" id="serviceMapBodyOverlay" aria-label="Shown retained inspections" aria-live="polite"></div>
                 <div class="service-map-viewport" id="serviceMapViewport" tabindex="0" aria-label="Service map. Plus or minus to zoom, zero to reset, F to fit."><div class="service-map-canvas" id="serviceMapCanvas"></div></div>
-                <div class="service-map-legend"><span class="service-map-legend-lines"><span class="service-map-legend-item"><span class="service-map-line" aria-hidden="true"></span>Redirect</span><span class="service-map-legend-item"><span class="service-map-line dashed" aria-hidden="true"></span>Origin / Referer</span><span class="service-map-legend-item"><span class="service-map-line dotted" aria-hidden="true"></span>Body URL</span><span class="service-map-legend-item"><span class="service-map-line link-declaration" aria-hidden="true"></span>Link</span><span class="service-map-legend-item"><span class="service-map-line preconnect-hint" aria-hidden="true"></span>Preconnect</span><span class="service-map-legend-item"><span class="service-map-line peer-observation" aria-hidden="true"></span>Same IP</span><span class="service-map-legend-item"><span class="service-map-line client-request" aria-hidden="true"></span>Direct</span></span><span class="service-map-legend-flow"><span class="service-map-legend-item"><span class="service-map-line flow-api" aria-hidden="true"></span>API</span><span class="service-map-legend-item"><span class="service-map-line flow-page" aria-hidden="true"></span>Page</span><span class="service-map-legend-item"><span class="service-map-line flow-static" aria-hidden="true"></span>Static</span><span class="service-map-legend-item"><span class="service-map-line flow-redirect" aria-hidden="true"></span>Redirect</span></span><span id="serviceMapLinkKinds" class="service-map-kinds" role="group" aria-label="Origin and Referer links by request kind"></span><span id="serviceMapSiteControls" class="service-map-kinds" role="group" aria-label="Site grouping and origins hidden from the map"></span><details class="service-map-bounds-details hidden" id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Details</summary><p class="service-map-status" id="serviceMapStatus"></p><p id="serviceMapGraphBounds"></p><p id="serviceMapGraphDiagnostics"></p></details><span class="service-map-view-actions"><button class="service-map-mode" id="serviceMapDirectRelations" type="button" aria-pressed="false" title="Pin the selected origin and show only its direct retained relations">Direct relations</button><button class="secondary-action hidden" id="serviceMapFocusSelection" type="button">Focus selection</button><button class="secondary-action hidden" id="serviceMapFlowMermaid" type="button" title="Copy this flow as a Mermaid sequence diagram">Copy Mermaid</button></span></div>
+                <div class="service-map-legend"><span class="service-map-legend-lines"><span class="service-map-legend-item" data-line="redirect"><span class="service-map-line" aria-hidden="true"></span>Redirect</span><span class="service-map-legend-item" data-line="header-declaration"><span class="service-map-line dashed" aria-hidden="true"></span>Origin / Referer</span><span class="service-map-legend-item" data-line="body-reference"><span class="service-map-line dotted" aria-hidden="true"></span>Body URL</span><span class="service-map-legend-item" data-line="link-declaration"><span class="service-map-line link-declaration" aria-hidden="true"></span>Link</span><span class="service-map-legend-item" data-line="preconnect-hint"><span class="service-map-line preconnect-hint" aria-hidden="true"></span>Preconnect</span><span class="service-map-legend-item" data-line="peer-observation"><span class="service-map-line peer-observation" aria-hidden="true"></span>Same IP</span><span class="service-map-legend-item" data-line="client-request"><span class="service-map-line client-request" aria-hidden="true"></span>Direct</span></span><span class="service-map-legend-flow"><span class="service-map-legend-item"><span class="service-map-line flow-api" aria-hidden="true"></span>API</span><span class="service-map-legend-item"><span class="service-map-line flow-page" aria-hidden="true"></span>Page</span><span class="service-map-legend-item"><span class="service-map-line flow-static" aria-hidden="true"></span>Static</span><span class="service-map-legend-item"><span class="service-map-line flow-redirect" aria-hidden="true"></span>Redirect</span></span><span id="serviceMapLinkKinds" class="service-map-kinds" role="group" aria-label="Origin and Referer links by request kind"></span><span id="serviceMapSiteControls" class="service-map-kinds" role="group" aria-label="Site grouping and origins hidden from the map"></span><details class="service-map-bounds-details hidden" id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Details</summary><p class="service-map-status" id="serviceMapStatus"></p><p id="serviceMapGraphBounds"></p><p id="serviceMapGraphDiagnostics"></p></details><span class="service-map-view-actions"><button class="service-map-mode" id="serviceMapDirectRelations" type="button" aria-pressed="false" title="Pin the selected origin and show only its direct retained relations">Direct relations</button><button class="secondary-action hidden" id="serviceMapFocusSelection" type="button">Focus selection</button><button class="secondary-action hidden" id="serviceMapFlowMermaid" type="button" title="Copy this flow as a Mermaid sequence diagram">Copy Mermaid</button></span></div>
               </section>
               <div class="pane-resizer service-map-resizer" id="serviceMapResizer" role="separator" aria-orientation="vertical" aria-label="Resize the map and the inspector" tabindex="0" title="Drag to resize; double-click to reset"></div>
               <aside class="service-map-detail" id="serviceMapDetail" aria-label="Selected origin details"></aside>
@@ -1904,13 +1897,13 @@
           </section>
           <section class="panel-card recon-inventory" aria-labelledby="reconInventoryTitle">
             <header class="panel-toolbar recon-inventory-toolbar">
-              <div><h2 id="reconInventoryTitle">Endpoint inventory</h2><p id="reconInventoryMeta" class="recon-help" role="status" aria-live="polite">0 endpoints</p></div>
+              <div><h2 id="reconInventoryTitle">Endpoint inventory</h2><p id="reconInventoryMeta" class="recon-help" role="status" aria-live="polite"></p></div>
               <div class="recon-search-controls">
                 <label class="recon-sr-only" for="reconSearch">Search endpoints and evidence</label>
                 <input id="reconSearch" type="search" placeholder="Search URL, method, source or evidence" autocomplete="off" />
                 <label class="recon-sr-only" for="reconKind">Evidence type</label>
                 <select id="reconKind"><option value="">All evidence</option><option value="live">Live</option><option value="observed">Observed</option><option value="history">Historical</option><option value="candidate">Candidate</option></select>
-                <button class="secondary-action" id="reconCopyJson" type="button" disabled>Copy filtered JSON</button>
+                <button class="secondary-action" id="reconCopyJson" type="button" title="Copy the listed endpoints" disabled>Copy JSON</button>
               </div>
             </header>
             <p id="reconLoadStatus" class="recon-notice hidden" role="status" aria-live="polite"></p>
@@ -1924,8 +1917,8 @@
               <div class="pane-resizer list-detail-resizer" role="separator" aria-orientation="vertical" aria-label="Resize the list and its details" tabindex="0" title="Drag to resize; double-click to reset"></div>
               <aside class="recon-detail" id="reconDetail" aria-labelledby="reconDetailTitle"><h3 id="reconDetailTitle">Endpoint details</h3><p class="recon-help">Select an endpoint.</p></aside>
             </div>
-            <footer class="recon-pagination">
-              <span id="reconPageMeta">0 endpoints</span>
+            <footer class="recon-pagination hidden" id="reconPagination">
+              <span id="reconPageMeta"></span>
               <div class="toolbar-actions"><button class="secondary-action" id="reconPrevious" type="button" disabled>Previous</button><button class="secondary-action" id="reconNext" type="button" disabled>Next</button></div>
             </footer>
           </section>
@@ -2179,17 +2172,13 @@
             <h3>Request type</h3>
             <label class="settings-toggle"><input id="filterInScopeOnly" type="checkbox" /><span>Show only in-scope items</span></label>
             <label class="settings-toggle"><input id="filterHideWithoutResponses" type="checkbox" /><span>Hide items without responses</span></label>
-            <label class="settings-toggle"><input id="filterOnlyParameterized" type="checkbox" aria-describedby="filterOnlyParameterizedHelp" /><span>Show only requests with query parameters</span></label>
-            <small id="filterOnlyParameterizedHelp">Matches a ? in the URL, including an empty query. JSON, form and multipart body fields do not affect this filter.</small>
+            <label class="settings-toggle"><input id="filterOnlyParameterized" type="checkbox" /><span>Show only requests with a query string</span></label>
             <label class="settings-toggle"><input id="filterOnlyNotes" type="checkbox" /><span>Show only items with notes</span></label>
           </section>
 
           <section class="filter-group">
             <h3>Search term</h3>
-            <label class="settings-field">
-              <span>Advanced search</span>
-              <input id="filterSearchTerm" type="text" placeholder="Regex or plain text" />
-            </label>
+            <div class="settings-field"><input id="filterSearchTerm" type="text" aria-label="Search term" placeholder="Regex or plain text" /></div>
             <label class="settings-toggle"><input id="filterRegex" type="checkbox" /><span>Regex</span></label>
             <label class="settings-toggle"><input id="filterCaseSensitive" type="checkbox" /><span>Case sensitive</span></label>
             <label class="settings-toggle"><input id="filterNegativeSearch" type="checkbox" /><span>Negative search</span></label>
@@ -2216,7 +2205,7 @@
           </section>
 
           <section class="filter-group filter-group-wide">
-            <h3>Extensions and listener</h3>
+            <h3>Extensions and port</h3>
             <label class="settings-field">
               <span>Hide file extensions</span>
               <input id="filterHiddenExtensions" type="text" placeholder="png,ico,css,woff,woff2,ttf,svg" />

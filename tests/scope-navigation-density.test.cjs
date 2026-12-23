@@ -100,7 +100,6 @@ test('every tab strip uses one medium tab size and marks the active tab with a t
   // Scan's strip sits in a flex column, where it shrank and cut its tabs off.
   assert.match(css, /\.scan-shell > \.sub-tabs \{ flex: 0 0 auto; \}/);
   assert.match(rule('.target-tabs'), /overflow-x:\s*auto;/);
-  assert.match(rule('.target-passive-label', 2), /margin-left:\s*auto;/);
 });
 
 

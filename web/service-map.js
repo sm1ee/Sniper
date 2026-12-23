@@ -3827,7 +3827,10 @@
         ? ` · ${edge.count} request${edge.count === 1 ? "" : "s"}${edge.kinds ? ` (${REQUEST_KINDS.filter((kind) => edge.kinds[kind]).map((kind) => `${REQUEST_KIND_LABELS[kind]} ${edge.kinds[kind]}`).join(", ")})` : ""}${edge.cors?.[0] ? ` · ${corsText(edge.cors)}` : ""}` : "";
       const cardName = (id) => String(id).startsWith("site:") ? `*.${id.slice(5)}` : String(id).startsWith("client:") ? clientName(clientById(id)) : id;
       const title = (edge) => `${escape(cardName(edge.source))} ${edge.undirected ? "—" : "→"} ${escape(edge.undirected ? findOrigin(edge.target)?.address : cardName(edge.target))} · ${escape((edge.labels || [edge.label]).join(" + "))} · ${(edge.relationships || [edge.relationship]).join(", ")}${requests(edge)}${edge.layers ? ` · ${edge.layers.length} inspected source${edge.layers.length === 1 ? "" : "s"}` : ""}`;
-      const edges = layout.edges.map((edge) => `<path class="service-map-edge ${edge.undirected ? "peer-observation" : edge.relationship === "body_url_reference" ? "body-reference" : edge.relationship === "link_preconnect" ? "preconnect-hint" : edge.relationship.startsWith("link_") ? "link-declaration" : edge.relationship === "client_request" ? "client-request" : edge.relationship !== "redirect_instruction" ? "header-declaration" : ""}${edge.kind ? ` kind-${edge.kind}` : ""} ${[edge.source, edge.target].includes(selectedCard) ? "selected" : ""}" data-relationship="${edge.relationship}"${weight(edge.count) ? ` style="--edge-weight:${weight(edge.count)}px"` : ""} d="${edge.path}" ${edge.undirected ? "" : `marker-end="url(#service-map-arrow${[edge.source, edge.target].includes(selectedCard) ? "-selected" : edge.kind === "api" ? "-api" : ""})"`}><title>${title(edge)}</title></path>`).join("")
+      const line = (edge) => edge.undirected ? "peer-observation" : edge.relationship === "body_url_reference" ? "body-reference" : edge.relationship === "link_preconnect" ? "preconnect-hint" : edge.relationship.startsWith("link_") ? "link-declaration" : edge.relationship === "client_request" ? "client-request" : edge.relationship !== "redirect_instruction" ? "header-declaration" : "redirect";
+      const drawn = new Set(layout.edges.map(line));
+      for (const item of els.linkKinds?.parentElement?.querySelectorAll?.("[data-line]") || []) item.classList.toggle("hidden", !drawn.has(item.dataset.line));
+      const edges = layout.edges.map((edge) => `<path class="service-map-edge ${line(edge)}${edge.kind ? ` kind-${edge.kind}` : ""} ${[edge.source, edge.target].includes(selectedCard) ? "selected" : ""}" data-relationship="${edge.relationship}"${weight(edge.count) ? ` style="--edge-weight:${weight(edge.count)}px"` : ""} d="${edge.path}" ${edge.undirected ? "" : `marker-end="url(#service-map-arrow${[edge.source, edge.target].includes(selectedCard) ? "-selected" : edge.kind === "api" ? "-api" : ""})"`}><title>${title(edge)}</title></path>`).join("")
         // Arrows are thin, so a wide transparent stroke over each recorded one
         // takes the pointer: its tooltip, and a click that opens its entry.
         + layout.edges.map((edge, index) => edge.kind ? `<path class="service-map-hit" data-service-edge="${index}" d="${edge.path}"><title>${title(edge)} · Select to list its rows and open a source</title></path>` : "").join("");
@@ -3987,10 +3990,9 @@
       }
     }
     function setEndpointFilter(kind, value) {
-      if (!["method", "path", "clear"].includes(kind)) return;
+      if (!["method", "path"].includes(kind)) return;
       replayActionId += 1;
-      if (kind === "clear") { state.endpointMethod = ""; state.endpointPath = ""; }
-      else state[kind === "method" ? "endpointMethod" : "endpointPath"] = String(value || "");
+      state[kind === "method" ? "endpointMethod" : "endpointPath"] = String(value || "");
       state.page = 0;
       state.detailPage = 0;
       state.pageAnchor = null;
@@ -4004,7 +4006,7 @@
       const methods = new Set(loadedEndpointEntries(state.snapshot?.origins || [], false).map(({ endpoint }) => endpoint.method));
       const missingMethod = !!state.endpointMethod && !methods.has(state.endpointMethod);
       if (state.endpointMethod) methods.add(state.endpointMethod);
-      return `<fieldset class="service-map-endpoint-filters"><legend>Filter endpoints</legend><div class="service-map-endpoint-filter-controls"><label>Method (exact)<select data-service-endpoint-filter="method" data-service-focus="${place}:method" title="${escape(state.endpointMethod || "All loaded methods")}"><option value="">All methods</option>${[...methods].sort().map((method) => `<option value="${escape(method)}" ${method === state.endpointMethod ? "selected" : ""}>${escape(method)}</option>`).join("")}</select></label><label>Path contains<input type="search" value="${escape(state.endpointPath)}" data-service-endpoint-filter="path" data-service-focus="${place}:path" placeholder="Filter path…" autocomplete="off" spellcheck="false" /></label><button class="secondary-action" type="button" data-service-endpoint-filter-clear="true" data-service-focus="${place}:clear" ${!state.endpointMethod && !state.endpointPath ? "disabled" : ""}>Clear</button></div>${missingMethod ? '<p class="service-map-filter-notice" role="status">Selected method is absent from the loaded snapshot. Filter retained; no loaded endpoints match.</p>' : ""}</fieldset>`;
+      return `<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints"><div class="service-map-endpoint-filter-controls"><select data-service-endpoint-filter="method" data-service-focus="${place}:method" aria-label="Method" title="${escape(state.endpointMethod || "All loaded methods")}"><option value="">All methods</option>${[...methods].sort().map((method) => `<option value="${escape(method)}" ${method === state.endpointMethod ? "selected" : ""}>${escape(method)}</option>`).join("")}</select><input type="search" value="${escape(state.endpointPath)}" data-service-endpoint-filter="path" data-service-focus="${place}:path" aria-label="Path contains" placeholder="Filter paths" autocomplete="off" spellcheck="false" /></div>${missingMethod ? '<p class="service-map-filter-notice" role="status">Selected method is absent from the loaded snapshot. Filter retained; no loaded endpoints match.</p>' : ""}</div>`;
     }
     function endpointSelectionNotice(origin = selectedOrigin()) {
       if (!origin) return "";
@@ -4017,7 +4019,12 @@
       return notices.length ? `<p class="service-map-filter-notice" role="status">${notices.join(" ")}</p>` : "";
     }
     function endpointCoverageMarkup(matching, loaded, start, hiddenOrigins = 0, hiddenProducts = 0, paths = matching) {
-      return `<p class="service-map-muted service-map-endpoint-counts" role="status">${matching ? start + 1 : 0}–${Math.min(start + API_PAGE_SIZE, matching)} / ${matching.toLocaleString()} matching${paths !== matching ? ` (${paths.toLocaleString()} paths)` : ""} · ${loaded.toLocaleString()} loaded · ${(loaded - hiddenOrigins - hiddenProducts - paths).toLocaleString()} hidden by endpoint filters${hiddenProducts ? ` · ${hiddenProducts.toLocaleString()} hidden by origin products/versions` : ""}${hiddenOrigins ? ` · ${hiddenOrigins.toLocaleString()} hidden by origin search` : ""}.</p>`;
+      const hidden = [[loaded - hiddenOrigins - hiddenProducts - paths, "filter"], [hiddenProducts, "product"], [hiddenOrigins, "origin search"]];
+      return `<p class="service-map-muted service-map-endpoint-counts" role="status">${[
+        `${matching > API_PAGE_SIZE ? `${start + 1}–${Math.min(start + API_PAGE_SIZE, matching)} of ` : ""}${matching.toLocaleString()} endpoint${matching === 1 ? "" : "s"}`,
+        paths !== matching ? `${paths.toLocaleString()} paths` : "",
+        ...hidden.map(([rows, by]) => rows ? `${rows.toLocaleString()} hidden by ${by}` : ""),
+      ].filter(Boolean).join(" · ")}</p>`;
     }
     const methodTone = (method) => method.toUpperCase() === "GET" ? "get" : method.toUpperCase() === "POST" ? "post" : "other";
     const apiAuthTag = (kinds) => kinds.length ? `<span class="service-map-api-auth" title="${escape(kinds.map((kind) => AUTH_LABELS[kind][1]).join(", "))}">${LOCK_ICON}${escape(kinds.map((kind) => AUTH_LABELS[kind][0]).join(" · "))}</span>` : "";
@@ -4329,7 +4336,7 @@
       if (state.snapshot) state.page = Math.min(state.page, pages - 1);
       const start = state.page * API_PAGE_SIZE;
       if (!state.pageAnchor && units[start]) state.pageAnchor = endpointIdentity(units[start].members[0]);
-      replace(els.catalog, `<header class="service-map-catalog-header"><div><h3>API paths</h3></div><span>${entries.length.toLocaleString()} endpoints</span></header>${endpointFiltersMarkup("serviceMapCatalog")}${endpointSelectionNotice()}${endpointCoverageMarkup(units.length, loaded.length, start, loaded.length - searchedEntries.length, searchedEntries.length - originEntries.length, entries.length)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit) => endpointUnitMarkup(unit, true)).join("") || `<p class="empty-copy">${state.loading && !state.snapshot ? "Loading API paths…" : "No loaded endpoints match current filters."}</p>`}</div><div class="service-map-pagination"><button class="secondary-action" type="button" data-service-page="${state.page - 1}" ${!state.snapshot || state.page === 0 ? "disabled" : ""}>Previous</button><span>${units.length ? start + 1 : 0}–${Math.min(start + API_PAGE_SIZE, units.length)} / ${units.length}</span><button class="secondary-action" type="button" data-service-page="${state.page + 1}" ${state.page + 1 >= pages ? "disabled" : ""}>Next</button></div>`);
+      replace(els.catalog, `${endpointFiltersMarkup("serviceMapCatalog")}${endpointSelectionNotice()}${endpointCoverageMarkup(units.length, loaded.length, start, loaded.length - searchedEntries.length, searchedEntries.length - originEntries.length, entries.length)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit) => endpointUnitMarkup(unit, true)).join("") || `<p class="empty-copy">${state.loading && !state.snapshot ? "Loading API paths…" : "No loaded endpoints match current filters."}</p>`}</div>${pages > 1 || state.page ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-page="${state.page - 1}" ${!state.snapshot || state.page === 0 ? "disabled" : ""}>Previous</button><span>${units.length ? start + 1 : 0}–${Math.min(start + API_PAGE_SIZE, units.length)} / ${units.length}</span><button class="secondary-action" type="button" data-service-page="${state.page + 1}" ${state.page + 1 >= pages ? "disabled" : ""}>Next</button></div>` : ""}`);
     }
     function render() {
       if (destroyed) return;
@@ -4436,8 +4443,7 @@
         if (groups.has(data.serviceEndpointGroup)) groups.delete(data.serviceEndpointGroup);
         else groups.add(data.serviceEndpointGroup);
         if (state.view === "apis") renderCatalog(); else renderDetail();
-      } else if (data.serviceEndpointFilterClear) setEndpointFilter("clear");
-      else if (data.serviceProductFilterClear) setProductFilter("clear");
+      } else if (data.serviceProductFilterClear) setProductFilter("clear");
       else if (data.serviceEvidence) loadEvidence(data.serviceEvidence);
       else if (data.serviceBodyReferences) loadBodyReferences();
       else if (data.serviceLinkDeclarations) loadLinkDeclarations();

@@ -205,7 +205,7 @@ test('markup exposes only the requested mode, note and existing palette controls
 test('Replace is a switch that keeps its own size inside the editor form', () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
   const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
-  assert.match(html, /<span class="mini-toggle"><input id="matchReplaceReplaceEnabled" type="checkbox" role="switch" checked \/><span class="mini-toggle-track"><\/span><\/span>/);
+  assert.match(html, /<input class="switch-input" id="matchReplaceReplaceEnabled" type="checkbox" role="switch" checked \/>/);
   assert.match(css, /^\.settings-field input:where\(:not\(\[type="checkbox"\], \[type="radio"\]\)\),$/m);
   assert.doesNotMatch(css, /^\.settings-field input,$/m);
   assert.match(html, /<details class="match-replace-annotation" id="matchReplaceAnnotation">\s*<summary>Note and color<\/summary>/);

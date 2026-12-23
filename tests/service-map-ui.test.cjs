@@ -1720,6 +1720,21 @@ test('Origins and Flow are the views; Direct relations and Copy Mermaid sit in t
   assert.equal(f.els.directRelations.classList.contains('hidden'), false);
 });
 
+test('the legend names only the lines the map draws', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
+  assert.deepEqual([...html.matchAll(/class="service-map-legend-item" data-line="([\w-]+)"/g)].map(match => match[1]),
+    ['redirect', 'header-declaration', 'body-reference', 'link-declaration', 'preconnect-hint', 'peer-observation', 'client-request']);
+  const f = fixture();
+  const lines = ['redirect', 'header-declaration', 'client-request'].map(line => Object.assign(node(), { dataset: { line } }));
+  f.els.linkKinds.parentElement = Object.assign(node(), { querySelectorAll: () => lines });
+  const app = origin(originA); app.redirects = [redirect(originB)];
+  await f.load(snapshot([app, origin(originB)]));
+  const drawn = [...f.els.canvas.innerHTML.matchAll(/class="service-map-edge ([\w-]+)/g)].map(match => match[1]);
+  assert.ok(drawn.length);
+  for (const item of lines) assert.equal(item.classList.contains('hidden'), !drawn.includes(item.dataset.line), item.dataset.line);
+  assert.ok(lines.some(item => item.classList.contains('hidden')));
+});
+
 test('in Flow the kind toggles count the flow\'s requests and the legend shows Flow lines', async () => {
   const f = fixture();
   const legend = node();

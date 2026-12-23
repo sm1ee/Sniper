@@ -247,7 +247,7 @@ test("ordinary rule clicks retain focus behavior and toggle clicks never select"
   f.row("b").listeners.click({ target: { closest: () => null } });
   assert.equal(f.state.selectedMatchReplaceRuleId, "b");
   assert.equal(f.els.matchReplaceSearch.focused, false);
-  f.row("a").listeners.click({ target: { closest: selector => selector === ".mini-toggle" ? {} : null } });
+  f.row("a").listeners.click({ target: { closest: selector => selector === ".switch-input" ? {} : null } });
   assert.equal(f.state.selectedMatchReplaceRuleId, "b");
   assert.equal(f.state.matchReplaceDirty, false);
   assert.deepEqual(f.requests, []);
@@ -257,7 +257,9 @@ test("rule table edit buttons and transparent toggles expose scoped keyboard foc
   const fs = require("node:fs");
   const path = require("node:path");
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
-  assert.match(css, /#matchReplaceTableBody \.match-replace-edit-rule:focus-visible,\s*#matchReplaceTableBody \.mini-toggle input:focus-visible \+ \.mini-toggle-track\s*\{[^}]*outline: 2px solid var\(--point\);/);
+  assert.match(css, /#matchReplaceTableBody \.match-replace-edit-rule:focus-visible\s*\{[^}]*outline: 2px solid var\(--point\);/);
+  assert.match(css, /input\.switch-input:focus-visible\s*\{[^}]*outline: 2px solid/);
+  assert.doesNotMatch(css, /mini-toggle/, "one switch in the whole app");
 });
 
 test("search options sit next to Search before replacement and annotation actions", () => {
