@@ -9193,6 +9193,11 @@ enum ConnectionOwner {
 
 static ACTIVE_PROXY_CONNECTIONS: LazyLock<Mutex<HashMap<Uuid, (ConnectionOwner, AbortHandle)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The runtime, and so the test, that each of those connections runs in. The
+/// list is the process's, and a drain in one test cut the work of all others.
+#[cfg(test)]
+static CONNECTION_RUNTIMES: LazyLock<Mutex<HashMap<Uuid, tokio::runtime::Id>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Per session, how much work is in flight broken down by what is holding it.
 /// The breakdown exists so a refused session switch can say what to close, and so
 /// a forced switch knows whether stopping streamed responses can help.
@@ -9707,6 +9712,11 @@ fn signal_streamed_response_pumps(session_id: Uuid) -> usize {
 }
 
 fn remember_proxy_connection(connection_id: Uuid, owner: ConnectionOwner, abort: AbortHandle) {
+    #[cfg(test)]
+    CONNECTION_RUNTIMES
+        .lock()
+        .unwrap()
+        .insert(connection_id, tokio::runtime::Handle::current().id());
     let mut connections = ACTIVE_PROXY_CONNECTIONS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -9714,13 +9724,17 @@ fn remember_proxy_connection(connection_id: Uuid, owner: ConnectionOwner, abort:
 }
 
 fn connections_where(matches: impl Fn(ConnectionOwner) -> bool) -> Vec<AbortHandle> {
-    ACTIVE_PROXY_CONNECTIONS
+    let connections = ACTIVE_PROXY_CONNECTIONS
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .values()
-        .filter(|(owner, _)| matches(*owner))
-        .map(|(_, abort)| abort.clone())
-        .collect()
+        .unwrap_or_else(|error| error.into_inner());
+    let wanted = connections.iter().filter(|(_, (owner, _))| matches(*owner));
+    #[cfg(test)]
+    let wanted = {
+        let runtimes = CONNECTION_RUNTIMES.lock().unwrap();
+        let here = tokio::runtime::Handle::try_current().map(|it| it.id()).ok();
+        wanted.filter(move |(id, _)| runtimes.get(id).copied() == here)
+    };
+    wanted.map(|(_, (_, abort))| abort.clone()).collect()
 }
 
 /// Cuts the connections a session's own port accepted and says how many.
@@ -11241,6 +11255,34 @@ mod tests {
         assert!(rows.is_empty(), "{rows:?}");
         drain_proxy_connections(Duration::from_secs(1)).await;
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The list of running work is the process's. A drain in one test cut the
+    // work of those beside it, and a row that they waited for was never stored.
+    #[tokio::test]
+    async fn a_drain_leaves_the_work_of_a_test_beside_it() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (started, is_started) = std::sync::mpsc::channel();
+        let beside = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            runtime.unwrap().block_on(async move {
+                let (done, ended) = tokio::sync::oneshot::channel();
+                spawn_tracked_proxy_task(Uuid::new_v4(), "test", async move {
+                    let _ = released.await;
+                    let _ = done.send(());
+                });
+                started.send(()).unwrap();
+                ended.await.is_ok()
+            })
+        });
+        is_started.recv().unwrap();
+        drain_proxy_connections(Duration::from_millis(50)).await;
+        let _ = release.send(());
+        assert!(
+            beside.join().unwrap(),
+            "the drain cut the other test's work"
+        );
     }
 
     // A server can sign in the connection and not the request, as NTLM does.
