@@ -1276,6 +1276,31 @@ test("Enter right after a paste waits for the image, and the keys of a card are 
   assert.equal(f.posts().length, 1, "the card is not answered by it");
 });
 
+test("Enter sends the images that were there then, and nothing when one cannot be read", async () => {
+  const f = fixture(), opened = [];
+  f.app.openImage = () => new Promise((...settled) => opened.push(settled));
+  const fits = { width: 10, height: 10 };
+  // One that cannot be read: its question stays in the field.
+  await paste(f, clipboard(png("a")));
+  await send(f, "What is this?");
+  opened.pop()[1](new Error("EncodingError"));
+  await settle();
+  assert.deepEqual([f.posts(), f.failures.splice(0), f.get("agentText").value], [[], ["This image cannot be read."], "What is this?"]);
+  // One that comes after Enter is for the next message, and one that is taken
+  // off meanwhile goes with none.
+  await paste(f, clipboard(png("b"), png("c")));
+  await send(f, "And these?");
+  await paste(f, clipboard(png("d")));
+  f.get("agentImages").all((node) => node.attributes["aria-label"] === "Remove image 1")[0].fire("click");
+  opened.shift()[0](fits);
+  opened.shift()[0](fits);
+  await settle();
+  assert.deepEqual([sent(f), f.failures], [[["And these?", [inBody("c")]]], []]);
+  opened.shift()[0](fits);
+  await settle();
+  assert.deepEqual(held(f), [inUrl("d")]);
+});
+
 test("the images of a message are small in the conversation and large with a click", async () => {
   const f = fixture();
   f.say([{ id: 1, kind: "you", text: "Look", pictures: ["p1", "p2"] }, { id: 2, kind: "error", text: "Overloaded" }], { working: false, unread: [{ text: "", pictures: ["p3"] }] });

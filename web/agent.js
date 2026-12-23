@@ -832,6 +832,7 @@
         each.ready = fitImage(file, app.openImage).then((url) => {
           each.url = url;
           hold(of, held(of));
+          return true;
         }).catch((error) => {
           hold(of, held(of).filter((other) => other !== each));
           app.fail(error);
@@ -841,11 +842,12 @@
       hold(of, [...held(), ...more]);
     }
 
-    // What is in the field. An Enter can come before a picture is read.
+    // What is in the field. An Enter can come before a picture is read. With one
+    // that cannot be, all of it stays; one that comes later is for the next.
     async function sayField() {
-      const of = session;
-      await Promise.all(held().map((each) => each.ready));
-      if (of === session) say(text.value, pointed, held());
+      const of = session, shown = held();
+      const read = await Promise.all(shown.map((each) => each.ready));
+      if (of === session && read.every(Boolean)) say(text.value, pointed, shown.filter((each) => held().includes(each)));
     }
 
     async function say(words, at = pointed, shown = []) {
