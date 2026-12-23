@@ -4765,7 +4765,7 @@ async function runQueuedWorkspaceStateSaves(options = {}) {
           // A correction may arrive while the refused POST is in flight. It
           // still deserves its own save; only unchanged invalid data is stopped.
           if (workspaceSaveVersion !== version) continue;
-          showToast(`Workspace was not saved: ${error.message} Keep the app open and correct the draft before closing.`, "error", 10000);
+          showToast(`Workspace was not saved: ${error.message.replace(/[.\s]*$/, ".")} Keep the app open and correct the draft before closing.`, "error", 10000);
           throw error;
         }
         workspaceSaveTimer = window.setTimeout(() => {
