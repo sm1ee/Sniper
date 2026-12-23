@@ -461,6 +461,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/tcp-capture.js", get(tcp_capture_js))
         .route("/agent.js", get(agent_js))
         .route("/replay-changes.js", get(replay_changes_js))
+        .route("/sign-ins.js", get(sign_ins_js))
         .route("/fuzzer-workflow.js", get(fuzzer_workflow_js))
         .route("/grpc-envelope.js", get(grpc_envelope_js))
         .route("/cbor-reader.js", get(cbor_reader_js))
@@ -10821,6 +10822,13 @@ async fn replay_changes_js() -> Response {
     asset_response(
         "application/javascript; charset=utf-8",
         include_str!("../web/replay-changes.js"),
+    )
+}
+
+async fn sign_ins_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../web/sign-ins.js"),
     )
 }
 

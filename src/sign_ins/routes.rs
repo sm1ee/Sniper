@@ -13,7 +13,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{looks_signed_out, place, place_of, put, put_in_text, Answer};
+use super::{looks_signed_out, of, place, place_of, put, put_in_text, Answer};
 use crate::{
     api::resolve_read_session_for_optional_id,
     model::{EditableRequest, RequestTargetOverride, TransactionRecord},
@@ -173,6 +173,8 @@ struct Session {
 #[derive(Serialize)]
 struct Carried {
     name: Option<String>,
+    host: Option<String>,
+    signs_in: bool,
     signed_out: bool,
 }
 
@@ -190,9 +192,12 @@ async fn of_record(
     let Some(record) = session.store.get(id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let carried = |place: String| state.sign_ins.carried(&record.request.headers, &place);
+    let (host, headers) = (place_of(&record).ok(), &record.request.headers);
+    let carried = |place: &String| state.sign_ins.carried(headers, place);
     Json(Carried {
-        name: place_of(&record).ok().and_then(carried),
+        name: host.as_ref().and_then(carried),
+        host,
+        signs_in: !of(headers).is_empty(),
         signed_out: looks_signed_out(&record),
     })
     .into_response()

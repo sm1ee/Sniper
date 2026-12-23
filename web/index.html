@@ -1246,6 +1246,10 @@
                   </span>
                 </div>
               </header>
+              <div class="replay-sign-in-line hidden" id="replaySignInLine" role="status">
+                <span id="replaySignInText"></span>
+                <button class="accent-action hidden" id="replaySignInUpdate" type="button">Update</button>
+              </div>
               <div class="editor-panel">
                 <div id="replayResponseCM" class="cm-container" data-editor-label="Replay response"></div>
               </div>
@@ -2471,6 +2475,8 @@
       <div class="context-menu-section">
         <button class="context-menu-item" data-replay-action="import-curl" type="button">Import cURL</button>
       </div>
+      <div class="context-menu-divider"></div>
+      <div class="context-menu-section replay-sign-in-menu" id="replaySignInMenu"></div>
     </div>
 
     <div class="context-menu hidden" id="contextMenu">
@@ -2479,6 +2485,7 @@
         <button class="context-menu-item" data-action="send-to-fuzzer" data-shortcut="mod+i" type="button">Send to Fuzzer</button>
         <button class="context-menu-item" data-action="send-to-sequence" type="button">Send to Sequence</button>
         <button class="context-menu-item hidden" id="askAgentButton" data-action="ask-agent" type="button">Ask agent</button>
+        <button class="context-menu-item" data-action="save-sign-in" type="button">Save sign-in…</button>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
@@ -2581,6 +2588,7 @@
     <script src="/tcp-capture.js" defer></script>
     <script src="/agent.js" defer></script>
     <script src="/replay-changes.js" defer></script>
+    <script src="/sign-ins.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

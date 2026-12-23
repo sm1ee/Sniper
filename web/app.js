@@ -1382,6 +1382,7 @@ function bindEvents() {
   });
 
   bindAgentPanel();
+  bindSignIns();
   initializeTargetWorkspace();
   if (window.SniperRecon && els.reconShell) {
     reconController = window.SniperRecon.createController({
@@ -19676,6 +19677,7 @@ function renderReplayResponseView(text) {
   }
   // Every path that redraws the response comes through here, so Render follows.
   syncReplayResponsePreview(text);
+  globalThis.SniperSignIns?.controller?.sync();
   globalThis.SniperProtobufFields?.sync();
   globalThis.SniperReplayChanges?.sync();
 }
@@ -27101,11 +27103,12 @@ function openReplayStripMenu(event, items) {
   });
 }
 
-// The menu becomes a field for a group's name. A field on the strip would go
-// when the strip is drawn again, as it is at every send.
-function askReplayGroupName(click, name, save) {
-  click.stopPropagation();
-  sessionContextMenuEl.innerHTML = `<input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="Group name" maxlength="80" aria-label="Group name" spellcheck="false" autocomplete="off">`;
+// The menu becomes a field for a name, a group's if nothing else is said. A
+// field on the strip would go when the strip is drawn again, as it is at every
+// send.
+function askReplayGroupName(click, name, save, label = "Group name") {
+  click?.stopPropagation();
+  sessionContextMenuEl.innerHTML = `<input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="${label}" maxlength="80" aria-label="${label}" spellcheck="false" autocomplete="off">`;
   const input = sessionContextMenuEl.querySelector("input");
   input.addEventListener("keydown", (event) => {
     event.stopPropagation();
@@ -37530,6 +37533,9 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
         });
     } else if (action === "ask-agent") {
       agentController?.ask();
+    } else if (action === "save-sign-in") {
+      const at = { clientX: contextMenuAnchor.x, clientY: contextMenuAnchor.y };
+      globalThis.SniperSignIns?.controller?.save(at, targetId, targetSessionId);
     } else if (action === "copy-url") {
       copyMenuTargetUrl(target);
     } else if (action?.startsWith("copy-as-")) {
@@ -37709,12 +37715,17 @@ function showReplayContextMenu(event) {
     btn.classList.toggle("active-method", btn.dataset.method === currentMethod);
   });
 
-  offerMenuEdits(getReplayContextMenu(), event.target);
-  getReplayContextMenu().classList.remove("hidden");
-  const x = Math.max(8, Math.min(event.clientX, window.innerWidth - getReplayContextMenu().offsetWidth - 8));
-  const y = Math.max(8, Math.min(event.clientY, window.innerHeight - getReplayContextMenu().offsetHeight - 8));
-  getReplayContextMenu().style.left = `${x}px`;
-  getReplayContextMenu().style.top = `${y}px`;
+  const menu = getReplayContextMenu();
+  const { clientX, clientY } = event;
+  const place = () => {
+    menu.style.left = `${Math.max(8, Math.min(clientX, window.innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(clientY, window.innerHeight - menu.offsetHeight - 8))}px`;
+  };
+  offerMenuEdits(menu, event.target);
+  // The names of the sign-ins make it longer.
+  globalThis.SniperSignIns?.controller?.drawMenu(tab, { clientX, clientY }).then(place);
+  menu.classList.remove("hidden");
+  place();
 }
 
 function closeReplayContextMenu() {
@@ -39013,7 +39024,10 @@ function setReplayHeader(name, value, tabId = state.activeReplayTabId) {
     lines.push(`${name}: ${value}`);
   }
 
-  const nextText = lines.join(eol) + rest;
+  setReplayRequestText(tab, lines.join(eol) + rest);
+}
+
+function setReplayRequestText(tab, nextText) {
   if (!acceptReplayRequestEdit(nextText, tab)) return;
   tab.requestText = nextText;
   tab.requestBytes = null;
@@ -39021,6 +39035,35 @@ function setReplayHeader(name, value, tabId = state.activeReplayTabId) {
   clearReplayResponseForDraftChange(tab);
   syncReplayRequestEditorForTab(tab);
   scheduleWorkspaceStateSave();
+}
+
+function bindSignIns() {
+  const signIns = window.SniperSignIns;
+  if (!signIns) return;
+  signIns.controller = signIns.createController({
+    document,
+    now: Date.now,
+    request: fetch.bind(window),
+    session: currentSessionId,
+    tab: getActiveReplayTab,
+    draft(tab) {
+      const request = deriveRepeaterRequest(tab);
+      const target = replayTargetOverridePayload(tab, request, getRepeaterTargetConfig(tab, request));
+      return { request: { ...request, body: "", body_encoding: "utf8", preview_truncated: false }, target };
+    },
+    setText: setReplayRequestText,
+    focusRequest: () => document.querySelector("#replayRequestCM .cm-content")?.focus(),
+    askName(at, name, save) {
+      openReplayStripMenu(at, [["Name", () => {}]]);
+      askReplayGroupName(null, name, save, "Name");
+    },
+    menu: openReplayStripMenu,
+    tell: showToast,
+    fail: handleWorkspaceActionError,
+  });
+  document.getElementById("replaySignInMenu").addEventListener("click", (event) => {
+    if (event.target.closest("button")) closeReplayContextMenu();
+  });
 }
 
 /* ─── Code-view line keyboard navigation + cursor + Cmd+C ─── */

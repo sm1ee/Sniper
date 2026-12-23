@@ -672,11 +672,23 @@ async fn an_answer_an_error_and_the_event_log_have_no_value() {
         texts.push(text);
     }
     texts.push(app.call("GET", "/api/sign-ins", Value::Null).await.1);
-    let row = rows[3].as_str().unwrap();
-    let path = format!("/api/transactions/{row}/sign-in?session_id={id}");
-    let (_, carried) = app.call("GET", &path, Value::Null).await;
-    assert_eq!(carried, r#"{"name":"admin","signed_out":false}"#);
-    texts.push(carried);
+    let plain = row(shop, &[("Accept", "*/*")], 401, &[]);
+    rows.push(json!(plain.id));
+    session.store.insert(plain).await;
+    for (at, name, signs_in, signed_out) in [
+        (3, json!("admin"), true, false),
+        (4, Value::Null, false, true),
+    ] {
+        let row = rows[at].as_str().unwrap();
+        let path = format!("/api/transactions/{row}/sign-in?session_id={id}");
+        let (_, carried) = app.call("GET", &path, Value::Null).await;
+        let expected = json!({
+            "name": name, "host": "https://shop.example.com",
+            "signs_in": signs_in, "signed_out": signed_out,
+        });
+        assert_eq!(serde_json::from_str::<Value>(&carried).unwrap(), expected);
+        texts.push(carried);
+    }
     let log = session.event_log.list(None).await;
     texts.push(serde_json::to_string(&log).unwrap());
     for text in &texts {

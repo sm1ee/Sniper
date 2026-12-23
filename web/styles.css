@@ -8400,6 +8400,32 @@ button.utility-button.replay-tab-add {
   text-align: right;
 }
 
+.replay-workbench > .panel-card:has(> .replay-sign-in-line:not(.hidden)) {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+
+.replay-sign-in-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-soft);
+  font-size: var(--font-sm);
+  overflow-wrap: anywhere;
+}
+
+.replay-sign-in-line.hidden {
+  display: none;
+}
+
+/* Many names scroll here, and the menu stays in the window. */
+.replay-sign-in-menu {
+  max-height: 200px;
+  overflow-y: auto;
+}
+
 .settings-form {
   display: grid;
   gap: 12px;
