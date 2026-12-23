@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     sync::{Arc, LazyLock, Mutex as StdMutex},
     time::Duration,
@@ -47,7 +48,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::{
     event_log::{count_of, EventLevel},
-    model::{BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
+    model::{percent_encode, BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
     proxy,
     state::AppState,
     store::TransactionStore,
@@ -1276,12 +1277,14 @@ impl RequestExpansionBudget {
             field(&header.value, 1);
         }
         // Base64 sends 4 bytes for every 3 a payload puts in the body.
+        let is_base64 = template.body_encoding == BodyEncoding::Base64;
         field(
             &template.body,
-            if template.body_encoding == BodyEncoding::Base64 {
-                2
-            } else {
-                1
+            match (url_encode && template.has_form_body(), is_base64) {
+                (true, true) => 4,
+                (true, false) => 3,
+                (false, true) => 2,
+                (false, false) => 1,
             },
         );
         if literal_host {
@@ -1350,18 +1353,21 @@ pub(crate) fn build_request(
     position: Option<usize>,
     url_encode: bool,
 ) -> Result<EditableRequest> {
+    let (mut in_url, mut in_body) = (Cow::from(payload), Cow::from(payload));
+    if url_encode {
+        in_url = encode_url_payload(payload).into();
+        if template.has_form_body() {
+            in_body = encode_form_payload(payload).into();
+        }
+    }
     let mut next = 0usize;
-    let mut fill = |value: &str, in_url: bool| -> String {
+    let mut fill = |value: &str, payload: &str| -> String {
         MARKER_REGEX
             .replace_all(value, |captures: &regex::Captures<'_>| {
                 let here = next;
                 next += 1;
                 if position.is_none_or(|position| position == here) {
-                    if in_url && url_encode {
-                        encode_url_payload(payload)
-                    } else {
-                        payload.to_string()
-                    }
+                    payload.to_string()
                 } else {
                     captures
                         .get(1)
@@ -1371,14 +1377,14 @@ pub(crate) fn build_request(
             .into_owned()
     };
     let mut request = template.clone();
-    request.method = fill(&request.method, false);
-    request.path = fill(&request.path, true);
+    request.method = fill(&request.method, payload);
+    request.path = fill(&request.path, &in_url);
     if !has_literal_host_header(&request) {
-        request.host = fill(&request.host, false);
+        request.host = fill(&request.host, payload);
     }
     for header in &mut request.headers {
-        header.name = fill(&header.name, false);
-        header.value = fill(&header.value, false);
+        header.name = fill(&header.name, payload);
+        header.value = fill(&header.value, payload);
     }
     request.body = if has_base64_body_positions(template) {
         // The payload goes into the bytes, and the whole body back to Base64.
@@ -1390,7 +1396,7 @@ pub(crate) fn build_request(
                     let here = next;
                     next += 1;
                     if position.is_none_or(|position| position == here) {
-                        bytes.extend_from_slice(payload.as_bytes());
+                        bytes.extend_from_slice(in_body.as_bytes());
                     } else {
                         bytes.extend(original);
                     }
@@ -1399,7 +1405,7 @@ pub(crate) fn build_request(
         }
         STANDARD.encode(bytes)
     } else {
-        fill(&request.body, false)
+        fill(&request.body, &in_body)
     };
     if let Some(host) = request
         .headers
@@ -1436,15 +1442,24 @@ fn count_markers(value: &str) -> usize {
 /// value early, is percent-encoded, as Burp does by default. `%` stays, so a
 /// list of payloads encoded already still works, and so do `/` and `.`.
 fn encode_url_payload(payload: &str) -> String {
-    let mut encoded = String::with_capacity(payload.len());
-    for byte in payload.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~!$'()*,/:@%".contains(&byte) {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
+    percent_encode(payload, |byte| {
+        byte.is_ascii_alphanumeric() || b"-._~!$'()*,/:@%".contains(&byte)
+    })
+}
+
+/// In a form also a `%` that begins no escape is encoded: a password in a list
+/// can have one. In the URL `%%32%65` can be what is tested.
+fn encode_form_payload(payload: &str) -> String {
+    let encoded = encode_url_payload(payload);
+    let mut parts = encoded.split('%');
+    let mut form = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let hex = part.as_bytes().get(..2);
+        let is_escape = hex.is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
+        form += if is_escape { "%" } else { "%25" };
+        form += part;
     }
-    encoded
+    form
 }
 
 #[cfg(test)]
@@ -1602,6 +1617,59 @@ mod tests {
         assert_eq!(
             build_request(&template, "é", None, true).unwrap().path,
             "/p?q=%C3%A9&n=1"
+        );
+    }
+
+    #[test]
+    fn url_encoding_keeps_a_payload_one_value_in_a_form_too() {
+        let mut template = query_template("/login");
+        template.method = "POST".to_string();
+        template.headers.push(HeaderRecord {
+            name: "content-type".to_string(),
+            value: "Application/X-WWW-Form-Urlencoded; charset=utf-8".to_string(),
+        });
+        template.body = "user=§admin§&password=§x§&go=1".to_string();
+        let body = |template: &EditableRequest, payload: &str, url_encode: bool| {
+            let sent = build_request(template, payload, Some(1), url_encode).unwrap();
+            String::from_utf8(sent.body_bytes()).unwrap()
+        };
+        for (payload, sent) in [
+            ("sun shine&1", "sun%20shine%261"),
+            ("a+b=c é", "a%2Bb%3Dc%20%C3%A9"),
+            // What is encoded already stays, and a `%` that is only one does not.
+            ("%27%20or", "%27%20or"),
+            ("100%", "100%25"),
+            ("50%off%4", "50%25off%254"),
+        ] {
+            let expected = format!("user=admin&password={sent}&go=1");
+            assert_eq!(body(&template, payload, true), expected);
+            let mut bytes = template.clone();
+            bytes.body_encoding = BodyEncoding::Base64;
+            bytes.body = format!(
+                "{}§{}§{}§{}§{}",
+                STANDARD.encode("user="),
+                STANDARD.encode("admin"),
+                STANDARD.encode("&password="),
+                STANDARD.encode("x"),
+                STANDARD.encode("&go=1"),
+            );
+            assert_eq!(body(&bytes, payload, true), expected);
+            assert_eq!(
+                body(&template, payload, false),
+                format!("user=admin&password={payload}&go=1")
+            );
+            let payload = payload.repeat(300);
+            for template in [&template, &bytes] {
+                let budget = RequestExpansionBudget::new(template, true);
+                let sent = build_request(template, &payload, Some(1), true).unwrap();
+                assert!(budget.size(payload.len(), Some(1)) >= rendered_request_size(&sent));
+            }
+        }
+        // `curl -d` calls JSON a form.
+        template.body = r#"{"user":"§admin§","password":"§x§"}"#.to_string();
+        assert_eq!(
+            body(&template, "a b&c", true),
+            r#"{"user":"admin","password":"a b&c"}"#
         );
     }
 

@@ -335,7 +335,7 @@ pub(super) fn tool_list() -> Vec<Value> {
                 "positions": texts("Text of the request with § around the value to replace, such as GET /orders/§1002§. Each must be in the request exactly once."),
                 "payloads": texts("The values to put in."),
                 "one_at_a_time": { "type": "boolean", "description": "With several positions, change one and leave the others as they are. Otherwise all take the same value." },
-                "url_encode": { "type": "boolean", "description": "Whether to encode values for the place they go to. On unless false." },
+                "url_encode": { "type": "boolean", "description": "Whether to percent-encode values that go into the URL or a form body. Elsewhere, JSON and headers too, they go in as they are. On unless false." },
                 "concurrency": number("Requests at the same time. 1 unless given."),
                 "delay_ms": number("Wait this long before each request."),
                 "stop_on": text("Stop when a response contains this text."),

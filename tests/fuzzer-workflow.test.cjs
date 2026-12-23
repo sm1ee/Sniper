@@ -325,6 +325,33 @@ test("URL encoding keeps a payload one value and touches only the URL, as src/fu
   assert.equal(workflow.expandTemplate(template, "a b").path, "/p?q=a b&n=1");
 });
 
+test("URL encoding keeps a payload one value in a form too, as src/fuzzer.rs does", () => {
+  const headers = [{ name: "content-type", value: "Application/X-WWW-Form-Urlencoded; charset=utf-8" }];
+  const template = request({ method: "POST", path: "/login", headers, body: "user=§admin§&password=§x§&go=1" });
+  const btoa = text => Buffer.from(text).toString("base64");
+  const bytes = { ...template, body_encoding: "base64", body: `${btoa("user=")}§${btoa("admin")}§${btoa("&password=")}§${btoa("x")}§${btoa("&go=1")}` };
+  const options = { position: 1, urlEncode: true };
+  for (const [payload, sent] of [
+    ["sun shine&1", "sun%20shine%261"],
+    ["a+b=c é", "a%2Bb%3Dc%20%C3%A9"],
+    ["%27%20or", "%27%20or"],
+    ["100%", "100%25"],
+    ["50%off%4", "50%25off%254"],
+  ]) {
+    const expected = `user=admin&password=${sent}&go=1`;
+    assert.equal(workflow.expandTemplate(template, payload, options).body, expected);
+    assert.equal(Buffer.from(workflow.expandTemplate(bytes, payload, options).body, "base64").toString(), expected);
+    assert.equal(workflow.expandTemplate(template, payload, { position: 1 }).body, `user=admin&password=${payload}&go=1`);
+    for (const each of [template, bytes]) {
+      const large = payload.repeat(300);
+      const checked = workflow.preflight(each, [large], { attackType: "sniper", urlEncode: true });
+      assert.ok(checked.maxExpandedRequestBytes >= workflow.expandTemplate(each, large, options).body.length);
+    }
+  }
+  const json = { ...template, body: '{"user":"§admin§","password":"§x§"}' };
+  assert.equal(workflow.expandTemplate(json, "a b&c", options).body, '{"user":"admin","password":"a b&c"}');
+});
+
 test("an attack sends at most the backend's request limit", () => {
   const template = request({ path: "/" + "§a§".repeat(20) });
   const checked = workflow.preflight(template, Array(5000).fill("x"), { attackType: "sniper" });

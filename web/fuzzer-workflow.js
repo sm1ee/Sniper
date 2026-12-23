@@ -283,6 +283,17 @@
     return encoded;
   }
 
+  // A lone `%` too: a password in a list can have one. Mirrors
+  // encode_form_payload in src/fuzzer.rs.
+  const encodeFormPayload = payload => encodeUrlPayload(payload).replace(/%(?![0-9A-Fa-f]{2})/g, "%25");
+
+  // `curl -d` calls JSON a form. Mirrors has_form_body in src/model.rs.
+  function hasFormBody(template) {
+    const type = template.headers.find(header => isHeader(header, "content-type"))?.value ?? "";
+    return type.split(";")[0].trim().toLowerCase() === "application/x-www-form-urlencoded"
+      && (template.body_encoding === "base64" || !/^\s*(?:\[|\{(?!\{))/.test(template.body));
+  }
+
   // Sending order: Sniper takes each position in turn through every payload.
   function planRequests(attackType, positionCount, payloadCount) {
     if (attackType !== "sniper") return Array.from({ length: payloadCount }, (_, payload) => [null, payload]);
@@ -392,14 +403,15 @@
     if (typeof payload !== "string") throw new Error("Payload must be a string.");
     const request = { ...template, headers: template.headers.map(header => ({ ...header })) };
     const hasHost = request.headers.some(header => isHeader(header, "host"));
+    const inBody = urlEncode && hasFormBody(template) ? encodeFormPayload(payload) : payload;
     let next = 0;
-    const fill = (value, inUrl = false) => value.replace(POSITION, (_match, original) => {
+    const fill = (value, filled = payload) => value.replace(POSITION, (_match, original) => {
       const here = next++;
-      if (position === null || position === here) return inUrl && urlEncode ? encodeUrlPayload(payload) : payload;
+      if (position === null || position === here) return filled;
       return original ?? "";
     });
     request.method = fill(request.method);
-    request.path = fill(request.path, true);
+    request.path = fill(request.path, urlEncode ? encodeUrlPayload(payload) : payload);
     if (!hasHost) request.host = fill(request.host);
     for (const header of request.headers) {
       header.name = fill(header.name);
@@ -414,11 +426,11 @@
           continue;
         }
         const here = next++;
-        filled += position === null || position === here ? latin1(encoder.encode(payload)) : part.original;
+        filled += position === null || position === here ? latin1(encoder.encode(inBody)) : part.original;
       }
       request.body = btoa(filled);
     } else {
-      request.body = fill(request.body);
+      request.body = fill(request.body, inBody);
     }
     const host = request.headers.find(header => isHeader(header, "host"));
     if (host) request.host = host.value;
@@ -436,12 +448,13 @@
     const hasHost = template.headers.some(header => isHeader(header, "host"));
     // Parse once in renderer position order. Admission keeps legacy authority
     // accounting before Host/Content-Length normalization; only the renderer's
-    // final field-byte check is authoritative. URL payloads retain the 3x bound.
+    // final field-byte check is authoritative. Encoded payloads retain the 3x bound.
     const fields = [[template.method, 1], [template.path, urlEncode ? 3 : 1]];
     if (!hasHost) fields.push([template.host, 1]);
     for (const header of template.headers) fields.push([header.name, 1], [header.value, 1]);
     // Base64 sends 4 bytes for every 3 a payload puts in the body.
-    fields.push([template.body, template.body_encoding === "base64" ? 2 : 1]);
+    const encoded = urlEncode && hasFormBody(template);
+    fields.push([template.body, template.body_encoding === "base64" ? (encoded ? 4 : 2) : (encoded ? 3 : 1)]);
     let base = bytes(template.scheme) + (hasHost ? bytes(template.host) : 0), originals = 0;
     const markers = [];
     for (const [value, multiplier] of fields) {

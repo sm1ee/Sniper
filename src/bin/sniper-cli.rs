@@ -3163,7 +3163,7 @@ struct FuzzerRunArgs {
     /// How payloads fill the marked positions
     #[arg(long, value_enum, default_value_t)]
     attack_type: FuzzerAttackTypeArg,
-    /// Put payloads into the URL as they are instead of percent-encoding them
+    /// Put payloads into the URL and a form body as they are instead of percent-encoding them
     #[arg(long)]
     raw_payloads: bool,
     /// Requests sent at once, 1-16
