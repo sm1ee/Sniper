@@ -524,6 +524,9 @@ struct StoredSessionSnapshot {
     fuzzer_attacks: Vec<FuzzerAttackRecord>,
     #[serde(default)]
     scanner_findings: Vec<ScannerFinding>,
+    /// See `ScannerStore::cleared_through`.
+    #[serde(default)]
+    findings_cleared_through: u64,
     #[serde(default)]
     scanner_config: ScannerConfig,
     #[serde(default)]
@@ -840,6 +843,7 @@ impl SessionContext {
                 snapshot.scanner_findings,
                 &snapshot.transactions,
                 &snapshot.replayed_transaction_ids,
+                snapshot.findings_cleared_through,
                 &scanner_config,
                 max_entries,
             )
@@ -911,11 +915,15 @@ impl SessionContext {
                 max_entries,
                 snapshot.fuzzer_attacks,
             )),
-            scanner: Arc::new(ScannerStore::from_findings_with_config(
-                max_entries,
-                scanner_findings,
-                scanner_config,
-            )),
+            scanner: {
+                let scanner = ScannerStore::from_findings_with_config(
+                    max_entries,
+                    scanner_findings,
+                    scanner_config,
+                );
+                scanner.set_cleared_through(snapshot.findings_cleared_through);
+                Arc::new(scanner)
+            },
             sequence: Arc::new(SequenceStore::from_data(
                 max_entries,
                 sequence_definitions,
@@ -1657,6 +1665,7 @@ impl SessionContext {
             match_replace_rules: self.match_replace.snapshot().await,
             fuzzer_attacks: self.fuzzer.snapshot(Some(self.max_entries)).await,
             scanner_findings: self.scanner.snapshot(Some(self.max_entries)).await,
+            findings_cleared_through: self.scanner.cleared_through(),
             scanner_config: self.scanner.get_config().await,
             intercept_rules: self.intercept_rules.snapshot().await,
             sequence_definitions: self.sequence.snapshot_definitions().await,
@@ -1990,14 +1999,25 @@ fn close_restored_open_websockets(records: &mut [WebSocketSessionRecord]) -> boo
     changed
 }
 
+/// Writes `state.json` for a snapshot whose transactions are taken out. The
+/// WebSocket records are in `snapshot.json`.
+fn write_state_without_traffic(storage_dir: &Path, snapshot: &StoredSessionSnapshot) -> Result<()> {
+    let mut state_only = snapshot.clone();
+    state_only.websockets.clear();
+    state_only.transaction_event_sequence = 0;
+    write_json(&state_path(storage_dir), &state_only)
+}
+
 /// Scans the journal's rows that no saved finding names, for the findings a
-/// crash took. A saved finding stays the one of its issue. Where they are too
-/// many, the oldest go, but not those that no scan makes again: an agent's and
-/// an Active Scan's.
+/// crash took. Rows up to `cleared_through` had theirs cleared; 0 is no clear.
+/// A saved finding stays the one of its issue. Where they are too many, the
+/// oldest go, but not those that no scan makes again: an agent's and an Active
+/// Scan's.
 fn recover_missing_scanner_findings(
     findings: Vec<ScannerFinding>,
     transactions: &[TransactionRecord],
     recovered_record_ids: &HashSet<Uuid>,
+    cleared_through: u64,
     config: &ScannerConfig,
     max_entries: usize,
 ) -> Vec<ScannerFinding> {
@@ -2005,7 +2025,10 @@ fn recover_missing_scanner_findings(
     let findings = crate::scanner::distinct_findings(findings);
     let mut recovery = crate::scanner::Rescan::new(config.clone()).beside(&findings);
     for record in transactions {
-        if recovered_record_ids.contains(&record.id) && !covered_records.contains(&record.id) {
+        if (cleared_through == 0 || record.sequence > cleared_through)
+            && recovered_record_ids.contains(&record.id)
+            && !covered_records.contains(&record.id)
+        {
             recovery.scan(record);
         }
     }
@@ -2843,11 +2866,23 @@ impl SessionRegistry {
             load_session_snapshot(&storage_dir, self.max_entries, self.max_transaction_entries)?;
         let repaired_open_websockets = close_restored_open_websockets(&mut snapshot.websockets);
         let replayed_transaction_journal = snapshot.replayed_transaction_journal;
+        // New rows go on from the number of the last one that is kept. Where a
+        // clear of the findings was at a later one, that row is gone, and the new
+        // rows up to its number must not pass for cleared.
+        let last_row = snapshot
+            .transactions
+            .iter()
+            .map(|record| record.sequence)
+            .max()
+            .unwrap_or(0);
+        let cleared_row_is_gone = snapshot.findings_cleared_through > last_row;
+        snapshot.findings_cleared_through = snapshot.findings_cleared_through.min(last_row);
         if replayed_transaction_journal && !snapshot.replayed_transaction_ids.is_empty() {
             snapshot.scanner_findings = recover_missing_scanner_findings(
                 std::mem::take(&mut snapshot.scanner_findings),
                 &snapshot.transactions,
                 &snapshot.replayed_transaction_ids,
+                snapshot.findings_cleared_through,
                 &snapshot.scanner_config,
                 self.max_entries,
             );
@@ -2877,11 +2912,12 @@ impl SessionRegistry {
             // Keep state.json at least as fresh as snapshot.json so recovered
             // scanner findings and closed websockets are not overwritten by a
             // stale state.json on the next load (even with equal mtimes).
-            let mut state_only = snapshot.clone();
-            state_only.websockets.clear();
-            state_only.transaction_event_sequence = 0;
-            write_json(&state_path(&storage_dir), &state_only)?;
+            write_state_without_traffic(&storage_dir, &snapshot)?;
             snapshot.transactions = entries.into_iter().map(|(record, _)| record).collect();
+        } else if cleared_row_is_gone {
+            let transactions = std::mem::take(&mut snapshot.transactions);
+            write_state_without_traffic(&storage_dir, &snapshot)?;
+            snapshot.transactions = transactions;
         }
         let mut retention_compaction_pending = false;
         if replayed_transaction_journal {
@@ -10473,6 +10509,7 @@ mod tests {
             Vec::new(),
             &[record],
             &recovered_record_ids,
+            0,
             &ScannerConfig::default(),
             100,
         );
@@ -10653,6 +10690,7 @@ mod tests {
                 findings.clone(),
                 &pages,
                 &ids,
+                0,
                 &config,
                 max_entries,
             )
@@ -10673,6 +10711,7 @@ mod tests {
             findings.clone(),
             &pages,
             &ids,
+            0,
             &config,
             issues.len() + 2,
         );
@@ -10746,6 +10785,7 @@ mod tests {
             vec![old_finding],
             &[restored_record],
             &recovered_record_ids,
+            0,
             &ScannerConfig::default(),
             1,
         );

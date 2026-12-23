@@ -341,6 +341,7 @@ pub struct ScannerStore {
     /// Each issue that is listed, and the request its finding points at.
     seen: RwLock<HashMap<FindingDedupKey, Uuid>>,
     clear_generation: AtomicU64,
+    cleared_through: AtomicU64,
     revision: AtomicU64,
     rescanning: AtomicBool,
 }
@@ -372,6 +373,7 @@ impl ScannerStore {
             config: RwLock::new(ScannerConfig::default()),
             seen: RwLock::new(HashMap::new()),
             clear_generation: AtomicU64::new(0),
+            cleared_through: AtomicU64::new(0),
             revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
         }
@@ -393,6 +395,16 @@ impl ScannerStore {
 
     pub fn restore_clear_generation(&self, generation: u64) {
         self.clear_generation.store(generation, Ordering::Release);
+    }
+
+    /// The number of the last History row when the findings were cleared. A load
+    /// does not scan the journal's rows up to it for findings that are missing.
+    pub fn cleared_through(&self) -> u64 {
+        self.cleared_through.load(Ordering::Acquire)
+    }
+
+    pub fn set_cleared_through(&self, row: u64) {
+        self.cleared_through.store(row, Ordering::Release);
     }
 
     pub async fn push_if_generation(&self, finding: ScannerFinding, generation: u64) -> bool {
@@ -558,6 +570,7 @@ impl ScannerStore {
             config: RwLock::new(sanitize_scanner_config(config)),
             seen: RwLock::new(seen),
             clear_generation: AtomicU64::new(0),
+            cleared_through: AtomicU64::new(0),
             revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
         }

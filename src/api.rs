@@ -5315,7 +5315,11 @@ async fn clear_findings(
         .snapshot(Some(state.config.max_entries))
         .await;
     let previous_generation = session.scanner.clear_generation();
+    let previous_row = session.scanner.cleared_through();
+    // Read before the clear: a row captured between the two keeps its findings.
+    let last_row = session.store.latest_sequence();
     session.scanner.clear().await;
+    session.scanner.set_cleared_through(last_row);
     if persist_session_mutation_locked_or_status(&state, &session)
         .await
         .is_err()
@@ -5324,6 +5328,7 @@ async fn clear_findings(
         session
             .scanner
             .restore_clear_generation(previous_generation);
+        session.scanner.set_cleared_through(previous_row);
         persist_rolled_back_session_snapshot(&state, &session, "scanner findings clear").await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -23519,6 +23524,84 @@ mod tests {
         assert_eq!(active.scanner.list(Some(10)).await.len(), 1);
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn cleared_findings_do_not_come_back_with_the_journal() {
+        let (state, path) = test_state("findings-stay-cleared");
+        let session = state.session().await;
+        let id = session.id();
+        let page = |host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "text/html".parse().unwrap());
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".into(),
+                "https".into(),
+                host.into(),
+                "/".into(),
+                Some(200),
+                1,
+                MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096),
+                Some(MessageRecord::from_headers_and_body(
+                    &headers,
+                    b"<html></html>",
+                    4096,
+                )),
+                vec![],
+                None,
+                None,
+            )
+        };
+        let clear = || async {
+            let query = super::SessionWriteQuery {
+                session_id: Some(id),
+                expected_active_session_id: None,
+            };
+            let response = super::clear_findings(State(state.clone()), Query(query)).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        };
+        // What the next start lists: `state.json` and the journal are on disk,
+        // as they are for a session no full save came to.
+        let hosts_after_a_start = || async {
+            let session = state.sessions.load_context(id).unwrap();
+            let hosts: std::collections::BTreeSet<String> = session
+                .scanner
+                .list(None)
+                .await
+                .into_iter()
+                .map(|finding| finding.host)
+                .collect();
+            (session, hosts)
+        };
+
+        session.store.insert(page("one.example.com")).await;
+        clear().await;
+        let journal = session.storage_dir().join("transactions.journal");
+        assert!(std::fs::metadata(&journal).unwrap().len() > 0);
+        let (loaded, hosts) = hosts_after_a_start().await;
+        assert!(hosts.is_empty(), "{hosts:?}");
+
+        // A page captured after the clear is recovered.
+        loaded.store.insert(page("two.example.com")).await;
+        let (loaded, hosts) = hosts_after_a_start().await;
+        assert_eq!(hosts.into_iter().collect::<Vec<_>>(), ["two.example.com"]);
+
+        // Without rows, the numbers begin again at the next start.
+        loaded.scanner.clear().await;
+        loaded
+            .scanner
+            .set_cleared_through(loaded.store.latest_sequence());
+        loaded.store.delete_all().await.unwrap();
+        loaded.persist().await.unwrap();
+        let (loaded, hosts) = hosts_after_a_start().await;
+        assert!(hosts.is_empty(), "{hosts:?}");
+        loaded.store.insert(page("three.example.com")).await;
+        assert!(loaded.store.latest_sequence() <= 2);
+        let (_, hosts) = hosts_after_a_start().await;
+        assert_eq!(hosts.into_iter().collect::<Vec<_>>(), ["three.example.com"]);
+
+        let _ = std::fs::remove_dir_all(path);
     }
 
     // A session captured under older rules keeps their findings until it is
