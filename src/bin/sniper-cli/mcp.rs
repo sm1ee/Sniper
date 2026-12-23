@@ -13,7 +13,7 @@ use std::{
 };
 
 use sniper::{
-    agent::hidden::{Text, CUT},
+    agent::hidden::{named, Text, CUT},
     service_map::{ServiceMapSnapshot, ServiceOrigin},
     service_map_auth::{mask, signs_in},
 };
@@ -270,16 +270,38 @@ impl Secrets {
         format!("{HIDDEN}: value {number}]")
     }
 
-    /// A text without these values and the ones that have a number.
-    fn hide(&mut self, text: &str, mut values: HashSet<String>) -> Result<String> {
+    /// A text without these values, the ones that have a number and the ones
+    /// that their names tell. `session` is Sniper's own id of the session.
+    fn hide(&mut self, text: &str, mut values: HashSet<String>, session: &str) -> Result<String> {
+        let mut named = named(text);
+        named.retain(|at| {
+            let value = &text[at.clone()];
+            value != session && !value.contains(HIDDEN)
+        });
+        let whole = |at: &std::ops::Range<usize>| {
+            !text[at.end..].starts_with(CUT) && !text[..at.start].ends_with(CUT)
+        };
+        let (named, parts): (Vec<_>, Vec<_>) = named.into_iter().partition(whole);
+        values.extend(named.iter().map(|at| text[at.clone()].to_string()));
         values.extend(self.0.keys().cloned());
         let within = Text::new(text)?;
         let mut found: Vec<_> = values
             .iter()
-            .flat_map(|value| within.find(value).into_iter().map(move |at| (at, value)))
+            .flat_map(|value| {
+                within
+                    .find(value)
+                    .into_iter()
+                    .map(move |at| (at, value.as_str()))
+            })
+            .chain(named.into_iter().map(|at| (at.clone(), &text[at])))
+            .chain(parts.into_iter().map(|at| (at, "")))
             .collect();
-        // A value can be the beginning of another: the longer one goes.
-        found.sort_by_key(|(at, value)| (at.start, Reverse(at.end), value.len()));
+        // A value can be the beginning of another: the longer one goes. One that
+        // is known is told by its number.
+        found.sort_by_key(|(at, value)| {
+            let unknown = value.is_empty();
+            (at.start, Reverse(at.end), unknown, value.len())
+        });
         let (mut shown, mut end) = (String::with_capacity(text.len()), 0);
         for (at, value) in found {
             if at.start >= end {
@@ -515,7 +537,8 @@ impl Tools {
             .api
             .request_json_with_client(client, Method::POST, path, body)
             .await?;
-        self.secrets.lock().unwrap().hide(text, values)
+        let session = self.session.to_string();
+        self.secrets.lock().unwrap().hide(text, values, &session)
     }
 
     async fn history_search(&self, mut search: HistorySearch) -> Result<String> {
@@ -966,9 +989,7 @@ impl Tools {
             (nothing, None)
         };
         let place = (request.scheme.clone(), request.host.clone());
-        change(&mut request, &open, sign_in.as_ref(), &|value| {
-            self.stand_in(value)
-        })?;
+        change(&mut request, &open, sign_in.as_ref(), &self.secrets)?;
         if request.host.is_empty() {
             bail!("give an absolute `url`, or a request to start from");
         }
@@ -1462,8 +1483,14 @@ fn change(
     request: &mut EditableRequest,
     open: &ReplayOpen,
     sign_in: Option<&TransactionRecord>,
-    stand_in: &dyn Fn(&str) -> String,
+    secrets: &Mutex<Secrets>,
 ) -> Result<()> {
+    let stand_in = |value: &str| secrets.lock().unwrap().stand_in(value);
+    // A value of the URL goes back to the URL, and one of the body to the body.
+    let given_back = |text: &str, had: &str| {
+        let secrets = secrets.lock().unwrap();
+        secrets.put_back(text, &[had.to_string()])
+    };
     let named = |headers: &mut Vec<HeaderRecord>, name: &str, values: Vec<String>| {
         let is_it = |header: &HeaderRecord| header.name.eq_ignore_ascii_case(name);
         let mut values = values.into_iter();
@@ -1482,14 +1509,15 @@ fn change(
     if let Some(method) = &open.method {
         request.method = method.trim().to_string();
     }
-    if let Some(url) = open.url.as_deref().map(str::trim) {
-        if url.contains(HIDDEN) {
-            bail!("a hidden value cannot be put in the URL");
-        }
-        if is_absolute_http_url(url) {
+    if let Some(written) = open.url.as_deref().map(str::trim) {
+        let url = given_back(written, &request.path)?;
+        if is_absolute_http_url(&url) {
             // Read as a request line, which keeps the path as it is written.
             let line = format!("GET {url} HTTP/1.1");
             let to = parse_editable_raw_request_with_version(&line, None)?.request;
+            if url != written && !to.host.eq_ignore_ascii_case(&request.host) {
+                bail!("a hidden value cannot be put in the URL of another host");
+            }
             if !to.host.eq_ignore_ascii_case(&request.host) {
                 named(&mut request.headers, "Host", vec![to.host.clone()]);
             }
@@ -1497,35 +1525,37 @@ fn change(
             request.host = to.host;
             request.path = to.path;
         } else if url.starts_with('/') {
-            request.path = url.to_string();
+            request.path = url;
         } else {
             bail!("`url` is an absolute URL, or a path that starts with /");
         }
     }
     if let Some(body) = &open.body {
-        if body.contains(HIDDEN) {
-            bail!("a hidden value cannot be put in the body");
-        }
+        let body = given_back(body, &request.body)?;
         // They told of the old body.
         request.headers.retain(|header| {
             !["content-length", "content-encoding", "transfer-encoding"]
                 .iter()
                 .any(|name| header.name.eq_ignore_ascii_case(name))
         });
-        request.body.clone_from(body);
+        request.body = body;
         request.body_encoding = BodyEncoding::Utf8;
         request.preview_truncated = false;
-        if !body.is_empty() {
-            let length = body.len().to_string();
+        if !request.body.is_empty() {
+            let length = request.body.len().to_string();
             named(&mut request.headers, "Content-Length", vec![length]);
         }
     }
     if let Some(from) = sign_in {
-        request.headers.retain(|header| !signs_in(&header.name));
-        let theirs = from.request.headers.iter();
         request
             .headers
-            .extend(theirs.filter(|header| signs_in(&header.name)).cloned());
+            .retain(|header| !signs_in(&header.name, &header.value));
+        let theirs = from.request.headers.iter();
+        request.headers.extend(
+            theirs
+                .filter(|header| signs_in(&header.name, &header.value))
+                .cloned(),
+        );
     }
     let had = request.headers.clone();
     for (name, texts) in &open.headers {
@@ -1536,7 +1566,7 @@ fn change(
         };
         let texts = texts
             .iter()
-            .map(|text| restored(name, text, &had, stand_in))
+            .map(|text| restored(name, text, &had, &stand_in))
             .collect::<Result<_>>()?;
         named(&mut request.headers, name.trim(), texts);
     }
@@ -1587,13 +1617,15 @@ mod tests {
             ("a 0123456789abcdef b", "a <: value 3]> b"),
             ("0123456789abcdefghij…", "<: value 2]>…"),
             ("id=0123456789abc… b", "id=<]>… b"),
-            // Two that lie over each other.
-            ("…56789abcdef0123456789abcdefghij", "…<]><: value 2]>"),
+            ("…0123456789abcdefghij b", "…<: value 2]> b"),
+            // Two that lie over each other, and one that no name tells.
+            ("…56789abcdef:0123456789abcdefghij", "…<]>:<: value 2]>"),
+            ("…3f9a8b7c6d5e4f3a2b1c b", "…<]> b"),
             ("a … b", "a … b"),
         ] {
             let shown = shown.replace('<', HIDDEN).replace('>', "");
             assert_eq!(
-                secrets.hide(text, values.clone().into()).unwrap(),
+                secrets.hide(text, values.clone().into(), "").unwrap(),
                 shown,
                 "{text}"
             );
@@ -1608,7 +1640,7 @@ mod tests {
         }
         // A value with a number needs nobody to name it again.
         let shown = secrets
-            .hide("a 0123456789abcdef b", HashSet::new())
+            .hide("a 0123456789abcdef b", HashSet::new(), "")
             .unwrap();
         assert_eq!(shown, format!("a {HIDDEN}: value 3] b"));
     }

@@ -1,8 +1,14 @@
 //! Finds what signs a session in inside a text that an agent is about to read.
 
-use std::{collections::HashSet, ops::Range};
+use std::{collections::HashSet, ops::Range, sync::LazyLock};
 
 use aho_corasick::AhoCorasick;
+use regex::Regex;
+
+use crate::{
+    scanner::{percent_decode, spells_letters_of_another_script},
+    service_map_auth::is_scheme,
+};
 
 /// Where a text was cut.
 pub const CUT: char = '…';
@@ -103,9 +109,398 @@ impl<'a> Text<'a> {
     }
 }
 
+/// A name and the sign between it and its value: `a=`, `"a":"`, `\"a\":\"`,
+/// `a: `, `a[b]=`, or `a%3D` in a URL that is in another.
+static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    let quote = r#"((?:\\*["'])?)"#;
+    let sign = format!(r"{quote}([ \t]*)([:=])([ \t]*){quote}");
+    let field = format!(r"(?i)([a-z][a-z0-9_.$-]*)(?:\]|%5D)?(?:{sign}|%((?:25)*)3D)");
+    Regex::new(&field).expect("a valid pattern")
+});
+/// A field of a multipart form, up to its value.
+static PART: LazyLock<Regex> = LazyLock::new(|| {
+    let part = r#"(?i)[ ;]name=\\*"([^"\\\r\n]+)\\*"(?:\r?\n|\\r\\n){2}"#;
+    Regex::new(part).expect("a valid pattern")
+});
+/// The end of a value in a URL that is in another, by how deep it is encoded.
+static ENCODED_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("(?i)%((?:25)*)(?:26|23|3B)").expect("a valid pattern"));
+/// What stands beside an AWS secret key, and the runs that can be one.
+static AWS_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new("(?:AKIA|ASIA)[A-Z0-9]{16}|(?i:secret.{0,20}key)").expect("a valid pattern")
+});
+static BASE64_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("[A-Za-z0-9/+]{40,}").expect("a valid pattern"));
+
+/// How far beside it an AWS secret key has its id or its name.
+const BESIDE: usize = 200;
+
+/// How long the value of a field is at least when it signs in, by the name of
+/// the field. None for a name that says nothing of the kind.
+fn shortest(name: &str, in_url: bool, after_cut: bool) -> Option<usize> {
+    let name: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|letter| letter.to_ascii_lowercase())
+        .collect();
+    let ends = |words: &str| words.split(' ').any(|word| name.ends_with(word));
+    let is = |words: &str| words.split(' ').any(|word| name == word);
+    let begun = |words: &str| name.len() > 2 && words.split(' ').any(|word| word.ends_with(&name));
+    if ends("password passwd passphrase pwd secret secretkey secretaccesskey privatekey")
+        || is("passwordconfirm passwordconfirmation password1 password2")
+    {
+        Some(4)
+    } else if ["csrf", "xsrf", "captcha", "turnstile"]
+        .iter()
+        .any(|word| name.contains(word))
+        // A place in a list, and Sniper's own mark of a selection.
+        || ends("pagetoken nexttoken continuationtoken selectiontoken")
+    {
+        None
+    } else if ends("token apikey accesskey jwt sessionid sessid authorization")
+        || is("sid session auth")
+        || after_cut && begun("password secret token apikey sessionid")
+    {
+        Some(8)
+    } else if in_url && (ends("signature") || is("sig code ticket samlresponse")) {
+        Some(SHORTEST)
+    } else {
+        None
+    }
+}
+
+/// Whether a text under such a name is no value of it: a label, the name of a
+/// field, or a place to fill in. A `password` can be one word.
+pub fn says_nothing(value: &str, password: bool) -> bool {
+    let value = value.trim();
+    let wrapped = |open: char, close: char| value.starts_with(open) && value.ends_with(close);
+    let word = |word: &str| {
+        !word.is_empty() && word.len() < SHORTEST && word.bytes().all(|b| b.is_ascii_alphabetic())
+    };
+    let to_fill = ["{{", "${", "(["].iter().any(|part| value.contains(part))
+        || [('<', '>'), ('%', '%'), ('{', '}'), ('[', ']')]
+            .iter()
+            .any(|(open, close)| wrapped(*open, *close))
+        || value.strip_prefix(['$', ':']).is_some_and(word)
+        || value.chars().all(|mark| "*•.-_xX".contains(mark));
+    let label = value.contains(char::is_whitespace) && !value.starts_with("-----BEGIN")
+        || value
+            .chars()
+            .any(|letter| letter.is_alphabetic() && !letter.is_ascii())
+        || spells_letters_of_another_script(value);
+    let words = value.contains(['_', '-', '.', '/', '+'])
+        && value
+            .split(['_', '-', '.', '/', '+'])
+            .all(|part| part.is_empty() || word(part));
+    if to_fill || label || words || value.contains("://") {
+        return true;
+    }
+    if !word(value) {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    !password
+        || value.starts_with(|first: char| first.is_ascii_uppercase())
+        || ["pass", "pwd", "secret", "token"]
+            .iter()
+            .any(|name| lower.contains(name))
+        || "string text null none true false undefined required optional hidden function"
+            .split(' ')
+            .any(|word| word == lower)
+}
+
+/// Whether a text looks like a credential and not like a word, a time, a count
+/// or a path.
+pub fn looks_random(value: &str) -> bool {
+    value.len() >= SHORTEST
+        && !value.starts_with('/')
+        && !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || b"-:.TZ+ ".contains(&byte))
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+/_=.~:|%-".contains(&byte))
+        && !says_nothing(value, false)
+}
+
+/// Where a text has a value whose name tells that it signs in: in a URL, a
+/// form, JSON or a file of settings. Sniper may never have seen it in a header.
+pub fn named(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    for field in FIELD.captures_iter(text) {
+        let (all, name) = (field.get(0).expect("whole"), field.get(1).expect("a name"));
+        let group = |index: usize| field.get(index).map_or("", |part| part.as_str());
+        let name = without_escape(text, name.range());
+        let before = &text[..name.start];
+        let after_cut = before.ends_with(CUT);
+        let (name_ends_quoted, spaced, sign, gap) = (group(2), group(3), group(4), group(5));
+        let opened = group(6);
+        let rest = &text[all.end()..];
+        // Where a form or a URL has a field, and not a script a variable.
+        let begins_a_field = before.is_empty()
+            || before.ends_with(['?', '&', '#', ';', '\n', '\r', '"', '\'', '[', CUT])
+            || ["u0026", "u003f", "u0023", "\\n", "\\r", "%5B", "%5b"]
+                .iter()
+                .any(|end| before.ends_with(end));
+        let in_url = sign.is_empty() || sign == "=" && opened.is_empty() && begins_a_field;
+        let Some(shortest) = shortest(&text[name.clone()], in_url, after_cut) else {
+            continue;
+        };
+        let end = if !opened.is_empty() {
+            // `"password="+e+"…"`: the quote ends a text, and code follows.
+            let code =
+                name_ends_quoted.is_empty() && rest.starts_with(['+', ')', ',', ';', ']', '}']);
+            match quoted(rest, opened) {
+                Some(end) if !code => end,
+                _ => continue,
+            }
+        } else if sign == ":" && !name_ends_quoted.is_empty() {
+            rest.find(|letter: char| !letter.is_ascii_digit())
+                .unwrap_or(rest.len())
+        } else if sign == ":" {
+            // A line of a file of settings. A script has a comma or a brace.
+            let line = before.trim_end_matches([' ', '\t', '-']);
+            if !line.is_empty() && !line.ends_with('\n') {
+                continue;
+            }
+            let end = rest.find(['\r', '\n', CUT]).unwrap_or(rest.len());
+            if rest[..end].ends_with([',', ';', '{', '[', '(']) {
+                continue;
+            }
+            end
+        } else {
+            // An empty value, with something else behind it.
+            if spaced.is_empty() && !gap.is_empty() {
+                continue;
+            }
+            let end = rest.find(|letter: char| {
+                letter.is_whitespace()
+                    || "&;#\"'`<>\\[]{}".contains(letter)
+                    || letter == CUT
+                    // `;jsessionid=…?page=2`
+                    || letter == '?' && before.ends_with(';')
+            });
+            let end = end.unwrap_or(rest.len());
+            let depth = field.get(7).map(|depth| depth.len());
+            let nested = ENCODED_END.captures_iter(&rest[..end]).find(|end| {
+                depth.is_some_and(|depth| end.get(1).map_or(0, |its| its.len()) <= depth)
+            });
+            let end = nested.map_or(end, |it| it.get(0).expect("whole").start());
+            let value = rest[..end].trim_end_matches([',', '.', ')', ':']);
+            let digit = value.bytes().any(|byte| byte.is_ascii_digit());
+            if value.contains('(') || !in_url && !digit {
+                continue;
+            }
+            value.len()
+        };
+        let mut value = all.end()..all.end() + end;
+        if let Some((scheme, credentials)) = text[value.clone()].split_once(' ') {
+            if is_scheme(scheme) {
+                value.start = value.end - credentials.len();
+            }
+        }
+        let mut meant = text[value.clone()].to_string();
+        for _ in 0..field.get(7).map_or(1, |depth| depth.len() / 2 + 1) {
+            meant = percent_decode(&meant);
+        }
+        let counts = shortest < SHORTEST / 2
+            || meant.len() >= SHORTEST
+            || !meant.bytes().all(|byte| byte.is_ascii_digit());
+        let shortest = match text[value.end..].starts_with(CUT) {
+            true => shortest.min(SHORTEST_PART),
+            false => shortest,
+        };
+        if meant.len() >= shortest && counts && !says_nothing(&meant, shortest < SHORTEST_PART) {
+            found.push(value);
+        }
+    }
+    for part in PART.captures_iter(text) {
+        let from = part.get(0).expect("whole").end();
+        let rest = &text[from..];
+        let end = [rest.find(['\r', '\n', CUT]), rest.find("\\r\\n")];
+        let end = end.into_iter().flatten().min().unwrap_or(rest.len());
+        if shortest(&part[1], true, false).is_some_and(|shortest| end >= shortest)
+            && !says_nothing(&rest[..end], true)
+        {
+            found.push(from..from + end);
+        }
+    }
+    // The end of a value whose name was cut off.
+    for (at, cut) in text.match_indices(CUT) {
+        let from = at + cut.len();
+        let run = text[from..]
+            .find(|letter: char| !letter.is_ascii_alphanumeric() && !"+_=.~%-".contains(letter));
+        let run = from..run.map_or(text.len(), |end| from + end);
+        if looks_random(&text[run.clone()]) {
+            found.push(run);
+        }
+    }
+    let beside: Vec<_> = AWS_KEY.find_iter(text).map(|key| key.range()).collect();
+    if !beside.is_empty() {
+        found.extend(
+            BASE64_RUN
+                .find_iter(text)
+                .map(|run| run.range())
+                .filter(|run| {
+                    let key = &text[run.clone()];
+                    run.len() == 40
+                        && !key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && beside.iter().any(|it| {
+                            it.end <= run.start && run.start - it.end <= BESIDE
+                                || run.end <= it.start && it.start - run.end <= BESIDE
+                        })
+                }),
+        );
+    }
+    found.sort_by_key(|at| (at.start, at.end));
+    found.dedup();
+    found
+}
+
+/// A name without the end of an escape before it: `%3Fcode`, `\u0026code`,
+/// `\ncode`.
+fn without_escape(text: &str, name: Range<usize>) -> Range<usize> {
+    let (before, its) = (&text[..name.start], &text[name.clone()]);
+    let encoded = before.strip_suffix('3').is_some_and(|before| {
+        its.starts_with(['f', 'F', 'b', 'B']) && before.trim_end_matches("25").ends_with('%')
+    });
+    let escape = match its.as_bytes() {
+        _ if encoded => 1,
+        [b'u', b'0', b'0', _, _, ..] if before.ends_with('\\') => 5,
+        [b'n' | b'r' | b't', ..] if before.ends_with('\\') => 1,
+        _ => 0,
+    };
+    name.start + escape..name.end
+}
+
+/// Where a text in quotes ends: at a quote like the one that opened it, with
+/// no more backslashes before it.
+fn quoted(rest: &str, opened: &str) -> Option<usize> {
+    for (at, letter) in rest.char_indices() {
+        if letter == '\n' {
+            return None;
+        }
+        let escapes = at - rest[..at].trim_end_matches('\\').len();
+        if letter == CUT || opened.ends_with(letter) && escapes < opened.len() {
+            return Some(at - escapes);
+        }
+    }
+    Some(rest.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What of a text the names in it tell, by the value.
+    fn told(text: &str) -> Vec<&str> {
+        named(text).into_iter().map(|at| &text[at]).collect()
+    }
+
+    // Split so secret scanning does not take a test sample for a leaked key.
+    const HEX: &str = "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c";
+    const AWS: &str = concat!("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYzzzzzz1234");
+
+    #[test]
+    fn a_name_tells_what_signs_in() {
+        for text in [
+            // The query and the fragment of a URL, in it and in another one.
+            "GET /cb?code=<>&state=xyz HTTP/1.1",
+            "https://example.com/cb#access_token=<>&token_type=Bearer",
+            "https://example.com/a;jsessionid=<>?page=2",
+            "/file?X-Amz-Date=20261223T000000Z&X-Amz-Signature=<>",
+            "/file?se=2026-12-23&sig=<>",
+            "?next=https%3A%2F%2Fexample.com%2Fcb%3Fid_token%3D<>%26page%3D2",
+            "?next=https%253A%252F%252Fexample.com%253Fcode%253D<>%2526page%253D2&q=1",
+            r#"{"url":"https:\/\/example.com\/cb?id=1\u0026access_token=<>\u0026q=1"}"#,
+            "<a href=\"/cb?id=1&amp;sid=<>&amp;q=1\">",
+            "see https://example.com/?access_token=<>, and",
+            // JSON, in JSON too, and what a script or a file writes.
+            r#"{"refresh_token": "<>", "expires_in": 3600}"#,
+            r#"{"body":"{\"clientSecret\":\"<>\",\"id\":1}"}"#,
+            r#"{"api_key":"<>"}"#,
+            r#"{"authorization":"Bearer <>"}"#,
+            "var apiKey = '<>';",
+            "id: 1\nDB_PASSWORD=<>\nport: 2",
+            "client_secret: <>\n",
+            // A form.
+            "username=alice&password=<>&remember=1",
+            "user%5Bpassword%5D=<>&x=1",
+            "grant_type=password&client_secret=<>",
+            "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n<>\r\n--b--",
+        ] {
+            let text = text.replace("<>", HEX);
+            assert_eq!(told(&text), [HEX], "{text}");
+        }
+        // A password is one however short, and in any sign.
+        for (text, value) in [
+            (r#"{"password":"hunter2"}"#, "hunter2"),
+            (r#"{"password":"letmein"}"#, "letmein"),
+            (r#"{"password":"a\"b&c d9"}"#, ""),
+            (r#"{"password":"a\"b&c9","x":1}"#, r#"a\"b&c9"#),
+            (r#"{"password":12345678}"#, "12345678"),
+            ("a=1&newPassword=p%26ss1&b=2", "p%26ss1"),
+        ] {
+            assert_eq!(told(text).join("|"), value, "{text}");
+        }
+        // As far as a cut left it.
+        let cut = format!("/cb?access_token={}…", &HEX[..12]);
+        assert_eq!(told(&cut), [&HEX[..12]]);
+        let cut = format!("…oken\":\"{HEX}\",\"expires_in\":3600…");
+        assert_eq!(told(&cut), [HEX]);
+        let cut = format!("…{}\",\"expires_in\":3600…", &HEX[4..]);
+        assert_eq!(told(&cut), [&HEX[4..]]);
+    }
+
+    #[test]
+    fn an_aws_secret_key_is_told_by_what_is_beside_it() {
+        let id = concat!("AKIA", "0123456789ABCDEF");
+        for text in [
+            format!("{id}:{AWS}"),
+            format!("{id},example,{AWS}\n"),
+            format!("Secret Access Key {AWS}."),
+            format!("{AWS} beside {id}"),
+        ] {
+            assert_eq!(told(&text), [AWS], "{text}");
+        }
+        // Forty characters of another kind, and with nothing beside them.
+        let hash = "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c3f9a8b7c";
+        for text in [format!("{id} {hash}"), format!("a {AWS} b")] {
+            assert!(told(&text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn what_no_name_tells_and_what_stands_for_a_value_stay() {
+        for text in [
+            "/orders?id=3f9a8b7c6d5e4f3a2b1c0d9e&page=2&q=token&token_type=Bearer",
+            "/orders?csrf=3f9a8b7c6d5e4f3a2b1c0d9e&csrf_token=3f9a8b7c6d5e4f3a2b1c0d9e",
+            "/orders?page_token=3f9a8b7c6d5e4f3a2b1c0d9e&next_token=3f9a8b7c6d5e4f3a2b1c",
+            "/error?code=INVALID_ARGUMENT_ERROR&sid=1760000000&code=404",
+            "/cb?code= HTTP/1.1",
+            // Labels, a schema, names of fields.
+            r#"{"password":"Password","password_confirm":"Confirm your password"}"#,
+            r#"{"password":"비밀번호","token":"토큰을 입력하세요 (16자리)"}"#,
+            r#"{"password":"\ube44\ubc00\ubc88\ud638"}"#,
+            r#"{"password":"password","access_token":"string","secret":"true"}"#,
+            r#"{"password":"login.form.password","api_key":"header"}"#,
+            r#"{"type":"password","autocomplete":"new-password"}"#,
+            // Empty, and a place to fill in.
+            r#"{"access_token":"","password":null,"token":[],"secret":{}}"#,
+            r#"{"access_token":"{{token}}","password":"<password>","token":"${token}"}"#,
+            "access_token={{token}}&password=%3Cpassword%3E&client_secret=&id=1",
+            r#"{"password":"********","token":"xxxx-xxxx-xxxx"}"#,
+            // Code.
+            "var t={password:e.password,token:t.token};n.password=r.password;f('&password='+e+'&a=1')",
+            "(\"password:\"),a?t.format(\"x1y2z3\"):0",
+            // Another part of the page.
+            "/orders?password=\n\nResponse 200\nhunter22",
+            "…orders/2026/list-of-orders?page=2…",
+            "",
+        ] {
+            assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+        }
+    }
 
     #[test]
     fn a_value_is_found_whole_and_where_a_cut_goes_through_it() {

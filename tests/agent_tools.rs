@@ -985,6 +985,150 @@ async fn the_map_says_what_its_limits_left_out() {
     }
 }
 
+// No cookie and no known header of the session has these: their names tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {
+    let fixture = Fixture::start().await;
+    let secret = |digit: char| format!("{digit}f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c");
+    let [url, json, form, asked, answered] = ['1', '2', '3', '4', '5'].map(secret);
+    let aws = concat!("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYzzzzzz1234");
+    let secrets = [&url, &json, &form, &asked, &answered, "hunter2", aws];
+    let message = |headers: &[(&'static str, &str)], body: &str| {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(*name, value.parse().unwrap());
+        }
+        MessageRecord::from_headers_and_body(&map, body.as_bytes(), 64 * 1024)
+    };
+    let id = concat!("AKIA", "0123456789ABCDEF");
+    let answer = format!(
+        r#"{{"refresh_token":"{json}","password":"Password","token_type":"Bearer","key":"{id}:{aws}"}}"#
+    );
+    let record = TransactionRecord::http(
+        chrono::Utc::now(),
+        "POST".into(),
+        "https".into(),
+        "example.com".into(),
+        format!("/cb?id=7&access_token={url}&page=2"),
+        Some(200),
+        1,
+        message(
+            &[("x-example-auth", &asked), ("x-auth-type", "basic")],
+            &format!("user=alice&password=hunter2&client_secret={form}"),
+        ),
+        Some(message(
+            &[
+                ("x-example-session", &answered),
+                ("content-type", "application/json"),
+            ],
+            &answer,
+        )),
+        vec![],
+        None,
+        None,
+    );
+    let session = fixture.state.session().await;
+    session.store.insert(record).await;
+
+    let (tools, _messages) = fixture.agent();
+    let finding = json!({
+        "request": 1, "title": format!("Key {id} {aws}"), "severity": "high",
+        "detail": format!("https://example.com/cb?access_token={url}"),
+        "evidence": format!("x-example-auth: {asked} client_secret={form}"),
+    });
+    tools.call("finding_add", finding).await.unwrap();
+    let rows = tools.call("history_search", json!({})).await.unwrap();
+    let hidden = format!("/cb?id=7&access_token={HIDDEN} ");
+    assert!(
+        rows.contains(&hidden) && rows.contains("]&page=2 200"),
+        "{rows}"
+    );
+    let read = tools.call("request_read", json!({ "request": 1 })).await;
+    let read = read.unwrap();
+    for kept in [
+        "user=alice&password=[hidden by Sniper: value ",
+        "]&client_secret=[hidden",
+        "x-example-auth: [hidden",
+        "x-auth-type: basic",
+        "x-example-session: [hidden",
+        r#"{"refresh_token":"[hidden by Sniper: value "#,
+        r#"]","password":"Password","token_type":"Bearer","key":""#,
+        &format!("{id}:[hidden"),
+    ] {
+        assert!(read.contains(kept), "{kept}: {read}");
+    }
+    let listed = tools.call("findings_read", json!({})).await.unwrap();
+    let start = listed.lines().find(|line| line.contains(" high Key "));
+    let start = start.unwrap().split(' ').next().unwrap();
+    let mut answers = vec![rows, read, listed.clone()];
+    for (tool, arguments) in [
+        ("findings_read", json!({ "id": start })),
+        ("history_search", json!({ "contains": "expires" })),
+        ("history_search", json!({ "contains": "\"password\"" })),
+        ("history_search", json!({ "contains": "remember" })),
+        ("service_map", json!({})),
+        ("replay_open", json!({ "from": 1 })),
+        ("action", json!({ "operation": "replay.list" })),
+        ("action", json!({ "operation": "event_log.list" })),
+    ] {
+        let answer = tools.call(tool, arguments.clone()).await;
+        answers.push(answer.unwrap_or_else(|error| panic!("{tool} {arguments}: {error}")));
+    }
+    for answer in &answers {
+        for secret in secrets {
+            assert!(!answer.contains(secret), "{secret}: {answer}");
+        }
+    }
+
+    // What it does not see goes back to where it was, and to no other place.
+    let change = |arguments: Value| {
+        let tools = tools.clone();
+        async move { tools.call("replay_open", arguments).await }
+    };
+    let number = |answer: &str, name: &str| {
+        let at = answer.find(&format!("{name}[hidden")).unwrap() + name.len();
+        answer[at..]
+            .split_inclusive(']')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let read = &answers[1];
+    let (password, token) = (number(read, "&password="), number(read, "access_token="));
+    let opened = change(json!({
+        "from": 1, "url": format!("/cb?id=8&access_token={token}"),
+        "body": format!("user=bob&password={password}"),
+    }));
+    opened.await.unwrap();
+    let text = fixture.tab(2).await["request_text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        text.starts_with(&format!("POST /cb?id=8&access_token={url} ")),
+        "{text}"
+    );
+    assert!(text.ends_with("user=bob&password=hunter2"), "{text}");
+    for wrong in [
+        json!({ "from": 1, "url": format!("https://example.org/?t={token}") }),
+        json!({ "from": 1, "url": format!("/?t={password}") }),
+        json!({ "from": 1, "body": token }),
+    ] {
+        let error = change(wrong.clone()).await.unwrap_err();
+        assert!(error.contains("hidden"), "{wrong}: {error}");
+    }
+    let from = json!({ "from": 1, "url": "/me", "headers": { "X-Example-Auth": null } });
+    change(from).await.unwrap();
+    // Taking the sign-in of a request takes a header of its own name too.
+    let signed = json!({ "tab": 3, "sign_in_from": 1 });
+    change(signed).await.unwrap();
+    let text = fixture.tab(3).await["request_text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains(&format!("x-example-auth: {asked}")), "{text}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sign_in_value_is_hidden_before_its_header_is_read() {
     let fixture = Fixture::start().await;

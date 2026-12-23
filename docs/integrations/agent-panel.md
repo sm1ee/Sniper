@@ -133,14 +133,19 @@ so what it may send. Use it with targets you trust.
 What the agent reads goes to the company behind its model, under your account
 there. Sniper hides the values of cookies, `Authorization` and API key headers, in
 OAST callbacks and relayed TCP data too, also where a URL or a body has them, and numbers them so that the agent can tell
-whether two requests had the same one.
+whether two requests had the same one. It also hides a value whose name says that
+it signs in, such as `access_token`, `password`, `client_secret` or `api_key`, in a
+URL, JSON, a form or a header of its own name, and an AWS secret key beside its id.
+The name stays, and so do labels and places to fill in, such as `{{token}}`.
 
 What a sequence or a scanner rule of its own takes out of a header is not shown to
 it either, because a part of a cookie does not look like one.
 
 **The rest of a URL or a body is sent as it is**, personal data included. So is a
-token that no header in the session has carried, that is shorter than 16
-characters, or that is written another way, such as percent-encoded.
+token under a name that does not tell, when no header in the session has carried it,
+when it is shorter than 16 characters, or when it is written another way there, such
+as percent-encoded. A password that is one capitalized word, or has a space in it,
+reads as a label and is sent too.
 
 Sniper keeps the conversation and the one before it in the session's folder,
 beside the traffic, and deletes them with the session. What the agent may do is not kept: after a restart it

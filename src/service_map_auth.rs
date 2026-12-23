@@ -7,7 +7,10 @@
 //! from an opaque token by its shape, and only names from fixed lists or a
 //! cookie's own name leave this module.
 
-use crate::model::{HeaderRecord, TransactionRecord};
+use crate::{
+    agent::hidden::looks_random,
+    model::{HeaderRecord, TransactionRecord},
+};
 
 /// Every kind, in the order a card and the inspector present them: what a
 /// request carries first, then the flows that hand credentials out.
@@ -145,15 +148,54 @@ pub fn api_key_header(name: &str) -> bool {
 }
 
 /// Whether a request signs in with this header.
-pub fn signs_in(name: &str) -> bool {
+pub fn signs_in(name: &str, value: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    matches!(name.as_str(), "cookie" | "authorization") || api_key_header(&name)
+    matches!(name.as_str(), "cookie" | "authorization")
+        || api_key_header(&name)
+        || credential_header(&name, value)
+}
+
+/// A header with a name of its own that has a credential (`X-Example-Auth`),
+/// by a word of the name and by what the value looks like: `X-Auth-Type` says
+/// `basic`. The name is in lower case.
+fn credential_header(name: &str, value: &str) -> bool {
+    let word = |word: &str| {
+        "auth authentication authorization token secret session sessionid jwt apikey credential \
+         credentials password"
+            .split(' ')
+            .any(|it| it == word)
+    };
+    (name.split(['-', '_']).any(word)
+        || ["api-key", "access-key", "secret-key"]
+            .iter()
+            .any(|words| name.contains(words)))
+        && !["csrf", "xsrf", "captcha", "turnstile"]
+            .iter()
+            .any(|word| name.contains(word))
+        && looks_random(credentials(value).1)
+}
+
+/// The scheme in front of a credential, if there is one, and the credential.
+fn credentials(value: &str) -> (Option<&str>, &str) {
+    match value.trim().split_once(' ') {
+        Some((scheme, credentials)) if is_scheme(scheme) => (Some(scheme), credentials.trim()),
+        _ => (None, value.trim()),
+    }
 }
 
 /// A header's value with what signs in replaced: the names and flags of cookies
 /// stay, and so does the scheme of a credential.
 pub fn mask(name: &str, value: &str, stand_in: &dyn Fn(&str) -> String) -> String {
     let value = value.trim();
+    // `Bearer {{token}}` of a sequence has nothing to hide.
+    let stand_in = |value: &str| match value.starts_with("{{") && value.ends_with("}}") {
+        true => value.to_string(),
+        false => stand_in(value),
+    };
+    let with_scheme = |value: &str| match credentials(value) {
+        (Some(scheme), credentials) => format!("{scheme} {}", stand_in(credentials)),
+        (None, value) => stand_in(value),
+    };
     let cookie = |pair: &str| {
         let (name, value) = pair.split_once('=').unwrap_or(("", pair));
         if value.is_empty() {
@@ -176,13 +218,9 @@ pub fn mask(name: &str, value: &str, stand_in: &dyn Fn(&str) -> String) -> Strin
             Some((pair, flags)) => format!("{};{flags}", cookie(pair)),
             None => cookie(value),
         },
-        "authorization" | "proxy-authorization" => match value.split_once(' ') {
-            Some((scheme, credentials)) if is_scheme(scheme) => {
-                format!("{scheme} {}", stand_in(credentials.trim()))
-            }
-            _ => stand_in(value),
-        },
+        "authorization" | "proxy-authorization" => with_scheme(value),
         name if api_key_header(name) => stand_in(value),
+        name if credential_header(name, value) => with_scheme(value),
         _ => value.to_string(),
     }
 }
@@ -365,6 +403,33 @@ mod tests {
             ("Proxy-Authorization", "Basic abc=", "Basic <4>"),
             ("X-Api-Key", "abc", "<3>"),
             ("X-CSRF-Token", "abc", "abc"),
+            ("Authorization", "Bearer {{token}}", "Bearer {{token}}"),
+            ("X-Example-Auth", "3f9a8b7c6d5e4f3a2b1c", "<20>"),
+            ("X-Example-Auth", "Token 3f9a8b7c6d5e4f3a2b1c", "Token <20>"),
+            ("X_Example_Session", "3f9a8b7c-6d5e-4f3a-2b1c", "<23>"),
+            ("X-Auth-Type", "basic", "basic"),
+            (
+                "X-Session-Expires",
+                "2026-12-23T10:00:00Z",
+                "2026-12-23T10:00:00Z",
+            ),
+            ("X-Session-Started", "1760000000000000", "1760000000000000"),
+            (
+                "X-Auth-User",
+                "alice.example@example.com",
+                "alice.example@example.com",
+            ),
+            (
+                "X-Auth-Redirect",
+                "/orders/3f9a8b7c6d5e",
+                "/orders/3f9a8b7c6d5e",
+            ),
+            (
+                "X-CSRF-Session",
+                "3f9a8b7c6d5e4f3a2b1c",
+                "3f9a8b7c6d5e4f3a2b1c",
+            ),
+            ("X-Author", "3f9a8b7c6d5e4f3a2b1c", "3f9a8b7c6d5e4f3a2b1c"),
             ("Accept", "text/html; q=1", "text/html; q=1"),
         ] {
             let short = |value: &str| format!("<{}>", value.len());

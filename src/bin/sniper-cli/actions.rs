@@ -700,9 +700,7 @@ impl Tools {
             ..Default::default()
         };
         let host = made.request.host.clone();
-        change(&mut made.request, &open, None, &|value| {
-            self.stand_in(value)
-        })?;
+        change(&mut made.request, &open, None, &self.secrets)?;
         // A step whose target is not its host can name that host in the URL.
         let whole = open.url.as_deref().map(str::trim);
         if made.request.host != host || whole.is_some_and(is_absolute_http_url) {

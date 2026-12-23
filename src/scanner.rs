@@ -3213,7 +3213,7 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
 /// Whether a value spells letters of another script as JSON does: a backslash,
 /// `u` and four hex digits. A translation file names its fields, and the word
 /// for a password written in escapes is ASCII, as a password is.
-fn spells_letters_of_another_script(value: &str) -> bool {
+pub(crate) fn spells_letters_of_another_script(value: &str) -> bool {
     let bytes = value.as_bytes();
     (0..bytes.len().saturating_sub(5)).any(|at| {
         bytes[at] == b'\\'
@@ -6215,7 +6215,7 @@ fn redirect_parameter_controls_location(
 
 // ── Utilities ──
 
-fn percent_decode(value: &str) -> String {
+pub(crate) fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
