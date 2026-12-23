@@ -269,6 +269,9 @@ UI의 **Scope** 탭은 캡처된 호스트·경로 옆에 포함 목록과 제�
 - `log-*.example.com`: glob 패턴
 - `api.example.com`: 정확 일치
 - 포트나 경로는 버리고 저장(`127.0.0.1:18911/api/*` → `127.0.0.1`)
+- ASCII가 아닌 이름은 브라우저가 보내는 형태로 저장(`bücher.example.com` → `xn--bcher-kva.example.com`)
+- 한 줄에 쉼표나 공백으로 여러 호스트를 적을 수 있음
+- 호스트가 아닌 줄이나 `192.0.2.0/24` 같은 네트워크는 거부하고, 이때 아무것도 저장하지 않음
 
 API에는 `in_scope_only`가 있지만 `capture http list`에는 이 플래그가 없으므로 `--host`로 거른다.
 

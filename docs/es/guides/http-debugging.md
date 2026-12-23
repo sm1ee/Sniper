@@ -449,6 +449,11 @@ Scope solo compara hosts:
 - `api.example.com` es coincidencia exacta.
 - El puerto o la ruta en un patrón se descartan: `127.0.0.1:18911/api/*` se
   guarda como `127.0.0.1`.
+- Un nombre que no es ASCII se guarda como lo envía un navegador:
+  `bücher.example.com` como `xn--bcher-kva.example.com`.
+- Una línea puede llevar varios hosts, separados por comas o espacios.
+- Se rechaza una línea que no nombra ningún host, y también una red como
+  `192.0.2.0/24`. En ese caso no se guarda nada.
 
 La API acepta la vista acotada como `in_scope_only`, pero `capture http list` no
 tiene esa opción; filtra con `--host`.

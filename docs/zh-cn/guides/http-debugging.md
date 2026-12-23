@@ -269,6 +269,9 @@ Scope 只匹配主机名：
 - `log-*.example.com` 为通配符模式（glob）。
 - `api.example.com` 为精确匹配。
 - 规则中的端口和路径会被丢弃：`127.0.0.1:18911/api/*` 实际保存为 `127.0.0.1`。
+- 非 ASCII 名称按浏览器发送的形式保存：`bücher.example.com` 保存为 `xn--bcher-kva.example.com`。
+- 一行可以写多个主机，用逗号或空格分隔。
+- 不含主机的行以及 `192.0.2.0/24` 这样的网段会被拒绝，此时不保存任何内容。
 
 本地 API 支持用 `in_scope_only` 筛选，但 `capture http list` 没有对应参数，请改用 `--host` 过滤。
 
