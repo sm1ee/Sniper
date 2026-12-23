@@ -4015,7 +4015,7 @@ impl ApiClient {
         let status = response.status();
         if !status.is_success() {
             if self.session_metadata_write_errors {
-                let refusal = read_refusal(response).await;
+                let refusal = read_refusal(response, "text/plain").await;
                 return Err(SessionMetadataHttpStatusError { status, refusal }.into());
             }
             let message = response.text().await.unwrap_or_else(|_| String::new());
@@ -4069,7 +4069,7 @@ impl ApiClient {
             if self.session_metadata_write_errors {
                 // A sent mutation's status cannot be reclassified by untrusted
                 // diagnostics, nor depend on a complete or timely error body.
-                let refusal = read_refusal(response).await;
+                let refusal = read_refusal(response, "text/plain").await;
                 return Err(SessionMetadataHttpStatusError { status, refusal }.into());
             }
             let message = response.text().await.unwrap_or_else(|_| String::new());
@@ -6411,6 +6411,8 @@ async fn discover_recon_api(cli_api: Option<String>) -> Result<ApiClient> {
 struct ReconCliError {
     code: &'static str,
     status: Option<u16>,
+    /// Why Sniper refused it, as in `ReadHttpStatusError`.
+    refusal: Option<String>,
     write: bool,
 }
 
@@ -6420,7 +6422,11 @@ impl fmt::Display for ReconCliError {
             "HTTP_STATUS_ERROR" => "Recon API returned a non-success status",
             "INVALID_RESPONSE" => "Recon API returned an invalid or mismatched response",
             _ => "Recon API request failed or timed out",
-        })
+        })?;
+        match &self.refusal {
+            Some(refusal) => write!(f, ": {refusal}"),
+            None => Ok(()),
+        }
     }
 }
 impl std::error::Error for ReconCliError {}
@@ -6435,6 +6441,7 @@ async fn recon_request<T: DeserializeOwned>(
     let error = |code, status| ReconCliError {
         code,
         status,
+        refusal: None,
         write,
     };
     let mut request = api.client.request(method, api.url(path));
@@ -6446,8 +6453,11 @@ async fn recon_request<T: DeserializeOwned>(
         .await
         .map_err(|_| error("API_REQUEST_FAILED", None))?;
     if !response.status().is_success() {
-        // Do not echo provider diagnostics or raw URLs in failure envelopes.
-        return Err(error("HTTP_STATUS_ERROR", Some(response.status().as_u16())).into());
+        let mut error = error("HTTP_STATUS_ERROR", Some(response.status().as_u16()));
+        // Do not echo provider diagnostics or raw URLs in failure envelopes: a
+        // refusal is Sniper's own line, and the routes of Recon say it in JSON.
+        error.refusal = read_refusal(response, "application/json").await;
+        return Err(error.into());
     }
     response
         .json()
@@ -6473,6 +6483,7 @@ async fn handle_recon(api: ApiClient, command: ReconCommand) -> Result<()> {
     let invalid = |write| ReconCliError {
         code: "INVALID_RESPONSE",
         status: None,
+        refusal: None,
         write,
     };
     match command {
@@ -16490,7 +16501,7 @@ fn parse_scanner_rule(input: &Value) -> Result<CustomRule> {
         }
     }
     let rule: CustomRule = serde_json::from_value(input.clone())
-        .context("failed to parse custom scanner rule JSON")?;
+        .map_err(|error| anyhow!("failed to parse custom scanner rule JSON: {error}"))?;
     validate_custom_rule(&rule).map_err(|message| anyhow!("invalid scanner rule: {message}"))?;
     Ok(rule)
 }
@@ -16508,7 +16519,7 @@ fn parse_scanner_patch(input: &Value) -> Result<ScannerRulePatch> {
         }
     }
     let patch: ScannerRulePatch = serde_json::from_value(input.clone())
-        .context("failed to parse custom scanner rule patch JSON")?;
+        .map_err(|error| anyhow!("failed to parse custom scanner rule patch JSON: {error}"))?;
     // Validate the supplied fields offline without requiring unrelated fields
     // that are intentionally omitted. The merged saved rule is validated again.
     let mut example = CustomRule {
@@ -16547,8 +16558,9 @@ fn prepare_scanner_command(command: &mut Command) -> Result<()> {
             ScannerCustomCommand::Create(args) => {
                 if args.rule.is_none() {
                     let raw = read_text_input(args.file.clone(), args.stdin)?;
-                    let input: Value = serde_json::from_str(&raw)
-                        .context("failed to parse custom scanner rule JSON")?;
+                    let input: Value = serde_json::from_str(&raw).map_err(|error| {
+                        anyhow!("failed to parse custom scanner rule JSON: {error}")
+                    })?;
                     args.rule = Some(parse_scanner_rule(&input)?);
                 }
             }
@@ -16556,8 +16568,9 @@ fn prepare_scanner_command(command: &mut Command) -> Result<()> {
                 validate_scanner_rule_id(&args.id)?;
                 if args.patch.is_none() {
                     let raw = read_text_input(args.file.clone(), args.stdin)?;
-                    let input: Value = serde_json::from_str(&raw)
-                        .context("failed to parse custom scanner rule patch JSON")?;
+                    let input: Value = serde_json::from_str(&raw).map_err(|error| {
+                        anyhow!("failed to parse custom scanner rule patch JSON: {error}")
+                    })?;
                     args.patch = Some(parse_scanner_patch(&input)?);
                 }
             }
@@ -19524,21 +19537,22 @@ impl ReadHttpStatusError {
     async fn of(response: reqwest::Response) -> Self {
         Self {
             status: response.status(),
-            refusal: read_refusal(response).await,
+            refusal: read_refusal(response, "text/plain").await,
         }
     }
 }
 
 /// The body of an error can hold arbitrary prose or sensitive data, and can be
 /// incomplete. Only a refusal in one short line of plain text is passed on,
-/// which is how Sniper's routes say what is wrong with a request.
-async fn read_refusal(mut response: reqwest::Response) -> Option<String> {
+/// which is how Sniper's routes say what is wrong with a request; Recon's
+/// say it as the `error` of a JSON object, which a caller asks for by `kind`.
+async fn read_refusal(mut response: reqwest::Response, kind: &str) -> Option<String> {
     const LONGEST: usize = 500;
-    let plain = response
+    let expected = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
-        .is_some_and(|kind| kind.as_bytes().starts_with(b"text/plain"));
-    if !plain || !response.status().is_client_error() {
+        .is_some_and(|found| found.as_bytes().starts_with(kind.as_bytes()));
+    if !expected || !response.status().is_client_error() {
         return None;
     }
     let mut body = Vec::new();
@@ -19554,7 +19568,15 @@ async fn read_refusal(mut response: reqwest::Response) -> Option<String> {
     tokio::time::timeout(std::time::Duration::from_secs(1), read)
         .await
         .ok()??;
-    let refusal = String::from_utf8(body).ok()?.trim().to_string();
+    let refusal = match kind {
+        "application/json" => {
+            serde_json::from_slice::<StructuredApiErrorBody>(&body)
+                .ok()?
+                .error?
+        }
+        _ => String::from_utf8(body).ok()?,
+    };
+    let refusal = refusal.trim().to_string();
     (!refusal.is_empty() && !refusal.contains(char::is_control)).then_some(refusal)
 }
 

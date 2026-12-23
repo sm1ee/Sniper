@@ -716,12 +716,22 @@ async fn recon_failed_or_lost_writes_are_never_repeated_or_polled() {
         Reply::Http(503, json!({"error":PRIVATE})),
         Reply::Disconnect,
     ] {
+        let refused = matches!(reply, Reply::Http(409, _));
         fixture.faults.lock().unwrap().write = Some(reply);
-        recon_failure(
+        let result = recon_failure(
             fixture
                 .call("recon.start", start_input(), Some("--yes"))
                 .await,
             true,
+        );
+        // What Sniper itself refuses it gives the reason of, as elsewhere.
+        assert_eq!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(": A Recon job is already running in this session."),
+            refused,
+            "{result}"
         );
         fixture.assert_requests("POST", "/api/recon/jobs", Some(start_body()));
         recon_failure(

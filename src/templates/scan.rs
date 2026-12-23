@@ -37,7 +37,7 @@ use super::{
     active::{self, ActiveTemplate, Follow},
     engine::{Interaction, ResponseView, TemplateMatch, UrlVars, Verdict, MAX_ACTIVE_BODY_BYTES},
     flow::Step,
-    library::{ListQuery, TemplateMeta},
+    library::{query_error, ListQuery, TemplateMeta},
     model::RISK_TAGS,
 };
 use crate::{
@@ -671,6 +671,9 @@ pub async fn start(
         delay.check().map_err(bad_request)?;
     }
     let allowed = parse_risks(&request.allow_risks).map_err(bad_request)?;
+    if let Some(error) = request.filter.as_ref().and_then(query_error) {
+        return Err(bad_request(error));
+    }
     let (metas, ignored) = match (request.ids.is_empty(), &request.filter) {
         (false, None) => state.templates.active_selection(&request.ids, None),
         (true, Some(filter)) => state.templates.active_selection(&[], Some(filter)),
@@ -3351,6 +3354,49 @@ mod tests {
         assert_eq!((jobs[0].planned, jobs[0].sent), (2, 3), "{jobs:?}");
         assert_eq!(matched_names(&jobs[0]), ["example-config", "example-login"]);
         assert!(jobs[0].warnings.is_empty(), "{:?}", jobs[0].warnings);
+    }
+
+    // An unknown severity selected nothing, which reads as if no template had
+    // it, and turning templates on said that it had worked.
+    #[tokio::test]
+    async fn a_filter_with_an_unknown_severity_is_refused_wherever_templates_are_chosen() {
+        let state = scan_state("unknown-severity", &["127.0.0.1"]).await;
+        let session = state.session().await.id();
+        let filter = serde_json::json!({"severity": "high,urgent"});
+        let known =
+            "unknown severity `urgent`; use one of critical, high, medium, low, info, unknown";
+        for preview in [true, false] {
+            let refused = start(
+                State(state.clone()),
+                Json(request(
+                    session,
+                    serde_json::json!({
+                        "targets": ["http://127.0.0.1:1"], "filter": filter,
+                        "preview": preview, "acknowledged": true,
+                    }),
+                )),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+            assert!(refused.1.to_string().contains(known), "{}", *refused.1);
+        }
+        let turned = || {
+            let on = serde_json::json!({"filter": filter, "enabled": true});
+            (
+                State(state.clone()),
+                Json(serde_json::from_value(on).unwrap()),
+            )
+        };
+        let (at, body) = turned();
+        let passive = super::super::library::set_passive(at, body).await;
+        let (at, body) = turned();
+        let auto = super::super::library::set_auto(at, body).await;
+        for refused in [passive, auto] {
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            let text = axum::body::to_bytes(refused.into_body(), 1000).await;
+            assert_eq!(text.unwrap(), known);
+        }
     }
 
     // The port that a browser is driven through hands over its sign-ins, and

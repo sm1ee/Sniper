@@ -1943,6 +1943,9 @@ async fn turn_on(
     set: fn(&TemplateLibrary, &[String], bool) -> Result<(usize, usize)>,
     count_field: &'static str,
 ) -> Response {
+    if let Some(error) = request.filter.as_ref().and_then(query_error) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
     let library = Arc::clone(&state.templates);
     let outcome = tokio::task::spawn_blocking(move || {
         let ids = match &request.filter {
