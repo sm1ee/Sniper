@@ -17,6 +17,7 @@ Drive Sniper with `sniper-cli`, not the desktop UI. Prefer `--output compact` JS
 6. Send large raw requests with `--stdin` or `--request-file`. Replay target override fields set only the connection target; the raw `Host:` header stays in the request text.
 7. Captures keep cookies, authorization headers and other secrets. Summarize large or sensitive JSON responses instead of pasting them.
 8. To find where a value appears (a token, an ID, a field name), use `capture http search --value <text>`, not record-by-record reads; `capture http list --query` matches metadata only. An empty search means absence only when `complete` is `true`; otherwise `stopped_by` names the limit to raise, or `unsearchable` and `partly_searched` count the records whose bodies could not be read or are kept only in part.
+9. To see what a changed request changed in the response, use `capture http compare <before-uuid> <after-uuid>` instead of reading both. `real` counts the changes; entries with `noise` change by themselves. `stopped` means there may be more.
 
 ## Opening a browser
 
@@ -235,6 +236,7 @@ sniper-cli --output compact manifest
 sniper-cli session switch --id <uuid> --dry-run
 sniper-cli --output compact capture http list --limit 20
 sniper-cli --output compact capture http get --id <uuid>
+sniper-cli --output compact capture http compare <before-uuid> <after-uuid>
 sniper-cli --output compact capture http search --value <text> --side response-body
 sniper-cli --output compact capture browser list
 sniper-cli capture browser open --dry-run

@@ -29,6 +29,7 @@ use sniper::{
         TransactionRecord, TransactionSummary, WebSocketSessionRecord, WebSocketSessionSummary,
     },
     recon::{ReconEndpoint, ReconJob, StartRecon},
+    response_changes::compare,
     runtime::{
         RuntimeSettingsSnapshot, MAX_OAST_POLLING_INTERVAL_SECS, MIN_OAST_POLLING_INTERVAL_SECS,
     },
@@ -69,6 +70,16 @@ struct SessionIdArgs {
 struct SessionItemIdArgs {
     #[arg(long)]
     id: Uuid,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Args, Serialize)]
+struct HistoryCompareArgs {
+    /// The record whose response came first.
+    before: Uuid,
+    /// The record whose response is told by what is different in it.
+    after: Uuid,
     #[arg(long)]
     session_id: Option<Uuid>,
 }
@@ -2227,6 +2238,9 @@ enum HistoryCommand {
     },
     List(HistoryListArgs),
     Get(SessionItemIdArgs),
+    /// Tell what differs between the responses of two records: the status, the
+    /// headers by name, and the body by field, by word or by size.
+    Compare(HistoryCompareArgs),
     /// Find a literal value in URLs, headers and bodies. Says what it scanned,
     /// so an empty result can be told apart from a search that stopped early.
     Search(HistorySearchArgs),
@@ -4542,6 +4556,7 @@ impl HistoryCommand {
             },
             HistoryCommand::List(_) => "capture.http.list",
             HistoryCommand::Get(_) => "capture.http.get",
+            HistoryCommand::Compare(_) => "capture.http.compare",
             HistoryCommand::Search(_) => "capture.http.search",
             HistoryCommand::Clear(_) => "capture.http.clear",
             HistoryCommand::Unread(_) => "capture.http.unread",
@@ -4696,6 +4711,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("templates.auto.set_templates", "templates auto set-templates --enabled <true|false>", "Turn templates on or off for the auto scan, by ids or by a filter. Only templates that must send their own requests count; one that can judge captured traffic is turned on with templates passive set-enabled instead.", Write, true, &["enabled"], vec![json!({"ids":["git-config"],"enabled":true}), json!({"tag":"cve","severity":"critical","enabled":true})]);
         ("capture.http.list", "capture http list", "List captured HTTP transactions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
         ("capture.http.get", "capture http get --id <uuid>", "Get one captured HTTP transaction.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.http.compare", "capture http compare <before-uuid> <after-uuid>", "Tell what differs between the responses of two captured HTTP transactions: status, headers by name, and the body by field for JSON, by word for text, by size for bytes. `real` counts the changes; what changes by itself (moments, UUIDs, long random values, Date and request-id headers) is in the list with `noise`. `stopped` says why there may be more.", Read, false, &["before","after"], vec![json!({"before":"00000000-0000-0000-0000-000000000001","after":"00000000-0000-0000-0000-000000000002"})]);
         ("capture.http.search", "capture http search --value <text>", "Find a literal value in captured URLs, headers and bodies. Check `complete` before treating no matches as absence.", Read, false, &["value"], vec![json!({"value":"access_token","side":["response-body"]})]);
         ("capture.http.unread", "capture http unread [--session-id <uuid>]", "List the hosts whose HTTPS connections were to be read and were not, newest first: how many connections, when the last was, and the reason (certificate_refused, closed, silent, no_request, handshake_failed). Look here when an app fails behind Sniper or a host is missing in capture.http.list. likely_cause is there only when the connections show it: ca_not_trusted (the device does not trust Sniper's root CA) or pinned (the app takes only its own certificate).", Read, false, &[], vec![json!({}), json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.upstream_peer.get", "capture http upstream-peer get --session-id <uuid>", "Read default-Off observed socket peer configuration and effective status of a session that receives traffic now (the active one, or one with its own port open); no activation, upstream requests or traffic reads.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
@@ -7396,6 +7412,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
         "capture.browser.prefer" => &["browser"],
         "capture.browser.set_share_sign_ins" => &["enabled"],
         "capture.http.get" => &["id", "session_id"],
+        "capture.http.compare" => &["before", "after", "session_id"],
         "capture.http.search" => &[
             "value",
             "session_id",
@@ -7755,6 +7772,7 @@ fn history_input_preview(command: &HistoryCommand) -> Value {
         }
         HistoryCommand::List(args) => json_preview(args),
         HistoryCommand::Get(args) => json_preview(args),
+        HistoryCommand::Compare(args) => json_preview(args),
         HistoryCommand::Search(args) => json_preview(args),
         HistoryCommand::Replay(args) | HistoryCommand::Fuzzer(args) => json_preview(args),
         HistoryCommand::Annotate(args) => json_preview(args),
@@ -8134,6 +8152,11 @@ fn history_api_preview(command: &HistoryCommand) -> Result<Value> {
             "GET",
             transaction_detail_path(args.id, args.session_id),
             None,
+        ),
+        HistoryCommand::Compare(args) => api_preview(
+            "GET",
+            transaction_detail_path(args.after, args.session_id),
+            Some(json!({ "note": "reads both records, then compares their responses here" })),
         ),
         HistoryCommand::Search(args) => {
             api_preview("GET", history_search_path(args.session_id, args), None)
@@ -9043,6 +9066,11 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             }
         }
         "capture.http.get" => cap_http(HistoryCommand::Get(call_session_item(operation, input)?)),
+        "capture.http.compare" => cap_http(HistoryCommand::Compare(HistoryCompareArgs {
+            before: call_required(operation, input, "before")?,
+            after: call_required(operation, input, "after")?,
+            session_id: call_optional(operation, input, "session_id")?,
+        })),
         "capture.browser.list" => Command::Capture {
             command: CaptureCommand::Browser {
                 command: BrowserCommand::List,
@@ -11802,6 +11830,19 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
                 .get_json(&transaction_detail_path(args.id, session_id))
                 .await?;
             print_json(&record)
+        }
+        HistoryCommand::Compare(args) => {
+            let session_id = match args.session_id {
+                Some(session_id) => Some(session_id),
+                None => active_session_id(&api).await?,
+            };
+            let record = |id| {
+                let path = transaction_detail_path(id, session_id);
+                let api = &api;
+                async move { api.get_json::<TransactionRecord>(&path).await }
+            };
+            let (before, after) = (record(args.before).await?, record(args.after).await?);
+            print_json(&compare((&before).into(), (&after).into()))
         }
         HistoryCommand::Search(args) => {
             let session_id = match args.session_id {
@@ -26088,6 +26129,26 @@ mod tests {
             serde_json::from_value(serde_json::json!([item])).unwrap();
         let legacy_output = legacy.into_cli_output(false);
         assert_eq!(legacy_output[0]["sequence"], 42);
+    }
+
+    // The earlier record first, by both ways in.
+    #[test]
+    fn history_compare_takes_the_earlier_record_first() {
+        let [before, after] = [1, 2].map(Uuid::from_u128);
+        let words = ["sniper-cli", "capture", "http", "compare"].map(String::from);
+        let typed = words
+            .into_iter()
+            .chain([before, after].map(|id| id.to_string()));
+        let called = json!({ "before": before, "after": after });
+        for command in [
+            Cli::try_parse_from(typed).unwrap().command,
+            command_from_operation_input("capture.http.compare", &called).unwrap(),
+        ] {
+            assert_eq!(command.operation_name(), "capture.http.compare");
+            let given = command_input_preview(&command);
+            assert_eq!(given["before"], json!(before));
+            assert_eq!(given["after"], json!(after));
+        }
     }
 
     // The search value goes to the server verbatim — untrimmed, since leading

@@ -193,6 +193,34 @@ impl Fixture {
         self.state.session().await.store.insert(record).await;
     }
 
+    /// Puts a response in History that no server gave.
+    async fn answer(&self, status: u16, headers: &[(&'static str, &str)], body: &str) -> Uuid {
+        let headers = headers
+            .iter()
+            .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
+            .collect();
+        let message = |headers: &HeaderMap, body: &str| {
+            MessageRecord::from_headers_and_body(headers, body.as_bytes(), usize::MAX)
+        };
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "http".into(),
+            "shop.example.com".into(),
+            "/orders".into(),
+            Some(status),
+            1,
+            message(&HeaderMap::new(), ""),
+            Some(message(&headers, body)),
+            vec![],
+            None,
+            None,
+        );
+        let id = record.id;
+        self.state.session().await.store.insert(record).await;
+        id
+    }
+
     async fn post(&self, path: &str, body: &Value) -> reqwest::Response {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("{}{path}", self.api);
@@ -825,6 +853,125 @@ async fn binary_data_is_shown_as_bytes_without_what_signs_in() {
     }
     for part in ["hunt", &hex("hunt"), "q1w2e3r"] {
         assert!(!relayed.contains(part), "{part} in {relayed}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_responses_are_told_by_what_differs() {
+    let fixture = Fixture::start().await;
+    let json = |date: &'static str, cookie: String| {
+        [
+            ("content-type", "application/json".to_string()),
+            ("date", date.to_string()),
+            ("set-cookie", format!("session={cookie}; Path=/")),
+        ]
+    };
+    let one = json("Thu, 24 Dec 2026 10:00:00 GMT", SESSION.into());
+    let one = one.each_ref().map(|(name, value)| (*name, value.as_str()));
+    let body = format!(
+        r#"{{"id":1002,"owner":"alice","access_token":"{TOKEN}","password":"swordfish1","coupon":"X"}}"#
+    );
+    let first = fixture.answer(200, &one, &body).await;
+    let two = json("Thu, 24 Dec 2026 10:00:05 GMT", NEXT_SESSION.into());
+    let two = two.each_ref().map(|(name, value)| (*name, value.as_str()));
+    let body = format!(
+        r#"{{"id":1003,"owner":"alice","access_token":"{TOKEN}","password":"swordfish2","total":12}}"#
+    );
+    let second = fixture.answer(403, &two, &body).await;
+    let (tools, _messages) = fixture.agent();
+
+    let read = json!({ "request": 2, "compared_to": 1 });
+    let read = tools.call("request_read", read).await.unwrap();
+    for part in [
+        "#2 GET http://shop.example.com/orders compared to #1 GET http://shop.example.com/orders"
+            .to_string(),
+        "6 changes".to_string(),
+        "status: 200 -> 403".to_string(),
+        "id: 1002 -> 1003".to_string(),
+        r#"coupon: "X" -> (none)"#.to_string(),
+        "total: (none) -> 12".to_string(),
+        "date: Thu, 24 Dec 2026 10:00:00 GMT -> Thu, 24 Dec 2026 10:00:05 GMT".to_string(),
+    ] {
+        assert!(read.contains(&part), "{part} in {read}");
+    }
+    // A value that is hidden is told by its number.
+    let (real, noise) = read.split_once("By themselves").expect("both kinds");
+    let hidden = |text: &str, name: &str| {
+        let line = text.lines().find(|line| line.starts_with(name));
+        let line = line.unwrap_or_else(|| panic!("{name} in {read}"));
+        assert_eq!(line.matches(HIDDEN).count(), 2, "{line}");
+    };
+    hidden(real, "password: \"");
+    hidden(real, "set-cookie: session=");
+    assert_eq!(noise.matches(" -> ").count(), 1, "{read}");
+    assert!(!read.contains("alice"), "{read}");
+    assert!(!read.contains("swordfish"), "{read}");
+    assert_hidden("a comparison", &read);
+    assert_eq!(fixture.last_step().text, "Compared GET /orders with #1");
+
+    // The command line gives the same as data, with nothing hidden.
+    let output = Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+        .args(["capture", "http", "compare"])
+        .args([first.to_string(), second.to_string()])
+        .env("SNIPER_DATA_DIR", &fixture.dir)
+        .env("SNIPER_API_ADDR", &fixture.api)
+        .env_remove("SNIPER_AGENT_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    let told: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (&told["real"], &told["noise"]),
+        (&json!(6), &json!(1)),
+        "{told}"
+    );
+    assert_eq!(
+        told["changes"][0],
+        json!({ "part": "status", "at": "", "old": "200", "new": "403", "noise": false })
+    );
+
+    let same = json!({ "request": 1, "compared_to": 1 });
+    let same = tools.call("request_read", same).await.unwrap();
+    assert!(same.ends_with("No changes."), "{same}");
+    for (wrong, says) in [
+        (json!({ "tab": 1, "compared_to": 1 }), "goes with"),
+        (
+            json!({ "request": 1, "compared_to": 1, "response_body_from": 5 }),
+            "goes with",
+        ),
+        (
+            json!({ "request": 1, "compared_to": 9 }),
+            "History has no request #9",
+        ),
+    ] {
+        let told = tools.call("request_read", wrong).await.unwrap_err();
+        assert!(told.contains(says), "{told}");
+    }
+}
+
+/// A text is compared by the word, and a word can be a part of a hidden value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_part_of_a_hidden_value_is_told_as_a_change() {
+    let fixture = Fixture::start().await;
+    let html = [("content-type", "text/html")];
+    let page = |token: &str, name: &str| {
+        format!("<script>app({{\"access_token\":\"{token}\"}})</script><b>{name}</b>")
+    };
+    let one = page("Qm9va3M1Zm9y.c2FsZQ7MTIzNDU2", "Alice");
+    let two = page("Qm9va3M1Zm9y.cGxlYXNl8Nzg5MDEy", "Bob");
+    fixture.answer(200, &html, &one).await;
+    fixture.answer(200, &html, &two).await;
+    let (tools, _messages) = fixture.agent();
+    let read = json!({ "request": 2, "compared_to": 1 });
+    let read = tools.call("request_read", read).await.unwrap();
+    let real = "1 change:\nline 1: Alice -> Bob";
+    assert!(read.contains(real), "{read}");
+    // It is as random as the value is.
+    let noise = format!("By themselves (moments, ids, random values):\nline 1: {HIDDEN} ");
+    assert!(read.contains(&noise), "{read}");
+    assert_eq!(read.matches(HIDDEN).count(), 2, "{read}");
+    for part in ["Qm9va3M1", "c2FsZQ7", "MTIzNDU2", "cGxlYXNl8", "Nzg5MDEy"] {
+        assert!(!read.contains(part), "{part} in {read}");
     }
 }
 

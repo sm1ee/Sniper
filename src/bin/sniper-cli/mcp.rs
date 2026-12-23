@@ -25,6 +25,7 @@ use tokio::{
 use super::*;
 
 mod actions;
+mod compared;
 
 /// Names the run on every call this process makes.
 pub(super) const TOKEN_ENV: &str = "SNIPER_AGENT_TOKEN";
@@ -178,6 +179,7 @@ fn tool_list() -> Vec<Value> {
              The values of cookies and sign-in headers are hidden and numbered: the same number is the same value.",
             json!({
                 "request": number("Its number in History."),
+                "compared_to": number("The number of another request: gives only what differs between the response of that one and of this one."),
                 "id": text("Its id, where another tool gave that instead."),
                 "tab": number("A Replay tab, instead of a captured request."),
                 "request_body_from": number("Read on in the request body from this character, or byte of a binary one."),
@@ -424,6 +426,7 @@ struct RequestRead {
     request: Option<u64>,
     id: Option<Uuid>,
     tab: Option<usize>,
+    compared_to: Option<u64>,
     request_body_from: Option<usize>,
     response_body_from: Option<usize>,
 }
@@ -668,6 +671,10 @@ impl Tools {
 
     async fn request_read(&self, read: RequestRead) -> Result<String> {
         let (from_request, from_response) = (read.request_body_from, read.response_body_from);
+        let part = read.tab.is_some() || from_request.is_some() || from_response.is_some();
+        if read.compared_to.is_some() && part {
+            bail!("`compared_to` goes with `request` or `id` alone");
+        }
         let record = match (read.request, read.id, read.tab) {
             (Some(number), None, None) => self.record(number).await?,
             (None, Some(id), None) => self.by_id(id).await?,
@@ -699,6 +706,9 @@ impl Tools {
             }
             _ => bail!("give `request` or `tab`"),
         };
+        if let Some(number) = read.compared_to {
+            return self.compared(&self.record(number).await?, &record).await;
+        }
         let number = record.sequence;
         self.step(
             &format!("Read {} {}", record.method, record.path),

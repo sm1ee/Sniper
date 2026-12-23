@@ -75,6 +75,7 @@ session. The other programs have no such switch.
 | --- | --- |
 | Put shop.example.com in Scope | Shows a card with the new line, and changes Scope when you press **Apply** |
 | Show me the login request | Goes to it in History. It can go to every screen |
+| What differs between the answers to #12 and #15? | Reads only what changed, not both responses |
 | Open a browser at shop.example.com | Opens the browser Sniper picks, after a card |
 | Make a sequence of the login and the order | Saves both requests, with the token taken from the first response |
 | Try order numbers 1000 to 1050 | Runs them in the Fuzzer, after a card, and reads the results |

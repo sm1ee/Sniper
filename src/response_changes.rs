@@ -303,7 +303,7 @@ fn bodies(before: Option<&MessageRecord>, after: Option<&MessageRecord>) -> Foun
 
 /// A body as text, decoded as the viewer does it. One that is no UTF-8 but text
 /// by its type gives one character for each byte: what differs still differs.
-fn text(message: Option<&MessageRecord>) -> Option<Cow<'_, str>> {
+pub fn text(message: Option<&MessageRecord>) -> Option<Cow<'_, str>> {
     let Some(message) = message else {
         return Some(Cow::Borrowed(""));
     };
@@ -905,38 +905,38 @@ fn noise_around(
     })
 }
 
-/// Whether two values are long and random: 20 letters and digits or more, mixed
-/// all through, with no word or number that stands by itself, and nothing that
-/// both have.
+/// What a Base64 or a `-` parts a value into.
+fn tokens(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(['+', '/', '_', '-'])
+        .filter(|part| !part.is_empty())
+}
+
+/// Whether two values are random, with nothing that both have.
 fn random(old: &str, new: &str) -> bool {
-    fn tokens(value: &str) -> impl Iterator<Item = &str> {
-        value
-            .split(['+', '/', '_', '-'])
-            .filter(|part| !part.is_empty())
-    }
-    let is_random = |value: &str| {
-        let plain = |token: &str| {
-            let letters = token.bytes().all(|byte| byte.is_ascii_alphabetic());
-            token.bytes().all(|byte| byte.is_ascii_digit())
-                || token.len() >= 3
-                    && letters
-                    && (token[1..] == token[1..].to_ascii_lowercase()
-                        || token == token.to_ascii_uppercase())
-        };
-        let only = || value.bytes().filter(u8::is_ascii_alphanumeric);
-        let digits = only().map(|byte| byte.is_ascii_digit());
-        let switches = digits.clone().zip(digits.skip(1)).filter(|(a, b)| a != b);
-        value.is_ascii()
-            && only().count() >= 20
-            && switches.count() >= 4
-            && !tokens(value).any(plain)
-    };
     let kept = || {
         tokens(old)
             .filter(|token| token.len() >= 3)
             .any(|token| tokens(new).any(|other| other == token))
     };
     is_random(old) && is_random(new) && !kept()
+}
+
+/// Whether a value is long and random: 20 letters and digits or more, mixed all
+/// through, with no word or number that stands by itself.
+pub fn is_random(value: &str) -> bool {
+    let plain = |token: &str| {
+        let letters = token.bytes().all(|byte| byte.is_ascii_alphabetic());
+        token.bytes().all(|byte| byte.is_ascii_digit())
+            || token.len() >= 3
+                && letters
+                && (token[1..] == token[1..].to_ascii_lowercase()
+                    || token == token.to_ascii_uppercase())
+    };
+    let only = || value.bytes().filter(u8::is_ascii_alphanumeric);
+    let digits = only().map(|byte| byte.is_ascii_digit());
+    let switches = digits.clone().zip(digits.skip(1)).filter(|(a, b)| a != b);
+    value.is_ascii() && only().count() >= 20 && switches.count() >= 4 && !tokens(value).any(plain)
 }
 
 #[cfg(test)]

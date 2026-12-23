@@ -361,6 +361,23 @@ rather than a partial result. `body_size` stays the wire size; a decoded body
 adds `decoded_body_size` and `content_decoded`. Captures made before this change
 keep their previews; capture the traffic again to see the rest.
 
+## Comparing two responses
+
+To see what differs between the responses of two transactions, name the earlier
+one first:
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http compare <transaction-id> <other-transaction-id>
+```
+
+`changes` lists the status, the headers by name, and the body: by field when both
+are JSON (`orders[2].owner`), by word when they are text, and by size when they
+are bytes. `old` or `new` is absent when a value came or went. `real` counts the
+changes. A value that changes by itself, such as a moment, a UUID, a long random
+value or a `Date` header, is in the list with `"noise": true` and is not counted.
+`stopped` says why there may be more: `cut_body`, `long_body` or `many_changes`.
+
 ## Rendering a response
 
 The **Render** tab in HTTP history, Replay and the Fuzzer's results draws HTML

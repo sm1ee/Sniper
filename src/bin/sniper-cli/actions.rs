@@ -32,6 +32,7 @@ const NOT_OFFERED: &[&str] = &[
     "vulndata.set_auto_update",
     "capture.http.list",
     "capture.http.get",
+    "capture.http.compare",
     "capture.http.search",
     "capture.http.replay",
     "capture.http.fuzzer",
