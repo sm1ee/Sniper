@@ -839,6 +839,7 @@ pub async fn try_send_replay_request_for_session(
         requested_http_version.or(Some(Version::HTTP_11)),
         requested_http_version,
         outbound_uri_authority.as_deref(),
+        sent_to.as_deref(),
         SocketPeerCapture::Disabled,
         request_color,
         None,
@@ -1184,6 +1185,7 @@ pub(crate) async fn send_template_scan_request(
             false,
             original_request_capture.clone(),
             Some(Version::HTTP_11),
+            None,
             None,
             None,
             SocketPeerCapture::Disabled,
@@ -4864,6 +4866,7 @@ async fn forward_http_request(
         Some(request_http_version),
         None,
         named.as_deref(),
+        None,
         SocketPeerCapture::ForwardedHttp(peer),
         request_color,
         Some(response_rules),
@@ -5089,6 +5092,7 @@ async fn forward_websocket_request(
             Some(request_http_version),
             None,
             named.as_deref(),
+            None,
             SocketPeerCapture::Disabled,
             request_color,
             None,
@@ -5168,6 +5172,7 @@ async fn forward_websocket_request(
             secure_special_host,
             original_request_capture,
             Some(request_http_version),
+            None,
             None,
             None,
             SocketPeerCapture::Disabled,
@@ -6969,6 +6974,7 @@ async fn execute_http_exchange(
     request_http_version: Option<Version>,
     requested_http_version: Option<Version>,
     outbound_uri_authority: Option<&str>,
+    sent_to: Option<&str>,
     peer_capture: SocketPeerCapture,
     request_color: Option<String>,
     response_rules: Option<Vec<MatchReplaceRule>>,
@@ -6992,6 +6998,7 @@ async fn execute_http_exchange(
         request_http_version,
         requested_http_version,
         outbound_uri_authority,
+        sent_to,
         peer_capture,
         rules,
         retry_timeouts,
@@ -7016,6 +7023,7 @@ async fn execute_http_exchange_with_rules(
     request_http_version: Option<Version>,
     requested_http_version: Option<Version>,
     outbound_uri_authority: Option<&str>,
+    sent_to: Option<&str>,
     peer_capture: SocketPeerCapture,
     response_rules: Vec<MatchReplaceRule>,
     retry_timeouts: Option<RequestTimeouts>,
@@ -7262,7 +7270,7 @@ async fn execute_http_exchange_with_rules(
             started,
             method: method.to_string(),
             scheme: request.scheme.clone(),
-            host: request.host.clone(),
+            host: sent_to.unwrap_or(&request.host).to_string(),
             path: path.clone(),
             request: request_capture.clone(),
             notes: notes.clone(),
@@ -14882,6 +14890,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The row is what the request is sent again from.
+    #[tokio::test]
+    async fn a_send_that_is_stopped_leaves_a_row_of_the_place_it_went_to() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = RequestTargetOverride {
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port().to_string(),
+        };
+        let place = format!("127.0.0.1:{}", target.port);
+        let (state, data_dir) = test_proxy_state("stopped-send-place");
+        let mut request = editable_request("shop.example.com");
+        request.scheme = "http".to_string();
+        let send = super::send_replay_request(state.clone(), request, Some(target), None, None);
+        // The server has the request and never answers.
+        tokio::select! {
+            _ = send => panic!("nothing answers"),
+            taken = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::io::AsyncReadExt::read(&mut socket, &mut [0u8; 4096]).await.unwrap()
+            } => assert!(taken > 0),
+        }
+        let store = &state.session().await.store;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let row = loop {
+            if let Some(row) = store.snapshot(None).await.into_iter().next() {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "no row");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!((row.status, row.host.as_str()), (None, place.as_str()));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn replay_target_override_allows_equivalent_ip_literal_request_host() {
         let request = editable_request("127.0.0.1:443");
@@ -15131,6 +15174,7 @@ mod tests {
             false,
             None,
             Some(Version::HTTP_11),
+            None,
             None,
             None,
             SocketPeerCapture::ForwardedHttp(
