@@ -40968,15 +40968,7 @@ class SniperCodeView {
     if (lineEndings.text(view.state) === nextText) {
       return;
     }
-    cmProgrammaticViews.add(view);
-    try {
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: nextText },
-        effects: lineEndings.record(nextText),
-      });
-    } finally {
-      cmProgrammaticViews.delete(view);
-    }
+    this.replaceText({ from: 0, to: view.state.doc.length, insert: nextText }, nextText);
   }
 
   setContentPreservingSelection(text) {
@@ -40995,14 +40987,23 @@ class SniperCodeView {
     let tail = 0;
     while (tail < before.length - from && tail < after.length - from
       && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail += 1;
+    this.replaceText({ from, to: before.length - tail, insert: after.slice(from, after.length - tail) }, nextText);
+  }
+
+  replaceText(changes, text) {
+    const { view } = this, { viewState } = view;
+    // CodeMirror keeps all of a text that comes while the editor is hidden as
+    // its viewport and draws every line of it: 1 MB froze the app for seconds.
+    // Taken as in view for this one change, it draws a screenful, and the next
+    // measure finds out again whether the editor is shown.
+    const hidden = viewState?.inView === false;
+    if (hidden) viewState.inView = true;
     cmProgrammaticViews.add(view);
     try {
-      view.dispatch({
-        changes: { from, to: before.length - tail, insert: after.slice(from, after.length - tail) },
-        effects: lineEndings.record(nextText),
-      });
+      view.dispatch({ changes, effects: lineEndings.record(text) });
     } finally {
       cmProgrammaticViews.delete(view);
+      if (hidden) viewState.inView = false;
     }
   }
 
