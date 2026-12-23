@@ -1,9 +1,9 @@
 //! What a proxied exchange keeps of the way it would go without a proxy, and
 //! what is said when it cannot.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use sniper::{config::AppConfig, proxy::serve_proxy, state::AppState};
+use sniper::{config::AppConfig, model::TransactionRecord, proxy::serve_proxy, state::AppState};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -37,6 +37,28 @@ impl Proxy {
             state,
             address,
             serving,
+        }
+    }
+
+    /// Sends a request from Replay; the row it gets, answered or not.
+    async fn replay(&self, scheme: &str, host: SocketAddr) -> TransactionRecord {
+        let request = serde_json::from_value(serde_json::json!({
+            "scheme": scheme, "host": host.to_string(), "method": "GET", "path": "/",
+            "headers": [{ "name": "host", "value": host.to_string() }], "body": "",
+        }))
+        .unwrap();
+        let sent = sniper::proxy::try_send_replay_request_for_session(
+            self.state.clone(),
+            self.state.session().await,
+            request,
+            None,
+            None,
+            None,
+            sniper::proxy::SentFrom::Replay,
+        );
+        match sent.await {
+            Ok(record) => record,
+            Err(error) => error.record().expect("it was sent").clone(),
         }
     }
 }
@@ -194,4 +216,36 @@ async fn six_connections_sign_in_at_once() {
     while let Some(ended) = browsers.join_next().await {
         ended.unwrap();
     }
+}
+
+// The platform's TLS still speaks 1.0 and 1.1, and was not asked to.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_server_with_tls_1_0_alone_is_not_refused() {
+    let proxy = Proxy::start("old-tls").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = listener.local_addr().unwrap();
+    let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket.read(&mut [0; 4096]).await;
+            // A ServerHello of TLS 1.0 with TLS_RSA_WITH_AES_128_CBC_SHA.
+            let mut hello = vec![22, 3, 1, 0, 42, 2, 0, 0, 38, 3, 1];
+            hello.extend([7; 32]);
+            hello.extend([0, 0, 0x2f, 0]);
+            let _ = socket.write_all(&hello).await;
+            let mut answer = [0; 7];
+            let read = socket.read(&mut answer);
+            // A client that takes this waits for the certificate.
+            let waits = tokio::time::timeout(Duration::from_millis(500), read).await;
+            let _ = told.send(waits.is_err());
+        }
+    });
+    let row = proxy.replay("https", site).await;
+    assert_eq!(row.status, Some(502));
+    let mut waited = Vec::new();
+    while let Ok(waits) = heard.try_recv() {
+        waited.push(waits);
+    }
+    assert_eq!(waited, [false, true], "rustls, then the platform's TLS");
 }

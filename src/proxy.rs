@@ -1600,6 +1600,8 @@ fn build_legacy_tls_client(
         .danger_accept_invalid_certs(upstream_insecure)
         .http1_only()
         .connect_timeout(REPLAY_CONNECT_TIMEOUT)
+        // TLS 1.0 and 1.1 have to be asked for, and no other stack has them.
+        .min_tls_version(reqwest::tls::Version::TLS_1_0)
         .use_native_tls();
     match timeouts {
         Some(timeouts) => timeouts.apply(builder),
