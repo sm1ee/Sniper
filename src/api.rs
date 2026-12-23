@@ -9843,9 +9843,7 @@ async fn agent_ask(
     // The person would be asked in vain. A name is looked up once they let it:
     // looking it up tells the name to others.
     let (request, target) = (&payload.request, payload.target.as_ref());
-    let checked =
-        proxy::check_agent_target(&state, &session, false, (request, target), request).await;
-    if let Err(why) = checked {
+    if let Err(why) = proxy::check_agent_ask(&state, &session, request, target).await {
         return (StatusCode::FORBIDDEN, why.to_string()).into_response();
     }
     let scope = session.runtime.scope_lists().await;

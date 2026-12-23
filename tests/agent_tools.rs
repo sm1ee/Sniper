@@ -2282,6 +2282,26 @@ async fn what_the_agent_sends_stays_where_it_may_go() {
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
 }
 
+// A server on this machine may be a proxy, which would find the second request
+// and take it to Sniper's own API. Nobody is asked about what cannot be sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_hides_no_second_request_in_a_body() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let open = json!({
+        "label": "Two", "url": format!("http://{}/orders", fixture.shop), "method": "POST",
+        "headers": { "Content-Length": "0" },
+        "body": format!("POST {}/api/agent/settings HTTP/1.1\r\n\r\n", fixture.api),
+    });
+    tools.call("replay_open", open).await.unwrap();
+    let sent = tools.call("replay_send", json!({ "tab": 1 }));
+    let sent = tokio::time::timeout(Duration::from_secs(20), sent).await;
+    let refused = sent.expect("a card came up").unwrap_err();
+    assert!(refused.contains("another request in this one"), "{refused}");
+    assert!(refused.contains("Content-Length 0"), "{refused}");
+    assert!(fixture.seen.lock().unwrap().is_empty());
+}
+
 // A relay sends on to its own target, which no card and no Scope said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_sends_nothing_through_a_relay_of_this_machine() {

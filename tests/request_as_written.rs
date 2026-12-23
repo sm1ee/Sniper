@@ -17,9 +17,10 @@ use sniper::{
     config::AppConfig,
     fuzzer::{start_attack, FuzzerAttackOptions, FuzzerAttackType},
     model::{EditableRequest, HeaderRecord, RequestTargetOverride, TransactionRecord},
-    proxy::send_replay_request,
+    proxy::{send_replay_request, try_send_replay_request_for_session, SentFrom},
     runtime::RuntimeSettingsUpdate,
     sequence::{run_sequence, SequenceDefinition, SequenceStep},
+    session::SessionContext,
     state::AppState,
     upstream_proxy::UpstreamProxy,
 };
@@ -73,6 +74,7 @@ struct Script {
 }
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+const OK_AND_MORE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 
 #[derive(Clone)]
 struct Origin {
@@ -463,5 +465,298 @@ async fn an_answer_ends_where_it_says_whatever_the_request_was() {
         );
         let log = session.event_log.list(None).await;
         assert!(log.iter().all(|entry| !entry.message.contains(began)));
+    }
+}
+
+/// A proxy that reads what comes on a connection as one request after another,
+/// and is as lenient about each as some proxies are: the line of every one.
+async fn lenient_chain() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let read: Arc<Mutex<Vec<String>>> = Arc::default();
+    let lines = read.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let lines = lines.clone();
+            tokio::spawn(async move {
+                let mut came = Vec::new();
+                while matches!(stream.read_buf(&mut came).await, Ok(1..)) {
+                    while let Some((line, end)) = first_request(&came) {
+                        came.drain(..end);
+                        lines.lock().unwrap().push(line);
+                        let _ = stream.write_all(OK_AND_MORE).await;
+                    }
+                }
+            });
+        }
+    });
+    (addr, read)
+}
+
+/// The line of the first request in `came`, and where that request ends.
+fn first_request(came: &[u8]) -> Option<(String, usize)> {
+    let text = String::from_utf8_lossy(came);
+    let (head, rest) = text.split_once("\r\n\r\n")?;
+    let mut lines = head.split("\r\n");
+    let line = lines.next()?.to_string();
+    let (mut length, mut chunked) = (0, false);
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-length" => length = value.trim().parse().unwrap_or(0),
+            "transfer-encoding" => chunked = value.contains("chunked"),
+            _ => {}
+        }
+    }
+    if chunked {
+        length = rest.find("0\r\n\r\n")? + 5;
+    }
+    (rest.len() >= length).then_some((line, head.len() + 4 + length))
+}
+
+/// Requests from which a proxy may read another request, or another host than
+/// `shop.example.com:81`: `{second}` is a request to somewhere else.
+const SAID_TWO_WAYS: &[(&str, &str)] = &[
+    (
+        "Content-Length: 0",
+        "POST /a HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n{second}",
+    ),
+    (
+        "no Content-Length",
+        "POST /a HTTP/1.1\r\nHost: {host}\r\n\r\n{second}",
+    ),
+    (
+        "Content-Length : 0",
+        "POST /a HTTP/1.1\r\nHost: {host}\r\nContent-Length : 0\r\n\r\n{second}",
+    ),
+    (
+        "chunked",
+        "POST /a HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n{second}",
+    ),
+    (
+        "Transfer-Encoding : chunked",
+        "POST /a HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n{second}",
+    ),
+    (
+        "xchunked",
+        "POST /a HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n{second}",
+    ),
+    (
+        "a whole URL",
+        "GET http://other.example.com/x HTTP/1.1\r\nHost: {host}\r\n\r\n",
+    ),
+    (
+        "http:/host",
+        "GET http:/other.example.com/x HTTP/1.1\r\nHost: {host}\r\n\r\n",
+    ),
+    (
+        "?@",
+        "GET http://{host}?@other.example.com/x HTTP/1.1\r\nHost: {host}\r\n\r\n",
+    ),
+    (
+        "\\@",
+        "GET http://{host}\\@other.example.com/x HTTP/1.1\r\nHost: {host}\r\n\r\n",
+    ),
+    (
+        "#@",
+        "GET http://{host}#@other.example.com/x HTTP/1.1\r\nHost: {host}\r\n\r\n",
+    ),
+    (
+        "%31",
+        "GET http://%31%32%37.0.0.1/x HTTP/1.1\r\nHost: {host}\r\n\r\n",
+    ),
+    (
+        "two Host",
+        "GET /a HTTP/1.1\r\nHost: {host}\r\nHost: {host}\r\n\r\n",
+    ),
+];
+
+const SECOND: &str = "GET http://other.example.com/x HTTP/1.1\r\nHost: other.example.com\r\n\r\n";
+
+/// Sends a request in each way there is to send one that a person or an agent
+/// wrote, and says how each was refused. `None` is a request that went out.
+async fn send_each_way(
+    state: &Arc<AppState>,
+    session: &Arc<SessionContext>,
+    text: &str,
+    host: &str,
+    by_agent: bool,
+) -> [Option<String>; 3] {
+    let (request, _) = read(text, host);
+    let version = || Some("HTTP/1.1".to_string());
+    let from = if by_agent {
+        SentFrom::Agent("Claude Code")
+    } else {
+        SentFrom::Replay
+    };
+    let (state, session) = (state.clone(), session.clone());
+    let replayed = try_send_replay_request_for_session(
+        state.clone(),
+        session.clone(),
+        request.clone(),
+        None,
+        None,
+        version(),
+        from,
+    )
+    .await
+    .err()
+    .map(|error| error.to_string());
+
+    let mut template = request.clone();
+    template.path = "\u{a7}/a\u{a7}".into();
+    let options = FuzzerAttackOptions {
+        attack_type: FuzzerAttackType::Sniper,
+        url_encode: false,
+        concurrency: 1,
+        delay: None,
+        stop_match: None,
+        by_agent,
+    };
+    let payloads = vec![request.path.clone()];
+    let started = start_attack(
+        state.clone(),
+        session.clone(),
+        template,
+        payloads,
+        None,
+        version(),
+        None,
+        options,
+    );
+    let attack = started.await.unwrap().id;
+    let attack = loop {
+        let attack = session.fuzzer.get(attack).await.unwrap();
+        if !attack.running {
+            break attack;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let result = &attack.results[0];
+    let fuzzed = result
+        .status
+        .is_none()
+        .then(|| result.note.clone().unwrap());
+
+    let step = SequenceStep {
+        id: Uuid::new_v4(),
+        label: "send".into(),
+        request,
+        source_transaction_id: None,
+        http_version: version(),
+        target: None,
+        request_text: None,
+        request_parse_error: None,
+        extractions: Vec::new(),
+    };
+    let definition = SequenceDefinition {
+        id: Uuid::new_v4(),
+        name: "two ways".into(),
+        steps: vec![step],
+    };
+    let run = by_agent.then(|| {
+        state
+            .agents
+            .begin(session.id(), sniper::agent::Kind::Claude)
+    });
+    let agent = run.as_ref().map(|(token, _)| token.as_str());
+    let ran = run_sequence(state.clone(), session, definition, agent, None).await;
+    let ran = match ran {
+        Ok(run) => run.step_results[0].error.clone(),
+        Err(error) => Some(error.to_string()),
+    };
+    [replayed, fuzzed, ran]
+}
+
+// A proxy sends on to the host that it reads, in a request that it finds:
+// what was checked is the host and the one request that Sniper knows of.
+#[tokio::test]
+async fn a_proxy_can_read_what_was_checked_in_one_way_alone() {
+    let (chain, came) = lenient_chain().await;
+    let state = state("written-one-way");
+    keep_lengths(&state).await;
+    let session = state.session().await;
+    let through = |chain: Option<SocketAddr>, blocks: bool| {
+        let update = RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["shop.example.com".into()]),
+            block_out_of_scope: Some(blocks),
+            upstream_proxy: Some(UpstreamProxy {
+                enabled: chain.is_some(),
+                url: chain.map_or(String::new(), |chain| format!("http://{chain}")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let session = session.clone();
+        async move { session.runtime.update(update).await.unwrap() }
+    };
+    let own = chain.to_string();
+    let mut went = Vec::new();
+    for (who, host, chain, blocks, by_agent) in [
+        (
+            "an agent, a chain",
+            "shop.example.com:81",
+            Some(chain),
+            false,
+            true,
+        ),
+        (
+            "a session that blocks",
+            "shop.example.com:81",
+            Some(chain),
+            true,
+            false,
+        ),
+        ("an agent, a proxy here", &own, None, false, true),
+    ] {
+        through(chain, blocks).await;
+        for (what, text) in SAID_TWO_WAYS {
+            let text = text.replace("{second}", SECOND).replace("{host}", host);
+            let refused = send_each_way(&state, &session, &text, host, by_agent).await;
+            let read = std::mem::take(&mut *came.lock().unwrap());
+            for (way, refused) in ["Replay", "Fuzzer", "Sequence"].iter().zip(refused) {
+                // One line that says what to change, or that it goes elsewhere.
+                let said = refused.is_some_and(|why| {
+                    why.contains("could read another request in this one")
+                        || why.contains("another host")
+                        || why.contains("no host can be read")
+                        || why.contains("out of scope")
+                });
+                if !said {
+                    went.push(format!("{who}: {what} from {way}"));
+                }
+            }
+            if !read.is_empty() {
+                went.push(format!("{who}: {what} was read as {read:?}"));
+            }
+        }
+        // What can be read in one way goes out, and so does an odd header.
+        let body = "a=1";
+        let text = format!(
+            "POST /a?b=1 HTTP/1.1\r\nhOST: {host}\r\nContent-Length: 3\r\nX-A: 1\r\nx-a: 2\r\n\r\n{body}"
+        );
+        let refused = send_each_way(&state, &session, &text, host, by_agent).await;
+        assert_eq!(refused, [None, None, None], "{who}");
+        assert_eq!(std::mem::take(&mut *came.lock().unwrap()).len(), 3, "{who}");
+    }
+    assert!(went.is_empty(), "{}", went.join("\n"));
+    // The names of this machine that a URL can have.
+    for host in ["localhost", "[::1]", "127.1", "0", "[::ffff:127.0.0.1]"] {
+        let host = format!("{host}:{}", chain.port());
+        let text = SAID_TWO_WAYS[0].1.replace("{host}", &host);
+        let refused = send_each_way(&state, &session, &text, &host, true).await;
+        let why = refused[0].clone().unwrap_or_default();
+        assert!(why.contains("another request in this one"), "{host}: {why}");
+    }
+
+    // A person's own test of a proxy goes out as it is written.
+    through(Some(chain), false).await;
+    let host = "shop.example.com:81";
+    for (what, text) in SAID_TWO_WAYS {
+        let text = text.replace("{second}", SECOND).replace("{host}", host);
+        let refused = send_each_way(&state, &session, &text, host, false).await;
+        assert_eq!(refused, [None, None, None], "{what}");
+        let read = std::mem::take(&mut *came.lock().unwrap());
+        let each = if text.contains(SECOND) { 2 } else { 1 };
+        assert_eq!(read.len(), 3 * each, "{what}: {read:?}");
     }
 }

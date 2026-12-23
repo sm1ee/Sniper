@@ -880,11 +880,13 @@ pub async fn try_send_replay_request_for_session(
     }
     let outbound_uri_authority = build_replay_outbound_uri_authority(&request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
+    let by_agent = sent_from.is_bound();
+    check_read_one_way(&upstream_proxy, &request, target.as_ref(), by_agent, true)
+        .await
+        .map_err(ReplaySendError::without_record)?;
+    let chain = chain_reads_request(&upstream_proxy, &request, target.as_ref())
+        .map_err(ReplaySendError::without_record)?;
     let as_written = (requested_http_version != Some(Version::HTTP_2)).then(|| {
-        // A target override goes around the chain.
-        let chain = outbound_uri_authority.is_none()
-            && request.scheme == "http"
-            && asks_http_proxy_for(&upstream_proxy, &request.host);
         notes.extend(as_written::wrong_length_note(&request));
         AsWritten::new(
             &request,
@@ -995,6 +997,17 @@ pub async fn try_send_replay_request_for_session(
             .await;
     }
     Ok(record)
+}
+
+/// Whether an HTTP proxy is asked for the request itself, not for a tunnel. A
+/// target override goes around the chain.
+fn chain_reads_request(
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Result<bool> {
+    let around = build_replay_outbound_uri_authority(request, target)?.is_some();
+    Ok(!around && request.scheme == "http" && asks_http_proxy_for(proxy, &request.host))
 }
 
 /// Whether plain HTTP to `host` is asked of an HTTP proxy, which wants the
@@ -1533,7 +1546,14 @@ pub(crate) async fn check_agent_target(
     let dialed = at(&format!("{}:{port}", build_authority_without_port(&host)))
         .context("the target is not an address")?;
     let mut reached = vec![dialed];
-    reached.extend(request.named_hosts().filter_map(|host| at(host).ok()));
+    for host in request.named_hosts() {
+        let named = at(host).with_context(|| {
+            format!(
+                "Nothing is sent, because no host can be read in what the request names: {host}"
+            )
+        })?;
+        reached.push(named);
+    }
     let mut own = kept_from_agent(state);
     own.extend(state.own_listeners().relays());
     for uri in &reached {
@@ -1546,6 +1566,56 @@ pub(crate) async fn check_agent_target(
         }
     }
     Ok(())
+}
+
+/// Refuses a request in which a proxy could find another request, or read
+/// another host than the one that was checked. Such a proxy goes there, Sniper's
+/// own API included, and takes no word of Scope or of a card with it. As a
+/// person's own test it goes out; it does not from an agent or a session that
+/// blocks outside Scope, where the proxy of the session reads it, nor from an
+/// agent to this machine, where the server it names may be a proxy.
+async fn check_read_one_way(
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+    by_agent: bool,
+    looks_up: bool,
+) -> Result<()> {
+    let Err(why) = as_written::is_read_one_way(request) else {
+        return Ok(());
+    };
+    let limited = if chain_reads_request(proxy, request, target)? {
+        by_agent || proxy.blocks_outside.is_some()
+    } else if by_agent {
+        let (_, host, port) = connects_to(request, target)?;
+        let host = build_authority_without_port(&host);
+        let anywhere_here = SocketAddr::from(([0, 0, 0, 0], port));
+        host_belongs_to_this_machine(&host, anywhere_here.ip())
+            || looks_up && name_leads_here(proxy, &host, anywhere_here).await
+    } else {
+        false
+    };
+    if limited {
+        bail!("A proxy could read another request in this one, so it is not sent as it is: {why}.");
+    }
+    Ok(())
+}
+
+/// Whether the agent may ask to send this: what is refused at the send brings
+/// up no card. No name is looked up before the person has answered.
+pub(crate) async fn check_agent_ask(
+    state: &AppState,
+    session: &SessionContext,
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Result<()> {
+    check_agent_target(state, session, false, (request, target), request).await?;
+    let mut request = build_replay_exchange_request(request, target)?;
+    if state.ui_settings.snapshot().await.auto_content_length {
+        as_written::say_length_of_body(&mut request);
+    }
+    let proxy = session.runtime.upstream_proxy().await;
+    check_read_one_way(&proxy, &request, target, true, false).await
 }
 
 /// What a request that a page or a template chose never goes to: Sniper's own
@@ -3203,20 +3273,29 @@ async fn name_resolves_to_own_listener(
     if target_port(uri) != Some(proxy_addr.port()) {
         return false;
     }
-    let Ok(url::Host::Domain(name)) = url::Host::parse(authority.host()) else {
+    let chain = session.runtime.upstream_proxy().await;
+    name_leads_here(&chain, authority.host(), proxy_addr).await
+}
+
+/// Whether `host` is a name that leads to this machine at the address of `at`.
+/// A chain on another machine looks the name up there.
+async fn name_leads_here(
+    chain: &crate::upstream_proxy::UpstreamProxy,
+    host: &str,
+    at: SocketAddr,
+) -> bool {
+    let Ok(url::Host::Domain(name)) = url::Host::parse(host) else {
         return false;
     };
-    let chain = session.runtime.upstream_proxy().await;
     if chain.enabled && !chain.bypasses(&name) && !chain.is_on_this_machine() {
         return false;
     }
-    let lookup = tokio::net::lookup_host((name.as_str(), proxy_addr.port()));
+    let lookup = tokio::net::lookup_host((name.as_str(), at.port()));
     let Ok(Ok(mut addresses)) = tokio::time::timeout(LOOP_LOOKUP_TIMEOUT, lookup).await else {
         return false;
     };
-    let looped = addresses
-        .any(|address| ip_belongs_to_this_machine(address.ip().to_canonical(), proxy_addr.ip()));
-    looped
+    let here = addresses.any(|address| ip_belongs_to_this_machine(address.ip(), at.ip()));
+    here
 }
 
 const LOOP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);

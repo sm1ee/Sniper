@@ -99,6 +99,20 @@ pub(crate) fn say_length_of_body(request: &mut EditableRequest) {
     }
 }
 
+/// Whether every proxy finds one request in this, for the host that its `Host`
+/// names, or what to change. Which host a target that is no path leads to, and
+/// where a body ends that has no plain length, differs from proxy to proxy.
+pub(crate) fn is_read_one_way(request: &EditableRequest) -> Result<(), String> {
+    if named(&request.headers, "transfer-encoding").is_some() {
+        return Err("take Transfer-Encoding out and write the body without chunks".to_string());
+    }
+    crate::api::validate_editable_request(request)?;
+    if !request.body_bytes().is_empty() && named(&request.headers, "content-length").is_none() {
+        return Err("write a Content-Length for the body".to_string());
+    }
+    Ok(())
+}
+
 /// Says that a length is not the body's. A server that waits for the rest
 /// answers nothing, and the row then shows a time that ran out.
 pub(crate) fn wrong_length_note(request: &EditableRequest) -> Option<String> {
