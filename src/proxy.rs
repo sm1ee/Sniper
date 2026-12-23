@@ -139,8 +139,13 @@ impl UpstreamResponse {
     /// As the client gets it: whole, or what came and then a broken connection.
     fn for_client(self, request_method: &str) -> Response<Body> {
         let answer = if self.cut_off {
+            // Nothing else tells an HTTP/1.0 client that some is missing. A
+            // rule that changed the body left its own size there.
+            let length = self.headers.get(CONTENT_LENGTH);
+            let length = length.and_then(|length| length.to_str().ok()?.trim().parse().ok());
+            let length = length.filter(|length| *length > self.body.len() as u64);
             let body = cut_off_body(self.body);
-            rebuild_streaming_response(self.headers, self.status, body, None, request_method)
+            rebuild_streaming_response(self.headers, self.status, body, length, request_method)
         } else {
             rebuild_response(self.headers, self.status, self.body, request_method)
         };

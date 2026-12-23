@@ -752,3 +752,19 @@ async fn a_cut_answer_to_a_websocket_that_lost_its_upgrade_is_no_whole_one() {
     assert!(answer.contains("only this"), "{answer}");
     assert_ne!(header(&answer, "content-length"), Some("9"), "{answer}");
 }
+
+// It has no chunks, so without the length a part reads as all of it.
+#[tokio::test]
+async fn an_http_1_0_client_sees_that_an_answer_was_cut_off() {
+    let proxy = Proxy::start("cut-http-1-0").await;
+    let site = breaks_off().await;
+    // The answer is read whole for it, and it changes nothing.
+    proxy.rule("response", "body", "not in it", "there").await;
+    for version in ["1.0", "1.1"] {
+        let head = format!("GET http://{site}/ HTTP/{version}\r\nHost: {site}\r\n\r\n");
+        let answer = answer_to(&proxy, head).await;
+        assert!(answer.ends_with("only this"), "{answer}");
+        let length = header(&answer, "content-length");
+        assert_eq!(length, Some("1000"), "{answer}");
+    }
+}
