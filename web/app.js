@@ -29428,7 +29428,7 @@ function buildPacketMessagePresentation(message, side) {
     text += packetDisplayText(header.value);
   }
   const head = text;
-  const body = message.body;
+  const body = readableMessage(message.body);
   let notice = knownLine ? "" : "Start line not retained";
   if (!body.available) notice = [notice, "Body unavailable"].filter(Boolean).join(" · ");
   else if (body.body_encoding === "base64") notice = [notice, "Binary preview"].filter(Boolean).join(" · ");
@@ -29523,7 +29523,7 @@ function packetActionReason(target, action) {
     if (!message) return "Response not retained";
     if (action !== "copy-response-body" && (!message.http_version || !Number.isInteger(message.status_code))) return "Response start line not retained";
     if (action !== "copy-response-headers" && !message.body.available) return "Response body unavailable";
-    if (action !== "copy-response-headers" && message.body.body_encoding !== "utf8") return "Binary preview cannot be copied as text";
+    if (action !== "copy-response-headers" && readableMessage(message.body).body_encoding !== "utf8") return "Binary preview cannot be copied as text";
     return "";
   }
   return packetRequestForAction(packet.request?.message).reason;
@@ -29547,7 +29547,7 @@ async function runPacketMenuAction(target, action) {
     if (blocked) { showToast(blocked, "error"); return Promise.resolve(false); }
     text = ({ curl: requestToCurl, python: requestToPython, fetch: requestToFetch, powershell: requestToPowerShell })[format]?.(parsed);
   } else if (action.startsWith("copy-response-")) {
-    const message = target.packet.response.message, body = message.body;
+    const message = target.packet.response.message, body = readableMessage(message.body);
     if (action === "copy-response-body") { text = body.body_preview; label = body.preview_truncated ? "Copied response preview" : "Copied body"; }
     else {
       text = `${message.http_version} ${message.status_code}\r\n${message.headers.map(header => `${header.name}: ${header.value}`).join("\r\n")}\r\n`;
