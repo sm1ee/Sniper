@@ -32190,6 +32190,13 @@ function normalizeHostForMatching(host) {
       }
     } catch (_) {}
   }
+  // `127.1` and `2130706433` are 127.0.0.1 to the client that connects.
+  if (/(?:^|\.)\d[0-9a-fx]*$/.test(normalized) && /^[\w.-]+$/.test(normalized) && typeof URL === "function") {
+    try {
+      const { hostname } = new URL(`http://${normalized}/`);
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return hostname;
+    } catch (_) {}
+  }
   return normalized;
 }
 

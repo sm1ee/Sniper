@@ -239,6 +239,13 @@ pub fn normalize_host_for_matching(host: &str) -> String {
             // that way, and the page's matcher reads it the same.
             return ip.to_canonical().to_string();
         }
+        // `127.1` and `2130706433` are 127.0.0.1 to the client that connects.
+        let last = stripped.rsplit('.').next().unwrap_or("");
+        if last.starts_with(|c: char| c.is_ascii_digit()) {
+            if let Ok(url::Host::Ipv4(ip)) = url::Host::parse(stripped) {
+                return ip.to_string();
+            }
+        }
     }
     stripped.to_string()
 }
@@ -531,6 +538,32 @@ mod tests {
     // A dual-stack socket names an IPv4 peer as `::ffff:a.b.c.d`. It is the
     // same host as `a.b.c.d`: an exclusion or a TLS passthrough written for
     // the address did not hold when the host came in the other form.
+    // `127.1` and `2130706433` are 127.0.0.1 to every client that connects.
+    #[test]
+    fn an_ipv4_address_is_the_same_however_it_is_written() {
+        let written = [
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f.0.0.1",
+            "0x7f000001",
+        ];
+        for host in written {
+            for pattern in written.into_iter().chain(["127.0.*"]) {
+                assert!(host_matches_pattern(host, pattern), "{host} and {pattern}");
+            }
+            assert!(!host_matches_pattern(host, "127.0.0.2"), "{host}");
+        }
+        for host in [
+            "1.example.com",
+            "example.com.1x",
+            "127.0.0.1.example.com",
+            "a.0x1",
+        ] {
+            assert_eq!(normalize_host_for_matching(host), host);
+        }
+    }
+
     #[test]
     fn an_ipv4_mapped_address_is_the_ipv4_address() {
         assert!(host_matches_pattern("[::ffff:10.0.0.5]:8443", "10.0.0.5"));

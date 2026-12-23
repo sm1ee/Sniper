@@ -126,13 +126,6 @@ impl UpstreamProxy {
     /// patterns name hosts alone, so a tunnel and the requests in it get the
     /// same answer.
     pub fn check_destination(&self, host: &str) -> std::result::Result<(), OutsideScope> {
-        // Read as the client that connects reads it: `2130706433` and `127.1`
-        // are 127.0.0.1 there, and an address on the list must hold for them.
-        let address = match url::Host::parse(crate::scope::host_without_port(host)) {
-            Ok(url::Host::Ipv4(ip)) => Some(ip.to_string()),
-            _ => None,
-        };
-        let host = address.as_deref().unwrap_or(host);
         match &self.blocks_outside {
             Some((include, exclude))
                 if !crate::special_host::is_special_host(host)
