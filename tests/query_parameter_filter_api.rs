@@ -152,3 +152,82 @@ async fn query_filter_excludes_body_only_fields_but_parameter_inspection_keeps_t
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// A misspelt value matched no row, so the answer was an empty list, or a 400
+// that named neither the field nor what it takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filter_value_that_does_not_exist_is_refused_with_those_that_do() {
+    let dir = std::env::temp_dir().join(format!("sniper-filter-values-{}", Uuid::new_v4()));
+    let state = Arc::new(
+        AppState::new(AppConfig {
+            data_dir: dir.clone(),
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+        })
+        .unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let app = sniper::api::router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ask = |endpoint: &'static str, field: &'static str, value: &'static str| {
+        let request = client
+            .get(format!("{api}/api/{endpoint}"))
+            .query(&[(field, value), ("value", "x")]);
+        async move {
+            let response = request.send().await.unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
+        }
+    };
+    let history = ["transactions", "transactions-page", "transactions-search"];
+    let classes = "success, redirect, client_error, server_error, other";
+    let types = "html, script, json, css, image, websocket, other";
+    let colors = "red, orange, yellow, green, blue, purple";
+    for (field, wrong, takes, right) in [
+        ("status", "40O", "such as 403", "403"),
+        ("status", "forbidden", "4xx", "599"),
+        ("status", "99", "100 to 599", "100"),
+        ("status_range", "forbidden", "4xx", "4xx"),
+        ("status_range", "403", "200-299", "200-299"),
+        (
+            "status_classes",
+            "success,4xx",
+            classes,
+            "success,client_error",
+        ),
+        ("mime_types", "xml", types, "JSON,other"),
+        ("color_tags", "pink", colors, "red,blue"),
+        ("finding_color", "pink", colors, "severity"),
+    ] {
+        for endpoint in history {
+            let (status, answer) = ask(endpoint, field, wrong).await;
+            assert_eq!(status, 400, "{endpoint}?{field}={wrong}: {answer}");
+            let named = answer.contains(&format!("invalid {field} filter: "));
+            assert!(named && answer.contains(takes), "{field}={wrong}: {answer}");
+            assert_eq!(ask(endpoint, field, right).await.0, 200, "{field}={right}");
+        }
+        // The window sends a group with nothing chosen as an empty value.
+        if field.ends_with('s') && field != "status" {
+            assert_eq!(ask("transactions", field, "").await.0, 200, "{field}");
+        }
+    }
+    for (field, wrong, takes) in [
+        ("status_classes", "4xx", classes),
+        ("mime_types", "xml", types),
+        ("color_tags", "pink", colors),
+    ] {
+        let map = client
+            .get(format!("{api}/api/target/service-map"))
+            .query(&[(field, wrong)]);
+        let response = map.send().await.unwrap();
+        assert_eq!(response.status(), 400, "{field}={wrong}");
+        assert!(response.text().await.unwrap().contains(takes), "{field}");
+    }
+    server.abort();
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}

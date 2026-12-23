@@ -1241,10 +1241,28 @@ struct TransactionQuery {
     advanced_negative: Option<bool>,
     hide_connect: Option<bool>,
     host: Option<String>,
+    #[serde(default, deserialize_with = "status_filter")]
     status: Option<u16>,
     status_range: Option<String>,
     since: Option<String>,
     mime: Option<String>,
+}
+
+/// Read as a number, a value that is none is refused in the query parser's own
+/// words, which name neither the field nor what it takes.
+fn status_filter<'de, D>(deserializer: D) -> std::result::Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    let status = value.parse().map(Some);
+    status.map_err(|_| serde::de::Error::custom(invalid_status_filter(&value)))
+}
+
+fn invalid_status_filter(value: &dyn std::fmt::Display) -> String {
+    format!(
+        "invalid status filter: {value} (expected one code from 100 to 599, such as 403; a class such as 4xx or a range such as 200-299 goes in status_range)"
+    )
 }
 
 /// Read beside `TransactionQuery` from the same query string, so a search takes
@@ -1395,12 +1413,20 @@ fn validate_transaction_query(query: &TransactionQuery) -> std::result::Result<(
     validate_transaction_cursor_sort(query)?;
 
     if let Some(value) = query.status_range.as_deref() {
-        validate_status_range(value)
-            .ok_or_else(|| format!("invalid status_range filter: {value}"))?;
+        validate_status_range(value).ok_or_else(|| {
+            format!(
+                "invalid status_range filter: {value} (expected a class such as 4xx or a range such as 200-299; one code such as 403 goes in status)"
+            )
+        })?;
     }
     if let Some(status) = query.status {
-        validate_status_code(status).ok_or_else(|| format!("invalid status filter: {status}"))?;
+        validate_status_code(status).ok_or_else(|| invalid_status_filter(&status))?;
     }
+    validate_row_filter_values(
+        query.status_classes.as_deref(),
+        query.mime_types.as_deref(),
+        query.color_tags.as_deref(),
+    )?;
 
     if let Some(value) = query.since.as_deref() {
         validate_since(value).ok_or_else(|| format!("invalid since filter: {value}"))?;
@@ -1414,10 +1440,55 @@ fn validate_transaction_query(query: &TransactionQuery) -> std::result::Result<(
 
     if let Some(value) = query.finding_color.as_deref() {
         if value != "severity" && !HTTP_COLOR_TAGS.contains(&value) {
-            return Err(format!("invalid finding_color filter: {value}"));
+            return Err(format!(
+                "invalid finding_color filter: {value} (expected severity, {})",
+                HTTP_COLOR_TAGS.join(", ")
+            ));
         }
     }
 
+    Ok(())
+}
+
+/// The names `matches_status_classes` and `infer_summary_mime` in src/store.rs
+/// give a row.
+const STATUS_CLASSES: [&str; 5] = [
+    "success",
+    "redirect",
+    "client_error",
+    "server_error",
+    "other",
+];
+const MIME_TYPES: [&str; 7] = [
+    "html",
+    "script",
+    "json",
+    "css",
+    "image",
+    "websocket",
+    "other",
+];
+
+/// No row has a name that does not exist, so a misspelt one gave an empty list,
+/// as if there were no such rows.
+fn validate_row_filter_values(
+    status_classes: Option<&str>,
+    mime_types: Option<&str>,
+    color_tags: Option<&str>,
+) -> std::result::Result<(), String> {
+    for (field, values, known) in [
+        ("status_classes", status_classes, &STATUS_CLASSES[..]),
+        ("mime_types", mime_types, &MIME_TYPES[..]),
+        ("color_tags", color_tags, &HTTP_COLOR_TAGS[..]),
+    ] {
+        let mut values = csv_param(values.map(str::to_string)).into_iter();
+        if let Some(value) = values.find(|value| !known.contains(&value.as_str())) {
+            return Err(format!(
+                "invalid {field} filter: {value} (expected {})",
+                known.join(", ")
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -6337,7 +6408,14 @@ async fn get_target_service_map_impl(
         query.advanced_search.as_deref(),
         query.advanced_regex,
         query.advanced_case_sensitive,
-    ) {
+    )
+    .and_then(|()| {
+        validate_row_filter_values(
+            query.status_classes.as_deref(),
+            query.mime_types.as_deref(),
+            query.color_tags.as_deref(),
+        )
+    }) {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
     let row_filters = service_map_row_filters(&query);
