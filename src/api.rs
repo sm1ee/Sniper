@@ -8674,7 +8674,7 @@ async fn run_sequence(
         payload.expected_active_session_id,
         Some(session.id()),
     ));
-    let _session_owner = ok_or_return!(
+    let session_owner = ok_or_return!(
         begin_session_proxy_operation(&state, &session, payload.expected_active_session_id, None,)
             .await
     );
@@ -8685,10 +8685,24 @@ async fn run_sequence(
     if let Err(error) = validate_sequence_definition(&definition) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    match sequence::run_sequence(state, session, definition, agent_token(&headers)).await {
-        Ok(record) => Json(record).into_response(),
-        Err(error) => (sequence_run_error_status(&error), error.to_string()).into_response(),
-    }
+    let agent = agent_token(&headers).map(str::to_string);
+    // A run is recorded at its end, so it goes on when its caller disconnects:
+    // the requests it had sent would otherwise belong to no run.
+    tokio::spawn(async move {
+        let _session_owner = session_owner;
+        match sequence::run_sequence(state, session, definition, agent.as_deref()).await {
+            Ok(record) => Json(record).into_response(),
+            Err(error) => (sequence_run_error_status(&error), error.to_string()).into_response(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Sequence run outcome is unknown; look at its past runs and at History before retrying.",
+        )
+            .into_response()
+    })
 }
 
 async fn list_sequence_runs(
@@ -12897,6 +12911,71 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut read)).await;
         assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
         assert_eq!(call.await.unwrap().0, 403);
+    }
+
+    // Its requests are sent whether or not somebody waits for the answer, so
+    // the run is there to read. One that the person stopped still ends.
+    #[tokio::test]
+    async fn a_sequence_whose_caller_hangs_up_leaves_its_run() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-sequence-hang-up").await;
+        let session = it.state.session().await;
+        it.state.agents.set_mode(it.session, Mode::Any);
+        for (stopped, sent) in [(false, 2), (true, 1)] {
+            let (upstream, accepted, release) = echo_upstream_holding_one().await;
+            let step = |path: &str| {
+                let mut request = test_editable_request(path);
+                request.method = "POST".to_string();
+                request.scheme = "http".to_string();
+                request.host = upstream.to_string();
+                request.headers.clear();
+                serde_json::json!({ "id": Uuid::new_v4(), "label": path, "request": request, "extractions": [] })
+            };
+            let id = Uuid::new_v4();
+            let sequence = serde_json::json!({
+                "session_id": it.session, "id": id, "name": "Orders",
+                "steps": [step("/held"), step("/next")],
+            });
+            let (status, text) = it.at_once("POST", "/api/sequences", sequence).await;
+            assert!(status < 300, "{status} {text}");
+            let own = serde_json::json!({ "session_id": it.session });
+            let run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
+            accepted.await.unwrap();
+            run.abort();
+            let _ = run.await;
+            // The server hears of the closed connection before the answer comes.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if stopped {
+                it.state.agents.stop(it.session);
+            }
+            release.send(()).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let record = loop {
+                let runs = session.sequence.snapshot_runs(None).await;
+                if let Some(record) = runs.into_iter().find(|run| run.sequence_id == id) {
+                    break record;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no run was recorded"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let steps = &record.step_results;
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|step| step.transaction_id.is_some())
+                    .count(),
+                sent,
+                "{steps:?}"
+            );
+            assert_eq!(
+                steps[1].error.as_deref(),
+                stopped.then_some("The person stopped the agent.")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&it.data_dir);
     }
 
     #[tokio::test]
