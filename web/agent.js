@@ -117,8 +117,8 @@
     let session = null, conversation = null, mode = "ask", choice = null, busy = false;
     let agents = [], last = null, reading = Promise.resolve();
     let pointed = null, leftOut = null, sending = false;
-    // When a card last came or changed.
-    let cardAt = 0;
+    // When a card last came or changed, and how many messages back the field is.
+    let cardAt = 0, back = 0;
 
     function make(tag, className, content) {
       const node = document.createElement(tag);
@@ -537,6 +537,21 @@
       drawSend();
     }
 
+    // Puts an earlier message in the field, or a later one. False once the
+    // person has changed it: the arrows move in the text then.
+    function recall(step) {
+      const said = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you");
+      const texts = [...said, ...unread].map((message) => message.text);
+      if (!text.value) back = 0;
+      else if (!back || text.value !== texts[texts.length - back]) return false;
+      const to = Math.min(back + step, texts.length);
+      if (to < 0 || (!to && !back)) return false;
+      back = to;
+      text.value = back ? texts[texts.length - back] : "";
+      fit();
+      return true;
+    }
+
     async function say(words) {
       const at = pointed, owner = session;
       if (!words.trim() || sending || !owner) return;
@@ -633,6 +648,9 @@
         else if (Date.now() - cardAt >= CARD_SEEN_MS) letThrough(card);
         return;
       }
+      const arrow = { ArrowUp: 1, ArrowDown: -1 }[event.key];
+      const plain = !(event.shiftKey || event.altKey || event.ctrlKey || event.metaKey);
+      if (arrow && plain && !waitingCard() && recall(arrow)) event.preventDefault();
       // Held down, the one that skipped a card would go on to stop the run.
       if (escape && busy && !event.repeat) tell("stop");
       if (!enter) return;

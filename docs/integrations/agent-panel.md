@@ -18,7 +18,8 @@ there is no button.
 
 The request on screen goes with your message; **×** leaves it out. **Ask agent** in
 the menu of a request or a Replay tab opens the panel beside it. Enter sends,
-Shift+Enter starts a new line. A line such as *Sent GET /orders/1002 200* opens
+Shift+Enter starts a new line. In an empty field, ↑ brings back what you wrote
+before. A line such as *Sent GET /orders/1002 200* opens
 that request in History, as does its number in an answer, such as **#12**, and
 *Changed Scope* opens Scope.
 

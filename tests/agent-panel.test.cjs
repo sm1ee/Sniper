@@ -521,6 +521,33 @@ test("Enter sends, and Shift+Enter and a composition do not", async () => {
   assert.equal(text.value, "");
 });
 
+test("the arrows bring back what the person wrote, until it is edited", () => {
+  const f = fixture(), text = f.get("agentText");
+  const press = (key, more) => { const { prevented } = text.fire("keydown", { key, ...more }); return [text.value, !!prevented]; };
+  assert.deepEqual(press("ArrowUp"), ["", false], "nothing was written yet");
+  f.say([{ id: 1, kind: "you", text: "One" }, { id: 2, kind: "agent", text: "Hi" }, { id: 3, kind: "you", text: "Two\nlines" }], { unread: [{ text: "Three" }] });
+  assert.deepEqual(press("ArrowDown"), ["", false]);
+  for (const more of [{ isComposing: true }, { keyCode: 229 }, { metaKey: true }, { shiftKey: true }]) {
+    assert.deepEqual(press("ArrowUp", more), ["", false]);
+  }
+  assert.deepEqual(press("ArrowUp"), ["Three", true]);
+  assert.equal(f.get("agentSend").title, "Send");
+  assert.deepEqual(press("ArrowUp"), ["Two\nlines", true]);
+  assert.deepEqual(press("ArrowUp"), ["One", true]);
+  assert.deepEqual(press("ArrowUp"), ["One", true], "the first one stays");
+  assert.deepEqual(press("ArrowDown"), ["Two\nlines", true]);
+  text.value = "Two\nother lines";
+  assert.deepEqual(press("ArrowUp"), ["Two\nother lines", false], "the arrows are the field's again");
+  text.value = "";
+  assert.deepEqual(press("ArrowUp"), ["Three", true]);
+  assert.deepEqual(press("ArrowDown"), ["", true]);
+
+  f.say([card()]);
+  assert.deepEqual(press("ArrowUp"), ["", false], "not while a card waits");
+  f.controller.show("s2");
+  assert.deepEqual(press("ArrowUp"), ["", false], "and not from another session");
+});
+
 test("a message that is refused stays in its field", async () => {
   const f = fixture({ refuse: { "/api/agent/message": "The agent is still working." } });
   f.get("agentText").value = "Hello";
