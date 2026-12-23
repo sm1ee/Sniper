@@ -29432,7 +29432,7 @@ function packetRequestForAction(message) {
 
 function packetRequestText(request) {
   const head = `${request.method} ${request.path} ${request.http_version}\n${request.headers.map(header => `${header.name}: ${header.value}`).join("\n")}`;
-  return `${head}\n\n${request.body}`;
+  return request.body ? `${head}\n\n${request.body}` : head;
 }
 
 function packetActionReason(target, action) {
@@ -35731,7 +35731,9 @@ function requestToFetch(parsed) {
     opts.push(`  headers: {\n${hLines}\n  }`);
   }
   if (parsed.bodyProvided || parsed.body.length > 0) {
-    opts.push(`  body: ${JSON.stringify(parsed.body)}`);
+    // A browser gives a string a Content-Type of its own, and bytes none.
+    const typed = headerObj.some((h) => headerNameEquals(h, "content-type"));
+    opts.push(`  body: ${typed ? js(parsed.body) : `new TextEncoder().encode(${js(parsed.body)})`}`);
   }
   if (!opts.length) return `fetch(${js(parsed.url)})\n  .then(res => res.text())\n  .then(console.log);`;
   return `fetch(${js(parsed.url)}, {\n${opts.join(",\n")}\n})\n  .then(res => res.text())\n  .then(console.log);`;
@@ -35762,6 +35764,11 @@ function requestFormatExportBlockedReason(parsed, format) {
   if (parsed.requestTarget) {
     return `${label} cannot send the request target ${parsed.requestTarget}. Use cURL export instead.`;
   }
+  // They take dot segments out of the path, and a browser and .NET read \ as /.
+  const path = (rawPathFromUrlString(parsed.url) || "").split("?", 1)[0];
+  if (/\/(?:\.|%2e){1,2}(?=\/|$)/i.test(path) || (format !== "python" && path.includes("\\"))) {
+    return `${label} cannot send this path as it is. Use cURL export instead.`;
+  }
   // These APIs use header maps or combine field values. Neither can preserve
   // arbitrary repeated fields, and comma-joining changes some header semantics.
   const names = new Set();
@@ -35791,7 +35798,9 @@ function requestToPowerShell(parsed) {
     parts.push(`-Headers @{${hLines}}`);
   }
   if (parsed.bodyProvided || parsed.body.length > 0) {
-    parts.push(`-Body '${esc(parsed.body)}'`);
+    // Windows PowerShell sends a string as Latin-1.
+    const text = `'${esc(parsed.body)}'`;
+    parts.push(`-Body ${/[^\x00-\x7f]/.test(parsed.body) ? `([Text.Encoding]::UTF8.GetBytes(${text}))` : text}`);
   }
   return parts.join(" `\n  ");
 }
@@ -35815,6 +35824,10 @@ function requestToCurl(parsed) {
     parts.push(`-H ${shellQuote(h.value ? `${h.name}: ${h.value}` : `${h.name};`)}`);
   }
   if (parsed.bodyProvided || parsed.body.length > 0) {
+    // cURL adds a form's Content-Type to a body that has none.
+    if (!normalizedHeaders(parsed.headers).some((h) => headerNameEquals(h, "content-type"))) {
+      parts.push("-H 'Content-Type:'");
+    }
     parts.push(`--data-raw ${shellQuote(parsed.body)}`);
   }
   parts.push(shellQuote(parsed.url));

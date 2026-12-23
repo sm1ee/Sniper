@@ -1,0 +1,53 @@
+// A copied command sends the request it was copied from, or says that it cannot.
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
+
+const c = loadFunctions([
+  "parseRequestForExport", "parseHeaderLineForExport", "exportHeaderValue", "exportableHeaderCandidates",
+  "requestFormatExportBlockedReason", "fetchExportBlockedReason", "requestToCurl", "requestToPython", "requestToFetch",
+  "requestToPowerShell", "exportableHeaders", "exportableHeadersForUrl", "isHttpPseudoHeaderName", "hostHeaderDiffersFromUrl",
+  "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority", "curlHttpVersionFlag", "urlNeedsPathAsIs",
+  "rawPathFromUrlString", "shellQuote", "normalizedHeaders", "headerNameEquals", "normalizeReplayHttpVersion",
+  "buildUrlFromTarget", "normalizeRepeaterTargetInput", "authorityToTargetState", "stripIpv6Brackets", "normalizePortValue",
+  "defaultHttpPortForScheme", "isDefaultPortForScheme", "joinAuthority", "packetRequestText",
+], { URL, TextEncoder });
+const parse = (text) => c.parseRequestForExport(text, "https", "example.com", "");
+const get = (path) => parse(`GET ${path} HTTP/1.1\nHost: example.com`);
+
+test("a path that Python, fetch and PowerShell would change is left to cURL", () => {
+  for (const [format, label] of [["python", "Python"], ["fetch", "Fetch"], ["powershell", "PowerShell"]]) {
+    for (const path of ["/a/../b", "/a/%2e%2e/b", "/./b?x=1"]) {
+      assert.equal(c.requestFormatExportBlockedReason(get(path), format),
+        `${label} cannot send this path as it is. Use cURL export instead.`, `${format} ${path}`);
+    }
+    assert.equal(c.requestFormatExportBlockedReason(get("/a/b?next=/%2e%2e/c"), format), "");
+  }
+  // A browser and .NET read \ as /.
+  assert.equal(c.requestFormatExportBlockedReason(get("/a\\b"), "python"), "");
+  assert.match(c.requestFormatExportBlockedReason(get("/a\\b"), "fetch"), /as it is/);
+  assert.match(c.requestFormatExportBlockedReason(get("/a\\b"), "powershell"), /as it is/);
+  assert.equal(c.requestFormatExportBlockedReason(get("/a?x=\\b"), "fetch"), "");
+});
+
+test("a body without a Content-Type is sent without one", () => {
+  const plain = parse("POST /x HTTP/1.1\nHost: example.com\n\na=1");
+  assert.match(c.requestToCurl(plain), /-H 'Content-Type:' \\\n/);
+  assert.match(c.requestToFetch(plain), /body: new TextEncoder\(\)\.encode\("a=1"\)/);
+  const typed = parse("POST /x HTTP/1.1\nHost: example.com\ncontent-type: text/plain\n\na=1");
+  assert.doesNotMatch(c.requestToCurl(typed), /'Content-Type:'/);
+  assert.match(c.requestToFetch(typed), /body: "a=1"/);
+  assert.doesNotMatch(c.requestToCurl(get("/x")), /Content-Type/);
+});
+
+test("PowerShell sends text beyond ASCII as UTF-8", () => {
+  const body = (text) => c.requestToPowerShell(parse(`POST /x HTTP/1.1\nHost: example.com\nContent-Type: text/plain\n\n${text}`));
+  assert.match(body("한글 '1'"), /-Body \(\[Text\.Encoding\]::UTF8\.GetBytes\('한글 ''1'''\)\)$/);
+  assert.match(body("plain"), /-Body 'plain'$/);
+});
+
+test("a packet of the Map without a body is copied without one", () => {
+  const request = { method: "GET", path: "/x", http_version: "HTTP/1.1", headers: [{ name: "Host", value: "example.com" }] };
+  assert.equal(parse(c.packetRequestText({ ...request, body: "" })).bodyProvided, false);
+  assert.equal(parse(c.packetRequestText({ ...request, body: "a=1" })).body, "a=1");
+});
