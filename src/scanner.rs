@@ -887,7 +887,7 @@ fn is_base64_char(b: u8) -> bool {
 /// it is the target's. One record in twenty of thirteen sessions of real use
 /// was such an answer, read as a server with an internal address, a key and no
 /// cache policy.
-pub(crate) fn response_is_snipers_own(record: &TransactionRecord) -> bool {
+pub fn response_is_snipers_own(record: &TransactionRecord) -> bool {
     let Some(response) = &record.response else {
         return false;
     };

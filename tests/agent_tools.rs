@@ -619,6 +619,113 @@ async fn a_short_sign_in_value_is_hidden_by_the_name_of_its_header() {
     assert!(read.is_empty(), "{read:#?}");
 }
 
+// A changed answer read as the shop's, so the agent could report what the shop
+// never said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_is_told_what_sniper_did_to_a_request() {
+    let fixture = Fixture::start().await;
+    let session = fixture.state.session().await;
+    let rule = |scope: &str, target: &str, search: &str, replace: &str| -> MatchReplaceRule {
+        serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "enabled": true, "description": format!("Swap the {target}"),
+            "scope": scope, "target": target, "search": search, "replace": replace,
+            "regex": false, "case_sensitive": true,
+        }))
+        .unwrap()
+    };
+    let rules = vec![
+        rule("response", "body", "alice", "administrator"),
+        rule("request", "path", "/orders/2", "/orders/1"),
+    ];
+    session.match_replace.replace_all(rules).await;
+    fixture.capture("/me").await;
+    // What the proxy keeps of a request that Intercept dropped, and of an
+    // answer that ended early.
+    for (status, body, note) in [
+        (
+            403,
+            "Request dropped in intercept.",
+            "Request dropped in intercept.",
+        ),
+        (
+            200,
+            "only this",
+            "Failed to read upstream response body: error decoding response body",
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+        let message =
+            |body: &str| MessageRecord::from_headers_and_body(&headers, body.as_bytes(), 1024);
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            "/me".into(),
+            Some(status),
+            1,
+            message(""),
+            Some(message(body)),
+            vec![note.into()],
+            None,
+            None,
+        );
+        session.store.insert(record).await;
+    }
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let (tools, _messages) = fixture.agent();
+    let read = |number: u64| {
+        let tools = tools.clone();
+        async move {
+            let request = json!({ "request": number });
+            tools.call("request_read", request).await.unwrap()
+        }
+    };
+
+    let changed = read(1).await;
+    for part in [
+        "Match and replace applied response rule: Swap the body",
+        "Sniper changed this response",
+        r#"{"user":"alice","#,
+        r#"{"user":"administrator","#,
+    ] {
+        assert!(changed.contains(part), "{part} in {changed}");
+    }
+    assert!(!changed.contains("changed this request"), "{changed}");
+    assert_hidden("the original", &changed);
+    let dropped = read(2).await;
+    assert!(dropped.contains("Sniper wrote this response"), "{dropped}");
+    let ended = read(3).await;
+    assert!(ended.contains("Failed to read upstream"), "{ended}");
+    assert!(!ended.contains("Sniper wrote this response"), "{ended}");
+
+    let rows = tools.call("history_search", json!({})).await.unwrap();
+    let row = |number: u64| {
+        let begins = format!("#{number} ");
+        let row = rows.lines().find(|line| line.starts_with(&begins));
+        row.unwrap_or_else(|| panic!("{rows}")).to_string()
+    };
+    assert!(row(1).contains(" B, changed by Sniper"), "{rows}");
+    assert!(row(2).ends_with("29 B, note: Request dropped in intercept."));
+    assert!(!row(3).contains("changed"), "{rows}");
+
+    let url = format!("http://{}/orders/2", fixture.shop);
+    let open = json!({ "label": "Order", "url": url });
+    tools.call("replay_open", open).await.unwrap();
+    let sent = tools.call("replay_send", json!({ "tab": 1 })).await;
+    let sent = sent.unwrap();
+    for part in [
+        "Sniper changed this request",
+        "- GET /orders/2 HTTP/1.1",
+        "+ GET /orders/1 HTTP/1.1",
+        "Swap the path",
+        "order 1",
+    ] {
+        assert!(sent.contains(part), "{part} in {sent}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
     let fixture = Fixture::start().await;

@@ -170,7 +170,8 @@ fn tool_list() -> Vec<Value> {
         tool(
             "request_read",
             true,
-            "One captured request with its response, or the request in a Replay tab. A long body comes in parts. \
+            "One captured request with its response and what Sniper changed in them, or the request in a Replay tab. \
+             A long body comes in parts. \
              The values of cookies and sign-in headers are hidden and numbered: the same number is the same value.",
             json!({
                 "request": number("Its number in History."),
@@ -707,11 +708,12 @@ impl Tools {
         let response = self.response_text(&record, 0).await?;
         Ok(match (from_request, from_response) {
             (None, None) => format!(
-                "#{number} {}://{}, {}, {} ms\n\nRequest\n{whole}\n\n{response}",
+                "#{number} {}://{}, {}, {} ms\n{}\nRequest\n{whole}\n\n{response}",
                 record.scheme,
                 record.host,
                 record.started_at.format("%Y-%m-%d %H:%M:%S UTC"),
                 record.duration_ms,
+                self.done_text(&record).await?,
             ),
             (Some(from), _) => format!(
                 "#{number} request body\n\n{}",
@@ -762,9 +764,78 @@ impl Tools {
         Ok(format!("{text}\n{body}"))
     }
 
+    /// What Sniper did to a request and its answer. Without it a row reads as
+    /// what the client sent and the site answered.
+    async fn done_text(&self, record: &TransactionRecord) -> Result<String> {
+        let mut text = String::new();
+        if !record.notes.is_empty() {
+            let notes: Vec<_> = record.notes.iter().map(|note| header_line(note)).collect();
+            text += &format!("Sniper's notes: {}\n", cut(&notes.join(" / "), 1_000));
+        }
+        if sniper::scanner::response_is_snipers_own(record) {
+            text += "Sniper wrote this response itself, not the site.\n";
+        }
+        let request = (record.original_request.as_ref(), Some(&record.request));
+        let response = (record.original_response.as_ref(), record.response.as_ref());
+        for (side, (was, is)) in [("request", request), ("response", response)] {
+            let (Some(was), Some(is)) = (was, is) else {
+                continue;
+            };
+            let head = |line: String, message: &sniper::model::MessageRecord| {
+                let headers = message
+                    .headers
+                    .iter()
+                    .map(|header| self.header_text(header));
+                [line + "\n"].into_iter().chain(headers).collect::<Vec<_>>()
+            };
+            let line = |method: &str, path: &str| format!("{method} {path} HTTP/1.1");
+            let status = |status: Option<u16>| format!("Response {}", status.unwrap_or_default());
+            let (had, has) = match side {
+                "request" => (
+                    line(
+                        record.original_method.as_ref().unwrap_or(&record.method),
+                        record.original_path.as_ref().unwrap_or(&record.path),
+                    ),
+                    line(&record.method, &record.path),
+                ),
+                _ => (
+                    status(record.original_status.or(record.status)),
+                    status(record.status),
+                ),
+            };
+            let (had, has) = (head(had, was), head(has, is));
+            text += &format!("Sniper changed this {side}. What it was (-) and is now (+):\n");
+            for line in had.iter().filter(|line| !has.contains(line)) {
+                text += &format!("- {line}");
+            }
+            for line in has.iter().filter(|line| !had.contains(line)) {
+                text += &format!("+ {line}");
+            }
+            if was.body_preview == is.body_preview && was.body_encoding == is.body_encoding {
+                continue;
+            }
+            let binary = |message: &sniper::model::MessageRecord| {
+                message.body_encoding == BodyEncoding::Base64
+            };
+            let part = match was.body_preview.is_empty() || binary(was) || binary(is) {
+                true => {
+                    self.body_text(&was.body_preview, &was.body_encoding, 0, "")
+                        .await?
+                }
+                // Before they are cut: a value can lie across the end.
+                false => part_that_differs(
+                    &self.hide(&was.body_preview).await?,
+                    &self.hide(&is.body_preview).await?,
+                ),
+            };
+            text += &format!("Where the body differs, it was:\n{part}\n");
+        }
+        Ok(text)
+    }
+
     async fn response_text(&self, record: &TransactionRecord, from: usize) -> Result<String> {
         let Some(response) = &record.response else {
-            return Ok(format!("No response. {}", record.notes.join(" ")));
+            return Ok("No response.".to_string());
         };
         let status = record.status.unwrap_or_default();
         let mut text = format!("Response {status}\n");
@@ -1144,6 +1215,7 @@ impl Tools {
                 self.request_text(&going.request, 0).await?
             );
         }
+        answer += &format!("{}\n", self.done_text(&record).await?);
         Ok(answer + &self.response_text(&record, 0).await?)
     }
 
@@ -1204,8 +1276,10 @@ fn page_rows(page: HistoryListResponse) -> Vec<TransactionSummary> {
 fn row_text(row: &TransactionSummary) -> String {
     let status = row.status.map(|status| status.to_string());
     let mime = row.content_type.as_deref().unwrap_or("-");
+    // The preview is of the person's own note where there is one.
+    let note = row.note_preview.as_ref().filter(|_| !row.has_user_note);
     format!(
-        "#{} {} {}://{}{} {} {} {} B\n",
+        "#{} {} {}://{}{} {} {} {} B{}{}\n",
         row.sequence,
         row.method,
         row.scheme,
@@ -1213,8 +1287,46 @@ fn row_text(row: &TransactionSummary) -> String {
         cut(&row.path, 300),
         status.as_deref().unwrap_or("no response"),
         mime.split(';').next().unwrap_or(mime),
-        row.response_bytes
+        row.response_bytes,
+        match row.has_match_replace {
+            true => ", changed by Sniper",
+            false => "",
+        },
+        note.map_or(String::new(), |note| format!(
+            ", note: {}",
+            cut(&header_line(note), 120)
+        ))
     )
+}
+
+/// The part of a text that another one does not have, with some of what is
+/// around it.
+fn part_that_differs(was: &str, is: &str) -> String {
+    const AROUND: usize = 200;
+    const LONGEST: usize = 4_000;
+    let (was, is): (Vec<_>, Vec<_>) = (was.chars().collect(), is.chars().collect());
+    let same = was.iter().zip(&is).take_while(|(a, b)| a == b).count();
+    let rest = was.len().min(is.len()) - same;
+    let ends = was.iter().rev().zip(is.iter().rev()).take(rest);
+    let ends = ends.take_while(|(a, b)| a == b).count();
+    let from = same.saturating_sub(AROUND);
+    let to = (was.len() - ends + AROUND).min(was.len());
+    let to = to.min(from + LONGEST);
+    let mark = |is_cut: bool| is_cut.then_some(CUT).map_or(String::new(), String::from);
+    let part: String = was[from..to].iter().collect();
+    format!("{}{part}{}", mark(from > 0), mark(to < was.len()))
+}
+
+/// A line with what signs in hidden, if it is a header. The value can be cut,
+/// so it has no number.
+fn header_line(line: &str) -> String {
+    match line.split_once(':') {
+        Some((name, value)) => {
+            let shown = mask(name, value, &|_| format!("{HIDDEN}]"));
+            format!("{name}: {shown}")
+        }
+        None => line.to_string(),
+    }
 }
 
 /// The words around a hit in headers, with what signs in hidden by the name of
@@ -1228,14 +1340,7 @@ fn around_in_headers(place: &Value) -> String {
         Some(end) if end < AROUND => end + 1,
         _ => return String::new(),
     };
-    let lines = text[from..].lines().map(|line| match line.split_once(':') {
-        Some((name, value)) => {
-            // The value can be cut, so it has no number.
-            let shown = mask(name, value, &|_| format!("{HIDDEN}]"));
-            format!("{name}: {shown}")
-        }
-        None => line.to_string(),
-    });
+    let lines = text[from..].lines().map(header_line);
     lines.collect::<Vec<_>>().join("\n")
 }
 
@@ -1628,6 +1733,18 @@ mod tests {
         let none = json!({ "complete": false, "transactions": [], "stopped_by": "byte_budget",
             "records_scanned": 1, "records_considered": 9 });
         assert!(matches_text(&none, 3).ends_with("`method` or `mime`.\n"));
+    }
+
+    #[test]
+    fn the_part_of_a_body_that_was_changed_is_shown_wherever_it_is() {
+        let long = |name: &str| format!("{}{name}{}", "a".repeat(20_000), "b".repeat(20_000));
+        let part = part_that_differs(&long("Alice"), &long("Bob"));
+        let (before, after) = ("a".repeat(200), "b".repeat(200));
+        assert_eq!(part, format!("{CUT}{before}Alice{after}{CUT}"));
+        assert_eq!(part_that_differs("aa", "aaa"), "aa");
+        assert_eq!(part_that_differs("aXa", "a"), "aXa");
+        let other = part_that_differs(&"a".repeat(9_000), "none");
+        assert_eq!(other.chars().count(), 4_001);
     }
 
     #[test]
