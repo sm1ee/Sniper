@@ -1335,6 +1335,13 @@ test("a message that waits holds back no other session", async () => {
   assert.equal(f.get("agentText").value, "");
 });
 
+test("the arrow up goes past a message that was sent without words", () => {
+  const f = fixture(), text = f.get("agentText");
+  f.say([["First"], ["", ["p1"]], ["Third"]].map(([text, pictures], id) => ({ id, kind: "you", text, pictures })));
+  const press = (key) => { text.fire("keydown", { key }); return text.value; };
+  assert.deepEqual(["ArrowUp", "ArrowUp", "ArrowUp", "ArrowDown", "ArrowDown"].map(press), ["Third", "First", "First", "Third", ""]);
+});
+
 test("a message without words says which language the person has", async () => {
   const f = fixture();
   f.app.language = "ko-KR";

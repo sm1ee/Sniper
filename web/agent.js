@@ -791,7 +791,7 @@
     // person has changed it: the arrows move in the text then.
     function recall(step) {
       const said = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you");
-      const texts = [...said, ...unread].map((message) => message.text);
+      const texts = [...said, ...unread].map((message) => message.text).filter(Boolean);
       if (!text.value) back = 0;
       else if (!back || text.value !== texts[texts.length - back]) return false;
       const to = Math.min(back + step, texts.length);
