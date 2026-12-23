@@ -26489,6 +26489,8 @@ async function followRedirect() {
       part.includes("=") ? part.slice(part.indexOf("=") + 1).trim() : "",
     ]));
     const domain = (attributes.get("domain") || "").replace(/^\./, "").toLowerCase();
+    // No browser takes one for all of com. shortcut: co.kr and the like need the public suffix list.
+    if (domain && !domain.includes(".") && domain !== currentUrl.hostname) continue;
     const inDomain = ({ hostname }) => hostname === domain || hostname.endsWith(`.${domain}`);
     if (domain ? !inDomain(currentUrl) || !inDomain(redirectUrl) : !sameHost) continue;
     const path = attributes.get("path")?.startsWith("/")

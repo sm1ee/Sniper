@@ -94,3 +94,9 @@ test("an Expires that is no date does not remove a cookie", async () => {
   }
   assert.equal(await cookieTo(SHOP, "/show", ["base=x; Expires=Thu, 01-Jan-1970 00:00:01 GMT"]), undefined);
 });
+
+test("a cookie for a whole top level goes nowhere", async () => {
+  assert.equal(await cookieTo("https://shop.example.com/", "https://www.example.com/", ["sid=1; Domain=com"]), undefined);
+  assert.equal(await cookieTo("https://shop.example.com/", "/show", ["sid=1; Domain=com"]), "base=1");
+  assert.equal(await cookieTo("http://localhost/", "/show", ["sid=1; Domain=localhost"]), "base=1; sid=1");
+});
