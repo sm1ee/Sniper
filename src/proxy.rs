@@ -591,15 +591,16 @@ async fn serve_listener(
     }
 }
 
-/// hyper answers a request it cannot read with an empty 400 and gives it to
-/// nobody, so History has no row of it. This is the one place that says why.
+/// hyper answers a request it cannot read with an empty 400, 414 or 431, or not
+/// at all, and gives it to nobody, so History has no row of it. This is the one
+/// place that says why.
 /// The error's text names the part that is wrong and quotes nothing.
 async fn log_unread_request(session: &SessionContext, error: &hyper::Error) {
     if !error.is_parse() {
         return;
     }
-    let mut message = format!("Sniper answered 400 and sent nothing: {error}.");
-    if message.contains("URI") {
+    let mut message = format!("Sniper could not read it and sent nothing on: {error}.");
+    if message.contains("URI") && !error.is_parse_too_large() {
         message += " In a URL, write < > \" ` as %3C %3E %22 %60.";
     }
     session
