@@ -94,7 +94,7 @@ function clearHistoryAction(f, { success = true, confirm = true, beforeResponse 
     showConfirmDialog(_message, callback) { if (confirm) pending = callback(); }, withButtonProgress(_button, callback) { return callback(); },
     sessionWritePath: path => path, fetch: async () => { beforeResponse(); return { ok: success, json: async () => ({ removed: 2 }) }; },
     requireOkResponse: async result => { if (!result.ok) throw new Error('synthetic failure'); },
-    clearHttpHistorySelectionPreview() {}, scheduleRefresh() {}, showToast() {},
+    clearHttpHistorySelectionPreview() {}, scheduleRefresh() {}, showToast() {}, selectedFindingId: null,
   });
   vm.runInContext(appSource.slice(start, end), context);
   button.dispatch('click', { currentTarget: button });

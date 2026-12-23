@@ -1703,6 +1703,7 @@ function bindEvents() {
             clearHttpHistorySelectionPreview();
             state.selectedId = null;
             state.selectedRecord = null;
+            if (selectedFindingId) loadFindingDetail(selectedFindingId);
             scheduleRefresh({ resetScroll: true });
             showToast(`Cleared ${result.removed} captured request${result.removed === 1 ? "" : "s"}.`, "info");
           } catch (error) {
@@ -13841,6 +13842,7 @@ async function loadFindingDetail(id) {
     try {
       const tRes = await fetch(transactionPath(finding.record_id, sessionId));
       if (!isCurrent()) return;
+      if (tRes.status === 404) state._clearedFindingId = finding.id;
       if (tRes.ok) {
         record = await tRes.json();
         if (!isCurrent()) return;
@@ -13858,7 +13860,9 @@ async function loadFindingDetail(id) {
 
 function showFindingDetail(finding, record) {
   if (!els.findingsDetailPanel) return;
-  setFindingDetailActionsEnabled(Boolean(finding.record_id));
+  // A finding outlives its request, but Jump, Replay and Fuzzer need it.
+  const cleared = state._clearedFindingId === finding.id;
+  setFindingDetailActionsEnabled(Boolean(finding.record_id) && !cleared);
   openFindingDetailPane();
 
   // Header info
@@ -13870,8 +13874,9 @@ function showFindingDetail(finding, record) {
   // Description + evidence
   renderFindingDescription(finding);
 
-  // Jump button — store record_id
-  els.findingsDetailJump.dataset.recordId = finding.record_id;
+  // Jump button — store record_id, which the keys and the panes' menu read too
+  if (cleared) delete els.findingsDetailJump.dataset.recordId;
+  else els.findingsDetailJump.dataset.recordId = finding.record_id;
 
   // Render request/response with highlight
   const evidence = finding.evidence || "";
@@ -13914,16 +13919,18 @@ function showFindingDetail(finding, record) {
     renderFindingDescription(finding, fallbackLocation);
     scrollFindingLocationIntoView(finding.location || fallbackLocation);
   } else {
+    const reqNote = cleared ? "The request was cleared from History." : "Transaction not available.";
+    const resNote = cleared ? "" : reqNote;
     if (els.findingsReqCM) {
-      updateCodePaneCM("findingsReq", els.findingsReqCM, "Transaction not available.", { mode: "http" });
+      updateCodePaneCM("findingsReq", els.findingsReqCM, reqNote, { mode: "http" });
     } else if (els.findingsReqView) {
-      els.findingsReqView.innerHTML = '<span class="code-line code-line-empty">Transaction not available.</span>';
+      els.findingsReqView.innerHTML = `<span class="code-line code-line-empty">${reqNote}</span>`;
       if (els.findingsReqLines) els.findingsReqLines.textContent = "";
     }
     if (els.findingsResCM) {
-      updateCodePaneCM("findingsRes", els.findingsResCM, "Transaction not available.", { mode: "http" });
+      updateCodePaneCM("findingsRes", els.findingsResCM, resNote, { mode: "http" });
     } else if (els.findingsResView) {
-      els.findingsResView.innerHTML = '<span class="code-line code-line-empty">Transaction not available.</span>';
+      els.findingsResView.innerHTML = `<span class="code-line code-line-empty">${resNote}</span>`;
       if (els.findingsResLines) els.findingsResLines.textContent = "";
     }
     resetFindingsSearchUi({ lineCount: 1 });
@@ -15125,6 +15132,8 @@ function bindFindingsEvents() {
       const row = event.target.closest("tr[data-finding-id]");
       if (!row || event.target.closest(".findings-count")) return;
       const recordId = row.dataset.recordId;
+      // The first click has shown it: its request was cleared.
+      if (state._clearedFindingId === row.dataset.findingId) return;
       if (recordId) jumpToTransaction(recordId);
     });
   }

@@ -173,6 +173,29 @@ for (const transaction of ["available", "non-OK", "fetch rejection", "JSON rejec
   });
 }
 
+// The buttons of a finding whose request was cleared stayed on: Jump opened an
+// empty list and said nothing.
+test("a finding whose request was cleared says so once and offers nothing that needs it", async () => {
+  const f = fixture(), jumps = [];
+  f.context.jumpToTransaction = id => jumps.push(id);
+  const start = appSource.indexOf('    els.findingsBody.addEventListener("dblclick"');
+  vm.runInContext(appSource.slice(start, appSource.indexOf("    });\n", start) + 8), f.context);
+  const twice = id => f.els.findingsBody.listeners.dblclick({ target: { closest: selector => selector === "tr[data-finding-id]"
+    ? f.rows.find(row => row.dataset.findingId === id) : null } });
+  const reading = f.click();
+  f.requests[0].resolve(f.response(f.finding("a"))); await tick();
+  f.requests[1].resolve({ ok: false, status: 404 }); await reading;
+  assert.equal(f.els.findingsDetailTitle.textContent, "a", "the finding stays");
+  assert.equal(f.els.findingsDetailJump.disabled, true);
+  assert.equal(f.els.findingsDetailJump.dataset.recordId, undefined, "the shortcuts and the pane's menu read it");
+  assert.match(f.els.findingsReqView.innerHTML, /The request was cleared from History\./);
+  assert.doesNotMatch(f.els.findingsResView.innerHTML, /\w+\./);
+  twice("a"); assert.deepEqual(jumps, []);
+  twice("b"); assert.deepEqual(jumps, ["saved-b"]);
+  f.click("b"); await f.finishLatest("b");
+  assert.equal(f.els.findingsDetailJump.disabled, false);
+});
+
 for (const outcome of ["non-OK", "fetch rejection", "JSON rejection"]) {
   test(`actual row click keeps current finding ${outcome} failure behavior`, async () => {
     const f = fixture(); f.click(); await f.finishLatest("initial");

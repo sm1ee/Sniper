@@ -79,7 +79,7 @@ for (const useCodeMirror of [false, true]) {
       findingsReqCM: useCodeMirror ? element() : null, findingsResCM: useCodeMirror ? element() : null,
     };
     const rendered = [];
-    const view = loadFunctions([...functions, "showFindingDetail"], { atob,
+    const view = loadFunctions([...functions, "showFindingDetail"], { atob, state: {},
       els, setFindingDetailActionsEnabled: noop, severityClass: () => "info", severityLabel: () => "Info",
       renderFindingDescription: noop, fallbackFindingLocationFromPaneResults: noop, scrollFindingLocationIntoView: noop,
       updateFindingsCodePaneCM(key, container, text) { rendered.push(text); },
