@@ -1452,8 +1452,12 @@ mod tests {
         assert_eq!(session.intercepts.held().await, 0);
         let answer = client.await.unwrap();
         assert!(!String::from_utf8_lossy(&answer).contains("200 OK"));
-        // Nothing was forwarded, so nothing was recorded.
-        assert!(session.store.list(&ListFilters::default()).await.is_empty());
+        // Nothing was forwarded, and the row says so.
+        let rows = session.store.list(&ListFilters::default()).await;
+        assert_eq!(rows.len(), 1);
+        let row = session.store.get(rows[0].id).await.unwrap();
+        assert_eq!((row.path.as_str(), row.status), ("/held", None));
+        assert!(row.notes[0].starts_with("Not sent"), "{:?}", row.notes);
         let _ = std::fs::remove_dir_all(dir);
     }
 

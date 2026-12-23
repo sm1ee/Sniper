@@ -4897,23 +4897,32 @@ async fn forward_http_request(
     let asked = parts.extensions.get::<AskedName>().cloned();
     let editable_request = editable_request_from_parts(&parts, &request_bytes, &absolute_uri);
     let client_request = editable_request.clone();
-    let (intercepted_request, intercept_edited) =
-        match maybe_intercept_request(session.clone(), peer_addr, editable_request, false).await {
-            Err(_) => return cancelled_intercept_response(parts.method.as_str()),
-            Ok(InterceptResolution::Forward { request, edited }) => (request, edited),
-            Ok(InterceptResolution::Drop(request)) => {
-                let dropped = build_dropped_transaction(
-                    state.as_ref(),
-                    request,
-                    started_at,
-                    started,
-                    "Request dropped in intercept.",
-                    Some(request_http_version),
-                );
-                insert_and_persist_quiet(&state, &session, dropped.record, "dropped request").await;
-                return dropped.response;
-            }
-        };
+    let (intercepted_request, intercept_edited) = match maybe_intercept_request(
+        &state,
+        session.clone(),
+        peer_addr,
+        editable_request,
+        false,
+        (started_at, started),
+        Some(request_http_version),
+    )
+    .await
+    {
+        Err(_) => return cancelled_intercept_response(parts.method.as_str()),
+        Ok(InterceptResolution::Forward { request, edited }) => (request, edited),
+        Ok(InterceptResolution::Drop(request)) => {
+            let dropped = build_dropped_transaction(
+                state.as_ref(),
+                request,
+                started_at,
+                started,
+                "Request dropped in intercept.",
+                Some(request_http_version),
+            );
+            insert_and_persist_quiet(&state, &session, dropped.record, "dropped request").await;
+            return dropped.response;
+        }
+    };
     let intercept_original = intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
     let (forwarded_request, notes, match_replace_original, request_color) =
@@ -5160,29 +5169,38 @@ async fn forward_websocket_request(
     let client_request_headers = parts.headers.clone();
     let editable_request = editable_request_from_parts(&parts, &request_bytes, &absolute_uri);
     let client_request = editable_request.clone();
-    let (forwarded_request, ws_intercept_edited) =
-        match maybe_intercept_request(session.clone(), peer_addr, editable_request, true).await {
-            Err(_) => return cancelled_intercept_response(parts.method.as_str()),
-            Ok(InterceptResolution::Forward { request, edited }) => (request, edited),
-            Ok(InterceptResolution::Drop(request)) => {
-                let dropped = build_dropped_transaction(
-                    state.as_ref(),
-                    request,
-                    started_at,
-                    started,
-                    "WebSocket upgrade dropped in intercept.",
-                    Some(request_http_version),
-                );
-                insert_and_persist_quiet(
-                    &state,
-                    &session,
-                    dropped.record,
-                    "dropped websocket upgrade",
-                )
-                .await;
-                return dropped.response;
-            }
-        };
+    let (forwarded_request, ws_intercept_edited) = match maybe_intercept_request(
+        &state,
+        session.clone(),
+        peer_addr,
+        editable_request,
+        true,
+        (started_at, started),
+        Some(request_http_version),
+    )
+    .await
+    {
+        Err(_) => return cancelled_intercept_response(parts.method.as_str()),
+        Ok(InterceptResolution::Forward { request, edited }) => (request, edited),
+        Ok(InterceptResolution::Drop(request)) => {
+            let dropped = build_dropped_transaction(
+                state.as_ref(),
+                request,
+                started_at,
+                started,
+                "WebSocket upgrade dropped in intercept.",
+                Some(request_http_version),
+            );
+            insert_and_persist_quiet(
+                &state,
+                &session,
+                dropped.record,
+                "dropped websocket upgrade",
+            )
+            .await;
+            return dropped.response;
+        }
+    };
     let ws_intercept_original = ws_intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
     let (forwarded_request, request_notes, match_replace_original, request_color) =
@@ -5635,10 +5653,13 @@ async fn forward_websocket_request(
 }
 
 async fn maybe_intercept_request(
+    state: &Arc<AppState>,
     session: Arc<SessionContext>,
     peer_addr: SocketAddr,
     request: EditableRequest,
     is_websocket: bool,
+    (started_at, started): (chrono::DateTime<Utc>, Instant),
+    request_version: Option<Version>,
 ) -> std::result::Result<InterceptResolution, futures_util::future::Aborted> {
     if !session.runtime.intercept_enabled().await {
         return Ok(InterceptResolution::Forward {
@@ -5685,6 +5706,31 @@ async fn maybe_intercept_request(
         )
         .await;
 
+    // Held from here until the operator decides, which can be longer than the
+    // client waits.
+    let mut kept = KeepsUnansweredRequest {
+        state: state.clone(),
+        session: session.clone(),
+        request: Some(UnansweredRequest {
+            started_at,
+            started,
+            method: request.method.clone(),
+            scheme: request.scheme.clone(),
+            host: request.host.clone(),
+            path: normalize_request_path(&request.path),
+            request: MessageRecord::from_headers_and_body(
+                &header_map_from_records(&request.headers),
+                &request.body_bytes(),
+                state.config.body_preview_bytes,
+            ),
+            notes: Vec::new(),
+            original_request: None,
+            request_version,
+            color: None,
+        }),
+        is_proxied: true,
+        note: HELD_REQUEST_CUT_NOTE,
+    };
     let resolution = run_abortable_intercept_wait(
         session.id(),
         session.intercepts.enqueue(InterceptRecord {
@@ -5696,6 +5742,8 @@ async fn maybe_intercept_request(
         }),
     )
     .await;
+    // The wait came back, so its caller decides what is recorded.
+    kept.request = None;
     if resolution.is_err() {
         // Only the cancelled consumer was closed. Keep other live queue entries
         // held even if activation subsequently fails or a different owner is busy.
@@ -5879,6 +5927,9 @@ impl Drop for KeepsHeldAnswerRecord {
 const BODY_RULES_DID_NOT_RUN_NOTE: &str =
     "The response was passed on as it arrived, so rules for the body did not run.";
 
+const HELD_REQUEST_CUT_NOTE: &str =
+    "Not sent: the connection ended while Intercept held this request.";
+
 const CLIENT_LEFT_BEFORE_ANSWER_NOTE: &str =
     "The client's connection ended before the server's answer was read; the request may have reached the server.";
 
@@ -5905,7 +5956,8 @@ struct UnansweredRequest {
 /// is made of an exchange only when the answer is there. A client that gives
 /// up first takes the request's future with its connection: the server had the
 /// request, perhaps acted on it, and History had no row. Cancel in Replay and
-/// a stopped attack drop what they had sent in the same way.
+/// a stopped attack drop what they had sent in the same way. A request that
+/// Intercept holds is kept for as long as it waits there.
 ///
 /// If the wait never comes back, this stores the request alone, with no
 /// status and a note. A forced switch that cuts the tunnel a request came
@@ -5916,6 +5968,8 @@ struct KeepsUnansweredRequest {
     request: Option<UnansweredRequest>,
     /// Whether a client's connection carried it, or Sniper itself sends it.
     is_proxied: bool,
+    /// Says on the row what cut the wait short.
+    note: &'static str,
 }
 
 impl KeepsUnansweredRequest {
@@ -5932,6 +5986,7 @@ impl KeepsUnansweredRequest {
             session: self.session.clone(),
             request: self.request.clone(),
             is_proxied: self.is_proxied,
+            note: self.note,
         }
     }
 }
@@ -5946,12 +6001,7 @@ impl Drop for KeepsUnansweredRequest {
             return;
         }
         let is_proxied = self.is_proxied;
-        let note = if is_proxied {
-            CLIENT_LEFT_BEFORE_ANSWER_NOTE
-        } else {
-            SEND_STOPPED_BEFORE_ANSWER_NOTE
-        };
-        request.notes.push(note.to_string());
+        request.notes.push(self.note.to_string());
         let record = with_auto_color(
             with_record_http_versions(
                 TransactionRecord::http(
@@ -6577,6 +6627,7 @@ async fn execute_streaming_http_exchange(
             color: request_color.clone(),
         }),
         is_proxied: true,
+        note: CLIENT_LEFT_BEFORE_ANSWER_NOTE,
     };
     let mut send_result = build_outbound(client).send().await;
     let sent_again = send_result
@@ -7466,6 +7517,11 @@ async fn execute_http_exchange_with_rules(
             color: request_color,
         }),
         is_proxied,
+        note: if is_proxied {
+            CLIENT_LEFT_BEFORE_ANSWER_NOTE
+        } else {
+            SEND_STOPPED_BEFORE_ANSWER_NOTE
+        },
     });
     let mut send_result = build_outbound(client).send().await;
     // For a proxied request only: Replay and the Fuzzer show what one send did.
@@ -9878,10 +9934,11 @@ pub(crate) async fn end_session_port_work(
     // streamed response of the session came through this port.
     abort_session_port_connections(session_id);
     abort_session_tasks_where(session_id, |reason| {
-        reason == PROXY_WORK_TUNNEL
-            || reason == PROXY_WORK_PASSTHROUGH_TUNNEL
-            || reason == PROXY_WORK_HTTP_REQUEST
+        reason == PROXY_WORK_TUNNEL || reason == PROXY_WORK_PASSTHROUGH_TUNNEL
     });
+    // After the tunnels: a wait cut first comes back to a caller that leaves
+    // the held request out, as a forced switch wants.
+    abort_session_tasks_where(session_id, |reason| reason == PROXY_WORK_HTTP_REQUEST);
     signal_streamed_response_pumps(session_id);
     let relays = close_session_websocket_relays(
         state,
@@ -13417,10 +13474,13 @@ mod tests {
             async move {
                 let (session, _owner) = state.session_with_proxy_owner().await;
                 maybe_intercept_request(
+                    &state,
                     session,
                     "127.0.0.1:1".parse().unwrap(),
                     editable_request("example.com"),
                     false,
+                    (Utc::now(), Instant::now()),
+                    None,
                 )
                 .await
             }
@@ -13469,12 +13529,14 @@ mod tests {
             ("127.0.0.1:5000", "GET example.com/"),
             ("192.0.2.7:5000", "GET example.com/ from 192.0.2.7"),
         ] {
-            let held = tokio::spawn(maybe_intercept_request(
-                session.clone(),
-                peer.parse().unwrap(),
-                editable_request("example.com"),
-                false,
-            ));
+            let held = tokio::spawn({
+                let (state, session) = (state.clone(), session.clone());
+                let (peer, request) = (peer.parse().unwrap(), editable_request("example.com"));
+                let now = (Utc::now(), Instant::now());
+                async move {
+                    maybe_intercept_request(&state, session, peer, request, false, now, None).await
+                }
+            });
             while session.intercepts.list().await.is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -13513,7 +13575,11 @@ mod tests {
                     let request = editable_request("example.com");
                     tokio::spawn(async move {
                         if what == "request" {
-                            let _ = maybe_intercept_request(session, peer, request, false).await;
+                            let now = (Utc::now(), Instant::now());
+                            let _ = maybe_intercept_request(
+                                &state, session, peer, request, false, now, None,
+                            )
+                            .await;
                             return;
                         }
                         let record = TransactionRecord::http(

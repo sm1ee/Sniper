@@ -720,6 +720,62 @@ async fn a_request_whose_client_leaves_while_its_answer_is_held_keeps_its_row() 
     );
 }
 
+// Intercept holds the request itself, and its client gives up before the
+// operator decides. The request never went out, and nothing said that it had
+// come: the queue lost it, and History had no row.
+#[tokio::test]
+async fn a_held_request_whose_client_leaves_keeps_its_row() {
+    let websocket = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for upgrade in ["", websocket] {
+        let origin = origin().await;
+        let (state, proxy) = start_proxy("wire-held-client-left").await;
+        let session = state.session().await;
+        session
+            .runtime
+            .update(RuntimeSettingsUpdate {
+                intercept_enabled: Some(true),
+                intercept_scope_only: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let authority = origin.addr;
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://{authority}/left HTTP/1.1\r\nHost: {authority}\r\nX-Kept: yes\r\n{upgrade}\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        for _ in 0..500 {
+            if session.intercepts.held().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(session.intercepts.held().await, 1);
+
+        drop(client);
+
+        let record = record_for(&state, "/left").await;
+        assert_eq!((record.status, record.response.is_none()), (None, true));
+        assert_eq!(header(&record, "x-kept"), ["yes"]);
+        assert!(
+            record
+                .notes
+                .iter()
+                .any(|note| note.contains("Not sent") && note.contains("Intercept")),
+            "{:?}",
+            record.notes
+        );
+        assert!(origin.seen.lock().unwrap().is_empty());
+        assert_eq!(session.intercepts.held().await, 0);
+    }
+}
+
 /// An origin that takes a request and does not answer it. It says when it
 /// has one.
 async fn silent_origin() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<()>) {
