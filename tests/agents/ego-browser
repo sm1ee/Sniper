@@ -88,6 +88,7 @@ function pageOf(tab) {
       // The scripts of the page would see it.
       if (given !== undefined) calls.push(["evaluate", given]);
       const text = String(run);
+      if (text.includes('"password"')) return state.secrets ?? [];
       if (text.includes("innerText")) return { text: state.shows ?? "", url: tab.url };
       if (text.includes("timeOrigin")) return tab.document;
       if (text.includes("MutationObserver")) return true;
@@ -96,7 +97,15 @@ function pageOf(tab) {
       if (text.includes("activeElement")) return state.focused ?? false;
       throw new Error("not played");
     },
-    snapshot: async ({ scope }) => (await free()) ?? (scope === "full_page" ? (state.snapshot ?? SNAPSHOT) : ""),
+    async snapshot({ scope }) {
+      await free();
+      // The page is left for another one right after.
+      if (state.leaves_for) {
+        lead(state.leaves_for);
+        if (!state.restless) state.leaves_for = null;
+      }
+      return scope === "full_page" ? (state.snapshot ?? SNAPSHOT) : "";
+    },
     async close() {
       const { tabs } = tab.space;
       tabs.splice(tabs.indexOf(tab), 1);

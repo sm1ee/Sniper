@@ -278,7 +278,7 @@ async function run(step) {
       await page.hover(at);
       if (await evaluate(page, over)) return given.in_a_frame;
       // A script can give an element another name, and it keeps its mark.
-      if (said(await snapshot(page), step.target) !== said(given.lines[step.target], step.target))
+      if (said(await textOf(page), step.target) !== said(given.lines[step.target], step.target))
         return given.changed;
       return follow(step, await page.click(at));
     case "type":
@@ -304,9 +304,44 @@ async function run(step) {
   }
 }
 
-async function snapshot(page) {
+// What the password fields of the page hold.
+const secrets = () => {
+  const found = [];
+  const look = (root) => {
+    for (const it of root.querySelectorAll("*")) {
+      if (it.tagName === "INPUT" && it.type === "password" && it.value) found.push(it.value);
+      if (it.shadowRoot) look(it.shadowRoot);
+      if (it.contentDocument) look(it.contentDocument);
+    }
+  };
+  look(document);
+  return found;
+};
+
+// The text of a page without those. A short one is looked for in the lines of
+// fields alone, as a word: elsewhere it is one like any other.
+function without(text, values) {
+  const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const lines = text.split("\n");
+  for (const value of values.sort((a, b) => b.length - a.length)) {
+    const long = value.length > 7;
+    const inside = JSON.stringify(value).slice(1, -1);
+    const any = `(?:${escaped(inside)}|${escaped(value)})`;
+    const form = long ? `"${any}"|${any}` : `"${any}"|(?<!ref=|@|\\w)${any}(?!\\w)`;
+    const told = `(${[...value].length} characters)`;
+    lines.forEach((line, at) => {
+      if (long || /textbox|password/i.test(line))
+        lines[at] = line.replace(new RegExp(form, "g"), told);
+    });
+  }
+  return lines.join("\n");
+}
+
+// The text of a page, which its marks count for from now on.
+async function textOf(page) {
   const text = await ask(page, () => page.snapshot({ scope: "full_page" }));
-  return typeof text === "string" ? text : JSON.stringify(text);
+  const values = await evaluate(page, secrets);
+  return without(typeof text === "string" ? text : JSON.stringify(text), values);
 }
 
 async function read() {
@@ -314,20 +349,21 @@ async function read() {
   if (!tab) return null;
   await quiet();
   const { page } = tab;
-  const document = await documentOf(page);
-  const text = await snapshot(page);
-  return {
-    document,
-    text,
-    url: await page.url(),
-    title: await page.title(),
-    tabs: (await task.tabs()).map((entry) => ({
+  for (let left = 2; left > 0; left--) {
+    const document = await documentOf(page);
+    const text = await textOf(page);
+    const answer = { document, text, url: await page.url(), title: await page.title() };
+    // A page that is on its way elsewhere is read where it arrives.
+    if ((await documentOf(page)) !== document) continue;
+    const tabs = (await task.tabs()).map((entry) => ({
       id: idOf(entry),
       title: entry.title,
       url: entry.url,
       current: entry.targetId === tab.targetId,
-    })),
-  };
+    }));
+    return { ...answer, tabs };
+  }
+  throw new Error("The page keeps changing. Wait, then read it again.");
 }
 
 const why = (error) => String(error?.message ?? error).split("\n")[0].slice(0, 300);

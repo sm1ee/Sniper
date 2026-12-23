@@ -762,6 +762,52 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_page_in_ego_is_given_as_one_and_without_passwords() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        ego.does(&mut drive, &[goto(SHOP)]).await;
+        let next = "https://shop.example.com/next";
+        ego.change(|state| state["leaves_for"] = json!(next));
+        ego.does(&mut drive, &[]).await;
+        assert_eq!(drive.page.as_ref().unwrap().url, next);
+        // The marks are those of the page that it went on to.
+        let outcome = ego.does(&mut drive, &[click(false)]).await;
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        ego.change(|state| {
+            state["leaves_for"] = json!(next);
+            state["restless"] = json!(true);
+        });
+        ego.does(&mut drive, &[]).await;
+        let text = drive.page.clone().unwrap().text;
+        assert!(text.contains("keeps changing"), "{text}");
+
+        ego.change(|state| {
+            state["leaves_for"] = Value::Null;
+            state["secrets"] = json!(["21", "a \"b\" (c)"]);
+            state["snapshot"] = json!(
+                r#"- textbox "Secret" [ref=24]: a "b" (c)
+- textbox [ref=21]: "21"
+- textbox "Code" [value=21] [ref=22]
+- text "Not a \"b\" (c)""#
+            );
+        });
+        ego.does(&mut drive, &[]).await;
+        assert_eq!(
+            drive.page.as_ref().unwrap().text,
+            r#"- textbox "Secret" [ref=24]: (9 characters)
+- textbox [ref=21]: (2 characters)
+- textbox "Code" [value=(2 characters)] [ref=22]
+- text "Not (9 characters)""#
+        );
+        // What stands for it is not taken for a change of the page.
+        let outcome = ego.does(&mut drive, &[click(false)]).await;
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn an_ego_that_is_too_old_or_silent_is_said() {
         let Some(ego) = Ego::new(json!([])) else {
             return;
