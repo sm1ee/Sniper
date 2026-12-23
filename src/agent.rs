@@ -755,6 +755,19 @@ impl Agents {
         })
     }
 
+    /// Which conversation a session has, and how much the person has written in
+    /// it: more than before means that they have answered.
+    pub fn written(&self, session: Uuid) -> (Uuid, usize) {
+        let sessions = self.sessions();
+        sessions.get(&session).map_or_else(Default::default, |it| {
+            let read = it
+                .items
+                .iter()
+                .filter(|item| matches!(item.what, What::You { .. }));
+            (it.id, read.count() + it.unread.len())
+        })
+    }
+
     pub fn set_mode(&self, session: Uuid, mode: Mode) {
         self.change(|sessions, revision| {
             let conversation = sessions

@@ -14,6 +14,10 @@ use uuid::Uuid;
 use super::Outgoing;
 use crate::{
     api::keep_held_destination,
+    browser::{
+        drive::{self, Drive, Found, Page},
+        BrowserKind, Driver,
+    },
     fuzzer::{plan_attack, FuzzerAttackOptions, FuzzerAttackPayload},
     intercept::{InterceptRule, InterceptScope},
     match_replace::MatchReplaceRule,
@@ -131,7 +135,7 @@ impl Destination {
             })
     }
 
-    pub(super) fn url(url: &str) -> Result<Self, String> {
+    pub fn url(url: &str) -> Result<Self, String> {
         let parsed = url::Url::parse(url).map_err(|_| format!("{url} is not a URL"))?;
         let host = parsed
             .host_str()
@@ -141,6 +145,11 @@ impl Destination {
             None => host.to_string(),
         };
         Ok(Self::new(parsed.scheme(), &host, None))
+    }
+
+    /// The origin of it, as `drive::origin` writes one.
+    fn origin(&self) -> String {
+        format!("{}://{}", self.request.scheme, self.request.host)
     }
 
     pub(super) fn outgoing(&self) -> Outgoing {
@@ -195,6 +204,11 @@ impl Act {
     fn sending(mut self, sends: Vec<Destination>) -> Self {
         self.sends = sends;
         self
+    }
+
+    /// The origins that a round in the browser may act on.
+    pub fn origins(&self) -> Vec<String> {
+        self.sends.iter().map(Destination::origin).collect()
     }
 
     /// Whether the person has to let it through where the mode does not.
@@ -815,6 +829,215 @@ async fn of_a_session(
 
 /// The answer to a call no line here is about.
 const NOT_FOR_THE_AGENT: &str = "The agent cannot do this. The person can, in the app.";
+
+/// What a round in the browser does, and the browser for it.
+pub async fn in_the_browser(
+    state: &AppState,
+    session: Uuid,
+    drive: &Drive,
+    steps: &[drive::Step],
+) -> Result<(Act, Found), String> {
+    if drive.with_person == Some(state.agents.written(session)) {
+        return Err(drive::WITH_PERSON.to_string());
+    }
+    let found = drive::find(state, session, drive.browser).await?;
+    let opens = found.control.is_none().then_some(found.kind);
+    Ok((round(steps, drive.page.as_ref(), opens)?, found))
+}
+
+/// The steps of a round in the words of its card. What a target is called comes
+/// from the page the server read last, and not from what the agent says.
+fn round(
+    steps: &[drive::Step],
+    page: Option<&Page>,
+    opens: Option<BrowserKind>,
+) -> Result<Act, String> {
+    use drive::Step;
+
+    let page = page.filter(|_| opens.is_none());
+    if opens.is_some() && !matches!(steps.first(), Some(Step::Goto { .. })) {
+        return Err("No browser is open. Open a page first: begin with goto.".to_string());
+    }
+    // A step that is long leaves the others their place on the card.
+    let longest = LINE.min(DETAIL / steps.len().max(1)) - 1;
+    let mut at = page.and_then(|page| drive::origin(&page.url));
+    let mut sends: Vec<Destination> = Vec::new();
+    let mut site = None;
+    let mut lines = Vec::new();
+    let mut last = (String::new(), String::new());
+    for step in steps {
+        let marked = match step.target() {
+            None => None,
+            Some(target) => Some(page.and_then(|page| page.marked(target)).ok_or(format!(
+                "@{target} is not on the page you read last. Read it again."
+            ))?),
+        };
+        let mut goes = Vec::new();
+        match step {
+            Step::Goto { url } => {
+                at = drive::origin(url);
+                goes.push(url.clone());
+            }
+            Step::Tab { number } => {
+                let tab = page.and_then(|page| page.tab(*number));
+                let tab = tab.ok_or(format!("There is no tab {number} in the last answer."))?;
+                at = drive::origin(&tab.url);
+            }
+            Step::Close => at = None,
+            step if step.acts() => {
+                let here = at.clone().ok_or(
+                    "The page you read last is not one of a site. Read the page, or open one \
+                     with goto.",
+                )?;
+                goes.push(here);
+                if let (Step::Click { .. }, Some(marked)) = (step, &marked) {
+                    goes.extend(marked.leads_to.clone());
+                }
+            }
+            _ => {}
+        }
+        if site.is_none() && !goes.is_empty() {
+            site = at.clone();
+        }
+        for url in goes {
+            let to = Destination::url(&url)?;
+            if !sends.iter().any(|known| known.origin() == to.origin()) {
+                sends.push(to);
+            }
+        }
+        let what = marked.as_ref().map(|marked| match marked.name.as_str() {
+            "" => format!("the {}", marked.role),
+            name => format!("“{}”", cut(name, 80)),
+        });
+        let what = what.unwrap_or_default();
+        let password = marked.as_ref().is_some_and(|marked| marked.password);
+        let words = step_words(step, &what, password, longest.saturating_sub(100));
+        let url = marked.and_then(|marked| marked.leads_to);
+        let url = url.filter(|_| matches!(step, Step::Click { .. }));
+        lines.push(cut(
+            &match url {
+                Some(url) => format!("{} ({url})", words.0),
+                None => words.0.clone(),
+            },
+            longest,
+        ));
+        last = words;
+    }
+
+    let on = site.map_or(String::new(), |site| {
+        let host = site
+            .split_once("://")
+            .map_or(site.as_str(), |(_, host)| host);
+        format!(" on {host}")
+    });
+    // The address itself says where that is.
+    let on_it = match steps {
+        [Step::Goto { .. }] => "",
+        _ => &on,
+    };
+    let done = match steps.len() {
+        1 => format!("{}{on_it}", last.1),
+        steps => format!("{steps} steps{on}"),
+    };
+    if sends.is_empty() {
+        let given = steps.contains(&Step::HandOver);
+        return Ok(Act::free(if given { &done } else { "" }));
+    }
+    let (title, button) = match (opens, steps.len()) {
+        (Some(_), _) => ("Open the browser?".to_string(), "Open"),
+        (None, 1) => (format!("{}{on_it}?", cut(&last.0, 200)), "Do it"),
+        (None, _) => (format!("Do this{on}?"), "Do it"),
+    };
+    // One step that the title says in full needs no line of its own.
+    if opens.is_none() && lines.len() == 1 && title.starts_with(&lines[0]) {
+        lines.clear();
+    }
+    if opens.is_some_and(|kind| kind.driver() == Driver::Cdp) {
+        lines.push(
+            "Programs on this computer can control this browser while it is open.".to_string(),
+        );
+    }
+    let mut act = Act::asks(title, button, done).again("the browser");
+    // Not through `detail`, which would cut the last line.
+    act.detail = lines.join("\n");
+    act.always_asks = opens.is_some();
+    Ok(act.sending(sends))
+}
+
+/// What a step does, and what it did.
+fn step_words(step: &drive::Step, what: &str, password: bool, longest: usize) -> (String, String) {
+    use drive::Step;
+
+    let typed = |text: &str| cut(&text.replace(['\r', '\n'], "⏎"), longest);
+    let ok = |accept: bool| {
+        if accept {
+            ", and OK to what it asks"
+        } else {
+            ""
+        }
+    };
+    let both = |now: String, past: String| (now, past);
+    match step {
+        Step::Goto { url } => both(format!("Open {url}"), format!("Opened {}", cut(url, 200))),
+        Step::Back => both("Go back".to_string(), "Went back".to_string()),
+        Step::Reload => both(
+            "Reload the page".to_string(),
+            "Reloaded the page".to_string(),
+        ),
+        Step::Click { accept, .. } => both(
+            format!("Click {what}{}", ok(*accept)),
+            format!("Clicked {what}"),
+        ),
+        Step::Type { text, .. } => both(
+            match (text.as_str(), password) {
+                ("", _) => format!("Empty {what}"),
+                (text, true) => format!("Type {} characters into {what}", text.chars().count()),
+                (text, false) => format!("Type “{}” into {what}", typed(text)),
+            },
+            format!("Typed into {what}"),
+        ),
+        Step::Select { text, .. } => both(
+            format!("Choose “{}” in {what}", typed(text)),
+            format!("Chose “{}” in {what}", cut(&typed(text), 80)),
+        ),
+        Step::Press {
+            key,
+            target,
+            accept,
+        } => {
+            let into = target.map_or(String::new(), |_| format!(" in {what}"));
+            both(
+                format!("Press {key}{into}{}", ok(*accept)),
+                format!("Pressed {key}{into}"),
+            )
+        }
+        Step::Hover { .. } => both(format!("Point at {what}"), format!("Pointed at {what}")),
+        Step::Scroll { target, up } => {
+            let to = match (target, up) {
+                (Some(_), _) => format!("to {what}"),
+                (None, true) => "up".to_string(),
+                (None, false) => "down".to_string(),
+            };
+            both(format!("Scroll {to}"), format!("Scrolled {to}"))
+        }
+        Step::Wait { text } => match text {
+            Some(text) => both(
+                format!("Wait until it shows “{}”", typed(text)),
+                "Waited".to_string(),
+            ),
+            None => both("Wait".to_string(), "Waited".to_string()),
+        },
+        Step::Tab { number } => both(
+            format!("Go to tab {number}"),
+            format!("Went to tab {number}"),
+        ),
+        Step::Close => both("Close the tab".to_string(), "Closed the tab".to_string()),
+        Step::HandOver => both(
+            "Give you the browser".to_string(),
+            "Gave you the browser".to_string(),
+        ),
+    }
+}
 
 fn held_id(id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(id).map_err(|_| "This is not the id of a held message.".to_string())
@@ -1454,6 +1677,13 @@ pub async fn read_act(
             act.always_asks = true;
             act
         }
+        ("POST", ["browser", "page"]) => {
+            let wanted: drive::Wanted = read(body)?;
+            let steps = drive::steps(wanted.steps)?;
+            let drive = state.drives.of(state, session.id());
+            let drive = drive.lock().await;
+            in_the_browser(state, session.id(), &drive, &steps).await?.0
+        }
         ("POST", ["browser", "preference"]) => plain(
             "Change which browser opens?",
             "Apply",
@@ -1496,4 +1726,170 @@ pub async fn read_act(
     };
     act.risky |= method == Method::DELETE;
     Ok(act)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(steps: Value, page: Option<&Page>, opens: Option<BrowserKind>) -> Result<Act, String> {
+        round(&drive::steps(read(&steps)?)?, page, opens)
+    }
+
+    fn shop() -> Page {
+        Page::made_up(
+            "https://shop.example.com:8443/cart",
+            r#"button "Sign in" @21
+textbox "Name" @22 = ""
+textbox "Password" @23 = (0 characters)
+link "Pay" @24 https://pay.example.com/a?b=1
+button @25"#,
+        )
+    }
+
+    #[test]
+    fn a_card_about_the_browser_says_what_the_steps_do() {
+        let shop = shop();
+        let on = "shop.example.com:8443";
+        for (step, title, detail, done, sends) in [
+            (
+                json!({ "do": "click", "target": "@21" }),
+                format!("Click “Sign in” on {on}?"),
+                "",
+                format!("Clicked “Sign in” on {on}"),
+                vec!["https://shop.example.com:8443"],
+            ),
+            (
+                json!({ "do": "click", "target": "@25", "accept": true }),
+                format!("Click the button, and OK to what it asks on {on}?"),
+                "",
+                format!("Clicked the button on {on}"),
+                vec!["https://shop.example.com:8443"],
+            ),
+            (
+                json!({ "do": "click", "target": "@24" }),
+                format!("Click “Pay” on {on}?"),
+                "Click “Pay” (https://pay.example.com/a?b=1)",
+                format!("Clicked “Pay” on {on}"),
+                vec!["https://shop.example.com:8443", "https://pay.example.com"],
+            ),
+            (
+                json!({ "do": "type", "target": "@22", "text": "Ann\nClick “No”" }),
+                format!("Type “Ann⏎Click “No”” into “Name” on {on}?"),
+                "",
+                format!("Typed into “Name” on {on}"),
+                vec!["https://shop.example.com:8443"],
+            ),
+            (
+                json!({ "do": "type", "target": "@23", "text": "12345678" }),
+                format!("Type 8 characters into “Password” on {on}?"),
+                "",
+                format!("Typed into “Password” on {on}"),
+                vec!["https://shop.example.com:8443"],
+            ),
+            (
+                json!({ "do": "goto", "url": "https://help.example.com/a" }),
+                "Open https://help.example.com/a?".to_string(),
+                "",
+                "Opened https://help.example.com/a".to_string(),
+                vec!["https://help.example.com"],
+            ),
+        ] {
+            let act = card(json!([step]), Some(&shop), None).unwrap();
+            assert_eq!((act.title.as_str(), act.detail.as_str()), (&*title, detail));
+            assert_eq!((act.done.as_str(), act.origins()), (&*done, own(&sends)));
+            assert_eq!((act.button, act.again), ("Do it", Some("the browser")));
+            assert!(!act.always_asks);
+        }
+    }
+
+    fn own(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|text| text.to_string()).collect()
+    }
+
+    #[test]
+    fn a_card_of_several_steps_has_a_line_for_each() {
+        let shop = shop();
+        let steps = json!([
+            { "do": "type", "target": "@22", "text": "Ann" },
+            { "do": "press", "text": "Enter" },
+            { "do": "wait", "text": "Thank you" },
+            { "do": "goto", "url": "https://help.example.com/" },
+            { "do": "reload" },
+        ]);
+        let act = card(steps, Some(&shop), None).unwrap();
+        assert_eq!(act.title, "Do this on shop.example.com:8443?");
+        assert_eq!(
+            act.detail,
+            "Type “Ann” into “Name”\nPress Enter\nWait until it shows “Thank you”\n\
+             Open https://help.example.com/\nReload the page"
+        );
+        assert_eq!(act.done, "5 steps on shop.example.com:8443");
+        let sends = ["https://shop.example.com:8443", "https://help.example.com"];
+        assert_eq!(act.origins(), own(&sends));
+
+        // No step is off the card, however long the others are.
+        let long = json!({ "do": "type", "target": "@22", "text": "a".repeat(5_000) });
+        let mut steps = vec![long; 19];
+        steps.push(json!({ "do": "click", "target": "@21" }));
+        let act = card(json!(steps), Some(&shop), None).unwrap();
+        assert!(act.detail.chars().count() <= DETAIL);
+        assert!(act.detail.ends_with("\nClick “Sign in”"));
+        assert!(act.detail.starts_with(&"Type “aaa"));
+        assert!(act.detail.contains("…” into “Name”\n"));
+    }
+
+    #[test]
+    fn a_browser_is_opened_with_a_card_that_says_what_that_means() {
+        let steps = json!([{ "do": "goto", "url": "https://shop.example.com/a" }]);
+        let act = card(steps.clone(), None, Some(BrowserKind::Chrome)).unwrap();
+        assert_eq!(
+            (act.title.as_str(), act.button),
+            ("Open the browser?", "Open")
+        );
+        assert_eq!(
+            act.detail,
+            "Open https://shop.example.com/a\n\
+             Programs on this computer can control this browser while it is open."
+        );
+        assert_eq!(act.done, "Opened https://shop.example.com/a");
+        assert!(act.always_asks);
+        let act = card(steps, None, Some(BrowserKind::Ego)).unwrap();
+        assert_eq!(act.detail, "Open https://shop.example.com/a");
+
+        // What was read in the browser before it was closed counts no more.
+        let steps = json!([{ "do": "click", "target": "@21" }]);
+        let error = card(steps, Some(&shop()), Some(BrowserKind::Ego)).unwrap_err();
+        assert!(error.contains("begin with goto"), "{error}");
+    }
+
+    #[test]
+    fn a_round_that_makes_the_page_send_nothing_needs_no_card() {
+        let shop = shop();
+        let steps = json!([
+            { "do": "scroll", "text": "down" }, { "do": "scroll", "target": "@24" },
+            { "do": "wait" }, { "do": "close" },
+        ]);
+        let act = card(steps, Some(&shop), None).unwrap();
+        assert!(!act.needs_asking() && act.done.is_empty() && act.origins().is_empty());
+        let act = card(json!([{ "do": "hand_over" }]), Some(&shop), None).unwrap();
+        assert!(!act.needs_asking());
+        assert_eq!(act.done, "Gave you the browser");
+    }
+
+    #[test]
+    fn a_step_on_what_was_not_read_is_refused() {
+        let shop = shop();
+        let click = json!([{ "do": "click", "target": "@7" }]);
+        for page in [Some(&shop), None] {
+            let error = card(click.clone(), page, None).unwrap_err();
+            assert_eq!(error, "@7 is not on the page you read last. Read it again.");
+        }
+        let blank = Page::made_up("about:blank", "button \"a\" @1");
+        let steps = json!([{ "do": "click", "target": "@1" }]);
+        let error = card(steps, Some(&blank), None).unwrap_err();
+        assert!(error.contains("not one of a site"), "{error}");
+        let error = card(json!([{ "do": "tab", "text": "3" }]), Some(&shop), None).unwrap_err();
+        assert!(error.contains("no tab 3"), "{error}");
+    }
 }

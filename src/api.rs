@@ -37,11 +37,13 @@ use uuid::Uuid;
 use crate::{
     agent::{
         self,
-        acts::{read_act, Act},
+        acts::{in_the_browser, read_act, Act, Destination},
         is_from_agent, pictures, About, Agents, Answer, Changes, Choice, Installed, Job, Mode,
         Outgoing, Place, Step, RUN_HEADER,
     },
-    browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest, LaunchedBrowser},
+    browser::{
+        self, drive, BrowserKind, LaunchContext, LaunchError, LaunchRequest, LaunchedBrowser,
+    },
     config::{StartupSettingsUpdate, StartupSettingsView},
     event_log::{count_of, EventLevel, EventLogEntry},
     fuzzer::{self, FuzzerAttackPayload},
@@ -593,6 +595,10 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         )
         .route("/api/browser/launch", post(launch_browser))
         .route(
+            "/api/browser/page",
+            get(read_browser_page).post(use_browser_page),
+        )
+        .route(
             "/api/cli-path",
             get(get_cli_path_status).post(install_cli_on_path),
         )
@@ -936,11 +942,11 @@ async fn agent_run_guard(
     if reads || own {
         return next.run(request).await;
     }
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let Ok(body) = axum::body::to_bytes(body, 64 * 1024 * 1024).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let act = match allow_act(&state, &token, session, &parts, &body).await {
+    let mut act = match allow_act(&state, &token, session, &parts, &body).await {
         Ok(act) => act,
         Err(why) => {
             let call = parts.headers.get(crate::agent::CALL_HEADER);
@@ -956,6 +962,11 @@ async fn agent_run_guard(
         "/api/recon/jobs" => Some(Job::Recon),
         _ => None,
     };
+    if parts.uri.path() == "/api/browser/page" {
+        // A round holds to what was allowed, and says itself how far it came.
+        parts.extensions.insert(Arc::new(act.clone()));
+        act.done.clear();
+    }
     let mut response = next.run(Request::from_parts(parts, body.into())).await;
     if response.status().is_success() && !act.done.is_empty() {
         let mut item_id = act.item_id;
@@ -7971,6 +7982,222 @@ async fn open_browser(
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserPageQuery {
+    session_id: Uuid,
+    /// Where to go on in the text of the page read last.
+    #[serde(default)]
+    from: usize,
+    /// The number of another tab in the last answer.
+    tab: Option<usize>,
+}
+
+/// The run whose agent reads or uses its session's browser. Both are for the
+/// agent of the panel: what a page shows is not for the other programs on this
+/// machine.
+fn browser_run<'a>(
+    state: &AppState,
+    headers: &'a HeaderMap,
+    session_id: Uuid,
+) -> std::result::Result<&'a str, Response> {
+    let token = agent_token(headers).filter(|it| state.agents.session_of(it) == Some(session_id));
+    token.ok_or_else(|| {
+        let why = "Only the agent of this session uses its browser here.";
+        (StatusCode::FORBIDDEN, why).into_response()
+    })
+}
+
+/// The page that the session's agent has open in the browser, as text.
+async fn read_browser_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<BrowserPageQuery>,
+) -> Response {
+    ok_or_return!(browser_run(&state, &headers, query.session_id));
+    let refuse = |why: String| (StatusCode::CONFLICT, why).into_response();
+    let drive = state.drives.of(&state, query.session_id);
+    let mut drive = drive.lock().await;
+    if drive.with_person == Some(state.agents.written(query.session_id)) {
+        return refuse(drive::WITH_PERSON.to_string());
+    }
+    let found = match drive::find(&state, query.session_id, drive.browser).await {
+        Ok(found) => found,
+        Err(why) => return refuse(why),
+    };
+    let Some(control) = &found.control else {
+        return refuse("No browser is open. Open a page with browser_do.".to_string());
+    };
+    let goes_on = query.from > 0 && query.tab.is_none() && drive.page.is_some();
+    let outcome = match goes_on {
+        true => drive::Outcome::default(),
+        false => {
+            let round = drive::Round {
+                tab: query.tab,
+                take: drive.with_person.is_some(),
+                ..drive::Round::default()
+            };
+            match drive::go(control, &mut drive, round).await {
+                Ok(outcome) => outcome,
+                Err(why) => return refuse(why),
+            }
+        }
+    };
+    browser_page(
+        &state,
+        query.session_id,
+        &mut drive,
+        &found,
+        outcome,
+        query.from,
+    )
+    .await
+}
+
+/// Uses the browser step by step, once the guard has let the steps through.
+async fn use_browser_page(
+    State(state): State<Arc<AppState>>,
+    allowed: Option<axum::Extension<Arc<Act>>>,
+    headers: HeaderMap,
+    Json(wanted): Json<drive::Wanted>,
+) -> Response {
+    let session_id = wanted.session_id;
+    let token = ok_or_return!(browser_run(&state, &headers, session_id));
+    let refuse = |why: String| (StatusCode::CONFLICT, why).into_response();
+    let Some(axum::Extension(allowed)) = allowed else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let steps = match drive::steps(wanted.steps) {
+        Ok(steps) => steps,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+    };
+    let drive = state.drives.of(&state, session_id);
+    let mut drive = drive.lock().await;
+    // Another round can have led the page elsewhere since the guard looked.
+    let now = in_the_browser(&state, session_id, &drive, &steps).await;
+    let (now, mut found) = match now {
+        Ok(now) => now,
+        Err(why) => return refuse(why),
+    };
+    let origins = allowed.origins();
+    if now != *allowed || now.origins() != origins {
+        return refuse("The page changed meanwhile. Read it, then ask again.".to_string());
+    }
+    let opened = found.control.is_none();
+    if opened {
+        let request = LaunchRequest {
+            browser: Some(found.kind),
+            agent: true,
+            ..LaunchRequest::default()
+        };
+        let launched = ok_or_return!(open_browser(&state, Some(session_id), request).await);
+        found.control = launched.control;
+    }
+    let Some(control) = &found.control else {
+        return refuse(format!(
+            "{} did not open as it should. Ask the person to look at it.",
+            found.kind.title()
+        ));
+    };
+    let round = drive::Round {
+        steps: &steps,
+        origins: &origins,
+        opened,
+        take: drive.with_person.is_some(),
+        ..drive::Round::default()
+    };
+    let outcome = tokio::select! {
+        outcome = drive::go(control, &mut drive, round) => outcome,
+        () = state.agents.sends_no_more(token), if now.needs_asking() => {
+            Err("The person stopped the agent.".to_string())
+        }
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(why) => return refuse(why),
+    };
+    let text = match outcome.failed {
+        None => now.done,
+        Some(_) => format!("{} of {} steps in the browser", outcome.done, steps.len()),
+    };
+    if !text.is_empty() {
+        let step = Step {
+            text,
+            ..Step::default()
+        };
+        state.agents.step(token, step);
+    }
+    browser_page(&state, session_id, &mut drive, &found, outcome, 0).await
+}
+
+/// The answer about the page that a round ended on.
+async fn browser_page(
+    state: &Arc<AppState>,
+    session_id: Uuid,
+    drive: &mut drive::Drive,
+    found: &drive::Found,
+    outcome: drive::Outcome,
+    from: usize,
+) -> Response {
+    drive.browser = Some(found.kind);
+    drive.with_person = outcome
+        .with_person
+        .then(|| state.agents.written(session_id));
+    if let Some(page) = &mut drive.page {
+        if let Some(why) = not_for_the_agent(state, session_id, &page.url).await {
+            *page = drive::Page::not_shown(why, std::mem::take(&mut page.tabs));
+        }
+    }
+    let mut notes = outcome.notes;
+    if let Some(meant) = found.instead_of {
+        let (meant, opened) = (meant.title(), found.kind.title());
+        notes.insert(
+            0,
+            format!("{meant} cannot be used from here, so this is {opened}."),
+        );
+    }
+    let page = drive.page.clone().unwrap_or_default();
+    let (text, next) = page.part(from);
+    Json(serde_json::json!({
+        "browser": found.kind.name(),
+        "url": page.url,
+        "title": page.title,
+        "text": text,
+        "from": from,
+        "next": next,
+        "total": page.text.chars().count(),
+        "tabs": page.tabs,
+        "notes": notes,
+        "done": outcome.done,
+        "failed": outcome.failed,
+    }))
+    .into_response()
+}
+
+/// Why a page is not shown to the agent. The browser's own pages hold settings
+/// and sign-ins, and one of Sniper's takes a click for the person's.
+async fn not_for_the_agent(
+    state: &Arc<AppState>,
+    session_id: Uuid,
+    url: &str,
+) -> Option<&'static str> {
+    // One that is not shown already, or the page of a new tab.
+    if matches!(url, "" | "about:blank") {
+        return None;
+    }
+    let to = drive::origin(url).and_then(|_| Destination::url(url).ok());
+    let Some(to) = to else {
+        return Some("This page belongs to the browser, so it is not read.");
+    };
+    let session = resolve_read_session_for_optional_id(state, Some(session_id))
+        .await
+        .ok();
+    let allowed = proxy::check_agent_target(state, session.as_deref(), &to.request, None).await;
+    allowed
+        .is_err()
+        .then_some("This page is Sniper itself, so it is not read.")
+}
+
 async fn get_transaction(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -12950,6 +13177,159 @@ mod tests {
         let (status, text) = call.await.unwrap();
         assert_eq!((status, text.contains("It changed")), (403, true), "{text}");
         assert_eq!(runtime.scope_lists().await.0, ["other.example.com"]);
+    }
+
+    /// Sniper with a browser that runs already. No test of the agent may come to
+    /// open one: that would be a real one.
+    async fn agent_with_a_browser(
+        name: &str,
+    ) -> (AgentActs, crate::browser::drive::devtools::Devtools) {
+        use crate::browser::drive::devtools::{Browser, Devtools};
+
+        let it = AgentActs::new(name).await;
+        let proxy: std::net::SocketAddr = "127.0.0.1:45999".parse().unwrap();
+        it.state.set_active_proxy_addr(proxy).await;
+        let shop = Devtools::start(Browser::sign_in("https://shop.example.com/")).await;
+        shop.runs_in(&it.data_dir, &proxy.to_string());
+        let chrome = Some("chrome".to_string());
+        let ui = &it.state.ui_settings;
+        ui.set_browser_preferred(chrome).await.unwrap();
+        (it, shop)
+    }
+
+    #[tokio::test]
+    async fn the_agent_uses_the_browser_once_the_person_lets_it() {
+        let (it, shop) = agent_with_a_browser("sniper-route-agent-browser").await;
+        let read = format!("/api/browser/page?session_id={}", it.session);
+        let none = serde_json::Value::Null;
+        let page = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
+        let (status, text) = it.at_once("GET", &read, none.clone()).await;
+        assert_eq!(status, 200, "{text}");
+        assert!(!text.contains(&shop.port.to_string()), "{text}");
+        let text = page(text);
+        assert_eq!(text["browser"], "chrome");
+        assert_eq!(
+            text["text"],
+            "button \"Sign in\" @21\ntextbox \"Name\" @7 = \"\""
+        );
+        assert_eq!(text["tabs"][0]["current"], true);
+
+        let steps = |steps: serde_json::Value| serde_json::json!({ "session_id": it.session, "steps": steps });
+        let click = steps(serde_json::json!([{ "do": "click", "target": "@21" }]));
+        let path = "/api/browser/page";
+        let (title, _, status, _) = it
+            .asked("POST", path, click.clone(), super::Answer::Skip)
+            .await;
+        assert_eq!(title, "Click “Sign in” on shop.example.com?");
+        assert_eq!(status, 403);
+        assert!(shop.asked("Input.dispatchMouseEvent").is_empty());
+        let (_, _, status, text) = it
+            .asked("POST", path, click.clone(), super::Answer::Send)
+            .await;
+        assert_eq!((status, &page(text)["done"]), (200, &serde_json::json!(1)));
+        assert_eq!(shop.asked("Input.dispatchMouseEvent").len(), 3);
+        assert_eq!(it.last_step().0, "Clicked “Sign in” on shop.example.com");
+
+        // The page is another one by the time the person answers.
+        shop.with(|browser| browser.lead("T1", "https://shop.example.com/"));
+        let (_, _, status, text) = it
+            .asked("POST", path, click.clone(), super::Answer::Send)
+            .await;
+        let text = page(text);
+        assert_eq!((status, &text["done"]), (200, &serde_json::json!(0)));
+        assert!(text["failed"].as_str().unwrap().contains("has changed"));
+        assert_eq!(it.last_step().0, "0 of 1 steps in the browser");
+
+        let elsewhere =
+            steps(serde_json::json!([{ "do": "goto", "url": "https://elsewhere.example.com/" }]));
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["shop.example.com".to_string()]),
+            ..Default::default()
+        };
+        let runtime = &it.state.session().await.runtime;
+        runtime.update(scope).await.unwrap();
+        let (status, text) = it.at_once("POST", path, elsewhere).await;
+        assert_eq!((status, text.contains("Scope")), (403, true), "{text}");
+        // In Scope it needs no card where the person chose that.
+        it.state.agents.set_mode(it.session, Mode::Scope);
+        assert_eq!(it.at_once("POST", path, click.clone()).await.0, 200);
+
+        it.state.agents.set_mode(it.session, Mode::Look);
+        let (status, text) = it.at_once("POST", path, click).await;
+        assert_eq!((status, text.contains("Look only")), (403, true), "{text}");
+        assert_eq!(it.at_once("GET", &read, none).await.0, 200);
+        let look = steps(serde_json::json!([{ "do": "scroll", "text": "down" }]));
+        assert_eq!(it.at_once("POST", path, look).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn only_the_sessions_own_agent_reaches_its_browser() {
+        let (it, shop) = agent_with_a_browser("sniper-route-agent-browser-own").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let read = format!("{}/api/browser/page?session_id={}", it.base, it.session);
+        let nobody = client.get(&read).send().await.unwrap();
+        assert_eq!(nobody.status().as_u16(), 403);
+        let steps = serde_json::json!({
+            "session_id": it.session, "steps": [{ "do": "wait" }],
+        });
+        let path = format!("{}/api/browser/page", it.base);
+        let nobody = client.post(path).json(&steps).send().await.unwrap();
+        assert_eq!(nobody.status().as_u16(), 403);
+        let other = format!("/api/browser/page?session_id={}", Uuid::new_v4());
+        let none = serde_json::Value::Null;
+        assert_eq!(it.at_once("GET", &other, none).await.0, 403);
+        assert!(shop.asked("Page.enable").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_of_sniper_or_of_the_browser_is_not_shown_to_the_agent() {
+        let (it, shop) = agent_with_a_browser("sniper-route-agent-browser-pages").await;
+        let read = format!("/api/browser/page?session_id={}", it.session);
+        for (url, why) in [
+            ("http://127.0.0.1:45999/", "Sniper itself"),
+            ("chrome://settings/", "belongs to the browser"),
+        ] {
+            shop.with(|browser| browser.lead("T1", url));
+            let (status, text) = it.at_once("GET", &read, serde_json::Value::Null).await;
+            assert_eq!(status, 200, "{text}");
+            assert!(text.contains(why) && !text.contains("Sign in"), "{text}");
+            let click = serde_json::json!({
+                "session_id": it.session, "steps": [{ "do": "click", "target": "@21" }],
+            });
+            let (status, _) = it.at_once("POST", "/api/browser/page", click).await;
+            assert_eq!(status, 403);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_browser_given_to_the_person_is_theirs_until_they_write() {
+        let (mut it, _shop) = agent_with_a_browser("sniper-route-agent-browser-given").await;
+        let read = format!("/api/browser/page?session_id={}", it.session);
+        let give = serde_json::json!({
+            "session_id": it.session, "steps": [{ "do": "hand_over" }],
+        });
+        let path = "/api/browser/page";
+        let (status, text) = it.at_once("POST", path, give.clone()).await;
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(it.last_step().0, "Gave you the browser");
+        for (method, path, body) in [
+            ("GET", read.as_str(), serde_json::Value::Null),
+            ("POST", path, give),
+        ] {
+            let (_, text) = it.at_once(method, path, body).await;
+            assert_eq!(text, crate::browser::drive::WITH_PERSON);
+        }
+        // Another conversation begins with what the person writes.
+        it.state.agents.new_conversation(it.session);
+        let begun = it
+            .state
+            .agents
+            .begin(it.session, crate::agent::Kind::Claude);
+        (it.token, it._messages) = begun;
+        assert_eq!(
+            it.at_once("GET", &read, serde_json::Value::Null).await.0,
+            200
+        );
     }
 
     #[tokio::test]

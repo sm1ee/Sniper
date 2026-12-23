@@ -203,6 +203,8 @@ pub struct AppState {
     pub ws_replay: Arc<WsReplayStore>,
     /// The agent beside each session.
     pub agents: Arc<crate::agent::Agents>,
+    /// The browser that each session's agent uses.
+    pub drives: Arc<crate::browser::drive::Drives>,
     /// Stable owner token for runtime-state writes from this app process.
     pub runtime_instance_id: uuid::Uuid,
     /// Session-keyed so an uncertain read-only workspace commit remains gated
@@ -366,6 +368,7 @@ impl AppState {
             own_listeners,
             ws_replay: Arc::new(WsReplayStore::new()),
             agents,
+            drives: Arc::default(),
             runtime_instance_id,
             workspace_retention_uncertain: Arc::new(Default::default()),
             retention_persistence_uncertain: Arc::new(Default::default()),
@@ -2259,6 +2262,7 @@ impl AppState {
                     .context("session delete writer panicked")??;
             state.ws_replay.remove_session(id).await;
             state.agents.forget(id);
+            state.drives.forget(id);
             // The number goes with the session and is given to no other. A
             // failed save leaves it held, which only keeps it unused.
             if let Err(error) = state.session_ports.forget(id).await {
