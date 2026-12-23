@@ -354,6 +354,8 @@ fn run_desktop() -> Result<()> {
     let event_proxy = event_loop.create_proxy();
     let signal_task = runtime.spawn(wait_for_desktop_shutdown_signal(event_proxy));
     install_platform_app_menu(event_loop.create_proxy());
+    #[cfg(target_os = "macos")]
+    ask_before_terminate();
     let window = with_window_icons(
         WindowBuilder::new()
             .with_title("Sniper")
@@ -635,7 +637,9 @@ fn run_desktop() -> Result<()> {
                 match persist_desktop_session_state(&runtime, close_state.as_ref()) {
                     Ok(()) => {
                         teardown_once(true);
-                        *control_flow = ControlFlow::Exit;
+                        if !answer_terminate(true) {
+                            *control_flow = ControlFlow::Exit;
+                        }
                     }
                     Err(error) => {
                         let _ = webview.evaluate_script(&desktop_close_blocked_script(
@@ -899,7 +903,33 @@ fn block_desktop_shutdown(error: anyhow::Error) -> ControlFlow {
         ?error,
         "blocked desktop close because session state was not durably persisted"
     );
+    answer_terminate(false);
     ControlFlow::Wait
+}
+
+/// Set while macOS waits to hear whether Sniper may end.
+static TERMINATE_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Answers macOS, if it asked: whether this ends the app is then its to do.
+#[cfg_attr(target_os = "macos", allow(deprecated))]
+fn answer_terminate(quit: bool) -> bool {
+    if !TERMINATE_ASKED.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: the event loop runs on the main thread, where NSApp lives, and the
+    // method takes one BOOL and returns nothing.
+    unsafe {
+        use cocoa::base::{selector, NO, YES};
+        use objc::Message as _;
+        let answer = if quit { YES } else { NO };
+        if let Err(error) = (*cocoa::appkit::NSApp())
+            .send_message::<_, ()>(selector("replyToApplicationShouldTerminate:"), (answer,))
+        {
+            error!(?error, "macOS did not take the answer to its quit");
+        }
+    }
+    quit
 }
 
 fn begin_desktop_teardown(teardown_started: &AtomicBool) -> bool {
@@ -1086,6 +1116,60 @@ fn install_platform_app_menu(proxy: EventLoopProxy<DesktopUserEvent>) {
 /// AppKit sends a menu item's action as an Objective-C message to its target,
 /// so Check for Updates… needs an object that answers one. It passes the click
 /// to the event loop, which owns the webview.
+/// Quit in the Dock, a log out and a restart do not go through our menu: they
+/// ask the application delegate, which is tao's and has no answer, so the app
+/// ended without the save of the window and could not refuse.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn ask_before_terminate() {
+    use cocoa::base::{id, selector};
+    use objc::{
+        runtime::{class_addMethod, object_getClass, Imp, Object, Sel},
+        Message,
+    };
+
+    // NSTerminateLater: AppKit waits for answer_terminate.
+    extern "C" fn should_terminate(_: &Object, _: Sel, _: id) -> usize {
+        TERMINATE_ASKED.store(true, Ordering::Release);
+        ask_app_menu_proxy(DesktopUserEvent::ShutdownSignal);
+        2
+    }
+
+    // SAFETY: NSApp and its delegate exist once the event loop is built. The
+    // function has the types that "Q@:@" says, and tao's class does not have
+    // the method, so nothing is replaced.
+    unsafe {
+        let Ok(delegate) =
+            (*cocoa::appkit::NSApp()).send_message::<_, id>(selector("delegate"), ())
+        else {
+            return;
+        };
+        if delegate.is_null() {
+            return;
+        }
+        let added = class_addMethod(
+            object_getClass(delegate) as *mut _,
+            selector("applicationShouldTerminate:"),
+            std::mem::transmute::<extern "C" fn(&Object, Sel, id) -> usize, Imp>(should_terminate),
+            c"Q@:@".as_ptr(),
+        );
+        if added == cocoa::base::NO {
+            warn!("Quit in the Dock ends Sniper without the save of its window");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+static APP_MENU_PROXY: std::sync::OnceLock<std::sync::Mutex<EventLoopProxy<DesktopUserEvent>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn ask_app_menu_proxy(event: DesktopUserEvent) {
+    if let Some(proxy) = APP_MENU_PROXY.get().and_then(|proxy| proxy.lock().ok()) {
+        let _ = proxy.send_event(event);
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
 fn app_menu_target(proxy: EventLoopProxy<DesktopUserEvent>) -> cocoa::base::id {
@@ -1095,21 +1179,15 @@ fn app_menu_target(proxy: EventLoopProxy<DesktopUserEvent>) -> cocoa::base::id {
         runtime::{Class, Object, Sel},
         Message,
     };
-    use std::sync::{Mutex, OnceLock};
 
-    static PROXY: OnceLock<Mutex<EventLoopProxy<DesktopUserEvent>>> = OnceLock::new();
     extern "C" fn check_for_updates(_: &Object, _: Sel, _: id) {
-        if let Some(proxy) = PROXY.get().and_then(|proxy| proxy.lock().ok()) {
-            let _ = proxy.send_event(DesktopUserEvent::CheckForUpdates);
-        }
+        ask_app_menu_proxy(DesktopUserEvent::CheckForUpdates);
     }
     extern "C" fn quit_sniper(_: &Object, _: Sel, _: id) {
-        if let Some(proxy) = PROXY.get().and_then(|proxy| proxy.lock().ok()) {
-            let _ = proxy.send_event(DesktopUserEvent::ShutdownSignal);
-        }
+        ask_app_menu_proxy(DesktopUserEvent::ShutdownSignal);
     }
 
-    let _ = PROXY.set(Mutex::new(proxy));
+    let _ = APP_MENU_PROXY.set(std::sync::Mutex::new(proxy));
     // objc's class!, sel! and msg_send! macros test a `cargo-clippy` cfg this
     // crate does not declare, so each use warns; these are the calls they wrap.
     let superclass = Class::get("NSObject").expect("NSObject is always registered");
