@@ -2417,6 +2417,14 @@
     </div>
 
     <div class="context-menu hidden" id="replayContextMenu">
+      <div class="context-menu-edits hidden">
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-edit-action="cut" data-shortcut="mod+x" type="button">Cut</button>
+          <button class="context-menu-item" data-edit-action="copy" data-shortcut="mod+c" type="button">Copy</button>
+          <button class="context-menu-item" data-edit-action="paste" data-shortcut="mod+v" type="button">Paste</button>
+        </div>
+        <div class="context-menu-divider"></div>
+      </div>
       <div class="context-menu-section">
         <span class="context-menu-label">Change method</span>
         <div class="context-menu-methods">
@@ -2508,6 +2516,12 @@
     </div>
 
     <div class="context-menu hidden" id="paneContextMenu">
+      <div class="context-menu-edits hidden">
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-edit-action="copy" data-shortcut="mod+c" type="button">Copy</button>
+        </div>
+        <div class="context-menu-divider"></div>
+      </div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-pane-action="send-to-replay" data-shortcut="mod+r">Send to Replay</button>
         <button class="context-menu-item" data-pane-action="send-to-fuzzer" data-shortcut="mod+i">Send to Fuzzer</button>

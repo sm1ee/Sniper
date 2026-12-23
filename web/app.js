@@ -2175,6 +2175,7 @@ function bindEvents() {
     let paneContextMenuTarget = null;
     paneMenuOpen = (event, target, side = "response") => {
       paneContextMenuTarget = target;
+      offerMenuEdits(paneCtx, event.target);
       for (const button of paneCtx.querySelectorAll?.("[data-pane-action]") || []) {
         // The three copies are of the message whose pane was clicked.
         const part = /^copy-(?:request|response)-(\w+)$/.exec(button.dataset.paneAction)?.[1];
@@ -16081,6 +16082,54 @@ function getSelectedCodePaneText() {
 
   return "";
 }
+
+// Cut, Copy and Paste of the menus that take the place of the system's: which
+// editor they act on, and the text that was selected when the menu opened.
+let menuEdit = null;
+
+function offerMenuEdits(menu, target) {
+  const key = Object.keys(_cmViews).find((name) => _cmViews[name]?.view.dom.contains(target));
+  const selection = window.getSelection();
+  // WebKit selects the word under a right-click, and the editor hears of it later.
+  const text = key ? getSelectedCMText(key)
+    || (_cmViews[key].view.dom.contains(selection?.anchorNode) ? selection.toString() : "") : "";
+  const editable = !!key && !!_cmViews[key]._editable;
+  const offered = { cut: editable && !!text, copy: !!text, paste: editable && !!navigator.clipboard?.readText };
+  menuEdit = { key, text };
+  let any = false;
+  for (const button of menu.querySelectorAll?.("[data-edit-action]") || []) {
+    button.classList.toggle("hidden", !offered[button.dataset.editAction]);
+    any ||= offered[button.dataset.editAction];
+  }
+  menu.querySelector?.(".context-menu-edits")?.classList.toggle("hidden", !any);
+}
+
+async function runMenuEdit(action) {
+  const { key, text } = menuEdit || {};
+  const view = getCMView(key)?.view;
+  if (!view) return;
+  try {
+    if (action !== "paste") await copyTextToClipboard(text);
+    if (action === "cut") view.dispatch({ ...view.state.replaceSelection(""), userEvent: "delete.cut" });
+  } catch (error) {
+    handleClipboardActionError(error);
+  }
+  if (action === "paste") {
+    try {
+      const pasted = await navigator.clipboard.readText();
+      if (getCMView(key)?.view === view) view.dispatch({ ...view.state.replaceSelection(pasted), userEvent: "input.paste" });
+    } catch (_) {
+      showToast(`Could not read the clipboard. Press ${formatShortcut("mod+v")} to paste.`, "error");
+    }
+  }
+  view.focus();
+}
+document.addEventListener("click", (event) => {
+  const action = event.target.closest?.("[data-edit-action]")?.dataset.editAction;
+  if (!action) return;
+  closeReplayContextMenu();
+  runMenuEdit(action);
+});
 
 function getSelectedCMText(targetPane) {
   const codeView = getCMView(targetPane);
@@ -36759,9 +36808,10 @@ function showReplayContextMenu(event) {
     btn.classList.toggle("active-method", btn.dataset.method === currentMethod);
   });
 
+  offerMenuEdits(getReplayContextMenu(), event.target);
   getReplayContextMenu().classList.remove("hidden");
-  const x = Math.min(event.clientX, window.innerWidth - 240);
-  const y = Math.min(event.clientY, window.innerHeight - 300);
+  const x = Math.max(8, Math.min(event.clientX, window.innerWidth - getReplayContextMenu().offsetWidth - 8));
+  const y = Math.max(8, Math.min(event.clientY, window.innerHeight - getReplayContextMenu().offsetHeight - 8));
   getReplayContextMenu().style.left = `${x}px`;
   getReplayContextMenu().style.top = `${y}px`;
 }

@@ -228,6 +228,8 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "historyEmptyMessage"].includes(name))) {
     names = [...new Set([...names, "historyBodySearch"])];
   }
+  // The panes' menus ask the editor for its selection; these fixtures have none.
+  context.offerMenuEdits ??= () => {};
   context.HISTORY_TEXT_NOT_FOUND = "Not found in hosts, paths and headers.";
   context.HISTORY_BODY_HITS_MAX = 5000;
   for (const name of names) {
