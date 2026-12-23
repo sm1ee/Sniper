@@ -119,13 +119,17 @@ Of a password field it sees only how long the text is.
 **The browser's sign-ins are used.** What the agent does there, it does as you. A
 card says what a round does, such as *Click “Sign in” on shop.example.com?*, and
 takes the names from the page, not from the agent. When a page goes on to another
-site the round stops, and going on there is a new card.
+site the round stops, and going on there is a new card. If the page or the name has
+changed by the time you answer, nothing is done.
 
 For a sign-in, a CAPTCHA or a code, the agent gives you the browser and says what to
 do. It leaves the browser alone until you write to it again.
 
-- It cannot take screenshots, pick or save files, or see what another site shows
-  in a frame of the page. In ego lite it does not see into frames at all.
+- It cannot take screenshots, pick or save files, or see or use what another site
+  shows in a frame of the page, such as a card form. In ego lite it does not see
+  into frames at all.
+- A dialog that is open before a step does something is yours to answer. One that a
+  step brings up is closed with Cancel, unless the card says that it answers OK.
 - It never closes a tab of yours, and opens an address in a tab of its own.
 - A page can send requests by itself, to any host. **Block requests outside Scope**
   in Scope stops those too.
