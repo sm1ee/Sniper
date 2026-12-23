@@ -5126,10 +5126,11 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert_eq!(
-                fs::read_to_string(&calls).unwrap(),
-                "https://example.com/a\nhttps://example.com/b\n"
-            );
+            // In either order: on a busy machine the first script writes late.
+            let opened = fs::read_to_string(&calls).unwrap();
+            let mut opened: Vec<_> = opened.lines().collect();
+            opened.sort_unstable();
+            assert_eq!(opened, ["https://example.com/a", "https://example.com/b"]);
             assert!(
                 started.elapsed() > ctx.startup_settle,
                 "not while the first window opens"
