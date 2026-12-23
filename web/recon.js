@@ -287,7 +287,7 @@
     const schedule = options.setTimeout || root.setTimeout.bind(root);
     const unschedule = options.clearTimeout || root.clearTimeout.bind(root);
     const guard = createSessionGuard(options.getSessionId, options.getSessionGeneration);
-    const ids = ["Form", "Target", "Subdomains", "Crawler", "Urlscan", "Wayback", "HistoryConsentRow", "HistoryConsent", "HistoryConsentText", "UrlscanSubmit", "ScanOptions", "ScanVisibility", "ScanConsent", "ScanConsentText", "MaxRequests", "MaxDepth", "MaxEndpoints", "MaxPages", "Start", "Refresh", "ActionStatus", "Jobs", "JobsMeta", "Search", "Kind", "InventoryMeta", "LoadStatus", "Head", "Endpoints", "Detail", "Pagination", "PageMeta", "Previous", "Next", "CopyJson"];
+    const ids = ["Form", "Target", "Subdomains", "Crawler", "Urlscan", "Wayback", "HistoryConsentRow", "HistoryConsent", "HistoryConsentText", "UrlscanSubmit", "ScanOptions", "ScanVisibility", "ScanConsent", "ScanConsentText", "MaxRequests", "MaxDepth", "MaxEndpoints", "MaxPages", "Start", "Refresh", "ActionStatus", "JobsPanel", "Jobs", "JobsMeta", "Search", "Kind", "InventoryMeta", "LoadStatus", "Head", "Endpoints", "Detail", "Pagination", "PageMeta", "Previous", "Next", "CopyJson"];
     const els = Object.fromEntries(ids.map((id) => [id, shell.querySelector(`#recon${id}`)]));
     let visible = false;
     let sessionId = null;
@@ -385,8 +385,8 @@
     }
     function renderJobs() {
       const fragment = doc.createDocumentFragment();
+      els.JobsPanel.hidden = !jobs.length;
       els.JobsMeta.textContent = jobs.length ? `${number(jobs.length)} job${jobs.length === 1 ? "" : "s"}` : "";
-      if (!jobs.length) fragment.append(element("p", "recon-empty", loaded ? "No jobs yet." : "Loading jobs…"));
       for (const job of jobs) {
         const card = element("article", "recon-job");
         const header = element("div", "recon-job-header");
@@ -423,12 +423,18 @@
     function renderDetail() {
       copyEpoch += 1;
       const selected = endpoints.find((item) => endpointKey(item) === selectedKey);
-      const title = element("h3", "", "Endpoint details");
-      title.id = "reconDetailTitle";
-      const nodes = [title];
-      if (!selected) {
-        nodes.push(element("p", "recon-help", "Select an endpoint."));
-      } else {
+      const nodes = [];
+      if (selected) {
+        const title = element("h3", "", "Endpoint details");
+        title.id = "reconDetailTitle";
+        const close = element("button", "frame-detail-close", "×");
+        close.type = "button";
+        close.title = "Close (Esc)";
+        close.dataset.detailClose = "";
+        close.setAttribute("aria-label", "Close endpoint details");
+        const head = element("div", "recon-detail-head");
+        head.append(title, close);
+        nodes.push(head);
         if (options.copyText) {
           const copy = element("button", "secondary-action", "Copy URL");
           copy.type = "button";
@@ -466,6 +472,13 @@
         nodes.push(evidenceList);
       }
       els.Detail.replaceChildren(...nodes);
+      els.Detail.hidden = !selected;
+    }
+    function selectEndpoint(key) {
+      selectedKey = key;
+      renderInventory();
+      // The details may have taken the row's place.
+      Array.from(els.Endpoints.children || []).find((row) => key && row.dataset.endpointKey === key)?.scrollIntoView?.({ block: "nearest" });
     }
     function renderInventory() {
       const filtered = matchingEndpoints();
@@ -662,11 +675,10 @@
     on(els.Next, "click", () => { page += 1; renderInventory(); });
     on(els.Endpoints, "click", (event) => {
       const row = event.target.closest("[data-endpoint-key]");
-      if (!row) return;
-      selectedKey = row.dataset.endpointKey;
-      renderInventory();
+      if (row) selectEndpoint(row.dataset.endpointKey);
     });
     on(els.Detail, "click", (event) => {
+      if (event.target.closest("[data-detail-close]")) { selectEndpoint(null); return; }
       const open = event.target.closest("[data-open-replay]");
       if (open) {
         if (open.disabled || !els.Detail.contains(open) || !canOpenReplay() || selectedKey !== open.dataset.openReplay) return;
@@ -738,9 +750,7 @@
       const next = current < 0 ? (step > 0 ? 0 : pageItems.length - 1) : current + step;
       if (next < 0 || next >= pageItems.length) return;
       event.preventDefault();
-      selectedKey = endpointKey(pageItems[next]);
-      renderInventory();
-      Array.from(els.Endpoints.children || []).find((row) => row.dataset.endpointKey === selectedKey)?.scrollIntoView?.({ block: "nearest" });
+      selectEndpoint(endpointKey(pageItems[next]));
     });
     on(els.Jobs, "click", (event) => {
       const button = event.target.closest("[data-stop-job]");

@@ -35,7 +35,7 @@ function fixture() {
     "findingsFilterCategory", "findingsFilterSearch", "findingsInScopeOnly", "findingsBadge",
     "findingsDetailPanel", "findingsDetailClose", "findingsDetailJump", "findingsDetailTitle",
     "findingsDetailSeverity", "findingsDetailCategory", "findingsDetailDesc", "findingsDetailContent",
-    "findingsDetailPlaceholder", "findingsReqView", "findingsResView",
+    "findingsReqView", "findingsResView",
   ].map(name => [name, element()]));
   els.findingsFilterCategory.options = ["", "header"].map(value => ({ value, dataset: {} }));
   const rows = new Map();

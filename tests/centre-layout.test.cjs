@@ -129,3 +129,43 @@ test("a saved share that is no share is dropped", () => {
   assert.equal(context.sanitizeReplayRequestPercent("x"), null);
 });
 
+test("a list whose detail is not chosen has the whole width", () => {
+  assert.match(html, /<aside class="recon-detail" id="reconDetail"[^>]* hidden>/);
+  assert.match(html, /<aside class="recon-detail" id="templatesDetail"[^>]* hidden>/);
+  assert.match(css, /\.recon-results:has\(> \.recon-detail\[hidden\]\) \{ grid-template: minmax\(0, 1fr\) \/ minmax\(0, 1fr\); \}/);
+});
+
+test("Esc closes a list's details, unless a field, a menu or a dialog has it", () => {
+  const drawn = [{}], menu = { getClientRects: () => [] }, clicks = [];
+  const detail = (rects) => ({ getClientRects: () => rects, click: () => clicks.push(rects) });
+  let modal = null, field = false;
+  const context = loadFunctions(["onDetailEscape"], {
+    getActiveModalAction: () => modal, isEditableTarget: () => field,
+    document: { querySelectorAll: (selector) => selector === ".context-menu" ? [menu] : [detail([]), detail(drawn)] },
+  });
+  const press = (over = {}) => {
+    const event = { key: "Escape", prevented: false, preventDefault() { this.prevented = true; }, ...over };
+    context.onDetailEscape(event);
+    return event.prevented;
+  };
+  assert.equal(press(), true);
+  assert.deepEqual(clicks, [drawn], "the pane on screen alone");
+  assert.equal(press({ key: "Enter" }), false);
+  assert.equal(press({ isComposing: true }), false);
+  field = true;
+  assert.equal(press(), false);
+  field = false; modal = {};
+  assert.equal(press(), false);
+  modal = null; menu.getClientRects = () => drawn;
+  assert.equal(press(), false);
+  assert.equal(clicks.length, 1);
+  assert.match(appSource, /document\.addEventListener\("keydown", onDetailEscape, true\);/);
+});
+
+test("Findings and OAST give an unselected detail's room to the list", () => {
+  assert.match(css, /#findingsPanel:has\(#findingsDetailContent\.hidden\) > :is\(\.findings-detail-resizer, \.findings-detail-panel\),\s*\.oast-detail\[hidden\], \.stack-resizer:has\(\+ \.oast-detail\[hidden\]\) \{ display: none; \}/);
+  assert.match(html, /<section class="panel-card oast-detail" id="oastDetail" hidden>/);
+  for (const id of ["findingsDetailClose", "oastDetailClose"]) {
+    assert.match(html, new RegExp(`id="${id}" type="button" data-detail-close`), id);
+  }
+});

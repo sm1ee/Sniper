@@ -766,7 +766,7 @@ for (const id of `
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
-  findingsDetailPanel findingsDetailContent findingsDetailPlaceholder findingsDetailTitle
+  findingsDetailPanel findingsDetailContent findingsDetailTitle
   findingsDetailSeverity findingsDetailCategory findingsDetailDesc findingsDetailJump
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
@@ -775,7 +775,7 @@ for (const id of `
   scannerSettingsCancel scannerSettingsSave scannerEnabledToggle scannerBuiltinRules
   scannerCustomRules scannerAddCustomRule scannerQuickToggle findingsInScopeOnly oastPanel
   oastTableBody oastBadge oastGenerateButton oastClearButton oastPayloadText
-  oastCopyPayloadButton oastDetailTitle oastDetailView proxySettingsPanel upstreamPeerSection
+  oastCopyPayloadButton oastDetail oastDetailTitle oastDetailView oastDetailClose proxySettingsPanel upstreamPeerSection
   upstreamPeerEnabled upstreamPeerError upstreamPeerStatus upstreamPeerSave upstreamPeerCancel
   upstreamPeerRefresh historyRetentionSection historyRecoveredNotes historyRecoveredNotesSummary
   historyRecoveredNotesList historyRetentionEnabled historyRetentionPresetField
@@ -12895,9 +12895,6 @@ function clearFindingDetail() {
   if (els.findingsDetailContent) {
     els.findingsDetailContent.classList.add("hidden");
   }
-  if (els.findingsDetailPlaceholder) {
-    els.findingsDetailPlaceholder.classList.remove("hidden");
-  }
   if (els.findingsDetailTitle) els.findingsDetailTitle.textContent = "";
   if (els.findingsDetailCategory) els.findingsDetailCategory.textContent = "";
   if (els.findingsDetailDesc) els.findingsDetailDesc.textContent = "";
@@ -12920,10 +12917,18 @@ function setFindingDetailActionsEnabled(enabled) {
   });
 }
 
+// The pane takes its room from the list, so the row that opened it may have
+// to be brought back into view.
+function openFindingDetailPane() {
+  if (!els.findingsDetailContent?.classList.contains("hidden")) return;
+  els.findingsDetailContent.classList.remove("hidden");
+  const index = (state._findingsEntries || []).findIndex((finding) => finding.id === selectedFindingId);
+  if (index >= 0) keepFindingInView(index);
+}
+
 function renderFindingDetailLoading() {
   setFindingDetailActionsEnabled(false);
-  if (els.findingsDetailPlaceholder) els.findingsDetailPlaceholder.classList.add("hidden");
-  if (els.findingsDetailContent) els.findingsDetailContent.classList.remove("hidden");
+  openFindingDetailPane();
   if (els.findingsDetailSeverity) {
     els.findingsDetailSeverity.className = "severity-badge";
     els.findingsDetailSeverity.textContent = "";
@@ -13421,8 +13426,7 @@ async function loadFindingDetail(id) {
 function showFindingDetail(finding, record) {
   if (!els.findingsDetailPanel) return;
   setFindingDetailActionsEnabled(Boolean(finding.record_id));
-  if (els.findingsDetailPlaceholder) els.findingsDetailPlaceholder.classList.add("hidden");
-  if (els.findingsDetailContent) els.findingsDetailContent.classList.remove("hidden");
+  openFindingDetailPane();
 
   // Header info
   els.findingsDetailSeverity.className = `severity-badge ${severityClass(finding.severity)}`;
@@ -14357,13 +14361,16 @@ function findingsArrowNav(direction) {
   const f = entries[nextIdx];
   selectedFindingId = f.id;
   updateFindingsSelection(f.id);
+  keepFindingInView(nextIdx);
+  loadFindingDetail(f.id);
+}
 
-  // Scroll into view
+function keepFindingInView(index) {
   const shell = els.findingsBody.closest(".history-table-shell");
   if (shell && shell.clientHeight > 0) {
     const headerHeight = els.findingsBody.closest("table")?.tHead?.getBoundingClientRect().height || 0;
     const rowHeight = getFindingsRowHeight({ refreshLayout: true });
-    const rowTop = nextIdx * rowHeight;
+    const rowTop = index * rowHeight;
     const rowBottom = headerHeight + rowTop + rowHeight;
     const viewTop = shell.scrollTop;
     const viewBottom = viewTop + shell.clientHeight;
@@ -14375,7 +14382,6 @@ function findingsArrowNav(direction) {
       if (nextScrollTop !== viewTop) shell.scrollTop = nextScrollTop;
     }
   }
-  loadFindingDetail(f.id);
 }
 
 async function loadOastCallbacks() {
@@ -14462,6 +14468,11 @@ function bindOastTable() {
     if (!row) return;
     selectOastCallback(row.dataset.oastId);
   });
+  els.oastDetailClose.addEventListener("click", () => {
+    state.selectedOastId = null;
+    clearOastDetail();
+    renderOastCallbacks();
+  });
   document.querySelectorAll("[data-oast-sort]").forEach((button) => {
     button.addEventListener("click", () => toggleOastSort(button.dataset.oastSort));
   });
@@ -14497,6 +14508,7 @@ function selectOastCallback(id) {
   state.selectedOastId = id;
   loadOastDetail(id).catch(handleOastActionError);
   renderOastCallbacks();
+  els.oastTableBody.querySelector("tr.selected")?.scrollIntoView({ block: "nearest" });
 }
 
 function moveOastSelection(step) {
@@ -14506,7 +14518,6 @@ function moveOastSelection(step) {
   const next = list[at < 0 ? 0 : clamp(at + step, 0, list.length - 1)];
   if (next.id === state.selectedOastId) return;
   selectOastCallback(next.id);
-  els.oastTableBody.querySelector("tr.selected")?.scrollIntoView({ block: "nearest" });
 }
 
 function renderOastCallbacks() {
@@ -14537,16 +14548,16 @@ function updateOastBadge(count = state.oastCallbacks.length) {
   els.oastBadge.classList.toggle("hidden", count === 0);
 }
 
-// With no callback selected there is one line, and no header over it.
+// With no callback selected the list has all the room.
 function showOastDetail(title, text) {
   if (!els.oastDetailView) return;
   els.oastDetailTitle.textContent = title;
-  els.oastDetailTitle.parentElement.classList.toggle("hidden", !title);
   els.oastDetailView.textContent = text;
+  els.oastDetail.hidden = !title;
 }
 
 function clearOastDetail() {
-  showOastDetail("", "Select a callback.");
+  showOastDetail("", "");
 }
 
 function renderOastDetailLoading() {
@@ -35785,6 +35796,19 @@ function onOpenMenuKeydown(event) {
   items[next]?.focus();
 }
 document.addEventListener("keydown", onOpenMenuKeydown, true);
+
+// Esc puts a list's details away as their × does, when nothing nearer takes it.
+// Read before the menus are, which close on the same key.
+function onDetailEscape(event) {
+  if (event.key !== "Escape" || event.isComposing || getActiveModalAction() || isEditableTarget(event.target)) return;
+  const drawn = (element) => element.getClientRects().length > 0;
+  if (Array.from(document.querySelectorAll(".context-menu")).some(drawn)) return;
+  const close = Array.from(document.querySelectorAll("[data-detail-close]")).find(drawn);
+  if (!close) return;
+  event.preventDefault();
+  close.click();
+}
+document.addEventListener("keydown", onDetailEscape, true);
 
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !els.contextMenu.classList.contains("hidden")) {

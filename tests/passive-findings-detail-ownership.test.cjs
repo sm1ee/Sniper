@@ -20,7 +20,7 @@ function fixture() {
   const requests = [], reads = [], errors = [];
   const rows = ["a", "b"].map(id => ({ ...element(), dataset: { findingId: id, recordId: `saved-${id}` } }));
   const els = Object.fromEntries([
-    "findingsBody", "findingsDetailPanel", "findingsDetailPlaceholder", "findingsDetailContent",
+    "findingsBody", "findingsDetailPanel", "findingsDetailContent",
     "findingsDetailTitle", "findingsDetailCategory", "findingsDetailSeverity", "findingsDetailDesc",
     "findingsDetailJump", "findingsDetailClose", "findingsReqView", "findingsResView",
   ].map(name => [name, element()]));
@@ -76,8 +76,7 @@ function fixture() {
       category: els.findingsDetailCategory.textContent, detail: els.findingsDetailDesc.textContent,
       recordId: els.findingsDetailJump.dataset.recordId, disabled: els.findingsDetailJump.disabled,
       request: els.findingsReqView.innerHTML, response: els.findingsResView.innerHTML,
-      contentHidden: els.findingsDetailContent.classList.contains("hidden"),
-      placeholderHidden: els.findingsDetailPlaceholder.classList.contains("hidden") };
+      contentHidden: els.findingsDetailContent.classList.contains("hidden") };
   }
   return { context, state, els, rows, requests, reads, errors, click, finding, response, finishLatest, snapshot,
     close: () => els.findingsDetailClose.listeners.click() };
@@ -186,7 +185,6 @@ for (const outcome of ["non-OK", "fetch rejection", "JSON rejection"]) {
     assert.deepEqual(f.snapshot().highlighted, [], "a failed detail read must not leave a selected row");
     assert.equal(f.els.findingsDetailJump.dataset.recordId, undefined); assert.equal(f.els.findingsDetailJump.disabled, true);
     assert.equal(f.els.findingsDetailContent.classList.contains("hidden"), true);
-    assert.equal(f.els.findingsDetailPlaceholder.classList.contains("hidden"), false);
     assert.equal(f.errors.length, outcome === "non-OK" ? 0 : 1);
   });
 }

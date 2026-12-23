@@ -628,17 +628,43 @@
       return pre;
     }
 
+    function detailHead(text) {
+      const close = element("button", "frame-detail-close", "×");
+      close.type = "button";
+      close.title = "Close (Esc)";
+      close.dataset.detailClose = "";
+      close.setAttribute("aria-label", "Close details");
+      const head = element("div", "recon-detail-head");
+      head.append(element("h3", "", text), close);
+      return head;
+    }
+
+    // A request of a scan gives the pane back to the scan.
+    function closeDetail() {
+      if (view === "results" && openJob) {
+        openResult = null;
+        renderResults();
+      } else {
+        ++openRequest;
+        pendingId = null;
+        selected = null;
+        if (els.ScanSelection.value === "selected") schedulePlan();
+        renderList();
+      }
+      renderDetail();
+    }
+
     function renderDetail() {
       els.Detail.replaceChildren();
+      els.Detail.hidden = !selected && !(view === "results" && openJob);
       if (view === "results" && openJob) {
         renderResultDetail();
         return;
       }
       if (!selected) {
-        els.Detail.append(element("p", "recon-empty", "Select a template."));
         return;
       }
-      els.Detail.append(element("h3", "", selected.name || selected.id));
+      els.Detail.append(detailHead(selected.name || selected.id));
       const badges = element("div", "templates-detail-badges");
       badges.append(element("span", `severity-badge ${severityClass(selected.severity)}`, selected.severity || "unknown"),
         element("span", "templates-detail-id", selected.id));
@@ -740,6 +766,8 @@
       if (els.ScanSelection.value === "selected") schedulePlan();
       renderList();
       renderDetail();
+      // The details may have taken the row's place.
+      Array.from(els.Rows.children).find((row) => row.dataset.templateId === id)?.scrollIntoView?.({ block: "nearest" });
     }
 
     // ---- Manual scan ----
@@ -1000,7 +1028,7 @@
         renderJobDetail();
         return;
       }
-      els.Detail.append(element("h3", "", `${entry.method} ${shortUrl(entry.url, originOf(openJob))}`));
+      els.Detail.append(detailHead(`${entry.method} ${shortUrl(entry.url, originOf(openJob))}`));
       els.Detail.append(element("p", "recon-help", [entry.error ? "error" : entry.status ?? "—", `${count(entry.ms)} ms`, entry.template_id,
         entry.matched ? "matched" : ""].filter(Boolean).join(" · ")));
       if (!entry.record_id) {
@@ -1455,6 +1483,7 @@
     on(els.Detail, "click", (event) => {
       const record = event.target.closest("[data-record-id]");
       if (record) options.openRecord?.(record.dataset.recordId);
+      if (event.target.closest("[data-detail-close]")) closeDetail();
     });
     on(els.Rows, "click", (event) => {
       let box = event.target.closest("[data-template-toggle]") || event.target.closest("[data-template-auto]");

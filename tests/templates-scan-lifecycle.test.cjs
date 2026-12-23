@@ -168,7 +168,24 @@ test('selecting a template while Start waits keeps that newer template detail op
   f.get('Rows').dispatch('click', { target: inside({ dataset: { templateId: 'example-selected' } }) }); await settle();
   pending.resolve(response(scan('just-started'))); await settle();
   assert.equal(f.get('ResultsTable').classList.contains('hidden'), true);
-  assert.equal(f.get('Detail').children[0].textContent, 'Selected template');
+  assert.equal(f.get('Detail').children[0].children[0].textContent, 'Selected template');
+  f.controller.dispose();
+});
+
+test('a template\'s details close by their ×, and a request\'s go back to the scan', async () => {
+  const f = await fixture();
+  f.intercept((request) => request.url === '/api/templates/example-selected' ? response({ id: 'example-selected', name: 'Selected template', yaml: '' }) : undefined);
+  const close = () => f.get('Detail').dispatch('click', { target: { closest: (selector) => selector === '[data-detail-close]' } });
+  assert.equal(f.get('Detail').hidden, true);
+  f.get('Rows').dispatch('click', { target: inside({ dataset: { templateId: 'example-selected' } }) }); await settle();
+  assert.equal(f.get('Detail').hidden, false);
+  close();
+  assert.equal(f.get('Detail').hidden, true);
+  f.get('ScanStart').dispatch('click'); await settle();
+  const job = f.get('Detail').hidden;
+  close();
+  assert.equal(f.get('ResultsTable').classList.contains('hidden'), false, 'the scan stays open');
+  assert.equal(f.get('Detail').hidden, job);
   f.controller.dispose();
 });
 

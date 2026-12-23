@@ -71,9 +71,9 @@ test("missing saved messages keep existing empty and unavailable presentations",
 for (const useCodeMirror of [false, true]) {
   test(`saved finding detail passes truncation notices to ${useCodeMirror ? "CodeMirror" : "legacy"} panes`, () => {
     const noop = () => {};
-    const element = () => ({ classList: { add: noop, remove: noop }, dataset: {} });
+    const element = () => ({ classList: { add: noop, remove: noop, contains: noop }, dataset: {} });
     const els = {
-      findingsDetailPanel: element(), findingsDetailPlaceholder: element(), findingsDetailContent: element(),
+      findingsDetailPanel: element(), findingsDetailContent: element(),
       findingsDetailSeverity: element(), findingsDetailCategory: element(), findingsDetailTitle: element(),
       findingsDetailJump: element(), findingsReqView: element(), findingsResView: element(),
       findingsReqCM: useCodeMirror ? element() : null, findingsResCM: useCodeMirror ? element() : null,

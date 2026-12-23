@@ -172,7 +172,7 @@ class NodeFixture {
   addEventListener(name, callback) { this.listeners.set(name, callback); }
   removeEventListener(name) { this.listeners.delete(name); }
   emit(name, event = {}) { this.listeners.get(name)?.({ target: this, preventDefault() {}, ...event }); }
-  closest(selector) { return selector === "[data-stop-job]" && this.dataset.stopJob || selector === "[data-endpoint-key]" && this.dataset.endpointKey || selector === "[data-sort]" && this.dataset.sort || selector === "[data-copy-endpoint]" && this.dataset.copyEndpoint || selector === "[data-open-replay]" && this.dataset.openReplay ? this : null; }
+  closest(selector) { return selector === "[data-stop-job]" && this.dataset.stopJob || selector === "[data-endpoint-key]" && this.dataset.endpointKey || selector === "[data-sort]" && this.dataset.sort || selector === "[data-copy-endpoint]" && this.dataset.copyEndpoint || selector === "[data-open-replay]" && this.dataset.openReplay || selector === "[data-detail-close]" && this.dataset.detailClose !== undefined ? this : null; }
 }
 
 function controllerFixture(overrides = {}) {
@@ -992,6 +992,21 @@ test("paging during an inventory read preserves the selected endpoint and clamps
   f.controller.dispose();
 });
 
+test("the details open with an endpoint and close by their ×, and Jobs shows once there is one", async () => {
+  const f = controllerFixture(); await settled();
+  assert.equal(f.node("Detail").hidden, true);
+  assert.equal(f.node("JobsPanel").hidden, true);
+  selectEndpoint(f, f.snapshots.a.endpoints[0]);
+  assert.equal(f.node("Detail").hidden, false);
+  const close = descendants(f.node("Detail")).find(node => node.dataset.detailClose !== undefined);
+  f.node("Detail").emit("click", { target: close });
+  assert.equal(f.node("Detail").hidden, true);
+  assert.equal(detailFields(f), null);
+  f.snapshots.a.jobs = [{ id: "job-1", status: "completed", target_url: "https://example.com", sources: [] }];
+  await f.controller.refresh();
+  assert.equal(f.node("JobsPanel").hidden, false);
+});
+
 test("an empty current snapshot clears old detail and never substitutes a different endpoint", async () => {
   const f = controllerFixture(); await settled();
   const [selected, other] = f.snapshots.a.endpoints;
@@ -999,8 +1014,8 @@ test("an empty current snapshot clears old detail and never substitutes a differ
   f.snapshots.a.endpoints = [];
   await f.controller.refresh();
   assert.equal(detailFields(f), null);
-  assert.match(f.node("Detail").textContent, /Select an endpoint/);
-  assert.doesNotMatch(f.node("Detail").textContent, /api\/0/);
+  assert.equal(f.node("Detail").hidden, true);
+  assert.equal(f.node("Detail").textContent, "");
   assert.equal(f.node("PageMeta").textContent, "");
   f.snapshots.a.endpoints = [other];
   await f.controller.refresh();
@@ -1574,7 +1589,7 @@ test('scan layout lists every source under one Sources group without weakening c
 
 test('scan layout keeps runtime empty states concise while leaving errors available', () => {
   const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../web/recon.js'), 'utf8');
-  for (const copy of ['No jobs yet.', 'Select an endpoint.', 'No endpoints yet.', 'No matching endpoints.']) assert.ok(source.includes(copy), copy);
+  for (const copy of ['No endpoints yet.', 'No matching endpoints.']) assert.ok(source.includes(copy), copy);
   assert.ok(!source.includes('Choose a target and start discovery.'));
   assert.match(source, /showNotice\(els.ActionStatus, actionMessage, actionError\)/);
 });

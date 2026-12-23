@@ -55,7 +55,7 @@ function fixture() {
   const selectedRow = element({ classes: ["selected"] });
   const els = {
     findingsDetailJump: element(), findingsBody: element({ innerHTML: "<tr>Old finding</tr>" }),
-    findingsDetailContent: element(), findingsDetailPlaceholder: element({ classes: ["hidden"] }),
+    findingsDetailContent: element(),
     findingsDetailTitle: element({ textContent: finding.title }),
     findingsDetailCategory: element({ textContent: finding.category }),
     findingsDetailDesc: element({ textContent: "Old description" }),
@@ -201,7 +201,6 @@ function assertCleared(f) {
   assert.equal(f.selectedRow.classes.has("selected"), false);
   assert.match(f.els.findingsBody.innerHTML, /No findings yet/);
   assert.equal(f.els.findingsDetailContent.classes.has("hidden"), true);
-  assert.equal(f.els.findingsDetailPlaceholder.classes.has("hidden"), false);
   for (const name of ["findingsDetailTitle", "findingsDetailCategory", "findingsDetailDesc",
     "findingsBadge"]) assert.equal(f.els[name].textContent, "", name);
   for (const name of ["findingsReqView", "findingsResView"]) assert.equal(f.els[name].innerHTML, "", name);

@@ -7464,12 +7464,6 @@ button.utility-button.replay-tab-add {
   overflow: hidden;
 }
 
-.findings-detail-placeholder {
-  padding: 12px 14px;
-  color: var(--text-dim);
-  font-size: var(--font-sm);
-}
-
 .findings-detail-content {
   display: flex;
   flex-direction: column;
@@ -9174,10 +9168,6 @@ button.utility-button.replay-tab-add {
 
 .oast-table {
   table-layout: fixed;
-}
-
-.oast-detail > .pane-header.hidden + .editor-panel > pre {
-  color: var(--text-dim);
 }
 
 /* ─── CodeMirror 6 Integration ─── */
@@ -10924,6 +10914,14 @@ button.utility-button.replay-tab-add {
 .recon-search-controls select { flex: 0 0 auto; width: auto; min-width: 130px; }
 /* The divider between list and detail sets --list-detail-width. */
 .recon-results { display: grid; grid-template-columns: minmax(0, 1fr) 1px var(--list-detail-width, minmax(230px, 34%)); flex: 1; min-height: 0; overflow: hidden; }
+/* Nothing selected: the list has all the room, and no pane stands empty. */
+#findingsPanel:has(#findingsDetailContent.hidden) > :is(.findings-detail-resizer, .findings-detail-panel),
+.oast-detail[hidden], .stack-resizer:has(+ .oast-detail[hidden]) { display: none; }
+.oast-list:has(~ .oast-detail[hidden]) { flex: 1 1 0; }
+.recon-jobs-panel[hidden] { display: none; }
+.recon-jobs-panel[hidden] + .recon-inventory { grid-row: 1 / -1; }
+.recon-results:has(> .recon-detail[hidden]) { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.recon-results:has(> .recon-detail[hidden]) > .list-detail-resizer { display: none; }
 .recon-table-scroll { min-width: 0; overflow: auto; }
 .recon-table-scroll:focus-visible { outline: 2px solid var(--info); outline-offset: -2px; }
 .recon-table { width: 100%; table-layout: fixed; }
@@ -10945,6 +10943,8 @@ button.utility-button.replay-tab-add {
 .recon-detail > .recon-empty { padding: 0; }
 .recon-detail { overflow: auto; border-left: 1px solid var(--line); padding: 12px; background: var(--panel-code-alt); user-select: text; -webkit-user-select: text; }
 .recon-detail h3 { margin: 0 0 12px; font-size: var(--font-md); }
+.recon-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.recon-detail-head h3 { min-width: 0; overflow-wrap: anywhere; }
 .recon-detail h4 { margin: 16px 0 8px; font-size: var(--font-sm); color: var(--text-soft); }
 .recon-detail-fields { margin: 0; display: grid; gap: 4px; }
 .recon-detail-fields dt { color: var(--text-dim); font-size: var(--font-xs); }

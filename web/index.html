@@ -794,9 +794,6 @@
             </div>
             <div class="findings-detail-resizer" id="findingsDetailResizer"></div>
             <div class="findings-detail-panel" id="findingsDetailPanel">
-              <div class="findings-detail-placeholder" id="findingsDetailPlaceholder">
-                <span class="text-muted">Select a finding.</span>
-              </div>
               <div class="findings-detail-content hidden" id="findingsDetailContent">
                 <div class="findings-detail-header">
                   <div class="findings-detail-info">
@@ -808,7 +805,7 @@
                     <button class="secondary-action findings-jump-btn" id="findingsDetailSendReplay" type="button" title="Send to Replay (⌘ + R)">Replay</button>
                     <button class="secondary-action findings-jump-btn" id="findingsDetailSendFuzzer" type="button" title="Send to Fuzzer">Fuzzer</button>
                     <button class="secondary-action findings-jump-btn" id="findingsDetailJump" type="button">Jump</button>
-                    <button class="utility-button" id="findingsDetailClose" type="button" aria-label="Close finding detail">&times;</button>
+                    <button class="frame-detail-close" id="findingsDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close finding detail">&times;</button>
                   </div>
                 </div>
                 <div class="findings-detail-desc" id="findingsDetailDesc"></div>
@@ -899,12 +896,13 @@
                 </div>
               </section>
               <div class="stack-resizer" id="oastStackResizer" role="separator" aria-orientation="horizontal" aria-label="Resize callbacks and detail panes"></div>
-              <section class="panel-card oast-detail">
-                <header class="pane-header hidden">
+              <section class="panel-card oast-detail" id="oastDetail" hidden>
+                <header class="pane-header">
                   <strong id="oastDetailTitle"></strong>
+                  <button class="frame-detail-close" id="oastDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close callback detail">&times;</button>
                 </header>
                 <div class="editor-panel">
-                  <pre class="simple-code-view" id="oastDetailView" tabindex="0">Select a callback.</pre>
+                  <pre class="simple-code-view" id="oastDetailView" tabindex="0"></pre>
                 </div>
               </section>
             </div>
@@ -1886,7 +1884,7 @@
               <p class="recon-notice hidden" id="reconActionStatus" role="status" aria-live="polite"></p>
             </form>
           </section>
-          <section class="panel-card recon-jobs-panel" aria-labelledby="reconJobsTitle">
+          <section class="panel-card recon-jobs-panel" id="reconJobsPanel" aria-labelledby="reconJobsTitle" hidden>
             <header class="panel-toolbar"><h2 id="reconJobsTitle">Jobs</h2><span id="reconJobsMeta" class="recon-help"></span></header>
             <div id="reconJobs" class="recon-jobs"><p class="recon-empty">No jobs yet.</p></div>
           </section>
@@ -1910,7 +1908,7 @@
                 </table>
               </div>
               <div class="pane-resizer list-detail-resizer" role="separator" aria-orientation="vertical" aria-label="Resize the list and its details" tabindex="0" title="Drag to resize; double-click to reset"></div>
-              <aside class="recon-detail" id="reconDetail" aria-labelledby="reconDetailTitle"><h3 id="reconDetailTitle">Endpoint details</h3><p class="recon-help">Select an endpoint.</p></aside>
+              <aside class="recon-detail" id="reconDetail" aria-labelledby="reconDetailTitle" hidden></aside>
             </div>
             <footer class="recon-pagination hidden" id="reconPagination">
               <span id="reconPageMeta"></span>
@@ -2069,7 +2067,7 @@
                 </table>
               </div>
               <div class="pane-resizer list-detail-resizer" role="separator" aria-orientation="vertical" aria-label="Resize the list and its details" tabindex="0" title="Drag to resize; double-click to reset"></div>
-              <aside class="recon-detail" id="templatesDetail" aria-label="Template details"></aside>
+              <aside class="recon-detail" id="templatesDetail" aria-label="Template details" hidden></aside>
             </div>
             <footer class="recon-pagination" id="templatesPagination">
               <span id="templatesPageMeta"></span>
