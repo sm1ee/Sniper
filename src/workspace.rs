@@ -260,12 +260,19 @@ pub(crate) enum WorkspaceTransformError<E> {
 /// What sniper-cli sends as its workspace `client_id`.
 pub const CLI_WORKSPACE_CLIENT_ID: &str = "sniper-cli";
 
-/// Replay's rows, top to bottom: pinned, the CLI's, then the rest, with every
-/// group.
-fn replay_row(tab: &ReplayTabState) -> u8 {
+/// Replay's rows, top to bottom: pinned, the CLI's, then the rest. A group is
+/// the CLI's until a person's tab is in it.
+fn replay_row(tab: &ReplayTabState, tabs: &[ReplayTabState]) -> u8 {
+    let group = tab.group.as_deref().unwrap_or_default();
+    let persons_group = || {
+        !group.is_empty()
+            && tabs.iter().any(|other| {
+                other.group.as_deref() == Some(group) && !other.pinned && other.opened_by.is_none()
+            })
+    };
     if tab.pinned {
         0
-    } else if tab.opened_by.is_some() && tab.group.as_deref().unwrap_or_default().is_empty() {
+    } else if tab.opened_by.is_some() && !persons_group() {
         1
     } else {
         2
@@ -373,7 +380,7 @@ pub(crate) fn transform_saved_replay_tab(
                 .fold(current.replay.tab_sequence, usize::max);
             if current.replay.active_tab_id.as_deref() == Some(tab_id) {
                 let mut visual: Vec<_> = current.replay.tabs.iter().collect();
-                visual.sort_by_key(|tab| replay_row(tab));
+                visual.sort_by_cached_key(|tab| replay_row(tab, &current.replay.tabs));
                 let position = visual.iter().position(|tab| tab.id == tab_id).unwrap();
                 next.replay.active_tab_id = position
                     .checked_sub(1)
@@ -1208,11 +1215,13 @@ mod saved_http_tab_tests {
     }
 
     #[test]
-    fn a_grouped_tab_is_on_the_last_row_whoever_opened_it() {
+    fn a_group_is_on_the_agents_row_until_a_persons_tab_is_in_it() {
         let mut current = fixture();
-        // Rows: pinned | first, middle, last (an agent's, in a group).
+        // Rows: pinned | first, middle, last (an agent's, in middle's group).
         current.replay.tabs[2].opened_by = Some("Claude".into());
         current.replay.tabs[2].group = Some("login".into());
+        current.replay.tabs[1].group = Some("login".into());
+        current.replay.tabs[1].pinned = false;
         current.replay.active_tab_id = Some("first".into());
         let close = |current: &WorkspaceStateSnapshot| {
             transform_saved_replay_tab(current, "first", SavedReplayTabOperation::Close, "CLI")
@@ -1221,7 +1230,11 @@ mod saved_http_tab_tests {
                 .active_tab_id
         };
         assert_eq!(close(&current).as_deref(), Some("pinned"));
-        // Taken out of it, an agent's tab is on the agent's row again.
+        // A pinned tab of the group is on its own row, and does not count.
+        current.replay.tabs[1].pinned = true;
+        assert_eq!(close(&current).as_deref(), Some("last"));
+        // Taken out of it, an agent's tab is on the agent's row as well.
+        current.replay.tabs[1].pinned = false;
         current.replay.tabs[2].group = Some(String::new());
         assert_eq!(close(&current).as_deref(), Some("last"));
     }

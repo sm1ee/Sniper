@@ -83,7 +83,8 @@ conflict is resolved. Copy the draft before reloading. Pin changes made
 elsewhere merge even during an edit, unless the pin was also changed locally.
 
 Tabs sniper-cli opened sit on a blue row under the pinned one, each with who
-opened it before its name. Dragging one to another row, or pinning it, makes it
-the person's; a person cannot drag a tab into that row. A tab the person opened
+opened it before its name. A group of such tabs sits there too, until a tab the
+person opened is in it. Dragging a tab or a group to the last row, or pinning a
+tab, makes it the person's; a person cannot drag a tab into the blue row. A tab the person opened
 that sniper-cli changed shows a blue dot, naming who changed it, until they
 select it.

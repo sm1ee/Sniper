@@ -1,5 +1,6 @@
 // Replay tabs in groups: a group is the tabs that carry one name. It is a box
-// on the last row, where its first tab is, and folds to its name.
+// where its first tab is, on an agent's row while every tab in it is an
+// agent's and on the last row otherwise, and folds to its name.
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const vm = require("node:vm");
@@ -22,11 +23,12 @@ function strip(tabs, extra = {}) {
     scheduleWorkspaceStateSave: () => calls.saves++,
     persistReplayTabMetadataEdit: (tab, field, previous) => calls.pins.push([tab.id, previous]),
   });
-  // What is on the last row, a group as [its name, its tabs].
-  const drawn = () => {
+  // What is on a row, the last one by default, a group as [its name, its tabs].
+  const drawn = (rowName = "tabs") => {
     context.renderReplayTabs();
     const row = [], open = [];
-    for (const [tag] of markup.split('data-replay-tab-row="tabs"')[1].matchAll(/<div\b[^>]*>|<\/div>/g)) {
+    const inside = markup.split(`data-replay-tab-row="${rowName}"`)[1].split("data-replay-tab-row=")[0];
+    for (const [tag] of inside.matchAll(/<div\b[^>]*>|<\/div>/g)) {
       if (tag === "</div>") { open.pop(); continue; }
       const into = open.at(-1) || row;
       const id = tag.match(/data-replay-tab-id="([^"]+)"/)?.[1];
@@ -63,6 +65,54 @@ test("a group is drawn once, where its first tab is, whoever opened its tabs", (
   assert.match(agentRow, /data-replay-tab-id="agent"/);
   assert.doesNotMatch(agentRow, /data-replay-tab-id="g2"/);
   assert.match(f.markup().split('data-replay-tab-id="g2"')[1].split("</div>")[0], /data-actor="Claude"/, "it still says who opened it");
+});
+
+test("a group with an agent's tabs alone is on the agent's row, until a person's tab is in it", () => {
+  const f = strip([{ id: "mine" }, { id: "g1", group: "check", openedBy: "Claude" }, { id: "loose", openedBy: "Claude" },
+    { id: "g2", group: "check", openedBy: "Codex" }, { id: "p", group: "check", pinned: true }]);
+  assert.deepEqual(plain(f.drawn("agent")), [["check", ["g1", "g2"]], "loose"], "a pinned tab is on its own row and does not count");
+  assert.deepEqual(plain(f.drawn()), ["mine"]);
+  assert.match(f.markup(), /class="replay-tab [^"]*agent" data-replay-tab-id="g1"/, "its tabs look like the row's others");
+  f.context.toggleReplayTabGroup("check");
+  assert.deepEqual(plain(f.drawn("agent")), [["check", []], "loose"], "it folds there as well");
+  f.context.toggleReplayTabGroup("check");
+  f.context.moveReplayTabsToGroup(["mine"], "check");
+  assert.deepEqual(plain(f.drawn("agent")), ["loose"]);
+  assert.deepEqual(plain(f.drawn()), [["check", ["g1", "g2", "mine"]]]);
+});
+
+test("a person takes an agent's group by dragging it to the last row", () => {
+  const tabs = () => [{ id: "g1", group: "check", openedBy: "Claude" }, { id: "g2", group: "check", openedBy: "Claude" },
+    { id: "loose", openedBy: "Claude" }, { id: "mine" }];
+  const f = strip(tabs());
+  f.drawn();
+  f.drop("g1", { replayTabRow: "agent" }, f.beside("loose"), null, { replayTabGroup: "check" });
+  assert.deepEqual(plain(f.drawn("agent")), ["loose", ["check", ["g1", "g2"]]], "on its own row it only moves");
+  f.drop("g1", { replayTabRow: "tabs" }, f.beside("mine"), null, { replayTabGroup: "check" });
+  assert.deepEqual(plain(f.drawn("agent")), ["loose"]);
+  assert.deepEqual(plain(f.drawn()), ["mine", ["check", ["g1", "g2"]]]);
+  assert.deepEqual(plain(f.state.replayTabs.map((tab) => tab.openedBy || "")), ["Claude", "", "", ""]);
+  const only = strip(tabs().slice(0, 2));
+  only.drawn();
+  only.drop("g1", { replayTabRow: "tabs" }, null, null, { replayTabGroup: "check" });
+  assert.deepEqual(plain(only.drawn()), [["check", ["g1", "g2"]]], "also with nothing on the last row");
+  assert.equal(only.calls.saves, 1);
+});
+
+test("where a dragged group can go: an agent's to its row and the last one, a person's to the last one alone", () => {
+  const rows = ["pinned", "agent", "tabs"].map((name, index) => ({ dataset: { replayTabRow: name },
+    getBoundingClientRect: () => ({ left: 0, right: 400, width: 400, top: index * 40, bottom: index * 40 + 32, height: 32 }) }));
+  const aimed = (tabs, clientY) => {
+    const state = { replayTabs: tabs };
+    const context = loadFunctions(["replayTabDropRow", "replayTabById", "replayTabRow", "replayGroupTabs"],
+      { state, els: { replayTabStrip: { querySelectorAll: () => rows } } });
+    vm.runInContext('var replayTabDragId = "g1";', context);
+    return context.replayTabDropRow({ clientX: 10, clientY }, { dataset: { replayTabGroup: "check" } }).dataset.replayTabRow;
+  };
+  const agents = [{ id: "g1", group: "check", openedBy: "Claude" }];
+  assert.deepEqual([10, 50, 90].map((y) => aimed(agents, y)), ["agent", "agent", "tabs"], "a group is never pinned");
+  const mixed = [...agents, { id: "g2", group: "check" }];
+  assert.deepEqual([10, 50, 90].map((y) => aimed(mixed, y)), ["tabs", "tabs", "tabs"]);
 });
 
 test("a group's name is text", () => {

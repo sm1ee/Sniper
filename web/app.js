@@ -25097,15 +25097,18 @@ function getActiveReplayTab() {
   return state.replayTabs.find((tab) => tab.id === state.activeReplayTabId) || null;
 }
 
-// The strip's rows, top to bottom: pinned, an agent's, then the rest with
-// every group.
+// The strip's rows, top to bottom: pinned, an agent's, then the rest. A group
+// is an agent's until a person's tab is in it.
 function replayTabRow(tab) {
-  return tab.pinned ? "pinned" : tab.openedBy && !tab.group ? "agent" : "tabs";
+  if (tab.pinned) return "pinned";
+  const agents = tab.openedBy && (!tab.group || replayGroupTabs(tab.group).every((other) => other.openedBy));
+  return agents ? "agent" : "tabs";
 }
 
 function getReplayTabVisualOrder() {
   const rows = ["pinned", "agent", "tabs"];
-  return [...state.replayTabs].sort((a, b) => rows.indexOf(replayTabRow(a)) - rows.indexOf(replayTabRow(b)));
+  const place = new Map(state.replayTabs.map((tab) => [tab, rows.indexOf(replayTabRow(tab))]));
+  return [...state.replayTabs].sort((a, b) => place.get(a) - place.get(b));
 }
 
 // The tabs that are on the strip: a folded group shows the open one alone.
@@ -25322,6 +25325,7 @@ function commitReplayTabDrag() {
     const wholeGroup = slot.dataset?.replayTabGroup;
     const ids = wholeGroup ? replayGroupTabs(wholeGroup).map((tab) => tab.id) : replayTabsWith(draggedId);
     const { replayTabRow: row, replayTabGroup: group } = slot.parentElement?.dataset || {};
+    const takesGroup = wholeGroup && row === "tabs" && replayTabRow(replayTabById(draggedId)) === "agent";
     // The nearest tab on that side of the slot that stays where it is. A group
     // stands there for its tabs, from its end after one and its start before.
     const neighbour = (side, end) => {
@@ -25343,6 +25347,10 @@ function commitReplayTabDrag() {
       if (beside) moved = moveReplayTabBeside(tab.id, beside, placeAfter) || moved;
       beside = tab.id;
       placeAfter = true;
+      if (takesGroup) {
+        tab.openedBy = null;
+        moved = true;
+      }
       if (wholeGroup) continue;
       const pinned = row === "pinned";
       if (!!tab.pinned !== pinned) {
@@ -25378,8 +25386,8 @@ function commitReplayTabDrag() {
 // on-screen order, and two neighbours split at the gap between them: by height
 // when stacked, sideways when they share a line, as a pin zone opened beside
 // the tabs does (see dragstart). A person cannot put a tab among an agent's, so
-// over that row theirs stays with the rest.
-function replayTabDropRow(event) {
+// over that row theirs stays with the rest. A group is not pinned as one.
+function replayTabDropRow(event, slot) {
   const middle = (box) => (box.top + box.bottom) / 2;
   const sameLine = (a, b) => Math.abs(middle(a) - middle(b)) < Math.min(a.height, b.height) / 2;
   const rows = Array.from(els.replayTabStrip.querySelectorAll(".replay-tab-list"),
@@ -25397,8 +25405,12 @@ function replayTabDropRow(event) {
   }
   const target = rows[index]?.row || null;
   const dragged = replayTabById(replayTabDragId);
-  if (target?.dataset?.replayTabRow === "agent" && !(dragged?.openedBy && !dragged.pinned)) {
-    return rows.find(({ row }) => row.dataset?.replayTabRow === "tabs")?.row || null;
+  const group = slot?.dataset.replayTabGroup;
+  const agents = group ? replayTabRow(dragged) === "agent" : dragged?.openedBy && !dragged.pinned;
+  const aimed = target?.dataset?.replayTabRow;
+  if ((aimed === "agent" && !agents) || (aimed === "pinned" && group)) {
+    const name = agents ? "agent" : "tabs";
+    return rows.find(({ row }) => row.dataset?.replayTabRow === name)?.row || null;
   }
   return target;
 }
@@ -25442,8 +25454,7 @@ function wireReplayTabStripDragCleanup() {
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
     const slot = els.replayTabStrip?.querySelector(".dragging");
-    // A group has only its own row to go to.
-    const row = slot && (slot.dataset.replayTabGroup ? slot.parentElement : replayTabDropRow(event));
+    const row = slot && replayTabDropRow(event, slot);
     if (!row) return;
     const place = replayTabDropPlace(row, slot, event);
     // Scanning the row's tabs beats looking at whatever is under the pointer:
@@ -25485,6 +25496,11 @@ function wireReplayTabDragReorder(element, id) {
     setTimeout(() => {
       if (replayTabDragId !== id) return;
       element.classList.add("dragging");
+      // What is an agent's can go back to its row, so the row stays up even
+      // when the drag has emptied it, or the tab is in a group.
+      const tab = replayTabById(id);
+      els.replayTabStrip.classList.toggle("agent-drag", element.dataset.replayTabGroup
+        ? replayTabRow(tab) === "agent" : !!tab?.openedBy && !tab.pinned);
       if (element.dataset.replayTabGroup) return;
       // With nothing pinned the pinned row is hidden, so the drag opens a pin
       // zone for it — beside the tabs, not on a row above them: a new row would
@@ -25492,10 +25508,6 @@ function wireReplayTabDragReorder(element, id) {
       // be aiming at the pin zone before it had moved.
       els.replayTabStrip.classList.add("tab-dragging");
       els.replayTabStrip.classList.toggle("pin-zone", !els.replayTabStrip.querySelector(".replay-tab.pinned"));
-      // An agent's tab can go back to its row, so the row stays up even when
-      // the tab was the only one on it, or is in a group.
-      const tab = replayTabById(id);
-      els.replayTabStrip.classList.toggle("agent-drag", !!tab?.openedBy && !tab.pinned);
       els.replayTabStrip.classList.toggle("drag-selected", replayTabsWith(id).length > 1);
     }, 0);
     event.dataTransfer.effectAllowed = "move";
@@ -25604,16 +25616,16 @@ function renderReplayTabs(options = {}) {
   const [pinnedTabs, agentTabs, otherTabs] = ["pinned", "agent", "tabs"]
     .map((row) => sortedTabs.filter((tab) => replayTabRow(tab) === row));
   // A group's tabs are side by side: the first of them draws it.
-  const lastRow = otherTabs.map((tab, index) => {
+  const rowMarkup = (tabs) => tabs.map((tab, index) => {
     if (!tab.group) return tabMarkup(tab);
-    return tab.group === otherTabs[index - 1]?.group ? "" : groupMarkup(tab.group);
-  });
+    return tab.group === tabs[index - 1]?.group ? "" : groupMarkup(tab.group);
+  }).join("");
   const play = trackMoves(els.replayTabStrip, ".replay-tab, .replay-tab-group, .replay-tab-group-name",
     (box) => box.dataset.replayTabId ?? `group ${box.dataset.replayTabGroup ?? `name ${box.textContent}`}`);
   els.replayTabStrip.innerHTML =
     `<div class="replay-tab-list replay-tab-list-pinned" data-replay-tab-row="pinned" aria-label="Pinned tabs">${pinnedTabs.map(tabMarkup).join("")}</div>`
-    + `<div class="replay-tab-list replay-tab-list-agent" data-replay-tab-row="agent" aria-label="Opened from sniper-cli">${agentTabs.map(tabMarkup).join("")}</div>`
-    + `<div class="replay-tab-list" data-replay-tab-row="tabs">${lastRow.join("")}</div>`;
+    + `<div class="replay-tab-list replay-tab-list-agent" data-replay-tab-row="agent" aria-label="Opened from sniper-cli">${rowMarkup(agentTabs)}</div>`
+    + `<div class="replay-tab-list" data-replay-tab-row="tabs">${rowMarkup(otherTabs)}</div>`;
   // With no tab row to start a last line, the row above it shares its line
   // with + and the gear. Set here rather than with :has(), so the layout holds
   // while a drag moves a tab between the rows.
