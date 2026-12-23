@@ -1589,7 +1589,7 @@ fn page_text(page: &BrowserPage, steps: usize) -> String {
         text += &format!("{note}\n");
     }
     if !page.url.is_empty() {
-        text += &format!("{}\n{}\n", page.title, page.url);
+        text += &format!("{}\n{}\n", page.title, cut(&page.url, 2_000));
     }
     if page.tabs.len() > 1 {
         for tab in &page.tabs {
@@ -2080,6 +2080,24 @@ fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_with_a_long_address_is_shown_all_the_same() {
+        let page = BrowserPage {
+            url: format!("https://draw.example.com/#{}", "a".repeat(60_000)),
+            title: "Drawing".to_string(),
+            text: "button \"Save\" @21\n".to_string(),
+            next: 18,
+            total: 20,
+            tabs: Vec::new(),
+            notes: Vec::new(),
+            done: 0,
+            failed: None,
+        };
+        let text = cut(&page_text(&page, 0), ANSWER);
+        assert!(text.contains("button \"Save\" @21"));
+        assert!(text.contains("browser_read with from=18"));
+    }
 
     #[test]
     fn a_search_that_shows_a_part_says_how_to_go_on() {
