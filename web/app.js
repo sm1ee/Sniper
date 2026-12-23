@@ -1692,6 +1692,7 @@ function bindEvents() {
   wireTabIndicator(document.querySelector(".main-tabs"));
   wireTopStripFit(document.querySelector(".top-strip"));
   wireHistoryColumnFit();
+  document.fonts?.addEventListener?.("loadingdone", remeasureEditors);
   document.querySelectorAll(".sub-tabs, .target-tabs, .compare-tabs, .view-tabs").forEach(wireTabIndicator);
   wireTabIndicator(els.displaySettingsModal.querySelector(".settings-tabs"));
   wireTabIndicator(document.getElementById("tabs"));
@@ -28459,6 +28460,19 @@ function applyDisplaySettingsState(settings = state.displaySettings) {
   document.body.dataset.uiFont = settings.uiFont;
   document.body.dataset.monoFont = settings.monoFont;
   if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.displayChanged?.();
+  remeasureEditors();
+}
+
+// CodeMirror measures its lines again when an editor changes its size, which one
+// that is taller than its text does not do when the text changes: the numbers
+// stayed where the old lines were.
+function remeasureEditors() {
+  document.querySelectorAll(".cm-editor").forEach((editor) => {
+    const view = CM.EditorView.findFromDOM(editor);
+    if (!view) return;
+    view.viewState.mustMeasureContent = "refresh";
+    view.requestMeasure();
+  });
 }
 
 function isUiSettingsLoadSnapshot(snapshot) {

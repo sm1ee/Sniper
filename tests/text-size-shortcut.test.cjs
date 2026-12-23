@@ -46,3 +46,16 @@ test("a step waits for the saved settings, which it would write over", () => {
   assert.equal(f.context.state.displaySettings.sizePx, 12);
   assert.deepEqual(f.calls, []);
 });
+
+test("every editor measures its lines again after a change of the text", () => {
+  // Its line numbers stood where the old lines had been.
+  const asked = [];
+  const editors = ["request", "response"].map((name) => ({ viewState: {}, requestMeasure() { asked.push([name, this.viewState.mustMeasureContent]); } }));
+  const c = loadFunctions(["applyDisplaySettingsState", "remeasureEditors"], {
+    state: { displaySettings: { sizePx: 10, theme: "charcoal", uiFont: "plex", monoFont: "jetbrains" } },
+    document: { documentElement: { style: { setProperty() {} } }, body: { dataset: {} }, querySelectorAll: () => editors },
+    CM: { EditorView: { findFromDOM: (editor) => editor } },
+  });
+  c.applyDisplaySettingsState();
+  assert.deepEqual(asked, [["request", "refresh"], ["response", "refresh"]]);
+});
