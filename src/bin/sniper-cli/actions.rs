@@ -712,6 +712,20 @@ impl Tools {
                 .stop_on
                 .map(|text| sniper::fuzzer::FuzzerStopMatch { text, regex: false }),
         };
+        let options = sniper::workspace::FuzzerDraftOptions {
+            attack_type: match run.one_at_a_time {
+                true => sniper::fuzzer::FuzzerAttackType::Sniper,
+                false => sniper::fuzzer::FuzzerAttackType::BatteringRam,
+            },
+            url_encode: payload.url_encode,
+            concurrency: payload.concurrency.into(),
+            delay: run.delay_ms.map_or(String::new(), |ms| ms.to_string()),
+            stop_match: payload
+                .stop_match
+                .as_ref()
+                .map_or(String::new(), |stop| stop.text.clone()),
+            stop_regex: false,
+        };
         let mut record: FuzzerAttackRecord = self
             .api
             .post_json_long("/api/fuzzer/attacks", &payload)
@@ -737,6 +751,7 @@ impl Tools {
                     .map(|_| fuzzer_target_request_authority_for_request(&going.request));
                 fuzzer.request_text = text.clone();
                 fuzzer.payloads_text = run.payloads.join("\n");
+                fuzzer.options = Some(options.clone());
                 fuzzer.notice.clear();
                 fuzzer.attack_record_id = Some(record.id);
                 fuzzer.attack_record = None;

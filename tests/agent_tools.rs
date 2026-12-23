@@ -1031,6 +1031,7 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
     let run = |from: &str, payloads: &[&str]| {
         json!({
             "request": 1, "positions": [from], "payloads": payloads,
+            "delay_ms": 5, "url_encode": false, "stop_on": "no such text",
         })
     };
     let (card, told) = fixture
@@ -1068,6 +1069,14 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
         .unwrap()
         .contains("/orders/§1002§"));
     assert_eq!(fuzzer().await["payloads_text"], "1\n2");
+    // Start sends it again as the agent did.
+    assert_eq!(
+        fuzzer().await["options"],
+        json!({
+            "attack_type": "battering_ram", "url_encode": false, "concurrency": 1,
+            "delay": "5", "stop_match": "no such text", "stop_regex": false,
+        })
+    );
     let attack = told.split(&[' ', ':']).nth(1).unwrap();
     let started = fixture.last_step();
     assert_eq!(json!(started.item_id), json!(attack), "{started:?}");
