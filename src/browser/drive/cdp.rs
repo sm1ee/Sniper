@@ -30,6 +30,7 @@ const SHOWN: Duration = Duration::from_secs(15);
 /// The tree of a large page is one message.
 const MESSAGE: usize = 64 << 20;
 
+const GONE: &str = "The tab is gone.";
 const NO_ANSWER: &str = "The browser does not answer.";
 
 pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<Outcome, String> {
@@ -38,6 +39,7 @@ pub async fn go(endpoint: &str, drive: &mut Drive, round: Round<'_>) -> Result<O
     let there = |id: &String| tabs.iter().any(|tab| tab.id == *id);
     drive.own.retain(there);
     drive.tab = drive.tab.take().filter(there);
+    drive.before = drive.before.take().filter(there);
     if round.opened {
         // The empty tab of the window that Sniper opened for the agent.
         let empty = |tab: &&Target| origin(&tab.url).is_none();
@@ -232,8 +234,7 @@ impl Wire {
         self.calls += 1;
         let call = json!({ "id": self.calls, "method": method, "params": params });
         let sent = self.socket.send(Message::text(call.to_string())).await;
-        sent.map(|()| self.calls)
-            .map_err(|_| "The tab is gone.".to_string())
+        sent.map(|()| self.calls).map_err(|_| GONE.to_string())
     }
 
     /// The next message, once what it means for the round is done.
@@ -242,7 +243,7 @@ impl Wire {
             let message = match self.socket.next().await {
                 Some(Ok(Message::Text(text))) => text,
                 Some(Ok(message)) if !message.is_close() => continue,
-                _ => return Err("The tab is gone.".to_string()),
+                _ => return Err(GONE.to_string()),
             };
             let Ok(message) = serde_json::from_str::<Value>(&message) else {
                 continue;
@@ -252,11 +253,17 @@ impl Wire {
             match message["method"].as_str() {
                 Some("Page.javascriptDialogOpening") => self.dialog(params).await?,
                 Some("Page.windowOpen") => self.opened_tab = true,
-                Some("Network.requestWillBeSent") => {
-                    if matches!(params["type"].as_str(), Some("Document" | "XHR" | "Fetch")) {
+                Some("Network.requestWillBeSent") => match params["type"].as_str() {
+                    // The page is left, and what it asked for with it. The end of a
+                    // frame's own request may be told to that frame alone.
+                    Some("Document") if params["frameId"] == *self.main => {
+                        self.loading = HashSet::from([request()]);
+                    }
+                    Some("XHR" | "Fetch") => {
                         self.loading.insert(request());
                     }
-                }
+                    _ => {}
+                },
                 Some("Network.loadingFinished" | "Network.loadingFailed") => {
                     self.loading.remove(&request());
                 }
@@ -436,13 +443,21 @@ impl Wire {
         }
     }
 
+    /// Sends what the mouse or the keys do. A page can close itself upon it, which
+    /// `settle` sees.
+    async fn input(&mut self, method: &str, event: Value) -> Result<(), String> {
+        match self.call(method, event).await {
+            Err(why) if why != GONE => Err(why),
+            _ => Ok(()),
+        }
+    }
+
     async fn mouse(&mut self, kind: &str, (x, y): (f64, f64), more: Value) -> Result<(), String> {
         let mut event = json!({ "type": kind, "x": x, "y": y });
         for (key, value) in more.as_object().into_iter().flatten() {
             event[key] = value.clone();
         }
-        self.call("Input.dispatchMouseEvent", event).await?;
-        Ok(())
+        self.input("Input.dispatchMouseEvent", event).await
     }
 
     async fn press(&mut self, name: &str) -> Result<(), String> {
@@ -459,12 +474,11 @@ impl Wire {
         if cfg!(target_os = "macos") && !command.is_empty() {
             event["commands"] = json!([command]);
         }
-        self.call("Input.dispatchKeyEvent", event).await?;
+        self.input("Input.dispatchKeyEvent", event).await?;
         let up = json!({
             "type": "keyUp", "key": key, "code": name, "windowsVirtualKeyCode": code,
         });
-        self.call("Input.dispatchKeyEvent", up).await?;
-        Ok(())
+        self.input("Input.dispatchKeyEvent", up).await
     }
 }
 
@@ -589,7 +603,7 @@ impl Driver<'_> {
                     "type" if text.is_empty() => wire.press("Delete").await?,
                     "type" => {
                         wire.keys_stay().await?;
-                        wire.call("Input.insertText", json!({ "text": text }))
+                        wire.input("Input.insertText", json!({ "text": text }))
                             .await?;
                     }
                     why => return Err(format!("@{target} {why}.")),
@@ -792,6 +806,19 @@ impl Driver<'_> {
 
     /// Waits until the page is quiet, and follows it into a tab it opened.
     async fn settle(&mut self) -> Result<(), String> {
+        match self.follow().await {
+            Err(why) if why == GONE => {}
+            settled => return settled,
+        }
+        // Such as a sign-in that is done. So is the step.
+        self.take_notes();
+        self.notes.push("The tab closed itself.".to_string());
+        self.wire = None;
+        self.drive.tab = self.drive.before.take();
+        Ok(())
+    }
+
+    async fn follow(&mut self) -> Result<(), String> {
         let wire = self.wire().await?;
         quiet(wire).await?;
         if !std::mem::take(&mut wire.opened_tab) {
@@ -803,13 +830,36 @@ impl Driver<'_> {
             if let Some(tab) = new {
                 self.seen.insert(tab.id.clone());
                 self.drive.own.insert(tab.id.clone());
-                self.switch(tab.id).await?;
+                self.drive.before = self.drive.tab.clone();
+                self.switch(tab.id.clone()).await?;
                 self.notes.push("It opened in a new tab.".to_string());
+                self.arrives(&tab.id).await?;
                 return quiet(self.wire().await?).await;
             }
             sleep(Duration::from_millis(100)).await;
         }
         // Such as a window that the browser blocked.
+        Ok(())
+    }
+
+    /// Waits for the first page of a new tab. Its request was sent before this
+    /// connection was there, and until it is answered the tab shows an empty
+    /// page that is as quiet as one can be.
+    async fn arrives(&mut self, id: &str) -> Result<(), String> {
+        let until = Instant::now() + QUIET;
+        while origin(&self.document().await?.1).is_none() {
+            let tabs = self.browser.tabs().await?;
+            let stays = |tab: &Target| tab.id == id && tab.url == "about:blank";
+            if tabs.iter().any(stays) {
+                break;
+            }
+            if Instant::now() >= until {
+                self.notes.push("It is still loading.".to_string());
+                break;
+            }
+            let wire = self.wire().await?;
+            wire.pause(Duration::from_millis(200)).await?;
+        }
         Ok(())
     }
 
@@ -819,8 +869,10 @@ impl Driver<'_> {
         if !self.drive.tab.as_ref().is_some_and(there) {
             self.take_notes();
             self.wire = None;
+            let before = self.drive.before.take().filter(there);
             let own = tabs.iter().find(|tab| self.drive.own.contains(&tab.id));
-            self.drive.tab = own.or(tabs.first()).map(|tab| tab.id.clone());
+            let other = || own.or(tabs.first()).map(|tab| tab.id.clone());
+            self.drive.tab = before.or_else(other);
         }
         let Some(id) = self.drive.tab.clone() else {
             return Ok(Page::not_shown(NO_TAB, Vec::new()));
@@ -1619,6 +1671,59 @@ mod tests {
         let outcome = round(&shop, &mut drive, &[Step::Close]).await.unwrap();
         assert_eq!((outcome.done, outcome.failed), (1, None));
         assert_eq!(drive.page.unwrap().url, SHOP);
+    }
+
+    #[tokio::test]
+    async fn a_new_tab_is_read_once_its_page_has_come() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        let help = "https://shop.example.com/help";
+        round(&shop, &mut drive, &[]).await.unwrap();
+        shop.with(|browser| {
+            browser.click = Some(Brings::Tab(help));
+            browser.on_its_way = 5;
+        });
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!(outcome.notes, ["It opened in a new tab."]);
+        assert_eq!(drive.page.as_ref().unwrap().url, help);
+        // One that stays empty is not waited for.
+        shop.with(|browser| browser.click = Some(Brings::Tab("about:blank")));
+        let begun = Instant::now();
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert!(begun.elapsed() < QUIET / 2);
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_closes_itself_has_done_its_step() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        // Another tab of the agent's, which it did not come from.
+        round(&shop, &mut drive, &[goto("https://shop.example.com/a")])
+            .await
+            .unwrap();
+        round(&shop, &mut drive, &[goto(SHOP)]).await.unwrap();
+        shop.with(|browser| browser.click = Some(Brings::Tab(SHOP)));
+        round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert!(drive.page.as_ref().unwrap().tabs[0].current);
+        shop.with(|browser| {
+            browser.add("https://shop.example.com/b");
+            browser.click = Some(Brings::Closes);
+        });
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(outcome.notes, ["The tab closed itself."]);
+        // The one that it came from is in use again.
+        assert_eq!(drive.page.as_ref().unwrap().url, SHOP);
+    }
+
+    #[tokio::test]
+    async fn a_page_is_waited_for_and_not_what_is_around_it() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        shop.with(|browser| browser.click = Some(Brings::Loads));
+        let begun = Instant::now();
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert!(begun.elapsed() < QUIET / 2);
     }
 
     #[tokio::test]

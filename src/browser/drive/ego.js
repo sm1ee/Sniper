@@ -194,21 +194,26 @@ async function scroll(page, up) {
   await page.mouse.wheel(0, height * (up ? -0.8 : 0.8));
 }
 
-// Answers a dialog that a step brought up, and follows it into a new tab.
+// Answers a dialog that a step brought up, and follows it into a new tab. The
+// step is done by then, so nothing here makes it a failed one.
 async function follow(step, receipt) {
   const dialog = receipt?.dialog;
   if (dialog) {
     const ok = step.accept === true || ["alert", "beforeunload"].includes(dialog.type);
     dialogs.push({ kind: dialog.type ?? "", said: dialog.message ?? "", ok });
-    await (ok ? tab.page.acceptDialog() : tab.page.dismissDialog());
+    try {
+      await (ok ? tab.page.acceptDialog() : tab.page.dismissDialog());
+    } catch {
+      notes.push("The dialog could not be answered.");
+    }
   }
   const popup = receipt?.popups?.[0];
   if (popup) {
     await pick(popup.label);
-    await tab.page.waitForLoadState();
     notes.push("It opened in a new tab.");
+    await tab.page.waitForLoadState().catch(() => {});
   }
-  await quiet();
+  await quiet().catch(() => {});
 }
 
 // What a line of the text says of its mark: the role, the name, and where it

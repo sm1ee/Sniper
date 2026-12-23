@@ -577,8 +577,22 @@ mod tests {
             assert_eq!(drive.page.as_ref().unwrap().url, SHOP);
         }
 
-        ego.change(|state| state["click"] = json!({ "popup": "https://shop.example.com/help" }));
+        // A click that was made stays one, whatever comes of what it brought up.
+        ego.change(|state| {
+            state["hangs"] = json!(false);
+            state["click"] = json!({ "dialog": { "type": "alert", "message": "Saved" } });
+            state["gone"] = json!(true);
+        });
         let outcome = ego.does(&mut drive, &[click(false)]).await;
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(outcome.notes[1], "The dialog could not be answered.");
+        ego.change(|state| {
+            state["open"] = Value::Null;
+            state["click"] = json!({ "popup": "https://shop.example.com/help" });
+            state["never_loads"] = json!(true);
+        });
+        let outcome = ego.does(&mut drive, &[click(false)]).await;
+        assert_eq!((outcome.done, outcome.failed), (1, None));
         assert_eq!(outcome.notes, ["It opened in a new tab."]);
         let page = drive.page.clone().unwrap();
         assert_eq!(page.url, "https://shop.example.com/help");

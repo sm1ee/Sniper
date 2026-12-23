@@ -26,6 +26,11 @@ pub enum Brings {
     Name(&'static str),
     /// Another page, which asks for an OK while it loads.
     Asks(&'static str),
+    /// Requests: one of the page that is left, that of the next page, and one of
+    /// a frame of another site, whose end is told elsewhere.
+    Loads,
+    /// The end of the tab.
+    Closes,
 }
 
 #[derive(Default)]
@@ -46,6 +51,8 @@ pub struct Browser {
     pub comes_up: Option<&'static str>,
     /// The kind of a dialog that is open before anybody connects.
     pub open: Option<&'static str>,
+    /// How often a new tab still says that its page has not come.
+    pub on_its_way: usize,
     /// Whether the page asks before it is left.
     pub holds_on: bool,
     /// What `DOM.describeNode` says of the element that has the keys.
@@ -152,7 +159,17 @@ impl Devtools {
             let (result, event) =
                 self.with(|browser| browser.answer(&tab, method, &call["params"]));
             let answer = json!({ "id": call["id"], "result": result });
-            if let Some(event) = &event {
+            if method != "Page.close"
+                && !self.with(|browser| browser.tabs.iter().any(|(id, _)| *id == tab))
+            {
+                return;
+            }
+            let more = event.as_ref().and_then(Value::as_array);
+            for event in more
+                .into_iter()
+                .flatten()
+                .chain(event.as_ref().filter(|it| it.is_object()))
+            {
                 let _ = socket.send(Message::text(event.to_string())).await;
             }
             if event.is_some_and(|event| event["method"] == "Page.javascriptDialogOpening") {
@@ -216,8 +233,13 @@ impl Browser {
             "Page.getFrameTree" => {
                 let url = self.tabs.iter().find(|(id, _)| id == tab);
                 let document = format!("{tab}-{}", self.documents[tab]);
+                let mut url = url.map(|tab| tab.1.as_str());
+                if tab != "T1" && self.on_its_way > 0 {
+                    self.on_its_way -= 1;
+                    url = Some(":");
+                }
                 json!({ "frameTree": { "frame": {
-                    "id": "main", "loaderId": document, "url": url.map(|tab| &tab.1),
+                    "id": "main", "loaderId": document, "url": url,
                 } } })
             }
             "Accessibility.getFullAXTree" => json!({ "nodes": self.nodes }),
@@ -319,6 +341,23 @@ impl Browser {
                     Some(Brings::Tab(url)) => {
                         self.add(url);
                         event("Page.windowOpen", json!({ "url": url }))
+                    }
+                    Some(Brings::Loads) => {
+                        let asked = |id: &str, kind: &str, frame: &str| {
+                            let asked = json!({ "requestId": id, "type": kind, "frameId": frame });
+                            event("Network.requestWillBeSent", asked)
+                        };
+                        let page = json!({ "requestId": "page" });
+                        Some(json!([
+                            asked("left", "Fetch", "main"),
+                            asked("page", "Document", "main"),
+                            event("Network.loadingFinished", page),
+                            asked("frame", "Document", "other"),
+                        ]))
+                    }
+                    Some(Brings::Closes) => {
+                        self.tabs.retain(|(id, _)| id != tab);
+                        None
                     }
                     Some(Brings::Name(name)) => {
                         self.nodes[1]["name"]["value"] = json!(name);

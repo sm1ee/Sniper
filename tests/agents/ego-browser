@@ -35,6 +35,7 @@ function pageOf(tab) {
     if (type) throw new Error(`cannot run while a JavaScript ${type} dialog ("${message}") is open`);
   };
   const answer = (name) => async () => {
+    if (state.gone) state.open = null;
     if (!state.open) throw new Error("no dialog is open");
     called(name);
     [state.open, state.next] = [state.next, null];
@@ -73,7 +74,9 @@ function pageOf(tab) {
       called(method);
       if (state.holds_on) state.open = { type: "beforeunload", message: "" };
     },
-    waitForLoadState: async () => {},
+    async waitForLoadState() {
+      if (state.never_loads) throw new Error("page.waitForLoadState(load) timed out");
+    },
     keyboard: { press: async (key) => void calls.push(["keyboard.press", key]) },
     async evaluate(run, given) {
       await free();

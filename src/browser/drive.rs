@@ -512,6 +512,8 @@ pub struct Drive {
     space: String,
     /// The tab in use.
     tab: Option<String>,
+    /// The one before it, where a page opened the tab in use.
+    before: Option<String>,
     /// The tabs the agent opened. The others are the person's: it reads them,
     /// but closes none and leads none elsewhere. ego knows its own itself.
     own: HashSet<String>,
