@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const vm = require('node:vm');
 const { loadFunctions } = require('./frontend-test-helpers.cjs');
 const noop = () => {};
 const element = () => ({ innerHTML: '', classList: { remove: noop, add: noop } });
@@ -194,6 +195,26 @@ test('large ordinary JSON formats consistently without modifying its source', ()
   const value = { rows: Array.from({ length: 2000 }, (_, i) => ({ i, text: 'café 文 😀' })) };
   const body = JSON.stringify(value);
   assert.equal(c.prettyJsonText(body), JSON.stringify(value, null, 2));
+});
+
+// WebKit's regular expressions give up on a very long string without an error,
+// and the match ends there. Its limit is per step of a repeated group.
+test('Pretty gives back all of a body when a pattern gives up inside it', () => {
+  const body = `{"image":"${'A'.repeat(3000)}","amount":1000, "to":"b o b"}`;
+  const text = vm.runInContext('String.prototype', c);
+  const { match } = text;
+  text.match = function (pattern) {
+    const tokens = Reflect.apply(match, this, [pattern]);
+    const lost = tokens.findIndex(token => token.length > 2000);
+    return lost === -1 ? tokens : tokens.slice(0, lost);
+  };
+  try {
+    assert.equal(c.prettyJsonText(body), body);
+    assert.equal(c.prettyFormat(`POST / HTTP/1.1\n\n${body}`, {}, { jsonLines: false }), `POST / HTTP/1.1\n\n${body}`);
+  } finally {
+    text.match = match;
+  }
+  assert.equal(c.prettyJsonText(body), `{\n  "image": "${'A'.repeat(3000)}",\n  "amount": 1000,\n  "to": "b o b"\n}`);
 });
 
 function bytesFromHex(text) {

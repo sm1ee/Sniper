@@ -30823,7 +30823,11 @@ function prettyJsonText(text) {
   // Validate only. Re-serializing the parsed value rounds large numbers and
   // discards duplicate keys, so formatting must retain the original tokens.
   JSON.parse(text);
-  const tokens = text.match(/"(?:\\.|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:]+/g) || [];
+  // A group repeated once for each character is where WebKit gives up on a long
+  // string: it matches nothing from there on, without an error. What still does
+  // not give back all of the text is shown as it is.
+  const tokens = text.match(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}\[\],:]|[^\s{}\[\],:"]+/g) || [];
+  if (tokens.join("").replace(/\s+/g, "") !== text.replace(/\s+/g, "")) return text;
   const parts = [];
   let depth = 0;
   for (let index = 0; index < tokens.length; index += 1) {
