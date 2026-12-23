@@ -936,6 +936,7 @@ pub async fn try_send_replay_request_for_session(
         None,
         Some(REPLAY_TIMEOUTS),
         None,
+        None,
         as_written,
     )
     .await;
@@ -1356,6 +1357,7 @@ pub(crate) async fn send_template_scan_request(
             None,
             SocketPeerCapture::Disabled,
             request_color.clone(),
+            None,
             None,
             None,
             None,
@@ -3367,15 +3369,14 @@ fn rebuild_response(
     let mut sanitized = headers;
     let upstream_content_length = sanitized.get(CONTENT_LENGTH).cloned();
     strip_hop_by_hop_headers(&mut sanitized);
-    sanitized.remove(CONTENT_LENGTH);
     if response_must_not_include_content_length(status) {
-        sanitized.remove(CONTENT_LENGTH);
+        take_out_header(&mut sanitized, &CONTENT_LENGTH);
     } else if request_method.eq_ignore_ascii_case("HEAD") || status == StatusCode::NOT_MODIFIED {
         if let Some(value) = upstream_content_length {
             sanitized.insert(CONTENT_LENGTH, value);
         }
-    } else if let Ok(value) = HeaderValue::from_str(&body.len().to_string()) {
-        sanitized.insert(CONTENT_LENGTH, value);
+    } else {
+        sanitized.insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
     }
 
     let wire_body = if response_must_not_include_body(status, request_method) {
@@ -3412,18 +3413,16 @@ fn rebuild_streaming_response(
     let upstream_content_length = sanitized.get(CONTENT_LENGTH).cloned();
     strip_hop_by_hop_headers(&mut sanitized);
     if response_must_not_include_content_length(status) {
-        sanitized.remove(CONTENT_LENGTH);
+        take_out_header(&mut sanitized, &CONTENT_LENGTH);
     } else if request_method.eq_ignore_ascii_case("HEAD") || status == StatusCode::NOT_MODIFIED {
-        sanitized.remove(CONTENT_LENGTH);
         if let Some(value) = upstream_content_length {
             sanitized.insert(CONTENT_LENGTH, value);
         }
-    } else {
+    } else if let Some(length) = length {
         // Not the header: beside chunks it can name another length.
-        sanitized.remove(CONTENT_LENGTH);
-        if let Some(length) = length {
-            sanitized.insert(CONTENT_LENGTH, HeaderValue::from(length));
-        }
+        sanitized.insert(CONTENT_LENGTH, HeaderValue::from(length));
+    } else {
+        take_out_header(&mut sanitized, &CONTENT_LENGTH);
     }
 
     let wire_body = if response_must_not_include_body(status, request_method) {
@@ -3456,6 +3455,17 @@ fn response_allows_synthesized_content_length(status: StatusCode) -> bool {
     !response_must_not_include_content_length(status) && status != StatusCode::NOT_MODIFIED
 }
 
+/// Takes a header out and leaves the rest in their order. `HeaderMap::remove`
+/// puts the last one in the place of the one it takes.
+fn take_out_header(headers: &mut HeaderMap, name: &HeaderName) {
+    if headers.contains_key(name) {
+        let rest = headers.iter().filter(|(kept, _)| *kept != name);
+        *headers = rest
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+    }
+}
+
 fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     let connection_tokens = headers
         .get_all(CONNECTION)
@@ -3480,14 +3490,40 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
         "transfer-encoding",
         "upgrade",
     ] {
-        headers.remove(header);
+        take_out_header(headers, &HeaderName::from_static(header));
     }
 
     for token in connection_tokens {
         if let Ok(name) = HeaderName::from_bytes(token.as_bytes()) {
-            headers.remove(name);
+            take_out_header(headers, &name);
         }
     }
+}
+
+/// The headers of a request as the origin gets them, each where it was written.
+fn outbound_request_headers(
+    request_headers: &HeaderMap,
+    body: &[u8],
+    host: Option<HeaderValue>,
+    keeps_hop_by_hop: bool,
+) -> HeaderMap {
+    let mut headers = request_headers.clone();
+    if !keeps_hop_by_hop {
+        strip_hop_by_hop_headers(&mut headers);
+    }
+    let mut lengths = request_headers.get_all(CONTENT_LENGTH).iter();
+    let says_zero = lengths.any(|value| value.as_bytes().trim_ascii() == b"0");
+    // The client adds one that is missing, as the last header.
+    if says_zero || (!body.is_empty() && headers.contains_key(CONTENT_LENGTH)) {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+    } else {
+        take_out_header(&mut headers, &CONTENT_LENGTH);
+    }
+    match host {
+        Some(host) => drop(headers.insert(HOST, host)),
+        None => take_out_header(&mut headers, &HOST),
+    }
+    headers
 }
 
 fn validate_supported_transfer_encoding(headers: &HeaderMap) -> std::result::Result<(), String> {
@@ -5403,6 +5439,7 @@ async fn forward_http_request(
             request_color,
             response_rules,
             raw_request_headers,
+            Some(parts.extensions),
             live,
         )
         .await;
@@ -5428,6 +5465,7 @@ async fn forward_http_request(
         Some(response_rules),
         None,
         raw_request_headers,
+        Some(parts.extensions),
         None,
     )
     .await;
@@ -5660,6 +5698,7 @@ async fn forward_websocket_request(
             None,
             None,
             None,
+            None,
         )
         .await;
         let record = exchange.record.clone();
@@ -5734,6 +5773,7 @@ async fn forward_websocket_request(
             None,
             SocketPeerCapture::Disabled,
             request_color,
+            None,
             None,
             None,
             None,
@@ -6859,6 +6899,7 @@ async fn execute_streaming_http_exchange(
     request_color: Option<String>,
     response_rules: Vec<MatchReplaceRule>,
     raw_request_headers: Option<HeaderMap>,
+    came_with: Option<http::Extensions>,
     live: Option<LiveBody>,
 ) -> Response<Body> {
     let request_headers =
@@ -6951,19 +6992,8 @@ async fn execute_streaming_http_exchange(
     }
     let host_override =
         replay_host_override(&request_headers, outbound_uri_authority, &request.host);
-    let mut outbound_headers = request_headers.clone();
-    strip_hop_by_hop_headers(&mut outbound_headers);
-    let preserve_zero_content_length = request_body.is_empty()
-        && live.is_none()
-        && request_headers
-            .get_all(CONTENT_LENGTH)
-            .iter()
-            .any(|value| value.to_str().ok().map(str::trim) == Some("0"));
-    outbound_headers.remove(HOST);
-    outbound_headers.remove(CONTENT_LENGTH);
-    if preserve_zero_content_length {
-        outbound_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-    }
+    let mut outbound_headers =
+        outbound_request_headers(&request_headers, &request_body, host_override, false);
     // hyper sends a GET without a body whose size it does not know, unless told.
     if live
         .as_ref()
@@ -6986,8 +7016,8 @@ async fn execute_streaming_http_exchange(
         if let Some(version) = requested_http_version {
             request_builder = request_builder.version(version);
         }
-        if let Some(host_override) = host_override.clone() {
-            request_builder = request_builder.header(HOST, host_override);
+        if let Some(came_with) = came_with.clone() {
+            request_builder = request_builder.header_case_of(came_with);
         }
         request_builder
     };
@@ -7730,6 +7760,7 @@ async fn execute_http_exchange(
     response_rules: Option<Vec<MatchReplaceRule>>,
     retry_timeouts: Option<RequestTimeouts>,
     raw_request_headers: Option<HeaderMap>,
+    came_with: Option<http::Extensions>,
     as_written: Option<AsWritten>,
 ) -> ExecutedExchange {
     let rules = match response_rules {
@@ -7754,6 +7785,7 @@ async fn execute_http_exchange(
         rules,
         retry_timeouts,
         raw_request_headers,
+        came_with,
         request_color.clone(),
         as_written,
     )
@@ -7780,6 +7812,7 @@ async fn execute_http_exchange_with_rules(
     response_rules: Vec<MatchReplaceRule>,
     retry_timeouts: Option<RequestTimeouts>,
     raw_request_headers: Option<HeaderMap>,
+    came_with: Option<http::Extensions>,
     request_color: Option<String>,
     as_written: Option<AsWritten>,
 ) -> ExecutedExchange {
@@ -7942,28 +7975,6 @@ async fn execute_http_exchange_with_rules(
             !request_body.is_empty(),
         );
     }
-    let host_override =
-        replay_host_override(&request_headers, outbound_uri_authority, &request.host);
-    let mut outbound_headers = request_headers.clone();
-    // Strip hop-by-hop headers when forwarding proxied client traffic or when
-    // HTTP/2 is explicitly requested (RFC 9113 §8.2.2 forbids connection-specific
-    // headers). Originated HTTP/1.x requests (Replay/Fuzzer/Sequence/Templates)
-    // keep user-crafted `Connection`, `Upgrade`, `TE`, `Trailer`, `Keep-Alive`,
-    // `Connection`-nominated headers, and non-`chunked` `Transfer-Encoding`.
-    if is_proxied || requested_http_version == Some(Version::HTTP_2) {
-        strip_hop_by_hop_headers(&mut outbound_headers);
-    }
-    let preserve_zero_content_length = request_body.is_empty()
-        && request_headers
-            .get_all(CONTENT_LENGTH)
-            .iter()
-            .any(|value| value.to_str().ok().map(str::trim) == Some("0"));
-    outbound_headers.remove(HOST);
-    outbound_headers.remove(CONTENT_LENGTH);
-    if preserve_zero_content_length {
-        outbound_headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-    }
-
     let host_matches_uri_authority = |host: &HeaderValue| -> bool {
         let Ok(raw_host) = host.to_str() else {
             return false;
@@ -7990,6 +8001,34 @@ async fn execute_http_exchange_with_rules(
         };
         normalize(raw_host) == normalize(authority.as_str())
     };
+    // For HTTP/2 (explicit or ALPN-negotiated over HTTPS), `:authority`
+    // already carries the normalized authority; sending a redundant
+    // `Host: example.com:443` disagrees with `:authority: example.com`
+    // and triggers 400/PROTOCOL_ERROR on strict HTTP/2 servers. When
+    // HTTP/1.1 is negotiated instead, hyper synthesizes `Host` from the
+    // URI. Preserve `Host` whenever it is deliberately distinct.
+    // A proxied request always goes out over HTTP/1.1, where the
+    // client's own `Host` is what the server must receive: left out
+    // here, it was written again from the URL, in lower case and
+    // without a default port, whenever Intercept held the request.
+    let may_use_h2 = requested_http_version == Some(Version::HTTP_2)
+        || (!is_proxied
+            && requested_http_version.is_none()
+            && absolute_uri.scheme_str() == Some("https"));
+    let host_override =
+        replay_host_override(&request_headers, outbound_uri_authority, &request.host)
+            .filter(|host| !(may_use_h2 && host_matches_uri_authority(host)));
+    // Strip hop-by-hop headers when forwarding proxied client traffic or when
+    // HTTP/2 is explicitly requested (RFC 9113 §8.2.2 forbids connection-specific
+    // headers). Originated HTTP/1.x requests (Replay/Fuzzer/Sequence/Templates)
+    // keep user-crafted `Connection`, `Upgrade`, `TE`, `Trailer`, `Keep-Alive`,
+    // `Connection`-nominated headers, and non-`chunked` `Transfer-Encoding`.
+    let outbound_headers = outbound_request_headers(
+        &request_headers,
+        &request_body,
+        host_override,
+        !is_proxied && requested_http_version != Some(Version::HTTP_2),
+    );
     let build_outbound = |client: &ProxyClient| {
         let mut request_builder = client
             .request(method.clone(), absolute_uri.to_string())
@@ -8004,25 +8043,8 @@ async fn execute_http_exchange_with_rules(
         if let Some(version) = requested_http_version {
             request_builder = request_builder.version(version);
         }
-        if let Some(host_override) = host_override.clone() {
-            // For HTTP/2 (explicit or ALPN-negotiated over HTTPS), `:authority`
-            // already carries the normalized authority; sending a redundant
-            // `Host: example.com:443` disagrees with `:authority: example.com`
-            // and triggers 400/PROTOCOL_ERROR on strict HTTP/2 servers. When
-            // HTTP/1.1 is negotiated instead, hyper synthesizes `Host` from the
-            // URI. Preserve `Host` whenever it is deliberately distinct.
-            // A proxied request always goes out over HTTP/1.1, where the
-            // client's own `Host` is what the server must receive: left out
-            // here, it was written again from the URL, in lower case and
-            // without a default port, whenever Intercept held the request.
-            let may_use_h2 = requested_http_version == Some(Version::HTTP_2)
-                || (!is_proxied
-                    && requested_http_version.is_none()
-                    && absolute_uri.scheme_str() == Some("https"));
-            let omit_redundant_h2_host = may_use_h2 && host_matches_uri_authority(&host_override);
-            if !omit_redundant_h2_host {
-                request_builder = request_builder.header(HOST, host_override);
-            }
+        if let Some(came_with) = came_with.clone() {
+            request_builder = request_builder.header_case_of(came_with);
         }
         request_builder
     };
@@ -8565,25 +8587,24 @@ fn header_map_from_records(headers: &[HeaderRecord]) -> HeaderMap {
     // Note: this function is REQUEST-side only. `Set-Cookie` (response) must
     // never be merged — those use the dedicated response path.
     let mut map = HeaderMap::new();
-    let mut cookies: Vec<String> = Vec::new();
     for header in headers {
         let Ok(name) = HeaderName::from_bytes(header.name.as_bytes()) else {
             continue;
         };
         if name == COOKIE {
-            let trimmed = header.value.trim();
-            if !trimmed.is_empty() {
-                cookies.push(trimmed.to_string());
+            let value = header.value.trim();
+            let joined = match map.get(COOKIE) {
+                _ if value.is_empty() => continue,
+                Some(first) => [first.as_bytes(), b"; ", value.as_bytes()].concat(),
+                None => value.into(),
+            };
+            if let Ok(joined) = HeaderValue::from_bytes(&joined) {
+                map.insert(COOKIE, joined);
             }
             continue;
         }
         if let Ok(value) = HeaderValue::from_str(&header.value) {
             map.append(name, value);
-        }
-    }
-    if !cookies.is_empty() {
-        if let Ok(value) = HeaderValue::from_str(&cookies.join("; ")) {
-            map.insert(COOKIE, value);
         }
     }
     map
@@ -8631,14 +8652,14 @@ fn settle_raw_request_headers(
     authority: &str,
 ) -> HeaderMap {
     for name in FOR_THE_PROXY_ITSELF {
-        headers.remove(name);
+        take_out_header(&mut headers, &HeaderName::from_static(name));
     }
     let plain_chunked = transfer_encoding_tokens(&headers)
         .map(|codings| codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked"))
         .unwrap_or(false);
     if let Some(body_len) = body_len.filter(|_| plain_chunked) {
-        headers.remove(TRANSFER_ENCODING);
-        headers.remove(CONTENT_LENGTH);
+        take_out_header(&mut headers, &TRANSFER_ENCODING);
+        take_out_header(&mut headers, &CONTENT_LENGTH);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(body_len));
     }
     with_host(headers, authority)
@@ -8674,11 +8695,9 @@ fn normalize_h2_cookie_headers_if_needed(
             joined.extend_from_slice(trimmed);
         }
     }
-    headers.remove(COOKIE);
-    if !joined.is_empty() {
-        if let Ok(value) = HeaderValue::from_bytes(&joined) {
-            headers.insert(COOKIE, value);
-        }
+    match HeaderValue::from_bytes(&joined) {
+        Ok(value) if !joined.is_empty() => drop(headers.insert(COOKIE, value)),
+        _ => take_out_header(&mut headers, &COOKIE),
     }
     headers
 }
@@ -9043,7 +9062,7 @@ async fn connect_upstream_websocket(
 /// request it writes is kept. `tls_name` is the name to ask for in TLS, when
 /// that is not the host to connect to.
 pub(crate) async fn open_upstream_websocket(
-    upstream_request: http::Request<()>,
+    mut upstream_request: http::Request<()>,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     tls_name: Option<&str>,
@@ -9075,6 +9094,16 @@ pub(crate) async fn open_upstream_websocket(
     let handshake = async {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+        // This writes its own five first and takes them out with `remove`, which
+        // moves the others about unless its own are the last ones.
+        let headers = std::mem::take(upstream_request.headers_mut());
+        let (own, others): (Vec<_>, Vec<_>) = headers.iter().partition(|(name, _)| {
+            [HOST, CONNECTION, UPGRADE].contains(name)
+                || [SEC_WEBSOCKET_VERSION, SEC_WEBSOCKET_KEY].contains(name)
+        });
+        *upstream_request.headers_mut() = (others.into_iter().chain(own))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
         let (upstream_request, key) = generate_request(upstream_request)?;
         let mut stream = if secure {
             let name = tls_name.unwrap_or(host.trim_matches(['[', ']'])).to_owned();
@@ -9241,7 +9270,7 @@ pub(crate) fn websocket_forward_headers_from_records(records: &[HeaderRecord]) -
         .cloned()
         .collect::<Vec<_>>();
     for name in remove {
-        headers.remove(name);
+        take_out_header(&mut headers, &name);
     }
     // RFC 6455 §4.1 allows multiple Sec-WebSocket-Protocol headers, but
     // tungstenite validates the server's chosen subprotocol against `.get()`
@@ -16238,6 +16267,7 @@ mod tests {
             SocketPeerCapture::ForwardedHttp(
                 crate::upstream_proxy::UpstreamProxy::default().route_snapshot(),
             ),
+            None,
             None,
             None,
             None,

@@ -60,6 +60,14 @@ error, so that an answer sent before the end of the request is still read.
 Only Replay, the Fuzzer and Sequence set it, on a client they make for that one
 request.
 
+### The case of header names
+
+`RequestBuilder::header_case_of(extensions)` takes the extensions of a request
+that Sniper's own hyper server read with `preserve_header_case`. hyper keeps the
+names as they came there, in a private type, and writes them so when it finds
+that type on an outgoing request. reqwest makes a new request and would drop it.
+Only the relay sets it. Over HTTP/2 it changes nothing.
+
 ## Updating
 
 1. Check upstream security advisories and whether an equivalent supported API

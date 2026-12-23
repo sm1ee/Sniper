@@ -45,6 +45,10 @@ pub(super) struct RawPathAndQuery {
     pub(super) url: Url,
 }
 
+/// Sniper: the extensions of the request that is being relayed.
+#[derive(Clone)]
+pub(super) struct CameWith(pub(super) Extensions);
+
 impl Request {
     /// Constructs a new request.
     #[inline]
@@ -190,6 +194,16 @@ impl RequestBuilder {
                 target,
                 url: request.url.clone(),
             });
+        }
+        self
+    }
+
+    /// Sniper: writes the header names of a relayed request in the case they
+    /// were read in. hyper keeps that case in the extensions of a request that
+    /// its server read (`preserve_header_case`), in a type only it knows.
+    pub fn header_case_of(mut self, came_with: Extensions) -> RequestBuilder {
+        if let Ok(ref mut request) = self.request {
+            request.extensions.insert(CameWith(came_with));
         }
         self
     }

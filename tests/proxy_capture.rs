@@ -1690,12 +1690,12 @@ async fn an_upgrade_is_sent_in_the_same_bytes() {
          Upgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: <key>\r\n\
+         user-agent: test/1.0\r\n\
          Origin: http://example.com\r\n\
+         cookie: a=1; b=2\r\n\
          x-two: one\r\n\
          x-two: two\r\n\
-         user-agent: test/1.0\r\n\
-         Sec-WebSocket-Protocol: chat, superchat\r\n\
-         cookie: a=1; b=2\r\n\r\n"
+         Sec-WebSocket-Protocol: chat, superchat\r\n\r\n"
     );
     handle.abort();
 }

@@ -451,6 +451,100 @@ async fn a_held_request_goes_out_with_the_host_the_client_wrote() {
     client.await.unwrap();
 }
 
+/// Lets the held request go, with `edit` done to it.
+async fn forward_held(
+    session: &sniper::session::SessionContext,
+    edit: impl Fn(&mut EditableRequest),
+) {
+    for _ in 0..500 {
+        if let Some(held) = session.intercepts.list().await.first() {
+            let mut request = session.intercepts.get(held.id).await.unwrap().request;
+            edit(&mut request);
+            session
+                .intercepts
+                .forward(held.id, request, true)
+                .await
+                .unwrap();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the request is not held");
+}
+
+// The relay wrote a client's header names in lower case, put Host last and moved
+// others where one had been taken out. A server that tells clients apart by the
+// case and the order of their headers saw another client than without Sniper.
+#[tokio::test]
+async fn relayed_headers_keep_the_case_and_the_order_the_client_wrote() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-order").await;
+    let target = origin.addr;
+    let client = |line: &str, rest: &str| {
+        format!(
+            "{line} HTTP/1.1\r\nUser-Agent: test\r\nProxy-Connection: close\r\nhOst: {target}\r\n\
+             X-Twice: 1\r\nConnection: close\r\nx-low: a\r\nX-TWICE: 2\r\nACCEPT: */*\r\n{rest}"
+        )
+    };
+    let server = |line: &str, rest: &str| {
+        format!(
+            "{line} HTTP/1.1\r\nUser-Agent: test\r\nhOst: {target}\r\nX-Twice: 1\r\nX-TWICE: 2\r\n\
+             x-low: a\r\nACCEPT: */*\r\n{rest}"
+        )
+    };
+
+    through_proxy(proxy, client(&format!("GET http://{target}/get"), "\r\n")).await;
+    assert_eq!(origin.request("/get").await, server("GET /get", "\r\n"));
+
+    let body = "CONTENT-length: 2\r\nCookie: a=1\r\nX-Last: 1\r\n\r\nhi";
+    through_proxy(proxy, client(&format!("POST http://{target}/post"), body)).await;
+    assert_eq!(origin.request("/post").await, server("POST /post", body));
+
+    // With Intercept on, the relay waits for the whole answer: another sender.
+    let session = state.session().await;
+    session
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sent = client(&format!("POST http://{target}/held"), body);
+    let waits = tokio::spawn(through_proxy(proxy, sent));
+    forward_held(&session, |request| {
+        request.body = "longer".into();
+        let mut headers = request.headers.iter_mut();
+        let length = headers.find(|header| header.name == "content-length");
+        length.unwrap().value = "6".into();
+    })
+    .await;
+    assert_eq!(
+        origin.request("/held").await,
+        server(
+            "POST /held",
+            "CONTENT-length: 6\r\nCookie: a=1\r\nX-Last: 1\r\n\r\nlonger"
+        )
+    );
+    waits.abort();
+
+    let kept = record_for(&state, "/get").await;
+    let names = kept.request.headers.iter().map(|header| &*header.name);
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        [
+            "user-agent",
+            "host",
+            "x-twice",
+            "x-twice",
+            "connection",
+            "x-low",
+            "accept"
+        ]
+    );
+}
+
 // The HTTP client made `xchunked` into `xchunked, chunked` over a chunked body,
 // without the Content-Length. How two servers read such a request is what the
 // test is about, so it goes out as it is written, and the row has no note.

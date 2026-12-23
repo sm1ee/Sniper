@@ -2666,6 +2666,10 @@ impl Client {
             _ => {
                 let mut req = builder.body(body).expect("valid request parts");
                 *req.headers_mut() = headers.clone();
+                // Sniper: hyper finds the case of the header names here.
+                if let Some(came) = extensions.get::<super::request::CameWith>() {
+                    *req.extensions_mut() = came.0.clone();
+                }
                 let mut hyper = self.inner.hyper.clone();
                 ResponseFuture::Default(hyper.call(req))
             }
