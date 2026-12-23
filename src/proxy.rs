@@ -1127,18 +1127,23 @@ pub(crate) fn build_template_scan_client(
 pub(crate) enum TemplateScanSendError {
     /// A Match & Replace rule would have sent it somewhere else.
     Blocked,
-    /// No response: the reason, never a synthetic 502 a matcher could read.
-    Failed(String),
+    /// No response: the reason, and the row that says it, for a scan that keeps
+    /// every exchange. Its 502 is Sniper's own, which no matcher may read.
+    Failed {
+        message: String,
+        record: Box<TransactionRecord>,
+    },
 }
 
 /// Sends one Template Scan request with the job's client. The record is not
-/// stored here: a scan keeps only the exchanges a template matched.
+/// stored here: the scan decides which exchanges it keeps.
 pub(crate) async fn send_template_scan_request(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
     client: &Client,
     request: EditableRequest,
     apply_match_replace: bool,
+    timeout: Duration,
 ) -> std::result::Result<TransactionRecord, TemplateScanSendError> {
     let started_at = Utc::now();
     let started = Instant::now();
@@ -1166,29 +1171,57 @@ pub(crate) async fn send_template_scan_request(
         (request, Vec::new(), None, None)
     };
     notes.push(crate::model::TEMPLATE_SCAN_NOTE.to_string());
-    let exchange = execute_http_exchange(
-        state.clone(),
-        session.clone(),
-        client,
-        request,
-        started_at,
-        started,
-        notes,
-        false,
-        original_request_capture,
-        Some(Version::HTTP_11),
-        None,
-        None,
-        SocketPeerCapture::Disabled,
-        request_color,
-        None,
-        None,
-        None,
+    let sent = tokio::time::timeout(
+        timeout,
+        execute_http_exchange(
+            state.clone(),
+            session.clone(),
+            client,
+            request.clone(),
+            started_at,
+            started,
+            notes.clone(),
+            false,
+            original_request_capture.clone(),
+            Some(Version::HTTP_11),
+            None,
+            None,
+            SocketPeerCapture::Disabled,
+            request_color.clone(),
+            None,
+            None,
+            None,
+        ),
     )
     .await;
+    // The limit drops the exchange, and the row it would have made with it.
+    let exchange = sent.unwrap_or_else(|_| {
+        let message = format!("timed out after {timeout:?}");
+        notes.push(message.clone());
+        let request_capture = MessageRecord::from_headers_and_body(
+            &verbatim_header_map_from_records(&request.headers),
+            &request.body_bytes(),
+            state.config.body_preview_bytes,
+        );
+        let mut exchange = ExchangeMeta::from_request(
+            &request,
+            normalize_request_path(&request.path),
+            started_at,
+            started,
+            request_capture,
+            original_request_capture,
+            Some(Version::HTTP_11),
+        )
+        .into_error_exchange(state, StatusCode::BAD_GATEWAY, message, notes, None);
+        exchange.record.color_tag = request_color;
+        exchange
+    });
     match exchange.response {
         Ok(_) => Ok(exchange.record),
-        Err(error) => Err(TemplateScanSendError::Failed(error.message)),
+        Err(error) => Err(TemplateScanSendError::Failed {
+            message: error.message,
+            record: Box::new(exchange.record),
+        }),
     }
 }
 

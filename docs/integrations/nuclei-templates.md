@@ -182,7 +182,8 @@ Templates tagged `dos` are never sent.
 
 ### What it keeps
 
-- HTTP history keeps every exchange of a manual scan, as it does Fuzzer's.
+- HTTP history keeps every exchange of a manual scan, as it does Fuzzer's. A
+  request that got no answer is a `502` row with the reason, as in Replay.
   Each is noted `Sent by Active Scan.` with the template and scan id. Turning
   off Options ▸ **Keep every request in HTTP history** (`"history": "matched"`,
   `--history matched`) keeps only the matched ones, as the auto scan always

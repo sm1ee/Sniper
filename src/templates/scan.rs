@@ -234,7 +234,7 @@ fn matched_history() -> String {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryMode {
-    /// Every one, as Fuzzer keeps its own.
+    /// Every one, as Fuzzer keeps its own, those without an answer included.
     #[default]
     All,
     /// Only those a template matched, as the auto scan keeps.
@@ -2014,20 +2014,16 @@ impl Run {
                 break;
             }
             let started = std::time::Instant::now();
-            let send = tokio::time::timeout(
+            let send = crate::proxy::send_template_scan_request(
+                &self.state,
+                &self.session,
+                &self.client,
+                request.clone(),
+                self.apply_match_replace,
                 timeout,
-                crate::proxy::send_template_scan_request(
-                    &self.state,
-                    &self.session,
-                    &self.client,
-                    request.clone(),
-                    self.apply_match_replace,
-                ),
             );
             let outcome = tokio::select! {
-                outcome = send => outcome.unwrap_or_else(|_| {
-                    Err(TemplateScanSendError::Failed(format!("timed out after {timeout:?}")))
-                }),
+                outcome = send => outcome,
                 _ = cancel.wait_for(|stop| *stop) => break,
             };
             let entry = ScanLogEntry {
@@ -2051,7 +2047,11 @@ impl Run {
                     });
                     break;
                 }
-                Err(TemplateScanSendError::Failed(message)) => {
+                Err(TemplateScanSendError::Failed { message, record }) => {
+                    let record_id = self.keep_all.then_some(record.id);
+                    if self.keep_all {
+                        self.store(id, *record, None).await;
+                    }
                     let failures = self.failures[target_index].fetch_add(1, Ordering::Relaxed) + 1;
                     let give_up = failures >= MAX_CONSECUTIVE_FAILURES
                         && !self.skipped[target_index].swap(true, Ordering::Relaxed);
@@ -2060,6 +2060,7 @@ impl Run {
                         job.failed += 1;
                         job.log(ScanLogEntry {
                             error: Some(message.chars().take(200).collect()),
+                            record_id,
                             ..entry
                         });
                         if give_up {
@@ -4136,6 +4137,69 @@ mod tests {
                         "{name}: one record, noted once"
                     );
                 }
+            }
+        }
+        server.abort();
+    }
+
+    // What failed is a row too, with its reason, though no matcher reads the
+    // answer Sniper made up for it.
+    #[tokio::test]
+    async fn a_scan_that_keeps_every_exchange_keeps_those_without_an_answer() {
+        let (address, _log, server) = site(1, false).await;
+        let templates = [("unanswered", "id: example-unanswered\ninfo: {}\nhttp:\n  - raw:\n      - |\n        @timeout: 300ms\n        GET /sleep HTTP/1.1\n        Host: {{Hostname}}\n    matchers:\n      - type: status\n        status: [502]\n")];
+        for (name, history) in [("unanswered-all", "all"), ("unanswered-matched", "matched")] {
+            let state = scan_state_with(name, &[], &templates).await;
+            let session = state.session().await;
+            let started = start(
+                State(state.clone()),
+                Json(request(
+                    session.id(),
+                    serde_json::json!({
+                        "targets": [format!("http://{address}"), "http://127.0.0.1:1"],
+                        "ids": ["example-unanswered"], "history": history,
+                        "acknowledged": true, "rate": 50,
+                    }),
+                )),
+            )
+            .await
+            .unwrap()
+            .0;
+            let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+            let job = finished(&state, id).await;
+            assert_eq!((job.sent, job.failed, job.matched), (2, 2, 0), "{job:?}");
+            let keeps_all = history == "all";
+            assert_eq!(
+                session.store.len().await,
+                if keeps_all { 2 } else { 0 },
+                "{name}"
+            );
+            assert_eq!(job.recent.len(), 2);
+            for entry in &job.recent {
+                let error = entry.error.as_deref().unwrap();
+                let reason = match entry.url.contains(":1/") {
+                    true => "Upstream request failed",
+                    false => "timed out after 300ms",
+                };
+                assert!(error.starts_with(reason), "{error}");
+                assert_eq!(entry.record_id.is_some(), keeps_all, "{name}: {entry:?}");
+                let Some(record_id) = entry.record_id else {
+                    continue;
+                };
+                let record = session.store.get(record_id).await.unwrap();
+                assert!(entry
+                    .url
+                    .ends_with(&format!("{}{}", record.host, record.path)));
+                assert_eq!(record.status, Some(502));
+                assert!(
+                    record.notes.iter().any(|note| note.contains(error)),
+                    "{error}: {:?}",
+                    record.notes
+                );
+                assert!(record
+                    .notes
+                    .iter()
+                    .any(|note| note.starts_with("Template example-unanswered, job ")));
             }
         }
         server.abort();
