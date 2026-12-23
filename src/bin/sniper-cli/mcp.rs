@@ -1091,10 +1091,25 @@ fn matches_text(found: &Value, limit: usize) -> String {
             };
         }
     }
+    let count = |name: &str| found[name].as_u64().unwrap_or_default();
+    let partly = count("partly_searched") + count("unsearchable");
     if hits.is_empty() {
-        text += "No request has it.\n";
+        text += match partly {
+            0 => "No request has it.\n",
+            _ => "Nothing that could be read has it.\n",
+        };
     }
-    if found["complete"] != true {
+    if partly > 0 {
+        let requests = if partly == 1 {
+            "request was"
+        } else {
+            "requests were"
+        };
+        text += &format!(
+            "{partly} {requests} searched in part only: a body is cut or cannot be read.\n"
+        );
+    }
+    if !found["stopped_by"].is_null() {
         let (read, all) = (&found["records_scanned"], &found["records_considered"]);
         text += &format!("Searched {read} of {all} requests, the newest first.");
     } else if hits.len() > limit {
@@ -1355,9 +1370,24 @@ mod tests {
         let found = json!({ "complete": true, "transactions": [hit(3), hit(5), hit(9)] });
         assert!(matches_text(&found, 2).ends_with("or go on with `before`: 5.\n"));
         assert!(matches_text(&found, 3).ends_with("#3 GET example.com/\n"));
-        let none = json!({ "complete": false, "transactions": [],
+        let none = json!({ "complete": false, "transactions": [], "stopped_by": "byte_budget",
             "records_scanned": 1, "records_considered": 9 });
         assert!(matches_text(&none, 3).ends_with("`method` or `mime`.\n"));
+    }
+
+    #[test]
+    fn a_search_of_bodies_that_are_not_whole_says_so_and_does_not_send_on() {
+        let hit = json!({ "sequence": 3, "method": "GET", "host": "example.com", "path": "/",
+            "matches": [] });
+        let part = "2 requests were searched in part only: a body is cut or cannot be read.\n";
+        let found = |transactions: Value| {
+            json!({ "complete": false, "partly_searched": 1, "unsearchable": 1,
+                "records_scanned": 9, "records_considered": 9, "transactions": transactions })
+        };
+        let text = matches_text(&found(json!([])), 3);
+        assert_eq!(text, format!("Nothing that could be read has it.\n{part}"));
+        let text = matches_text(&found(json!([hit])), 3);
+        assert_eq!(text, format!("#3 GET example.com/\n{part}"));
     }
 
     #[test]
