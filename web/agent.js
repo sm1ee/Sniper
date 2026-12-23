@@ -940,9 +940,11 @@
       text.focus();
     });
     // Words are pasted as ever, also those that come with a file that is none.
+    // A spreadsheet gives a picture of its cells beside them.
     panel.addEventListener("paste", (event) => {
-      const files = filesOf(event.clipboardData);
+      const data = event.clipboardData, files = filesOf(data);
       if (!files.some((file) => file.type.startsWith("image/"))) return;
+      if (/<table\b/i.test(data.getData("text/html")) && data.getData("text/plain")) return;
       event.preventDefault();
       add(files);
     });

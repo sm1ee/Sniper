@@ -1162,7 +1162,7 @@ test("the conversation before this one can be gone back to", async () => {
 // The clipboard as a browser gives it: an item for each file, and the same
 // files once more.
 const clipboard = (...files) => ({
-  items: [{ kind: "string" }, ...files.map((file) => ({ kind: "file", getAsFile: () => file }))], files, types: ["Files"],
+  items: [{ kind: "string" }, ...files.map((file) => ({ kind: "file", getAsFile: () => file }))], files, types: ["Files"], getData: () => "",
 });
 const paste = async (f, data) => {
   const event = f.get("agentPanel").fire("paste", { clipboardData: data });
@@ -1193,7 +1193,7 @@ test("an image that is pasted or dropped goes with the message, and words are no
   assert.ok((await paste(f, clipboard(png("a")))).prevented);
   assert.deepEqual(held(f), [inUrl("a")]);
   // WebKit can give files and no items.
-  await paste(f, { items: [], files: [png("b")] });
+  await paste(f, { ...clipboard(png("b")), items: [] });
   const drop = (kind, target, types, files) => {
     const dataTransfer = { types, items: [], files };
     return { ...f.app.document.fire(kind, { target, dataTransfer }), dataTransfer };
@@ -1228,6 +1228,17 @@ test("words are pasted as ever", async () => {
   assert.ok(!(await paste(f, text)).prevented);
   assert.ok(!(await paste(f, clipboard(new Blob(["%PDF"], { type: "application/pdf" })))).prevented);
   assert.deepEqual([held(f), f.failures], [[], []]);
+});
+
+test("cells of a spreadsheet are pasted as their words, and any other picture as one", async () => {
+  const f = fixture(), given = (html, plain) => ({ ...clipboard(png("a")), getData: (type) => ({ "text/html": html, "text/plain": plain })[type] || "" });
+  assert.ok(!(await paste(f, given("<meta><TABLE border=0><tr><td>a", "a\tb"))).prevented);
+  assert.deepEqual([held(f), f.failures], [[], []]);
+  // A table without words, and a picture that is copied from a page.
+  for (const data of [given("<table><tr><td><img>", ""), given('<img src="http://example.com/table.png">', "http://example.com/table.png"), given("", "a")]) {
+    assert.ok((await paste(f, data)).prevented);
+  }
+  assert.equal(held(f).length, 3);
 });
 
 test("what is no image, or one too many, is said and the others stay", async () => {

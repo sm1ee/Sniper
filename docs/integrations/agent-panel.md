@@ -29,10 +29,11 @@ that request in History, as does its number in an answer, such as **#12**, and
 
 Paste an image or drop one on the panel to send it, with words or without. **Add
 image** in **⋯** opens a file instead, for a Linux window where a paste gives
-nothing. A message takes five, as PNG, JPEG, GIF or WebP, and Sniper makes a large
-one smaller first; of a moving one that leaves the first picture. A click shows an
-image large, and a right click there copies it. If the model takes no images, as
-Codex and OMP tell Sniper, the panel says so and the message stays in the field.
+nothing. Cells copied from a spreadsheet are pasted as text. A message takes five,
+as PNG, JPEG, GIF or WebP, and Sniper makes a large one smaller first; of a moving
+one that leaves the first picture. A click shows an image large, and a right click
+there copies it. If the model takes no images, as Codex and OMP tell Sniper, the
+panel says so and the message stays in the field.
 
 The agent can show images too: a drawing it makes, such as the steps of a sign-in,
 and the picture that a response in History is. A drawing is made of plain shapes,
