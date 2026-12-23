@@ -2573,7 +2573,7 @@ mod tests {
         let told = told.unwrap()["params"]["input"].to_string();
         assert!(told.contains("Person: Hello"), "{told}");
 
-        // A new conversation takes the place of the old one there too.
+        // A new conversation is there in its place.
         it.agents.new_conversation(it.session);
         it.start_again().await;
         it.agents.open(it.session).await;
@@ -2584,6 +2584,51 @@ mod tests {
         it.answer().await;
         it.start_again().await;
         assert!(!it.dir.join(it.session.to_string()).exists());
+    }
+
+    #[tokio::test]
+    async fn the_conversation_before_is_there_to_go_back_to() {
+        let mut it = Fixture::new();
+        let now = |it: &Fixture| it.agents.changes_since(it.session, 0).unwrap().1;
+        it.write(Kind::Codex, "Hello");
+        let first = it.answer().await;
+        let id = now(&it).conversation;
+        assert!(!now(&it).previous);
+        it.agents.new_conversation(it.session);
+        assert!(now(&it).previous && now(&it).items.is_empty());
+
+        // Also when Sniper was started again meanwhile.
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        assert!(now(&it).previous);
+        it.agents.previous_conversation(it.session);
+        assert_eq!(it.now(), (false, first.clone()));
+        assert_eq!(now(&it).conversation, id);
+        assert!(!now(&it).previous, "an empty one is not kept");
+        it.agents.previous_conversation(it.session);
+        assert_eq!(it.now().1, first, "nothing to go back to");
+
+        // The program that answers next is told what was said in this one.
+        it.write(Kind::Codex, "And now?");
+        let first = it.answer().await;
+        let log = it.log();
+        let told = log.iter().rfind(|line| line["method"] == "turn/start");
+        let told = told.unwrap()["params"]["input"].to_string();
+        assert!(told.contains("Person: Hello"), "{told}");
+
+        // The two change places, and the one that is left stops.
+        it.agents.new_conversation(it.session);
+        it.write(Kind::Codex, "wait");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.agents.previous_conversation(it.session);
+        assert_eq!(it.now(), (false, first.clone()));
+        it.logged(|line| line == "left").await;
+        it.agents.previous_conversation(it.session);
+        let second = [you("wait"), agent("Working on it"), stopped()];
+        assert_eq!(it.now(), (false, second.to_vec()));
+        it.agents.previous_conversation(it.session);
+        assert_eq!(it.now().1, first);
     }
 
     #[tokio::test]

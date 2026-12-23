@@ -191,6 +191,7 @@ impl Changes {
             choice: None,
             working: false,
             working_ms: None,
+            previous: false,
             unread: Vec::new(),
             items: Vec::new(),
         }
@@ -342,6 +343,9 @@ pub struct Changes {
     /// began at: the clock of the window can be another machine's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_ms: Option<u64>,
+    /// Whether there is another one to go back to.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub previous: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<Unread>,
     pub items: Vec<Item>,
@@ -393,6 +397,13 @@ struct Run {
     refused: HashMap<String, String>,
 }
 
+/// What was said in a conversation, without what runs in it.
+#[derive(Clone, Serialize, Deserialize)]
+struct Said {
+    conversation: Uuid,
+    items: Vec<What>,
+}
+
 struct Conversation {
     id: Uuid,
     mode: Mode,
@@ -402,6 +413,8 @@ struct Conversation {
     asked_at: Instant,
     unread: Vec<Unread>,
     items: Vec<Item>,
+    /// The one that was here before it.
+    previous: Option<Said>,
     /// The last change of anything but the items.
     revision: u64,
     /// The last change that is in the session's folder.
@@ -429,6 +442,7 @@ impl Conversation {
             asked_at: Instant::now(),
             unread: Vec::new(),
             items: Vec::new(),
+            previous: None,
             revision,
             saved: 0,
             run: None,
@@ -437,6 +451,26 @@ impl Conversation {
             grants: HashMap::new(),
             no_ask: HashSet::new(),
         }
+    }
+
+    fn said(&self) -> Said {
+        Said {
+            conversation: self.id,
+            items: self.items.iter().map(|item| item.what.clone()).collect(),
+        }
+    }
+
+    /// Goes to another conversation and keeps this one as the one before it,
+    /// unless nothing was said. The mode and the choice stay.
+    fn turn_to(&mut self, mut next: Self, revision: u64) {
+        self.leave(revision);
+        next.mode = self.mode;
+        next.choice = self.choice.take();
+        next.previous = match self.items.is_empty() {
+            true => self.previous.take(),
+            false => Some(self.said()),
+        };
+        *self = next;
     }
 
     fn push(&mut self, what: What, revision: u64) -> u64 {
@@ -561,6 +595,20 @@ impl Conversation {
         }
     }
 
+    /// The same because the person wants it, which is said where it worked.
+    fn leave(&mut self, revision: u64) {
+        self.read(|_| true, revision);
+        if self.working {
+            let stopped = Step {
+                text: "Stopped".to_string(),
+                stays: true,
+                ..Step::default()
+            };
+            self.push(What::Step(stopped), revision);
+        }
+        self.stop(revision);
+    }
+
     fn take_waiting(&mut self, item: u64) -> Option<Waiting> {
         let at = self.waiting.iter().position(|card| card.item == item)?;
         Some(self.waiting.remove(at))
@@ -663,6 +711,7 @@ impl Agents {
                 working_ms: conversation
                     .working
                     .then(|| conversation.asked_at.elapsed().as_millis() as u64),
+                previous: conversation.previous.is_some(),
                 unread: conversation.unread.clone(),
                 items,
             },
@@ -945,16 +994,7 @@ impl Agents {
     pub fn stop(&self, session: Uuid) {
         self.change(|sessions, revision| {
             if let Some(conversation) = sessions.get_mut(&session) {
-                conversation.read(|_| true, revision);
-                if conversation.working {
-                    let stopped = Step {
-                        text: "Stopped".to_string(),
-                        stays: true,
-                        ..Step::default()
-                    };
-                    conversation.push(What::Step(stopped), revision);
-                }
-                conversation.stop(revision);
+                conversation.leave(revision);
             }
         })
     }
@@ -967,15 +1007,25 @@ impl Agents {
         })
     }
 
-    /// Ends the run and forgets what was said. The mode and the choice stay.
+    /// Ends the run and starts another conversation.
     pub fn new_conversation(&self, session: Uuid) {
         self.change(|sessions, revision| {
             if let Some(conversation) = sessions.get_mut(&session) {
-                let choice = conversation.choice.take();
-                *conversation = Conversation::new(conversation.mode, revision);
-                conversation.choice = choice;
+                let next = Conversation::new(Mode::default(), revision);
+                conversation.turn_to(next, revision);
             }
         })
+    }
+
+    /// Ends the run and goes back to the conversation before, which changes
+    /// places with this one.
+    pub fn previous_conversation(&self, session: Uuid) {
+        self.change(|sessions, revision| {
+            let conversation = sessions.get_mut(&session)?;
+            let next = Conversation::again(conversation.previous.take()?, revision);
+            conversation.turn_to(next, revision);
+            Some(())
+        });
     }
 
     /// For a session that is gone.

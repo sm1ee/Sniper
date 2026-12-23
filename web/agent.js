@@ -115,7 +115,7 @@
     // What the person wrote and the agent has not come to.
     let unread = [];
     let session = null, conversation = null, mode = "ask", choice = null, busy = false;
-    let agents = [], last = null, reading = Promise.resolve();
+    let previous = false, agents = [], last = null, reading = Promise.resolve();
     let pointed = null, leftOut = null, sending = false;
     // When a card last came or changed, and how many messages back the field is.
     let cardAt = 0, back = 0;
@@ -347,7 +347,7 @@
       text.placeholder = waiting ? "Say what to do instead" : asks;
       next.classList.toggle("hidden", busy || !(failed || hasSent()));
       $("agentEmpty").classList.toggle("hidden", items.size > 0);
-      $("agentMore").classList.toggle("hidden", !items.size);
+      $("agentMore").classList.toggle("hidden", !items.size && !previous);
       log.setAttribute("aria-busy", String(busy));
       $("agentMode").textContent = MODES.find(([key]) => key === mode)[1];
       $("agentMode").classList.toggle("is-unasked", mode === "never");
@@ -380,10 +380,10 @@
 
     // What the event stream brings: all of a conversation first, then what changed.
     function apply(changes) {
-      const follow = atEnd();
       const live = changes.conversation === conversation;
+      const follow = !live || atEnd();
       if (!live) clear();
-      ({ conversation, mode, working: busy, choice = null } = changes);
+      ({ conversation, mode, working: busy, choice = null, previous = false } = changes);
       // The same start comes out a little different with each change.
       const start = Date.now() - (changes.working_ms || 0);
       if (Math.abs(start - began) > 1000) began = start;
@@ -402,7 +402,7 @@
         draw(entry);
       }
       // Not under who has scrolled up to read them.
-      if (follow || !live) foldTurns();
+      if (follow) foldTurns();
       drawUnread(changes.unread);
       render();
       if (follow) toEnd();
@@ -453,7 +453,7 @@
       session = id;
       conversation = choice = null;
       mode = "ask";
-      busy = false;
+      busy = previous = false;
       clear();
       fit();
       render();
@@ -623,7 +623,10 @@
       });
       return [may, { label: "Subagents", rows: [row("Off", false), row("On", true)] }];
     }
-    const moreMenu = () => [{ rows: [{ label: "New conversation", pick: () => tell("new") }] }];
+    const moreMenu = () => [{ rows: [
+      ...(items.size ? [{ label: "New conversation", pick: () => tell("new") }] : []),
+      ...(previous ? [{ label: "Previous conversation", pick: () => tell("previous") }] : []),
+    ] }];
     for (const [id, sections] of [["agentMode", modeMenu], ["agentMore", moreMenu], ["agentEffort", effortMenu]]) {
       $(id).addEventListener("click", (event) => {
         // The document closes a menu on any click that reaches it.

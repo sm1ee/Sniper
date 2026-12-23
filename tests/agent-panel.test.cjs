@@ -928,6 +928,30 @@ test("a turn that failed can be tried again, with the request it was about", asy
   assert.ok(f.get("agentNext").classList.contains("hidden"));
 });
 
+test("the conversation before this one can be gone back to", async () => {
+  const f = fixture(), more = f.get("agentMore"), log = f.get("agentLog");
+  const menu = async () => { more.fire("click"); await settle(); return f.menus.at(-1).flatMap(({ rows }) => rows); };
+  const said = [{ id: 1, kind: "you", text: "Hello" }];
+  f.say(said, { working: false });
+  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation"]);
+  f.say([], { conversation: "c2", working: false, previous: true });
+  assert.ok(!more.classList.contains("hidden"), "an empty one has a way back too");
+  const rows = await menu();
+  assert.deepEqual(rows.map((row) => row.label), ["Previous conversation"]);
+  rows[0].pick();
+  await settle();
+  assert.deepEqual(f.posts(), [["/api/agent/previous", { session_id: "s1" }]]);
+
+  f.say([{ id: 1, kind: "you", text: "Other" }], { conversation: "c2", working: false, previous: true });
+  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Previous conversation"]);
+  // It opens at its end, wherever the other was scrolled to.
+  Object.assign(log, { scrollHeight: 1000, scrollTop: 100 });
+  f.say(said, { working: false, previous: true });
+  assert.deepEqual([f.shown(), log.scrollTop], [["Hello"], 1000]);
+  f.controller.show("s2");
+  assert.ok(more.classList.contains("hidden"));
+});
+
 test("the panel is served, and the page loads it before the app", () => {
   const api = fs.readFileSync(path.join(__dirname, "../src/api.rs"), "utf8");
   assert.match(api, /\.route\("\/agent\.js", get\(agent_js\)\)/);

@@ -48,8 +48,10 @@ programs with their models, and typing searches them all. The lists come from th
 programs themselves: a model that is missing there comes with an update of the
 program (`claude update`). The arrow beside the search reads the lists again, for
 when you have signed in or changed a setting in a program. Until you choose, it
-uses what you have set in the program. A session keeps one conversation, until
-you start a new one from **⋯**.
+uses what you have set in the program.
+
+**⋯** starts a new conversation. The one before it is kept, and **Previous
+conversation** goes back to it: the two change places. An older one is gone.
 
 **Fast**, in the effort menu, is the program's own fast mode: quicker answers
 that cost more or use up your limits sooner. It is there only for a model that
@@ -140,8 +142,8 @@ it either, because a part of a cookie does not look like one.
 token that no header in the session has carried, that is shorter than 16
 characters, or that is written another way, such as percent-encoded.
 
-Sniper keeps the conversation in the session's folder, beside the traffic, and
-deletes it with the session. What the agent may do is not kept: after a restart it
+Sniper keeps the conversation and the one before it in the session's folder,
+beside the traffic, and deletes them with the session. What the agent may do is not kept: after a restart it
 asks before sending. OMP and OpenCode also save each conversation, so Sniper has
 OpenCode delete it and removes OMP's file when the program ends. If Sniper is
 killed, OpenCode's copy stays in its list of sessions.

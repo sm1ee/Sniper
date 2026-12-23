@@ -38,8 +38,8 @@ use crate::{
     agent::{
         self,
         acts::{read_act, Act},
-        is_from_agent, About, Answer, Changes, Choice, Installed, Job, Mode, Outgoing, Place, Step,
-        RUN_HEADER,
+        is_from_agent, About, Agents, Answer, Changes, Choice, Installed, Job, Mode, Outgoing,
+        Place, Step, RUN_HEADER,
     },
     browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest},
     config::{StartupSettingsUpdate, StartupSettingsView},
@@ -735,6 +735,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/agent/answer", post(answer_agent))
         .route("/api/agent/stop", post(stop_agent))
         .route("/api/agent/new", post(new_agent_conversation))
+        .route("/api/agent/previous", post(previous_agent_conversation))
         .route("/api/agent/ask", post(agent_ask))
         .route("/api/agent/step", post(agent_step))
         .route("/api/agent/hidden", post(agent_hidden))
@@ -9167,13 +9168,29 @@ async fn new_agent_conversation(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<AgentSessionPayload>,
 ) -> Response {
+    change_agent_conversation(state, payload.session_id, Agents::new_conversation).await
+}
+
+async fn previous_agent_conversation(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentSessionPayload>,
+) -> Response {
+    change_agent_conversation(state, payload.session_id, Agents::previous_conversation).await
+}
+
+async fn change_agent_conversation(
+    state: Arc<AppState>,
+    session_id: Uuid,
+    change: impl FnOnce(&Agents, Uuid),
+) -> Response {
+    state.agents.open(session_id).await;
     // While it works this is a Stop as well. What an agent that is done left
     // running has its own Stop, on its screen.
-    let (working, _) = state.agents.activity(payload.session_id);
-    let jobs = state.agents.take_jobs(payload.session_id);
-    state.agents.new_conversation(payload.session_id);
+    let (working, _) = state.agents.activity(session_id);
+    let jobs = state.agents.take_jobs(session_id);
+    change(&state.agents, session_id);
     if working {
-        end_jobs(&state, payload.session_id, jobs).await;
+        end_jobs(&state, session_id, jobs).await;
     }
     state.agents.save().await;
     StatusCode::NO_CONTENT.into_response()
