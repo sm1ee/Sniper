@@ -335,6 +335,30 @@ impl Fixture {
         (what, call.await.unwrap())
     }
 
+    /// Another session signs in at the shop, and that is saved as user B. What
+    /// signs in there.
+    async fn save_another_sessions_sign_in(&self) -> &'static str {
+        let theirs = "5d2e8f0a1b3c4d6e7f8091a2b3c4d5e6";
+        let made = json!({ "name": "Other", "activate": false });
+        let made = self.post("/api/sessions", &made).await;
+        let made: Value = made.json().await.unwrap();
+        let other = made["id"].as_str().unwrap().to_string();
+        let request = json!({
+            "session_id": other,
+            "request": {
+                "scheme": "http", "host": self.shop, "method": "GET", "path": "/orders/7",
+                "headers": [{ "name": "Host", "value": self.shop },
+                    { "name": "Cookie", "value": format!("session={theirs}") }],
+            },
+        });
+        let save = json!({ "session_id": other, "request": "1", "name": "user B" });
+        for (path, body) in [("/api/replay/send", request), ("/api/sign-ins", save)] {
+            let done = self.post(path, &body).await;
+            assert!(done.status().is_success(), "{}", done.text().await.unwrap());
+        }
+        theirs
+    }
+
     fn last_step(&self) -> Step {
         match self.lines().pop() {
             Some((_, What::Step(step))) => step,
@@ -1157,29 +1181,8 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
 // A name can be of another session, whose History the agent does not have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_saved_name_signs_a_request_in_only_where_it_was_saved_for() {
-    let theirs = "5d2e8f0a1b3c4d6e7f8091a2b3c4d5e6";
     let fixture = Fixture::start().await;
-    let made = json!({ "name": "Other", "activate": false });
-    let made = fixture.post("/api/sessions", &made).await;
-    let made: Value = made.json().await.unwrap();
-    let other = made["id"].as_str().unwrap().to_string();
-    let request = json!({
-        "session_id": other,
-        "request": {
-            "scheme": "http", "host": fixture.shop, "method": "GET", "path": "/orders/7",
-            "headers": [{ "name": "Host", "value": fixture.shop },
-                { "name": "Cookie", "value": format!("session={theirs}") }],
-        },
-    });
-    let sent = fixture.post("/api/replay/send", &request).await;
-    assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
-    let save = json!({ "session_id": other, "request": "1", "name": "user B" });
-    let saved = fixture.post("/api/sign-ins", &save).await;
-    assert!(
-        saved.status().is_success(),
-        "{}",
-        saved.text().await.unwrap()
-    );
+    let theirs = fixture.save_another_sessions_sign_in().await;
 
     // Nothing in this session signs in with it, and a body has it.
     let host = json!([{ "name": "Host", "value": fixture.shop }]);
@@ -1250,6 +1253,114 @@ async fn a_saved_name_signs_a_request_in_only_where_it_was_saved_for() {
     let refused = hidden(tools.call("action", run).await).unwrap_err();
     assert!(refused.contains(why), "{refused}");
     assert!(!format!("{:?}", fixture.lines()).contains(theirs));
+}
+
+// This session has the value nowhere in a header that says what it is, so only
+// the saved sign-ins tell that it signs somebody in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_value_of_another_session_is_hidden_however_it_is_read() {
+    let fixture = Fixture::start().await;
+    let theirs = fixture.save_another_sessions_sign_in().await;
+    let session = fixture.state.session().await;
+    let rule: MatchReplaceRule = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": "Swap the user",
+        "scope": "response", "target": "body", "search": "alice", "replace": theirs,
+        "regex": false, "case_sensitive": true,
+    }))
+    .unwrap();
+    session.match_replace.replace_all(vec![rule]).await;
+    fixture.capture("/me").await;
+    let text = [("content-type", "text/plain"), ("x-trace", theirs)];
+    let error = format!("You have an error in your SQL syntax near '{theirs}'");
+    fixture.answer(500, &text, &error).await;
+    fixture.answer(200, &text, "user carol").await;
+    fixture.answer(200, &text, &format!("user {theirs}")).await;
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/octet-stream".parse().unwrap());
+    let wide: Vec<u8> = theirs.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for value in [theirs.as_bytes(), &wide] {
+        let body = [&b"\xff\x01\x20"[..], value, b"\xe9\x12"].concat();
+        let message = MessageRecord::from_headers_and_body(&headers, &body, 4096);
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "POST".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            "/upload".into(),
+            Some(200),
+            1,
+            message.clone(),
+            Some(message),
+            vec![],
+            None,
+            None,
+        );
+        session.store.insert(record).await;
+    }
+    let rescan = format!("/api/findings/rescan?session_id={}", fixture.session);
+    let rescan = fixture.post(&rescan, &json!({})).await;
+    assert!(rescan.status().is_success());
+    let (tools, _messages) = fixture.agent();
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    let id = list.lines().find(|line| line.contains("SQL"));
+    let id = id.unwrap_or_else(|| panic!("{list}")).split(' ').next();
+
+    let hex: String = theirs.bytes().map(|byte| format!("{byte:02x} ")).collect();
+    let shapes = [
+        &theirs[..8],
+        &theirs[24..],
+        &hex[..24],
+        "35 00 64 00",
+        "5.d.2.e",
+    ];
+    let mut seen = Vec::new();
+    for (what, tool, arguments) in [
+        (
+            "what a rule changed",
+            "request_read",
+            json!({ "request": 1 }),
+        ),
+        (
+            "a body and a header",
+            "request_read",
+            json!({ "request": 2 }),
+        ),
+        (
+            "a comparison",
+            "request_read",
+            json!({ "request": 4, "compared_to": 3 }),
+        ),
+        ("bytes", "request_read", json!({ "request": 5 })),
+        (
+            "bytes, two a letter",
+            "request_read",
+            json!({ "request": 6 }),
+        ),
+        (
+            "a search",
+            "history_search",
+            json!({ "contains": "sql syntax" }),
+        ),
+        (
+            "a search of a header",
+            "history_search",
+            json!({ "contains": "x-trace" }),
+        ),
+        ("a finding", "findings_read", json!({ "id": id })),
+        (
+            "the rules",
+            "action",
+            json!({ "operation": "capture.auto_replace.list" }),
+        ),
+    ] {
+        let read = tools.call(tool, arguments).await.unwrap();
+        // Each of them has the value, so each says that something is hidden.
+        let told = read.contains("hidden");
+        if !told || shapes.iter().any(|shape| read.contains(shape)) {
+            seen.push((what, read));
+        }
+    }
+    assert!(seen.is_empty(), "{seen:#?}");
 }
 
 // An object has a name once, and a request can have a header twice.
