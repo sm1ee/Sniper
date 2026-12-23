@@ -95,3 +95,15 @@ test("deleting a sequence that has steps asks first", async () => {
   assert.deepEqual(deleted, ["a", "b"]);
   assert.equal(asked.length, 1, "an empty sequence goes at once");
 });
+
+test("steps that are not saved yet count too", async () => {
+  const deleted = [], asked = [];
+  const { askToDeleteSequence } = loadFunctions(["askToDeleteSequence", "sequenceDisplayName"], {
+    state: { sequenceDefinitions: [{ id: "a", name: "New", steps: [] }], editingSequence: { id: "a", name: "Login", steps: [{}] } },
+    deleteSequence: async (id) => { deleted.push(id); }, handleSequenceActionError() {},
+    showConfirmDialog: (message) => asked.push(message),
+  });
+  await askToDeleteSequence("a");
+  assert.deepEqual(deleted, []);
+  assert.deepEqual(asked, ['Delete "Login" and its 1 step?']);
+});

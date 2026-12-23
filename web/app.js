@@ -22842,7 +22842,10 @@ async function flushSequenceDraftBeforeExternalSessionReload(options = {}) {
 }
 
 async function askToDeleteSequence(id) {
-  const definition = state.sequenceDefinitions.find((def) => def.id === id);
+  // The open one with what is not saved yet.
+  const definition = state.editingSequence?.id === id
+    ? state.editingSequence
+    : state.sequenceDefinitions.find((def) => def.id === id);
   const steps = definition?.steps?.length || 0;
   if (!steps) return deleteSequence(id);
   showConfirmDialog(
@@ -28341,6 +28344,17 @@ function isUiSettingsLoadSnapshot(snapshot) {
     && (snapshot.client_id === undefined || typeof snapshot.client_id === "string")
     && (snapshot.client_version === undefined
       || (Number.isSafeInteger(snapshot.client_version) && snapshot.client_version >= 0));
+}
+
+// Up to v0.4.10 a browser kept this switch for itself.
+function takeOverAutoContentLength() {
+  const kept = localStorage.getItem("sniper_auto_content_length");
+  if (kept === null) return;
+  localStorage.removeItem("sniper_auto_content_length");
+  if (kept !== "false") return;
+  state.autoContentLength = false;
+  els.proxySettingAutoContentLength.checked = false;
+  scheduleUiSettingsSave();
 }
 
 async function loadUiSettings() {
