@@ -279,8 +279,9 @@ by method and path substring, case-sensitive, without new reads.
 
 Opening an endpoint lists its parameters from its newest 200 rows: name, place
 (`query`, `form`, top-level `json` or `multipart`), row count, and up to three
-values as captured. Bodies are read only while the endpoint is open, in the
-active session, up to 64 KiB each; multipart gives names only.
+values as captured. A value over 80 characters is cut there and ends with an
+ellipsis. Bodies are read only while the endpoint is open, in the active
+session, up to 64 KiB each; multipart gives names only.
 
 ```bash
 sniper-cli scope service-map parameters --session-id <active-session-uuid> --origin https://example.com --method GET --path /search

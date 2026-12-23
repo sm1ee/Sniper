@@ -29,7 +29,8 @@ pub struct EndpointParameter {
     pub location: String,
     /// Rows that carried it, counted once per row.
     pub rows: usize,
-    /// Distinct values as seen, each cut to `MAX_EXAMPLE_CHARS`.
+    /// Distinct values as seen. One longer than `MAX_EXAMPLE_CHARS` is cut
+    /// there and ends with an ellipsis.
     pub examples: Vec<String>,
     /// The type every value read of a query or form field fits, for the API
     /// docs. The examples are the newest few and say nothing of the rest.
@@ -328,7 +329,10 @@ impl ParameterTally {
                     let kind = text_type(&value);
                     entry.2 = Some(entry.2.map_or(kind, |known| wider_type(known, kind)));
                 }
-                let value: String = value.chars().take(MAX_EXAMPLE_CHARS).collect();
+                let value = match value.char_indices().nth(MAX_EXAMPLE_CHARS) {
+                    Some((end, _)) => format!("{}…", &value[..end]),
+                    None => value,
+                };
                 if entry.1.len() < MAX_EXAMPLES && !entry.1.contains(&value) {
                     entry.1.push(value);
                 }
@@ -618,7 +622,12 @@ mod tests {
         let body = format!("b=1&c={}", "y".repeat(MAX_BODY_BYTES));
         tally.add_row(None, Some("application/x-www-form-urlencoded"), &body);
         let (parameters, _) = tally.finish();
-        assert_eq!(parameters[0].examples[0].chars().count(), MAX_EXAMPLE_CHARS);
+        let cut = format!("{}…", "x".repeat(MAX_EXAMPLE_CHARS));
+        assert_eq!(parameters[0].examples, [cut]);
+        let mut tally = ParameterTally::default();
+        let whole = "x".repeat(MAX_EXAMPLE_CHARS);
+        tally.add_row(Some(&format!("a={whole}")), None, "");
+        assert_eq!(tally.finish().0[0].examples, [whole]);
         assert!(parameters.iter().any(|item| item.name == "b"));
     }
 

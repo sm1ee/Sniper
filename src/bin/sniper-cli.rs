@@ -2595,7 +2595,7 @@ enum ServiceMapCommand {
     SocketPeerMatches(ServiceMapSocketPeerMatchesArgs),
     /// List the parameters one endpoint was called with, read from its newest retained rows.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured, each cut to 80 characters. No target requests, inactive-session loading or automatic reads."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured; one over 80 characters is cut there and ends with an ellipsis. No target requests, inactive-session loading or automatic reads."
     )]
     Parameters(ServiceMapParametersArgs),
     /// Describe one origin's API as an OpenAPI 3.1 document, from its retained rows.
