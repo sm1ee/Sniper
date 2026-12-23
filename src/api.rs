@@ -10557,7 +10557,7 @@ async fn generate_oast_payload(
 ) -> Response {
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    // Try provider-aware generation first (uses registered Interactsh state)
+    // Try provider-aware generation first (uses the registration)
     if let Some((cid, payload)) = crate::oast::generate_payload(&session.oast).await {
         return Json(OastPayloadResponse {
             correlation_id: cid,
@@ -10573,10 +10573,15 @@ async fn generate_oast_payload(
         )
             .into_response();
     }
-    if config.oast_provider == crate::oast::OastProvider::Interactsh {
+    let registers_as = match config.oast_provider {
+        crate::oast::OastProvider::Interactsh => Some("Interactsh"),
+        crate::oast::OastProvider::Boast => Some("BOAST"),
+        crate::oast::OastProvider::Custom => None,
+    };
+    if let Some(name) = registers_as {
         return (
             StatusCode::CONFLICT,
-            "Interactsh is not registered yet. Wait for OAST registration or check provider settings.",
+            format!("{name} is not registered yet. Wait for OAST registration or check provider settings."),
         )
             .into_response();
     }
@@ -10587,7 +10592,7 @@ async fn generate_oast_payload(
         )
             .into_response();
     }
-    // Fallback: generic generation for BOAST/custom-compatible providers.
+    // Fallback: generic generation for custom-compatible providers.
     let correlation_id = crate::oast::generate_correlation_id();
     let payload =
         match crate::oast::build_oast_payload_checked(&config.oast_server_url, &correlation_id) {
@@ -10620,7 +10625,7 @@ async fn oast_status(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let config = session.oast.get_config().await;
     let provider = format!("{}", config.provider);
-    let reg = session.oast.get_registration_info().await;
+    let reg = session.oast.registration_status().await;
     Json(OastStatusResponse {
         provider,
         registered: reg.is_some(),
@@ -23346,16 +23351,34 @@ mod tests {
         )
         .await;
         assert_eq!(oast_status["provider"], "boast");
+        assert_eq!(oast_status["registered"], false);
 
-        let payload_response = super::generate_oast_payload(
-            State(state.clone()),
+        // A BOAST server knows the ids it gave, and no other.
+        let query = || {
             Query(super::OastQuery {
                 session_id: Some(inactive.id()),
                 limit: None,
-            }),
-        )
-        .await;
-        assert_eq!(payload_response.status(), StatusCode::OK);
+            })
+        };
+        let refused = super::generate_oast_payload(State(state.clone()), query()).await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let shown = super::resolve_read_session_for_optional_id(&state, Some(inactive.id())).await;
+        shown.unwrap().oast.restore_registration_blocking(Some(
+            crate::oast::StoredOastRegistration {
+                server_url: "https://inactive-oast.test".to_string(),
+                token: String::new(),
+                correlation_id: "given-id".to_string(),
+                secret_key: "c2VjcmV0".to_string(),
+                private_key_pkcs1_pem: String::new(),
+            },
+        ));
+        let payload: serde_json::Value =
+            response_json(super::generate_oast_payload(State(state.clone()), query()).await).await;
+        assert_eq!(payload["payload"], "given-id.inactive-oast.test");
+        let oast_status: serde_json::Value =
+            response_json(super::oast_status(State(state.clone()), query()).await).await;
+        assert_eq!(oast_status["registered"], true);
+        assert_eq!(oast_status["payload_domain"], "inactive-oast.test");
 
         let events_response = super::events(
             State(state.clone()),
