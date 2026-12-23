@@ -134,3 +134,25 @@ for (const kind of ["close", "disconnect", "session", "replacement"]) {
     assert.deepEqual(f.snapshot(), before);
   });
 }
+
+for (const [name, refuse] of [
+  ["the save before it meets a conflict", f => f.preflights[0].reject(new Error("changed elsewhere"))],
+  ["the server answers with a conflict", f => {
+    f.context.disconnectWsReplayBackend = async () => ({ ok: false, workspaceConflict: { revision: 11 }, message: "changed" });
+    f.preflights[0].resolve(10);
+  }],
+  ["the server refuses", f => {
+    f.context.disconnectWsReplayBackend = async () => ({ ok: false, message: "refused" });
+    f.preflights[0].resolve(10);
+  }],
+]) {
+  test(`a connection that stays open goes on receiving when ${name}`, async () => {
+    const f = setup();
+    f.context.WorkspaceStateConflictError = class extends Error {};
+    f.a.wsStatus = "connected";
+    const running = f.context.wsDisconnect().catch(() => {});
+    await settled(); refuse(f); await running;
+    assert.equal(f.a.wsStatus, "connected");
+    assert.equal(f.effects.filter(effect => effect === "poll").length, 1);
+  });
+}

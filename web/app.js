@@ -33078,9 +33078,18 @@ async function cleanupWsReplayTab(tab, {
   clearWsFrameListRender(tab);
   await refreshWsReplayFramesOnce(tab, { lifecycleToken, sessionId: targetSessionId });
   stopWsPoll(tab);
-  const expectedWorkspaceRevision = guardWorkspaceRevision
-    ? await flushWorkspaceStateForReplayAction()
-    : null;
+  // Whatever refuses the disconnect leaves the connection open, and what it
+  // sends must still show.
+  const keepReceiving = () => {
+    if (isWsReplayTabAlive(tab, lifecycleToken) && ["connected", "connecting"].includes(previousStatus)) startWsPoll(tab);
+  };
+  let expectedWorkspaceRevision = null;
+  try {
+    if (guardWorkspaceRevision) expectedWorkspaceRevision = await flushWorkspaceStateForReplayAction();
+  } catch (error) {
+    keepReceiving();
+    throw error;
+  }
   const disconnectResult = await disconnectWsReplayBackend(tab.id, {
     remove: removeBackend,
     sessionId: targetSessionId,
@@ -33088,6 +33097,7 @@ async function cleanupWsReplayTab(tab, {
     expectedWorkspaceRevision,
   });
   if (!disconnectResult.ok) {
+    keepReceiving();
     if (disconnectResult.workspaceConflict) {
       handleReplayWorkspaceRevisionConflict(disconnectResult.workspaceConflict);
       throw new WorkspaceStateConflictError(disconnectResult.workspaceConflict);
@@ -33095,9 +33105,6 @@ async function cleanupWsReplayTab(tab, {
     if (isWsReplayTabAlive(tab, lifecycleToken)) {
       tab.wsStatus = previousStatus === "connecting" ? "error" : previousStatus;
       tab.wsError = disconnectResult.message || "WebSocket replay disconnect failed.";
-      if (previousStatus === "connected" || previousStatus === "connecting") {
-        startWsPoll(tab);
-      }
       scheduleWorkspaceStateSave();
       if (state.activeReplayTabId === tab.id) {
         renderWsStatus();
@@ -33836,6 +33843,7 @@ function renderWsFrameDetail() {
   try {
     text = prettyJsonText(text);
   } catch (_e) { /* not JSON */ }
+  if (frame.preview_truncated) text += "\n\n[preview truncated]";
 
   els.wsFrameDetailView.innerHTML = renderCodeHtml(text, "pretty", "response");
 }

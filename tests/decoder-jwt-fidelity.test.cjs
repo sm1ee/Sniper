@@ -52,8 +52,8 @@ test("text that is not JSON is still refused", () => {
 
 test("a WebSocket Replay frame shows its JSON as it was sent", () => {
   const els = { wsFrameDetailPath: {}, wsFrameDetailTitle: {}, wsFrameDetailView: {} };
-  const show = body => {
-    const frame = { index: 0, direction: "server_to_client", kind: "text", body, body_size: body.length };
+  const show = (body, more = {}) => {
+    const frame = { index: 0, direction: "server_to_client", kind: "text", body, body_size: body.length, ...more };
     loadFunctions(["renderWsFrameDetail", "decodeWsFrameBody", "prettyJsonText"], {
       els,
       getActiveReplayTab: () => ({ type: "websocket", wsSelectedFrameIndex: 0 }),
@@ -67,4 +67,5 @@ test("a WebSocket Replay frame shows its JSON as it was sent", () => {
   assert.equal(show('{"id":1234567890123456789,"v":1.0,"a":1,"a":2}'),
     '{\n  "id": 1234567890123456789,\n  "v": 1.0,\n  "a": 1,\n  "a": 2\n}');
   assert.equal(show("not json"), "not json");
+  assert.equal(show('{"id":1', { preview_truncated: true, body_size: 90000 }), '{"id":1\n\n[preview truncated]');
 });
