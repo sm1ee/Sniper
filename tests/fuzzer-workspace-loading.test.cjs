@@ -140,6 +140,15 @@ test('adoption restores editing before unrelated later history read fails', asyn
   assert.equal(f.els.fuzzerPayloadsEditor.disabled, false);
 });
 
+// A message sent, and what is typed, belong to the session the window names.
+test('the agent changes with the session on screen, before the reads of that session end', async () => {
+  const f = fixture(), agents = [];
+  f.context.agentController = { show: id => agents.push(id), tabsChanged() {}, isWorking: () => false };
+  const { pending } = await f.begin();
+  assert.deepEqual(agents, ['session-b']);
+  f.succeed(0, f.snapshot()); await pending;
+});
+
 // A filter the server refuses fails this read on every switch.
 test('a failed history read still connects the new session: its stream, its agent and its other panels', async () => {
   const f = fixture(), streams = [], agents = [], read = [];
@@ -154,7 +163,7 @@ test('a failed history read still connects the new session: its stream, its agen
   const { pending } = await f.begin(), rejected = assert.rejects(pending, /history failed/);
   f.succeed(0, f.snapshot()); await rejected;
   assert.deepEqual(streams, ['/api/events?session_id=session-b']);
-  assert.deepEqual(agents, ['session-b']);
+  assert.equal(agents.at(-1), 'session-b');
   assert.deepEqual(read, ['loadIntercepts', 'loadInterceptRules', 'loadWebsockets', 'loadTargetSiteMap']);
 });
 

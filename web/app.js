@@ -6084,6 +6084,9 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await loadSessions({ isCurrent });
       if (!isCurrent()) return false;
+      // The window names this session from here on, so what is typed to the agent
+      // is for it.
+      if (typeof agentController !== "undefined") agentController?.show(currentSessionId());
       try {
         await loadSettings(5, { isCurrent });
         if (!isCurrent()) return false;
