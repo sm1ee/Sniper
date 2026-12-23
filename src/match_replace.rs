@@ -966,6 +966,38 @@ fn cached_regex(search: &str, is_regex: bool, case_sensitive: bool) -> Result<Re
     Ok(compiled)
 }
 
+/// `$1` is group 1 whatever follows it, as in Burp and JavaScript. The regex
+/// crate reads `$1admin` as a group of that name, and puts nothing for it. The
+/// longest number that has a group is taken, so `$12` can be group 1 and a 2,
+/// and a number that has none is text, such as an amount.
+fn numbered_groups(replace: &str, groups: usize) -> String {
+    let mut out = String::with_capacity(replace.len());
+    let mut rest = replace;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let group = (1..=digits).rev().find(|&len| {
+            rest[..len]
+                .parse()
+                .is_ok_and(|number: usize| number < groups)
+        });
+        if let Some(len) = group {
+            out.push_str(&format!("${{{}}}", &rest[..len]));
+            rest = &rest[len..];
+        } else if digits > 0 {
+            out.push_str("$$");
+        } else if let Some(after) = rest.strip_prefix('$') {
+            out.push_str("$$");
+            rest = after;
+        } else {
+            out.push('$');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn replace_text_compiled(
     value: &str,
     rule: &MatchReplaceRule,
@@ -977,7 +1009,7 @@ fn replace_text_compiled(
 
     if rule.regex {
         let regex = compiled?;
-        match regex.replace_all(value, rule.replace.as_str()) {
+        match regex.replace_all(value, numbered_groups(&rule.replace, regex.captures_len())) {
             Cow::Borrowed(_) => None,
             Cow::Owned(replaced) => (replaced != value).then_some(replaced),
         }
@@ -1064,6 +1096,53 @@ mod tests {
             replace: "changed".into(),
             regex: false,
             case_sensitive: true,
+        }
+    }
+
+    fn replacing_rule(scope: MatchReplaceScope, search: &str, replace: &str) -> MatchReplaceRule {
+        MatchReplaceRule {
+            enabled: true,
+            annotation_only_enabled: None,
+            annotation_note: None,
+            annotation_color: None,
+            description: "a rule".into(),
+            search: search.into(),
+            replace: replace.into(),
+            ..annotation_rule(scope, MatchReplaceTarget::Body)
+        }
+    }
+
+    #[test]
+    fn a_numbered_group_ends_at_its_number() {
+        let replaced = |search: &str, replace: &str, value: &str| {
+            let rule = MatchReplaceRule {
+                regex: true,
+                ..replacing_rule(MatchReplaceScope::Request, search, replace)
+            };
+            replace_text_compiled(value, &rule, compile_rule_regex(&rule).as_ref()).unwrap()
+        };
+        for (search, replace, expected) in [
+            ("(role=)user", "$1admin", "role=admin"),
+            ("(role=)user", "$1_admin", "role=_admin"),
+            // One group: `$12` is that group and a 2.
+            ("(role=)user", "$12", "role=2"),
+            ("(r)(o)(l)(e)(=)(u)(s)(e)(r)|(-)|(-)|(-)", "$1$12", "r"),
+            // No such group: an amount stays an amount.
+            ("role=user", "$5 or $10", "$5 or $10"),
+            ("(role=)user", "$2$1x", "$2role=x"),
+            ("(role=)user", "$0s", "role=users"),
+            ("(role=)user", "${1}admin", "role=admin"),
+            ("(role=)user", "$$1", "$1"),
+            ("(role=)user", "$$$1a", "$role=a"),
+            ("(?<key>role=)user", "$key-1", "role=-1"),
+            ("(?<key>role=)user", "$keys", ""),
+            ("(role=)user", "$", "$"),
+        ] {
+            assert_eq!(
+                replaced(search, replace, "role=user"),
+                expected,
+                "{search} {replace}"
+            );
         }
     }
 
