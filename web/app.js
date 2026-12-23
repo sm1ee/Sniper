@@ -7273,13 +7273,26 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
   const sessionId = currentSessionId();
   const id = record.id;
 
-  // Optimistic: remove from UI immediately
-  state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
-  state[q.recordKey] = null;
-  state[q.seedKey] = null;
-  state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
-  q.render();
-  updateInterceptQueueBadges();
+  const takeOffScreen = () => {
+    state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
+    if (state[q.selectedIdKey] === id) {
+      state[q.recordKey] = null;
+      state[q.seedKey] = null;
+      state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
+    }
+    q.render();
+    updateInterceptQueueBadges();
+  };
+  // The server can refuse an edit, and the text exists nowhere but in the
+  // editor: an edited message leaves the screen once the server has taken it.
+  // Anything else goes at once.
+  const edited = Boolean(bodyPayload?.edited);
+  if (edited) {
+    if (state.interceptEditSending === id) return;
+    state.interceptEditSending = id;
+  } else {
+    takeOffScreen();
+  }
 
   const errorMessage = `Failed to ${action} intercepted ${q.noun}.`;
   try {
@@ -7289,13 +7302,16 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     const response = await fetch(sessionWritePath(`${q.basePath}/${id}/${action}`, sessionId), fetchOpts);
     await requireOkResponse(response, errorMessage);
     if (sessionId !== currentSessionId()) return;
+    if (edited) takeOffScreen();
     await q.loadList(true);
     scheduleRefresh();
   } catch (e) {
     if (sessionId !== currentSessionId()) return;
     console.error(e);
     showToast(e?.message || errorMessage, "error");
-    await q.loadList(false).catch(console.error);
+    await q.loadList(edited).catch(console.error);
+  } finally {
+    if (edited) state.interceptEditSending = null;
   }
 }
 
