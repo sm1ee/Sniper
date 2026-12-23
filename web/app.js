@@ -26536,6 +26536,27 @@ async function followRedirect() {
     preview_truncated: false,
   };
 
+  // The server under test names this host. What signs in is told by the name of
+  // a header and by its value, and Sniper's server has the rule.
+  if (!sameOriginRedirect) {
+    const followed = tab.responseRecord;
+    try {
+      const response = await fetch("/api/sign-ins/put", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ request: { ...newRequest, body: "", body_encoding: "utf8" } }),
+      });
+      await requireOkResponse(response, "Could not follow the redirect.");
+      newRequest.headers = (await response.json()).request.headers;
+    } catch (error) {
+      showToast(error?.message || "Could not follow the redirect.", "error");
+      return;
+    }
+    // Edited, sent or left meanwhile.
+    if (getActiveReplayTab() !== tab || isReplayTabSending(tab.id)
+      || tab.responseRecord !== followed || (tab.requestText || "") !== replayReqText) return;
+  }
+
   const requestText = buildEditableRawRequest(newRequest);
   if (!canStoreReplayRequest(requestText, newRequest, "follow this redirect in Replay")) return;
 

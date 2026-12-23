@@ -36,11 +36,17 @@ function setup() {
     renderReplayViewTabs: () => f.effects.push(["views", f.state.activeReplayTabId]),
     syncReplayToolbar: tab => f.effects.push(["toolbar", tab.id, f.context.isReplayTabSending(tab.id)]),
     scheduleRefresh: () => f.effects.push(["refresh"]),
-    fetch: (url, options) => {
+    fetch: async (url, options) => {
+      if (url === "/api/sign-ins/put") {
+        f.signOuts.push(JSON.parse(options.body));
+        return f.signOut(f.signOuts.at(-1).request);
+      }
       assert.equal(url, "/api/replay/send");
       const pending = { url, options, ...deferred() }; f.replays.push(pending); return pending.promise;
     },
   });
+  f.signOuts = [];
+  f.signOut = request => ({ ok: true, json: async () => ({ request }) });
   f.els.replayResponseMeta = { textContent: "" };
   for (const name of [
     "sendReplay", "followRedirect", "isReplayTabStillCurrent", "setReplaySending", "cancelReplaySend", "clearReplaySendInFlight",
@@ -51,6 +57,7 @@ function setup() {
     "redirectTargetsSameOrigin", "isRedirectCredentialHeader", "isRedirectRequestBodyHeader",
     "readReplaySendError", "isWorkspaceRevisionConflictPayload", "replaySentDraftUnchanged", "applyReplaySentDraftIfUnchanged",
     "targetStatesEquivalent", "replayTargetOverridePayload", "recordRepeaterHistory", "deriveRepeaterRequest",
+    "requireOkResponse", "readApiErrorMessage", "formatStructuredApiErrorMessage",
   ]) {
     vm.runInContext(appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"))[0], f.context);
   }
@@ -98,6 +105,7 @@ for (const host of ["127.0.0.1", "[2001:db8::7]", "example.com"]) {
           f.a.responseRecord.response.headers[0].value = `${relative ? "" : url}/next?key=value#fragment`;
           f.syncDom();
           const pending = f.context.followRedirect();
+          await settled();
           // Preflight also persists this base request, so it must already agree
           // with the target before either workspace validation or dispatch.
           assert.equal(f.a.baseRequest.host, authority);
@@ -118,6 +126,60 @@ for (const host of ["127.0.0.1", "[2001:db8::7]", "example.com"]) {
     }
   }
 }
+
+const TOKEN = { name: "X-Auth-Token", value: "3f9a8b7c6d5e4f3a2b1c" };
+function redirected(location) {
+  const f = setup();
+  f.a.requestText = `GET /a HTTP/1.1\r\nHost: example.com\r\nCookie: s=1\r\n${TOKEN.name}: ${TOKEN.value}\r\nProxy-Authorization: Basic x\r\nAccept: */*\r\n\r\n`;
+  f.a.responseRecord.response.headers[0].value = location;
+  f.syncDom();
+  return f;
+}
+const names = request => request.headers.map(header => header.name.toLowerCase());
+
+test("a redirect to another origin takes no sign-in there, by the server's rule", async () => {
+  const f = redirected("https://other.example.com/next");
+  f.signOut = request => ({ ok: true, json: async () => ({ request: { ...request,
+    headers: request.headers.filter(({ name }) => name !== TOKEN.name) } }) });
+  const pending = f.context.followRedirect();
+  await settled(); await f.resolvePreflight();
+  assert.equal(f.signOuts.length, 1);
+  assert.equal(f.signOuts[0].name, undefined, "no name signs it out");
+  assert.equal(f.signOuts[0].request.host, "other.example.com");
+  assert.deepEqual(names(f.signOuts[0].request), ["host", "x-auth-token", "accept"]);
+  const sent = JSON.parse(f.replays[0].options.body).request;
+  assert.deepEqual(names(sent), ["host", "accept"]);
+  assert.ok(!f.a.requestText.includes(TOKEN.value));
+  await f.finish(pending);
+
+  const same = redirected("/next");
+  const following = same.context.followRedirect();
+  await same.resolvePreflight();
+  assert.deepEqual(same.signOuts, []);
+  assert.ok(names(JSON.parse(same.replays[0].options.body).request).includes("x-auth-token"));
+  await same.finish(following);
+});
+
+test("a redirect that could not be signed out, or whose tab went on, is not followed", async () => {
+  const refused = { ok: false, headers: { get: () => "text/plain" }, text: async () => "No." };
+  for (const [what, meanwhile] of [
+    ["refused", null],
+    ["edited", f => { f.a.requestText += "x"; }],
+    ["another response", f => { f.a.responseRecord = { id: "later" }; }],
+    ["another tab", f => { f.state.activeReplayTabId = "b"; }],
+  ]) {
+    const f = redirected("https://other.example.com/next");
+    f.signOut = request => {
+      meanwhile?.(f);
+      f.was = plain(f.a);
+      return meanwhile ? { ok: true, json: async () => ({ request }) } : refused;
+    };
+    await f.context.followRedirect();
+    assert.deepEqual([f.preflights, f.replays], [[], []], what);
+    assert.deepEqual(plain(f.a), f.was, what);
+    assert.equal(f.toasts.length, meanwhile ? 0 : 1, what);
+  }
+});
 
 for (const action of ["sendReplay", "followRedirect"]) {
   test(`${action} owns the tab before workspace preflight and blocks repeated actions`, async () => {
