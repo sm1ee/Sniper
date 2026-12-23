@@ -631,6 +631,8 @@ pub const WITH_PERSON: &str =
     "The person has the browser. End your turn and wait for them to write.";
 const NO_TAB: &str = "No tab is open. Open a page with goto.";
 const CHANGED: &str = "The page has changed since you read it.";
+const IN_A_FRAME: &str =
+    "This would reach a frame of another site, which cannot be used from here. The person can do it.";
 const NOT_THEIRS: &str = "This tab is the person's, so it stays open.";
 
 /// What is told of a dialog that a step brought up.

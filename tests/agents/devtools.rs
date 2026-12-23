@@ -34,6 +34,12 @@ pub struct Browser {
     pub click: Option<Brings>,
     /// What lies over an element.
     pub covered: &'static str,
+    /// The frame that stands where the mouse is, and the one that comes up there
+    /// once the mouse does.
+    pub frame_at: Option<&'static str>,
+    pub comes_up: Option<&'static str>,
+    /// What `DOM.describeNode` says of the element that has the keys.
+    pub focused: Option<Value>,
     /// Counts up when a tab shows another document.
     pub documents: HashMap<String, usize>,
     pub calls: Vec<(String, Value)>,
@@ -205,7 +211,13 @@ impl Browser {
                 [5, 5, 5, 5, 5, 5, 5, 5],
                 [10, 20, 110, 20, 110, 60, 10, 60],
             ] }),
+            "Page.createIsolatedWorld" => json!({ "executionContextId": 5 }),
             "DOM.resolveNode" => json!({ "object": { "objectId": "node" } }),
+            "DOM.getNodeForLocation" => json!({ "backendNodeId": 21, "frameId": "main" }),
+            "DOM.describeNode" => json!({ "node": match params["objectId"].as_str() {
+                Some("focused") => self.focused.clone().unwrap(),
+                _ => json!({ "nodeName": "IFRAME", "frameId": self.frame_at }),
+            } }),
             "Runtime.callFunctionOn" => {
                 let function = params["functionDeclaration"].as_str().unwrap();
                 let answer = match function.contains("elementFromPoint") {
@@ -216,16 +228,14 @@ impl Browser {
                 json!({ "result": { "value": answer } })
             }
             "Runtime.evaluate" => {
-                let still = params["expression"]
-                    .as_str()
-                    .unwrap()
-                    .contains("MutationObserver");
-                let value = if still {
-                    json!(true)
+                let expression = params["expression"].as_str().unwrap();
+                if expression.contains("MutationObserver") {
+                    json!({ "result": { "value": true } })
+                } else if expression.contains("activeElement") {
+                    json!({ "result": { "objectId": self.focused.as_ref().map(|_| "focused") } })
                 } else {
-                    json!("All of the page")
-                };
-                json!({ "result": { "value": value } })
+                    json!({ "result": { "value": "All of the page" } })
+                }
             }
             "Page.getLayoutMetrics" => json!({
                 "cssVisualViewport": { "clientWidth": 1000, "clientHeight": 500 },
@@ -240,6 +250,10 @@ impl Browser {
             }
             "Page.close" => {
                 self.tabs.retain(|(id, _)| id != tab);
+                json!({})
+            }
+            "Input.dispatchMouseEvent" if params["type"] == "mouseMoved" => {
+                self.frame_at = self.comes_up.or(self.frame_at);
                 json!({})
             }
             "Input.dispatchMouseEvent" if params["type"] == "mouseReleased" => {

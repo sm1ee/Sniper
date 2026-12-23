@@ -892,6 +892,15 @@ fn round(
                     "The page you read last is not one of a site. Read the page, or open one \
                      with goto.",
                 )?;
+                if let Some(marked) = &marked {
+                    if marked.role.eq_ignore_ascii_case("iframe") {
+                        let target = step.target().unwrap_or_default();
+                        return Err(format!(
+                            "@{target} is a frame. What is in it can be used only by marks of \
+                             its own."
+                        ));
+                    }
+                }
                 goes.push(here);
                 if let (Step::Click { .. }, Some(marked)) = (step, &marked) {
                     goes.extend(marked.leads_to.clone());
@@ -1920,6 +1929,12 @@ button @25"#,
         for page in [Some(&shop), None] {
             let error = card(click.clone(), page, None).unwrap_err();
             assert_eq!(error, "@7 is not on the page you read last. Read it again.");
+        }
+        let framed = Page::made_up("https://shop.example.com/", "iframe \"Pay\" @1\nIframe @2");
+        for target in ["@1", "@2"] {
+            let steps = json!([{ "do": "click", "target": target }]);
+            let error = card(steps, Some(&framed), None).unwrap_err();
+            assert!(error.contains("is a frame"), "{error}");
         }
         let blank = Page::made_up("about:blank", "button \"a\" @1");
         let steps = json!([{ "do": "click", "target": "@1" }]);

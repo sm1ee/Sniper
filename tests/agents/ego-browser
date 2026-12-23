@@ -47,8 +47,8 @@ function pageOf(tab) {
     },
     fill: async (target, text) => called("fill", target, text),
     selectOption: async (target, value) => called("selectOption", target, value),
-    press: async (target, key) => called("press", target, key),
     hover: async (target) => called("hover", target),
+    focus: async (target) => called("focus", target),
     acceptDialog: async () => called("acceptDialog"),
     dismissDialog: async () => called("dismissDialog"),
     waitForLoadState: async () => {},
@@ -57,6 +57,9 @@ function pageOf(tab) {
       const text = String(run);
       if (text.includes("timeOrigin")) return tab.document;
       if (text.includes("MutationObserver")) return true;
+      // Whether the mouse, or the keys, are in a frame of another site.
+      if (text.includes(":hover")) return state.over ?? false;
+      if (text.includes("activeElement")) return state.focused ?? false;
       throw new Error("not played");
     },
     snapshot: async ({ scope }) => (scope === "full_page" ? SNAPSHOT : ""),

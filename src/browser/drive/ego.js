@@ -79,6 +79,34 @@ async function quiet() {
   }
 }
 
+// Whether the mouse is over a frame of another site. Where the page does not say
+// what it is over, one such frame in it is enough.
+const over = () => {
+  const shut = (it) => it.tagName === "EMBED" || (!!it.contentWindow && !it.contentDocument);
+  const frames = (root) =>
+    [...root.querySelectorAll("*")].some(
+      (it) =>
+        shut(it) ||
+        (it.shadowRoot && frames(it.shadowRoot)) ||
+        (it.contentDocument && frames(it.contentDocument)),
+    );
+  let hit;
+  for (let at = document; at; at = hit.shadowRoot ?? hit.contentDocument) {
+    const inner = [...at.querySelectorAll(":hover")].pop();
+    if (!inner) break;
+    hit = inner;
+  }
+  return hit ? shut(hit) : frames(document);
+};
+
+// Whether a key would go to a frame of another site.
+const focused = () => {
+  let at = document.activeElement;
+  for (let inner; (inner = at?.shadowRoot?.activeElement || at?.contentDocument?.activeElement); )
+    at = inner;
+  return at?.tagName === "EMBED" || (!!at?.contentWindow && !at.contentDocument);
+};
+
 async function shows(text) {
   const shown = (wanted) => {
     const words = (text) => text.split(/\s+/).join(" ").trim().toLowerCase();
@@ -161,16 +189,21 @@ async function run(step) {
     case "reload":
       return follow(step, await page.reload());
     case "click":
+      // ego takes a frame in the element for the element. The mouse goes there
+      // first, so that the page can be asked what it is over.
+      await page.hover(at);
+      if (await page.evaluate(over)) return given.in_a_frame;
       return follow(step, await page.click(at));
     case "type":
+      await page.focus(at);
+      if (await page.evaluate(focused)) return given.in_a_frame;
       return follow(step, await page.fill(at, step.text));
     case "select":
       return follow(step, await page.selectOption(at, step.text));
     case "press":
-      return follow(
-        step,
-        await (step.target ? page.press(at, step.key) : page.keyboard.press(step.key)),
-      );
+      if (step.target) await page.focus(at);
+      if (await page.evaluate(focused)) return given.in_a_frame;
+      return follow(step, await page.keyboard.press(step.key));
     case "hover":
       return follow(step, await page.hover(at));
     case "scroll":

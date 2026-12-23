@@ -18,7 +18,7 @@ use tokio_tungstenite::{
 
 use super::{
     dialog_note, origin, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED,
-    NOT_THEIRS, NO_TAB,
+    IN_A_FRAME, NOT_THEIRS, NO_TAB,
 };
 
 /// How long the page has for one call.
@@ -163,6 +163,7 @@ impl Browser {
         Ok(Wire {
             socket,
             calls: 0,
+            main: String::new(),
             accept: false,
             notes: Vec::new(),
             loading: HashSet::new(),
@@ -175,6 +176,8 @@ impl Browser {
 struct Wire {
     socket: WebSocketStream<TcpStream>,
     calls: u64,
+    /// The frame of the page itself.
+    main: String,
     /// Whether a dialog is answered with OK.
     accept: bool,
     /// What its dialogs said.
@@ -268,19 +271,30 @@ impl Wire {
         Ok(())
     }
 
-    /// The value of a fixed expression. Nothing that the agent wrote goes in it.
+    /// Where the fixed functions below run: in the page's document, beside its
+    /// own scripts. What those made of the functions of the DOM counts for
+    /// nothing there.
+    async fn world(&mut self) -> Result<Value, String> {
+        let call = json!({ "frameId": self.main, "worldName": "sniper" });
+        let mut world = self.call("Page.createIsolatedWorld", call).await?;
+        Ok(world["executionContextId"].take())
+    }
+
+    /// What a fixed expression comes to: its value, or the element that it is.
+    /// Nothing that the agent wrote goes in it.
     async fn evaluate(&mut self, limit: Duration, expression: &str) -> Result<Value, String> {
         let call = json!({
-            "expression": expression, "awaitPromise": true, "returnByValue": true,
+            "expression": expression, "contextId": self.world().await?, "awaitPromise": true,
         });
         let mut answer = self.call_within(limit, "Runtime.evaluate", call).await?;
-        Ok(answer["result"]["value"].take())
+        Ok(answer["result"].take())
     }
 
     /// Runs one of the fixed functions below on the element of a mark, and gives
     /// the text it returns.
     async fn run(&mut self, target: u64, function: &str, given: Value) -> Result<String, String> {
-        let node = json!({ "backendNodeId": target });
+        let world = self.world().await?;
+        let node = json!({ "backendNodeId": target, "executionContextId": world });
         let node = self.call("DOM.resolveNode", node).await;
         let node = node.map_err(|error| gone(target, error))?;
         let call = json!({
@@ -309,6 +323,57 @@ impl Wire {
             .ok_or(format!("@{target} has no place on the page."))
     }
 
+    /// The frames of the page's own site.
+    async fn own_frames(&mut self) -> Result<HashSet<String>, String> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        let frames = shown_frames(&tree["frameTree"]).into_iter();
+        Ok(frames.map(|(id, _)| id).collect())
+    }
+
+    /// Refuses a click that something else would take.
+    async fn reaches(&mut self, target: u64, at: (f64, f64)) -> Result<(), String> {
+        let over = self.run(target, COVERED, json!([at.0, at.1])).await?;
+        if !over.is_empty() {
+            return Err(format!("@{target} is covered by {}.", tree::folded(&over)));
+        }
+        // The browser itself sees into a closed shadow root too. It counts from
+        // the top of the page, in whole numbers.
+        let sizes = self.call("Page.getLayoutMetrics", json!({})).await?;
+        let from = |name: &str| sizes["cssLayoutViewport"][name].as_f64().unwrap_or(0.0);
+        let (x, y) = (at.0 + from("pageX"), at.1 + from("pageY"));
+        let place = json!({ "x": x.round() as i64, "y": y.round() as i64 });
+        let hit = self.call("DOM.getNodeForLocation", place).await?;
+        let node = json!({ "backendNodeId": hit["backendNodeId"] });
+        let node = self.call("DOM.describeNode", node).await?;
+        let own = self.own_frames().await?;
+        let inside = hit["frameId"].as_str().is_some_and(|id| !own.contains(id));
+        match inside || has_another_frame(&node["node"], &own) {
+            true => Err(IN_A_FRAME.to_string()),
+            false => Ok(()),
+        }
+    }
+
+    /// Refuses a key that a frame of another site would get.
+    async fn keys_stay(&mut self) -> Result<(), String> {
+        let focused = self.evaluate(CALL, FOCUSED).await?;
+        let Some(element) = focused["objectId"].as_str() else {
+            return Ok(());
+        };
+        let call = json!({ "objectId": element });
+        let mut node = self.call("DOM.describeNode", call).await?;
+        // For what has the focus in a closed shadow root, a document gives the
+        // element that has the root.
+        let mut roots = node["node"]["shadowRoots"].as_array().into_iter().flatten();
+        if roots.any(|root| root["shadowRootType"] == "closed") {
+            let call = json!({ "objectId": element, "depth": -1, "pierce": true });
+            node = self.call("DOM.describeNode", call).await?;
+        }
+        match has_another_frame(&node["node"], &self.own_frames().await?) {
+            true => Err(IN_A_FRAME.to_string()),
+            false => Ok(()),
+        }
+    }
+
     async fn mouse(&mut self, kind: &str, (x, y): (f64, f64), more: Value) -> Result<(), String> {
         let mut event = json!({ "type": kind, "x": x, "y": y });
         for (key, value) in more.as_object().into_iter().flatten() {
@@ -323,6 +388,7 @@ impl Wire {
         else {
             return Err(format!("There is no key {name}."));
         };
+        self.keys_stay().await?;
         let mut event = json!({
             "type": if text.is_empty() { "rawKeyDown" } else { "keyDown" },
             "key": key, "code": name, "windowsVirtualKeyCode": code, "text": text,
@@ -424,11 +490,10 @@ impl Driver<'_> {
             }
             Step::Click { target, .. } => {
                 let at = wire.point(*target).await?;
-                let over = wire.run(*target, COVERED, json!([at.0, at.1])).await?;
-                if !over.is_empty() {
-                    return Err(format!("@{target} is covered by {}.", tree::folded(&over)));
-                }
+                wire.reaches(*target, at).await?;
                 wire.mouse("mouseMoved", at, json!({})).await?;
+                // What came up under the mouse would take the click.
+                wire.reaches(*target, at).await?;
                 let button = json!({ "button": "left", "clickCount": 1 });
                 wire.mouse("mousePressed", at, button.clone()).await?;
                 wire.mouse("mouseReleased", at, button).await?;
@@ -438,6 +503,7 @@ impl Driver<'_> {
                     "set" => {}
                     "type" if text.is_empty() => wire.press("Delete").await?,
                     "type" => {
+                        wire.keys_stay().await?;
                         wire.call("Input.insertText", json!({ "text": text }))
                             .await?;
                     }
@@ -562,10 +628,14 @@ impl Driver<'_> {
             let mut wire = self.browser.attach(id).await?;
             // A dialog that is open already is answered here, or holds this up.
             wire.call_within(CALL / 3, "Page.enable", json!({})).await?;
+            let tree = wire.call("Page.getFrameTree", json!({})).await?;
+            let main = tree["frameTree"]["frame"]["id"].as_str();
+            wire.main = main.unwrap_or_default().to_string();
             wire.call("Network.enable", json!({})).await?;
             if self.uses {
                 // A tab behind another one takes no mouse and no keys.
-                if wire.evaluate(CALL, "document.visibilityState").await? == "hidden" {
+                let shown = wire.evaluate(CALL, "document.visibilityState").await?;
+                if shown["value"] == "hidden" {
                     wire.call("Page.bringToFront", json!({})).await?;
                 }
                 // A page in a window behind others is told nothing of its focus.
@@ -732,6 +802,15 @@ fn shown_frames(tree: &Value) -> Vec<(String, bool)> {
     frames
 }
 
+/// Whether a node, as `DOM.describeNode` gives it, is a frame that is not one of
+/// `own`, or has one in it.
+fn has_another_frame(node: &Value, own: &HashSet<String>) -> bool {
+    let inside = [&node["shadowRoots"], &node["children"]].into_iter();
+    let mut inside = inside.filter_map(Value::as_array).flatten();
+    node["frameId"].as_str().is_some_and(|id| !own.contains(id))
+        || inside.any(|node| has_another_frame(node, own))
+}
+
 /// Waits until the page has loaded, asks for nothing and stays as it is.
 async fn quiet(wire: &mut Wire) -> Result<(), String> {
     let until = Instant::now() + QUIET;
@@ -739,7 +818,7 @@ async fn quiet(wire: &mut Wire) -> Result<(), String> {
     while Instant::now() < until {
         let left = until - Instant::now();
         match wire.evaluate(left, STILL).await {
-            Ok(still) if still == true && wire.loading.is_empty() => break,
+            Ok(still) if still["value"] == true && wire.loading.is_empty() => break,
             Ok(_) => {}
             // The page was left for another one. That one is waited for.
             Err(_) => wire.pause(Duration::from_millis(100)).await?,
@@ -757,7 +836,11 @@ async fn wait(wire: &mut Wire, text: &str) -> Result<(), String> {
     let wanted = whole(text);
     while Instant::now() < until {
         let shown = wire.evaluate(CALL, "document.body?.innerText").await;
-        if shown.is_ok_and(|shown| shown.as_str().is_some_and(|it| whole(it).contains(&wanted))) {
+        let shows = |shown: Value| {
+            let shown = shown["value"].as_str().unwrap_or_default();
+            whole(shown).contains(&wanted)
+        };
+        if shown.is_ok_and(shows) {
             return Ok(());
         }
         wire.pause(Duration::from_millis(300)).await?;
@@ -798,8 +881,9 @@ const COVERED: &str = r#"function (x, y) {
     for (let at = inner; at; at = at.parentNode || at.host) if (at === outer) return true;
     return false;
   };
+  let hit;
   for (const element of chain) {
-    let hit = element.ownerDocument.elementFromPoint(x, y);
+    hit = element.ownerDocument.elementFromPoint(x, y);
     for (let inner; (inner = hit?.shadowRoot?.elementFromPoint(x, y)) && inner !== hit; ) hit = inner;
     if (!hit) return "the edge of the window";
     const page = hit === hit.ownerDocument.body || hit === hit.ownerDocument.documentElement;
@@ -812,8 +896,17 @@ const COVERED: &str = r#"function (x, y) {
     x -= box.left + element.clientLeft;
     y -= box.top + element.clientTop;
   }
-  return "";
+  // It is in the element, and has the click for itself.
+  const shut = hit.tagName === "EMBED" || (hit.contentWindow && !hit.contentDocument);
+  return shut ? "a frame of another site" : "";
 }"#;
+
+/// What has the keys. A frame of another site does not say what in it has them.
+const FOCUSED: &str = r#"(() => {
+  let at = document.activeElement;
+  for (let inner; (inner = at?.shadowRoot?.activeElement || at?.contentDocument?.activeElement); ) at = inner;
+  return at;
+})()"#;
 
 /// Makes a field ready for a text that is typed, or sets the ones that a person
 /// picks a value for. Answers "type", "set", or why not.
@@ -1029,6 +1122,122 @@ mod tests {
         let why = "@21 is covered by div “We use cookies”.";
         assert_eq!(outcome.failed.as_deref(), Some(why));
         assert!(shop.asked("Input.dispatchMouseEvent").is_empty());
+    }
+
+    /// Runs one of the functions above on an element that is made up in `made`,
+    /// which names it `it`. None where this machine has no node.
+    fn played(function: &str, made: &str) -> Option<String> {
+        let script = format!(
+            "const page = (hit) => ({{ body: {{}}, documentElement: {{}},
+               defaultView: {{ frameElement: null }}, elementFromPoint: () => hit }});
+             const node = (tagName, more = {{}}) => ({{ nodeType: 1, tagName, id: '', innerText: '',
+               getAttribute: () => null, closest: () => null,
+               getBoundingClientRect: () => ({{ left: 0, top: 0 }}), clientLeft: 0, clientTop: 0,
+               ...more }});
+             {made};
+             process.stdout.write(String(({function}).call(it, 5, 5)));"
+        );
+        let node = std::process::Command::new("node");
+        let Ok(output) = { node }.arg("-e").arg(script).output() else {
+            eprintln!("skipped: node is not installed");
+            return None;
+        };
+        assert!(output.status.success(), "{output:?}");
+        Some(String::from_utf8(output.stdout).unwrap())
+    }
+
+    #[test]
+    fn a_frame_in_a_button_is_not_the_button() {
+        for (frame, why) in [
+            (
+                "{ contentWindow: {}, contentDocument: null }",
+                "a frame of another site",
+            ),
+            ("{ contentWindow: {}, contentDocument: {} }", ""),
+        ] {
+            let made = format!(
+                "const it = node('DIV'); const frame = node('IFRAME', {frame});
+                 frame.parentNode = it; it.ownerDocument = frame.ownerDocument = page(frame)"
+            );
+            let Some(said) = played(COVERED, &made) else {
+                return;
+            };
+            assert_eq!(said, why);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_click_and_no_key_goes_into_a_frame_of_another_site() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        let pressed = || {
+            let mouse = shop.asked("Input.dispatchMouseEvent");
+            mouse.iter().filter(|it| it["type"] != "mouseMoved").count()
+        };
+        let enter = Step::Press {
+            key: "Enter",
+            target: None,
+            accept: false,
+        };
+        let wrote = Step::Type {
+            target: 7,
+            text: "a".to_string(),
+        };
+        round(&shop, &mut drive, &[]).await.unwrap();
+        // One of the page's own is a part of it.
+        shop.with(|browser| browser.frame_at = Some("main"));
+        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+        assert_eq!((outcome.done, pressed()), (1, 2));
+
+        // It can come up once the mouse is there.
+        for place in [
+            |browser: &mut Browser| browser.comes_up = Some("other"),
+            |browser: &mut Browser| browser.frame_at = Some("other"),
+        ] {
+            shop.with(place);
+            let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+            assert_eq!(outcome.failed.as_deref(), Some(IN_A_FRAME));
+            assert_eq!(pressed(), 2);
+            shop.with(|browser| (browser.comes_up, browser.frame_at) = (None, None));
+        }
+
+        let frame = json!({ "nodeName": "IFRAME", "frameId": "other" });
+        // The page's document does not tell what is in a closed shadow root.
+        let around = json!({ "nodeName": "DIV", "shadowRoots": [
+            { "shadowRootType": "closed", "children": [{ "children": [frame] }] },
+        ] });
+        for focused in [frame, around] {
+            shop.with(|browser| browser.focused = Some(focused));
+            for step in [&enter, &wrote] {
+                let outcome = round(&shop, &mut drive, &[step.clone()]).await.unwrap();
+                assert_eq!(outcome.failed.as_deref(), Some(IN_A_FRAME));
+            }
+        }
+        assert!(shop.asked("Input.dispatchKeyEvent").is_empty());
+        assert!(shop.asked("Input.insertText").is_empty());
+        let own = json!({ "nodeName": "IFRAME", "frameId": "main" });
+        shop.with(|browser| browser.focused = Some(own));
+        let outcome = round(&shop, &mut drive, &[enter, wrote]).await.unwrap();
+        assert_eq!((outcome.done, outcome.failed), (2, None));
+    }
+
+    /// A page can give the functions of the DOM another meaning for its own
+    /// scripts, and so for all that runs among them.
+    #[tokio::test]
+    async fn nothing_runs_among_the_scripts_of_the_page() {
+        let (shop, mut drive) = (shop().await, Drive::default());
+        round(&shop, &mut drive, &[]).await.unwrap();
+        let wrote = Step::Type {
+            target: 7,
+            text: "a".to_string(),
+        };
+        round(&shop, &mut drive, &[wrote, click(false)])
+            .await
+            .unwrap();
+        let evaluated = shop.asked("Runtime.evaluate");
+        assert!(evaluated.iter().all(|call| call["contextId"] == 5));
+        let resolved = shop.asked("DOM.resolveNode");
+        assert!(!resolved.is_empty());
+        assert!(resolved.iter().all(|call| call["executionContextId"] == 5));
     }
 
     #[tokio::test]

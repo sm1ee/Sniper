@@ -13,8 +13,8 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    dialog_note, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED, NOT_THEIRS,
-    WITH_PERSON,
+    dialog_note, tree, went_on, Drive, Outcome, Page, Round, Step, Tab, CHANGED, IN_A_FRAME,
+    NOT_THEIRS, WITH_PERSON,
 };
 
 const SCRIPT: &str = include_str!("ego.js");
@@ -114,6 +114,7 @@ async fn run(
         "steps": round.steps,
         "changed": CHANGED,
         "not_theirs": NOT_THEIRS,
+        "in_a_frame": IN_A_FRAME,
     });
     let script = script(&given);
     let until = Instant::now() + if round.opened { STARTS } else { Duration::ZERO };
@@ -394,9 +395,11 @@ mod tests {
             ego.calls(),
             [
                 json!(["useTaskSpace", "Shop · Sniper"]),
+                json!(["p1.focus", "@22"]),
                 json!(["p1.fill", "@22", text]),
                 json!(["keyboard.press", "Enter"]),
                 json!(["p1.selectOption", "@23", "KR"]),
+                json!(["p1.hover", "@21"]),
                 json!(["p1.click", "@21"]),
             ]
         );
@@ -425,6 +428,44 @@ mod tests {
         let why = "The page went on to https://pay.example.com. Look at it, then go on.";
         assert_eq!((outcome.done, outcome.failed.as_deref()), (1, Some(why)));
         assert_eq!(drive.page.unwrap().url, "https://pay.example.com/a");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_in_ego_goes_into_a_frame_of_another_site() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        ego.does(&mut drive, &[goto(SHOP)]).await;
+        ego.change(|state| (state["over"], state["focused"]) = (json!(true), json!(true)));
+        let press = |target| Step::Press {
+            key: "Enter",
+            target,
+            accept: false,
+        };
+        let wrote = Step::Type {
+            target: 22,
+            text: "a".to_string(),
+        };
+        for step in [click(false), wrote, press(None), press(Some(22))] {
+            let outcome = ego.does(&mut drive, &[step]).await;
+            assert_eq!(outcome.failed.as_deref(), Some(IN_A_FRAME));
+        }
+        let called = |name| ego.calls().iter().any(|call| call[0] == name);
+        assert!(!["p1.click", "p1.fill", "keyboard.press"]
+            .into_iter()
+            .any(called));
+        ego.change(|state| state["focused"] = json!(false));
+        let outcome = ego.does(&mut drive, &[press(Some(22))]).await;
+        assert_eq!((outcome.done, outcome.failed), (1, None));
+        assert_eq!(
+            ego.calls()[1..],
+            [
+                json!(["p1.focus", "@22"]),
+                json!(["keyboard.press", "Enter"])
+            ]
+        );
     }
 
     #[cfg(unix)]
