@@ -998,16 +998,11 @@ impl Tools {
         struct Granted {
             grant: String,
         }
-        // The body plays no part in it, and can be long.
-        let request = EditableRequest {
-            body: String::new(),
-            ..going.request
-        };
         let response = self
             .api
             .long_client
             .post(self.api.url("/api/agent/ask"))
-            .json(&json!({ "tab_id": tab, "request": request, "target": going.target }))
+            .json(&json!({ "tab_id": tab, "request": going.request, "target": going.target }))
             .send()
             .await
             .context("Sniper did not answer")?;

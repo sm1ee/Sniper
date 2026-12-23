@@ -78,6 +78,10 @@ fn shop(seen: Seen) -> axum::Router {
             get(|| async { format!(r#"{{"access_token":"{TOKEN}"}}"#) }),
         )
         .route(
+            "/search",
+            axum::routing::post(|body: String| async move { format!("found {body}") }),
+        )
+        .route(
             "/long",
             get(|| async {
                 (0..3000)
@@ -678,6 +682,30 @@ async fn a_request_leaves_when_the_person_lets_it() {
     let refused = sending.await.unwrap().unwrap_err();
     assert!(refused.contains("skipped"), "{refused}");
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_leaves_with_its_body() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let url = format!("http://{}/search", fixture.shop);
+    tools
+        .call(
+            "replay_open",
+            json!({ "label": "Search", "url": url, "method": "POST", "body": "name=alice" }),
+        )
+        .await
+        .unwrap();
+    let text = fixture.tab(1).await["request_text"].to_string();
+    assert!(text.contains("Content-Length: 10"), "{text}");
+    let sending = tokio::spawn(async move { tools.call("replay_send", json!({ "tab": 1 })).await });
+    let card = fixture.card().await;
+    fixture
+        .state
+        .agents
+        .answer(fixture.session, card, Answer::Send);
+    let answer = sending.await.unwrap().unwrap();
+    assert!(answer.contains("found name=alice"), "{answer}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
