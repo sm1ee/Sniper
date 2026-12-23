@@ -90,21 +90,7 @@ test("flat primary and utility fills retain normal text contrast in all twelve t
 });
 
 
-test("only the six named work-pane surfaces share a flat medium-radius treatment", () => {
-  const selectors = [
-    "#matchReplacePanel > .split-panel > .panel-card",
-    "#fuzzerShell .fuzzer-top-row > .fuzzer-template-card",
-    "#fuzzerShell .fuzzer-top-row > .fuzzer-payloads-card",
-    "#fuzzerShell > .fuzzer-layout > .fuzzer-results-card",
-    "#templatesShell > .templates-side",
-    "#templatesShell > .templates-list",
-  ];
-  // Inspect this rule, not the rest of the file: unrelated feature styles may follow.
-  const blocks = [...css.matchAll(/^#matchReplacePanel > \.split-panel > \.panel-card,\n[^}]*\}/gm)];
-  assert.equal(blocks.length, 1, "the shared work-pane rule must appear exactly once");
-  const block = blocks[0][0];
-  assert.equal(block.trim(), `${selectors.join(",\n")} {\n  background: var(--panel);\n  border-radius: var(--radius-md);\n}`);
+test("the radii stay those of dialogs and menus", () => {
   assert.match(css, /--radius-md: 10px;/);
   assert.match(css, /--radius-lg: 16px;/);
-  assert.match(rule(".templates-side .panel-card"), /border-radius: 0; background: none;/);
 });

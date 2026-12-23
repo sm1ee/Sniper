@@ -31292,7 +31292,7 @@ function normalizeWorkbenchPaneWidths(options = {}) {
     return;
   }
 
-  const visibleHandleWidth = 10;
+  const visibleHandleWidth = 1;
   const maxRequestAndResponse = Math.max(
     WORKBENCH_MIN_WIDTHS.request + WORKBENCH_MIN_WIDTHS.response,
     bounds.total - visibleHandleWidth,
@@ -34530,7 +34530,7 @@ function bindWsReplayEvents() {
       if (e.buttons === 0) { onUp(); return; }
       const delta = e.clientX - startX;
       const panel = els.wsReplayPanel;
-      const total = panel.getBoundingClientRect().width - 10;
+      const total = panel.getBoundingClientRect().width - 1;
       nextW = Math.max(280, Math.min(total - 280, startW + delta));
       applyWsReplayLeftWidth(nextW, { updateState: false });
     };
