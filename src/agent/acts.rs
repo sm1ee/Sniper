@@ -22,7 +22,7 @@ use crate::{
     sequence::{SequenceDefinition, SequenceStep},
     session::SessionContext,
     state::AppState,
-    tcp_capture::{Direction, TcpListenerInput},
+    tcp_capture::{Direction, Protocol, TcpListenerInput},
     templates::scan::StartScan,
 };
 
@@ -282,6 +282,40 @@ fn listener_lines(listener: &Value) -> Vec<String> {
         flat.insert("enabled".to_string(), listener["enabled"].clone());
     }
     fields(&flat).lines().map(str::to_string).collect()
+}
+
+/// The card of a switch, in the name the screen has for it.
+fn switch(what: &str, body: &Value) -> Act {
+    let on = shown(&body["enabled"]);
+    Act::asks(
+        format!("Turn {what} {on}?"),
+        "Apply",
+        format!("Turned {what} {on}"),
+    )
+}
+
+/// The templates a call names, by id or by what they have in common.
+fn templates(body: &Value) -> String {
+    match &body["ids"] {
+        Value::Null => shown(&body["filter"]),
+        ids => shown(ids),
+    }
+}
+
+/// What the passive scan is set to, a line for each rule.
+fn scanner_lines(config: &Value) -> Vec<String> {
+    let mut lines = vec![format!("Passive scan: {}", shown(&config["enabled"]))];
+    lines.extend(fields(&config["rules"]).lines().map(str::to_string));
+    for rule in config["custom_rules"].as_array().into_iter().flatten() {
+        let off = if rule["enabled"] == false {
+            " (off)"
+        } else {
+            ""
+        };
+        let (name, pattern) = (shown(&rule["name"]), shown(&rule["pattern"]));
+        lines.push(format!("“{name}”: {pattern}{off}"));
+    }
+    lines
 }
 
 /// On the card that turns an Intercept off.
@@ -879,7 +913,32 @@ async fn of_the_relay(
     };
     Ok(match (method.as_str(), rest) {
         ("POST", ["listeners"]) => {
-            plain("Add a TCP listener?", "Add", "Added a TCP listener").risky()
+            let TcpListenerInput { enabled, settings } = read(body)?;
+            let kind = match settings.protocol {
+                Protocol::Tcp => "TCP",
+                Protocol::Udp => "UDP",
+            };
+            let (port, to) = (settings.local_port, &settings.target_host);
+            let mut detail = format!("{port} → {to}:{}\n", settings.target_port);
+            let tls = &body["settings"]["tls"];
+            if tls.is_string() && tls != "off" {
+                detail += &format!("TLS: {}\n", shown(tls));
+            }
+            if settings.remote {
+                let clients = shown(&json!(settings.allowed_clients));
+                detail += &format!("Other devices may connect: {clients}\n");
+            }
+            if !enabled {
+                detail += "Turned off\n";
+            }
+            let (title, done) = (
+                format!("Add a {kind} listener?"),
+                format!("Added a {kind} listener"),
+            );
+            Act::asks(title, "Add", done)
+                .detail(detail)
+                .on("tcp")
+                .risky()
         }
         ("PUT", ["listeners", id]) => {
             // As it is kept, so that what it leaves out does not show as a change.
@@ -1083,8 +1142,12 @@ pub async fn read_act(
                 fields.remove("ids");
                 fields.remove("selection_token");
             }
+            let gone = match ids {
+                1 => "It cannot be brought back.",
+                _ => "They cannot be brought back.",
+            };
             Act::asks(title, "Delete", "Deleted requests from History")
-                .detail(fields(&filter) + "They cannot be brought back.")
+                .detail(fields(&filter) + gone)
                 .on("history")
         }
         ("DELETE", ["transactions"]) => Act::asks(
@@ -1099,6 +1162,10 @@ pub async fn read_act(
             "Apply",
             "Changed how many requests History keeps",
         )
+        .detail(match &body["policy"]["max_entries"] {
+            Value::Null => "All".to_string(),
+            newest => format!("The newest {newest}"),
+        })
         .on("capture-settings")
         .risky(),
         ("POST", ["transactions", "upstream-peer-settings"]) => plain(
@@ -1201,7 +1268,8 @@ pub async fn read_act(
         ("POST", ["templates", "scans", _, "stop"]) => Act::free("Stopped the scan").on("scan"),
         ("POST", ["templates", "auto"]) => {
             // Its own list lets it go past Scope.
-            let listed = session.template_scans.snapshot().auto.hosts;
+            let auto = session.template_scans.snapshot().auto;
+            let listed = auto.hosts;
             let hosts = body["hosts"].as_array().into_iter().flatten();
             if hosts.filter_map(Value::as_str).any(|host| {
                 let host = host.trim().to_ascii_lowercase();
@@ -1213,31 +1281,47 @@ pub async fn read_act(
                         .to_string(),
                 );
             }
-            plain("Change Auto scan?", "Apply", "Changed Auto scan")
-                .on("scan")
-                .risky()
+            let mut rest = body.clone();
+            if let Some(rest) = rest.as_object_mut() {
+                rest.remove("enabled");
+                rest.remove("acknowledged");
+            }
+            match body["enabled"] == auto.enabled {
+                true => plain("Change Auto scan?", "Apply", "Changed Auto scan"),
+                false => switch("Auto scan", body),
+            }
+            .detail(fields(&rest))
+            .on("scan")
+            .risky()
         }
-        ("POST", ["templates", "auto", "templates"]) => plain(
-            "Change what Auto scan sends?",
-            "Apply",
-            "Changed what Auto scan sends",
-        )
-        .on("scan")
-        .risky(),
-        ("POST", ["templates", "passive"]) => plain(
-            "Change the passive checks?",
-            "Apply",
-            "Changed the passive checks",
-        )
-        .on("scan")
-        .again("the passive scan"),
-        ("POST", ["scanner-config"]) => plain(
-            "Change the passive scan?",
-            "Apply",
-            "Changed the passive scan",
-        )
-        .on("findings")
-        .again("the passive scan"),
+        ("POST", ["templates", "auto", "templates"]) => {
+            let on = shown(&body["enabled"]);
+            let title = format!("Turn templates {on} for Auto scan?");
+            Act::asks(
+                title,
+                "Apply",
+                format!("Turned templates {on} for Auto scan"),
+            )
+            .detail(templates(body))
+            .on("scan")
+            .risky()
+        }
+        ("POST", ["templates", "passive"]) => switch("passive checks", body)
+            .detail(templates(body))
+            .on("scan")
+            .again("the passive scan"),
+        ("POST", ["scanner-config"]) => {
+            let now = json!(session.scanner.get_config().await);
+            let next = Value::from(scanner_lines(body));
+            plain(
+                "Change the passive scan?",
+                "Apply",
+                "Changed the passive scan",
+            )
+            .detail(difference(&scanner_lines(&now), &next, ""))
+            .on("findings")
+            .again("the passive scan")
+        }
         ("POST", ["recon", "jobs"]) => recon(body)?,
         ("POST", ["recon", "jobs", _, "stop"]) => Act::free("Stopped Recon").on("recon"),
         ("POST", ["oast", "generate"]) => Act::free("Made an OAST address").on("oast"),
@@ -1295,11 +1379,7 @@ pub async fn read_act(
             "Apply",
             "Changed which browser opens",
         ),
-        ("POST", ["browser", "share-sign-ins"]) => plain(
-            "Change whether browsers share sign-ins?",
-            "Apply",
-            "Changed whether browsers share sign-ins",
-        ),
+        ("POST", ["browser", "share-sign-ins"]) => switch("Share sign-ins", body),
 
         ("POST", ["sessions"]) => {
             let name = cut(text(body, "name"), 80);

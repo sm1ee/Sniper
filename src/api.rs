@@ -12617,6 +12617,98 @@ mod tests {
         assert_eq!(detail, "SET stock:1002 0\n(binary, 3 bytes)\n");
     }
 
+    // They named every field of the call as the API does.
+    #[tokio::test]
+    async fn a_card_for_a_setting_says_what_changes() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-setting-cards").await;
+        let session = it.state.session().await;
+        let mut scanner = serde_json::to_value(session.scanner.get_config().await).unwrap();
+        scanner["rules"]["header"] = false.into();
+        scanner["custom_rules"] = serde_json::json!([{
+            "id": "marker", "name": "Marker", "enabled": true, "target": "response_body",
+            "pattern": "example-marker", "severity": "info", "category": "example",
+            "description": "",
+        }]);
+        let relay = |settings: serde_json::Value, enabled: bool| serde_json::json!({ "enabled": enabled, "settings": settings });
+        for (path, body, title, detail) in [
+            (
+                "/api/scanner-config",
+                scanner,
+                "Change the passive scan?",
+                "− Header: on\n+ Header: off\n+ “Marker”: example-marker\n",
+            ),
+            (
+                "/api/tcp/listeners",
+                relay(
+                    serde_json::json!({
+                        "local_port": 9000, "target_host": "db.example.com", "target_port": 5432,
+                    }),
+                    true,
+                ),
+                "Add a TCP listener?",
+                "9000 → db.example.com:5432\n",
+            ),
+            (
+                "/api/tcp/listeners",
+                relay(
+                    serde_json::json!({
+                        "local_port": 9053, "target_host": "dns.example.com", "target_port": 53,
+                        "protocol": "udp", "remote": true, "allowed_clients": ["192.0.2.0/24"],
+                    }),
+                    false,
+                ),
+                "Add a UDP listener?",
+                "9053 → dns.example.com:53\nOther devices may connect: 192.0.2.0/24\nTurned off\n",
+            ),
+            (
+                "/api/transactions/retention",
+                serde_json::json!({ "policy": { "mode": "keep_newest", "max_entries": 10000 } }),
+                "Change how many requests History keeps?",
+                "The newest 10000",
+            ),
+            (
+                "/api/transactions/retention",
+                serde_json::json!({ "policy": { "mode": "off" } }),
+                "Change how many requests History keeps?",
+                "All",
+            ),
+            (
+                "/api/browser/share-sign-ins",
+                serde_json::json!({ "enabled": true }),
+                "Turn Share sign-ins on?",
+                "",
+            ),
+            (
+                "/api/templates/auto",
+                serde_json::json!({ "enabled": true, "acknowledged": true, "rate": 5 }),
+                "Turn Auto scan on?",
+                "Rate: 5\n",
+            ),
+            (
+                "/api/templates/auto/templates",
+                serde_json::json!({ "enabled": true, "ids": ["git-config"] }),
+                "Turn templates on for Auto scan?",
+                "git-config",
+            ),
+            (
+                "/api/templates/passive",
+                serde_json::json!({ "enabled": false, "filter": { "tag": "waf" } }),
+                "Turn passive checks off?",
+                "tag: waf",
+            ),
+        ] {
+            let mut body = body;
+            // The relay's routes take it in the address alone.
+            if !path.starts_with("/api/tcp/") {
+                body["session_id"] = serde_json::json!(it.session);
+            }
+            let path = format!("{path}?session_id={}", it.session);
+            let asked = it.asked("POST", &path, body, super::Answer::Skip).await;
+            assert_eq!((asked.0.as_str(), asked.1.as_str()), (title, detail));
+        }
+    }
+
     #[tokio::test]
     async fn a_card_says_that_turning_intercept_off_lets_go_of_what_is_held() {
         let it = AgentActs::new("sniper-route-agent-intercept-off").await;
