@@ -446,12 +446,48 @@ async fn an_upstream_proxy_that_is_down_is_named() {
     }
     // This one is not reached through it.
     proxy.update(chained(vec!["127.0.0.1".into()])).await;
-    let row = proxy.replay("http", site).await;
-    assert!(
-        !format!("{:?}", row.notes).contains("through"),
-        "{:?}",
-        row.notes
+    let direct = proxy.replay("http", site).await;
+    // The client looked the name up itself, so the address is what counts.
+    let tunnel = Browser::open(&proxy, site, true).await;
+    let mut roots = RootCertStore::empty();
+    let ca = proxy.state.certificates.root_der_bytes();
+    roots.add(ca.to_vec().into()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let shop = "shop.example.com".try_into().unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let mut browser = connector.connect(shop, tunnel.stream).await.unwrap();
+    let request = b"GET /named HTTP/1.1\r\nHost: shop.example.com\r\n\r\n";
+    browser.write_all(request).await.unwrap();
+    let named = proxy.row("/named", |row| row.status.is_some()).await;
+    assert!(format!("{:?}", named.notes).contains("https://shop.example.com"));
+    let session = proxy.state.session().await;
+    let request = serde_json::json!({
+        "scheme": "http", "host": "shop.example.com", "method": "GET", "path": "/",
+        "headers": [{ "name": "host", "value": "shop.example.com" }], "body": "",
+    });
+    let target = serde_json::json!({
+        "scheme": "http", "host": "127.0.0.1", "port": site.port().to_string(),
+    });
+    let sent = sniper::proxy::try_send_replay_request_for_session(
+        proxy.state.clone(),
+        session,
+        serde_json::from_value(request).unwrap(),
+        Some(serde_json::from_value(target).unwrap()),
+        None,
+        None,
+        sniper::proxy::SentFrom::Replay,
     );
+    let overridden = sent.await.unwrap_err().record().unwrap().clone();
+    for row in [direct, named, overridden] {
+        let notes = format!("{:?}", row.notes);
+        assert!(notes.contains("Upstream request failed"), "{notes}");
+        assert!(!notes.contains("through"), "{notes}");
+    }
 }
 
 /// One frame of a WebSocket, unmasked: its first byte and its payload.

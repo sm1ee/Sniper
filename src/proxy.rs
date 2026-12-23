@@ -1747,10 +1747,11 @@ async fn log_unanswered(
     // Of the first try, when `error` is of the second one: the platform's
     // words for the same alert do not say which it was.
     first_hint: &'static str,
+    // Where the connection went: the URL can have another name.
+    dialed: &str,
     url: &Uri,
     record_id: Uuid,
 ) -> String {
-    let host = url.host().unwrap_or_default().to_string();
     let url = url.to_string();
     let hint = match client_certificate_hint(&error) {
         "" if error.is_connect() => first_hint,
@@ -1759,7 +1760,7 @@ async fn log_unanswered(
     // Without its name, a chain that is down reads as a site that refuses.
     let chain = session.runtime.upstream_proxy().await;
     let through = match chain.url.rsplit("://").next() {
-        Some(address) if error.is_connect() && chain.enabled && !chain.bypasses(&host) => {
+        Some(address) if error.is_connect() && chain.enabled && !chain.bypasses(dialed) => {
             format!("through the upstream proxy {address}: ")
         }
         _ => String::new(),
@@ -7047,6 +7048,7 @@ async fn execute_streaming_http_exchange(
             absolute_uri,
             send_result,
             first_hint,
+            None,
             whole,
             peer_capture,
             response_rules,
@@ -7196,8 +7198,15 @@ async fn execute_streaming_http_exchange(
             )
         }
         Err(error) => {
-            let message =
-                log_unanswered(&session, error, first_hint, &absolute_uri, record_id).await;
+            let message = log_unanswered(
+                &session,
+                error,
+                first_hint,
+                &request.host,
+                &absolute_uri,
+                record_id,
+            )
+            .await;
             notes.push(message.clone());
             let (response, response_capture) = synthetic_error_response_for_method(
                 StatusCode::BAD_GATEWAY,
@@ -8014,6 +8023,7 @@ async fn execute_http_exchange_with_rules(
         absolute_uri,
         send_result,
         first_hint,
+        sent_to,
         None,
         peer_capture,
         response_rules,
@@ -8043,6 +8053,8 @@ async fn finish_buffered_http_exchange(
     absolute_uri: Uri,
     send_result: std::result::Result<reqwest::Response, reqwest::Error>,
     first_hint: &'static str,
+    // Where it went, if not to the request's host.
+    sent_to: Option<&str>,
     // The body, if it was read already.
     read: Option<(Bytes, Option<anyhow::Error>)>,
     peer_capture: FrozenSocketPeerCapture,
@@ -8168,7 +8180,15 @@ async fn finish_buffered_http_exchange(
             }
         }
         Err(error) => {
-            let message = log_unanswered(&session, error, first_hint, &absolute_uri, meta.id).await;
+            let message = log_unanswered(
+                &session,
+                error,
+                first_hint,
+                sent_to.unwrap_or(&meta.host),
+                &absolute_uri,
+                meta.id,
+            )
+            .await;
             notes.push(message.clone());
             meta.into_error_exchange(&state, StatusCode::BAD_GATEWAY, message, notes, None)
         }
@@ -11554,6 +11574,7 @@ mod tests {
                 Ok(response),
                 "",
                 None,
+                None,
                 enabled_peer_capture(),
                 Vec::new(),
             )
@@ -11592,6 +11613,7 @@ mod tests {
             Uri::from_static("https://example.com/"),
             Err(error),
             "",
+            None,
             None,
             enabled_peer_capture(),
             Vec::new(),
