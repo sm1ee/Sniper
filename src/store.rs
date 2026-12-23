@@ -106,6 +106,13 @@ pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
             return Err(format!("{name} must not be blank"));
         }
     }
+    // `*` alone would be every host, and an address with a path hides its port.
+    if filters.host.as_deref().is_some_and(|host| {
+        let name = crate::scope::normalize_host_for_matching(host);
+        host.contains(['/', '?', '#']) || name.trim_matches(['*', '.']).is_empty()
+    }) {
+        return Err("host must be a whole host such as example.com or example.com:8443, or *.example.com for it and its subdomains".to_string());
+    }
     if filters.status.is_none() && criteria.iter().all(|(_, value)| value.is_none()) {
         return Err("at least one deletion filter is required".to_string());
     }
@@ -1543,7 +1550,7 @@ impl TransactionStore {
     pub async fn delete_selection(
         &self,
         selection: &crate::history_selection::HistorySelection,
-    ) -> io::Result<(usize, Vec<Uuid>)> {
+    ) -> io::Result<(usize, Vec<TransactionSummary>)> {
         let _mutation_guard = self.insert_lock.lock().await;
         selection
             .validate(true)
@@ -1562,9 +1569,9 @@ impl TransactionStore {
         }
         let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
         if ids.is_empty() {
-            return Ok((0, ids));
+            return Ok((0, rows));
         }
-        Ok((self.delete_ids_locked(&ids).await?, ids))
+        Ok((self.delete_ids_locked(&ids).await?, rows))
     }
 
     pub async fn delete_all(&self) -> io::Result<usize> {
@@ -5609,7 +5616,7 @@ fn extract_path_extension(path: &str) -> Option<String> {
     Some(extension.to_ascii_lowercase())
 }
 
-fn extract_host_port(host: &str) -> Option<&str> {
+pub(crate) fn extract_host_port(host: &str) -> Option<&str> {
     let trimmed = host.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         let end = rest.find(']')?;

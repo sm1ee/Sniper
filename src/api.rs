@@ -45,7 +45,7 @@ use crate::{
     config::{StartupSettingsUpdate, StartupSettingsView},
     event_log::{count_of, EventLevel, EventLogEntry},
     fuzzer::{self, FuzzerAttackPayload},
-    history_selection::{selection_token, HistorySelection},
+    history_selection::{host_counts, selection_token, HistorySelection},
     match_replace::{MatchReplaceRule, MatchReplaceRulesPayload},
     model::{BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, RequestTargetOverride},
     proxy,
@@ -8217,6 +8217,7 @@ async fn select_transactions(
         Ok(rows) => Json(serde_json::json!({
             "session_id": payload.session_id,
             "count": rows.len(),
+            "hosts": host_counts(&rows),
             "ids": rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             "selection_token": selection_token(payload.session_id, &rows),
         }))
@@ -8239,12 +8240,13 @@ async fn delete_selected_transactions(
         let _operation_guard = ok_or_return!(guard_session_write_operation(&state, &session, false).await);
         let _mutation_guard = session.mutation_guard().await;
         match session.store.delete_selection(&payload).await {
-            Ok((removed, ids)) => {
+            Ok((removed, rows)) => {
                 // Even when nothing was removed: a retry after a failed purge finds
                 // nothing to delete, and is the only way left to take it off disk.
                 let purged = state.purge_deleted_transactions_mutation_locked(&session).await;
                 Json(serde_json::json!({
-                    "ok": true, "action": "delete", "session_id": payload.session_id, "removed": removed, "ids": ids,
+                    "ok": true, "action": "delete", "session_id": payload.session_id, "removed": removed, "hosts": host_counts(&rows),
+                    "ids": rows.iter().map(|row| row.id).collect::<Vec<_>>(),
                     "purged": purged,
                 })).into_response()
             }
@@ -29629,6 +29631,85 @@ mod tests {
         .await;
         assert_eq!(status, reqwest::StatusCode::OK, "{body}");
         assert!(session.store.get(next_id).await.is_none());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // `host` matched a part of the name, as the list's filter does, so deleting
+    // the rows of one host took those of another with it.
+    #[tokio::test]
+    async fn a_deletion_by_host_takes_no_other_host() {
+        let (state, data_dir) = test_state("sniper-delete-by-host");
+        let session = state.session().await;
+        let session_id = session.id();
+        for (scheme, host) in [
+            ("https", "example.com"),
+            ("http", "example.com:8443"),
+            ("https", "api.example.com"),
+            ("https", "notexample.com"),
+            ("https", "example.com.test"),
+        ] {
+            let mut record = test_replay_response_record("/saved", 200);
+            (record.scheme, record.host) = (scheme.into(), host.into());
+            session.store.insert(record).await;
+        }
+        let select = |host: &str| {
+            let selection = serde_json::json!({"session_id":session_id,"host":host});
+            let path = "/api/transactions/select";
+            api_route_json(state.clone(), reqwest::Method::POST, path, selection)
+        };
+        for (host, hosts) in [
+            ("xample.co", serde_json::json!({})),
+            (
+                "Example.com",
+                serde_json::json!({"example.com":1,"example.com:8443":1}),
+            ),
+            (
+                "example.com:8443",
+                serde_json::json!({"example.com:8443":1}),
+            ),
+            ("example.com:443", serde_json::json!({"example.com":1})),
+            (
+                "*.example.com",
+                serde_json::json!({"api.example.com":1,"example.com":1,"example.com:8443":1}),
+            ),
+        ] {
+            let (status, body) = select(host).await;
+            assert_eq!(status, reqwest::StatusCode::OK, "{host}: {body}");
+            let selected: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let rows = hosts.as_object().unwrap().values();
+            let rows: u64 = rows.filter_map(serde_json::Value::as_u64).sum();
+            assert_eq!(selected["count"], rows, "{host}");
+            assert_eq!(selected["hosts"], hosts, "{host}");
+        }
+        // A pattern for every host, or an address with a path, is no host.
+        for host in ["*", "*.", "https://example.com:8443/saved"] {
+            let (status, body) = select(host).await;
+            assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{host}");
+            assert!(body.contains("*.example.com"), "{body}");
+        }
+
+        let (_, body) = select("example.com").await;
+        let selected: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let (status, body) = api_route_json(
+            state.clone(),
+            reqwest::Method::DELETE,
+            "/api/transactions/selected",
+            serde_json::json!({
+                "session_id":session_id,"host":"example.com",
+                "selection_token":selected["selection_token"],
+            }),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        let deleted: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(deleted["removed"], 2);
+        assert_eq!(deleted["hosts"], selected["hosts"]);
+        let listed = crate::store::ListFilters {
+            host: Some("xample.co".into()),
+            ..Default::default()
+        };
+        let left = session.store.list(&listed).await;
+        assert_eq!(left.len(), 3, "the list still takes a part of a name");
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

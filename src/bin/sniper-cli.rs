@@ -2320,6 +2320,8 @@ struct HistorySelectionArgs {
     query: Option<String>,
     #[arg(long)]
     method: Option<String>,
+    /// The whole host, not a part of it as in `list`: `example.com` for any of
+    /// its ports, `example.com:8443`, or `*.example.com` for it and its subdomains.
     #[arg(long)]
     host: Option<String>,
     #[arg(long, value_parser = clap::value_parser!(u16).range(100..=599))]
@@ -4670,7 +4672,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.upstream_peer.set", "capture http upstream-peer set --session-id <uuid> --enabled <true|false>", "Explicitly save the future observed socket peer switch of a session that receives traffic now (the active one, or one with its own port open). Requires --yes. One pinned configuration GET then one compare-and-swap POST; no retry or backfill. Retained observations remain in session files, exports and full-record JSON after Off. A socket peer may be a proxy or shared endpoint, not origin ownership.", Write, true, &["session_id", "enabled"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":true}), json!({"session_id":"00000000-0000-0000-0000-000000000000","enabled":false})]);
         ("capture.http.retention.get", "capture http retention get [--session-id <uuid>]", "Read one session's saved HTTP retention policy and cleanup status without changing it. Off is the default.", Read, false, &[], vec![json!({}), json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.retention.set", "capture http retention set [--session-id <uuid>] (--off|--max-entries <integer>)", "Explicitly save Off or a keep-newest total-history target. Cleanup permanently deletes oldest unprotected rows; durable saved HTTP tab source originals and in-progress rows are protected, so totals may exceed the target. Requires --yes.", Write, true, &[], vec![json!({"off":true}), json!({"max_entries":10000})]);
-        ("capture.http.select", "capture http select --session-id <uuid> [--id <uuid>|filters]", "Preview exactly which saved HTTP records match IDs or nonempty metadata filters. Returns count, IDs and a session-bound selection_token; writes nothing.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","host":"example.com"})]);
+        ("capture.http.select", "capture http select --session-id <uuid> [--id <uuid>|filters]", "Preview exactly which saved HTTP records match IDs or nonempty metadata filters. Returns count, the hosts with how many records of each, IDs and a session-bound selection_token; writes nothing.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","host":"example.com"})]);
         ("capture.http.delete", "capture http delete --session-id <uuid> [--id <uuid>|filters --selection-token <token>]", "Delete selected saved HTTP records. IDs and filters are exclusive; filtered deletion requires a reviewed selection_token from capture.http.select. Missing IDs or a changed selection delete nothing.", Write, true, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","ids":["11111111-1111-1111-1111-111111111111"]})]);
         ("capture.http.clear", "capture http clear [--session-id <uuid>]", "Delete every saved HTTP transaction in one session. Omitted session_id pins the active session; filters and IDs are not accepted. WebSockets, findings and workspace tabs are retained.", Write, true, &[], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.replay", "capture http replay --id <uuid>", "Open a captured HTTP transaction in Replay.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
@@ -7162,6 +7164,9 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             if properties.contains_key(field) {
                 properties.insert(field.into(), json!({"type":"string","minLength":1,"pattern":"\\S","description":"Nonblank metadata filter. All supplied filters must match; invalid filters are rejected."}));
             }
+        }
+        if properties.contains_key("host") {
+            properties["host"]["description"] = json!("The whole host, not a part of it as in capture.http.list: `example.com` for any of its ports, `example.com:8443`, or `*.example.com` for it and its subdomains. All supplied filters must match.");
         }
     }
     if operation == "session.rename" {

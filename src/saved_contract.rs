@@ -444,6 +444,7 @@ fn selection_schema(deleting: bool) -> Value {
             json!({"type":"string","minLength":1,"pattern":NONBLANK_PATTERN}),
         );
     }
+    properties["host"]["description"] = json!("The whole host, not a part of it: example.com for any of its ports, example.com:8443, or *.example.com for it and its subdomains.");
     properties.insert("status".into(), unsigned_schema(100, 599));
     properties.insert("status_range".into(), json!({
         "type":"string","minLength":1,"pattern":NONBLANK_PATTERN,
