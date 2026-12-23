@@ -34302,43 +34302,39 @@ function highlightBodyLine(line, mode = "plain") {
     return escapeHtml(line) || "&nbsp;";
   }
 
-  if (["[preview truncated]", "[body incomplete]"].includes(trimmed) || (mode === "plain" && /^\[[a-z][a-z0-9\s.:-]*\]$/i.test(trimmed))) {
-    return `<span class="token-meta">${escapeHtml(line)}</span>`;
-  }
+  return highlightBodyPart(line, bodyLineMode(trimmed, mode));
+}
 
-  if (mode === "json") {
-    return highlightJsonLine(line);
-  }
+/** What a body line is coloured as, from all of its trimmed text. */
+function bodyLineMode(trimmed, mode) {
+  if (["[preview truncated]", "[body incomplete]"].includes(trimmed) || (mode === "plain" && /^\[[a-z][a-z0-9\s.:-]*\]$/i.test(trimmed))) return "meta";
+  if (["json", "html", "xml", "css", "javascript"].includes(mode)) return mode;
+  if (mode === "form" && looksLikeFormEncoded(trimmed)) return "form";
+  if (looksLikeJson(trimmed)) return "json";
+  if (looksLikeMarkup(trimmed)) return "html";
+  return looksLikeFormEncoded(trimmed) ? "form" : "plain";
+}
 
-  if (mode === "form" && looksLikeFormEncoded(trimmed)) {
-    return highlightQueryString(line);
-  }
+/** Colours a body line, or a part of one that starts and ends between two tokens. */
+function highlightBodyPart(text, mode) {
+  if (mode === "json") return highlightJsonLine(text);
+  if (mode === "html" || mode === "xml") return highlightMarkupLine(text);
+  if (mode === "css") return highlightCssLine(text);
+  if (mode === "javascript") return highlightJavaScriptLine(text);
+  if (mode === "form") return highlightQueryString(text);
+  return `<span class="token-${mode}">${escapeHtml(text)}</span>`;
+}
 
+/** What parts a line of this mode into tokens; null where the line is coloured as a whole. */
+function bodyTokenPattern(mode) {
+  if (mode === "json") return /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
   if (mode === "html" || mode === "xml") {
-    return highlightMarkupLine(line);
+    return /<!--.*?-->|<!DOCTYPE[^>]*>|<\?[^>]*\?>|<\/?[\w:-]+(?:\s+[\w:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
   }
-
-  if (mode === "css") {
-    return highlightCssLine(line);
-  }
-
   if (mode === "javascript") {
-    return highlightJavaScriptLine(line);
+    return /\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|return|if|else|for|while|true|false|null|undefined|class|new|await|async|import|export|switch|case|break|continue|throw|try|catch|finally)\b|-?\d+(?:\.\d+)?/gm;
   }
-
-  if (looksLikeJson(trimmed)) {
-    return highlightJsonLine(line);
-  }
-
-  if (looksLikeMarkup(trimmed)) {
-    return highlightMarkupLine(line);
-  }
-
-  if (looksLikeFormEncoded(trimmed)) {
-    return highlightQueryString(line);
-  }
-
-  return `<span class="token-plain">${escapeHtml(line)}</span>`;
+  return mode === "form" ? /[^&]+/g : null;
 }
 
 function looksLikeJson(line) {
@@ -34354,7 +34350,7 @@ function looksLikeFormEncoded(line) {
 }
 
 function highlightJsonLine(line) {
-  const regex = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+  const regex = bodyTokenPattern("json");
   let cursor = 0;
   let html = "";
   let match;
@@ -34380,7 +34376,7 @@ function highlightJsonLine(line) {
 }
 
 function highlightMarkupLine(line) {
-  const tagPattern = /<!--.*?-->|<!DOCTYPE[^>]*>|<\?[^>]*\?>|<\/?[\w:-]+(?:\s+[\w:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
+  const tagPattern = bodyTokenPattern("html");
   let cursor = 0;
   let html = "";
   let match;
@@ -34490,7 +34486,7 @@ function highlightCssValue(value) {
 }
 
 function highlightJavaScriptLine(line) {
-  const tokenPattern = /\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|return|if|else|for|while|true|false|null|undefined|class|new|await|async|import|export|switch|case|break|continue|throw|try|catch|finally)\b|-?\d+(?:\.\d+)?/gm;
+  const tokenPattern = bodyTokenPattern("javascript");
   let cursor = 0;
   let html = "";
   let match;
@@ -40085,89 +40081,103 @@ function extractTokenRanges(htmlStr, plainText) {
   return ranges;
 }
 
-/** Build a RangeSet<Decoration> for an HTTP message document. */
-function buildHttpDecorations(view) {
-  const doc = view.state.doc;
-  const text = doc.toString();
-  if (!text) return CM.Decoration.none;
+// A body line longer than this, such as minified JSON, is coloured in parts.
+const LONG_BODY_LINE = 10000;
 
-  const lines = text.split("\n");
+/**
+ * The tokens of a long body line around `from`..`to`, in offsets of the line.
+ * `known` keeps what the line was found out to be: where a token ends, every so
+ * often, so that a place far into 2 MB is not looked for from the start again.
+ */
+function longBodyLineTokens(line, from, to, bodyMode, known) {
+  known.mode ??= bodyLineMode(line.trim(), bodyMode);
+  if (known.from <= from && known.to >= to) return known.tokens;
+  const pattern = bodyTokenPattern(known.mode);
+  let start = 0, end = line.length;
+  if (pattern) {
+    const cuts = known.cuts ??= [0];
+    start = pattern.lastIndex = cuts.filter((cut) => cut <= from).at(-1);
+    for (let match; (match = pattern.exec(line)) !== null;) {
+      if (match.index >= to) { end = match.index; break; }
+      if (pattern.lastIndex > from) continue;
+      start = pattern.lastIndex;
+      if (start > cuts.at(-1) + LONG_BODY_LINE) cuts.push(start);
+    }
+  }
+  const part = line.slice(start, end);
+  const tokens = extractTokenRanges(highlightBodyPart(part, known.mode), part)
+    .map((token) => ({ cls: token.cls, from: start + token.from, to: start + token.to }));
+  Object.assign(known, { from: start, to: end, tokens });
+  return tokens;
+}
+
+/** Where the headers of a message end, and what its first lines say of the rest. */
+function httpMessageHead(doc) {
+  let blank = doc.lines + 1, bodyMode = "", number = 0, first = "";
+  for (const line of doc.iterLines()) {
+    number += 1;
+    if (number === 1) { first = line; continue; }
+    if (!line) { blank = number; break; }
+    if (!bodyMode && line.toLowerCase().startsWith("content-type:")) bodyMode = inferBodyHighlightMode(line.slice(13).trim());
+  }
+  return { blank, bodyMode: bodyMode || "plain", target: /^HTTP\/[\d.]+\s/.test(first) ? "response" : "request", lines: new Map() };
+}
+
+/**
+ * Colours the lines of an HTTP message that are drawn. All of 5 MB took a
+ * second to open and lagged behind the keys. `known` holds what was found out
+ * about this document, and is new with each edit.
+ */
+function buildHttpDecorations(view, known = {}) {
+  const { doc } = view.state;
+  if (!doc.length) return CM.Decoration.none;
+  const { blank, bodyMode, target, lines } = known.head ??= httpMessageHead(doc);
   const builder = [];
-
-  // Determine where blank separator line is (end of headers)
-  let blankIdx = -1;
-  for (let i = 1; i < lines.length; i++) {
-    if (lines[i] === "") { blankIdx = i; break; }
-  }
-
-  // Detect body highlight mode from Content-Type header
-  let bodyMode = "plain";
-  for (let i = 1; i < (blankIdx === -1 ? lines.length : blankIdx); i++) {
-    const lower = lines[i].toLowerCase();
-    if (lower.startsWith("content-type:")) {
-      bodyMode = inferBodyHighlightMode(lines[i].slice(13).trim());
-      break;
+  let coloured = -1;
+  for (const { from, to } of view.visibleRanges) {
+    for (let at = from; at <= to;) {
+      const line = doc.lineAt(at), { text, number } = line;
+      at = line.to + 1;
+      if (!text || number === blank) continue;
+      let tokens;
+      if (number > blank && text.length > LONG_BODY_LINE) {
+        if (!lines.has(number)) lines.set(number, {});
+        tokens = longBodyLineTokens(text, Math.max(from - line.from, 0), Math.min(to - line.from, text.length), bodyMode, lines.get(number));
+      } else {
+        tokens = extractTokenRanges(number === 1 ? highlightStartLine(text, target)
+          : number < blank ? highlightHeaderLine(text) : highlightBodyLine(text, bodyMode), text);
+      }
+      for (const token of tokens) {
+        // Two parts of one long line can share a token.
+        if (token.from >= token.to || line.from + token.from < coloured) continue;
+        coloured = line.from + token.to;
+        builder.push(CM.Decoration.mark({ class: token.cls }).range(line.from + token.from, coloured));
+      }
     }
   }
-
-  // Detect request vs response from first line
-  const isResponse = /^HTTP\/[\d.]+\s/.test(lines[0]);
-  const target = isResponse ? "response" : "request";
-
-  let offset = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const lineStart = offset;
-    offset += line.length + 1; // +1 for \n
-
-    if (!line) continue;
-
-    let highlighted;
-    if (i === 0) {
-      highlighted = highlightStartLine(line, target);
-    } else if (blankIdx === -1 || i < blankIdx) {
-      highlighted = highlightHeaderLine(line);
-    } else if (i > blankIdx) {
-      highlighted = highlightBodyLine(line, bodyMode);
-    } else {
-      continue; // blank line
-    }
-
-    const ranges = extractTokenRanges(highlighted, line);
-    for (const r of ranges) {
-      const from = lineStart + r.from;
-      const to = lineStart + r.to;
-      if (from >= to || to > doc.length) continue;
-      builder.push(CM.Decoration.mark({ class: r.cls }).range(from, to));
-    }
-  }
-
-  // Sort by from position (required by RangeSet)
-  builder.sort((a, b) => a.from - b.from || a.to - b.to);
   return CM.Decoration.set(builder);
 }
 
 const httpDecoPlugin = CM.ViewPlugin.fromClass(
   class {
-    constructor(view) { this.decorations = buildHttpDecorations(view); }
-    update(update) {
-      if (update.docChanged || update.startState.facet !== update.state.facet) {
-        this.decorations = buildHttpDecorations(update.view);
-      }
+    constructor(view) { this.update({ view, docChanged: true }); }
+    update({ view, docChanged, viewportChanged }) {
+      if (docChanged) this.known = {};
+      if (docChanged || viewportChanged) this.decorations = buildHttpDecorations(view, this.known);
     }
   },
   { decorations: (v) => v.decorations },
 );
 
-/** Build decorations for hex dump (offset / bytes / ascii columns). */
+/** Build decorations for the lines of a hex dump that are drawn (offset / bytes / ascii columns). */
 function buildHexDecorations(view) {
-  const doc = view.state.doc;
-  const text = doc.toString();
-  if (!text) return CM.Decoration.none;
+  const { doc } = view.state;
   const builder = [];
-  let offset = 0;
-  for (const line of text.split("\n")) {
-    if (/^[0-9a-f]{8}  /i.test(line)) {
+  for (const { from, to } of view.visibleRanges) {
+    for (let at = from; at <= to;) {
+      const { text: line, from: offset, to: end } = doc.lineAt(at);
+      at = end + 1;
+      if (!/^[0-9a-f]{8}  /i.test(line)) continue;
       // offset column: "00000000" (8 chars), same as non-CM .hex-col-offset
       builder.push(CM.Decoration.mark({ class: "tok-hex-offset" }).range(offset, offset + 8));
       if (line.length > 10) {
@@ -40180,7 +40190,6 @@ function buildHexDecorations(view) {
         builder.push(CM.Decoration.mark({ class: "tok-hex-ascii" }).range(offset + 60, offset + line.length));
       }
     }
-    offset += line.length + 1;
   }
   return CM.Decoration.set(builder);
 }
@@ -40189,7 +40198,7 @@ const hexDecoPlugin = CM.ViewPlugin.fromClass(
   class {
     constructor(view) { this.decorations = buildHexDecorations(view); }
     update(update) {
-      if (update.docChanged) this.decorations = buildHexDecorations(update.view);
+      if (update.docChanged || update.viewportChanged) this.decorations = buildHexDecorations(update.view);
     }
   },
   { decorations: (v) => v.decorations },

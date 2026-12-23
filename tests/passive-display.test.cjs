@@ -254,7 +254,11 @@ test('CodeMirror Hex decorations leave the standalone notice untouched', () => {
   } } });
   const dump = c.toHexDump('abc');
   const text = `${dump}\n\n[body incomplete]`;
-  const ranges = h.buildHexDecorations({ state: { doc: { toString: () => text } } });
+  const lineAt = at => {
+    const from = text.lastIndexOf('\n', at - 1) + 1, next = text.indexOf('\n', at), to = next < 0 ? text.length : next;
+    return { from, to, text: text.slice(from, to) };
+  };
+  const ranges = h.buildHexDecorations({ state: { doc: { lineAt } }, visibleRanges: [{ from: 0, to: text.length }] });
   assert.ok(ranges.length > 0);
   assert.ok(ranges.every(range => range.to <= dump.length));
 });

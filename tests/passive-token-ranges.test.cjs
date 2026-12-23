@@ -58,7 +58,7 @@ test("HTTP decorations color the correct JavaScript token at its document offset
   const prefix = "HTTP/1.1 200\nContent-Type: application/javascript\n\n";
   const body = "returnValue = return;\nconst saved = '&lt; café 😀';";
   const doc = CM.EditorState.create({ doc: prefix + body }).doc;
-  const decorations = c.buildHttpDecorations({ state: { doc } });
+  const decorations = c.buildHttpDecorations({ state: { doc }, visibleRanges: [{ from: 0, to: doc.length }] });
   const actual = [];
   for (const cursor = decorations.iter(); cursor.value; cursor.next()) {
     actual.push({ cls: cursor.value.spec.class, from: cursor.from, to: cursor.to });

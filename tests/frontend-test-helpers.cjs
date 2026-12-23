@@ -15,6 +15,17 @@ function loadFunctions(names, globals = {}) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
   }
+  // A body line is coloured by what the whole of it reads as, a long one in parts.
+  if (names.includes("buildHttpDecorations")) {
+    context.LONG_BODY_LINE ??= 10000;
+    names = [...new Set([...names, "httpMessageHead", "longBodyLineTokens"])];
+  }
+  if (names.includes("highlightBodyLine") || names.includes("longBodyLineTokens")) {
+    names = [...new Set([...names, "bodyLineMode", "highlightBodyPart"])];
+  }
+  if (["highlightJsonLine", "highlightMarkupLine", "highlightJavaScriptLine", "longBodyLineTokens"].some(name => names.includes(name))) {
+    names = [...new Set([...names, "bodyTokenPattern"])];
+  }
   // What draws the HTTP table leaves out the columns a person hid, and the
   // settings keep which those are. A fixture that says nothing of it hides none.
   const columnCallers = ["renderHistory", "renderHistoryVirtual", "renderHistoryHeader", "fittedHistoryColumnWidths",
