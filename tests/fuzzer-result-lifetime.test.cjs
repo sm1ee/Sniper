@@ -49,7 +49,7 @@ function fixture() {
   // Use the production initial values rather than inventing request tokens.
   vm.runInNewContext(`Object.assign(state, {${appSource.slice(appSource.indexOf('  fuzzerBaseRequest: null,'), appSource.indexOf('  oastTokenClearPending:'))}})`, { state });
   let saves = 0;
-  const c = loadFunctions(['tableArrowStep', 'isEditableTarget',
+  const c = loadFunctions(['fuzzerDraftOptions', 'tableArrowStep', 'isEditableTarget',
     'fuzzerResultsWorkflowState', 'fuzzerResultMetric', 'fuzzerResultFilterValidation', 'visibleFuzzerResults', 'renderFuzzerResultsWorkflow',
     'fuzzerSelectedTransactionId', 'cancelPendingFuzzerComparison',
     'currentSessionId', 'sessionQueryPath', 'transactionPath', 'jsonArray', 'escapeHtml', 'formatStatus', 'formatSize',

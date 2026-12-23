@@ -10,6 +10,7 @@ const { loadFunctions } = require("./frontend-test-helpers.cjs");
 const remoteFuzzer = {
   base_request: null, source_transaction_id: null, target: null, target_request_authority: null,
   notice: "", request_text: "GET /remote-fuzzer HTTP/1.1", payloads_text: "remote",
+  options: { attack_type: "battering_ram", url_encode: false, concurrency: 1, delay: "500", stop_match: "locked", stop_regex: false },
   attack_record_id: null,
 };
 

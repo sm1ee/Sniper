@@ -4421,6 +4421,9 @@ fn merge_workspace_keepalive_fuzzer(
     if !incoming.payloads_text.is_empty() {
         current.payloads_text = incoming.payloads_text;
     }
+    if incoming.options.is_some() {
+        current.options = incoming.options;
+    }
     if incoming.attack_record_id.is_some() {
         current.attack_record_id = incoming.attack_record_id;
     }

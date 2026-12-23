@@ -29,6 +29,7 @@ function fixture(extra = {}) {
   let emptyText = '', wholeRenders = 0, listRenders = 0;
   const request = { method: 'GET', scheme: 'https', host: 'example.com', port: 443, path: '/?q=§demo§', headers: [], body: '' };
   const c = loadFunctions(['initFuzzerSetupControls', 'finishFuzzerOptionChange', 'renderFuzzerSetup', 'renderFuzzer', 'fuzzerPayloadCount'], {
+    scheduleWorkspaceStateSave() {},
     workspaceLoaded: true, state, els, TextEncoder, SniperFuzzerWorkflow: workflow,
     fuzzerSetupNode: id => nodes[id] || null, currentSessionId: () => 'synthetic',
     fuzzerRequestTextForAction: () => state.fuzzerRequestText, parseFuzzerRequestTemplate: () => request,

@@ -5,7 +5,7 @@ use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 use crate::{
-    fuzzer::FuzzerAttackRecord,
+    fuzzer::{FuzzerAttackRecord, FuzzerAttackType},
     model::{EditableRequest, RequestTargetOverride, TransactionRecord},
     ws_replay::WsReplayFrame,
 };
@@ -168,6 +168,18 @@ pub struct ReplayTabState {
     pub ws_frame_window_start: Option<usize>,
 }
 
+/// How the draft's next attack sends, as its controls hold it: `delay` is the
+/// text of the field. The record of each attack keeps what that attack used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FuzzerDraftOptions {
+    pub attack_type: FuzzerAttackType,
+    pub url_encode: bool,
+    pub concurrency: usize,
+    pub delay: String,
+    pub stop_match: String,
+    pub stop_regex: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FuzzerWorkspaceState {
@@ -178,6 +190,8 @@ pub struct FuzzerWorkspaceState {
     pub notice: String,
     pub request_text: String,
     pub payloads_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<FuzzerDraftOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attack_record_id: Option<Uuid>,
     #[serde(default, skip_serializing)]
@@ -628,6 +642,21 @@ mod tests {
     };
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn a_fuzzer_draft_keeps_how_it_sends() {
+        let sent = json!({"attack_type": "battering_ram", "url_encode": false, "concurrency": 1,
+            "delay": "500-900", "stop_match": "locked", "stop_regex": true});
+        let fuzzer: FuzzerWorkspaceState =
+            serde_json::from_value(json!({"request_text": "x", "options": sent})).unwrap();
+        assert_eq!(serde_json::to_value(&fuzzer).unwrap()["options"], sent);
+        // A draft saved before there were any says nothing.
+        let older: FuzzerWorkspaceState = serde_json::from_value(json!({})).unwrap();
+        assert!(serde_json::to_value(&older)
+            .unwrap()
+            .get("options")
+            .is_none());
+    }
 
     #[test]
     fn fuzzer_workspace_migrates_legacy_attack_record_and_serializes_id_only() {

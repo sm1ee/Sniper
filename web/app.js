@@ -3876,6 +3876,19 @@ function applyWorkspaceState(snapshot) {
   workspaceSaveCommittedSnapshot = cloneWorkspaceSnapshotForBaseline(snapshotWorkspaceState());
 }
 
+// How a draft sends. A session that has not saved this gets what the Fuzzer
+// starts with, not what the session shown before it had.
+function fuzzerDraftOptions(saved) {
+  return {
+    fuzzerAttackType: saved?.attack_type || "sniper",
+    fuzzerUrlEncode: saved?.url_encode !== false,
+    fuzzerConcurrency: saved?.concurrency || 4,
+    fuzzerDelayText: saved?.delay || "",
+    fuzzerStopMatchText: saved?.stop_match || "",
+    fuzzerStopRegex: !!saved?.stop_regex,
+  };
+}
+
 // The Fuzzer half of a saved workspace, read into the fields `state` keeps it in.
 function readFuzzerWorkspace(fuzzerWS) {
   const baseRequest = fuzzerWS.base_request ? cloneEditableRequest(fuzzerWS.base_request) : null;
@@ -3896,6 +3909,7 @@ function readFuzzerWorkspace(fuzzerWS) {
     fuzzerNotice: fuzzerWS.notice || "",
     fuzzerRequestText: fuzzerWS.request_text || "",
     fuzzerPayloadsText: fuzzerWS.payloads_text || "",
+    ...fuzzerDraftOptions(fuzzerWS.options),
     fuzzerAttackRecordId: fuzzerWorkspaceAttackRecordId(fuzzerWS, legacyAttackRecord),
     legacyAttackRecord,
   };
@@ -4631,6 +4645,14 @@ function snapshotFuzzerWorkspace(source) {
     notice: source.fuzzerNotice || "",
     request_text: source.fuzzerRequestText || "",
     payloads_text: source.fuzzerPayloadsText || "",
+    options: {
+      attack_type: source.fuzzerAttackType || "sniper",
+      url_encode: source.fuzzerUrlEncode !== false,
+      concurrency: source.fuzzerConcurrency || 4,
+      delay: source.fuzzerDelayText || "",
+      stop_match: source.fuzzerStopMatchText || "",
+      stop_regex: !!source.fuzzerStopRegex,
+    },
     attack_record_id: source.fuzzerAttackRecordId || source.fuzzerAttackRecord?.id || null,
   };
 }
@@ -6034,6 +6056,7 @@ function resetSessionScopedUiState() {
   state.fuzzerNotice = "";
   state.fuzzerRequestText = "";
   state.fuzzerPayloadsText = "";
+  Object.assign(state, fuzzerDraftOptions());
   clearFuzzerAttackRecord();
   state._selectedFuzzerResultKey = null;
   state._fuzzerDetailRecord = null;
@@ -21390,7 +21413,10 @@ async function importFuzzerPayloadFile(file, mode = "append") {
 }
 
 function finishFuzzerOptionChange(changed) {
-  if (changed) state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
+  if (changed) {
+    state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
+    scheduleWorkspaceStateSave();
+  }
   // A settled Start failure belongs to the old draft. Polling/unavailable-run
   // warnings still belong to their retained results and must remain visible.
   if (changed && state.fuzzerNoticeError && !state.fuzzerRunning && !state.fuzzerRunningAttackId
