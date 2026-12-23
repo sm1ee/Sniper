@@ -989,7 +989,7 @@ for (const id of `
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
   findingsDetailPanel findingsDetailContent findingsDetailTitle
-  findingsDetailSeverity findingsDetailCategory findingsDetailDesc findingsDetailJump
+  findingsDetailSeverity findingsDetailCategory findingsDetailDesc findingsDetailJump findingsDetailRetest findingsDetailCheck
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
   findingsClearButton findingsRescanButton findingsSettingsButton findingsMoreButton findingsFilterSeverity
@@ -1312,7 +1312,7 @@ function retireFindingActionProgress() {
   if (state.activeTool !== "proxy" || state.activeProxyTab !== "findings") return;
   // Retained details can be revisited before their obsolete read settles.
   // Only retire an existing progress owner; loading/closed buttons stay disabled.
-  for (const id of ["findingsDetailSendReplay", "findingsDetailSendFuzzer"]) {
+  for (const id of ["findingsDetailSendReplay", "findingsDetailSendFuzzer", "findingsDetailRetest"]) {
     document.getElementById(id)?._buttonProgress?.finish();
   }
 }
@@ -13224,6 +13224,7 @@ async function loadFindings() {
       els.findingsFilterSearch?.parentElement?.classList.toggle("hidden", !findings.length);
       renderFindings();
       if (badgeAccepted) updateFindingsBadge();
+      void refreshFindingCheck().catch(() => {});
     } catch (error) {
       if (
         sessionId !== currentSessionId()
@@ -13404,6 +13405,7 @@ function clearFindingDetail() {
     delete els.findingsDetailJump.dataset.recordId;
   }
   setFindingDetailActionsEnabled(false);
+  showFindingCheck(null, null);
   if (els.findingsDetailContent) {
     els.findingsDetailContent.classList.add("hidden");
   }
@@ -13422,6 +13424,7 @@ function setFindingDetailActionsEnabled(enabled) {
     els.findingsDetailJump,
     document.getElementById("findingsDetailSendReplay"),
     document.getElementById("findingsDetailSendFuzzer"),
+    els.findingsDetailRetest,
   ].forEach((button) => {
     if (!button) return;
     button._buttonProgress?.finish();
@@ -13440,6 +13443,7 @@ function openFindingDetailPane() {
 
 function renderFindingDetailLoading() {
   setFindingDetailActionsEnabled(false);
+  showFindingCheck(null, null);
   openFindingDetailPane();
   if (els.findingsDetailSeverity) {
     els.findingsDetailSeverity.className = "severity-badge";
@@ -14011,6 +14015,7 @@ function showFindingDetail(finding, record) {
 
   // Description + evidence
   renderFindingDescription(finding);
+  showFindingCheck(finding, record);
 
   // Jump button — store record_id, which the keys and the panes' menu read too
   if (cleared) delete els.findingsDetailJump.dataset.recordId;
@@ -14075,12 +14080,125 @@ function showFindingDetail(finding, record) {
   }
 }
 
+// What came of sending a finding again, in the server's words. Only a finding
+// that was written with a control has it, and only that one has Retest.
+function showFindingCheck(finding, record, compared = false) {
+  const check = finding?.check;
+  state._findingCheck = check ? { finding, record, compared } : null;
+  if (!els.findingsDetailCheck) return;
+  els.findingsDetailCheck.hidden = !check;
+  els.findingsDetailRetest.hidden = !check;
+  const line = els.findingsDetailCheck.querySelector("button");
+  const last = check?.last;
+  line.textContent = last
+    ? [last.says, last.sign_in && `as ${last.sign_in}`, formatTimestamp(last.at)].filter(Boolean).join(" · ")
+    : "Not checked";
+  line.setAttribute("aria-pressed", String(compared));
+  const names = compared ? ["Control response", "Attack response"] : ["Request", "Response"];
+  [els.findingsReqSearchInput, els.findingsResSearchInput].forEach((input, index) => {
+    input.closest(".findings-pane").querySelector("strong").textContent = names[index];
+    input.placeholder = `Search ${names[index].toLowerCase()}`;
+    input.parentElement.setAttribute("aria-label", input.placeholder);
+  });
+}
+
+// The answer to the control beside the answer to the attack, where the request
+// and its response are. The captured ones stand in for what was not sent again.
+async function compareFindingCheck() {
+  const shown = state._findingCheck;
+  if (!shown) return;
+  const { finding, record } = shown;
+  if (shown.compared) {
+    showFindingDetail(finding, record);
+    return;
+  }
+  const { check, record_id: captured } = finding;
+  const sessionId = currentSessionId();
+  const isCurrent = () => state._findingCheck === shown && sessionId === currentSessionId();
+  try {
+    const ids = [check.last?.control_id || check.control_id, check.last?.attack_id || captured];
+    const [control, attack] = await Promise.all(ids.map(async (id) => {
+      const response = await fetch(transactionPath(id, sessionId));
+      await requireOkResponse(response, "The response is no longer in History.");
+      return response.json();
+    }));
+    const { changes } = await compareResponses(control, attack);
+    if (!isCurrent()) return;
+    // An owner of its own takes the marks of these two away with their text.
+    const show = (key, container, it, ...search) => updateFindingsCodePaneCM(
+      key, container, buildFindingsRawMessage(it, "response"), "", {}, ...search, "finding-check",
+    );
+    show("findingsReq", els.findingsReqCM, control, els.findingsReqSearchInput, els.findingsReqSearchMeta);
+    show("findingsRes", els.findingsResCM, attack, els.findingsResSearchInput, els.findingsResSearchMeta);
+    markFindingChanges(changes, attack);
+    showFindingCheck(finding, record, true);
+  } catch (error) {
+    if (isCurrent()) handleFindingActionError(error);
+  }
+}
+
+function markFindingChanges(changes, record) {
+  const { view } = getCMView("findingsRes");
+  const { field, set } = SniperReplayChanges.changesField(CM);
+  const placed = SniperReplayChanges.placeChanges(
+    changes, view.state.doc.toString(), readableMessage(record.response).body_preview || "",
+  );
+  view.dispatch({ effects: CM.StateEffect.appendConfig.of(field) });
+  view.dispatch({ effects: set.of(placed) });
+  const first = placed.ranges.find((range) => !range.noise)?.from ?? placed.notes[0]?.at;
+  if (first !== undefined) view.dispatch({ effects: CM.EditorView.scrollIntoView(first, { y: "nearest", yMargin: 40 }) });
+}
+
+function retestFinding() {
+  const { record } = state._findingCheck || {};
+  if (!record) return undefined;
+  // What the server sends three times, by the same list.
+  if (["GET", "HEAD", "OPTIONS", "TRACE"].includes(record.method)) return sendFindingAgain(record.id);
+  showConfirmDialog(
+    `${record.method} ${record.host}${record.path} can change something. It is sent once, without the control.`,
+    () => withButtonProgress(els.findingsDetailRetest, () => sendFindingAgain(record.id, "?once=true")),
+    { title: "Retest", confirmLabel: "Send", confirmClass: "primary-action" },
+  );
+  return undefined;
+}
+
+function sendFindingAgain(recordId, once = "") {
+  return runFindingAction("retest", recordId, async (sessionId, isCurrent) => {
+    const { finding } = state._findingCheck;
+    const path = `/api/findings/${encodeURIComponent(finding.id)}/retest${once}`;
+    const response = await fetch(sessionWritePath(path, sessionId), { method: "POST" });
+    if (!isCurrent()) return false;
+    await requireOkResponse(response, "Failed to send the request again.");
+    const last = await response.json();
+    if (!isCurrent()) return false;
+    takeFindingCheck({ ...finding.check, last });
+    return true;
+  }).catch(handleFindingActionError);
+}
+
+function takeFindingCheck(check) {
+  const { finding, record, compared } = state._findingCheck;
+  // The two responses on screen are of the send before.
+  (compared ? showFindingDetail : showFindingCheck)({ ...finding, check }, record);
+}
+
+// The agent and sniper-cli check a finding too, also the one that is open.
+async function refreshFindingCheck() {
+  const shown = state._findingCheck;
+  if (!shown) return;
+  const { id, check } = shown.finding;
+  const response = await fetch(sessionQueryPath(`/api/findings/${encodeURIComponent(id)}`));
+  if (!response.ok) return;
+  const newer = (await response.json()).check;
+  if (state._findingCheck === shown && newer?.last?.at !== check.last?.at) takeFindingCheck(newer);
+}
+
 // The evidence is its own decoration layer, not a search: drawn through the
 // search slot, the first query typed replaced it and clearing that query left
 // the pane with no evidence at all.
-function updateFindingsCodePaneCM(key, container, text, evidence, finding, searchInput, searchMeta) {
+function updateFindingsCodePaneCM(key, container, text, evidence, finding, searchInput, searchMeta, owner) {
   const evidenceRanges = findingEvidenceRanges(text, { ...finding, evidence });
-  const result = updateCodePaneCM(key, container, text, { mode: "http", evidenceRanges });
+  const result = updateCodePaneCM(key, container, text, { mode: "http", evidenceRanges, owner });
   if (searchInput) searchInput.value = "";
   if (searchMeta) searchMeta.innerHTML = buildSearchMeta(result.lineCount, result.matchCount);
   const cv = getCMView(key);
@@ -14444,7 +14562,7 @@ async function runFindingAction(kind, recordId, work) {
   const detailGeneration = findingsDetailGeneration;
   const navigationGeneration = state._findingsNavigationGeneration || 0;
   const findingId = selectedFindingId;
-  const buttonId = kind === "replay" ? "findingsDetailSendReplay" : "findingsDetailSendFuzzer";
+  const buttonId = { replay: "findingsDetailSendReplay", fuzzer: "findingsDetailSendFuzzer", retest: "findingsDetailRetest" }[kind];
   const action = { kind, recordId, progress: document.getElementById(buttonId)?._buttonProgress };
   // A superseded read no longer owns a button, even if it has not settled.
   // Retire the captured owner so same-button retries keep their newer progress.
@@ -15514,6 +15632,8 @@ function bindFindingsEvents() {
   initFindingsResizer();
   applyFindingsColumnWidths();
   bindFindingsColumnResizers();
+  onClickWithProgress(els.findingsDetailRetest, retestFinding);
+  els.findingsDetailCheck?.querySelector("button").addEventListener("click", compareFindingCheck);
 }
 
 function applyFindingsColumnWidths() {
@@ -19639,6 +19759,20 @@ function renderReplayResponseView(text) {
   globalThis.SniperReplayChanges?.sync();
 }
 
+// What differs between the responses of two records.
+async function compareResponses(...records) {
+  const [before, after] = records.map(({ status, response, response_trailers }) => (
+    { status, response: readableMessage(response), response_trailers }
+  ));
+  const answer = await fetch("/api/replay/compare", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ before, after }),
+  });
+  await requireOkResponse(answer, "Failed to compare the responses.");
+  return answer.json();
+}
+
 // What the Changes button over a Replay response needs of the app.
 function replayChangesHost() {
   const { field, set } = SniperReplayChanges.changesField(CM);
@@ -19659,18 +19793,7 @@ function replayChangesHost() {
       renderReplayViewTabs();
       renderReplayViewContent("response");
     },
-    async compare(...records) {
-      const [before, after] = records.map(({ status, response, response_trailers }) => (
-        { status, response: readableMessage(response), response_trailers }
-      ));
-      const answer = await fetch("/api/replay/compare", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ before, after }),
-      });
-      await requireOkResponse(answer, "Failed to compare the responses.");
-      return answer.json();
-    },
+    compare: compareResponses,
     menu: showChoiceMenu,
     paint(changes, first) {
       const view = _replayResponseCMView?.view;

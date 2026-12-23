@@ -793,6 +793,7 @@
                     <h4 id="findingsDetailTitle"></h4>
                   </div>
                   <div class="findings-detail-actions">
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailRetest" type="button" hidden>Retest</button>
                     <button class="secondary-action findings-jump-btn" id="findingsDetailJump" type="button">Show in HTTP</button>
                     <button class="secondary-action findings-jump-btn" id="findingsDetailSendReplay" type="button" title="⌘R" aria-label="Send to Replay"><span class="findings-send-to">Send to&nbsp;</span>Replay</button>
                     <button class="secondary-action findings-jump-btn" id="findingsDetailSendFuzzer" type="button" aria-label="Send to Fuzzer"><span class="findings-send-to">Send to&nbsp;</span>Fuzzer</button>
@@ -800,6 +801,9 @@
                   </div>
                 </div>
                 <div class="findings-detail-desc" id="findingsDetailDesc"></div>
+                <div class="findings-check" id="findingsDetailCheck" role="status" hidden>
+                  <button class="view-tab" type="button" aria-pressed="false" title="Compare with the control"></button>
+                </div>
                 <div class="findings-detail-panes">
                 <section class="findings-pane">
                   <header class="pane-header"><strong>Request</strong></header>

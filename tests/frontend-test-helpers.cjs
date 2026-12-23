@@ -34,6 +34,13 @@ function loadFunctions(names, globals = {}) {
   }
   // Settings asks whether sniper-cli is on PATH each time it opens.
   if (names.includes("openDisplaySettingsModal") && !names.includes("loadCliPathStatus")) context.loadCliPathStatus ??= () => {};
+  // Whatever shows or leaves a finding draws the line that says what came of
+  // sending it again. A fixture without that line has none.
+  if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "clearFindingDetail"].includes(name))) {
+    names = [...new Set([...names, ...["showFindingCheck"].filter(name => !(name in globals))])];
+  }
+  if (names.includes("loadFindings")) context.refreshFindingCheck ??= async () => {};
+  if (names.includes("replayChangesHost")) names = [...new Set([...names, "compareResponses"])];
   if (names.includes("renderSequencePanel")) {
     names = [...new Set([...names, "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
   }

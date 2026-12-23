@@ -1,0 +1,197 @@
+// The line in a finding's detail that says what came of sending it again, the
+// two responses behind it, and Retest. What is sent and how it is judged is
+// tested in tests/finding_recheck.rs.
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function element() {
+  const classes = new Set();
+  return {
+    hidden: false, disabled: false, textContent: "", title: "", placeholder: "", dataset: {}, attributes: {}, listeners: {},
+    classList: {
+      add: (name) => classes.add(name), remove: (name) => classes.delete(name), contains: (name) => classes.has(name),
+      toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+    },
+    setAttribute(name, value) { this.attributes[name] = value; },
+    addEventListener(name, run) { this.listeners[name] = run; },
+  };
+}
+
+const answered = (id, method = "GET") => ({
+  id, method, host: "shop.example.com", path: `/orders/${id}`, status: 200, response: { headers: [], body_preview: `order ${id}` },
+});
+
+function fixture({ check, method } = {}) {
+  const finding = { id: "finding", record_id: "attack", title: "The order of another user", ...(check && { check }) };
+  const record = answered("attack", method);
+  const pane = () => {
+    const title = element(), input = element(), label = element();
+    input.parentElement = label;
+    input.closest = () => ({ querySelector: () => title });
+    return { title, input };
+  };
+  const panes = { left: pane(), right: pane() };
+  const line = element();
+  line.button = element();
+  line.querySelector = () => line.button;
+  const els = {
+    findingsDetailJump: element(), findingsDetailRetest: element(), findingsDetailCheck: line,
+    findingsReqSearchInput: panes.left.input, findingsResSearchInput: panes.right.input,
+    findingsReqCM: {}, findingsResCM: {}, findingsReqSearchMeta: {}, findingsResSearchMeta: {},
+  };
+  const state = { activeTool: "proxy", activeProxyTab: "findings" };
+  const f = { els, state, panes, finding, record, session: "session-a", sent: [], texts: {}, asked: null, shown: [], failed: [] };
+  // What the server says to a call, by the start of its path.
+  f.answers = { "/api/transactions/": (url) => answered(url.split("/")[3].split("?")[0]) };
+  const c = loadFunctions([
+    "showFindingCheck", "compareFindingCheck", "retestFinding", "sendFindingAgain", "refreshFindingCheck", "takeFindingCheck",
+    "runFindingAction", "setFindingDetailActionsEnabled", "withButtonProgress", "requireOkResponse", "readApiErrorMessage",
+    "formatStructuredApiErrorMessage", "handleFindingActionError", "updateFindingsCodePaneCM",
+  ], {
+    els, state, workspaceStateGeneration: 0, findingsDetailGeneration: 0, findingActionPending: null,
+    selectedFindingId: "finding", BUTTON_PROGRESS_DELAY_MS: 180, setTimeout, clearTimeout,
+    console: { error() {} },
+    document: { getElementById: (id) => els[id] || null },
+    currentSessionId: () => f.session,
+    formatTimestamp: () => "Dec 24, 07:12",
+    sessionQueryPath: (path) => `${path}?session_id=${f.session}`,
+    sessionWritePath: (path) => `${path}${path.includes("?") ? "&" : "?"}session_id=${f.session}`,
+    transactionPath: (id) => `/api/transactions/${id}?session_id=${f.session}`,
+    async fetch(url, options) {
+      f.sent.push(`${options?.method || "GET"} ${url}`);
+      const answer = Object.entries(f.answers).find(([start]) => url.startsWith(start))[1];
+      const said = await (typeof answer === "function" ? answer(url) : answer);
+      return said.refused
+        ? { ok: false, status: 409, headers: new Map([["content-type", "text/plain"]]), text: async () => said.refused }
+        : { ok: true, json: async () => said };
+    },
+    async compareResponses(before, after) { f.asked = [before.id, after.id]; return { changes: ["one"] }; },
+    updateCodePaneCM(key, _container, text, { owner }) { f.texts[key] = text; f.owner = owner; return { lineCount: 8, matchCount: 0 }; },
+    getCMView: () => null, findingEvidenceRanges: () => [],
+    buildSearchMeta: (lines) => `${lines} lines`,
+    buildFindingsRawMessage: (it, side) => `${side} of ${it.id}`,
+    markFindingChanges(changes, it) { f.marked = [changes, it.id]; },
+    showFindingDetail(it, its) { f.shown.push(it); c.showFindingCheck(it, its); },
+    showConfirmDialog(message, confirm, options) { f.dialog = { message, confirm, ...options }; },
+    showToast(message) { f.failed.push(message); },
+  });
+  c.showFindingCheck(finding, record);
+  return Object.assign(f, { c, line });
+}
+
+const check = (last) => ({ control_id: "control", shows: [{ status: 200 }], ...(last && { last }) });
+const reproduced = { at: "2026-12-24T07:12:00Z", result: "still_there", says: "Reproduced 3 of 3", attack_id: "sent-attack", control_id: "sent-control" };
+
+test("a finding that cannot be checked has no line and no Retest", () => {
+  const f = fixture();
+  assert.equal(f.line.hidden, true);
+  assert.equal(f.els.findingsDetailRetest.hidden, true);
+});
+
+test("the line says what came of it, as whom, and when", () => {
+  for (const [last, says] of [
+    [null, "Not checked"],
+    [reproduced, "Reproduced 3 of 3 · Dec 24, 07:12"],
+    [{ ...reproduced, says: "Gone", sign_in: "user B" }, "Gone · as user B · Dec 24, 07:12"],
+  ]) {
+    const f = fixture({ check: check(last) });
+    assert.equal(f.line.hidden, false);
+    assert.equal(f.els.findingsDetailRetest.hidden, false);
+    assert.equal(f.line.button.textContent, says);
+    assert.equal(f.line.button.attributes["aria-pressed"], "false");
+  }
+});
+
+test("a press opens the two responses with the changes marked, another the request", async () => {
+  const f = fixture({ check: check(reproduced) });
+  await f.c.compareFindingCheck();
+  assert.deepEqual(f.asked, ["sent-control", "sent-attack"]);
+  assert.deepEqual(f.texts, { findingsReq: "response of sent-control", findingsRes: "response of sent-attack" });
+  assert.deepEqual(JSON.parse(JSON.stringify(f.marked)), [["one"], "sent-attack"]);
+  assert.equal(f.line.button.attributes["aria-pressed"], "true");
+  assert.deepEqual([f.panes.left.title.textContent, f.panes.right.title.textContent], ["Control response", "Attack response"]);
+  assert.equal(f.panes.left.input.placeholder, "Search control response");
+  assert.equal(f.els.findingsReqSearchMeta.innerHTML, "8 lines");
+  // The marks go with the text of these two.
+  assert.equal(f.owner, "finding-check");
+  await f.c.compareFindingCheck();
+  assert.equal(f.shown.length, 1);
+  assert.equal(f.line.button.attributes["aria-pressed"], "false");
+  assert.deepEqual([f.panes.left.title.textContent, f.panes.right.title.textContent], ["Request", "Response"]);
+});
+
+test("what was not sent again is compared as it was captured", async () => {
+  const f = fixture({ check: check() });
+  await f.c.compareFindingCheck();
+  assert.deepEqual(f.asked, ["control", "attack"]);
+  // The control of one that can change something is not sent.
+  const { control_id, ...once } = reproduced;
+  const g = fixture({ check: check(once) });
+  await g.c.compareFindingCheck();
+  assert.deepEqual(g.asked, ["control", "sent-attack"]);
+});
+
+test("a finding chosen meanwhile keeps its panes", async () => {
+  const f = fixture({ check: check(reproduced) });
+  const going = f.c.compareFindingCheck();
+  f.c.showFindingCheck({ ...f.finding, id: "other" }, f.record);
+  await going;
+  assert.deepEqual(f.texts, {});
+  assert.equal(f.line.button.attributes["aria-pressed"], "false");
+});
+
+test("Retest sends what changes nothing at once and says what came of it", async () => {
+  const f = fixture({ check: check(reproduced) });
+  f.answers["/api/findings/"] = { ...reproduced, says: "Gone", result: "gone" };
+  await f.c.retestFinding();
+  assert.equal(f.dialog, undefined);
+  assert.deepEqual(f.sent, ["POST /api/findings/finding/retest?session_id=session-a"]);
+  assert.equal(f.line.button.textContent, "Gone · Dec 24, 07:12");
+});
+
+test("Retest asks before it sends what can change something", async () => {
+  const f = fixture({ check: check(), method: "POST" });
+  f.answers["/api/findings/"] = { ...reproduced, says: "Still there" };
+  f.c.retestFinding();
+  await settle();
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.dialog.message, "POST shop.example.com/orders/attack can change something. It is sent once, without the control.");
+  assert.equal(f.dialog.confirmLabel, "Send");
+  f.dialog.confirm();
+  await settle();
+  assert.deepEqual(f.sent, ["POST /api/findings/finding/retest?once=true&session_id=session-a"]);
+  assert.equal(f.line.button.textContent, "Still there · Dec 24, 07:12");
+});
+
+test("a check that says nothing leaves the line and says why", async () => {
+  const f = fixture({ check: check(reproduced) });
+  f.answers["/api/findings/"] = { refused: "The server answered 429, which says nothing of the finding." };
+  await f.c.retestFinding();
+  assert.deepEqual(f.failed, ["The server answered 429, which says nothing of the finding."]);
+  assert.equal(f.line.button.textContent, "Reproduced 3 of 3 · Dec 24, 07:12");
+});
+
+test("a result from elsewhere comes to the open finding, and is left alone when it is the same", async () => {
+  const f = fixture({ check: check() });
+  f.answers["/api/findings/"] = { ...f.finding, check: check(reproduced) };
+  await f.c.refreshFindingCheck();
+  assert.equal(f.line.button.textContent, "Reproduced 3 of 3 · Dec 24, 07:12");
+  await f.c.compareFindingCheck();
+  await f.c.refreshFindingCheck();
+  assert.equal(f.line.button.attributes["aria-pressed"], "true");
+  // The two responses on screen are of the send before.
+  f.answers["/api/findings/"] = { ...f.finding, check: check({ ...reproduced, at: "later", says: "Gone" }) };
+  await f.c.refreshFindingCheck();
+  assert.equal(f.line.button.attributes["aria-pressed"], "false");
+  assert.equal(f.shown.length, 1);
+});
+
+test("nothing is sent again for a request that History no longer has", () => {
+  const f = fixture({ check: check(reproduced) });
+  f.c.showFindingCheck(f.finding, null);
+  f.c.retestFinding();
+  assert.deepEqual(f.sent, []);
+});

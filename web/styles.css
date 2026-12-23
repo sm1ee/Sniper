@@ -8027,6 +8027,11 @@ button.utility-button.replay-tab-add {
   min-width: 0;
 }
 
+/* What came of sending it again: quiet text that opens the two responses. */
+.findings-check { display: flex; flex-shrink: 0; padding: 3px 4px; border-bottom: 1px solid var(--line); }
+.findings-check .view-tab { overflow: hidden; text-overflow: ellipsis; }
+.findings-check[hidden], .findings-jump-btn[hidden] { display: none; }
+
 .findings-location-chip {
   flex: 0 0 auto;
   color: var(--point);
@@ -12055,7 +12060,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 /* A switch and not a view: a line parts it from Pretty, Raw and Hex, and it is
    filled while it is on. */
 .replay-changes { display: inline-flex; margin-left: 4px; padding-left: 6px; border-left: 1px solid var(--line); }
-.replay-changes [aria-pressed="true"] { color: var(--tab-active, var(--point)); background: var(--point-soft); }
+.replay-changes [aria-pressed="true"], .findings-check [aria-pressed="true"] { color: var(--tab-active, var(--point)); background: var(--point-soft); }
 .replay-changes :disabled { opacity: 0.5; pointer-events: none; }
 .replay-changes .replay-changes-caret { padding-inline: 6px; }
 .replay-changes[hidden], .replay-changes [hidden] { display: none; }
