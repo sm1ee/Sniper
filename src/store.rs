@@ -1461,6 +1461,12 @@ impl TransactionStore {
         (self.insert_locked(record).await, guard)
     }
 
+    /// Keeps every insert waiting while it is held.
+    #[cfg(test)]
+    pub(crate) async fn hold_inserts(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.insert_lock).lock_owned().await
+    }
+
     async fn insert_locked(&self, mut record: TransactionRecord) -> TransactionInsertOutcome {
         record.sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
         let journal_fallback_required = match &self.journal_tx {

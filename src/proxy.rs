@@ -843,7 +843,7 @@ pub async fn try_send_replay_request_for_session(
         if message != error.message {
             record.notes.push(message.clone());
         }
-        store_record_and_scan_unconditionally(&state, &session, record.clone()).await;
+        store_sent_record(&state, &session, record.clone()).await;
         return Err(ReplaySendError::with_record(message, record));
     }
 
@@ -855,7 +855,7 @@ pub async fn try_send_replay_request_for_session(
             record.response_http_version().unwrap_or("unknown")
         );
         record.notes.push(message.clone());
-        store_record_and_scan_unconditionally(&state, &session, record.clone()).await;
+        store_sent_record(&state, &session, record.clone()).await;
         return Err(ReplaySendError::with_record(message, record));
     }
 
@@ -865,13 +865,14 @@ pub async fn try_send_replay_request_for_session(
         SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
         SentFrom::Fuzzer { .. } => None,
     };
+    // The row first: a send that is stopped here has one.
+    store_sent_record(&state, &session, record.clone()).await;
     if let Some((source, message)) = line {
         session
             .event_log
             .push(EventLevel::Info, source, "Request sent", message)
             .await;
     }
-    store_record_and_scan_unconditionally(&state, &session, record.clone()).await;
     Ok(record)
 }
 
@@ -5591,11 +5592,7 @@ async fn store_record_and_scan(
     record: TransactionRecord,
 ) {
     let (state, session) = (state.clone(), session.clone());
-    let (stored, is_stored) = tokio::sync::oneshot::channel::<()>();
-    // In a task of its own: a client that leaves takes the task that answers it
-    // along, and the exchange was over by then.
-    spawn_tracked_proxy_task(session.id(), PROXY_WORK_CAPTURE_TASK, async move {
-        let _stored = stored;
+    in_a_task_of_its_own(session.id(), async move {
         if !session.runtime.http_capture_enabled().await {
             return;
         }
@@ -5603,8 +5600,33 @@ async fn store_record_and_scan(
         // requests take the unconditional path and never reach it.
         crate::templates::scan::observe(&state, &session, &record.scheme, &record.host).await;
         store_record_and_scan_unconditionally(&state, &session, record).await;
+    })
+    .await;
+}
+
+/// A client that leaves takes the task that answers it along, and a stopped
+/// send ends where it is. The exchange was over by then, and is stored.
+async fn in_a_task_of_its_own(session: Uuid, work: impl Future<Output = ()> + Send + 'static) {
+    let (stored, is_stored) = tokio::sync::oneshot::channel::<()>();
+    spawn_tracked_proxy_task(session, PROXY_WORK_CAPTURE_TASK, async move {
+        let _stored = stored;
+        work.await;
     });
     let _ = is_stored.await;
+}
+
+/// For a send that a person can stop. A template scan stores in its own worker
+/// instead, because nothing may be written once its Stop has returned.
+async fn store_sent_record(
+    state: &Arc<AppState>,
+    session: &Arc<SessionContext>,
+    record: TransactionRecord,
+) {
+    let (state, session) = (state.clone(), session.clone());
+    in_a_task_of_its_own(session.id(), async move {
+        store_record_and_scan_unconditionally(&state, &session, record).await;
+    })
+    .await;
 }
 
 /// The same, for traffic the operator asked for by hand. A replay send is an
@@ -13174,6 +13196,58 @@ mod tests {
             0,
             "its abort handle is still kept"
         );
+    }
+
+    #[tokio::test]
+    async fn a_send_that_is_stopped_while_its_answer_is_stored_keeps_its_row() {
+        let data_dir = std::env::temp_dir().join(format!("sniper-stored-{}", Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(crate::config::AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 100,
+                max_transaction_entries: 100,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let session = state.session().await;
+        let request: EditableRequest = serde_json::from_value(serde_json::json!({
+            "scheme": "http", "host": "shop.example.com", "method": "GET", "path": "/",
+            "headers": [], "body": "", "body_encoding": "utf8", "preview_truncated": false,
+        }))
+        .unwrap();
+        let capture = super::intercept_request_original(&request, 4096).message;
+        let record = TransactionRecord::http(
+            Utc::now(),
+            "GET".to_string(),
+            "http".to_string(),
+            "shop.example.com".to_string(),
+            "/".to_string(),
+            Some(200),
+            1,
+            capture,
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        let id = record.id;
+        let busy = session.store.hold_inserts().await;
+        let store = super::store_sent_record(&state, &session, record);
+        assert!(tokio::time::timeout(Duration::from_millis(50), store)
+            .await
+            .is_err());
+        drop(busy);
+        for _ in 0..200 {
+            if session.store.get(id).await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(session.store.get(id).await.is_some());
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]
