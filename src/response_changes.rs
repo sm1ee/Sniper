@@ -9,6 +9,7 @@ use std::{
     sync::LazyLock,
 };
 
+use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
@@ -899,44 +900,104 @@ fn noise_around(
     };
     // With the marks that the two kinds of Base64 have, then letters and digits
     // alone: `nonce-…` and `/orders/…` have a word in front.
-    ["+/_-", "+/", ""].iter().find_map(|marks| {
+    for marks in ["+/_-", "+/", ""] {
         let (gone, came) = (widened(old, gone, marks)?, widened(new, came, marks)?);
-        random(&old[gone.clone()], &new[came.clone()]).then_some((gone, came))
-    })
+        // Its parts would look random.
+        if is_written_text(&old[gone.clone()]) && is_written_text(&new[came.clone()]) {
+            return None;
+        }
+        if random(&old[gone.clone()], &new[came.clone()]) {
+            return Some((gone, came));
+        }
+    }
+    None
 }
 
 /// What a Base64 or a `-` parts a value into.
-fn tokens(value: &str) -> impl Iterator<Item = &str> {
+fn tokens(value: &str) -> impl DoubleEndedIterator<Item = &str> {
     value
         .split(['+', '/', '_', '-'])
         .filter(|part| !part.is_empty())
 }
 
-/// Whether two values are random, with nothing that both have.
+/// Whether a part is a number or a word.
+fn plain(token: &str) -> bool {
+    token.bytes().all(|byte| byte.is_ascii_digit())
+        || token.len() >= 3
+            && token.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && (token[1..] == token[1..].to_ascii_lowercase()
+                || token == token.to_ascii_uppercase())
+}
+
+/// Whether two values are random and not made alike: `7-3f9a…` and `8-a1b2…`
+/// have a number in one place, and two ids made one after the other are the same
+/// for the most part.
 fn random(old: &str, new: &str) -> bool {
     let kept = || {
         tokens(old)
             .filter(|token| token.len() >= 3)
             .any(|token| tokens(new).any(|other| other == token))
     };
-    is_random(old) && is_random(new) && !kept()
+    let plain_in_both = || {
+        let ends = tokens(old).rev().zip(tokens(new).rev());
+        let mut pairs = tokens(old).zip(tokens(new)).chain(ends);
+        pairs.any(|(old, new)| plain(old) && plain(new))
+    };
+    let same = || {
+        let same = |pair: &(u8, u8)| pair.0 == pair.1;
+        let front = old.bytes().zip(new.bytes()).take_while(same).count();
+        let (old, new) = (&old.as_bytes()[front..], &new.as_bytes()[front..]);
+        let ends = old.iter().copied().rev().zip(new.iter().copied().rev());
+        let shorter = old.len().min(new.len()) + front;
+        (front + ends.take_while(same).count()) * 2 > shorter
+    };
+    is_random(old) && is_random(new) && !kept() && !plain_in_both() && !same()
 }
 
 /// Whether a value is long and random: 20 letters and digits or more, mixed all
-/// through, with no word or number that stands by itself.
+/// through, with no long word or number that stands by itself.
 pub fn is_random(value: &str) -> bool {
-    let plain = |token: &str| {
-        let letters = token.bytes().all(|byte| byte.is_ascii_alphabetic());
-        token.bytes().all(|byte| byte.is_ascii_digit())
-            || token.len() >= 3
-                && letters
-                && (token[1..] == token[1..].to_ascii_lowercase()
-                    || token == token.to_ascii_uppercase())
+    let stands = |part: &str| {
+        let digits = part.as_bytes()[0].is_ascii_digit();
+        plain(part) && part.len() >= if digits { 3 } else { 5 }
     };
     let only = || value.bytes().filter(u8::is_ascii_alphanumeric);
-    let digits = only().map(|byte| byte.is_ascii_digit());
-    let switches = digits.clone().zip(digits.skip(1)).filter(|(a, b)| a != b);
-    value.is_ascii() && only().count() >= 20 && switches.count() >= 4 && !tokens(value).any(plain)
+    let count = only().count();
+    if !value.is_ascii() || count < 20 || tokens(value).any(stands) {
+        return false;
+    }
+    // In a name of words, as `iPhone15ProMax`, letters of one case stand together.
+    let mixed = only().any(|byte| byte.is_ascii_uppercase())
+        && only().any(|byte| byte.is_ascii_lowercase());
+    let switch = |(a, b): &(u8, u8)| {
+        let begins_word = a.is_ascii_uppercase() && b.is_ascii_lowercase();
+        a.is_ascii_digit() != b.is_ascii_digit()
+            || a.is_ascii_uppercase() != b.is_ascii_uppercase() && !begins_word
+    };
+    let switches = only().zip(only().skip(1)).filter(switch).count();
+    let through = if mixed {
+        switches * 4 > count
+    } else {
+        switches >= 4
+    };
+    through && !is_written_text(value)
+}
+
+/// Whether a value is the Base64 of a text, as the ids of GraphQL are: it says
+/// which object it is.
+fn is_written_text(value: &str) -> bool {
+    let standard = value.replace('-', "+").replace('_', "/");
+    // The last characters may stand for a part of a letter.
+    let Some(whole) = standard.get(..standard.len() / 4 * 4) else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(whole) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim_end_matches(char::REPLACEMENT_CHARACTER);
+    let written = |c: char| c != char::REPLACEMENT_CHARACTER && (!c.is_control() || c == '\n');
+    !text.is_empty() && text.chars().all(written)
 }
 
 #[cfg(test)]
@@ -1186,6 +1247,14 @@ mod tests {
                 "kX9v2Lq8Rw4TzB7nYc3M/hJ5dF1s+aP6gE0uI2oKQ==",
                 "Zt3Wm7Np1Vx5CyA9bRq2+4LsHd8G/f6JkU0eTiO3uXw==",
             ),
+            (
+                "SzdaLpYJElbZbUBEXdCuSDnMvVNxDOPj",
+                "Qt3zC+oyn+juniEo6PHuMswz3ikG/+2x",
+            ),
+            (
+                "CfDJ8kX9v2Lq8Rw4TzB7nYc3M5hJ5dF1s_aP6gE0uI2oKQ7mN4bV",
+                "CfDJ8kX9v2Lq8Rw4TzB7Zt3Wm7Np1Vx5CyA9bRq2-4LsHd8GfJk",
+            ),
         ];
         for (old, new) in noise {
             let (a, b) = (format!(r#"{{"a":"{old}"}}"#), format!(r#"{{"a":"{new}"}}"#));
@@ -1210,6 +1279,17 @@ mod tests {
                 "orderConfirmation1002Shipped",
                 "orderConfirmation1003Shipped",
             ),
+            // Base64 of a text, an id made just after another, a name.
+            (
+                "Z2lkOi8vc2hvcC9PcmRlci8xMDAyL2xpbmUvNw",
+                "Z2lkOi8vc2hvcC9PcmRlci8xMDAzL2xpbmUvNw",
+            ),
+            (
+                "eyLsnbTrpoQiOiLslajrpqzsiqQiLCJpZCI6MTAwMn0",
+                "eyLsnbTrpoQiOiLrsKUiLCJpZCI6MTAwM30",
+            ),
+            ("65a1b2c3d4e5f60718293a4b", "65a1b2c3d4e5f60718293a4c"),
+            ("iPhone15ProMax256GBBlack", "iPhone16ProMax512GBWhite"),
             ("alice", HEX[0]),
             (HEX[0], "0e5b8a6c-2f43-4c1e-9d7a-111111111111"),
             ("true", "false"),

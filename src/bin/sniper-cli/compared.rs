@@ -24,7 +24,7 @@ static SHOWN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&shown).expect("a valid pattern")
 });
 static WORD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:h1D2d3E4n5v6A7l8U9e|hidden_value_)(\d+)x").expect("a valid pattern")
+    Regex::new(r"h(\d+)D2d3E4n5v6A7l8U9e\d+x|hidden_value_(\d+)x").expect("a valid pattern")
 });
 
 impl Secrets {
@@ -37,8 +37,9 @@ impl Secrets {
             .filter(|(value, _)| is_random(value))
             .map(|(_, number)| number.to_string())
             .collect();
+        // With the number at both ends, or two of them would be nearly the same.
         let word = |shown: &Captures| match random.contains(&shown[1]) {
-            true => format!("h1D2d3E4n5v6A7l8U9e{}x", &shown[1]),
+            true => format!("h{0}D2d3E4n5v6A7l8U9e{0}x", &shown[1]),
             false => format!("hidden_value_{}x", &shown[1]),
         };
         SHOWN.replace_all(text, word).into_owned()
@@ -93,7 +94,8 @@ impl Tools {
         }
         Ok(WORD
             .replace_all(&text, |word: &Captures| {
-                format!("{HIDDEN}: value {}]", &word[1])
+                let number = word.get(1).or(word.get(2));
+                format!("{HIDDEN}: value {}]", number.map_or("", |n| n.as_str()))
             })
             .into_owned())
     }
