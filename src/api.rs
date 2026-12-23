@@ -8932,10 +8932,8 @@ async fn message_agent(
         about,
     } = payload;
     state.agents.open(session_id).await;
-    match state.agents.message(session_id, text, about, last, place) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(why) => (StatusCode::CONFLICT, why).into_response(),
-    }
+    state.agents.message(session_id, text, about, last, place);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Debug, Deserialize)]

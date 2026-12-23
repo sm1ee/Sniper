@@ -59,7 +59,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
   document.createElement = (tag) => new Node(tag);
   const get = document.getElementById;
   get("agentPanel").className = "hidden";
-  get("agentLog").append(get("agentWorking"), get("agentNext"));
+  get("agentLog").append(get("agentWorking"), get("agentUnread"), get("agentNext"));
   Object.assign(app, {
     document, pointedAt: null, tabs: {},
     async request(url, options) {
@@ -271,86 +271,45 @@ test("a sequence the agent has just saved is read and then selected", async () =
   assert.deepEqual(calls, ["read", "q1", "q1", "read", "This sequence is deleted."]);
 });
 
-test("what is written while it works goes when it is done, and Stop gives it back", async () => {
+test("what is written while it works goes at once, and is dim until the agent comes to it", async () => {
   const f = fixture(), text = f.get("agentText");
-  const enter = (words) => { text.value = words; text.fire("keydown", { key: "Enter" }); };
-  f.say([]);
+  f.say([{ id: 1, kind: "you", text: "Look" }]);
   f.app.pointedAt = { key: "r1", label: "#12 GET /a", request: 12 };
   f.get("agentToggle").fire("click");
-  enter("And then");
-  enter("this");
-  assert.equal(text.value, "");
-  assert.equal(f.get("agentHeldLabel").textContent, "Next: And then\n\nthis");
-  f.say([], { working: false });
+  text.value = "And then this";
+  text.fire("keydown", { key: "Enter" });
   await settle();
-  assert.deepEqual(f.posts(), [["/api/agent/message", { session_id: "s1", text: "And then\n\nthis", about: { label: "#12 GET /a", request: 12 } }]]);
-  assert.ok(f.get("agentHeld").classList.contains("hidden"));
+  assert.deepEqual(f.posts(), [["/api/agent/message", { session_id: "s1", text: "And then this", about: { label: "#12 GET /a", request: 12 } }]]);
+  assert.equal(text.value, "");
 
-  f.say([]);
-  enter("No more");
+  const words = { text: "And then this", about: "#12 GET /a" };
+  f.say([{ id: 2, kind: "step", text: "Read GET /a" }], { unread: [words] });
+  assert.deepEqual(f.shown(), ["Look", "Read GET /a", "", "#12 GET /aAnd then this"]);
+  f.say([{ id: 3, kind: "you", ...words }]);
+  assert.deepEqual(f.shown(), ["Look", "Read GET /a", "#12 GET /aAnd then this", ""]);
   text.fire("keydown", { key: "Escape" });
   await settle();
   assert.deepEqual(f.posts().at(-1), ["/api/agent/stop", { session_id: "s1" }]);
-  assert.equal(text.value, "No more");
-  f.say([], { working: false });
-  await settle();
-  assert.equal(f.posts().length, 2);
 });
 
-test("a message that was held and refused is in its field again", async () => {
-  const f = fixture({ refuse: { "/api/agent/message": "The agent is still working." } }), text = f.get("agentText");
+test("the button is Send while something is typed, also as the agent works", async () => {
+  const f = fixture(), text = f.get("agentText"), send = f.get("agentSend");
   f.say([]);
-  text.value = "Hello";
-  text.fire("keydown", { key: "Enter" });
-  f.say([], { working: false });
+  assert.equal(send.title, "Stop");
+  text.value = "No, the other one";
+  text.fire("input");
+  assert.deepEqual([send.title, send.classList.contains("is-stop")], ["Send", false]);
+  f.get("agentForm").fire("submit");
   await settle();
-  assert.deepEqual([text.value, f.failures], ["Hello", ["The agent is still working."]]);
+  assert.deepEqual(f.posts(), [["/api/agent/message", { session_id: "s1", text: "No, the other one" }]]);
+  assert.equal(send.title, "Stop");
 });
 
-test("a new conversation starts without what was held for the old one", async () => {
-  const f = fixture(), text = f.get("agentText");
-  f.say([]);
-  text.value = "Now try it with the admin account";
-  text.fire("keydown", { key: "Enter" });
-  f.get("agentMore").fire("click");
-  f.menus.at(-1)[0].rows.find((row) => row.label === "New conversation").pick();
-  f.say([], { working: false });
-  await settle();
-  assert.deepEqual(f.posts(), [["/api/agent/new", { session_id: "s1" }]]);
-  assert.equal(text.value, "Now try it with the admin account");
-});
-
-test("a held message that is refused goes back to the session it was for", async () => {
-  const f = fixture({ refuse: { "/api/agent/message": "The agent is still working." } }), text = f.get("agentText");
-  f.say([]);
-  text.value = "Hello";
-  text.fire("keydown", { key: "Enter" });
-  f.say([], { working: false });
+test("what a session's agent did not come to is not shown in another", () => {
+  const f = fixture();
+  f.say([], { unread: [{ text: "And then this" }] });
   f.controller.show("s2");
-  await settle();
-  assert.equal(text.value, "");
-  f.controller.show("s1");
-  assert.equal(text.value, "Hello");
-});
-
-test("what was written for an agent goes when it is done, whichever session is on screen", async () => {
-  const f = fixture(), text = f.get("agentText");
-  f.say([]);
-  text.value = "Then the admin account";
-  text.fire("keydown", { key: "Enter" });
-  text.value = "A thought not sent";
-  f.controller.show("s2");
-  f.controller.rested(["s2"]);
-  await settle();
-  assert.deepEqual(f.posts(), [], "s1's agent works on");
-  f.controller.rested(["s1", "s2"]);
-  f.controller.rested(["s1", "s2"]);
-  await settle();
-  assert.deepEqual(f.posts(), [["/api/agent/message", { session_id: "s1", text: "Then the admin account" }]]);
-  assert.equal(text.value, "");
-  f.controller.show("s1");
-  assert.equal(text.value, "A thought not sent");
-  assert.ok(f.get("agentHeld").classList.contains("hidden"));
+  assert.equal(f.get("agentUnread").textContent, "");
 });
 
 test("Ask agent opens the panel beside what it is about", () => {
@@ -444,11 +403,11 @@ test("the request on screen goes with a message until it is taken off", async ()
 test("the button is a stop while it works, and what is typed stays with its session", async () => {
   const f = fixture(), text = f.get("agentText");
   f.say([], { working: true });
-  text.value = "Next";
   f.get("agentForm").fire("submit");
   await settle();
   assert.deepEqual(f.posts(), [["/api/agent/stop", { session_id: "s1" }]]);
   assert.equal(f.get("agentSend").title, "Stop");
+  text.value = "Next";
 
   f.controller.show("s2");
   assert.deepEqual([text.value, f.get("agentSend").title, f.controller.isWorking()], ["", "Send", false]);
@@ -651,7 +610,7 @@ test("subagents are switched where the program has them", async () => {
     await settle();
     return f.menus.at(-1).map(({ label, rows }) => [label, ...rows.map((row) => (row.on ? "✓ " : "") + row.label)]);
   };
-  const may = ["The agent may", "Look only", "✓ Ask before sending", "Send in Scope", "Ask before risky changes"];
+  const may = ["The agent may", "Look only", "✓ Ask before sending", "Send in Scope", "Ask before risky changes", "Never ask"];
   assert.deepEqual(await menu(), [may, ["Subagents", "✓ Off", "On"]]);
   f.menus.at(-1)[1].rows[1].pick();
   await settle();
@@ -662,6 +621,14 @@ test("subagents are switched where the program has them", async () => {
   assert.deepEqual(f.posts().at(-1), ["/api/agent/settings", { session_id: "s1", mode: "any" }]);
   f.say([], { choice: { agent: "codex" } });
   assert.deepEqual(await menu(), [may]);
+});
+
+test("the mode that never asks stands out", () => {
+  const f = fixture(), mode = f.get("agentMode");
+  f.say([]);
+  assert.ok(!mode.classList.contains("is-unasked"));
+  f.say([], { mode: "never" });
+  assert.deepEqual([mode.textContent, mode.classList.contains("is-unasked")], ["Never ask", true]);
 });
 
 test("every program the panel can name has a glyph", () => {

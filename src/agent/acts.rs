@@ -56,9 +56,9 @@ pub struct Act {
     /// Asks in "Send in Scope" too: a scan sends thousands of requests, and
     /// Recon can tell others the name of the target.
     pub always_asks: bool,
-    /// Asks in every mode: it moves traffic to another place, or deletes. What
-    /// the agent reads comes from the servers it tests, and could talk it into
-    /// either.
+    /// Asks in every mode but "Never ask": it moves traffic to another place,
+    /// or deletes. What the agent reads comes from the servers it tests, and
+    /// could talk it into either.
     pub risky: bool,
 }
 

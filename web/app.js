@@ -11818,9 +11818,6 @@ function applySessionActivity(entries) {
     if (!next.has(id)) state.sessionsFinished.delete(id);
   }
   state.sessionActivity = next;
-  if (typeof agentController !== "undefined") {
-    agentController?.rested([...next].filter(([, entry]) => !entry.running.includes("agent")).map(([id]) => id));
-  }
   // Another client can move the proxy listener. The rows follow without a
   // list read, and the window keeps the session it shows.
   for (const session of state.sessions) {
@@ -12304,10 +12301,10 @@ function bindAgentPanel() {
   const panel = document.getElementById("agentPanel");
   bindHorizontalWidthResizer(document.getElementById("agentResizer"), {
     sign: -1,
-    closes: { under: 300, toggle: agentController.toggle },
     getWidth: () => panel.getBoundingClientRect().width,
     setWidth: (width) => panel.style.setProperty("--agent-panel-width", `${clamp(Math.round(width), 300, 720)}px`),
     reset: () => panel.style.removeProperty("--agent-panel-width"),
+    closes: { under: 300, toggle: agentController.toggle },
   });
 }
 
@@ -29277,10 +29274,10 @@ function bindHorizontalWidthResizer(handle, { getWidth, setWidth, reset, sign = 
     if (persist) scheduleUiSettingsSave();
   });
   handle.addEventListener("mousedown", (event) => {
-    let closed = false;
     if (canStart && !canStart()) return;
     event.preventDefault();
     const startX = event.clientX, startWidth = getWidth();
+    let closed = false;
     startDragResize(handle, {
       axisClass: "pane-resizing-x",
       onMove: (moveEvent) => {
@@ -29395,10 +29392,10 @@ function bindSessionSidebarResizer(handle) {
   bindHorizontalWidthResizer(handle, {
     sign: 1,
     persist: true,
-    closes: { under: SESSION_SIDEBAR_MIN_WIDTH, toggle: toggleSessionSidebar },
     getWidth: () => els.sessionSidebar.getBoundingClientRect().width,
     setWidth: (width) => { state.sessionSidebarWidth = sanitizeSessionSidebarWidth(width); applySessionSidebarWidth(); },
     reset: () => { state.sessionSidebarWidth = null; applySessionSidebarWidth(); },
+    closes: { under: SESSION_SIDEBAR_MIN_WIDTH, toggle: toggleSessionSidebar },
   });
 }
 

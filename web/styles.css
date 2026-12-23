@@ -1513,6 +1513,10 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   color: var(--text);
 }
 
+.agent-quiet.is-unasked {
+  color: var(--toggle-warn);
+}
+
 .agent-panel button:focus-visible {
   outline: 2px solid var(--point-border);
   outline-offset: 1px;
@@ -1551,6 +1555,17 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   border-radius: 10px;
   background: var(--panel-soft);
   white-space: pre-wrap;
+}
+
+/* Written while it works, and not read yet. */
+.agent-unread {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-unread .agent-you {
+  opacity: 0.55;
 }
 
 .agent-about {

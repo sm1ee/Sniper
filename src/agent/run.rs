@@ -24,7 +24,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{About, Agents, AskState, Choice, Conversation, Kind, Mode, Step, What};
+use super::{About, Agents, AskState, Choice, Conversation, Kind, Mode, Step, Unread, What};
 use crate::platform::user_home_dir;
 
 /// What the agent is told before anything else. One line: a Windows batch
@@ -176,6 +176,7 @@ pub struct Place {
 /// What the person wrote, and what goes with it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Turn {
+    id: Uuid,
     text: String,
     model: Option<String>,
     effort: Option<String>,
@@ -458,6 +459,7 @@ impl Programs {
             .find(|row| Some(&row.id) == model.as_ref());
         let (own_effort, access) = own.map_or((None, None), |row| (row.effort, row.access));
         Turn {
+            id: Uuid::new_v4(),
             text,
             model,
             effort: effort.or(own_effort),
@@ -609,6 +611,8 @@ enum Heard {
     TextEnds,
     /// For the person, and not from the model.
     Note(String),
+    /// It has come to these messages.
+    Read(Vec<Uuid>),
     /// The end of a turn, and why it failed if it did.
     Done(Option<String>),
     /// The run cannot go on.
@@ -620,7 +624,8 @@ trait Dialect: Send + Sync {
     fn args(&self) -> Vec<String>;
     fn vars(&self) -> Vec<(&'static str, String)>;
     fn open(&mut self) -> Vec<Value>;
-    fn turn(&mut self, turn: Turn) -> Vec<Value>;
+    /// Takes a message, also while the program answers another.
+    fn turn(&mut self, turn: Turn) -> Vec<Heard>;
     fn interrupt(&mut self) -> Vec<Value>;
     fn hear(&mut self, line: &Value) -> Vec<Heard>;
     /// Asks the program for its models. Nothing once it is gone.
@@ -698,8 +703,11 @@ struct Claude {
     model: Option<String>,
     effort: Option<String>,
     fast: Option<bool>,
-    /// A message, held until the program has taken the model and level.
-    held: Option<(String, Value)>,
+    /// Messages, held until the program has taken the model and level.
+    held: Option<(String, Vec<Value>)>,
+    given: Vec<Uuid>,
+    /// Whether it says which message it has come to. An older one does not.
+    tells: bool,
     /// The message that is being written, and its text so far.
     message: String,
     text: String,
@@ -805,8 +813,9 @@ impl Dialect for Claude {
         Vec::new()
     }
 
-    fn turn(&mut self, turn: Turn) -> Vec<Value> {
+    fn turn(&mut self, turn: Turn) -> Vec<Heard> {
         self.answered = false;
+        self.given.push(turn.id);
         let mut lines = Vec::new();
         if turn.model != self.model {
             let model = turn.model.as_deref().unwrap_or("default");
@@ -828,15 +837,21 @@ impl Dialect for Claude {
         }
         let message = json!({
             "type": "user",
+            "uuid": turn.id,
+            // It is read as soon as the tool that runs is done.
+            "priority": "next",
             "message": { "role": "user", "content": turn.text },
         });
-        match lines.last() {
-            Some(last) => {
-                self.held = Some((text_of(last, "/request_id").to_string(), message));
+        match (lines.last(), &mut self.held) {
+            (Some(last), held) => {
+                let mut messages = held.take().map_or(Vec::new(), |(_, messages)| messages);
+                messages.push(message);
+                *held = Some((text_of(last, "/request_id").to_string(), messages));
             }
-            None => lines.push(message),
+            (None, Some((_, messages))) => messages.push(message),
+            (None, None) => lines.push(message),
         }
-        lines
+        lines.into_iter().map(Heard::Say).collect()
     }
 
     fn interrupt(&mut self) -> Vec<Value> {
@@ -855,8 +870,15 @@ impl Dialect for Claude {
                 }
                 let id = text_of(line, "/response/request_id");
                 match self.held.take_if(|(last, _)| last == id) {
-                    Some((_, message)) => vec![Heard::Say(message)],
+                    Some((_, messages)) => messages.into_iter().map(Heard::Say).collect(),
                     None => Vec::new(),
+                }
+            }
+            "command_lifecycle" => {
+                self.tells = true;
+                match text_of(line, "/command_uuid").parse() {
+                    Ok(id) if text_of(line, "/state") != "queued" => vec![Heard::Read(vec![id])],
+                    _ => Vec::new(),
                 }
             }
             // It asks nothing of this Sniper, but waits for an answer if it does.
@@ -944,13 +966,18 @@ impl Dialect for Claude {
                 ]
                 .into_iter()
                 .find(|why| !why.is_empty());
-                vec![Heard::Done(if failed {
+                let done = Heard::Done(if failed {
                     Some(why.unwrap_or("Claude Code gave no reason.").to_string())
                 } else if !self.answered && text_of(line, "/stop_reason") == "refusal" {
                     Some("The model declined this request.".to_string())
                 } else {
                     None
-                })]
+                });
+                let given = std::mem::take(&mut self.given);
+                match self.tells {
+                    true => vec![done],
+                    false => vec![Heard::Read(given), done],
+                }
             }
             _ => Vec::new(),
         }
@@ -969,8 +996,12 @@ struct Codex {
     requests: u64,
     /// Nothing until the program has made it.
     thread: Option<String>,
-    /// A turn that waits for the thread.
-    held: Option<Turn>,
+    /// Messages that wait for the thread, or for the turn to have a name.
+    held: VecDeque<Turn>,
+    /// Those it was asked to take into its turn, by the number of the request.
+    steers: HashMap<u64, Turn>,
+    /// Whether it answers, and the turn it does so in once that has a name.
+    busy: bool,
     turn: String,
     /// The speed named last, which the thread keeps.
     fast: Option<bool>,
@@ -1048,6 +1079,36 @@ impl Codex {
         json!({ "id": Self::THREAD + self.requests, "method": "turn/start", "params": params })
     }
 
+    /// Hands over the messages that wait: to the turn that runs, or the first
+    /// of them as a new one.
+    fn give(&mut self) -> Vec<Heard> {
+        let mut heard = Vec::new();
+        while self.thread.is_some() && !(self.busy && self.turn.is_empty()) {
+            let Some(turn) = self.held.pop_front() else {
+                break;
+            };
+            if !self.busy {
+                self.busy = true;
+                heard.push(Heard::Read(vec![turn.id]));
+                heard.push(Heard::Say(self.turn_start(turn)));
+                break;
+            }
+            self.requests += 1;
+            let id = Self::THREAD + self.requests;
+            heard.push(Heard::Say(json!({
+                "id": id,
+                "method": "turn/steer",
+                "params": {
+                    "threadId": self.thread,
+                    "expectedTurnId": self.turn,
+                    "input": [{ "type": "text", "text": turn.text }],
+                },
+            })));
+            self.steers.insert(id, turn);
+        }
+        heard
+    }
+
     fn initialize() -> Value {
         json!({
             "id": Self::INITIALIZE,
@@ -1098,12 +1159,9 @@ impl Dialect for Codex {
         vec![Self::initialize()]
     }
 
-    fn turn(&mut self, turn: Turn) -> Vec<Value> {
-        if self.thread.is_some() {
-            return vec![self.turn_start(turn)];
-        }
-        self.held = Some(turn);
-        Vec::new()
+    fn turn(&mut self, turn: Turn) -> Vec<Heard> {
+        self.held.push_back(turn);
+        self.give()
     }
 
     fn interrupt(&mut self) -> Vec<Value> {
@@ -1132,7 +1190,7 @@ impl Dialect for Codex {
                 }
                 "turn/started" => {
                     self.turn = text_of(line, "/params/turn/id").to_string();
-                    Vec::new()
+                    self.give()
                 }
                 "turn/completed" => {
                     let turn = &line["params"]["turn"];
@@ -1141,7 +1199,11 @@ impl Dialect for Codex {
                         "" => "Codex gave no reason.",
                         why => why,
                     };
-                    vec![Heard::Done(failed.then(|| why.to_string()))]
+                    self.busy = false;
+                    self.turn.clear();
+                    let mut heard = vec![Heard::Done(failed.then(|| why.to_string()))];
+                    heard.extend(self.give());
+                    heard
                 }
                 _ => Vec::new(),
             };
@@ -1151,8 +1213,20 @@ impl Dialect for Codex {
             let error = json!({ "code": -32601, "message": "Not supported" });
             return vec![Heard::Say(json!({ "id": id, "error": error }))];
         }
+        let steer = id.as_u64().and_then(|id| self.steers.remove(&id));
         if let Some(error) = line.get("error").filter(|error| !error.is_null()) {
-            return vec![Heard::Broken(text_of(error, "/message").to_string())];
+            let Some(turn) = steer else {
+                return vec![Heard::Broken(text_of(error, "/message").to_string())];
+            };
+            // The turn was over, or takes nothing. It is the next one then.
+            self.held.push_back(turn);
+            return match self.busy {
+                true => Vec::new(),
+                false => self.give(),
+            };
+        }
+        if let Some(turn) = steer {
+            return vec![Heard::Read(vec![turn.id])];
         }
         match id.as_u64() {
             Some(Self::INITIALIZE) => vec![
@@ -1168,16 +1242,13 @@ impl Dialect for Codex {
             }
             Some(Self::THREAD) => {
                 self.thread = Some(text_of(line, "/result/thread/id").to_string());
-                let held = self.held.take();
-                held.map(|turn| Heard::Say(self.turn_start(turn)))
-                    .into_iter()
-                    .collect()
+                self.give()
             }
             _ => {
                 if let Some(turn) = line.pointer("/result/turn/id").and_then(Value::as_str) {
                     self.turn = turn.to_string();
                 }
-                Vec::new()
+                self.give()
             }
         }
     }
@@ -1200,13 +1271,20 @@ struct Acp {
     session: Option<String>,
     /// What can be set, with the values that are set now.
     options: Value,
-    /// A message, and what is still to be set before it goes.
-    held: Option<(String, VecDeque<(&'static str, String)>)>,
-    /// The number of the message that is answered now.
+    held: Option<Held>,
+    /// The number of the last message that went, and whether it is answered now.
     prompt: u64,
+    busy: bool,
     /// The message that is being written, and its text so far.
     message: String,
     text: String,
+}
+
+/// What the person wrote, and what is still to be set before it goes.
+struct Held {
+    ids: Vec<Uuid>,
+    text: String,
+    settings: VecDeque<(&'static str, String)>,
 }
 
 impl Drop for Acp {
@@ -1235,6 +1313,7 @@ impl Acp {
             options: Value::Null,
             held: None,
             prompt: 0,
+            busy: false,
             message: String::new(),
             text: String::new(),
         }
@@ -1288,18 +1367,25 @@ impl Acp {
 
     /// The message that is held, or what has to be set before it. One at a
     /// time: which levels there are depends on the model.
-    fn next(&mut self) -> Option<Value> {
-        self.session.as_ref()?;
-        while let Some((category, value)) = self.held.as_mut()?.1.pop_front() {
+    fn next(&mut self) -> Vec<Heard> {
+        if self.session.is_none() {
+            return Vec::new();
+        }
+        while let Some((category, value)) =
+            self.held.as_mut().and_then(|it| it.settings.pop_front())
+        {
             if let Some(line) = self.set(category, &value) {
-                return Some(line);
+                return vec![Heard::Say(line)];
             }
         }
-        let (text, _) = self.held.take()?;
-        let params = json!({ "prompt": [{ "type": "text", "text": text }] });
+        let Some(held) = self.held.take() else {
+            return Vec::new();
+        };
+        let params = json!({ "prompt": [{ "type": "text", "text": held.text }] });
         let line = self.next_request("session/prompt", params);
         self.prompt = self.requests;
-        Some(line)
+        self.busy = true;
+        vec![Heard::TextEnds, Heard::Read(held.ids), Heard::Say(line)]
     }
 
     fn update(&mut self, update: &Value) -> Vec<Heard> {
@@ -1416,11 +1502,12 @@ impl Dialect for Acp {
         vec![Self::request(Self::INITIALIZE, "initialize", params)]
     }
 
-    fn turn(&mut self, turn: Turn) -> Vec<Value> {
+    fn turn(&mut self, turn: Turn) -> Vec<Heard> {
         let settings = [(Self::MODEL, turn.model), (Self::EFFORT, turn.effort)];
         let settings = settings
             .into_iter()
-            .filter_map(|(category, value)| Some((category, value?)));
+            .filter_map(|(category, value)| Some((category, value?)))
+            .collect();
         // Both programs take a message that starts with a slash for a command
         // of their own.
         let text = format!("The person writes:\n\n{}", turn.text);
@@ -1428,8 +1515,23 @@ impl Dialect for Acp {
             Kind::Omp => without_mentions(&text),
             _ => text,
         };
-        self.held = Some((text, settings.collect()));
-        self.next().into_iter().collect()
+        if let Some(held) = &mut self.held {
+            held.ids.push(turn.id);
+            held.text += &format!("\n\n{text}");
+            held.settings = settings;
+            return Vec::new();
+        }
+        self.held = Some(Held {
+            ids: vec![turn.id],
+            text,
+            settings,
+        });
+        // The protocol has no way into a turn that runs, so that one ends. The
+        // program still knows what it did.
+        match self.busy {
+            true => self.interrupt().into_iter().map(Heard::Say).collect(),
+            false => self.next(),
+        }
     }
 
     fn interrupt(&mut self) -> Vec<Value> {
@@ -1460,6 +1562,12 @@ impl Dialect for Acp {
         }
         let id = id.as_u64().unwrap_or_default();
         let result = &line["result"];
+        if id == self.prompt {
+            self.busy = false;
+            if self.held.is_some() {
+                return self.next();
+            }
+        }
         if let Some(error) = line.get("error").filter(|error| !error.is_null()) {
             let why = text_of(error, "/message").to_string();
             return vec![match id == self.prompt {
@@ -1482,7 +1590,7 @@ impl Dialect for Acp {
         if result["configOptions"].is_array() {
             self.options = result["configOptions"].clone();
         }
-        self.next().map(Heard::Say).into_iter().collect()
+        self.next()
     }
 
     fn list<'a>(&'a mut self, talk: &'a mut Talk) -> BoxFuture<'a, Option<List>> {
@@ -1814,8 +1922,8 @@ impl Agents {
         choice
     }
 
-    /// Gives the agent what the person wrote. `last` is the choice of a
-    /// conversation that has none yet. The error is for the person.
+    /// Gives the agent what the person wrote, also while it works: it reads
+    /// that next. `last` is the choice of a conversation that has none yet.
     pub fn message(
         self: &Arc<Self>,
         session: Uuid,
@@ -1823,16 +1931,14 @@ impl Agents {
         about: Option<About>,
         last: Choice,
         place: Place,
-    ) -> Result<(), String> {
+    ) {
         let start = self.change(|sessions, revision| {
             let conversation = sessions
                 .entry(session)
                 .or_insert_with(|| Conversation::new(Mode::default(), revision));
-            if conversation.working {
-                return Err("The agent is still working.".to_string());
-            }
             let choice = conversation.choice.get_or_insert(last).clone();
-            let recap = conversation.recap();
+            // The agent would come to this only once they are answered.
+            conversation.skip_cards(revision);
             let mut said = text.clone();
             if let Some(about) = &about {
                 said += &format!(
@@ -1840,33 +1946,36 @@ impl Agents {
                     about.what()
                 );
             }
-            conversation.push(
-                What::You {
-                    text,
-                    about: about.map(|about| about.label),
-                },
-                revision,
-            );
             let mut turn = self.programs.turn(&choice, said);
+            let id = turn.id;
+            let unread = Unread {
+                id,
+                text,
+                about: about.map(|about| about.label),
+            };
             let run = conversation.run.as_ref();
             let helpers = choice.agent.has_helpers() && choice.helpers == Some(true);
-            conversation.asked_at = std::time::Instant::now();
             if let Some(run) = run.filter(|run| run.kind == choice.agent && run.helpers == helpers)
             {
                 match run.messages.send(turn) {
                     Ok(()) => {
-                        conversation.working = true;
+                        conversation.unread.push(unread);
+                        if !std::mem::replace(&mut conversation.working, true) {
+                            conversation.read(|it| it == id, revision);
+                        }
                         conversation.revision = revision;
-                        return Ok(None);
+                        return None;
                     }
                     Err(back) => turn = back.0,
                 }
             }
-            turn.text = recap + &turn.text;
             let (token, turns) = conversation.begin(choice.agent, helpers, revision);
+            turn.text = conversation.recap() + &turn.text;
+            conversation.unread.push(unread);
+            conversation.read(|_| true, revision);
             conversation.working = true;
-            Ok(Some((choice.agent, helpers, token, turn, turns)))
-        })?;
+            Some((choice.agent, helpers, token, turn, turns))
+        });
         if let Some((kind, helpers, token, first, turns)) = start {
             let bridge = Bridge {
                 place,
@@ -1877,7 +1986,6 @@ impl Agents {
             };
             tokio::spawn(run(self.clone(), kind, bridge, first, turns));
         }
-        Ok(())
     }
 
     /// For a Sniper that ends: waits until the runs that were stopped have had
@@ -1900,14 +2008,15 @@ impl Agents {
         })
     }
 
-    /// The end of a turn, and why it failed if it did.
-    fn finish(&self, token: &str, error: Option<String>) {
+    /// The end of a turn, and why it failed if it did. Whether the agent works
+    /// on, at what it has not come to yet.
+    fn finish(&self, token: &str, error: Option<String>) -> bool {
         self.change_run(token, |conversation, revision| {
-            conversation.working = false;
+            conversation.working = !conversation.unread.is_empty();
             conversation.revision = revision;
             if let Some(text) = error {
                 conversation.push(What::Error { text }, revision);
-                return;
+                return conversation.working;
             }
             let seconds = conversation.asked_at.elapsed().as_secs();
             let turn = conversation.items.iter_mut().rev();
@@ -1918,13 +2027,16 @@ impl Agents {
                     *took = Some(seconds);
                 }
             }
-        });
+            conversation.working
+        })
+        .unwrap_or(false)
     }
 
     /// The end of a run that cannot go on. One that was not working says
     /// nothing: the next message starts another.
     fn fail(&self, token: &str, error: String) {
         self.change_run(token, |conversation, revision| {
+            conversation.read(|_| true, revision);
             if conversation.working {
                 conversation.push(What::Error { text: error }, revision);
             }
@@ -1988,9 +2100,10 @@ async fn run(
             return agents.save().await;
         }
     };
-    for line in dialect.open().into_iter().chain(dialect.turn(first)) {
+    for line in dialect.open() {
         talk.say(line);
     }
+    let mut heard = dialect.turn(first);
     let mut writing = None;
     let mut working = true;
     // Whether a turn has gone well. A run whose first turn fails knows nothing
@@ -1998,35 +2111,11 @@ async fn run(
     let mut proved = false;
     let mut rests_at = Instant::now() + agents.programs.idle;
     'run: loop {
-        let line = tokio::select! {
-            turn = turns.recv() => {
-                let Some(turn) = turn else {
-                    for line in working.then(|| dialect.interrupt()).into_iter().flatten() {
-                        talk.say(line);
-                    }
-                    break;
-                };
-                working = true;
-                for line in dialect.turn(turn) {
-                    talk.say(line);
-                }
-                continue;
-            }
-            line = talk.hear() => line,
-            _ = tokio::time::sleep_until(rests_at), if !working => {
-                if agents.rest(&token) {
-                    break;
-                }
-                rests_at = Instant::now() + agents.programs.idle;
-                continue;
-            }
-        };
-        let Some(line) = line else {
-            let why = talk.last_words(kind.name()).await;
-            agents.fail(&token, why);
-            break;
-        };
-        for heard in dialect.hear(&line) {
+        for heard in std::mem::take(&mut heard) {
+            let heard = match heard {
+                Heard::Done(Some(error)) if !proved => Heard::Broken(error),
+                heard => heard,
+            };
             match heard {
                 Heard::Say(line) => talk.say(line),
                 Heard::Text(text) => writing = agents.write(&token, writing, text),
@@ -2038,22 +2127,48 @@ async fn run(
                         ..Step::default()
                     },
                 ),
-                Heard::Done(None) => {
-                    (working, proved, writing) = (false, true, None);
-                    agents.finish(&token, None);
+                Heard::Read(ids) => {
+                    agents.change_run(&token, |conversation, revision| {
+                        conversation.read(|id| ids.contains(&id), revision);
+                    });
+                }
+                Heard::Done(error) => {
+                    (proved, writing) = (true, None);
+                    working = agents.finish(&token, error);
                     agents.save().await;
                 }
-                Heard::Done(Some(error)) if proved => {
-                    (working, writing) = (false, None);
-                    agents.finish(&token, Some(error));
-                    agents.save().await;
-                }
-                Heard::Done(Some(error)) | Heard::Broken(error) => {
+                Heard::Broken(error) => {
                     agents.fail(&token, error);
                     break 'run;
                 }
             }
             rests_at = Instant::now() + agents.programs.idle;
+        }
+        tokio::select! {
+            turn = turns.recv() => {
+                let Some(turn) = turn else {
+                    for line in working.then(|| dialect.interrupt()).into_iter().flatten() {
+                        talk.say(line);
+                    }
+                    break;
+                };
+                working = true;
+                heard = dialect.turn(turn);
+            }
+            line = talk.hear() => {
+                let Some(line) = line else {
+                    let why = talk.last_words(kind.name()).await;
+                    agents.fail(&token, why);
+                    break;
+                };
+                heard = dialect.hear(&line);
+            }
+            _ = tokio::time::sleep_until(rests_at), if !working => {
+                if agents.rest(&token) {
+                    break;
+                }
+                rests_at = Instant::now() + agents.programs.idle;
+            }
         }
     }
     agents.save().await;
@@ -2121,7 +2236,7 @@ mod tests {
             self.agents = Self::agents(&self.dir, IDLE);
         }
 
-        fn write(&self, kind: Kind, text: &str) -> Result<(), String> {
+        fn write(&self, kind: Kind, text: &str) {
             let last = choice(kind, None, None);
             let place = Place {
                 api: "127.0.0.1:1".to_string(),
@@ -2129,7 +2244,7 @@ mod tests {
                 folder: self.dir.join("folder"),
             };
             self.agents
-                .message(self.session, text.to_string(), None, last, place)
+                .message(self.session, text.to_string(), None, last, place);
         }
 
         fn choose(&self, kind: Kind, model: &str, effort: Option<&str>) -> Choice {
@@ -2249,10 +2364,9 @@ mod tests {
             (Kind::Opencode, "toy/old max"),
         ] {
             let it = Fixture::new();
-            it.write(kind, "Hello").unwrap();
-            assert!(it.write(kind, "Now").unwrap_err().contains("still working"));
+            it.write(kind, "Hello");
             assert_eq!(it.answer().await, [you("Hello"), agent(own)]);
-            it.write(kind, "Again").unwrap();
+            it.write(kind, "Again");
             let items = it.answer().await;
             assert_eq!(items, [you("Hello"), agent(own), you("Again"), agent(own)]);
             assert_eq!(it.starts(), 1, "{kind:?} answers in one process");
@@ -2262,7 +2376,7 @@ mod tests {
     #[tokio::test]
     async fn a_program_starts_with_sniper_s_tools_only() {
         let it = Fixture::new();
-        it.write(Kind::Claude, "Hello").unwrap();
+        it.write(Kind::Claude, "Hello");
         it.answer().await;
         let start = it.log().remove(0);
         let args: Vec<&str> = start["args"]
@@ -2286,7 +2400,7 @@ mod tests {
         assert!(start["folder"].as_str().unwrap().ends_with("/folder"));
 
         let it = Fixture::new();
-        it.write(Kind::Codex, "Hello").unwrap();
+        it.write(Kind::Codex, "Hello");
         it.answer().await;
         let log = it.log();
         let thread = log.iter().find(|line| line["method"] == "thread/start");
@@ -2298,7 +2412,7 @@ mod tests {
 
         for kind in [Kind::Omp, Kind::Opencode] {
             let it = Fixture::new();
-            it.write(kind, "Hello").unwrap();
+            it.write(kind, "Hello");
             it.answer().await;
             let log = it.log();
             let args = log[0]["args"].as_array().unwrap().iter();
@@ -2335,7 +2449,7 @@ mod tests {
     async fn nothing_of_a_conversation_stays_with_a_program() {
         let it = Fixture::new();
         let kept = || std::fs::read_dir(it.dir.join(KEPT)).map_or(0, |entries| entries.count());
-        it.write(Kind::Omp, "Hello").unwrap();
+        it.write(Kind::Omp, "Hello");
         it.answer().await;
         assert_eq!(kept(), 1, "OMP writes it down");
         it.agents.stop_all();
@@ -2353,7 +2467,7 @@ mod tests {
         assert_eq!(kept(), 0);
 
         let it = Fixture::new();
-        it.write(Kind::Opencode, "wait").unwrap();
+        it.write(Kind::Opencode, "wait");
         it.until(|_, items| items.last() == Some(&agent("Working on it")))
             .await;
         it.agents.stop_all();
@@ -2377,10 +2491,9 @@ mod tests {
     async fn a_message_is_no_command_and_names_no_file() {
         for kind in [Kind::Omp, Kind::Opencode] {
             let it = Fixture::new();
-            it.write(kind, "/share this").unwrap();
+            it.write(kind, "/share this");
             it.answer().await;
-            it.write(kind, "see @/etc/hosts, \"@~/.ssh/key\" and me@example.com")
-                .unwrap();
+            it.write(kind, "see @/etc/hosts, \"@~/.ssh/key\" and me@example.com");
             it.answer().await;
             let log = it.log();
             let sent: Vec<&str> = log
@@ -2401,7 +2514,7 @@ mod tests {
         for kind in [Kind::Omp, Kind::Opencode] {
             let it = Fixture::new();
             let asked = std::time::Instant::now();
-            it.write(kind, "look").unwrap();
+            it.write(kind, "look");
             assert_eq!(
                 it.answer().await,
                 [you("look"), agent("Looking"), agent("toy/old max")]
@@ -2417,7 +2530,7 @@ mod tests {
                 matches!(took[..], [None, None, Some(took)] if took <= longest),
                 "{took:?} of {longest}"
             );
-            it.write(kind, "refuse").unwrap();
+            it.write(kind, "refuse");
             let items = it.answer().await;
             assert_eq!(
                 items.last(),
@@ -2430,7 +2543,7 @@ mod tests {
     async fn what_was_said_is_there_when_sniper_starts_again() {
         let mut it = Fixture::new();
         it.choose(Kind::Codex, "gpt-new", Some("high"));
-        it.write(Kind::Codex, "Hello").unwrap();
+        it.write(Kind::Codex, "Hello");
         let said = it.answer().await;
         it.agents.set_mode(it.session, Mode::Any);
         let before = it.agents.changes_since(it.session, 0).unwrap().1;
@@ -2445,7 +2558,7 @@ mod tests {
         assert_eq!(after.mode, Mode::Ask, "what it may do is asked again");
 
         // It goes on from there.
-        it.write(Kind::Codex, "And now?").unwrap();
+        it.write(Kind::Codex, "And now?");
         assert_eq!(it.answer().await.len(), 4);
         let told = it.log();
         let told = told.iter().rfind(|line| line["method"] == "turn/start");
@@ -2459,7 +2572,7 @@ mod tests {
         assert_eq!(it.now(), (false, Vec::new()));
         // A session that is gone gets no folder.
         std::fs::remove_dir_all(it.dir.join(it.session.to_string())).unwrap();
-        it.write(Kind::Codex, "Hello").unwrap();
+        it.write(Kind::Codex, "Hello");
         it.answer().await;
         it.start_again().await;
         assert!(!it.dir.join(it.session.to_string()).exists());
@@ -2468,7 +2581,7 @@ mod tests {
     #[tokio::test]
     async fn helpers_are_started_only_where_the_person_wants_them() {
         let it = Fixture::new();
-        it.write(Kind::Claude, "helper").unwrap();
+        it.write(Kind::Claude, "helper");
         let items = it.answer().await;
         assert!(
             matches!(&items[1..], [What::Error { text }] if text.contains("Agent")),
@@ -2478,7 +2591,7 @@ mod tests {
         let mut with = choice(Kind::Claude, None, None);
         with.helpers = Some(true);
         it.agents.choose(it.session, with.clone());
-        it.write(Kind::Claude, "helper").unwrap();
+        it.write(Kind::Claude, "helper");
         let items = it.answer().await;
         let note = What::Step(Step {
             text: "Helper: Look at the orders".to_string(),
@@ -2498,7 +2611,7 @@ mod tests {
         assert_eq!(helpers["helper"]["disallowedTools"], json!(["Agent"]));
 
         // A helper has no tool that is not Sniper's either.
-        it.write(Kind::Claude, "helper with a shell").unwrap();
+        it.write(Kind::Claude, "helper with a shell");
         let items = it.answer().await;
         assert!(
             matches!(items.last(), Some(What::Error { text }) if text.contains("Bash")),
@@ -2506,12 +2619,12 @@ mod tests {
         );
 
         // On and off start another process, which is told what was said.
-        it.write(Kind::Claude, "Hello").unwrap();
+        it.write(Kind::Claude, "Hello");
         it.answer().await;
         let starts = it.starts();
         with.helpers = Some(false);
         it.agents.choose(it.session, with.clone());
-        it.write(Kind::Claude, "Hello").unwrap();
+        it.write(Kind::Claude, "Hello");
         it.answer().await;
         assert_eq!(it.starts(), starts + 1);
         // No program but this one has them.
@@ -2529,7 +2642,7 @@ mod tests {
             (Kind::Opencode, "bash"),
         ] {
             let it = Fixture::new();
-            it.write(kind, "shell").unwrap();
+            it.write(kind, "shell");
             let items = it.answer().await;
             assert!(
                 matches!(&items[1..], [What::Error { text }] if text.contains(tool)),
@@ -2544,21 +2657,21 @@ mod tests {
     async fn an_error_is_shown_in_the_program_s_words() {
         for kind in Kind::ALL {
             let it = Fixture::new();
-            it.write(kind, "fail").unwrap();
+            it.write(kind, "fail");
             assert_eq!(it.answer().await[1..], [error("Not logged in")]);
             // Signed out then, and perhaps not now: the next one starts anew.
-            it.write(kind, "Hello").unwrap();
+            it.write(kind, "Hello");
             it.answer().await;
             assert_eq!(it.starts(), 2);
 
             // A run that has worked keeps what it knows.
-            it.write(kind, "fail").unwrap();
+            it.write(kind, "fail");
             it.answer().await;
-            it.write(kind, "Hello").unwrap();
+            it.write(kind, "Hello");
             it.answer().await;
             assert_eq!(it.starts(), 2);
 
-            it.write(kind, "die").unwrap();
+            it.write(kind, "die");
             let items = it.answer().await;
             assert_eq!(items.last(), Some(&error("Something broke.")));
         }
@@ -2568,7 +2681,7 @@ mod tests {
     async fn stop_ends_the_turn_and_lets_the_program_leave() {
         for kind in Kind::ALL {
             let it = Fixture::new();
-            it.write(kind, "wait").unwrap();
+            it.write(kind, "wait");
             it.until(|_, items| items.last() == Some(&agent("Working on it")))
                 .await;
             let started = Instant::now();
@@ -2586,7 +2699,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(1));
 
             // The next message starts a process that is told what was said.
-            it.write(kind, "Hello").unwrap();
+            it.write(kind, "Hello");
             it.answer().await;
             assert_eq!(it.starts(), 2);
             let log = it.log();
@@ -2604,9 +2717,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_is_written_meanwhile_is_read_at_once() {
+        for kind in Kind::ALL {
+            // In the turn, or right after one that ends as it is written.
+            for words in ["Hello", "after"] {
+                let it = Fixture::new();
+                it.write(kind, "wait");
+                it.until(|_, items| items.last() == Some(&agent("Working on it")))
+                    .await;
+                it.write(kind, words);
+                let unread = || {
+                    let now = it.agents.changes_since(it.session, 0).unwrap().1.unread;
+                    now.into_iter().map(|it| it.text).collect::<Vec<_>>()
+                };
+                assert_eq!(unread(), [words]);
+                assert_eq!(it.now().1, [you("wait"), agent("Working on it")]);
+                let items = it.answer().await;
+                assert_eq!(
+                    items[..3],
+                    [you("wait"), agent("Working on it"), you(words)],
+                    "{kind:?}"
+                );
+                assert!(
+                    matches!(&items[3..], [What::Agent { text, .. }] if text.ends_with("max") || text.ends_with("medium")),
+                    "{items:?}"
+                );
+                assert_eq!(unread(), [""; 0]);
+                assert_eq!(it.starts(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_that_does_not_say_what_it_read_is_not_waited_for() {
+        let it = Fixture::new();
+        std::fs::write(it.dir.join("silent"), "").unwrap();
+        it.write(Kind::Claude, "wait");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.write(Kind::Claude, "Hello");
+        let items = it.answer().await;
+        assert!(items.contains(&you("Hello")), "{items:?}");
+    }
+
+    #[tokio::test]
+    async fn another_program_takes_over_from_one_that_works() {
+        let it = Fixture::new();
+        it.write(Kind::Claude, "wait");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.choose(Kind::Codex, "gpt-new", Some("low"));
+        it.write(Kind::Codex, "Hello");
+        assert_eq!(
+            it.answer().await,
+            [
+                you("wait"),
+                agent("Working on it"),
+                you("Hello"),
+                agent("gpt-new low")
+            ]
+        );
+        it.logged(|line| line["request"]["subtype"] == "interrupt")
+            .await;
+        let log = it.log();
+        let told = log
+            .iter()
+            .find_map(|line| line.pointer("/params/input/0/text")?.as_str())
+            .unwrap();
+        assert!(told.contains("Person: wait"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn what_was_not_read_yet_stays_when_the_run_is_stopped() {
+        let it = Fixture::new();
+        it.write(Kind::Claude, "wait");
+        it.write(Kind::Claude, "Hello");
+        it.agents.stop(it.session);
+        assert_eq!(
+            it.now(),
+            (false, vec![you("wait"), you("Hello"), stopped()])
+        );
+    }
+
+    #[tokio::test]
     async fn a_run_that_was_stopped_first_starts_no_program() {
         let it = Fixture::new();
-        it.write(Kind::Claude, "Hello").unwrap();
+        it.write(Kind::Claude, "Hello");
         // The run looks for its program next, which can take a login shell.
         it.agents.stop(it.session);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2637,14 +2833,14 @@ mod tests {
     #[tokio::test]
     async fn an_idle_process_ends() {
         let it = Fixture::resting_after(Duration::from_millis(300));
-        it.write(Kind::Claude, "Hello").unwrap();
+        it.write(Kind::Claude, "Hello");
         it.answer().await;
         it.logged(|line| line == "left").await;
         assert!(it.agents.sessions()[&it.session].run.is_none());
         assert_eq!(it.now().1.len(), 2, "without a word");
 
         // One that works is not idle, however long it takes.
-        it.write(Kind::Claude, "wait").unwrap();
+        it.write(Kind::Claude, "wait");
         tokio::time::sleep(Duration::from_millis(900)).await;
         assert!(it.now().0);
         assert!(it.agents.sessions()[&it.session].run.is_some());
@@ -2655,40 +2851,40 @@ mod tests {
         let it = Fixture::new();
         it.list(Kind::Claude).await;
         let lists = it.starts();
-        it.write(Kind::Claude, "Hello").unwrap();
+        it.write(Kind::Claude, "Hello");
         it.answer().await;
         it.choose(Kind::Claude, "opus", Some("high"));
-        it.write(Kind::Claude, "Hello").unwrap();
+        it.write(Kind::Claude, "Hello");
         assert_eq!(it.answer().await.last(), Some(&agent("opus-5 high")));
         // This one has no levels.
         assert_eq!(
             it.choose(Kind::Claude, "haiku", Some("high")),
             choice(Kind::Claude, Some("haiku"), None)
         );
-        it.write(Kind::Claude, "Hello").unwrap();
+        it.write(Kind::Claude, "Hello");
         assert_eq!(it.answer().await.last(), Some(&agent("haiku-4 medium")));
         assert_eq!(it.starts(), lists + 1);
 
         // Another program is another process, and knows what was said.
         it.choose(Kind::Codex, "gpt-new", Some("high"));
-        it.write(Kind::Codex, "Hello").unwrap();
+        it.write(Kind::Codex, "Hello");
         assert_eq!(it.answer().await.last(), Some(&agent("gpt-new high")));
         it.choose(Kind::Codex, "gpt-old", Some("high"));
-        it.write(Kind::Codex, "Hello").unwrap();
+        it.write(Kind::Codex, "Hello");
         assert_eq!(it.answer().await.last(), Some(&agent("gpt-old max")));
         it.choose(Kind::Codex, "gpt-new", None);
-        it.write(Kind::Codex, "Hello").unwrap();
+        it.write(Kind::Codex, "Hello");
         assert_eq!(it.answer().await.last(), Some(&agent("gpt-new low")));
         // No choice is the person's own again, not the one of the turn before.
         it.agents
             .choose(it.session, choice(Kind::Codex, None, None));
-        it.write(Kind::Codex, "Hello").unwrap();
+        it.write(Kind::Codex, "Hello");
         assert_eq!(it.answer().await.last(), Some(&agent("gpt-old max")));
         assert_eq!(it.starts(), lists + 2);
 
         // A choice that is on no list is the program's to refuse.
         it.choose(Kind::Claude, "gone", None);
-        it.write(Kind::Claude, "Hello").unwrap();
+        it.write(Kind::Claude, "Hello");
         let items = it.answer().await;
         assert_eq!(items.last(), Some(&error("Model 'gone' not found")));
 
@@ -2704,12 +2900,12 @@ mod tests {
                 (None, None, "toy/old max"),
             ] {
                 it.agents.choose(it.session, choice(kind, model, effort));
-                it.write(kind, "Hello").unwrap();
+                it.write(kind, "Hello");
                 assert_eq!(it.answer().await.last(), Some(&agent(answered)));
             }
             assert_eq!(it.starts(), lists + 1);
             it.choose(kind, "gone", None);
-            it.write(kind, "Hello").unwrap();
+            it.write(kind, "Hello");
             let items = it.answer().await;
             assert_eq!(items.last(), Some(&error("Model 'gone' not found")));
         }
@@ -2734,7 +2930,7 @@ mod tests {
                 let mut wanted = choice(kind, Some(model), None);
                 wanted.fast = fast;
                 let kept = it.agents.choose(it.session, wanted).fast;
-                it.write(kind, "Hello").unwrap();
+                it.write(kind, "Hello");
                 match it.answer().await.pop() {
                     Some(What::Agent { text, .. }) => {
                         (kept, text.ends_with(" fast") || text.ends_with(" priority"))
@@ -2775,7 +2971,7 @@ mod tests {
             let fast = |id: &str| models.iter().find(|model| model.id == id).unwrap().fast;
             assert_eq!((fast(with), fast(without)), (Some(true), None));
             it.choose(kind, with, None);
-            it.write(kind, "Hello").unwrap();
+            it.write(kind, "Hello");
             let items = it.answer().await;
             let last = |items: &[What]| format!("{:?}", items.last());
             assert!(
@@ -2785,7 +2981,7 @@ mod tests {
             let mut standard = choice(kind, Some(with), None);
             standard.fast = Some(false);
             it.agents.choose(it.session, standard);
-            it.write(kind, "Hello").unwrap();
+            it.write(kind, "Hello");
             let items = it.answer().await;
             assert!(
                 !last(&items).contains(" fast") && !last(&items).contains(" priority"),
@@ -2823,7 +3019,7 @@ mod tests {
         let mut fast = choice(Kind::Claude, Some("opus"), None);
         fast.fast = Some(true);
         it.agents.choose(it.session, fast);
-        it.write(Kind::Claude, "Hello").unwrap();
+        it.write(Kind::Claude, "Hello");
         let items = it.answer().await;
         assert!(
             matches!(&items[1], What::Step(step)
@@ -2934,16 +3130,16 @@ mod tests {
         let marks: Vec<_> = codex.models.iter().map(|it| it.access.as_deref()).collect();
         assert_eq!(marks, [None, Some("daybreakBlue")]);
         assert_eq!(codex.model.as_deref(), Some("gpt-new"));
-        it.write(Kind::Codex, "Hello").unwrap();
+        it.write(Kind::Codex, "Hello");
         assert_eq!(it.answer().await.last(), Some(&agent("gpt-new low")));
         it.choose(Kind::Codex, "gpt-old", None);
-        it.write(Kind::Codex, "Hello").unwrap();
+        it.write(Kind::Codex, "Hello");
         assert_eq!(it.answer().await.last(), Some(&agent("gpt-old medium")));
 
         // A person without it.
         let other = Fixture::new();
         other.list(Kind::Codex).await;
-        other.write(Kind::Codex, "Hello").unwrap();
+        other.write(Kind::Codex, "Hello");
         assert_eq!(other.answer().await.last(), Some(&agent("gpt-old max")));
 
         let asked: Vec<Value> = [it.log(), other.log()]

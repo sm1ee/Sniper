@@ -22,9 +22,11 @@ Shift+Enter starts a new line. A line such as *Sent GET /orders/1002 200* opens
 that request in History, as does its number in an answer, such as **#12**, and
 *Changed Scope* opens Scope.
 
-What you write while the agent works goes when it is done. Esc in the field, or
-the square button, stops it. Under a finished answer is a button that copies it
-and the time it took.
+You can write while the agent works. It reads that at its next step, and the
+message is dim until then. OMP and OpenCode cannot take a message in between, so
+they stop what they are at and go on with yours. A card that waits is skipped.
+Esc in the field, or the square button, stops the agent. Under a finished answer
+is a button that copies it and the time it took.
 
 Agents work in several sessions at the same time. The list of sessions shows where
 one works, where one is done, and with a number where one waits for you.
@@ -79,6 +81,7 @@ another session. For those it tells you that you can, in the app.
 | **Ask before sending** (default) | Asks | Asks | Never |
 | **Send in Scope** | Sends | Asks | Never |
 | **Ask before risky changes** | Sends | Sends | Never |
+| **Never ask** | Sends | Sends | Never |
 
 A request that waits is a card with the address and the request. **Edit** opens
 its Replay tab, and **Send** sends what the tab holds then. **Don't ask again**
@@ -107,6 +110,9 @@ try to talk it into either.
 - Changing a saved sequence or a note, and closing a Replay tab
 - Which session the proxy records into
 - Auto scan, and a scan on urlscan.io, which others can see
+
+**Never ask** shows no card for these either. The agent can change Scope then, and
+so what it may send. Use it with targets you trust.
 
 ## What leaves your computer
 

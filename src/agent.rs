@@ -129,6 +129,8 @@ pub enum Mode {
     Scope,
     /// Everything but what is out of Scope and what is risky.
     Any,
+    /// Everything but what is out of Scope. It never asks.
+    Never,
 }
 
 /// Work that goes on by itself once it is started, by its id.
@@ -188,6 +190,7 @@ impl Changes {
             mode: Mode::default(),
             choice: None,
             working: false,
+            unread: Vec::new(),
             items: Vec::new(),
         }
     }
@@ -330,7 +333,20 @@ pub struct Changes {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub choice: Option<Choice>,
     pub working: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<Unread>,
     pub items: Vec<Item>,
+}
+
+/// What the person wrote while the agent worked, for as long as the agent has
+/// not come to it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Unread {
+    #[serde(skip)]
+    id: Uuid,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
 }
 
 /// The person's answer to a request that waits.
@@ -375,6 +391,7 @@ struct Conversation {
     working: bool,
     /// When the person wrote what it works on.
     asked_at: Instant,
+    unread: Vec<Unread>,
     items: Vec<Item>,
     /// The last change of anything but the items.
     revision: u64,
@@ -401,6 +418,7 @@ impl Conversation {
             choice: None,
             working: false,
             asked_at: Instant::now(),
+            unread: Vec::new(),
             items: Vec::new(),
             revision,
             saved: 0,
@@ -434,6 +452,25 @@ impl Conversation {
         }
     }
 
+    /// Puts what the agent has come to among what was said.
+    fn read(&mut self, is: impl Fn(Uuid) -> bool, revision: u64) {
+        let all = std::mem::take(&mut self.unread);
+        let (read, unread): (Vec<_>, _) = all.into_iter().partition(|it| is(it.id));
+        self.unread = unread;
+        for Unread { text, about, .. } in read {
+            self.push(What::You { text, about }, revision);
+            self.asked_at = Instant::now();
+            self.revision = revision;
+        }
+    }
+
+    fn skip_cards(&mut self, revision: u64) {
+        for waiting in std::mem::take(&mut self.waiting) {
+            self.settle(waiting.item, AskState::Skipped, revision);
+            let _ = waiting.answer.send(None);
+        }
+    }
+
     fn decide(&self, request: &Outgoing, scope: &(Vec<String>, Vec<String>)) -> Decision {
         match (self.mode, request.reach(scope)) {
             (Mode::Look, _) => Decision::Refuse(
@@ -442,7 +479,7 @@ impl Conversation {
                     .to_string(),
             ),
             (_, Reach::Outside) => Decision::Refuse(request.out_of_scope()),
-            (Mode::Scope, Reach::Inside) | (Mode::Any, _) => Decision::Send,
+            (Mode::Scope, Reach::Inside) | (Mode::Any | Mode::Never, _) => Decision::Send,
             _ if matches!(request.method.as_str(), "GET" | "HEAD")
                 && request.hosts.iter().all(|host| self.no_ask.contains(host)) =>
             {
@@ -471,6 +508,7 @@ impl Conversation {
         let inside = !going.is_empty() && reaches(Reach::Unset).is_none();
         if self.mode == Mode::Scope && inside && !act.always_asks
             || self.mode == Mode::Any && !act.risky
+            || self.mode == Mode::Never
         {
             return Decision::Send;
         }
@@ -501,8 +539,10 @@ impl Conversation {
         (token, receiver)
     }
 
-    /// Ends the run: its process, its token and the requests that wait.
+    /// Ends the run: its process, its token and the requests that wait. What
+    /// it did not come to is what the next one is told.
     fn stop(&mut self, revision: u64) {
+        self.read(|_| true, revision);
         self.run = None;
         self.grants.clear();
         self.working = false;
@@ -602,6 +642,7 @@ impl Agents {
                 mode: conversation.mode,
                 choice: conversation.choice.clone(),
                 working: conversation.working,
+                unread: conversation.unread.clone(),
                 items,
             },
         ))
@@ -636,10 +677,7 @@ impl Agents {
             conversation.revision = revision;
             // The card would offer what the send then refuses.
             if mode == Mode::Look {
-                for waiting in std::mem::take(&mut conversation.waiting) {
-                    conversation.settle(waiting.item, AskState::Skipped, revision);
-                    let _ = waiting.answer.send(None);
-                }
+                conversation.skip_cards(revision);
             }
         })
     }
@@ -885,6 +923,7 @@ impl Agents {
     pub fn stop(&self, session: Uuid) {
         self.change(|sessions, revision| {
             if let Some(conversation) = sessions.get_mut(&session) {
+                conversation.read(|_| true, revision);
                 if conversation.working {
                     let stopped = Step {
                         text: "Stopped".to_string(),
@@ -1053,6 +1092,8 @@ mod tests {
             (Mode::Any, &unset, "shop.example.com", "send"),
             (Mode::Any, &set, "other.example.com", "refuse"),
             (Mode::Any, &excluded, "shop.example.com", "refuse"),
+            (Mode::Never, &unset, "shop.example.com", "send"),
+            (Mode::Never, &set, "other.example.com", "refuse"),
         ];
         for (mode, scope, host, expected) in table {
             let conversation = Conversation::new(mode, 0);
@@ -1099,7 +1140,7 @@ mod tests {
             (Mode::Ask, &set, act(shop), "ask"),
             (Mode::Ask, &set, act(both), "refuse"),
             (Mode::Ask, &set, Act::default(), "send"),
-            // A change that sends nothing is the person's in every mode.
+            // A change that sends nothing is the person's.
             (Mode::Scope, &set, act(&[]), "ask"),
             (Mode::Scope, &set, act(shop), "send"),
             (Mode::Scope, &unset, act(shop), "ask"),
@@ -1109,7 +1150,9 @@ mod tests {
             (Mode::Any, &unset, act(shop), "send"),
             (Mode::Any, &set, act(both), "refuse"),
             (Mode::Any, &set, scan, "send"),
-            (Mode::Any, &unset, risky, "ask"),
+            (Mode::Any, &unset, risky.clone(), "ask"),
+            (Mode::Never, &unset, risky, "send"),
+            (Mode::Never, &set, act(both), "refuse"),
         ] {
             let conversation = Conversation::new(mode, 0);
             let decision = match conversation.decide_act(&act, scope) {

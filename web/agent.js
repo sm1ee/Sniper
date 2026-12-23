@@ -1,6 +1,6 @@
 (function (root) {
   "use strict";
-  const MODES = [["look", "Look only"], ["ask", "Ask before sending"], ["scope", "Send in Scope"], ["any", "Ask before risky changes"]];
+  const MODES = [["look", "Look only"], ["ask", "Ask before sending"], ["scope", "Send in Scope"], ["any", "Ask before risky changes"], ["never", "Never ask"]];
   const EFFORTS = { xhigh: "Extra high" };
   // Offered after a turn that sent something.
   const NEXT = ["Write up as finding", "Check other endpoints"];
@@ -92,9 +92,8 @@
     const panel = $("agentPanel"), toggle = $("agentToggle"), log = $("agentLog"), text = $("agentText");
     const working = $("agentWorking"), next = $("agentNext"), about = $("agentAbout");
     const items = new Map(), drafts = new Map();
-    // What was written while it worked, by session. It goes when the agent is done.
-    // shortcut: only while this window is open; the server would have to hold it to do better.
-    const held = new Map();
+    // What the person wrote and the agent has not come to.
+    let unread = [];
     let session = null, conversation = null, mode = "ask", choice = null, busy = false;
     let agents = [], last = null, reading = Promise.resolve();
     let pointed = null, leftOut = null, sending = false;
@@ -227,6 +226,8 @@
       code: (text) => make("div", "agent-code", [make("pre", "", text), copyButton(text)]),
     };
 
+    const written = ({ about, text }) => [...(about ? [make("span", "agent-about", about)] : []), make("span", "", text)];
+
     function draw(entry) {
       const { item, node } = entry;
       if (["ask", "allow"].includes(item.kind)) return drawCard(entry);
@@ -236,8 +237,17 @@
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
         node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
       } else {
-        node.replaceChildren(...(item.about ? [make("span", "agent-about", item.about)] : []), make("span", "", item.text));
+        node.replaceChildren(...written(item));
       }
+    }
+
+    function drawUnread(now = []) {
+      const more = now.length > unread.length;
+      unread = now;
+      const nodes = now.map((words) => make("div", "agent-you", written(words)));
+      $("agentUnread").replaceChildren(...nodes);
+      $("agentUnread").classList.toggle("hidden", !now.length);
+      if (more) app.slideIn(nodes[nodes.length - 1], "0, 8px");
     }
 
     function goTo(step) {
@@ -266,23 +276,29 @@
       $("agentMore").classList.toggle("hidden", !items.size);
       log.setAttribute("aria-busy", String(busy));
       $("agentMode").textContent = MODES.find(([key]) => key === mode)[1];
-      const send = $("agentSend");
-      send.classList.toggle("is-stop", busy);
-      send.title = busy ? "Stop" : "Send";
-      send.setAttribute("aria-label", send.title);
+      $("agentMode").classList.toggle("is-unasked", mode === "never");
+      drawSend();
       toggle.classList.toggle("is-waiting", waiting && !isOpen());
       toggle.title = waiting && !isOpen() ? "Agent: waiting for you" : "Agent";
       toggle.setAttribute("aria-label", toggle.title);
       toggle.setAttribute("aria-expanded", String(isOpen()));
-      const words = held.get(session)?.words;
-      $("agentHeld").classList.toggle("hidden", !words);
-      $("agentHeldLabel").textContent = words ? "Next: " + words : "";
       renderChoice();
+    }
+
+    // What is typed goes to it while it works too. With nothing typed the
+    // button stops it.
+    const stops = () => busy && !text.value.trim();
+    function drawSend() {
+      const send = $("agentSend");
+      send.classList.toggle("is-stop", stops());
+      send.title = stops() ? "Stop" : "Send";
+      send.setAttribute("aria-label", send.title);
     }
 
     function clear() {
       for (const { node } of items.values()) node.remove();
       items.clear();
+      drawUnread();
     }
 
     // What the event stream brings: all of a conversation first, then what changed.
@@ -298,11 +314,14 @@
           entry = { node: make("div") };
           items.set(item.id, entry);
           log.insertBefore(entry.node, working);
-          if (live) app.slideIn(entry.node, "0, 8px");
+          // What the agent has come to only moves up.
+          const moved = item.kind === "you" && unread.some((words) => words.text === item.text);
+          if (live && !moved) app.slideIn(entry.node, "0, 8px");
         }
         entry.item = item;
         draw(entry);
       }
+      drawUnread(changes.unread);
       render();
       if (follow) toEnd();
       // Only what it does now: what it did before moves nothing.
@@ -310,7 +329,6 @@
         if (step.show) goTo(step);
         else if (step.screen) app.changed(step.screen);
       }
-      if (!busy) sendHeld();
     }
     const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < 48;
     const toEnd = () => { log.scrollTop = log.scrollHeight; };
@@ -427,54 +445,16 @@
       text.style.height = "auto";
       text.style.height = Math.min(text.scrollHeight, 160) + "px";
       if (follow) toEnd();
+      drawSend();
     }
 
-    // What was written while the agent worked, one message whatever number of
-    // times Enter was pressed.
-    function hold(words) {
-      const before = held.get(session);
-      held.set(session, { words: before ? before.words + "\n\n" + words : words, at: pointed || before?.at });
-      text.value = "";
-      fit();
-      render();
-    }
-
-    function sendHeld(owner = session) {
-      const { words, at } = held.get(owner) || {};
-      if (!words || sending) return;
-      held.delete(owner);
-      render();
-      say(words, at, owner).then((sent) => {
-        if (sent) return;
-        if (owner === session) takeBack(words);
-        else drafts.set(owner, [words, drafts.get(owner)].filter(Boolean).join("\n\n"));
-      });
-    }
-
-    // Back into the field, before what is there.
-    function takeBack(words = held.get(session)?.words) {
-      if (!words) return;
-      held.delete(session);
-      text.value = [words, text.value].filter(Boolean).join("\n\n");
-      fit();
-      render();
-    }
-
-    // The person wants it to do nothing more, so what is held does not go either.
-    function stop() {
-      takeBack();
-      tell("stop");
-    }
-
-    // Whether the agent has it.
-    async function say(words, at = pointed, owner = session) {
-      if (!words.trim() || sending || !owner) return false;
-      if (busy && owner === session) { hold(words); return true; }
-      let sent = false;
+    async function say(words) {
+      const at = pointed, owner = session;
+      if (!words.trim() || sending || !owner) return;
       sending = true;
       try {
         // The agent reads the tab as it was saved.
-        if (at?.tab && owner === session) await app.save();
+        if (at?.tab) await app.save();
         await post(owner, "message", {
           text: words,
           about: at ? { label: at.label, request: at.request, tab: at.tab } : undefined,
@@ -483,12 +463,10 @@
           if (text.value === words) { text.value = ""; fit(); }
           toEnd();
         } else if (drafts.get(owner) === words) drafts.delete(owner);
-        sent = true;
       } catch (error) {
         app.fail(error);
       }
       sending = false;
-      return sent;
     }
 
     function open(shown) {
@@ -515,7 +493,7 @@
       });
       return [may, { label: "Subagents", rows: [row("Off", false), row("On", true)] }];
     }
-    const moreMenu = () => [{ rows: [{ label: "New conversation", pick: () => { takeBack(); tell("new"); } }] }];
+    const moreMenu = () => [{ rows: [{ label: "New conversation", pick: () => tell("new") }] }];
     for (const [id, sections] of [["agentMode", modeMenu], ["agentMore", moreMenu], ["agentEffort", effortMenu]]) {
       $(id).addEventListener("click", (event) => {
         // The document closes a menu on any click that reaches it.
@@ -540,20 +518,15 @@
     $("agentSend").addEventListener("click", (event) => { if (event.detail > 1) event.preventDefault(); });
     $("agentForm").addEventListener("submit", (event) => {
       event.preventDefault();
-      if (busy) stop();
+      if (stops()) tell("stop");
       else say(text.value);
-      toggle: () => open(!isOpen()),
-    });
-    $("agentHeldRemove").addEventListener("click", () => {
-      takeBack();
-      text.focus();
     });
     text.addEventListener("input", fit);
     text.addEventListener("keydown", (event) => {
       // An Enter that ends a composition belongs to it, and WebKit reports it
       // after the composition is over, as key code 229.
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape" && busy) stop();
+      if (event.key === "Escape" && busy) tell("stop");
       if (event.key !== "Enter" || event.shiftKey) return;
       event.preventDefault();
       say(text.value);
@@ -569,11 +542,8 @@
       apply,
       show,
       start: () => read().catch(() => {}),
+      toggle: () => open(!isOpen()),
       isWorking: () => busy,
-      // The sessions whose agent is not at work. The one on screen says so itself.
-      rested(ids) {
-        for (const id of ids) if (id !== session) sendHeld(id);
-      },
       isThere: () => agents.length > 0,
       // Opens beside what is on screen, to be asked about it.
       ask() {
