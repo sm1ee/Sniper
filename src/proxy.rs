@@ -5007,7 +5007,7 @@ async fn forward_http_request(
         }
     };
     let response_rules = session.match_replace.snapshot().await;
-    if should_stream_upstream_response(session.as_ref(), &forwarded_request).await {
+    if !special_host::is_special_host(&forwarded_request.host) {
         return execute_streaming_http_exchange(
             state.clone(),
             session.clone(),
@@ -5051,11 +5051,22 @@ async fn forward_http_request(
         raw_request_headers,
     )
     .await;
-    let mut record = exchange.record.clone();
+    pass_on_whole_answer(&state, session, exchange, &response_method).await
+}
+
+/// Sends on an answer that was read whole, and makes its row. Intercept holds
+/// it first, if it is on.
+async fn pass_on_whole_answer(
+    state: &Arc<AppState>,
+    session: Arc<SessionContext>,
+    exchange: ExecutedExchange,
+    response_method: &str,
+) -> Response<Body> {
+    let mut record = exchange.record;
     let client_response = match exchange.response {
         Ok(response) => {
             let intercepted = maybe_intercept_response(
-                &state,
+                state,
                 session.clone(),
                 &record,
                 response.status,
@@ -5064,7 +5075,7 @@ async fn forward_http_request(
             )
             .await;
             match intercepted {
-                Err(_) => return cancelled_intercept_response(&response_method),
+                Err(_) => return cancelled_intercept_response(response_method),
                 Ok(ResponseInterceptResolution::PassThrough) => {
                     // No intercept — use original raw bytes directly to avoid
                     // lossy UTF-8 conversion that corrupts gzip/br bodies.
@@ -5073,7 +5084,7 @@ async fn forward_http_request(
                             response.headers,
                             response.status,
                             response.body,
-                            &response_method,
+                            response_method,
                         ),
                         response.reason,
                     )
@@ -5091,7 +5102,7 @@ async fn forward_http_request(
                                 response.headers,
                                 response.status,
                                 response.body,
-                                &response_method,
+                                response_method,
                             ),
                             response.reason,
                         )
@@ -5108,7 +5119,7 @@ async fn forward_http_request(
                             state.config.body_preview_bytes,
                         ));
                         with_reason(
-                            rebuild_response(headers, status, body, &response_method),
+                            rebuild_response(headers, status, body, response_method),
                             // The words belong to the status they came with.
                             response.reason.filter(|_| status == response.status),
                         )
@@ -5119,8 +5130,8 @@ async fn forward_http_request(
                     let (response, response_capture) = synthetic_error_response_for_method(
                         StatusCode::BAD_GATEWAY,
                         message,
-                        &state,
-                        &response_method,
+                        state,
+                        response_method,
                     );
                     keep_server_answer(&mut record, StatusCode::BAD_GATEWAY);
                     record.status = Some(StatusCode::BAD_GATEWAY.as_u16());
@@ -5131,10 +5142,10 @@ async fn forward_http_request(
                 }
             }
         }
-        Err(error) => text_response_for_method(error.status, error.message, &response_method),
+        Err(error) => text_response_for_method(error.status, error.message, response_method),
     };
 
-    store_record_and_scan(&state, &session, record).await;
+    store_record_and_scan(state, &session, record).await;
     client_response
 }
 
@@ -5927,6 +5938,9 @@ impl Drop for KeepsHeldAnswerRecord {
 const BODY_RULES_DID_NOT_RUN_NOTE: &str =
     "The response was passed on as it arrived, so rules for the body did not run.";
 
+const INTERCEPT_DID_NOT_HOLD_NOTE: &str =
+    "The response was passed on as it arrived, so Intercept did not hold it.";
+
 const HELD_REQUEST_CUT_NOTE: &str =
     "Not sent: the connection ended while Intercept held this request.";
 
@@ -5937,7 +5951,6 @@ const SEND_STOPPED_BEFORE_ANSWER_NOTE: &str =
     "The send was stopped before the server's answer was read; the request may have reached the server.";
 
 /// What the row of a request is made of before its answer is there.
-#[derive(Clone)]
 struct UnansweredRequest {
     started_at: chrono::DateTime<Utc>,
     started: Instant,
@@ -5977,17 +5990,6 @@ impl KeepsUnansweredRequest {
     /// row, of what this hands back.
     fn answered(mut self) -> UnansweredRequest {
         self.request.take().expect("kept until the wait comes back")
-    }
-
-    /// The same for a wait that follows this one.
-    fn copy(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            session: self.session.clone(),
-            request: self.request.clone(),
-            is_proxied: self.is_proxied,
-            note: self.note,
-        }
     }
 }
 
@@ -6419,23 +6421,21 @@ fn journal_compaction_due(session: &SessionContext) -> bool {
     !session.full_save_under_way() && session.journal_replay_bytes() >= JOURNAL_COMPACT_BYTES
 }
 
-async fn should_stream_upstream_response(
-    session: &SessionContext,
-    request: &EditableRequest,
-) -> bool {
-    !special_host::is_special_host(&request.host)
-        && !should_buffer_for_response_intercept(session, request).await
-}
+/// How long Intercept waits for the end of a body that does not say how long
+/// it is. One that goes on for longer may have no end.
+const HOLD_READ_WAIT: Duration = Duration::from_secs(10);
 
-/// Whether this response is held until its body is there, for a rule that
-/// replaces in it. An event stream has no end to wait for, and a body over the
-/// limit cannot be held: those pass as they arrive, and the row says that the
-/// body was left alone.
-///
-/// shortcut: a body with no `Content-Length` that turns out to be over the
-/// limit is still a 502; pass on what was read and the rest if one is met.
-fn waits_for_the_whole_body(response: &reqwest::Response, rules: &[MatchReplaceRule]) -> bool {
-    match_replace::replaces_in_response_body(rules)
+/// Whether this response is kept back until its body is there, for Intercept
+/// (`holds`) or for a rule that replaces in it. An event stream has no end to
+/// wait for, and a body over the limit cannot be kept: those pass as they
+/// arrive, and the row says that they were left alone. So does a body that
+/// only its bytes show to be one of these (`read_ahead`).
+fn waits_for_the_whole_body(
+    response: &reqwest::Response,
+    holds: bool,
+    rules: &[MatchReplaceRule],
+) -> bool {
+    (holds || match_replace::replaces_in_response_body(rules))
         && !is_event_stream(response.headers())
         && response
             .content_length()
@@ -6654,11 +6654,21 @@ async fn execute_streaming_http_exchange(
             }
         }
     }
-    let whole = send_result
-        .as_ref()
-        .is_ok_and(|response| waits_for_the_whole_body(response, &response_rules));
-    // The row is kept for a client that leaves while the body is read, too.
-    let kept = whole.then(|| unanswered.copy());
+    let holds = should_buffer_for_response_intercept(&session, &request).await;
+    // Before the guard gives the row's parts back: a client can leave while
+    // the body is read, too.
+    let read = match &mut send_result {
+        Ok(response) if waits_for_the_whole_body(response, holds, &response_rules) => {
+            let wait = (holds && response.content_length().is_none()).then_some(HOLD_READ_WAIT);
+            Some(read_ahead(response, MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES, wait).await)
+        }
+        _ => None,
+    };
+    let (whole, ahead) = match read {
+        Some(Ok((body, false))) => (None, body),
+        Some(read) => (Some(read.map(|(body, _)| body)), Bytes::new()),
+        None => (None, Bytes::new()),
+    };
     let UnansweredRequest {
         request: request_capture,
         mut notes,
@@ -6675,7 +6685,7 @@ async fn execute_streaming_http_exchange(
         );
     }
 
-    if let Some(kept) = kept {
+    if whole.is_some() {
         let mut exchange = finish_buffered_http_exchange(
             state.clone(),
             session.clone(),
@@ -6690,25 +6700,13 @@ async fn execute_streaming_http_exchange(
             request_http_version,
             absolute_uri,
             send_result,
+            whole,
             peer_capture,
             response_rules,
         )
         .await;
-        kept.answered();
         exchange.record.color_tag = exchange.record.color_tag.or(request_color);
-        store_record_and_scan(&state, &session, exchange.record).await;
-        return match exchange.response {
-            Ok(response) => with_reason(
-                rebuild_response(
-                    response.headers,
-                    response.status,
-                    response.body,
-                    method.as_str(),
-                ),
-                response.reason,
-            ),
-            Err(error) => text_response_for_method(error.status, error.message, method.as_str()),
-        };
+        return pass_on_whole_answer(&state, session, exchange, method.as_str()).await;
     }
 
     // Known ahead for the event of a failure, which comes before its row.
@@ -6785,10 +6783,13 @@ async fn execute_streaming_http_exchange(
                     .await;
             }
             notes.extend(applied.notes);
-            if match_replace::replaces_in_response_body(&response_rules)
-                && !response_must_not_include_body(status, &method_text)
-            {
-                notes.push(BODY_RULES_DID_NOT_RUN_NOTE.to_string());
+            if !response_must_not_include_body(status, &method_text) {
+                if match_replace::replaces_in_response_body(&response_rules) {
+                    notes.push(BODY_RULES_DID_NOT_RUN_NOTE.to_string());
+                }
+                if holds {
+                    notes.push(INTERCEPT_DID_NOT_HOLD_NOTE.to_string());
+                }
             }
             let original_response_headers = applied.traffic_changed.then_some(response_headers);
             let response_headers = applied.headers;
@@ -6839,7 +6840,7 @@ async fn execute_streaming_http_exchange(
             }
 
             let length = response.content_length();
-            let body = stream_upstream_response_body(response, context).await;
+            let body = stream_upstream_response_body(response, ahead, context).await;
             with_reason(
                 rebuild_streaming_response(response_headers, status, body, length, &method_text),
                 reason,
@@ -6885,9 +6886,11 @@ async fn execute_streaming_http_exchange(
 }
 
 /// Comes back once the response has its row. The row is made in the task that
-/// reads the body, which goes on when the client leaves meanwhile.
+/// reads the body, which goes on when the client leaves meanwhile. `ahead` is
+/// what `read_ahead` took of the body.
 async fn stream_upstream_response_body(
     response: reqwest::Response,
+    ahead: Bytes,
     context: StreamedRecordContext,
 ) -> Body {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(8);
@@ -6899,7 +6902,8 @@ async fn stream_upstream_response_body(
     let (listed, has_row) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let length = response.content_length();
-        let mut upstream = response.bytes_stream();
+        let ahead = (!ahead.is_empty()).then_some(Ok(ahead));
+        let mut upstream = futures_util::stream::iter(ahead).chain(response.bytes_stream());
         let mut preview = Vec::new();
         let mut body_size = 0usize;
         let mut complete = false;
@@ -7021,28 +7025,52 @@ fn append_body_preview(preview: &mut Vec<u8>, chunk: &[u8], max_preview: usize) 
     preview.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
 }
 
-async fn read_response_body_limited(response: reqwest::Response, limit: usize) -> Result<Bytes> {
+async fn read_response_body_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Bytes> {
     if response
         .content_length()
-        .is_some_and(|length| length > limit as u64)
+        .is_none_or(|length| length <= limit as u64)
     {
-        bail!("upstream response body exceeds {limit} bytes");
-    }
-    let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
-    let mut stream = response.bytes_stream();
-    let mut body = BytesMut::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) if close_delimited && is_unexpected_eof(&error) => break,
-            Err(error) => return Err(error).context("failed to read upstream response body chunk"),
-        };
-        if body.len().saturating_add(chunk.len()) > limit {
-            bail!("upstream response body exceeds {limit} bytes");
+        if let (body, true) = read_ahead(&mut response, limit, None).await? {
+            return Ok(body);
         }
-        body.extend_from_slice(chunk.as_ref());
     }
-    Ok(body.freeze())
+    bail!("upstream response body exceeds {limit} bytes");
+}
+
+/// What a body holds, and whether that is all of it. It is not when the body
+/// goes over the limit or has not ended after `wait`; `response` then has the
+/// rest.
+async fn read_ahead(
+    response: &mut reqwest::Response,
+    limit: usize,
+    wait: Option<Duration>,
+) -> Result<(Bytes, bool)> {
+    let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
+    let started = tokio::time::Instant::now();
+    let mut body = BytesMut::new();
+    loop {
+        let chunk = match wait {
+            Some(wait) => match tokio::time::timeout_at(started + wait, response.chunk()).await {
+                Ok(chunk) => chunk,
+                Err(_) => return Ok((body.freeze(), false)),
+            },
+            None => response.chunk().await,
+        };
+        match chunk {
+            Ok(Some(chunk)) => body.extend_from_slice(chunk.as_ref()),
+            Ok(None) => return Ok((body.freeze(), true)),
+            Err(error) if close_delimited && is_unexpected_eof(&error) => {
+                return Ok((body.freeze(), true))
+            }
+            Err(error) => return Err(error).context("failed to read upstream response body chunk"),
+        }
+        if body.len() > limit {
+            return Ok((body.freeze(), false));
+        }
+    }
 }
 
 fn with_auto_color(mut record: TransactionRecord, color: Option<String>) -> TransactionRecord {
@@ -7574,6 +7602,7 @@ async fn execute_http_exchange_with_rules(
         request_http_version,
         absolute_uri,
         send_result,
+        None,
         peer_capture,
         response_rules,
     )
@@ -7601,6 +7630,8 @@ async fn finish_buffered_http_exchange(
     request_http_version: Option<Version>,
     absolute_uri: Uri,
     send_result: std::result::Result<reqwest::Response, reqwest::Error>,
+    // The body, if it was read already.
+    read: Option<Result<Bytes>>,
     peer_capture: FrozenSocketPeerCapture,
     response_rules: Vec<MatchReplaceRule>,
 ) -> ExecutedExchange {
@@ -7644,8 +7675,14 @@ async fn finish_buffered_http_exchange(
                     observed_socket_peer,
                 );
             }
-            match read_response_body_limited(response, MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES).await
-            {
+            let body = match read {
+                Some(body) => body,
+                None => {
+                    read_response_body_limited(response, MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES)
+                        .await
+                }
+            };
+            match body {
                 Ok(response_bytes) => {
                     let original_response_capture = MessageRecord::from_headers_and_body(
                         &response_headers,
@@ -10532,8 +10569,6 @@ mod tests {
                 .unwrap();
             let (parts, _) = request.into_parts();
             let absolute_uri = parts.uri.clone();
-            let editable = editable_request_from_parts(&parts, &Bytes::new(), &absolute_uri);
-            assert!(should_stream_upstream_response(&session, &editable).await);
             let before = Utc::now();
             let response = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -10678,11 +10713,13 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(stream_upstream_response_body(response, context)
-            .await
-            .collect()
-            .await
-            .is_err());
+        assert!(
+            stream_upstream_response_body(response, Bytes::new(), context)
+                .await
+                .collect()
+                .await
+                .is_err()
+        );
         let completed = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let record = session.store.get(record_id).await.unwrap();
@@ -10736,7 +10773,7 @@ mod tests {
             &response,
             &enabled_peer_capture(),
         );
-        let left = stream_upstream_response_body(response, context).now_or_never();
+        let left = stream_upstream_response_body(response, Bytes::new(), context).now_or_never();
         assert!(left.is_none(), "it was written before the client left");
         rows(2).await;
         drain_proxy_connections(Duration::from_secs(1)).await;
@@ -11000,6 +11037,7 @@ mod tests {
                 Some(Version::HTTP_11),
                 Uri::from_static("https://example.com/"),
                 Ok(response),
+                None,
                 enabled_peer_capture(),
                 Vec::new(),
             )
@@ -11037,6 +11075,7 @@ mod tests {
             Some(Version::HTTP_11),
             Uri::from_static("https://example.com/"),
             Err(error),
+            None,
             enabled_peer_capture(),
             Vec::new(),
         )
@@ -11446,6 +11485,25 @@ mod tests {
         let error = read_response_body_limited(response, 3).await.unwrap_err();
 
         assert!(error.to_string().contains("exceeds 3 bytes"));
+    }
+
+    #[tokio::test]
+    async fn read_ahead_gives_up_on_a_body_without_an_end_and_leaves_the_rest() {
+        let (sender, chunks) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<Bytes>>();
+        let chunks = futures_util::stream::unfold(chunks, |mut chunks| async {
+            chunks.recv().await.map(|chunk| (chunk, chunks))
+        });
+        let mut response = synthetic_peer_response(200, reqwest::Body::wrap_stream(chunks));
+        sender.send(Ok(Bytes::from("tick 1\n"))).unwrap();
+        let wait = Some(Duration::from_millis(100));
+
+        let read = read_ahead(&mut response, 1 << 20, wait).await.unwrap();
+
+        assert_eq!(read, (Bytes::from("tick 1\n"), false));
+        sender.send(Ok(Bytes::from("tick 2\n"))).unwrap();
+        drop(sender);
+        let read = read_ahead(&mut response, 1 << 20, wait).await.unwrap();
+        assert_eq!(read, (Bytes::from("tick 2\n"), true));
     }
 
     #[tokio::test]
@@ -12391,16 +12449,20 @@ mod tests {
         let (state, data_dir) = test_proxy_state("sniper-rule-annotation-buffer-policy");
         let session = state.session().await;
         let request = captured_transaction("example.com").editable_request();
-        assert!(should_stream_upstream_response(&session, &request).await);
+        assert!(!should_buffer_for_response_intercept(&session, &request).await);
         let response = synthetic_peer_response(200, reqwest::Body::from("synthetic"));
         let rule = auto_color_rule();
-        assert!(!waits_for_the_whole_body(&response, &[rule.clone()]));
+        assert!(!waits_for_the_whole_body(&response, false, &[rule.clone()]));
         let mut replacement = rule;
         replacement.annotation_only_enabled = None;
         replacement.enabled = true;
-        assert!(waits_for_the_whole_body(&response, &[replacement.clone()]));
+        assert!(waits_for_the_whole_body(
+            &response,
+            false,
+            &[replacement.clone()]
+        ));
         replacement.target = crate::match_replace::MatchReplaceTarget::HeaderValue;
-        assert!(!waits_for_the_whole_body(&response, &[replacement]));
+        assert!(!waits_for_the_whole_body(&response, false, &[replacement]));
         assert!(response_must_not_include_body(StatusCode::OK, "HEAD"));
         assert!(response_must_not_include_body(
             StatusCode::NO_CONTENT,

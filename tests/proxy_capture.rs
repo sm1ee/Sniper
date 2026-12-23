@@ -1998,6 +1998,98 @@ async fn a_replace_rule_leaves_event_streams_and_large_downloads_flowing() {
     let _ = std::fs::remove_dir_all(&state.config.data_dir);
 }
 
+// Intercept took every answer whole before it could hold it. An event stream
+// has no end to wait for, so the client got nothing and the queue stayed
+// empty, and a download over the limit became a 502.
+#[tokio::test]
+async fn intercept_passes_on_what_it_cannot_hold_and_says_so() {
+    const OVER_THE_LIMIT: usize = 65 * 1024 * 1024;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            tokio::spawn(async move {
+                let request = read_until(&mut socket, "\r\n\r\n").await;
+                let path = request.split(' ').nth(1).unwrap().to_string();
+                let (head, body) = match path.as_str() {
+                    "/events" => (
+                        "Content-Type: text/event-stream\r\nTransfer-Encoding: chunked",
+                        "d\r\ndata: world\n\n\r\n",
+                    ),
+                    "/large" => ("Content-Length: 73400320", "world"),
+                    "/no-length" => ("Content-Type: application/zip", ""),
+                    _ => ("Content-Length: 5", "world"),
+                };
+                let answer =
+                    format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{head}\r\n\r\n{body}");
+                let _ = socket.write_all(answer.as_bytes()).await;
+                if path == "/no-length" {
+                    let _ = socket.write_all(&vec![b'z'; OVER_THE_LIMIT]).await;
+                    let _ = socket.shutdown().await;
+                }
+                // The rest does not come: whoever waits for the end waits.
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            });
+        }
+    });
+    let (state, proxy, _serving) = start_proxy("intercept-streams").await;
+    let session = state.session().await;
+    session
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ask = |path: &'static str| {
+        let session = session.clone();
+        async move {
+            let stream = send_through(proxy, plain_get(address, path)).await;
+            while session.intercepts.held().await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            session.intercepts.forward_all().await;
+            stream
+        }
+    };
+
+    for path in ["/events", "/large"] {
+        let mut stream = ask(path).await;
+        let answer = read_until(&mut stream, "world").await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{path}: {answer}");
+        assert!(answer.contains("world"), "{path}: {answer}");
+    }
+    // Only its bytes say that this one is over the limit.
+    let mut stream = ask("/no-length").await;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 200 OK"));
+    let sent = answer.iter().filter(|byte| **byte == b'z').count();
+    assert_eq!(sent, OVER_THE_LIMIT + 1, "the z of application/zip too");
+    // A response that ends is held.
+    let mut stream = ask("/page").await;
+    while session.response_intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    session.response_intercepts.forward_all().await;
+    assert!(read_until(&mut stream, "world").await.contains("world"));
+
+    let records = rows(&state, 4).await;
+    for path in ["/events", "/large", "/no-length", "/page"] {
+        let row = records.iter().find(|row| row.path == path).unwrap();
+        assert_eq!(row.status, Some(200), "{path}");
+        let told = row
+            .notes
+            .iter()
+            .any(|note| note.contains("Intercept did not hold it"));
+        assert_eq!(told, path != "/page", "{path}: {:?}", row.notes);
+    }
+    let _ = std::fs::remove_dir_all(&state.config.data_dir);
+}
+
 #[tokio::test]
 async fn nothing_is_recorded_while_capture_is_paused() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
