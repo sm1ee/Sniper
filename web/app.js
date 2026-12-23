@@ -11592,6 +11592,9 @@ function applySessionActivity(entries) {
     if (!next.has(id)) state.sessionsFinished.delete(id);
   }
   state.sessionActivity = next;
+  if (typeof agentController !== "undefined") {
+    agentController?.rested([...next].filter(([, entry]) => !entry.running.includes("agent")).map(([id]) => id));
+  }
   // Another client can move the proxy listener. The rows follow without a
   // list read, and the window keeps the session it shows.
   for (const session of state.sessions) {

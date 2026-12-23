@@ -93,7 +93,7 @@
     const working = $("agentWorking"), next = $("agentNext"), about = $("agentAbout");
     const items = new Map(), drafts = new Map();
     // What was written while it worked, by session. It goes when the agent is done.
-    // shortcut: a session that is not on screen sends its own once it is; the server would have to hold it to do better.
+    // shortcut: only while this window is open; the server would have to hold it to do better.
     const held = new Map();
     let session = null, conversation = null, mode = "ask", choice = null, busy = false;
     let agents = [], last = null, reading = Promise.resolve();
@@ -434,13 +434,12 @@
       render();
     }
 
-    function sendHeld() {
-      const { words, at } = held.get(session) || {};
+    function sendHeld(owner = session) {
+      const { words, at } = held.get(owner) || {};
       if (!words || sending) return;
-      const owner = session;
-      held.delete(session);
+      held.delete(owner);
       render();
-      say(words, at).then((sent) => {
+      say(words, at, owner).then((sent) => {
         if (sent) return;
         if (owner === session) takeBack(words);
         else drafts.set(owner, [words, drafts.get(owner)].filter(Boolean).join("\n\n"));
@@ -463,22 +462,22 @@
     }
 
     // Whether the agent has it.
-    async function say(words, at = pointed) {
-      if (!words.trim() || sending || !session) return false;
-      if (busy) { hold(words); return true; }
-      const owner = session;
+    async function say(words, at = pointed, owner = session) {
+      if (!words.trim() || sending || !owner) return false;
+      if (busy && owner === session) { hold(words); return true; }
       let sent = false;
       sending = true;
       try {
         // The agent reads the tab as it was saved.
-        if (at?.tab) await app.save();
+        if (at?.tab && owner === session) await app.save();
         await post(owner, "message", {
           text: words,
           about: at ? { label: at.label, request: at.request, tab: at.tab } : undefined,
         });
-        if (owner !== session) drafts.delete(owner);
-        else if (text.value === words) { text.value = ""; fit(); }
-        toEnd();
+        if (owner === session) {
+          if (text.value === words) { text.value = ""; fit(); }
+          toEnd();
+        } else if (drafts.get(owner) === words) drafts.delete(owner);
         sent = true;
       } catch (error) {
         app.fail(error);
@@ -564,6 +563,10 @@
       show,
       start: () => read().catch(() => {}),
       isWorking: () => busy,
+      // The sessions whose agent is not at work. The one on screen says so itself.
+      rested(ids) {
+        for (const id of ids) if (id !== session) sendHeld(id);
+      },
       isThere: () => agents.length > 0,
       // Opens beside what is on screen, to be asked about it.
       ask() {

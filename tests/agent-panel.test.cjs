@@ -332,6 +332,26 @@ test("a held message that is refused goes back to the session it was for", async
   assert.equal(text.value, "Hello");
 });
 
+test("what was written for an agent goes when it is done, whichever session is on screen", async () => {
+  const f = fixture(), text = f.get("agentText");
+  f.say([]);
+  text.value = "Then the admin account";
+  text.fire("keydown", { key: "Enter" });
+  text.value = "A thought not sent";
+  f.controller.show("s2");
+  f.controller.rested(["s2"]);
+  await settle();
+  assert.deepEqual(f.posts(), [], "s1's agent works on");
+  f.controller.rested(["s1", "s2"]);
+  f.controller.rested(["s1", "s2"]);
+  await settle();
+  assert.deepEqual(f.posts(), [["/api/agent/message", { session_id: "s1", text: "Then the admin account" }]]);
+  assert.equal(text.value, "");
+  f.controller.show("s1");
+  assert.equal(text.value, "A thought not sent");
+  assert.ok(f.get("agentHeld").classList.contains("hidden"));
+});
+
 test("Ask agent opens the panel beside what it is about", () => {
   const f = fixture();
   f.app.pointedAt = { key: "r1", label: "#12 GET /a", request: 12 };
