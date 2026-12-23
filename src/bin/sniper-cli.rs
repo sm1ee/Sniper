@@ -18376,6 +18376,7 @@ fn read_fuzzer_template_input(
 ) -> Result<(ParsedEditableRequest, String)> {
     let bytes = read_bytes_input(file, stdin)?;
     if let Ok(text) = std::str::from_utf8(&bytes) {
+        let text = after_empty_lines(text);
         let (_, body) = split_raw_http_message(text);
         if body.contains('\u{a7}') || body.contains("$payload$") {
             return Ok((parse_fuzzer_template(text, None)?, text.to_string()));
@@ -18389,6 +18390,7 @@ fn raw_request_input(
     fallback: Option<&EditableRequest>,
 ) -> Result<(ParsedEditableRequest, String)> {
     ensure_raw_http_input_not_empty(&bytes, "request")?;
+    let bytes = bytes[empty_lines(&bytes)..].to_vec();
     let parsed = parse_editable_raw_request_bytes_with_version(&bytes, fallback)?;
     let request_text = if parsed.request.body_encoding == BodyEncoding::Utf8 {
         String::from_utf8(bytes.clone()).unwrap_or_else(|_| {
@@ -18925,7 +18927,7 @@ fn parse_editable_raw_request_with_version(
     text: &str,
     fallback: Option<&EditableRequest>,
 ) -> Result<ParsedEditableRequest> {
-    let (head, body) = split_raw_http_message(text);
+    let (head, body) = split_raw_http_message(after_empty_lines(text));
     parse_editable_raw_request_parts(head, RawRequestBody::Text(body), fallback)
 }
 
@@ -18936,7 +18938,7 @@ fn parse_fuzzer_template(
     text: &str,
     base: Option<&EditableRequest>,
 ) -> Result<ParsedEditableRequest> {
-    let (head, body) = split_raw_http_message(text);
+    let (head, body) = split_raw_http_message(after_empty_lines(text));
     let binary = base.is_some_and(|request| request.body_encoding == BodyEncoding::Base64);
     let positions = binary && (body.contains('\u{a7}') || body.contains("$payload$"));
     let checked = if positions {
@@ -19023,7 +19025,7 @@ fn parse_editable_raw_request_bytes_with_version(
     bytes: &[u8],
     fallback: Option<&EditableRequest>,
 ) -> Result<ParsedEditableRequest> {
-    let (head, body) = split_raw_http_message_bytes(bytes)?;
+    let (head, body) = split_raw_http_message_bytes(&bytes[empty_lines(bytes)..])?;
     parse_editable_raw_request_parts(head, RawRequestBody::Bytes(body), fallback)
 }
 
@@ -19295,6 +19297,17 @@ fn raw_blank_line(bytes: &[u8]) -> Option<(usize, usize)> {
             .find(|blank| bytes[index..].starts_with(blank))
             .map(|blank| (index, blank.len()))
     })
+}
+
+/// How many bytes a request text has before its first line. A heredoc makes
+/// such a start, and the web editor passes over it too.
+fn empty_lines(bytes: &[u8]) -> usize {
+    let first = bytes.iter().position(|byte| !b"\r\n".contains(byte));
+    first.unwrap_or(bytes.len())
+}
+
+fn after_empty_lines(text: &str) -> &str {
+    &text[empty_lines(text.as_bytes())..]
 }
 
 fn split_raw_http_message(text: &str) -> (String, String) {
@@ -22067,6 +22080,24 @@ mod tests {
             assert_eq!(request.path, target);
             assert_eq!(request.scheme, "https");
         }
+    }
+
+    // As a heredoc makes one, or a file that begins with an empty line. The
+    // request line was read as a header, and `GET /` was sent.
+    #[test]
+    fn empty_lines_before_a_request_are_passed_over() {
+        let raw = "POST http://127.0.0.1:9/admin HTTP/1.1\r\nHost: 127.0.0.1:9\r\nContent-Length: 1\r\n\r\nx";
+        let wanted = parse_editable_raw_request(raw, None).unwrap();
+        for lead in ["\n", "\r\n", "\n\n", "\r\n\r\n\n"] {
+            let text = format!("{lead}{raw}");
+            let read = parse_editable_raw_request(&text, None).unwrap();
+            assert_eq!(read, wanted, "{lead:?}");
+            let read = super::parse_editable_raw_request_bytes_with_version(text.as_bytes(), None);
+            assert_eq!(read.unwrap().request, wanted, "{lead:?}");
+        }
+        let position = format!("\n\n{}", raw.replace("\r\n\r\nx", "\r\n\r\n$payload$"));
+        let read = parse_fuzzer_template(&position, None).unwrap().request;
+        assert_eq!((&*read.method, &*read.body), ("POST", "$payload$"));
     }
 
     #[test]
