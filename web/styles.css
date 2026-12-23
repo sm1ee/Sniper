@@ -3670,6 +3670,12 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   cursor: pointer;
 }
 
+.browser-menu-option small {
+  display: block;
+  color: var(--text-dim);
+  font-size: var(--font-2xs);
+}
+
 .browser-menu-share .switch {
   margin-left: auto;
 }

@@ -108,9 +108,11 @@ así.
 
 Sniper también puede abrir un navegador con el proxy y el certificado ya
 configurados: pulsa **Open browser** en la barra superior o en un historial
-vacío. Su flecha lista todos los navegadores, marca el predeterminado e incluye
-**Make default**. Dos casillas aplican solo a esa apertura: **Let an agent drive
-it** (`--agent`) y **Throwaway profile (discard logins on quit)** (`--fresh`).
+vacío. Su flecha lista los navegadores instalados, marca el predeterminado e
+incluye **Make default**; **More browsers…** muestra los demás, con un enlace
+para instalarlos. Dos casillas aplican solo a esa apertura: **Let an agent drive
+it** (`--agent`) y **Throwaway profile** (`--fresh`), que se borra al cerrar el
+navegador.
 
 Desde la CLI:
 

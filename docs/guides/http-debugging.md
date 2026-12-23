@@ -100,10 +100,11 @@ Sniper's proxy is on 8080. Move the proxy to another port to reach such a site.
 ### Or open a browser that is already wired
 
 Sniper can also open a browser with the proxy and certificate set up: click
-**Open browser** in the top bar or in an empty history. Its arrow lists every
-browser, marks the default, and has **Make default**. Two checkboxes apply to
-that opening only: **Let an agent drive it** (`--agent`) and
-**Throwaway profile (discard logins on quit)** (`--fresh`).
+**Open browser** in the top bar or in an empty history. Its arrow lists the
+installed browsers, marks the default, and has **Make default**; **More
+browsers…** shows the others, with a link to install them. Two checkboxes apply
+to that opening only: **Let an agent drive it** (`--agent`) and **Throwaway
+profile** (`--fresh`), which is deleted when the browser quits.
 
 From the CLI:
 

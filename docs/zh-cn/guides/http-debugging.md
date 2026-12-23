@@ -81,7 +81,7 @@ curl -s -x http://127.0.0.1:18902 -X POST http://127.0.0.1:18911/api/orders \
 <a id="or-open-a-browser-that-is-already-wired"></a>
 ### 或直接打开已配好代理的浏览器
 
-Sniper 也可以直接启动一个配好代理和证书的浏览器：点击顶栏或空历史记录中的 **Open browser**。旁边的下拉箭头列出所有已知浏览器、标出当前默认项，并提供 **Make default**。另有两项复选框仅对本次启动生效：**Let an agent drive it**（`--agent`）和 **Throwaway profile (discard logins on quit)**（`--fresh`）。
+Sniper 也可以直接启动一个配好代理和证书的浏览器：点击顶栏或空历史记录中的 **Open browser**。旁边的下拉箭头列出已安装的浏览器、标出当前默认项，并提供 **Make default**；**More browsers…** 显示其余浏览器及其安装链接。另有两项复选框仅对本次启动生效：**Let an agent drive it**（`--agent`）和 退出浏览器时即删除的 **Throwaway profile**（`--fresh`）。
 
 从 CLI 启动：
 

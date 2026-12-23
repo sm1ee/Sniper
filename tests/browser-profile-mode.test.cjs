@@ -39,20 +39,12 @@ function menuFixture() {
 }
 
 for (const browser of ["aside", "ego"]) {
-  test(`${browser} menu defaults to the saved profile and explains isolation on hover`, async () => {
+  test(`${browser} menu defaults to the saved profile and says what a throwaway one is`, async () => {
     const f = menuFixture();
     f.render();
     assert.equal(f.inputs.get("fresh").checked, false);
-    // The option is two words. What it means, and what happens without it, is
-    // its tooltip: the menu itself is a list of browsers and two choices.
-    const option = f.element.innerHTML.match(/<label class="browser-menu-option" title="([^"]*)"><input type="checkbox" data-option="fresh"[^>]*> Throwaway profile<\/label>/);
-    assert.ok(option, "the label is only its name");
-    assert.match(option[1], /deleted when the browser quits/);
-    assert.match(option[1], /saved Sniper profile/);
-    assert.match(option[1], /everyday browser profile is separate/);
-    assert.match(option[1], /sites can still expire logins/);
-    assert.doesNotMatch(f.element.innerHTML, /Sign in there once/, "the browser account is not required by this hint");
-    assert.doesNotMatch(f.element.innerHTML, /browser-menu-hint|discard logins on quit/, "no paragraph under the choices");
+    // The desktop app shows no title: the one fact that decides stands below.
+    assert.match(f.element.innerHTML, /data-option="fresh"[^>]*> <span>Throwaway profile<small>Deleted when the browser quits<\/small><\/span><\/label>/);
     await f.open(browser);
     assert.deepEqual(f.opened, [{ browser, agent: false, fresh: false }]);
     assert.equal(f.closed, 1);

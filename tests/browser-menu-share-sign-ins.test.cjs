@@ -18,7 +18,7 @@ function menuFixture({ shareSignIns, answer = keeps } = {}) {
   const toasts = [];
   const context = loadFunctions(["renderBrowserMenu", "saveShareSignIns"], {
     browserMenu: menu,
-    browserMenuRowHtml: () => "",
+    browserMenuRowHtml: (entry) => `<i>${entry.browser}</i>`,
     closeBrowserMenu() {}, openSniperBrowser: async () => {}, setPreferredBrowser: async () => {},
     requireOkResponse: async (response, message) => { if (!response.ok) throw new Error(message); },
     showToast: (message, kind) => toasts.push({ message, kind }),
@@ -31,7 +31,8 @@ function menuFixture({ shareSignIns, answer = keeps } = {}) {
   const switchElement = { setAttribute(name, value) { attributes[name] = value; } };
   return {
     menu, element, posts, toasts, attributes,
-    render: () => context.renderBrowserMenu([]),
+    render: (catalog = []) => context.renderBrowserMenu(catalog),
+    unfold: () => element.onclick({ stopPropagation() {}, target: { closest: (selector) => (selector === "[data-more-browsers]" ? {} : null) } }),
     click: () => element.onclick({
       target: { closest: (selector) => (selector === "[data-share-sign-ins]" ? switchElement : null) },
     }),
@@ -41,11 +42,11 @@ function menuFixture({ shareSignIns, answer = keeps } = {}) {
 test("the menu shows saved sharing as a switch, and leaves it out when it could not be read", () => {
   const on = menuFixture({ shareSignIns: true });
   on.render();
-  // Two words, like the choices above it; what it does is its tooltip.
-  const row = on.element.innerHTML.match(/<label class="browser-menu-option browser-menu-share" title="([^"]*)">\s*Share sign-ins\s*<button class="switch" type="button" role="switch" aria-checked="true" aria-label="Share sign-ins" data-share-sign-ins><\/button>\s*<\/label>/);
-  assert.ok(row, "a label and a switch");
-  assert.match(row[1], /sign-ins of all of Sniper's browsers/);
-  assert.match(row[1], /^Saved/, "unlike the checkboxes, it outlives this opening");
+  const row = on.element.innerHTML.match(/<label class="browser-menu-option browser-menu-share">\s*<span>Share sign-ins<small>Sign in once for all sessions<\/small><\/span>\s*<button class="switch" type="button" role="switch" aria-checked="true" aria-label="Share sign-ins" data-share-sign-ins><\/button>\s*<\/label>/);
+  assert.ok(row, "a label that says what it does, and a switch");
+  // The desktop app shows no title.
+  assert.match(on.element.innerHTML, /Throwaway profile<small>Deleted when the browser quits<\/small>/);
+  assert.doesNotMatch(on.element.innerHTML, / title="/);
   const unknown = menuFixture({ shareSignIns: null });
   unknown.render();
   assert.doesNotMatch(unknown.element.innerHTML, /data-share-sign-ins/);
@@ -97,4 +98,27 @@ test("opening the menu reads the switch along with the browser list", async () =
   });
   await context.toggleBrowserMenu({ setAttribute() {} });
   assert.equal(shown, true);
+});
+
+test("browsers that are not installed wait behind one line, in the same menu", () => {
+  const catalog = [{ browser: "ego", installed: true }, { browser: "edge" }, { browser: "chrome", installed: true }, { browser: "brave", preferred: true }];
+  const f = menuFixture({ shareSignIns: false });
+  const rows = () => [...f.element.innerHTML.matchAll(/<i>(\w+)<\/i>/g)].map(([, name]) => name);
+  f.render(catalog);
+  // A saved choice that was uninstalled has to be there to be taken back.
+  assert.deepEqual(rows(), ["ego", "chrome", "brave"]);
+  assert.match(f.element.innerHTML, /<button class="context-menu-item" type="button" role="menuitem" data-more-browsers>More browsers…<\/button>/);
+  f.unfold();
+  assert.deepEqual(rows(), ["ego", "edge", "chrome", "brave"]);
+  assert.doesNotMatch(f.element.innerHTML, /data-more-browsers/);
+  f.render(catalog);
+  assert.equal(rows().length, 4, "and it stays unfolded after Make default");
+
+  const none = menuFixture({ shareSignIns: false });
+  none.render([{ browser: "edge" }, { browser: "chrome" }]);
+  assert.match(none.element.innerHTML, /edge.*chrome/s);
+  assert.doesNotMatch(none.element.innerHTML, /data-more-browsers/, "nothing to open leaves what can be installed");
+  const all = menuFixture({ shareSignIns: false });
+  all.render([{ browser: "edge", installed: true }]);
+  assert.doesNotMatch(all.element.innerHTML, /data-more-browsers/);
 });

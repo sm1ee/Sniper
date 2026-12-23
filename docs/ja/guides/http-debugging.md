@@ -81,7 +81,7 @@ curl -s -x http://127.0.0.1:18902 -X POST http://127.0.0.1:18911/api/orders \
 <a id="or-open-a-browser-that-is-already-wired"></a>
 ### 設定済みのブラウザを開く
 
-Sniperから、プロキシと証明書が設定済みのブラウザを直接開けます。トップバーまたは空の履歴画面にある **Open browser** をクリックします。横の矢印メニューに全ブラウザが表示され、既定ブラウザの印と **Make default** があります。チェックボックスの **Let an agent drive it**（`--agent`）と **Throwaway profile (discard logins on quit)**（`--fresh`）はその回の起動にのみ適用されます。
+Sniperから、プロキシと証明書が設定済みのブラウザを直接開けます。トップバーまたは空の履歴画面にある **Open browser** をクリックします。横の矢印メニューにインストール済みのブラウザが表示され、既定ブラウザの印と **Make default** があります。**More browsers…** で残りのブラウザとインストール用リンクが表示されます。チェックボックスの **Let an agent drive it**（`--agent`）と ブラウザ終了時に削除される **Throwaway profile**（`--fresh`）はその回の起動にのみ適用されます。
 
 CLIからの実行例：
 

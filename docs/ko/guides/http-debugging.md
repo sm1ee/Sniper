@@ -81,7 +81,7 @@ curl -s -x http://127.0.0.1:18902 -X POST http://127.0.0.1:18911/api/orders \
 <a id="or-open-a-browser-that-is-already-wired"></a>
 ### 프록시·CA가 미리 연결된 브라우저 열기
 
-상단 바나 빈 기록 화면의 **Open browser**를 누르면 프록시와 인증서 신뢰가 잡힌 브라우저가 바로 열린다. 옆 화살표에서 브라우저 목록과 기본값을 보고 **Make default**로 바꾼다. 메뉴의 체크박스 두 개는 이번 실행에만 적용된다. **Let an agent drive it**(`--agent`)과 **Throwaway profile (discard logins on quit)**(`--fresh`)다.
+상단 바나 빈 기록 화면의 **Open browser**를 누르면 프록시와 인증서 신뢰가 잡힌 브라우저가 바로 열린다. 옆 화살표에서 설치된 브라우저와 기본값을 보고 **Make default**로 바꾼다. **More browsers…**는 나머지 브라우저와 설치 링크를 보여 준다. 메뉴의 체크박스 두 개는 이번 실행에만 적용된다. **Let an agent drive it**(`--agent`)과 브라우저를 끄면 지워지는 **Throwaway profile**(`--fresh`)이다.
 
 CLI에서는 다음처럼 쓴다.
 

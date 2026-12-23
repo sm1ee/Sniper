@@ -25375,7 +25375,7 @@ function mountBrowserLaunchers(root = document) {
   root.querySelectorAll("[data-browser-launcher]:not(.browser-launcher)").forEach((host) => {
     host.classList.add("browser-launcher");
     host.innerHTML = `
-      <button class="browser-launch-main" type="button" title="Open a browser through Sniper using its saved Sniper profile">Open browser</button>
+      <button class="browser-launch-main" type="button">Open browser</button>
       <button class="browser-launch-caret" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Choose a browser">&#9662;</button>
     `;
     const [main, caret] = host.children;
@@ -25482,7 +25482,7 @@ function browserMenuRowHtml(entry) {
   // A saved choice that has since been uninstalled still has to be clearable,
   // or every open would keep warning about it with no way to stop.
   const pin = entry.preferred
-    ? `<button class="browser-menu-pin" type="button" data-prefer="auto" title="Go back to the automatic choice">Use auto</button>`
+    ? `<button class="browser-menu-pin" type="button" data-prefer="auto">Use auto</button>`
     : entry.installed
       ? `<button class="browser-menu-pin" type="button" data-prefer="${escapeHtml(entry.browser)}">Make default</button>`
       : "";
@@ -25513,25 +25513,38 @@ function renderBrowserMenu(catalog) {
   const { anchor, element } = menu;
   // Checked boxes survive a re-render after "Make default".
   const wasChecked = (name) => element.querySelector(`[data-option="${name}"]`)?.checked ? "checked" : "";
-  const rows = catalog.map(browserMenuRowHtml);
+  // To install a browser is rare. A saved choice that was uninstalled is shown
+  // all the same, or nobody could take it back.
+  const all = menu.unfolded || !catalog.some((entry) => entry.installed);
+  const shown = all ? catalog : catalog.filter((entry) => entry.installed || entry.preferred);
+  const more = shown.length < catalog.length
+    ? '<button class="context-menu-item" type="button" role="menuitem" data-more-browsers>More browsers…</button>' : "";
   // Saved, unlike the two boxes above it, so it is a switch. Left out when it
   // could not be read: a switch showing a guess would mislead.
   const share = typeof menu.shareSignIns === "boolean" ? `
     <div class="context-menu-divider"></div>
-    <label class="browser-menu-option browser-menu-share" title="Saved for every launch. A browser starts with the sign-ins of all of Sniper's browsers of the same kind, so signing in once serves every session. Turn it off to test as different users.">
-      Share sign-ins
+    <label class="browser-menu-option browser-menu-share">
+      <span>Share sign-ins<small>Sign in once for all sessions</small></span>
       <button class="switch" type="button" role="switch" aria-checked="${menu.shareSignIns}" aria-label="Share sign-ins" data-share-sign-ins></button>
     </label>` : "";
   element.className = "context-menu browser-menu";
   element.setAttribute("role", "menu");
   element.innerHTML = `
-    ${rows.join("")}
+    ${shown.map(browserMenuRowHtml).join("")}${more}
     <div class="context-menu-divider"></div>
     <label class="browser-menu-option"><input type="checkbox" data-option="agent" ${wasChecked("agent")}> Let an agent drive it</label>
-    <label class="browser-menu-option" title="A new profile, deleted when the browser quits. Without this the browser's saved Sniper profile is used again. Your everyday browser profile is separate. Site data stays between launches; sites can still expire logins."><input type="checkbox" data-option="fresh" ${wasChecked("fresh")}> Throwaway profile</label>
+    <label class="browser-menu-option"><input type="checkbox" data-option="fresh" ${wasChecked("fresh")}> <span>Throwaway profile<small>Deleted when the browser quits</small></span></label>
     ${share}
   `;
   element.onclick = async (event) => {
+    if (event.target.closest("[data-more-browsers]")) {
+      // The row is gone when the document looks whether the click was in here.
+      event.stopPropagation();
+      menu.unfolded = true;
+      renderBrowserMenu(catalog);
+      element.querySelector(".browser-menu-install")?.focus();
+      return;
+    }
     const prefer = event.target.closest("[data-prefer]");
     const open = event.target.closest("[data-open]");
     const shareSwitch = event.target.closest("[data-share-sign-ins]");
