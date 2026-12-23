@@ -22,6 +22,14 @@ test("the OAST status says whether it is off, has no server, or which server it 
   assert.deepEqual(oastStatusLine({}, null), { text: "Off", registered: false });
 });
 
+// It read "Registered" while every poll failed.
+test("the OAST status says why the last poll failed", () => {
+  const last_failure = "Polling failed: the server answered 401 Unauthorized";
+  assert.deepEqual(oastStatusLine({ provider: "interactsh", registered: true, payload_domain: "abc.oast.example.com", last_failure }, runtime()),
+    { text: `Interactsh · ${last_failure}`, registered: false });
+  assert.deepEqual(oastStatusLine({ provider: "custom", last_failure }, runtime({ oast_enabled: false })), { text: "Off", registered: false });
+});
+
 test("the OAST status of a session the proxy does not record into says where callbacks are polled", () => {
   for (const kind of ["port", "none"]) {
     feed = kind;

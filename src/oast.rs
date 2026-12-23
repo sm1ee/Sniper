@@ -32,6 +32,7 @@ const MAX_OAST_POLL_BODY_BYTES: usize = 1_048_576;
 const MAX_INTERACTSH_POLL_BODY_BYTES: usize = 32 * 1_048_576;
 const MAX_OAST_POLL_CALLBACKS: usize = 4096;
 const MAX_OAST_CALLBACK_FIELD_BYTES: usize = 64 * 1024;
+const NOT_A_POLL_ANSWER: &str = "the answer was not one of such a server";
 
 // ── Provider enum ──
 
@@ -181,12 +182,24 @@ struct OastPoll {
     unregistered: bool,
     /// What the server handed over and nobody will see, for the event log.
     lost: Option<String>,
+    /// Why nothing was read, for the status and the event log: never the token,
+    /// a URL or what the server wrote.
+    failed: Option<String>,
 }
 
 impl From<Vec<OastCallback>> for OastPoll {
     fn from(callbacks: Vec<OastCallback>) -> Self {
         Self {
             callbacks,
+            ..Self::default()
+        }
+    }
+}
+
+impl OastPoll {
+    fn failed(reason: impl std::fmt::Display) -> Self {
+        Self {
+            failed: Some(format!("Polling failed: {reason}")),
             ..Self::default()
         }
     }
@@ -201,6 +214,8 @@ pub struct OastStore {
     events: broadcast::Sender<OastCallbackSummary>,
     config: RwLock<OastConfig>,
     registration: RwLock<RegistrationState>,
+    /// Why the last poll or registration failed, and what it was sent with.
+    failure: RwLock<Option<(OastConfig, String)>>,
     cleared_keys: RwLock<VecDeque<OastCallbackDedupKey>>,
     clear_generation: AtomicU64,
 }
@@ -218,6 +233,7 @@ impl OastStore {
             events,
             config: RwLock::new(config),
             registration: RwLock::new(RegistrationState::None),
+            failure: RwLock::new(None),
             cleared_keys: RwLock::new(VecDeque::new()),
             clear_generation: AtomicU64::new(0),
         }
@@ -435,6 +451,29 @@ impl OastStore {
             }
             RegistrationState::None => None,
         }
+    }
+
+    /// Why the last poll or registration failed, if it did and the server and
+    /// token are still the ones it was sent with.
+    pub async fn last_failure(&self) -> Option<String> {
+        let config = self.config.read().await;
+        let failure = self.failure.read().await;
+        failure
+            .as_ref()
+            .filter(|(failed, _)| oast_poll_target_still_current(&config, failed))
+            .map(|(_, reason)| reason.clone())
+    }
+
+    /// Keeps how a poll ended, and tells whether that is news: polling has
+    /// begun to fail, or works again.
+    async fn note_outcome(&self, config: &OastConfig, failed: Option<String>) -> bool {
+        let mut failure = self.failure.write().await;
+        let news = match (&*failure, &failed) {
+            (Some((before, _)), Some(_)) => !oast_poll_target_still_current(config, before),
+            (before, now) => before.is_some() != now.is_some(),
+        };
+        *failure = failed.map(|reason| (config.clone(), reason));
+        news
     }
 
     pub async fn registration_matches_config(&self, config: &OastConfig) -> bool {
@@ -659,18 +698,32 @@ fn oast_endpoint_url(base_url: &str, path: &str, query: &[(&str, &str)]) -> Stri
     format!("{endpoint}?{}", encoded.finish())
 }
 
+/// Why an OAST server gave no answer. The error itself names the URL, whose
+/// query carries the token or the registration's secret.
+fn request_failure(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "the server did not answer in time"
+    } else if error.is_connect() {
+        "could not connect to the server"
+    } else {
+        "the request broke off"
+    }
+}
+
+/// The body, or why there is none.
 async fn read_limited_oast_poll_body(
     response: reqwest::Response,
     provider: &'static str,
     max: usize,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, String> {
+    let too_long = || format!("the answer was over {} MB", max / 1_048_576);
     if let Some(length) = response.content_length() {
         if length > max as u64 {
             debug!(
                 provider,
                 length, max, "OAST poll body rejected by content length"
             );
-            return None;
+            return Err(too_long());
         }
     }
 
@@ -680,8 +733,8 @@ async fn read_limited_oast_poll_body(
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => {
-                debug!(provider, %error, "OAST poll body read failed");
-                return None;
+                debug!(provider, error = %error.without_url(), "OAST poll body read failed");
+                return Err("the answer broke off".to_string());
             }
         };
         if body.len().saturating_add(chunk.len()) > max {
@@ -689,12 +742,12 @@ async fn read_limited_oast_poll_body(
                 provider,
                 max, "OAST poll body rejected after streaming limit"
             );
-            return None;
+            return Err(too_long());
         }
         body.extend_from_slice(&chunk);
     }
 
-    Some(body)
+    Ok(body)
 }
 
 /// Cuts raw data to the limit and says so in it: that the target called is
@@ -814,14 +867,9 @@ async fn register_interactsh(
         req = req.header("Authorization", token);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("register request failed: {e}"))?;
+    let resp = req.send().await.map_err(|error| request_failure(&error))?;
     if !resp.status().is_success() {
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        return Err(format!("register returned {status}: {body_text}"));
+        return Err(format!("the server answered {}", resp.status()));
     }
 
     info!(correlation_id = %correlation_id, "Interactsh registration successful");
@@ -969,10 +1017,11 @@ async fn poll_interactsh(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
+            let failed = OastPoll::failed(request_failure(&e));
             // The error names the URL it was sent to, and this one carries the
             // registration's secret in its query.
             debug!(error = %e.without_url(), "Interactsh poll request failed");
-            return OastPoll::default();
+            return failed;
         }
     };
 
@@ -988,19 +1037,26 @@ async fn poll_interactsh(
     }
     if !resp.status().is_success() {
         debug!(status = %resp.status(), "Interactsh poll non-200");
-        return OastPoll::default();
+        return OastPoll::failed(format_args!("the server answered {}", resp.status()));
     }
 
-    let Some(body) =
-        read_limited_oast_poll_body(resp, "interactsh", MAX_INTERACTSH_POLL_BODY_BYTES).await
-    else {
-        return OastPoll {
-            lost: Some(format!(
-                "An answer of the Interactsh server was over {} MB or broke off. The server does not send the callbacks in it again.",
-                MAX_INTERACTSH_POLL_BODY_BYTES / 1_048_576
-            )),
-            ..OastPoll::default()
-        };
+    let body = match read_limited_oast_poll_body(
+        resp,
+        "interactsh",
+        MAX_INTERACTSH_POLL_BODY_BYTES,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(reason) => {
+            return OastPoll {
+                lost: Some(format!(
+                    "An answer of the Interactsh server was over {} MB or broke off. The server does not send the callbacks in it again.",
+                    MAX_INTERACTSH_POLL_BODY_BYTES / 1_048_576
+                )),
+                ..OastPoll::failed(reason)
+            }
+        }
     };
 
     #[derive(Deserialize)]
@@ -1015,7 +1071,7 @@ async fn poll_interactsh(
         Ok(p) => p,
         Err(e) => {
             debug!(error = %e, "Interactsh poll response parse failed");
-            return OastPoll::default();
+            return OastPoll::failed(NOT_A_POLL_ANSWER);
         }
     };
 
@@ -1071,7 +1127,7 @@ async fn poll_interactsh(
     OastPoll {
         lost: unread(data.len() - callbacks.len()),
         callbacks,
-        unregistered: false,
+        ..OastPoll::default()
     }
 }
 
@@ -1192,7 +1248,7 @@ pub(crate) fn interactsh_payload(correlation_id: &str, domain: &str) -> String {
 // ══════════════════════════════════════════════════════════════════════
 
 /// Poll a BOAST server for events.
-async fn poll_boast(base_url: &str, client: &reqwest::Client) -> Vec<OastCallback> {
+async fn poll_boast(base_url: &str, client: &reqwest::Client) -> OastPoll {
     let base = base_url.trim_end_matches('/');
     let url = format!("{base}/events");
 
@@ -1205,18 +1261,18 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> Vec<OastCallbac
         Ok(r) => r,
         Err(e) => {
             debug!(error = %e, "BOAST poll failed");
-            return vec![];
+            return OastPoll::failed(request_failure(&e));
         }
     };
 
     if !resp.status().is_success() {
         debug!(status = %resp.status(), "BOAST poll non-200");
-        return vec![];
+        return OastPoll::failed(format_args!("the server answered {}", resp.status()));
     }
 
     let body = match read_limited_oast_poll_body(resp, "boast", MAX_OAST_POLL_BODY_BYTES).await {
-        Some(body) => body,
-        None => return vec![],
+        Ok(body) => body,
+        Err(reason) => return OastPoll::failed(reason),
     };
 
     #[derive(Deserialize)]
@@ -1235,7 +1291,7 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> Vec<OastCallbac
         Ok(e) => e,
         Err(e) => {
             debug!(error = %e, "BOAST events parse failed");
-            return vec![];
+            return OastPoll::failed(NOT_A_POLL_ANSWER);
         }
     };
 
@@ -1260,7 +1316,8 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> Vec<OastCallbac
             delivered_once: false,
         })
         .filter(callback_fields_within_oast_limits)
-        .collect()
+        .collect::<Vec<_>>()
+        .into()
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -1269,9 +1326,9 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> Vec<OastCallbac
 
 /// Poll a custom/generic OAST server for callbacks.
 /// Supports both JSON array and `{ data: [...] }` envelope formats.
-async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> Vec<OastCallback> {
+async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> OastPoll {
     if config.server_url.is_empty() {
-        return vec![];
+        return OastPoll::default();
     }
 
     let poll_url = if config.token.is_empty() {
@@ -1288,16 +1345,17 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> Vec<OastC
     {
         Ok(r) => r,
         Err(e) => {
+            let failed = OastPoll::failed(request_failure(&e));
             // The error names the URL it was sent to, and this one carries the
             // token in its query.
             debug!(error = %e.without_url(), "OAST poll failed");
-            return vec![];
+            return failed;
         }
     };
 
     if !response.status().is_success() {
         debug!(status = %response.status(), "OAST poll non-200");
-        return vec![];
+        return OastPoll::failed(format_args!("the server answered {}", response.status()));
     }
 
     #[derive(Deserialize)]
@@ -1329,8 +1387,8 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> Vec<OastC
 
     let body = match read_limited_oast_poll_body(response, "custom", MAX_OAST_POLL_BODY_BYTES).await
     {
-        Some(body) => body,
-        None => return vec![],
+        Ok(body) => body,
+        Err(reason) => return OastPoll::failed(reason),
     };
 
     let raw_callbacks: Vec<RawCallback> = match serde_json::from_slice::<PollResponse>(&body) {
@@ -1338,7 +1396,7 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> Vec<OastC
         Ok(PollResponse::Object { data }) => data,
         Err(e) => {
             debug!(error = %e, "OAST poll response parse failed");
-            return vec![];
+            return OastPoll::failed(NOT_A_POLL_ANSWER);
         }
     };
 
@@ -1363,7 +1421,8 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> Vec<OastC
             delivered_once: false,
         })
         .filter(callback_fields_within_oast_limits)
-        .collect()
+        .collect::<Vec<_>>()
+        .into()
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -1456,13 +1515,12 @@ pub fn start_oast_poller(store: Arc<OastStore>) -> tokio::task::JoinHandle<()> {
             let clear_generation = store.clear_generation();
             let callbacks = match config.provider {
                 OastProvider::Interactsh => {
-                    poll_interactsh_from_store(&store, &config, &client)
-                        .await
-                        .callbacks
+                    poll_interactsh_from_store(&store, &config, &client).await
                 }
                 OastProvider::Boast => poll_boast(&config.server_url, &client).await,
                 OastProvider::Custom => poll_custom(&config, &client).await,
-            };
+            }
+            .callbacks;
 
             if !callbacks.is_empty() {
                 info!(count = callbacks.len(), provider = %config.provider, "OAST callbacks received");
@@ -1568,6 +1626,7 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
             || prev_url.as_deref() != Some(&config.server_url)
             || prev_token.as_deref() != Some(&config.token)
             || registration_missing;
+        let mut registration_failure = None;
 
         if config_changed {
             let registration_config_changed = prev_provider.as_ref() != Some(&config.provider)
@@ -1662,6 +1721,10 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
                             let _mutation_guard = session.mutation_guard().await;
                             session.oast.clear_registration().await;
                             registration_changed = true;
+                            registration_failure = Some(format!(
+                                "Registration failed: {}",
+                                error.trim_end_matches('.')
+                            ));
                         }
                     }
                 }
@@ -1691,9 +1754,12 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
             OastProvider::Interactsh => {
                 poll_interactsh_from_store(&session.oast, &config, &client).await
             }
-            OastProvider::Boast => poll_boast(&config.server_url, &client).await.into(),
-            OastProvider::Custom => poll_custom(&config, &client).await.into(),
+            OastProvider::Boast => poll_boast(&config.server_url, &client).await,
+            OastProvider::Custom => poll_custom(&config, &client).await,
         };
+        if registration_failure.is_some() {
+            poll.failed = registration_failure;
+        }
         let operation_guard = operation_lock.lock().await;
         if !state.sessions.contains_session(session.id()) {
             prev_session_id = None;
@@ -1722,6 +1788,8 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
+        } else {
+            note_poll(&session, &config, &poll).await;
         }
         let interval = Duration::from_secs(latest_config.polling_interval_secs.max(1));
 
@@ -1782,11 +1850,39 @@ async fn log_unregistered(session: &Arc<SessionContext>, then: &str) {
     log_oast_warning(session, "OAST registration lost", message).await;
 }
 
-async fn log_oast_warning(session: &Arc<SessionContext>, title: &str, message: impl Into<String>) {
-    session
-        .event_log
-        .push(EventLevel::Warn, "oast", title, message)
-        .await;
+/// Keeps how a poll ended for the status, and says in the event log when
+/// polling begins to fail and when it works again, not at each poll.
+async fn note_poll(session: &Arc<SessionContext>, config: &OastConfig, poll: &OastPoll) {
+    // `log_unregistered` says this one, and the next round registers again.
+    if poll.unregistered {
+        return;
+    }
+    // "OAST callbacks lost" says why, and more.
+    let said = poll.failed.is_some() && poll.lost.is_some();
+    if !session.oast.note_outcome(config, poll.failed.clone()).await || said {
+        return;
+    }
+    let (level, title, message) = match &poll.failed {
+        Some(failed) => (
+            EventLevel::Warn,
+            "OAST polling failed",
+            format!("{failed}. Callbacks are not listed until it works again."),
+        ),
+        None => (
+            EventLevel::Info,
+            "OAST polling works again",
+            "The OAST server answers.".to_string(),
+        ),
+    };
+    log_oast(session, level, title, message).await;
+}
+
+async fn log_oast_warning(session: &Arc<SessionContext>, title: &str, message: String) {
+    log_oast(session, EventLevel::Warn, title, message).await;
+}
+
+async fn log_oast(session: &Arc<SessionContext>, level: EventLevel, title: &str, message: String) {
+    session.event_log.push(level, "oast", title, message).await;
     session.schedule_state_persist();
 }
 
@@ -1817,11 +1913,15 @@ pub(crate) async fn poll_session_interactsh(
     client: &reqwest::Client,
 ) {
     let config = session.oast.get_config().await;
-    if !config.enabled || config.provider != OastProvider::Interactsh {
+    if !config.enabled
+        || config.provider != OastProvider::Interactsh
+        || !session.oast.registration_matches_config(&config).await
+    {
         return;
     }
     let generation = session.oast.clear_generation();
     let poll = poll_interactsh_from_store(&session.oast, &config, client).await;
+    note_poll(session, &config, &poll).await;
     if poll.unregistered {
         let then = "and gets a new one when the proxy records into it again";
         log_unregistered(session, then).await;
@@ -1900,7 +2000,7 @@ async fn poll_interactsh_from_store(
         }
     };
     let Some((correlation_id, secret_key, private_key)) = snapshot else {
-        return OastPoll::default();
+        return OastPoll::failed("this session is not registered with the server");
     };
     let mut poll = poll_interactsh(
         &config.server_url,
@@ -2254,6 +2354,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state.config.data_dir);
     }
 
+    /// A state that polls a server which answers with what `answer` holds, and
+    /// how many polls have reached the server.
+    async fn polled_by_state(
+        provider: OastProvider,
+        answer: Arc<std::sync::Mutex<(&'static str, String)>>,
+    ) -> (
+        Arc<AppState>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        [tokio::task::JoinHandle<()>; 2],
+    ) {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = polls.clone();
+        let (url, server) = serve_interactsh(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            answer.lock().unwrap().clone()
+        })
+        .await;
+        let (state, _) = state_with_interactsh(&url).await;
+        let session = state.session().await;
+        session.oast.clear_registration().await;
+        session
+            .runtime
+            .update(RuntimeSettingsUpdate {
+                oast_token: (provider == OastProvider::Custom).then(|| "hidden".to_string()),
+                oast_provider: Some(provider),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        let poller = start_oast_poller_for_state(state.clone());
+        (state, polls, [server, poller])
+    }
+
+    /// Waits for `more` polls that began after this call to be done with.
+    async fn wait_for_polls(polls: &std::sync::atomic::AtomicUsize, more: usize) {
+        // The one after the last has begun once the last is done with.
+        let until = polls.load(Ordering::SeqCst) + more + 1;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while polls.load(Ordering::SeqCst) < until {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the server should be polled");
+    }
+
+    // A tester read the silence of a poll that failed as "the target made no
+    // call".
+    #[tokio::test]
+    async fn a_poll_that_fails_is_told_once_and_so_is_the_one_that_works_again() {
+        let answer = Arc::new(std::sync::Mutex::new((
+            "401 Unauthorized",
+            r#"{"error":"hidden in a body"}"#.to_string(),
+        )));
+        let (state, polls, tasks) = polled_by_state(OastProvider::Custom, answer.clone()).await;
+        let session = state.session().await;
+
+        wait_for_polls(&polls, 2).await;
+        let events = oast_events(&session).await;
+        assert_eq!(events.len(), 1, "one line, not one a poll: {events:?}");
+        assert!(events[0].contains("401 Unauthorized"), "{events:?}");
+        assert!(!events[0].contains("hidden"), "{events:?}");
+        assert_eq!(
+            session.oast.last_failure().await.as_deref(),
+            Some("Polling failed: the server answered 401 Unauthorized")
+        );
+
+        *answer.lock().unwrap() = ("200 OK", "[]".to_string());
+        wait_for_polls(&polls, 2).await;
+        assert_eq!(session.oast.last_failure().await, None);
+        let events = oast_events(&session).await;
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].contains("works again"), "{events:?}");
+
+        for task in tasks {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_registration_that_fails_is_told_without_what_the_server_said() {
+        let answer = Arc::new(std::sync::Mutex::new((
+            "500 Internal Server Error",
+            "hidden in a body".to_string(),
+        )));
+        let (state, polls, tasks) = polled_by_state(OastProvider::Interactsh, answer).await;
+        let session = state.session().await;
+
+        wait_for_polls(&polls, 2).await;
+        let events = oast_events(&session).await;
+        assert_eq!(events.len(), 1, "one line, not one a round: {events:?}");
+        assert!(events[0].contains("Registration failed"), "{events:?}");
+        assert!(events[0].contains("500 Internal"), "{events:?}");
+        assert!(!events[0].contains("hidden"), "{events:?}");
+        assert_eq!(
+            session.oast.last_failure().await.as_deref(),
+            Some("Registration failed: the server answered 500 Internal Server Error")
+        );
+
+        for task in tasks {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
+    }
+
     /// A session polled at a server that hands over what `next` holds.
     async fn polled_interactsh() -> (
         Arc<AppState>,
@@ -2464,7 +2670,7 @@ mod tests {
         ))
         .await;
 
-        let callbacks = poll_boast(&base, &reqwest::Client::new()).await;
+        let callbacks = poll_boast(&base, &reqwest::Client::new()).await.callbacks;
 
         assert!(callbacks.is_empty());
     }
@@ -2493,7 +2699,9 @@ mod tests {
             provider: OastProvider::Custom,
         };
 
-        let callbacks = poll_custom(&config, &reqwest::Client::new()).await;
+        let callbacks = poll_custom(&config, &reqwest::Client::new())
+            .await
+            .callbacks;
 
         assert!(callbacks.is_empty());
     }

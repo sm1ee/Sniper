@@ -14240,8 +14240,8 @@ async function loadOastCallbacks() {
   } catch (_) { /* ignore status fetch errors */ }
 }
 
-// The line under Callbacks: off, missing its server, registered, or the
-// custom server it polls. Provider names are the Settings select's.
+// The line under Callbacks: off, missing its server, why the last poll failed,
+// registered, or the custom server it polls. Provider names are the Settings select's.
 function oastStatusLine(status, runtime) {
   if (!runtime?.oast_enabled) return { text: "Off", registered: false };
   // Callbacks are polled for one session only.
@@ -14249,6 +14249,7 @@ function oastStatusLine(status, runtime) {
     return { text: "Polled only in the session the proxy records into", registered: false };
   }
   const provider = { interactsh: "Interactsh", boast: "BOAST", custom: "Custom" }[status?.provider] || "Custom";
+  if (status.last_failure) return { text: `${provider} · ${status.last_failure}`, registered: false };
   if (status.registered) {
     return { text: `${provider} · Registered (${status.payload_domain || status.correlation_id || ""})`, registered: true };
   }

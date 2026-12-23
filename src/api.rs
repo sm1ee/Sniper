@@ -10607,6 +10607,9 @@ struct OastStatusResponse {
     registered: bool,
     correlation_id: Option<String>,
     payload_domain: Option<String>,
+    /// Why the last poll or registration failed; absent once one works.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_failure: Option<String>,
 }
 
 async fn oast_status(
@@ -10623,6 +10626,7 @@ async fn oast_status(
         registered: reg.is_some(),
         correlation_id: reg.as_ref().map(|(cid, _)| cid.clone()),
         payload_domain: reg.map(|(_, domain)| domain),
+        last_failure: session.oast.last_failure().await,
     })
     .into_response()
 }
