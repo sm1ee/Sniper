@@ -157,6 +157,10 @@ when it is shorter than 16 characters, or when it is written another way there, 
 as percent-encoded. Outside a URL or a form, a password that is one capitalized
 word, several words, or not in Latin letters reads as a label and is sent too.
 
+Binary data is shown as hex with its text beside it, 256 bytes at a time, and where
+something in it is hidden, as text or by its size alone. Nothing in such data may
+name a password, as in a protobuf message. One that Sniper cannot tell is sent.
+
 Sniper keeps the conversation and the one before it in the session's folder,
 beside the traffic, and deletes them with the session. What the agent may do is not kept: after a restart it
 asks before sending. OMP and OpenCode also save each conversation, so Sniper has

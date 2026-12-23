@@ -99,6 +99,14 @@ const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     ("--clear-color", "`clear_color`"),
     ("`scope service-map --all-rows`", "the service_map tool"),
     ("`capture http annotate`", "capture.http.annotate"),
+    (
+        "bytes as base64 chunks",
+        "chunks, as text or the first bytes as hex,",
+    ),
+    (
+        "the bytes as base64",
+        "the bytes as text or the first as hex",
+    ),
     // The agent's answer has it beside the list.
     (
         "List the browsers Sniper knows on this platform:",
@@ -965,7 +973,19 @@ impl Tools {
             let shared: Value = self.get("/api/browser/share-sign-ins").await?;
             data = json!({ "share_sign_ins": shared["enabled"], "browsers": data });
         }
-        self.mask_all(&mut data);
+        let mut binary = Vec::new();
+        self.mask_all(&mut data, &mut binary);
+        let bytes: Vec<_> = binary
+            .iter()
+            .map(|text| STANDARD.decode(&**text).unwrap_or_default())
+            .collect();
+        if !bytes.is_empty() {
+            let shown = self.bytes_text(&bytes, 0).await?;
+            binary
+                .into_iter()
+                .zip(shown)
+                .for_each(|(text, shown)| *text = shown);
+        }
         // The server says what a write did.
         if !writes {
             let area = AREAS
@@ -1153,10 +1173,15 @@ impl Tools {
     }
 
     /// Hides what signs in where the shape of an answer shows it. The rest is
-    /// found by its value, as in every answer.
-    fn mask_all(&self, value: &mut Value) {
+    /// found by its value, as in every answer. `binary` gets the base64 of what
+    /// is no text.
+    fn mask_all<'a>(&self, value: &'a mut Value, binary: &mut Vec<&'a mut String>) {
         let fields = match value {
-            Value::Array(items) => return items.iter_mut().for_each(|item| self.mask_all(item)),
+            Value::Array(items) => {
+                return items
+                    .iter_mut()
+                    .for_each(|item| self.mask_all(item, binary))
+            }
             Value::Object(fields) => fields,
             _ => return,
         };
@@ -1168,10 +1193,10 @@ impl Tools {
             fields.insert("value".to_string(), json!(shown));
         }
         leave_out_taken(fields);
-        let binary = fields.get("body_encoding").is_some_and(|it| it == "base64");
+        let encoded = fields.get("body_encoding").is_some_and(|it| it == "base64");
         for (name, value) in fields.iter_mut() {
             let Value::String(text) = value else {
-                self.mask_all(value);
+                self.mask_all(value, binary);
                 continue;
             };
             if text.is_empty() {
@@ -1179,14 +1204,14 @@ impl Tools {
             }
             if acts::secret(name) {
                 *text = self.stand_in(text);
-            } else if binary && matches!(name.as_str(), "body" | "body_preview") {
-                *text = format!("(binary, {} bytes)", text.len() / 4 * 3);
+            } else if encoded && matches!(name.as_str(), "body" | "body_preview") {
+                binary.push(text);
             } else if name.ends_with("base64") {
                 let bytes = STANDARD.decode(&*text).unwrap_or_default();
-                *text = match String::from_utf8(bytes) {
-                    Ok(text) => self.raw_text(&text, true),
-                    Err(error) => format!("(binary, {} bytes)", error.as_bytes().len()),
-                };
+                match String::from_utf8(bytes) {
+                    Ok(plain) => *text = self.raw_text(&plain, true),
+                    Err(_) => binary.push(text),
+                }
             } else if matches!(name.as_str(), "request_text" | "raw_data" | "replace") {
                 *text = self.raw_text(text, name == "raw_data");
             }
@@ -1196,7 +1221,7 @@ impl Tools {
     /// A raw request with its headers as the agent sees them. In a `stream`
     /// a head can begin at any line: what came on a connection is cut into
     /// reads, not into requests.
-    fn raw_text(&self, text: &str, stream: bool) -> String {
+    pub(super) fn raw_text(&self, text: &str, stream: bool) -> String {
         let mut head = true;
         let lines = text.split('\n').map(|line| {
             head &= stream || !line.trim_end().is_empty();
@@ -1451,6 +1476,11 @@ mod tests {
         let help = |operation| help_text(&offered(operation).unwrap());
         let update = help("replay.update");
         assert_eq!(update.matches("Example").count(), 1, "{update}");
+        // It gets the bytes as text or as hex, not as the command line prints them.
+        for operation in ["tcp.get", "tcp.pending"] {
+            let text = help(operation);
+            assert!(!text.contains("base64"), "{text}");
+        }
         let delete = help("capture.http.delete");
         assert!(delete.contains(r#"{"ids":["<id>"]}"#), "{delete}");
         let evidence = help("target.service_map.packet.get");

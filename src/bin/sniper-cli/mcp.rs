@@ -39,6 +39,9 @@ const HIDDEN: &str = "[hidden by Sniper";
 const AROUND: usize = 40;
 /// Characters of one body in one answer.
 const BODY_PART: usize = 12_000;
+/// Bytes of one binary body in one answer, and of all that are in it.
+const BYTES_PART: usize = 256;
+const BYTES_ANSWER: usize = 2_048;
 /// Characters of one answer. Claude Code writes one of 50,000 to a file, which
 /// this agent has no tool to open.
 const ANSWER: usize = 45_000;
@@ -177,8 +180,8 @@ fn tool_list() -> Vec<Value> {
                 "request": number("Its number in History."),
                 "id": text("Its id, where another tool gave that instead."),
                 "tab": number("A Replay tab, instead of a captured request."),
-                "request_body_from": number("Read on in the request body from this character."),
-                "response_body_from": number("Read on in the response body from this character."),
+                "request_body_from": number("Read on in the request body from this character, or byte of a binary one."),
+                "response_body_from": number("Read on in the response body from this character, or byte of a binary one."),
             }),
             &[],
         ),
@@ -868,7 +871,14 @@ impl Tools {
             return Ok("(no body)".to_string());
         }
         if matches!(encoding, BodyEncoding::Base64) {
-            return Ok(format!("(binary, {} bytes)", body.len() / 4 * 3));
+            let data = STANDARD.decode(body.trim_end_matches(CUT));
+            let data = data.unwrap_or_default();
+            let (total, end) = (data.len(), from.saturating_add(BYTES_PART));
+            let mut shown = self.bytes_text(&[data], from).await?.remove(0);
+            if end < total && !field.is_empty() {
+                shown += &format!("\n[`{field}`: {end} goes on.]");
+            }
+            return Ok(shown);
         }
         // Before it is cut: a value can lie across two parts.
         let body = self.hide(body).await?;
@@ -881,6 +891,77 @@ impl Tools {
         Ok(format!(
             "{part}\n[Characters {from} to {end} of {total} characters. `{field}`: {end} goes on.]"
         ))
+    }
+
+    /// Binary data as hex with the text beside it, one part of each from
+    /// `from` on. Hex would show what signs in, so that is looked for first,
+    /// and a part that has some, or is near some, is given as text at most.
+    async fn bytes_text(&self, all: &[Vec<u8>], from: usize) -> Result<Vec<String>> {
+        // A value longer than this on either side is told by the cut.
+        const AROUND: usize = 8 * 1024;
+        const ROW: usize = 16;
+        // No byte reads as this.
+        const END: &str = "\n\u{e000}\n";
+        let (mut room, mut parts) = (BYTES_ANSWER, Vec::new());
+        let (mut text, mut masked) = (String::new(), String::new());
+        for data in all {
+            let start = from.min(data.len());
+            let part = start..data.len().min(start + BYTES_PART.min(room));
+            room = room.saturating_sub(part.len().next_multiple_of(ROW));
+            let first = part.start.saturating_sub(AROUND);
+            let around = &data[first..data.len().min(part.end + AROUND)];
+            // A text of two bytes a character has a zero in each.
+            let narrow: Vec<u8> = around.iter().copied().filter(|byte| *byte != 0).collect();
+            for bytes in [around, &narrow] {
+                let bytes = bytes.iter().map(|byte| match byte {
+                    b'\t' | b'\r' | b' '..=b'~' => char::from(*byte),
+                    // Ends a value, which a letter of another script does not.
+                    _ => '\n',
+                });
+                let bytes: String = bytes.collect();
+                // A name at the beginning of the data stands at none.
+                let cut = String::from_iter((first > 0).then_some(CUT));
+                text += &format!("{cut}{bytes}{CUT}{END}");
+                masked += &format!("{cut}{}{CUT}{END}", self.raw_text(&bytes, true));
+            }
+            // The cut before it is a character too.
+            parts.push((part.clone(), part.start - first + usize::from(first > 0)));
+        }
+        let hidden = self.hide(&masked).await?;
+        let (was, is): (Vec<_>, Vec<_>) = (text.split(END).collect(), hidden.split(END).collect());
+        let printed = |letter: char| match letter {
+            ' '..='~' => letter,
+            _ => '.',
+        };
+        let shown = all.iter().zip(parts).enumerate().map(|(at, (data, part))| {
+            let (at, (part, skipped)) = (at * 2, part);
+            let mut shown = format!("(binary, {} bytes", data.len());
+            if part.is_empty() {
+                return shown + ")";
+            }
+            if part.len() < data.len() {
+                shown += &format!("; {} to {} here", part.start, part.end);
+            }
+            if was.len() == is.len() && was[at..at + 2] == is[at..at + 2] {
+                shown += ")";
+                for (row, bytes) in data[part.clone()].chunks(ROW).enumerate() {
+                    let hex: String = bytes.iter().map(|byte| format!("{byte:02x} ")).collect();
+                    let text: String = bytes.iter().map(|it| printed(char::from(*it))).collect();
+                    let place = part.start + row * ROW;
+                    shown += &format!("\n{place:04x}  {hex:<48} {text}");
+                }
+                return shown;
+            }
+            shown += "; something in it is hidden)";
+            // With zeros in it, what is hidden can stand between them.
+            if was.len() == is.len() && was[at] == was[at + 1] {
+                let text = is[at].chars().skip(skipped).take(part.len());
+                shown += "\n";
+                shown.extend(text.map(printed));
+            }
+            shown
+        });
+        Ok(shown.collect())
     }
 
     async fn map(&self, origin: Option<String>) -> Result<ServiceMap> {

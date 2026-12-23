@@ -726,6 +726,108 @@ async fn the_agent_is_told_what_sniper_did_to_a_request() {
     }
 }
 
+// A picture, a protobuf message or a reply of a relayed service was "(binary,
+// 1026 bytes)", two more than it had, and nothing gave the bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_data_is_shown_as_bytes_without_what_signs_in() {
+    let fixture = Fixture::start().await;
+    let session = fixture.state.session().await;
+    let counted: Vec<u8> = (0..1024).map(|at| (at % 256) as u8).collect();
+    let password = concat!("hunt", "er22x");
+    let form = [&b"\xff\x01\x0e"[..], b"password=", password.as_bytes()].concat();
+    let form = [&form, &b"\xe9\x12shop"[..]].concat();
+    let wide = format!("password={password}");
+    let wide: Vec<u8> = wide.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let wide = [&b"\xff\xfe"[..], &wide].concat();
+    // One that begins in the first part, and ends behind it.
+    let long = [&[0xff; 240][..], b"password=", password.as_bytes()].concat();
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/octet-stream".parse().unwrap());
+    for body in [&counted, &form, &wide, &long] {
+        let message = |body: &[u8]| MessageRecord::from_headers_and_body(&headers, body, 4096);
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "POST".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            "/upload".into(),
+            Some(200),
+            1,
+            message(body),
+            Some(message(b"")),
+            vec![],
+            None,
+            None,
+        );
+        session.store.insert(record).await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let read = |request: Value| tools.call("request_read", request);
+
+    let first = read(json!({ "request": 1 })).await.unwrap();
+    for part in [
+        "(binary, 1024 bytes; 0 to 256 here)",
+        "0040  40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f  @ABCDEFGHIJKLMNO",
+        "`request_body_from`: 256 goes on.",
+    ] {
+        assert!(first.contains(part), "{part} in {first}");
+    }
+    assert!(!first.contains("\n0100  "), "{first}");
+    let last = read(json!({ "request": 1, "request_body_from": 768 })).await;
+    let last = last.unwrap();
+    assert!(last.contains("\n03f0  f0 f1"), "{last}");
+    assert!(!last.contains("goes on"), "{last}");
+
+    let hex = |text: &str| -> String { text.bytes().map(|byte| format!("{byte:02x} ")).collect() };
+    for number in [2, 3, 4] {
+        let shown = read(json!({ "request": number })).await.unwrap();
+        assert!(
+            shown.contains("something in it is hidden)"),
+            "{number}: {shown}"
+        );
+        for part in ["hunt", "h.u.n.t", &hex("hunt"), "68 00 75 00"] {
+            assert!(!shown.contains(part), "{number}: {part} in {shown}");
+        }
+    }
+    let shown = read(json!({ "request": 2 })).await.unwrap();
+    assert!(shown.contains("password=[hidden"), "{shown}");
+    assert!(shown.contains("shop"), "{shown}");
+
+    // What was relayed comes from another place, and through `action`.
+    let (host, port) = fixture.shop.split_once(':').unwrap();
+    let line = [b"password: ", password.as_bytes(), b"\r\n\xff"].concat();
+    let mut relayed = String::new();
+    for message in [
+        &b"\0\x01\x02\x03\xff"[..],
+        &form,
+        b"Cookie: s=q1w2e3r\r\n\xff",
+        &line,
+    ] {
+        let sent = fixture
+            .post(
+                &format!("/api/tcp/replay?session_id={}", fixture.session),
+                &json!({
+                    "target_host": host, "target_port": port.parse::<u16>().unwrap(),
+                    "tls": false, "wait_ms": 50, "messages": [STANDARD.encode(message)],
+                }),
+            )
+            .await;
+        let sent: Value = sent.json().await.unwrap();
+        let input = json!({ "operation": "tcp.get", "input": { "id": sent["id"] } });
+        relayed += &tools.call("action", input).await.unwrap();
+    }
+    for part in [
+        "0000  00 01 02 03 ff ",
+        "password=[hidden",
+        "Cookie: s=[hidden",
+    ] {
+        assert!(relayed.contains(part), "{part} in {relayed}");
+    }
+    for part in ["hunt", &hex("hunt"), "q1w2e3r"] {
+        assert!(!relayed.contains(part), "{part} in {relayed}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
     let fixture = Fixture::start().await;
