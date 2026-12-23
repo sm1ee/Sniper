@@ -12,6 +12,8 @@ use base64::{
 };
 use regex::Regex;
 
+use super::engine::MAX_ACTIVE_BODY_BYTES;
+
 /// A lexical token. Numbers and strings keep their source spelling until the
 /// parser needs their value.
 #[derive(Clone, Debug, PartialEq)]
@@ -278,9 +280,13 @@ impl CompileError {
     }
 }
 
-/// The longest string an expression may build. Templates hash and compare
-/// response text; nothing legitimate comes near this.
+/// The longest text a template may make out of a short one: with `repeat`,
+/// with padding, or by filling its markers.
 const MAX_TEXT: usize = 1024 * 1024;
+/// The longest text a helper may make of an answer: the largest body a scan
+/// reads and its headers, with three bytes for each, as `url_encode` writes
+/// them.
+const MAX_ANSWER_TEXT: usize = 3 * MAX_ACTIVE_BODY_BYTES + MAX_TEXT;
 /// The longest random string a template may ask for.
 const MAX_RANDOM_LENGTH: usize = 4096;
 
@@ -588,7 +594,7 @@ impl Expr {
 /// hash templates.
 pub fn mmh3_base64_py(bytes: &[u8]) -> Option<String> {
     let encoded = base64_py(bytes);
-    (encoded.len() <= MAX_TEXT).then(|| (murmur3(encoded.as_bytes()) as i32).to_string())
+    (encoded.len() <= MAX_ANSWER_TEXT).then(|| (murmur3(encoded.as_bytes()) as i32).to_string())
 }
 
 fn dsl_need_rank(needs: &[DslPrefilterNeed]) -> (u8, usize, usize) {
@@ -1176,10 +1182,24 @@ fn arithmetic<'v>(arith: Arith, a: Val<'_>, b: Val<'_>) -> Result<Val<'v>, EvalE
 }
 
 fn owned_text<'v>(text: String) -> Result<Val<'v>, EvalError> {
-    if text.len() > MAX_TEXT {
+    if text.len() > MAX_ANSWER_TEXT {
         return Err(EvalError("too_large"));
     }
     Ok(Val::Str(Cow::Owned(text)))
+}
+
+fn joined<'v>(parts: &[Val<'_>], separator: &str) -> Result<Val<'v>, EvalError> {
+    let mut out = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            out.push_str(separator);
+        }
+        out.push_str(&part.text());
+        if out.len() > MAX_ANSWER_TEXT {
+            return Err(EvalError("too_large"));
+        }
+    }
+    owned_text(out)
 }
 
 fn length_argument(value: &Val<'_>) -> Result<usize, EvalError> {
@@ -1562,13 +1582,42 @@ fn call<'v>(func: Func, args: Vec<Val<'v>>, pattern: Option<&Regex>) -> Result<V
             );
         }
         Func::TrimSpace => return owned_text(text(0).trim().to_string()),
-        Func::Replace => return owned_text(text(0).replace(text(1).as_ref(), &text(2))),
+        // Both measure before they write: a body written once for each of its
+        // letters would fill the memory first.
+        Func::Replace => {
+            let (input, from, to) = (text(0), text(1), text(2));
+            let found = input.matches(from.as_ref()).count();
+            let kept = input.len() - found * from.len();
+            if found.saturating_mul(to.len()).saturating_add(kept) > MAX_ANSWER_TEXT {
+                return Err(EvalError("too_large"));
+            }
+            return owned_text(input.replace(from.as_ref(), &to));
+        }
         Func::ReplaceRegex => {
             let pattern = pattern.ok_or(EvalError("pattern"))?;
-            return owned_text(pattern.replace_all(&text(0), text(2).as_ref()).into_owned());
+            let to = text(2);
+            let groups = to.matches('$').count();
+            let mut room = Some(MAX_ANSWER_TEXT);
+            let out = pattern
+                .replace_all(&text(0), |found: &regex::Captures<'_>| {
+                    let mut written = String::new();
+                    let most = groups
+                        .saturating_mul(found[0].len())
+                        .saturating_add(to.len());
+                    room = room.filter(|left| most <= *left).map(|left| {
+                        found.expand(&to, &mut written);
+                        left - written.len()
+                    });
+                    written
+                })
+                .into_owned();
+            return match room {
+                Some(_) => owned_text(out),
+                None => Err(EvalError("too_large")),
+            };
         }
-        Func::Concat => return owned_text(rest_texts(0).concat()),
-        Func::Join => return owned_text(rest_texts(1).join(&text(0))),
+        Func::Concat => return joined(&args, ""),
+        Func::Join => return joined(&args[1..], &text(0)),
         Func::ToNumber => match &args[0] {
             Val::Num(number) => Val::Num(*number),
             Val::Str(text) => Val::Num(text.trim().parse().map_err(|_| EvalError("type"))?),
@@ -2197,6 +2246,49 @@ mod tests {
         assert_eq!(eval("mmh3(base64_py(body))"), "-96116520");
         assert_eq!(eval("md5(body)"), "68c74b24d9ac904125812084458b6935");
         assert_eq!(eval("len(body)"), "5");
+    }
+
+    #[test]
+    fn a_helper_works_on_the_largest_body_a_scan_reads() {
+        // Not one byte of it is sent as it is in a query, so `url_encode`
+        // writes three for each.
+        let mut body = "<\t>".repeat(MAX_ACTIVE_BODY_BYTES / 3 - 5);
+        body.push_str("Example-Product");
+        let raw = Raw(body.into_bytes());
+        let eval = |source: &str| {
+            let expr = Expr::compile(source, Allow::default()).unwrap();
+            expr.eval(&raw).map(|value| value.text().into_owned())
+        };
+        for source in [
+            "contains(tolower(body), 'example-product')",
+            "contains(replace(body, 'Product', 'thing'), 'Example-thing')",
+            "contains(replace_regex(body, 'P[a-z]+$', '<$0>'), '<Product>')",
+            "contains(trim_space(body), 'Example-Product')",
+            "contains(base64_decode(base64(body)), 'Example-Product')",
+            "contains(url_encode(body), '%3C%09%3EExample-Product')",
+            "contains(concat('a', body, 'b'), 'Example-Productb')",
+        ] {
+            assert_eq!(eval(source).as_deref(), Ok("true"), "{source}");
+        }
+        assert!(mmh3_base64_py(&raw.0).is_some());
+        assert_eq!(
+            mmh3_base64_py(&raw.0).unwrap(),
+            eval("mmh3(base64_py(body))").unwrap()
+        );
+        // What makes a long text of a short one still ends, and before the
+        // text is there.
+        for source in [
+            "repeat('a', 1048577)",
+            "padding('a', 'b', 1048577, 'prefix')",
+            "concat(body, body, body, body)",
+            "join(body, 'a', 'b', 'c', 'd', 'e')",
+            "replace(body, '<', body)",
+            "replace(body, '', body)",
+            "replace_regex(body, '<', repeat('b', 1048576))",
+            "replace_regex(body, '(?s)^.*$', repeat('$0', 1000))",
+        ] {
+            assert_eq!(eval(source), Err(EvalError("too_large")), "{source}");
+        }
     }
 
     #[test]
