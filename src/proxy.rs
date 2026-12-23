@@ -1030,6 +1030,10 @@ const MAX_CACHED_PROXY_CLIENTS: usize = 32;
 /// small window of its own, which is what holds a sender back.
 const HTTP2_CONNECTION_WINDOW: u32 = (1 << 31) - 1;
 
+/// As much as hyper takes of HTTP/1.1. Its limit for HTTP/2 is 16 KB, which one
+/// large token and the metadata of a call go over.
+const HTTP2_MAX_HEADERS: u32 = 8192 + 4096 * 100;
+
 // No `Debug`: the key holds the chain's password, which `UpstreamProxy` keeps
 // out of its own debug form.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1131,7 +1135,8 @@ fn build_client_to(
         return Ok(client);
     }
     let mut builder = client_builder(upstream_insecure, proxy)?
-        .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW);
+        .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW)
+        .http2_max_header_list_size(HTTP2_MAX_HEADERS);
     builder = match over {
         RelayedOver::Http1 => builder.http1_only(),
         RelayedOver::ServersChoice => builder,
@@ -5353,7 +5358,8 @@ where
         .title_case_headers(true);
     builder
         .http2()
-        .initial_connection_window_size(HTTP2_CONNECTION_WINDOW);
+        .initial_connection_window_size(HTTP2_CONNECTION_WINDOW)
+        .max_header_list_size(HTTP2_MAX_HEADERS);
     if let Err(error) = builder
         .serve_connection_with_upgrades(TokioIo::new(io), service)
         .await

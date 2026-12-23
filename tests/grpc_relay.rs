@@ -703,3 +703,22 @@ async fn the_row_of_a_call_has_its_client() {
     assert_eq!(record.client_address, Some(proxy.ip()));
     assert_eq!(unread().await, 0, "the host was read");
 }
+
+#[tokio::test]
+async fn a_call_with_much_metadata_passes() {
+    let origin = origin(true, Arc::default()).await;
+    let (state, proxy) = start_proxy("grpc-metadata").await;
+    let mut channel = channel(&state, proxy, origin).await;
+    let large = HeaderValue::from_str(&"a".repeat(20_000)).unwrap();
+    let mut ask = unary(origin, "Unary");
+    ask.headers_mut().insert("x-large", large.clone());
+    let answer = soon("the answer", channel.send_request(ask)).await.unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.headers().get("x-large"), Some(&large));
+    let answer = soon("the body", answer.into_body().collect())
+        .await
+        .unwrap();
+    assert_eq!(answer.trailers().unwrap().get("x-large"), Some(&large));
+    let record = record_for(&state, "/echo.Echo/Unary").await;
+    assert_eq!(record.response_trailers.len(), 3);
+}
