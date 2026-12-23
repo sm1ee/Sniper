@@ -1,7 +1,11 @@
 //! ego lite, through its own command. It keeps the agent's tabs in a task space
 //! of their own, beside the person's.
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -82,6 +86,24 @@ struct ReadTab {
     current: bool,
 }
 
+/// A file that is there for as long as a round may go on. ego runs the script
+/// elsewhere, where the end of its command need not reach, so the script looks
+/// for this before each step.
+struct Leave(PathBuf);
+
+impl Leave {
+    fn new(name: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(name);
+        std::fs::File::create_new(&path).map(|_| Self(path))
+    }
+}
+
+impl Drop for Leave {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn run(
     command: &Path,
     server: &str,
@@ -99,8 +121,10 @@ async fn run(
     };
     // Unknown to the pages, which could have a line of theirs printed.
     let mark = format!("sniper-{} ", Uuid::new_v4().simple());
+    let leave = Leave::new(mark.trim()).map_err(|_| "Sniper cannot write a temporary file.")?;
     let given = json!({
         "mark": mark,
+        "leave": leave.0.to_string_lossy(),
         "space": drive.space,
         "creates": matches!(round.steps.first(), Some(Step::Goto { .. })),
         "takes": round.take,
@@ -125,6 +149,9 @@ async fn run(
         "slow": SLOW,
     });
     let script = script(&given);
+    // A round that is stopped, or whose answer is lost, leaves another page than
+    // the one that was read.
+    drive.page = None;
     let until = Instant::now() + if round.opened { STARTS } else { Duration::ZERO };
     let answer = loop {
         let answer = ask(command, server, &script, &mark).await?;
@@ -668,6 +695,8 @@ mod tests {
                 let outcome = ego.does(&mut drive, &[]).await;
                 assert!(outcome.with_person);
                 assert_eq!(outcome.failed.as_deref(), Some(WITH_PERSON));
+                // What was read before is not what is open now.
+                assert!(drive.page.is_none());
                 assert!(ego.calls().is_empty());
             }
             let round = Round {
@@ -679,6 +708,56 @@ mod tests {
             assert_eq!(ego.calls(), [json!([takes, "Shop · Sniper"])]);
             assert_eq!(drive.page.as_ref().unwrap().url, SHOP);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_round_that_is_stopped_goes_no_further_in_ego() {
+        let Some(ego) = Ego::new(json!([])) else {
+            return;
+        };
+        let mut drive = Drive::default();
+        ego.does(&mut drive, &[goto(SHOP)]).await;
+        // One that cannot see the file does nothing, and says so.
+        ego.change(|state| state["blind"] = json!(true));
+        let outcome = ego.does(&mut drive, &[click(false)]).await;
+        let why = "The round was stopped.".to_string();
+        assert_eq!((outcome.done, outcome.failed), (0, Some(why)));
+        ego.change(|state| state["blind"] = json!(false));
+        ego.does(&mut drive, &[]).await;
+        ego.change(|state| {
+            state["finished"] = json!(false);
+            state["elsewhere"] = json!(true);
+            state["slow"] = json!(1000);
+        });
+        // It can be in the middle of being written.
+        let now = || {
+            let kept = std::fs::read(&ego.kept).unwrap();
+            serde_json::from_slice::<Value>(&kept).unwrap_or_default()
+        };
+        let clicks = || {
+            let calls = now()["calls"].take();
+            let calls = calls.as_array().cloned().unwrap_or_default();
+            calls.iter().filter(|call| call[0] == "p1.click").count()
+        };
+        let until = |done: &dyn Fn() -> bool| {
+            let begun = Instant::now();
+            while !done() {
+                assert!(begun.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let steps = [click(false), click(false)];
+        {
+            let round = ego.does(&mut drive, &steps);
+            tokio::pin!(round);
+            while clicks() == 0 {
+                let a_while = Duration::from_millis(10);
+                assert!(timeout(a_while, &mut round).await.is_err());
+            }
+        }
+        until(&|| now()["finished"] == true);
+        assert_eq!(clicks(), 1);
     }
 
     #[cfg(unix)]
@@ -702,9 +781,12 @@ mod tests {
             opened: true,
             ..Round::default()
         };
+        drive.page = Some(Page::made_up(SHOP, ""));
         assert_eq!(ego.round(&mut drive, round).await, Err(BROKE.to_string()));
         let called = ego.calls().iter().filter(|it| it[0] == "p1.goto").count();
         assert_eq!(called, 1);
+        // Nobody knows what its marks stand for now.
+        assert!(drive.page.is_none());
         ego.change(|state| *state = json!({ "spaces": [] }));
         // One that Sniper opened just now is still starting.
         ego.change(|state| state["silent"] = json!(1));

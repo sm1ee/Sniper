@@ -4,6 +4,7 @@
 // The functions are those of ego's own guide.
 const fs = require("node:fs");
 const os = require("node:os");
+const { spawn } = require("node:child_process");
 const path = require("node:path");
 
 const [server, runtime] = process.argv.slice(2);
@@ -55,6 +56,10 @@ function pageOf(tab) {
     reload: async () => called("reload"),
     async click(target) {
       called("click", target);
+      if (state.slow) {
+        keep();
+        await new Promise((done) => wait(done, state.slow));
+      }
       const { dialog, late, leads, popup } = state.click ?? {};
       [state.open, state.next] = [dialog ?? late, dialog && late];
       if (leads) lead(leads);
@@ -158,8 +163,21 @@ if (state.old) delete api.createTaskSpace;
     process.exit(1);
   }
   const script = fs.readFileSync(0, "utf8");
+  // ego runs the script elsewhere, where the end of its command does not reach.
+  if (state.elsewhere && !process.env.SNIPER_TEST_ELSEWHERE) {
+    const env = { ...process.env, SNIPER_TEST_ELSEWHERE: "1" };
+    const stdio = ["pipe", "ignore", "ignore"];
+    const child = spawn(process.execPath, process.argv.slice(1), { detached: true, env, stdio });
+    child.stdin.end(script);
+    return void setInterval(() => {}, 1000);
+  }
+  if (state.blind) {
+    fs.existsSync = () => false;
+    require("node:module").syncBuiltinESMExports();
+  }
   const AsyncFunction = (async () => {}).constructor;
   await new AsyncFunction(...Object.keys(api), script)(...Object.values(api));
+  state.finished = true;
   keep();
   console.log('[1 "Shop · Sniper" ready: p1 "Title"]');
 })();
