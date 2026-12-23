@@ -580,10 +580,11 @@ pub async fn find(
         ctx = ctx.for_session(session, main);
     }
     ctx.preferred = crate::api::preferred_browser(state).await;
-    let (kind, instead_of) = super::drivable(&ctx, used).ok_or(
-        "The agent can use ego lite, Chrome, Edge, Brave and Chromium, and none of them is \
-         installed. Ask the person to install one.",
-    )?;
+    let missing = || match super::find_executable(BrowserKind::Ego) {
+        Some(_) => ego::NOT_SET_UP,
+        None => NOT_INSTALLED,
+    };
+    let (kind, instead_of) = super::drivable(&ctx, used).ok_or_else(missing)?;
     let running = match closed {
         true => Running::No,
         false => super::running(&ctx, kind).await,
@@ -673,6 +674,9 @@ fn went_on(url: &str) -> String {
 
 pub const WITH_PERSON: &str =
     "The person has the browser. End your turn and wait for them to write.";
+const NOT_INSTALLED: &str =
+    "The agent can use ego lite, Chrome, Edge, Brave and Chromium, and none of them is installed. \
+     Ask the person to install one.";
 const NO_TAB: &str = "No tab is open. Open a page with goto.";
 const CHANGED: &str = "The page has changed since you read it.";
 const IN_A_FRAME: &str =

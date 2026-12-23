@@ -27,14 +27,14 @@ const ROUND: Duration = Duration::from_secs(120);
 /// How long ego may take to listen after Sniper opened it.
 const STARTS: Duration = Duration::from_secs(25);
 
+pub const NOT_SET_UP: &str =
+    "The command that drives ego lite is not there. Ask the person to finish the setup that ego \
+     lite begins with.";
 const NO_ANSWER: &str = "ego lite does not answer. Ask the person to look at it.";
 const BROKE: &str = "ego lite broke off in the middle. Read the page to see how far it came.";
 
 pub async fn go(server: &str, drive: &mut Drive, round: Round<'_>) -> Result<Outcome, String> {
-    let command = super::super::command_found("ego-browser").ok_or(
-        "The command that drives ego lite is not there. Ask the person to finish the setup that \
-         ego lite begins with.",
-    )?;
+    let command = super::super::command_found("ego-browser").ok_or(NOT_SET_UP)?;
     run(&command, server, drive, round).await
 }
 
