@@ -542,6 +542,7 @@
       event.preventDefault();
       if (busy) stop();
       else say(text.value);
+      toggle: () => open(!isOpen()),
     });
     $("agentHeldRemove").addEventListener("click", () => {
       takeBack();

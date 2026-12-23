@@ -12304,6 +12304,7 @@ function bindAgentPanel() {
   const panel = document.getElementById("agentPanel");
   bindHorizontalWidthResizer(document.getElementById("agentResizer"), {
     sign: -1,
+    closes: { under: 300, toggle: agentController.toggle },
     getWidth: () => panel.getBoundingClientRect().width,
     setWidth: (width) => panel.style.setProperty("--agent-panel-width", `${clamp(Math.round(width), 300, 720)}px`),
     reset: () => panel.style.removeProperty("--agent-panel-width"),
@@ -29261,7 +29262,9 @@ function startDragResize(handle, { axisClass = null, cursor = null, onMove, onFi
   return stop;
 }
 
-function bindHorizontalWidthResizer(handle, { getWidth, setWidth, reset, sign = 1, canStart, persist } = {}) {
+// `closes` is for a panel with a button of its own: its narrowest width, and
+// what shows or hides it.
+function bindHorizontalWidthResizer(handle, { getWidth, setWidth, reset, sign = 1, canStart, persist, closes } = {}) {
   if (!handle) return;
   handle.addEventListener("dblclick", () => {
     reset();
@@ -29274,12 +29277,21 @@ function bindHorizontalWidthResizer(handle, { getWidth, setWidth, reset, sign = 
     if (persist) scheduleUiSettingsSave();
   });
   handle.addEventListener("mousedown", (event) => {
+    let closed = false;
     if (canStart && !canStart()) return;
     event.preventDefault();
     const startX = event.clientX, startWidth = getWidth();
     startDragResize(handle, {
       axisClass: "pane-resizing-x",
-      onMove: (moveEvent) => setWidth(startWidth + (moveEvent.clientX - startX) * sign),
+      onMove: (moveEvent) => {
+        const width = startWidth + (moveEvent.clientX - startX) * sign;
+        if (closes && width < closes.under / 2 !== closed) {
+          closed = !closed;
+          closes.toggle();
+        }
+        // It opens again as wide as it was.
+        setWidth(closed ? startWidth : width);
+      },
       onFinish: () => { if (persist) scheduleUiSettingsSave(); },
     });
   });
@@ -29383,6 +29395,7 @@ function bindSessionSidebarResizer(handle) {
   bindHorizontalWidthResizer(handle, {
     sign: 1,
     persist: true,
+    closes: { under: SESSION_SIDEBAR_MIN_WIDTH, toggle: toggleSessionSidebar },
     getWidth: () => els.sessionSidebar.getBoundingClientRect().width,
     setWidth: (width) => { state.sessionSidebarWidth = sanitizeSessionSidebarWidth(width); applySessionSidebarWidth(); },
     reset: () => { state.sessionSidebarWidth = null; applySessionSidebarWidth(); },

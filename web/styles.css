@@ -1232,7 +1232,9 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 .session-sidebar.is-collapsed {
   margin-left: calc(-1 * min(var(--session-sidebar-width, 208px), 45vw));
   visibility: hidden;
-  transition: margin-left var(--motion), visibility 0s 200ms;
+  /* A drag that closes it gives its old width back. Both go at one pace, or
+     the workspace would jump. */
+  transition: margin-left var(--motion), width var(--motion), visibility 0s 200ms;
 }
 
 /* The list's trailing edge: drag it, or focus it and press ←/→. It lies over
@@ -1287,6 +1289,7 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 
 .agent-panel.hidden {
   margin-right: calc(-1 * min(var(--agent-panel-width, 372px), 45vw));
+  transition: margin-right var(--motion), width var(--motion), display 200ms allow-discrete;
 }
 
 @starting-style {
@@ -2000,8 +2003,11 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   color: var(--point);
 }
 
-/* The gear, while the page it opens is on screen. */
-#sessionPageButton[aria-pressed="true"] {
+/* The gear while the page it opens is on screen, and the buttons of the two
+   side panels while these are open. */
+#sessionPageButton[aria-pressed="true"],
+#sessionSidebarToggle[aria-expanded="true"],
+#agentToggle[aria-expanded="true"] {
   border-color: var(--point-border);
   background: var(--point-soft);
   color: var(--point);
@@ -2480,7 +2486,8 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 
   .session-sidebar,
   .session-sidebar.is-collapsed,
-  .agent-panel {
+  .agent-panel,
+  .agent-panel.hidden {
     transition: none;
   }
 }

@@ -52,8 +52,9 @@ test("the session list slides in and out, and holds still under reduced motion",
   const collapsed = declared(".session-sidebar.is-collapsed");
   assert.match(collapsed, /margin-left: calc\(-1 \* min\(var\(--session-sidebar-width, 208px\), 45vw\)\);/, "by its own width");
   assert.match(collapsed, /visibility: hidden;/);
-  assert.ok(collapsed.includes(`transition: ${slide}, visibility 0s 200ms;`), "hidden after the slide");
-  assert.match(reducedMotion, /\.session-sidebar,\s*\.session-sidebar\.is-collapsed,\s*\.agent-panel \{\s*transition: none;\s*\}/);
+  // A drag that closes it gives it its old width back in the same slide.
+  assert.ok(collapsed.includes(`transition: ${slide}, width var(--motion), visibility 0s 200ms;`), "hidden after the slide");
+  assert.match(reducedMotion, /\.session-sidebar,\s*\.session-sidebar\.is-collapsed,\s*\.agent-panel,\s*\.agent-panel\.hidden \{\s*transition: none;\s*\}/);
 });
 
 const reducedMotion = [...css.matchAll(/@media \(prefers-reduced-motion: reduce\) \{((?:[^{}]*\{[^{}]*\})*[^{}]*)\}/g)]
@@ -66,7 +67,7 @@ test("menus, windows and the Agent panel slide, and hold still under reduced mot
   assert.match(declared(".session-context-menu"), /animation: menu-in 140ms/);
   // A menu is measured as soon as it is there, and a scaled one measures less.
   assert.doesNotMatch(css.match(/@keyframes menu-in \{[\s\S]*?\}\s*\}/)[0], /scale/);
-  for (const shown of [".modal-backdrop", ".agent-panel"]) {
+  for (const shown of [".modal-backdrop", ".agent-panel", ".agent-panel.hidden"]) {
     assert.match(declared(shown), /transition: [^;]*display 200ms allow-discrete;/, `${shown} stays until it has slid out`);
   }
   assert.match(declared(".modal-backdrop.hidden"), /pointer-events: none;/, "a window that goes takes no click");

@@ -333,7 +333,8 @@ test("the page keeps its tabs in place while a long list scrolls under them", ()
   // Its card clips, so a view with less room than it needs has to grow: the
   // list and the selected session were out of reach in a small window.
   assert.match(rule(".dashboard-shell"), /grid-template-rows: minmax\(min-content, 1fr\);/);
-  assert.match(css, /#sessionPageButton\[aria-pressed="true"\]\s*\{[^}]*color: var\(--point\);/);
+  // So do the buttons of the two side panels while these are open.
+  assert.match(css, /#sessionPageButton\[aria-pressed="true"\],\s*#sessionSidebarToggle\[aria-expanded="true"\],\s*#agentToggle\[aria-expanded="true"\]\s*\{[^}]*color: var\(--point\);/);
 });
 
 test("background and Overview renders leave the table untouched until All sessions opens", () => {
