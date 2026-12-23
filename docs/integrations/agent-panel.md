@@ -105,6 +105,38 @@ agent do that too. It sends nothing and changes nothing that waits on a card.
 The agent cannot read or write files, delete Findings, install templates, or work in
 another session. For those it tells you that you can, in the app.
 
+## Checking a finding
+
+With a finding the agent can name a control, the same request where the bug must
+not show, and what shows the bug in a response: a status, a text of the body or a
+header, up to three of them. Sniper compares the two captured responses with that
+at once, and refuses the finding when it does not tell them apart.
+
+Then Sniper itself sends the attack three times and the control once, after one
+card, and judges the answers. The agent has no say in it. The finding shows what
+came of it:
+
+| It says | It means |
+| --- | --- |
+| Reproduced 3 of 3 | Each time, the attack showed what the finding names, and the control did not |
+| Reproduced 1 of 3 | Not each time |
+| The control gives the same | What the finding names shows without the bug too, so it does not show the bug |
+| Signed out | The server answered as for nobody: a 401, or its page to sign in on |
+| Not checked | The card was skipped, or the server was busy or could not be reached |
+
+Press the line to see the two responses with what differs marked, and again for the
+request. **Retest** sends the requests once more, a day or a release later: **Still
+there**, **Gone** or **Signed out**. A request that was signed in with a sign-in you
+saved goes out with its newest values, and the line says as whom.
+
+Only a request whose method changes nothing, such as GET, is sent like this. The
+agent cannot send any other again. **Retest** can, once, without the control, after
+it has asked you.
+
+A finding of a rule has no such line and no **Retest**, and neither has one that the
+agent wrote without a control. The requests of a checked finding stay in History
+when its limit takes older ones. **Clear history** takes them too.
+
 ## Using a browser
 
 The agent can use a browser that Sniper opens: go to an address, click, type,

@@ -199,7 +199,9 @@ shows what to paste, how to mark a value and how to preview before sending.
 
 ### Findings
 
-Passive checks and template matches, each with its evidence highlighted.
+Passive checks and template matches, each with its evidence highlighted. A finding
+of the agent can be sent again: **Retest** says whether it is still there
+([how](docs/integrations/agent-panel.md#checking-a-finding)).
 
 <p align="center">
   <img src="docs/assets/sniper-v0.4.0-findings.jpg" width="800" alt="Findings from passive checks and template matches, with a Spring Boot health endpoint selected and the matched words highlighted in its response" />
