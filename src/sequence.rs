@@ -139,6 +139,10 @@ pub struct SequenceRunRecord {
     pub status: SequenceRunStatus,
     #[serde(default)]
     pub step_results: Vec<StepResult>,
+    /// Steps the sequence had. A run ends at the first one that fails, so it
+    /// can have fewer results; records from before this was kept lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_steps: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -149,7 +153,13 @@ pub struct SequenceRunSummary {
     pub started_at: DateTime<Utc>,
     pub completed_at: DateTime<Utc>,
     pub status: SequenceRunStatus,
+    /// Steps that ran, the one that failed included.
     pub step_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_steps: Option<usize>,
+    /// Which step failed, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl SequenceRunRecord {
@@ -162,7 +172,36 @@ impl SequenceRunRecord {
             completed_at: self.completed_at,
             status: self.status.clone(),
             step_count: self.step_results.len(),
+            planned_steps: self.planned_steps,
+            error: self.failure(),
         }
+    }
+
+    /// The step that ended a failed run, and its reason.
+    pub fn failure(&self) -> Option<String> {
+        let (index, step) = self
+            .step_results
+            .iter()
+            .enumerate()
+            .find(|(_, step)| step.error.is_some())?;
+        let planned = self
+            .planned_steps
+            .map(|steps| format!(" of {steps}"))
+            .unwrap_or_default();
+        Some(format!(
+            "step {}{planned}{}: {}",
+            index + 1,
+            in_quotes(&step.label),
+            step.error.as_deref().unwrap_or_default()
+        ))
+    }
+}
+
+/// A step's label behind its number; a step can have none.
+fn in_quotes(label: &str) -> String {
+    match label.trim() {
+        "" => String::new(),
+        label => format!(" (\"{label}\")"),
     }
 }
 
@@ -868,6 +907,7 @@ pub async fn run_sequence(
         completed_at,
         status,
         step_results,
+        planned_steps: Some(definition.steps.len()),
     };
 
     let (level, title, message) = if failed {
@@ -1307,6 +1347,7 @@ mod tests {
             completed_at: Utc::now(),
             status: SequenceRunStatus::Completed,
             step_results: Vec::new(),
+            planned_steps: None,
         };
         let mut restored_run = SequenceRunRecord {
             id: Uuid::new_v4(),
@@ -1318,6 +1359,7 @@ mod tests {
             step_results: (0..=MAX_SEQUENCE_RESTORED_RUN_STEP_RESULTS)
                 .map(|index| step_result(&format!("step-{index}")))
                 .collect(),
+            planned_steps: None,
         };
         restored_run.step_results[0].label = "x".repeat(MAX_SEQUENCE_RESTORED_RUN_FIELD_BYTES + 1);
         restored_run.step_results[1].status = Some(700);
@@ -1940,6 +1982,7 @@ mod tests {
                 completed_at: Utc::now(),
                 status: SequenceRunStatus::Completed,
                 step_results: Vec::new(),
+                planned_steps: None,
             }
         }
 

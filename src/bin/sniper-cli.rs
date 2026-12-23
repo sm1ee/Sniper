@@ -15197,7 +15197,14 @@ async fn handle_sequence(api: ApiClient, command: SequenceCommand) -> Result<()>
             attach_session_id(&mut result, session_id);
             if let Some(mut output) = failed_record_output("sequence run", &result) {
                 attach_session_id(&mut output, session_id);
-                return Err(cli_partial_apply_error("sequence run failed", output));
+                let failure = serde_json::from_value::<SequenceRunRecord>(result)
+                    .ok()
+                    .and_then(|run| run.failure());
+                let message = match failure {
+                    Some(failure) => format!("sequence run failed: {failure}"),
+                    None => "sequence run failed".to_string(),
+                };
+                return Err(cli_partial_apply_error(message, output));
             }
             print_json(&result)?;
             Ok(())

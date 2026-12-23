@@ -1,0 +1,122 @@
+//! What `sniper-cli sequence` says of a run that failed: a caller that sees
+//! only the answer needs the step and the reason.
+use std::{path::PathBuf, sync::Arc};
+
+use serde_json::{json, Value};
+use sniper::{config::AppConfig, state::AppState};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+struct Fixture {
+    dir: PathBuf,
+    api: String,
+    server: JoinHandle<()>,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let dir = std::env::temp_dir().join(format!("sniper-sequence-answers-{}", Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                data_dir: dir.clone(),
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 100,
+                max_transaction_entries: 100,
+                body_preview_bytes: 4096,
+            })
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let router = sniper::api::router(state);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir, api, server }
+    }
+
+    async fn command(&self, args: &[&str]) -> (i32, Value) {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+            .env("SNIPER_DATA_DIR", &self.dir)
+            .args(["--output", "compact", "--api", &self.api])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        let answer = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {output:?}"));
+        (output.status.code().unwrap(), answer)
+    }
+
+    /// Saves a sequence of one GET per path to a port that refuses, and gives
+    /// its id and the answer.
+    async fn create(&self, steps: &[(&str, &str)]) -> (String, Value) {
+        let id = Uuid::new_v4().to_string();
+        let steps: Vec<_> = steps
+            .iter()
+            .map(|(label, path)| {
+                json!({
+                    "id": Uuid::new_v4(), "label": label,
+                    "request": {
+                        "scheme": "http", "host": "127.0.0.1:1", "method": "GET", "path": path,
+                        "headers": [], "body": "", "body_encoding": "utf8", "preview_truncated": false,
+                    },
+                })
+            })
+            .collect();
+        let file = self.dir.join("sequence.json");
+        let sequence = json!({ "id": id, "name": "Example", "steps": steps });
+        std::fs::write(&file, sequence.to_string()).unwrap();
+        let (exit, answer) = self
+            .command(&[
+                "sequence",
+                "create",
+                "--file",
+                file.to_str().unwrap(),
+                "--yes",
+            ])
+            .await;
+        assert_eq!(exit, 0, "{answer}");
+        (id, answer)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_run_says_which_step_of_how_many_failed_and_why() {
+    let fixture = Fixture::start().await;
+    let (id, _) = fixture
+        .create(&[("Sign in", "/sign-in"), ("Profile", "/profile")])
+        .await;
+    let (exit, failed) = fixture
+        .command(&["sequence", "run", "--id", &id, "--yes"])
+        .await;
+    assert_eq!(exit, 5, "{failed}");
+    let message = failed["error"]["message"].as_str().unwrap();
+    assert!(
+        message
+            .starts_with("sequence run failed: step 1 of 2 (\"Sign in\"): Upstream request failed"),
+        "{message}"
+    );
+    let record = &failed["error"]["details"]["record"];
+    assert_eq!(record["planned_steps"], 2);
+    assert_eq!(record["step_results"].as_array().unwrap().len(), 1);
+
+    let (_, runs) = fixture.command(&["sequence", "runs"]).await;
+    let run = &runs[0];
+    assert_eq!(run["status"], "failed");
+    assert_eq!(
+        (&run["step_count"], &run["planned_steps"]),
+        (&json!(1), &json!(2))
+    );
+    assert_eq!(
+        format!("sequence run failed: {}", run["error"].as_str().unwrap()),
+        message
+    );
+}
