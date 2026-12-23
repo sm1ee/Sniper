@@ -888,11 +888,11 @@ impl Tools {
         };
         let rows = self.rows(&args).await?;
         let numbers: HashMap<_, _> = rows.iter().map(|row| (row.id, row.sequence)).collect();
-        let state = fuzzer_attack_state(record);
+        let state = fuzzer_attack_shown(json!(record.summary()));
         let mut text = format!(
             "Attack {}: {}, {}{}.\n",
             record.id,
-            state.as_str().unwrap_or_default(),
+            state["status"].as_str().unwrap_or_default(),
             record.requests_sent(),
             if is_sorted {
                 ", those that answered unlike the others first"

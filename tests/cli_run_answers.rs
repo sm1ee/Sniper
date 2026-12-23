@@ -166,6 +166,46 @@ async fn a_failed_attack_tells_what_was_sent_from_what_was_not() {
     }
 }
 
+// Only `status` said that an attack ran or was stopped. The others said that it
+// was completed, so a script went on with 1 of 3 results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_command_has_the_same_word_for_where_an_attack_is() {
+    let fixture = Fixture::start().await;
+    let waits = || async { std::future::pending::<&str>().await };
+    let target = axum::Router::new()
+        .route("/a", axum::routing::get(|| async { "found" }))
+        .route("/b", axum::routing::get(waits));
+    fixture.prepare_attack(target, &["a", "b", "c"]).await;
+
+    let run = ["fuzzer", "run", "--async", "--yes"];
+    let (exit, started) = fixture.command(&run).await;
+    assert_eq!(exit, 0, "{started}");
+    let started = &started["attack"];
+    assert_eq!(started["status"], "running", "{started}");
+    assert_eq!(started.get("completed_at"), None, "{started}");
+    let id = started["id"].as_str().unwrap();
+    let answers = || async {
+        let (_, list) = fixture.command(&["fuzzer", "list"]).await;
+        let (_, results) = fixture.command(&["fuzzer", "results", "--id", id]).await;
+        let odd = ["fuzzer", "results", "--id", id, "--sort", "odd"];
+        let (_, odd) = fixture.command(&odd).await;
+        let (_, status) = fixture.command(&["fuzzer", "status", "--id", id]).await;
+        [list[0].clone(), results, odd, status]
+    };
+    for answer in answers().await {
+        assert_eq!(answer["status"], "running", "{answer}");
+        assert_eq!(answer.get("completed_at"), None, "{answer}");
+    }
+
+    let stop = ["fuzzer", "stop", "--id", id, "--yes"];
+    let (exit, stopped) = fixture.command(&stop).await;
+    assert_eq!((exit, &stopped["status"]), (0, &json!("stopped")));
+    for answer in answers().await {
+        assert_eq!(answer["status"], "stopped", "{answer}");
+        assert!(answer["completed_at"].is_string(), "{answer}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_results_of_an_attack_begin_with_the_odd_one_when_asked() {
     let fixture = Fixture::start().await;

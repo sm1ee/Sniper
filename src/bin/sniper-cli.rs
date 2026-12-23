@@ -14602,7 +14602,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                         "The attack runs in the background. Read it with `fuzzer status --id {id}` or `fuzzer results --id {id}`, and stop it with `fuzzer stop --id {id}`.",
                         id = started.id
                     ),
-                    "attack": started,
+                    "attack": fuzzer_attack_shown(serde_json::to_value(&started)?),
                 });
                 if let Some(save_error) = workspace_save_error.as_ref() {
                     attach_workspace_save_error(&mut async_output, save_error);
@@ -14633,7 +14633,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 ));
             }
             let record_output = json_value_with_session_and_workspace_save_error(
-                &record,
+                &fuzzer_attack_shown(record_value),
                 workspace.session_id,
                 workspace_save_error.as_ref(),
             )?;
@@ -14647,9 +14647,9 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     session_id,
                 ))
                 .await?;
-            print_json(&json!({
+            print_json(&fuzzer_attack_shown(json!({
                 "id": record.id,
-                "status": fuzzer_attack_state(&record),
+                "status": record.status,
                 "running": record.running,
                 "stopped": record.stopped,
                 "started_at": record.started_at,
@@ -14659,7 +14659,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 "result_count": record.results.len(),
                 "failed_count": record.failed_count(),
                 "marker_count": record.marker_count,
-            }))
+            })))
         }
         FuzzerCommand::Stop(args) => {
             let session_id = resolve_session_id_arg(&api, args.session_id).await?;
@@ -14669,21 +14669,22 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     &json!({ "session_id": session_id }),
                 )
                 .await?;
-            print_json(&json!({
+            print_json(&fuzzer_attack_shown(json!({
                 "id": record.id,
-                "status": fuzzer_attack_state(&record),
+                "status": record.status,
                 "running": record.running,
                 "stopped": record.stopped,
                 "planned": record.planned,
                 "result_count": record.results.len(),
                 "failed_count": record.failed_count(),
-            }))
+            })))
         }
         FuzzerCommand::Results(args) => {
             let session_id = resolve_session_id_arg(&api, args.item.session_id).await?;
             let view: FuzzerAttackView = api.get_json(&args.path(session_id)).await?;
+            let mut shown = fuzzer_attack_shown(serde_json::to_value(&view.record)?);
             if args.sort.is_none() {
-                return print_json(&view.record);
+                return print_json(&shown);
             }
             let results = view
                 .oddest_first()
@@ -14695,7 +14696,6 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     Ok(result)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let mut shown = serde_json::to_value(&view.record)?;
             shown["results"] = results.into();
             print_json(&shown)
         }
@@ -14715,21 +14715,25 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 format!("/api/fuzzer/attacks?{query}")
             };
             let attacks: Vec<serde_json::Value> = api.get_json(&path).await?;
+            let attacks: Vec<_> = attacks.into_iter().map(fuzzer_attack_shown).collect();
             print_json(&attacks)
         }
     }
 }
 
-/// One word for where an attack is. The record keeps `status` to completed and
-/// failed, which older builds read, and says running and stopped apart.
-fn fuzzer_attack_state(record: &FuzzerAttackRecord) -> Value {
-    if record.running {
-        json!("running")
-    } else if record.stopped {
-        json!("stopped")
-    } else {
-        json!(record.status)
+/// An attack with one word for where it is as its `status`, and with the time
+/// of its end only once it has ended. The record keeps `status` to completed
+/// and failed, which older builds read, and says running and stopped apart.
+fn fuzzer_attack_shown(mut attack: Value) -> Value {
+    if attack["running"] == true {
+        attack["status"] = json!("running");
+        if let Some(attack) = attack.as_object_mut() {
+            attack.remove("completed_at");
+        }
+    } else if attack["stopped"] == true {
+        attack["status"] = json!("stopped");
     }
+    attack
 }
 
 /// Reads an attack until it ends; the attack itself caps how long that is.
