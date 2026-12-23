@@ -8084,6 +8084,7 @@ async fn use_browser_page(
     };
     let drive = state.drives.of(&state, session_id);
     let mut drive = drive.lock().await;
+    let was_active = state.sessions.active_session_id() == session_id;
     // Another round can have led the page elsewhere since the guard looked.
     let now = in_the_browser(&state, session_id, &drive, &steps).await;
     let (now, mut found) = match now {
@@ -8125,6 +8126,9 @@ async fn use_browser_page(
         () = state.agents.sends_no_more(token), if now.needs_asking() => {
             Err("The person stopped the agent.".to_string())
         }
+        () = sends_elsewhere(&state, session_id, was_active) => {
+            Err("The session no longer has this browser. Look at it, then go on.".to_string())
+        }
     };
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -8142,6 +8146,18 @@ async fn use_browser_page(
         state.agents.step(token, step);
     }
     browser_page(&state, session_id, &mut drive, &found, outcome, 0).await
+}
+
+/// Ends once what a session's browser sends goes to another session: the main
+/// listener is the active one's, and a port of its own can be closed.
+async fn sends_elsewhere(state: &AppState, session_id: Uuid, was_active: bool) {
+    let same = || match state.sessions.active_session_id() == session_id {
+        true => was_active,
+        false => !was_active && state.session_port_status(session_id).open,
+    };
+    while same() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The answer about the page that a round ended on.
@@ -13320,6 +13336,24 @@ mod tests {
         let (status, text) = call.await.unwrap();
         assert_eq!((status, text.contains("It changed")), (403, true), "{text}");
         assert!(shop.asked("Input.dispatchKeyEvent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_round_ends_when_its_session_loses_the_browser() {
+        let (it, shop) = agent_with_a_browser("sniper-route-agent-browser-lost").await;
+        let wait = serde_json::json!({
+            "session_id": it.session, "steps": [{ "do": "wait", "text": "Not there" }],
+        });
+        let call = it.call("POST", "/api/browser/page", wait);
+        while shop.asked("Runtime.evaluate").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The browser sends into this one from now on.
+        let next = it.state.sessions.create_session(Some("Other".into()));
+        it.state.activate_session(next.unwrap().id).await.unwrap();
+        let (status, text) = call.await.unwrap();
+        let why = "The session no longer has this browser. Look at it, then go on.";
+        assert_eq!((status, text.as_str()), (409, why));
     }
 
     #[tokio::test]
