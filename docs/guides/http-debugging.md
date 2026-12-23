@@ -456,7 +456,9 @@ such flag; filter with `--host` instead.
 ## Replaying a request with a change
 
 In the UI, right-click a history row, choose **Send to Replay** (⌘R), edit the raw
-request in the Replay tab, and press **Send**. The CLI takes the same three steps:
+request in the Replay tab, and press **Send**. From the second send on, **Changes**
+over the response marks what differs from the response before it; its menu
+compares with the first one. The CLI takes the same three steps:
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \

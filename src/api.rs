@@ -47,8 +47,12 @@ use crate::{
     fuzzer::{self, FuzzerAttackPayload},
     history_selection::{host_counts, selection_token, HistorySelection},
     match_replace::{MatchReplaceRule, MatchReplaceRulesPayload},
-    model::{BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, RequestTargetOverride},
+    model::{
+        BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, MessageRecord,
+        RequestTargetOverride,
+    },
     proxy,
+    response_changes::{self, Comparison},
     runtime::{RuntimeSettingsSnapshot, RuntimeSettingsUpdate},
     runtime_state::{self, RuntimeStateSnapshot},
     scanner::{scanner_config_token, validate_scanner_config, ScannerConfigSnapshot},
@@ -453,6 +457,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/app.js", get(app_js))
         .route("/tcp-capture.js", get(tcp_capture_js))
         .route("/agent.js", get(agent_js))
+        .route("/replay-changes.js", get(replay_changes_js))
         .route("/fuzzer-workflow.js", get(fuzzer_workflow_js))
         .route("/grpc-envelope.js", get(grpc_envelope_js))
         .route("/cbor-reader.js", get(cbor_reader_js))
@@ -706,6 +711,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             post(drop_response_intercept),
         )
         .route("/api/replay/send", post(send_replay))
+        .route("/api/replay/compare", post(compare_replay_responses))
         .route(
             "/api/fuzzer/attacks",
             get(list_fuzzer_attacks).post(run_fuzzer_attack),
@@ -8873,6 +8879,52 @@ async fn get_sequence_run(
     }
 }
 
+/// The two responses as the tab holds them: History can have lost a record since.
+#[derive(Deserialize)]
+struct ReplayComparePayload {
+    before: ReplayAnswer,
+    after: ReplayAnswer,
+}
+
+#[derive(Deserialize)]
+struct ReplayAnswer {
+    status: Option<u16>,
+    response: Option<MessageRecord>,
+}
+
+#[derive(Serialize)]
+struct ReplayComparison {
+    #[serde(flatten)]
+    comparison: Comparison,
+    /// Why there may be more changes, in words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
+}
+
+async fn compare_replay_responses(Json(payload): Json<ReplayComparePayload>) -> Response {
+    fn answer(of: &ReplayAnswer) -> response_changes::Answer<'_> {
+        response_changes::Answer {
+            status: of.status,
+            response: of.response.as_ref(),
+        }
+    }
+    let compared = tokio::task::spawn_blocking(move || {
+        response_changes::compare(answer(&payload.before), answer(&payload.after))
+    });
+    match compared.await {
+        Ok(comparison) => Json(ReplayComparison {
+            note: comparison.stopped.map(|stopped| stopped.sentence()),
+            comparison,
+        })
+        .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not compare the responses: {error}"),
+        )
+            .into_response(),
+    }
+}
+
 async fn send_replay(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -10350,6 +10402,13 @@ async fn agent_js() -> Response {
     )
 }
 
+async fn replay_changes_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../web/replay-changes.js"),
+    )
+}
+
 async fn fuzzer_workflow_js() -> Response {
     asset_response(
         "application/javascript; charset=utf-8",
@@ -10839,11 +10898,11 @@ mod tests {
     }
 
     use super::{
-        build_ws_replay_url, decode_ws_replay_control_payload, decode_ws_replay_payload,
-        get_target_site_map, normalize_replay_http_version, persist_bound_runtime_state,
-        sequence_run_error_status, validate_annotations_payload, validate_editable_request,
-        validate_editable_response, validate_match_replace_rules, validate_since,
-        validate_status_code, validate_status_range, validate_transaction_query,
+        build_ws_replay_url, compare_replay_responses, decode_ws_replay_control_payload,
+        decode_ws_replay_payload, get_target_site_map, normalize_replay_http_version,
+        persist_bound_runtime_state, sequence_run_error_status, validate_annotations_payload,
+        validate_editable_request, validate_editable_response, validate_match_replace_rules,
+        validate_since, validate_status_code, validate_status_range, validate_transaction_query,
         validate_ws_replay_headers, validate_ws_replay_text_payload, AnnotationsPayload,
         TransactionQuery, MAX_WS_REPLAY_OUTBOUND_MESSAGE_BYTES,
     };
@@ -11098,6 +11157,39 @@ mod tests {
             .await
             .expect("response body should be readable");
         serde_json::from_slice(&body).expect("response body should be valid JSON")
+    }
+
+    #[tokio::test]
+    async fn a_replay_tab_is_told_what_differs_and_why_there_may_be_more() {
+        let answer = |status: u16, body: &str, kept: usize| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("content-type", "application/json".parse().unwrap());
+            let response = MessageRecord::from_headers_and_body(&headers, body.as_bytes(), kept);
+            serde_json::json!({ "status": status, "response": response })
+        };
+        let compared = |after| async move {
+            let before = answer(200, r#"{"id":1002,"owner":"alice"}"#, 1024);
+            let payload = serde_json::json!({ "before": before, "after": after });
+            let payload = serde_json::from_value(payload).unwrap();
+            response_body_json(compare_replay_responses(Json(payload)).await).await
+        };
+        let whole = compared(answer(200, r#"{"id":1003,"owner":"alice"}"#, 1024)).await;
+        assert_eq!(
+            whole,
+            serde_json::json!({ "real": 1, "noise": 0, "changes": [{
+                "part": "body", "at": "id", "old": "1002", "new": "1003", "noise": false,
+                "range": { "start": 6, "end": 10 },
+            }] })
+        );
+        let cut = compared(answer(403, r#"{"id":1003,"owner":"alice"}"#, 12)).await;
+        assert_eq!(
+            (&cut["real"], &cut["stopped"]),
+            (&serde_json::json!(2), &serde_json::json!("cut_body"))
+        );
+        assert!(
+            cut["note"].as_str().unwrap().contains("only the beginning"),
+            "{cut}"
+        );
     }
 
     fn test_app_config(name: &str) -> AppConfig {

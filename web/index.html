@@ -1236,6 +1236,10 @@
                   <button class="replay-view-tab" data-replay-target="response" data-replay-view="hex" title="Response headers and decoded body bytes; reconstructed headers, not a wire transcript">Hex</button>
                   <button class="replay-fields-tab" hidden data-fields-target="response" title="Inspect Protobuf, MessagePack, CBOR or gRPC fields">Fields</button>
                   <button class="replay-view-tab" data-replay-target="response" data-replay-view="render" title="The page as a browser draws it, sandboxed: no scripts, forms, navigation or network">Render</button>
+                  <span class="replay-changes" id="replayChanges" hidden>
+                    <button class="view-tab" id="replayChangesButton" type="button" aria-pressed="false">Changes</button>
+                    <button class="view-tab replay-changes-caret" id="replayChangesMenu" type="button" aria-haspopup="menu" aria-label="Compare with" title="Compare with" hidden>▾</button>
+                  </span>
                 </div>
               </header>
               <div class="editor-panel">
@@ -2567,6 +2571,7 @@
     <script src="/protobuf-fields.js" defer></script>
     <script src="/tcp-capture.js" defer></script>
     <script src="/agent.js" defer></script>
+    <script src="/replay-changes.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

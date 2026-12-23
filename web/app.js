@@ -2605,6 +2605,7 @@ function bindEvents() {
     });
   });
 
+  globalThis.SniperReplayChanges?.init(replayChangesHost());
   globalThis.SniperProtobufFields?.init(() => {
     const tab = getActiveReplayTab();
     return {
@@ -19107,6 +19108,53 @@ function renderReplayResponseView(text) {
   // Every path that redraws the response comes through here, so Render follows.
   syncReplayResponsePreview(text);
   globalThis.SniperProtobufFields?.sync();
+  globalThis.SniperReplayChanges?.sync();
+}
+
+// What the Changes button over a Replay response needs of the app.
+function replayChangesHost() {
+  const { field, set } = SniperReplayChanges.changesField(CM);
+  const response = () => getActiveReplayTab()?.responseRecord?.response;
+  const isText = () => ["pretty", "raw"].includes(shownResponseView(state.replayMessageViews.response, response()));
+  return {
+    box: document.getElementById("replayChanges"),
+    button: document.getElementById("replayChangesButton"),
+    menuButton: document.getElementById("replayChangesMenu"),
+    tab: getActiveReplayTab,
+    text: () => (response() && isText() && _replayResponseCMView ? _replayResponseCMView.getContent() : null),
+    body: (message) => readableMessage(message).body_preview || "",
+    // The changes are marked in the text, which Hex, Render and Fields do not show.
+    showText() {
+      globalThis.SniperProtobufFields?.close("response");
+      if (isText()) return;
+      state.replayMessageViews.response = "pretty";
+      renderReplayViewTabs();
+      renderReplayViewContent("response");
+    },
+    async compare(...records) {
+      const [before, after] = records.map(({ status, response }) => ({ status, response: readableMessage(response) }));
+      const answer = await fetch("/api/replay/compare", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ before, after }),
+      });
+      await requireOkResponse(answer, "Failed to compare the responses.");
+      return answer.json();
+    },
+    menu: showChoiceMenu,
+    paint(changes, first) {
+      const view = _replayResponseCMView?.view;
+      if (!view) return;
+      // The view is made anew for Hex.
+      if (!view.state.field(field, false)) view.dispatch({ effects: CM.StateEffect.appendConfig.of(field) });
+      view.dispatch({ effects: set.of(changes) });
+      // What a search found stays in sight.
+      if (first !== undefined && !state.replayMessageSearch?.response) {
+        view.dispatch({ effects: CM.EditorView.scrollIntoView(first, { y: "nearest", yMargin: 40 }) });
+      }
+    },
+    fail: (error) => showToast(error?.message || "Failed to compare the responses.", "error"),
+  };
 }
 
 function syncReplayResponsePreview(placeholder) {
@@ -38411,6 +38459,12 @@ const sniperCMTheme = CM.EditorView.theme({
   ".tok-diff-added":   { color: "var(--success, #50c878)", background: "rgba(80, 200, 120, 0.12)" },
   ".tok-diff-removed": { color: "var(--danger, #e05252)", background: "rgba(200, 80, 80, 0.12)", textDecoration: "line-through" },
   ".tok-diff-header":  { color: "var(--point, #7d91ab)", fontWeight: "600" },
+  /* ── What changed since another response ── */
+  ".tok-change":       { background: "color-mix(in srgb, var(--point) 30%, transparent)", borderRadius: "3px" },
+  ".tok-change-noise": { background: "color-mix(in srgb, var(--text) 7%, transparent)", borderRadius: "3px" },
+  ".tok-change-noise, .tok-change-noise *": { color: "var(--text-dim)", fontWeight: "inherit" },
+  ".tok-change-note":  { color: "var(--text-soft)", margin: "0 0 0 1ch" },
+  ".tok-change-note.is-line": { display: "block", margin: "0" },
   /* ── Payload placeholder ── */
   ".tok-payload":      { color: "var(--warning, #e0a050)", background: "rgba(201, 169, 110, 0.2)", borderRadius: "3px", padding: "0 2px", fontWeight: "600" },
   ".tok-byte-a7":      { color: "var(--token-plain-color, #cdd2da)", opacity: "0.55" },

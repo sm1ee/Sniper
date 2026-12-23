@@ -78,6 +78,9 @@ works.
   the match & replace rules.
 - `src/fuzzer.rs`, `src/websocket.rs`: the payload fuzzer engine and WebSocket
   capture.
+- `src/response_changes.rs`, `web/replay-changes.js`: what differs between two
+  responses. Replay's Changes button, `sniper-cli` and the agent ask the same
+  function; the window only finds the place of each change in the text it shows.
 - `src/tcp_capture.rs`, `web/tcp-capture.js`: the TCP and UDP relay. Each
   session's listeners relay to one target each, on loopback or, for listed
   devices, every interface; they can decrypt TLS with Sniper's CA. The proxy
