@@ -14277,7 +14277,7 @@ function renderOastCallbacks() {
         const selected = cb.id === state.selectedOastId ? "selected" : "";
         return `<tr class="history-row ${selected}" data-oast-id="${cb.id}">
           <td>${escapeHtml(formatTimestamp(cb.received_at))}</td>
-          <td>${escapeHtml(cb.protocol)}</td>
+          <td>${escapeHtml(cb.protocol.toUpperCase())}</td>
           <td>${escapeHtml(cb.remote_addr)}</td>
           <td>${escapeHtml(cb.correlation_id)}</td>
         </tr>`;
@@ -14345,7 +14345,7 @@ async function loadOastDetail(id) {
     || state._oastDetailGeneration !== generation) {
     return;
   }
-  if (els.oastDetailTitle) els.oastDetailTitle.textContent = `${cb.protocol} from ${cb.remote_addr}`;
+  if (els.oastDetailTitle) els.oastDetailTitle.textContent = `${cb.protocol.toUpperCase()} from ${cb.remote_addr}`;
   if (els.oastDetailView) {
     els.oastDetailView.textContent = [
       `Protocol: ${cb.protocol}`,
