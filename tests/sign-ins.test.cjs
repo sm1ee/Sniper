@@ -195,6 +195,13 @@ test("one line says who looks signed out, and Update says where the values are f
   assert.equal(f.page.activeElement, "request", "the button is gone, and had the focus");
   assert.equal(f.tab.requestText, "GET / HTTP/1.1\nCookie: s=9\n\n");
   assert.equal(f.line(), "From #128, 2 min ago");
+  // It is about the values that are in the request: another choice ends it.
+  await f.controller.signIn(f.tab, null);
+  assert.equal(f.line(), null);
+  await f.receive("r1");
+  f.get("replaySignInUpdate").press();
+  await settle();
+  assert.equal(f.line(), "From #128, 2 min ago");
   // Another tab has no line, and the next answer takes it away.
   const own = f.app.active;
   f.app.active = { id: "t2", requestText: "", responseRecord: null };

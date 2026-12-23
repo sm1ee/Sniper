@@ -58,7 +58,10 @@
       const changed = await call("/api/sign-ins/put", { ...app.draft(tab), name, text: before });
       // Typed meanwhile.
       if (tab.requestText !== before) return signIn(tab, name);
+      // Where the last values were from is not said of these.
+      lines.delete(tab);
       app.setText(tab, changed.text);
+      draw();
     }
 
     function item(label, press, mark) {
