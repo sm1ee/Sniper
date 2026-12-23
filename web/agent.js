@@ -160,11 +160,12 @@
     return blocks;
   }
 
-  async function dataUrl(blob, type) {
+  async function inBase64(blob) {
     let bytes = "";
     for (const byte of new Uint8Array(await blob.arrayBuffer())) bytes += String.fromCharCode(byte);
-    return `data:${type};base64,${root.btoa(bytes)}`;
+    return root.btoa(bytes);
   }
+  const dataUrl = async (blob, type) => `data:${type};base64,${await inBase64(blob)}`;
 
   // A picture as it goes to the agent, in a data: URL: as it is where it is
   // small enough, and else drawn again, which leaves one frame of a moving one.
@@ -233,7 +234,9 @@
     let unread = [];
     let session = null, conversation = null, mode = "ask", choice = null, busy = false;
     let previous = false, agents = [], last = null, reading = Promise.resolve();
-    let pointed = null, leftOut = null, sending = false;
+    let pointed = null, leftOut = null;
+    // The sessions whose message is on its way.
+    const sending = new Set();
     // The lines an empty conversation shows, and the one in a session's field.
     let offered = null;
     const wrote = new Map();
@@ -504,17 +507,20 @@
 
     // The last message once more, about the request it was about and not the one
     // on screen now. What was said names that by its label alone.
-    async function tryAgain() {
+    function tryAgain() {
       const { text: words, about: label, pictures: ids = [] } = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you").pop();
       const [, kind, number] = label?.match(/^(#|Replay )(\d+)/) || [];
-      const again = ids.map(async (id) => {
-        const response = await app.request(pictureUrl(id));
-        if (!response.ok) throw new Error("An image of this message could not be read.");
-        const blob = await response.blob();
-        return { url: await dataUrl(blob, blob.type) };
-      });
       const at = kind ? { label, [kind === "#" ? "request" : "tab"]: Number(number) } : null;
-      return Promise.all(again).then((shown) => say(words, at, shown)).catch(app.fail);
+      say(words, at, ids.map((id) => ({ url: pictureUrl(id) })));
+    }
+
+    // An image as it is sent. One in the field has its bytes in its address,
+    // one of an earlier message is read again.
+    async function bytesOf({ url }) {
+      if (url.startsWith("data:")) return url.split(",")[1];
+      const response = await app.request(url);
+      if (!response.ok) throw new Error("An image of this message could not be read.");
+      return inBase64(await response.blob());
     }
 
     function drawTime() {
@@ -844,17 +850,18 @@
 
     async function say(words, at = pointed, shown = []) {
       const owner = session;
-      if (!(words.trim() || shown.length) || sending || !owner) return;
-      sending = true;
+      if (!(words.trim() || shown.length) || sending.has(owner) || !owner) return;
+      sending.add(owner);
       try {
         // The agent reads the tab as it was saved.
         if (at?.tab) await app.save();
+        const images = await Promise.all(shown.map(bytesOf));
         await post(owner, "message", {
           text: words,
           about: at ? { label: at.label, request: at.request, tab: at.tab } : undefined,
           // The words of a button are English, whatever the person speaks.
           language: !words.trim() || BUTTONS.some((each) => words.includes(each)) ? app.language : undefined,
-          pictures: shown.length ? shown.map(({ url }) => url.split(",")[1]) : undefined,
+          pictures: images.length ? images : undefined,
         });
         hold(owner, held(owner).filter((each) => !shown.includes(each)));
         if (owner === session) {
@@ -866,7 +873,7 @@
       } catch (error) {
         app.fail(error);
       }
-      sending = false;
+      sending.delete(owner);
     }
 
     function open(shown) {

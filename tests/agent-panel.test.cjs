@@ -1293,6 +1293,48 @@ test("the images of a message are small in the conversation and large with a cli
   assert.deepEqual(held(f), [inUrl("a")], "the field keeps its own");
 });
 
+test("Try again sends once, and to the session it was pressed in", async () => {
+  const f = fixture(), { request } = f.app, waiting = [];
+  f.app.request = async (url, options) => {
+    if (!options) await new Promise((resolve) => waiting.push(resolve));
+    return request(url, options);
+  };
+  const failed = [{ id: 1, kind: "you", text: "Look", pictures: ["p1"] }, { id: 2, kind: "error", text: "Overloaded" }];
+  f.say(failed, { working: false });
+  f.press("Try again");
+  f.press("Try again");
+  f.controller.show("s2");
+  await settle();
+  for (const go of waiting) { go(); await settle(); }
+  assert.deepEqual(f.posts().map(([, { session_id, text, pictures }]) => [session_id, text, pictures]), [["s1", "Look", [inBody("kept")]]]);
+  // An image that is gone is said, and it can be pressed again.
+  f.controller.show("s1");
+  f.say(failed, { working: false });
+  f.app.request = async () => ({ ok: false });
+  for (const _ of "12") { f.press("Try again"); await settle(); }
+  assert.deepEqual(f.failures, Array(2).fill("An image of this message could not be read."));
+});
+
+test("a message that waits holds back no other session", async () => {
+  const f = fixture(), { request } = f.app;
+  let answer;
+  f.app.request = async (url, options) => {
+    if (options?.body.includes('"s1"')) await new Promise((resolve) => { answer = resolve; });
+    return request(url, options);
+  };
+  await send(f, "Look");
+  await send(f, "Look");
+  f.controller.show("s2");
+  await send(f, "Hello");
+  assert.deepEqual(f.posts().map(([, { session_id, text }]) => [session_id, text]), [["s2", "Hello"]]);
+  answer();
+  await settle();
+  assert.deepEqual(f.posts().map(([, { session_id, text }]) => [session_id, text]), [["s2", "Hello"], ["s1", "Look"]]);
+  // Its words are out of its field, and the next ones go.
+  f.controller.show("s1");
+  assert.equal(f.get("agentText").value, "");
+});
+
 test("a message without words says which language the person has", async () => {
   const f = fixture();
   f.app.language = "ko-KR";
