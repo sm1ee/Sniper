@@ -722,3 +722,40 @@ async fn a_call_with_much_metadata_passes() {
     let record = record_for(&state, "/echo.Echo/Unary").await;
     assert_eq!(record.response_trailers.len(), 3);
 }
+
+#[tokio::test]
+async fn an_answer_dropped_in_intercept_has_no_status_of_the_server() {
+    let origin = origin(true, Arc::default()).await;
+    let (state, proxy) = start_proxy("grpc-dropped").await;
+    let session = state.session().await;
+    let intercept = RuntimeSettingsUpdate {
+        intercept_enabled: Some(true),
+        intercept_scope_only: Some(false),
+        ..Default::default()
+    };
+    session.runtime.update(intercept).await.unwrap();
+    let mut channel = channel(&state, proxy, origin).await;
+    let answer = tokio::spawn(channel.send_request(unary(origin, "Unary")));
+    let drops = async {
+        loop {
+            for held in session.intercepts.list().await {
+                let request = session.intercepts.get(held.id).await.unwrap().request;
+                let _ = session.intercepts.forward(held.id, request, false).await;
+            }
+            for held in session.response_intercepts.list().await {
+                let _ = session.response_intercepts.drop_response(held.id).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    soon("the held answer", drops).await;
+    let answer = soon("the answer", answer).await.unwrap().unwrap();
+    assert_eq!(answer.status(), 502);
+    let answer = soon("the body", answer.into_body().collect())
+        .await
+        .unwrap();
+    assert_eq!(answer.trailers(), None);
+    let record = record_that(&state, "/echo.Echo/Unary", |_| true).await;
+    assert_eq!(record.response_trailers, []);
+}

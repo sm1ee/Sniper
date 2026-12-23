@@ -5775,6 +5775,9 @@ async fn pass_on_whole_answer(
                     record.response = Some(response_capture);
                     record = record.with_response_http_version(Version::HTTP_11);
                     record.notes.push(message.to_string());
+                    // They say how the dropped answer went.
+                    trailers.clear();
+                    record.response_trailers.clear();
                     response
                 }
             }
