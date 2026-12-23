@@ -164,6 +164,77 @@ async fn mitm_connect_tls_failure_after_200_records_connect_success_status() {
     proxy_handle.abort();
 }
 
+// A client that looks a name up itself opens the tunnel to the address, and
+// `curl --connect-to` opens it to another host. TLS and `Host` then name what it
+// asked for: that was refused, and the server heard the wrong name.
+#[tokio::test]
+async fn a_tunnel_to_another_host_carries_the_name_its_client_asks_for() {
+    let upstream = start_https_upstream().await;
+    let port = upstream.port;
+    let config = AppConfig {
+        proxy_addr: "127.0.0.1:0".parse().unwrap(),
+        ui_addr: "127.0.0.1:0".parse().unwrap(),
+        max_entries: 100,
+        max_transaction_entries: 100,
+        body_preview_bytes: 4096,
+        data_dir: std::env::temp_dir().join(format!("sniper-test-named-{}", uuid::Uuid::new_v4())),
+    };
+    let data_dir = config.data_dir.clone();
+    let state = Arc::new(AppState::new(config).unwrap());
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_handle = tokio::spawn(serve_proxy(proxy_listener, state.clone()));
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(state.certificates.root_der_bytes().to_vec().into())
+        .unwrap();
+    let connector = TlsConnector::from(Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let ask = async |target: &str, host: &str, more: &str| {
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let connect = format!("CONNECT {target}:{port} HTTP/1.1\r\nHost: {target}:{port}\r\n\r\n");
+        stream.write_all(connect.as_bytes()).await.unwrap();
+        assert!(read_headers(&mut stream).await.starts_with("HTTP/1.1 200"));
+        let name = ServerName::try_from("shop.example.com").unwrap();
+        let mut stream = connector.connect(name, stream).await.unwrap();
+        let request = format!("GET /secure HTTP/1.1\r\nHost: {host}:{port}\r\n{more}\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        // A refused upgrade leaves the connection open, so only the head is read.
+        read_headers(&mut stream).await.to_ascii_lowercase()
+    };
+    let close = "Connection: close\r\n";
+    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for target in ["127.0.0.1", "localhost"] {
+        for more in [close, upgrade] {
+            let answer = ask(target, "shop.example.com", more).await;
+            assert!(answer.starts_with("http/1.1 200"), "{target}: {answer}");
+            assert!(answer.contains("x-sni: shop.example.com\r\n"), "{answer}");
+            let host = format!("x-host: shop.example.com:{port}\r\n");
+            assert!(answer.contains(&host), "{answer}");
+        }
+        // The row says where the request went.
+        wait_for_record(
+            &state.session().await.store,
+            |record| record.method == "GET" && record.host == format!("{target}:{port}"),
+            "a request in the tunnel",
+        )
+        .await;
+        // A name that nothing in the tunnel asked for is still refused.
+        let answer = ask(target, "other.example.com", close).await;
+        assert!(answer.starts_with("http/1.1 400"), "{target}: {answer}");
+    }
+
+    proxy_handle.abort();
+    upstream.handle.abort();
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
 async fn wait_for_record(
     store: &TransactionStore,
     predicate: impl Fn(&TransactionSummary) -> bool,
@@ -244,9 +315,12 @@ async fn start_https_upstream() -> HttpsUpstream {
 
             tokio::spawn(async move {
                 let tls_stream = acceptor.accept(stream).await.unwrap();
+                let sni = tls_stream.get_ref().1.server_name().unwrap_or("none");
+                let sni = sni.to_string();
                 let io = TokioIo::new(tls_stream);
-                let service = service_fn(|request: Request<Incoming>| async move {
+                let service = service_fn(|request: Request<Incoming>| async {
                     let path = request.uri().path().to_string();
+                    let host = request.headers()["host"].clone();
                     let body = request.into_body().collect().await.unwrap().to_bytes();
                     let payload = if path == "/secure" && body.is_empty() {
                         "{\"message\":\"secure-world\"}"
@@ -257,6 +331,8 @@ async fn start_https_upstream() -> HttpsUpstream {
                     let response = Response::builder()
                         .status(StatusCode::OK)
                         .header("content-type", "application/json")
+                        .header("x-sni", &sni)
+                        .header("x-host", host)
                         .body(Body::from(payload))
                         .unwrap();
                     Ok::<_, Infallible>(response)
@@ -273,7 +349,7 @@ async fn start_https_upstream() -> HttpsUpstream {
     HttpsUpstream { handle, port }
 }
 
-async fn read_headers(stream: &mut TcpStream) -> String {
+async fn read_headers(stream: &mut (impl AsyncReadExt + Unpin)) -> String {
     let mut response = Vec::new();
     let mut chunk = [0_u8; 1024];
 

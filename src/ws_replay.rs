@@ -415,7 +415,7 @@ impl WsReplayStore {
         let connections = Arc::clone(&self.connections);
         tokio::spawn(Abortable::new(
             async move {
-                match open_upstream_websocket(request, upstream_insecure, &proxy).await {
+                match open_upstream_websocket(request, upstream_insecure, &proxy, None).await {
                     Ok(connected) => {
                         let mut ws_stream = connected.websocket;
                         if !connection_is_current(&connections, id, &conn).await {

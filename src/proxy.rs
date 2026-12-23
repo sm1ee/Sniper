@@ -871,6 +871,8 @@ struct ProxyClientCacheKey {
     /// connection and not the request, as with NTLM, and the next request on
     /// it, from another session's browser, was then answered as that user.
     session: Uuid,
+    /// The host every connection goes to, whatever the URL names.
+    dialed: Option<String>,
     upstream_insecure: bool,
     proxy_enabled: bool,
     proxy_url: String,
@@ -888,6 +890,7 @@ impl ProxyClientCacheKey {
         if !proxy.enabled {
             return Self {
                 session,
+                dialed: None,
                 upstream_insecure,
                 proxy_enabled: false,
                 proxy_url: String::new(),
@@ -898,6 +901,7 @@ impl ProxyClientCacheKey {
         }
         Self {
             session,
+            dialed: None,
             upstream_insecure,
             proxy_enabled: true,
             proxy_url: proxy.url.clone(),
@@ -916,10 +920,21 @@ fn build_client(
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
 ) -> Result<ProxyClient> {
+    build_client_to(session, upstream_insecure, proxy, None)
+}
+
+/// `build_client`, with every connection made to `dialed` where one is given.
+fn build_client_to(
+    session: Uuid,
+    upstream_insecure: bool,
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+    dialed: Option<&str>,
+) -> Result<ProxyClient> {
     // Re-check dynamic own-listener rules before serving a cached pool so a
     // session port opened after the client was cached is still refused.
     proxy.check_ready()?;
-    let key = ProxyClientCacheKey::from_config(session, upstream_insecure, proxy);
+    let mut key = ProxyClientCacheKey::from_config(session, upstream_insecure, proxy);
+    key.dialed = dialed.map(str::to_string);
     if let Some(client) = PROXY_CLIENT_CACHE
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -928,7 +943,14 @@ fn build_client(
     {
         return Ok(client);
     }
-    let client = client_builder(upstream_insecure, proxy)?
+    let mut builder = client_builder(upstream_insecure, proxy)?;
+    if let Some(dialed) = &key.dialed {
+        // The chain would look the name up itself: this one goes around it.
+        builder = builder
+            .no_proxy()
+            .dns_resolver(Arc::new(LeadsTo(dialed.clone())));
+    }
+    let client = builder
         .build()
         .context("failed to build upstream HTTP client")?;
     let mut cache = PROXY_CLIENT_CACHE
@@ -939,6 +961,64 @@ fn build_client(
     }
     cache.insert(key, client.clone());
     Ok(client)
+}
+
+/// Leads every name to one host.
+struct LeadsTo(String);
+
+impl reqwest::dns::Resolve for LeadsTo {
+    fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = self.0.clone();
+        Box::pin(async move {
+            let found: Vec<_> = tokio::net::lookup_host((host, 0)).await?.collect();
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// The name a tunnel's client asks for in TLS, where that is not the host the
+/// tunnel goes to: one that looks names up itself opens it to an address. Each
+/// request in the tunnel carries it as an extension.
+#[derive(Clone)]
+struct AskedName(Arc<str>);
+
+/// How a request of the proxy goes out.
+struct ForwardRoute {
+    client: ProxyClient,
+    /// What its URL names, when that is not the host it goes to.
+    named: Option<String>,
+    peer: UpstreamProxyRouteSnapshot,
+}
+
+/// The server picks its certificate and its site by the name in TLS, so a
+/// request that goes where its tunnel does gets the name the client asked for.
+/// Through a chain it does not: the chain looks a name up itself, and could
+/// lead the request to another server than the client chose.
+fn forward_route(
+    session: Uuid,
+    upstream_insecure: bool,
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+    request: &EditableRequest,
+    asked: Option<&AskedName>,
+) -> Result<ForwardRoute> {
+    if let Some(AskedName(name)) = asked {
+        let target = parse_request_authority(&request.host, &request.scheme)?;
+        if !proxy.enabled || proxy.bypasses(&target.host) {
+            let port = target
+                .port
+                .unwrap_or(default_port_for_scheme(&request.scheme)?);
+            return Ok(ForwardRoute {
+                client: build_client_to(session, upstream_insecure, proxy, Some(&target.host))?,
+                named: Some(format!("{name}:{port}")),
+                peer: crate::upstream_proxy::UpstreamProxy::default().route_snapshot(),
+            });
+        }
+    }
+    Ok(ForwardRoute {
+        client: build_client(session, upstream_insecure, proxy)?,
+        named: None,
+        peer: proxy.route_snapshot(),
+    })
 }
 
 /// The start of every client that carries a client's or the operator's own
@@ -2050,6 +2130,7 @@ async fn handle_forwardable_request(
         &parts.headers,
         default_scheme,
         authority_override.as_deref(),
+        parts.extensions.get::<AskedName>(),
     ) {
         Ok(uri) => uri,
         Err(error) => {
@@ -2541,6 +2622,7 @@ fn resolve_absolute_uri(
     headers: &HeaderMap,
     default_scheme: &str,
     authority_override: Option<&str>,
+    asked: Option<&AskedName>,
 ) -> Result<Uri> {
     if uri.scheme().is_some() && uri.authority().is_some() {
         validate_authority_for_client_input(
@@ -2560,7 +2642,12 @@ fn resolve_absolute_uri(
 
     let authority = if let Some(authority) = authority_override {
         let authority = parse_client_authority(authority, "CONNECT tunnel authority")?;
-        validate_origin_form_host_matches_authority_override(headers, default_scheme, &authority)?;
+        validate_origin_form_host_matches_authority_override(
+            headers,
+            default_scheme,
+            &authority,
+            asked,
+        )?;
         authority.to_string()
     } else {
         let host_header = headers
@@ -2625,6 +2712,7 @@ fn validate_origin_form_host_matches_authority_override(
     headers: &HeaderMap,
     default_scheme: &str,
     override_authority: &Authority,
+    asked: Option<&AskedName>,
 ) -> Result<()> {
     let mut host_headers = headers.get_all(HOST).iter();
     let Some(host_header) = host_headers.next() else {
@@ -2642,9 +2730,9 @@ fn validate_origin_form_host_matches_authority_override(
     let override_port = override_authority
         .port_u16()
         .ok_or_else(|| anyhow!("CONNECT tunnel authority must include a port"))?;
-    if !authority_hosts_equivalent(override_authority.host(), header_authority.host())
-        || override_port != header_port
-    {
+    let named = authority_hosts_equivalent(override_authority.host(), header_authority.host())
+        || asked.is_some_and(|AskedName(name)| name.eq_ignore_ascii_case(header_authority.host()));
+    if !named || override_port != header_port {
         bail!("origin-form Host header does not match CONNECT tunnel authority: {host_header}");
     }
 
@@ -2726,6 +2814,10 @@ fn authority_has_invalid_explicit_port(authority: &Authority) -> bool {
         return true;
     }
     false
+}
+
+fn same_target(left: &EditableRequest, right: &EditableRequest) -> bool {
+    left.scheme == right.scheme && left.host == right.host
 }
 
 fn authority_hosts_equivalent(left: &str, right: &str) -> bool {
@@ -3724,7 +3816,7 @@ async fn serve_connect_tunnel(
                     .to_string(),
             )
             .await;
-            serve_tunnel_requests(client, "http", state, session, peer_addr, authority).await;
+            serve_tunnel_requests(client, "http", state, session, peer_addr, authority, None).await;
             Ok(())
         }
         TunnelStart::Other => {
@@ -4066,6 +4158,7 @@ async fn serve_https_mitm(
     peer_addr: SocketAddr,
     request_http_version: Version,
 ) -> Result<()> {
+    let mut asked = None;
     let handshake = async {
         let start =
             tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), client)
@@ -4082,6 +4175,8 @@ async fn serve_https_mitm(
             .certificates
             .server_config_for_host(&name)
             .with_context(|| format!("failed to build MITM certificate for {name}"))?;
+        asked =
+            (!name.eq_ignore_ascii_case(authority.host())).then(|| AskedName(name.as_str().into()));
         start
             .into_stream(config)
             .await
@@ -4104,7 +4199,10 @@ async fn serve_https_mitm(
         ),
     )
     .await;
-    serve_tunnel_requests(tls_stream, "https", state, session, peer_addr, authority).await;
+    serve_tunnel_requests(
+        tls_stream, "https", state, session, peer_addr, authority, asked,
+    )
+    .await;
     Ok(())
 }
 
@@ -4116,12 +4214,16 @@ async fn serve_tunnel_requests<I>(
     session: Arc<SessionContext>,
     peer_addr: SocketAddr,
     authority: Authority,
+    asked: Option<AskedName>,
 ) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let connect_authority = authority.to_string();
     let log_session = session.clone();
-    let service = service_fn(move |request| {
+    let service = service_fn(move |mut request: Request<Incoming>| {
+        if let Some(asked) = &asked {
+            request.extensions_mut().insert(asked.clone());
+        }
         handle_tunnel_request(
             request,
             state.clone(),
@@ -4292,6 +4394,7 @@ async fn forward_http_request(
     secure_special_host: bool,
 ) -> Response<Body> {
     let request_http_version = parts.version;
+    let asked = parts.extensions.get::<AskedName>().cloned();
     let editable_request = editable_request_from_parts(&parts, &request_bytes, &absolute_uri);
     let client_request = editable_request.clone();
     let (intercepted_request, intercept_edited) =
@@ -4370,8 +4473,21 @@ async fn forward_http_request(
 
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
-    let client = match build_client(session.id(), upstream_insecure, &upstream_proxy) {
-        Ok(client) => client,
+    // Intercept or a rule may have sent the request elsewhere.
+    let asked = asked.filter(|_| same_target(&client_request, &forwarded_request));
+    let route = forward_route(
+        session.id(),
+        upstream_insecure,
+        &upstream_proxy,
+        &forwarded_request,
+        asked.as_ref(),
+    );
+    let ForwardRoute {
+        client,
+        named,
+        peer,
+    } = match route {
+        Ok(route) => route,
         Err(_) => {
             return text_response_for_method(
                 StatusCode::BAD_GATEWAY,
@@ -4394,8 +4510,8 @@ async fn forward_http_request(
             original_request_capture,
             Some(request_http_version),
             None,
-            None,
-            SocketPeerCapture::ForwardedHttp(upstream_proxy.route_snapshot()),
+            named.as_deref(),
+            SocketPeerCapture::ForwardedHttp(peer),
             request_color,
             response_rules,
             raw_request_headers,
@@ -4416,8 +4532,8 @@ async fn forward_http_request(
         original_request_capture,
         Some(request_http_version),
         None,
-        None,
-        SocketPeerCapture::ForwardedHttp(upstream_proxy.route_snapshot()),
+        named.as_deref(),
+        SocketPeerCapture::ForwardedHttp(peer),
         request_color,
         Some(response_rules),
         None,
@@ -4535,6 +4651,7 @@ async fn forward_websocket_request(
     secure_special_host: bool,
 ) -> Response<Body> {
     let request_http_version = parts.version;
+    let asked = parts.extensions.get::<AskedName>().cloned();
     let client_request_headers = parts.headers.clone();
     let editable_request = editable_request_from_parts(&parts, &request_bytes, &absolute_uri);
     let client_request = editable_request.clone();
@@ -4600,14 +4717,18 @@ async fn forward_websocket_request(
         return refusal;
     }
 
+    let asked = asked.filter(|_| same_target(&client_request, &forwarded_request));
     if !is_websocket_upgrade_editable(&forwarded_request) {
         let response_method = forwarded_request.method.clone();
-        let client = match build_client(
+        let route = forward_route(
             session.id(),
             session.runtime.upstream_insecure().await,
             &session.runtime.upstream_proxy().await,
-        ) {
-            Ok(client) => client,
+            &forwarded_request,
+            asked.as_ref(),
+        );
+        let ForwardRoute { client, named, .. } = match route {
+            Ok(route) => route,
             Err(_) => {
                 return text_response_for_method(
                     StatusCode::BAD_GATEWAY,
@@ -4631,7 +4752,7 @@ async fn forward_websocket_request(
             original_request_capture,
             Some(request_http_version),
             None,
-            None,
+            named.as_deref(),
             SocketPeerCapture::Disabled,
             request_color,
             None,
@@ -4751,6 +4872,7 @@ async fn forward_websocket_request(
         &forwarded_request,
         session.runtime.upstream_insecure().await,
         &session.runtime.upstream_proxy().await,
+        asked.as_ref().map(|AskedName(name)| &**name),
     )
     .await
     {
@@ -5843,7 +5965,10 @@ async fn execute_streaming_http_exchange(
     }
     let mut over_legacy_tls = false;
     if let Err(error) = &send_result {
-        if should_retry_over_legacy_tls(error, absolute_uri.scheme_str()) {
+        // Not under another name: that client would look it up.
+        if outbound_uri_authority.is_none()
+            && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
+        {
             let upstream_insecure = session.runtime.upstream_insecure().await;
             let upstream_proxy = session.runtime.upstream_proxy().await;
             if let Some(legacy_client) =
@@ -7617,6 +7742,7 @@ async fn connect_upstream_websocket(
     request: &EditableRequest,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
+    tls_name: Option<&str>,
 ) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
     let url = websocket_url(request).map_err(UpstreamWebSocketConnectError::Other)?;
     let mut upstream_request = url
@@ -7634,17 +7760,19 @@ async fn connect_upstream_websocket(
         }
     }
 
-    open_upstream_websocket(upstream_request, upstream_insecure, proxy).await
+    open_upstream_websocket(upstream_request, upstream_insecure, proxy, tls_name).await
 }
 
 /// Connects and upgrades, for the relay and for a WebSocket Replay. Not by
 /// tungstenite's own handshake: that drops the connection of a refused upgrade
 /// with what is left of the body, and takes `Connection: Upgrade` alone. The
-/// request it writes is kept.
+/// request it writes is kept. `tls_name` is the name to ask for in TLS, when
+/// that is not the host to connect to.
 pub(crate) async fn open_upstream_websocket(
     upstream_request: http::Request<()>,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
+    tls_name: Option<&str>,
 ) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
     let host = upstream_request
         .uri()
@@ -7669,8 +7797,8 @@ pub(crate) async fn open_upstream_websocket(
 
         let (upstream_request, key) = generate_request(upstream_request)?;
         let mut stream = if secure {
-            let name =
-                rustls::pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
+            let name = tls_name.unwrap_or(host.trim_matches(['[', ']'])).to_owned();
+            let name = rustls::pki_types::ServerName::try_from(name)?;
             let config = crate::ws_tls::client_config(upstream_insecure);
             let connector = tokio_rustls::TlsConnector::from(config);
             MaybeTlsStream::Rustls(connector.connect(name, stream).await?)
@@ -13509,7 +13637,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(HOST, HeaderValue::from_static("example.com"));
 
-        let error = resolve_absolute_uri(&uri, &headers, "http", None).unwrap_err();
+        let error = resolve_absolute_uri(&uri, &headers, "http", None, None).unwrap_err();
 
         assert!(error.to_string().contains("star-form request targets"));
     }
@@ -13564,8 +13692,8 @@ mod tests {
     fn absolute_form_inside_connect_must_match_tunnel_authority() {
         let uri: Uri = "https://other.example/private".parse().unwrap();
         let headers = HeaderMap::new();
-        let error =
-            resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443")).unwrap_err();
+        let error = resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443"), None)
+            .unwrap_err();
 
         assert!(error
             .to_string()
@@ -13577,7 +13705,8 @@ mod tests {
         let uri: Uri = "https://origin.example/private".parse().unwrap();
         let headers = HeaderMap::new();
         let resolved =
-            resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443")).unwrap();
+            resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443"), None)
+                .unwrap();
 
         assert_eq!(resolved, uri);
     }
@@ -13586,7 +13715,8 @@ mod tests {
     fn absolute_form_inside_connect_accepts_ipv6_authority_match() {
         let uri: Uri = "https://[::1]/private".parse().unwrap();
         let headers = HeaderMap::new();
-        let resolved = resolve_absolute_uri(&uri, &headers, "https", Some("[::1]:443")).unwrap();
+        let resolved =
+            resolve_absolute_uri(&uri, &headers, "https", Some("[::1]:443"), None).unwrap();
 
         assert_eq!(resolved, uri);
     }
@@ -13596,8 +13726,8 @@ mod tests {
         let uri: Uri = "/private".parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(HOST, HeaderValue::from_static("other.example"));
-        let error =
-            resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443")).unwrap_err();
+        let error = resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443"), None)
+            .unwrap_err();
 
         assert!(error
             .to_string()
@@ -13610,7 +13740,8 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(HOST, HeaderValue::from_static("origin.example"));
         let resolved =
-            resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443")).unwrap();
+            resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443"), None)
+                .unwrap();
 
         assert_eq!(resolved.to_string(), "https://origin.example:443/private");
     }
@@ -13629,8 +13760,8 @@ mod tests {
         headers.insert(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
 
         assert!(websocket_upgrade_validation_error(&Method::GET, &headers).is_none());
-        let error =
-            resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443")).unwrap_err();
+        let error = resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443"), None)
+            .unwrap_err();
 
         assert!(error
             .to_string()
@@ -13641,8 +13772,8 @@ mod tests {
     fn absolute_form_inside_connect_rejects_scheme_mismatch() {
         let uri: Uri = "http://origin.example:443/private".parse().unwrap();
         let headers = HeaderMap::new();
-        let error =
-            resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443")).unwrap_err();
+        let error = resolve_absolute_uri(&uri, &headers, "https", Some("origin.example:443"), None)
+            .unwrap_err();
 
         assert!(error
             .to_string()
@@ -13919,10 +14050,11 @@ mod tests {
 
         let direct = Default::default();
         assert!(matches!(
-            connect_upstream_websocket(&request, false, &direct).await,
+            connect_upstream_websocket(&request, false, &direct, None).await,
             Err(UpstreamWebSocketConnectError::Other(_))
         ));
-        let Ok(mut connected) = connect_upstream_websocket(&request, true, &direct).await else {
+        let Ok(mut connected) = connect_upstream_websocket(&request, true, &direct, None).await
+        else {
             panic!("the WebSocket does not open");
         };
         assert_eq!(
@@ -14814,6 +14946,29 @@ mod tests {
             let _ = served.await.unwrap();
         }
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A chain looks a name up itself, and could lead it to another server than
+    // the address the client chose. A host on the bypass list is dialed here.
+    #[test]
+    fn a_chain_is_given_the_address_and_not_the_asked_name() {
+        let request = editable_request("192.0.2.10:8443");
+        let asked = AskedName("shop.example.com".into());
+        let chain = |bypass: &[&str]| crate::upstream_proxy::UpstreamProxy {
+            enabled: true,
+            url: "http://192.0.2.1:3128".into(),
+            bypass_hosts: bypass.iter().map(|host| host.to_string()).collect(),
+            ..Default::default()
+        };
+        let named = |proxy: &crate::upstream_proxy::UpstreamProxy| {
+            forward_route(Uuid::new_v4(), true, proxy, &request, Some(&asked))
+                .unwrap()
+                .named
+        };
+        let there = Some("shop.example.com:8443".to_string());
+        assert_eq!(named(&Default::default()), there);
+        assert_eq!(named(&chain(&["192.0.2.10"])), there);
+        assert_eq!(named(&chain(&["shop.example.com"])), None);
     }
 
     #[tokio::test]
