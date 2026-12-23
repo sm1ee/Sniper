@@ -785,8 +785,12 @@ pub async fn try_send_replay_request_for_session(
     // is looked up as the client is built.
     let dialled =
         replay_dial_target(&request, target.as_ref()).map_err(ReplaySendError::without_record)?;
-    upstream_proxy
-        .check_destination(dialled.as_ref().map_or(&request.host, |(host, _)| host))
+    let own_host = crate::scope::host_without_port(&request.host);
+    let (connects_to, asked) = match &dialled {
+        Some((host, _)) => (&**host, Some(own_host)),
+        None => (own_host, None),
+    };
+    check_scope(&upstream_proxy, connects_to, asked, &request)
         .map_err(|refusal| ReplaySendError::without_record(refusal.into()))?;
     let requested_http_version = parse_replay_http_version(http_version.as_deref())
         .map_err(ReplaySendError::without_record)?;
@@ -3261,6 +3265,25 @@ async fn refuse_http_once(
     .await
 }
 
+/// Asks Scope about a request: where it connects, and the names it asks for
+/// there, the one of TLS in `asked` and those of its `Host`.
+fn check_scope(
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+    connects_to: &str,
+    asked: Option<&str>,
+    request: &EditableRequest,
+) -> std::result::Result<(), crate::upstream_proxy::OutsideScope> {
+    proxy.check_destination(connects_to)?;
+    let headers = request.headers.iter();
+    let named = headers
+        .filter(|header| header.name.eq_ignore_ascii_case("host"))
+        .map(|header| crate::scope::host_without_port(header.value.trim()));
+    asked
+        .into_iter()
+        .chain(named)
+        .try_for_each(|name| proxy.check_asked_name(name))
+}
+
 /// Refuses a request whose target is outside a Scope that blocks. Asked after
 /// Intercept and Match & Replace, which may name another target. Listed once
 /// for a host, whatever the path: one page asks such a host for many files.
@@ -3274,20 +3297,8 @@ async fn refuse_outside_scope(
     started: Instant,
 ) -> Option<Response<Body>> {
     let proxy = session.runtime.upstream_proxy().await;
-    let hosts = request
-        .headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("host"))
-        .map(|header| crate::scope::host_without_port(header.value.trim()));
-    let message = proxy
-        .check_destination(&request.host)
-        .and_then(|()| {
-            asked
-                .map(|AskedName(name)| &**name)
-                .into_iter()
-                .chain(hosts)
-                .try_for_each(|name| proxy.check_asked_name(name))
-        })
+    let asked = asked.map(|AskedName(name)| &**name);
+    let message = check_scope(&proxy, &request.host, asked, request)
         .err()?
         .to_string();
     let status = StatusCode::FORBIDDEN;
@@ -8016,6 +8027,12 @@ pub(crate) async fn open_upstream_websocket(
         .headers()
         .get(SEC_WEBSOCKET_PROTOCOL)
         .cloned();
+    for named in upstream_request.headers().get_all(HOST) {
+        let named = String::from_utf8_lossy(named.as_bytes());
+        proxy
+            .check_asked_name(crate::scope::host_without_port(named.trim()))
+            .map_err(|refusal| UpstreamWebSocketConnectError::Other(refusal.into()))?;
+    }
     let stream = proxy
         .connect(&host, port)
         .await

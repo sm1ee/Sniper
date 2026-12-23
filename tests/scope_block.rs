@@ -323,42 +323,51 @@ async fn a_websocket_outside_scope_is_not_opened() {
         .await;
     assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
 
-    let id = Uuid::new_v4();
-    let (status, body) = bench
-        .post(
-            "/api/replay/ws-connect",
-            json!({
-                "session_id": bench.session_id, "id": id, "scheme": "ws",
-                "host": "127.0.0.1", "port": bench.port, "path": "/socket",
-            }),
-        )
+    bench
+        .settings(json!({"excluded_scope_patterns": ["pay.example.com"]}))
         .await;
-    assert!(status < 300, "{status} {body}");
-    let mut snapshot = Value::Null;
-    for _ in 0..100 {
-        snapshot = bench
-            .client
-            .get(format!(
-                "{}/api/replay/ws-snapshot/{id}?session_id={}",
-                bench.api, bench.session_id
-            ))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if snapshot["error"].is_string() {
-            break;
+    for (host, header, refused) in [
+        ("127.0.0.1", "127.0.0.1", "127.0.0.1"),
+        ("localhost", "pay.example.com", "pay.example.com"),
+    ] {
+        let id = Uuid::new_v4();
+        let (status, body) = bench
+            .post(
+                "/api/replay/ws-connect",
+                json!({
+                    "session_id": bench.session_id, "id": id, "scheme": "ws",
+                    "host": host, "port": bench.port, "path": "/socket",
+                    "headers": [{"name": "Host", "value": header}],
+                }),
+            )
+            .await;
+        assert!(status < 300, "{status} {body}");
+        let mut snapshot = Value::Null;
+        for _ in 0..100 {
+            snapshot = bench
+                .client
+                .get(format!(
+                    "{}/api/replay/ws-snapshot/{id}?session_id={}",
+                    bench.api, bench.session_id
+                ))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if snapshot["error"].is_string() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            snapshot["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(&format!("{refused} is out of scope"))),
+            "{snapshot}"
+        );
     }
-    assert!(
-        snapshot["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("127.0.0.1 is out of scope")),
-        "{snapshot}"
-    );
     assert_eq!(bench.connections(), 0);
 }
 
@@ -392,6 +401,21 @@ async fn a_replay_is_judged_by_where_it_connects() {
     // A foreign Host header sent to a host in Scope is an ordinary test.
     let (status, body) = send("localhost", "other.example.com", None).await;
     assert_eq!(status, 200, "{body}");
+    assert_eq!(bench.connections(), 1);
+    // One that Out of scope names leads to that host behind the same address,
+    // and so does the name a target field stands in for.
+    bench
+        .settings(json!({"excluded_scope_patterns": ["pay.example.com"]}))
+        .await;
+    let inside = json!({"host": "localhost", "port": port.to_string(), "scheme": "http"});
+    for (host, header, target) in [
+        ("localhost", "pay.example.com:8080", None),
+        ("pay.example.com", "localhost", Some(inside)),
+    ] {
+        let (status, body) = send(host, header, target).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.to_string().contains("pay.example.com is out of scope"));
+    }
     assert_eq!(bench.connections(), 1);
 }
 
