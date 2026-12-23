@@ -192,6 +192,10 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderProxySettings", "renderOastSettingsControls"].includes(name))) {
     names = [...new Set([...names, "fillProxySetting"])];
   }
+  // Both places that show the root certificate say until when it is valid.
+  if (names.some(name => ["renderProxySettings", "_applySettings"].includes(name))) {
+    names = [...new Set([...names, "certificateDay"])];
+  }
   // The two Intercept queues say when each message was held.
   if (names.some(name => ["renderIntercepts", "renderResponseIntercepts"].includes(name)) && !("formatHeldTime" in globals)) {
     names = [...new Set([...names, "formatHeldTime"])];

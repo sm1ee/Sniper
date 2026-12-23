@@ -3494,7 +3494,7 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
 
   const certificate = state.settings.certificate;
   els.certificateName.textContent = certificate.common_name;
-  els.certificateExpiry.textContent = formatTimestamp(certificate.expires_at);
+  els.certificateExpiry.textContent = certificateDay(certificate.expires_at);
   els.certificatePemPath.textContent = certificate.pem_path;
   els.certificateDerPath.textContent = certificate.der_path;
   els.specialHostHttps.textContent = certificate.special_host_https;
@@ -18458,7 +18458,7 @@ function renderProxySettings() {
 
   els.proxySettingsDataDir.textContent = state.settings.data_dir;
   els.proxySettingsStartupPath.textContent = startup?.file_path || state.settings.data_dir;
-  els.proxySettingsCertificateName.textContent = `${state.settings.certificate.common_name} · expires ${formatTimestamp(state.settings.certificate.expires_at)}`;
+  els.proxySettingsCertificateName.textContent = `${state.settings.certificate.common_name} · expires ${certificateDay(state.settings.certificate.expires_at)}`;
   // Only what the fields cannot show: a listener still on its old address.
   els.proxySettingListenerHelp.textContent = startup?.rebind_error
     ? `${startup.rebind_error} Saved ${startup.proxy_addr} for the next launch.`
@@ -33482,6 +33482,13 @@ function methodTone(method) {
     default:
       return "is-generic";
   }
+}
+
+// The last day of a certificate, always with its year: the root's is years ahead.
+function certificateDay(value) {
+  const date = new Date(value ?? NaN);
+  return Number.isFinite(date.getTime())
+    ? date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "-";
 }
 
 function formatTimestamp(value) {

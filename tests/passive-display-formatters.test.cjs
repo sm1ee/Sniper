@@ -33,6 +33,14 @@ test("the hour after midnight is 00, as the search reads it", () => {
   assert.equal(fixture().formatTimestamp(new Date(2026, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 00:05:10");
 });
 
+// "expires Dec 20" of a root that lasts ten years read as four days ago.
+test("both places that say when the root certificate ends name the year", () => {
+  assert.equal(fixture(["certificateDay"]).certificateDay("2036-12-20T12:00:00Z"), "Dec 20, 2036");
+  assert.equal(fixture(["certificateDay"]).certificateDay(undefined), "-");
+  assert.equal([...appSource.matchAll(/certificate\.expires_at/g)].length, 2);
+  assert.equal([...appSource.matchAll(/certificateDay\([\w.]*certificate\.expires_at\)/g)].length, 2);
+});
+
 test("missing or unparseable timestamp metadata has a neutral fallback", () => {
   const c = fixture();
   for (const value of [undefined, null, "", "invalid timestamp", "2026-99-99T00:00:00Z"])
